@@ -1,0 +1,29 @@
+# Tests of a branch. Nothing is deployed. The branch is deleted afterwards.
+name: Check of the text index (tests only, not a release)
+
+on:
+  push:
+    branches: [claude/check-syncs]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-syncs
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        working-directory: runtime/core
+        run: |
+          set +e; failed=0
+          git fetch -q --depth 1 origin ca9613eeaa0d6a7ac025ed562ba8af95988549ad && echo I1t0ZXN0XQpmbiBjb3VudF9zeW5jc19vZl9hX3Rob3VzYW5kX3NhdmVzKCkgewogICAgbGV0IHMgPSBTZXJ2ZXI6OnN0YXJ0KCk7CiAgICBsZXQgc3BhY2UgPSBzLm9rKCZbImNyZWF0ZSJdKVsiYWRkcmVzcyJdLmFzX3N0cigpLnVud3JhcCgpLnRvX293bmVkKCk7CiAgICBmczo6d3JpdGUocy5kaXIucGF0aCgpLmpvaW4oIm1haW4udHN4IiksIEFQQVJUKS51bndyYXAoKTsKICAgIGxldCBzYXZlZCA9IHMub2soJlsic2F2ZSIsICZzcGFjZSwgIm1haW4udHN4IiwgIi0tZmlyc3QiXSk7CiAgICBsZXQgbGluZWFnZSA9IHNhdmVkWyJsaW5lYWdlIl0uYXNfc3RyKCkudW53cmFwKCk7CiAgICBsZXQgYXBwID0gcy5vaygmWyJpbnN0YW50aWF0ZSIsICZzcGFjZSwgbGluZWFnZV0pWyJpbnN0YW5jZSJdLmFzX3N0cigpLnVud3JhcCgpLnRvX293bmVkKCk7CiAgICBsZXQgbXV0IHN1bSA9IFswdTY0OyA2XTsKICAgIGZvciBwYXJ0IGluIDAuLjIwIHsKICAgICAgICBsZXQgZXZlbnRzID0gd29yaygmcywgImV2ZW50IiwgfHwgewogICAgICAgICAgICBmb3IgbiBpbiAwLi41MCB7CiAgICAgICAgICAgICAgICBsZXQgcmVwbHkgPSBpZiBuICUgMTAgPT0gOSB7CiAgICAgICAgICAgICAgICAgICAgY2FsbCgmcywgJmZvcm1hdCEoInthcHB9L2ZpbGwiKSwgdGl0bGVzKDUwLCA4KSkKICAgICAgICAgICAgICAgIH0gZWxzZSB7CiAgICAgICAgICAgICAgICAgICAgY2FsbCgmcywgJmZvcm1hdCEoInthcHB9L3JlbmFtZSIpLCBqc29uISh7IjAiOiBmb3JtYXQhKCJ7cGFydH0ge259Iil9KSkKICAgICAgICAgICAgICAgIH07CiAgICAgICAgICAgICAgICBhc3NlcnRfZXEhKHJlcGx5WyJzdGF0dXMiXSwgImNvbW1pdHRlZCIsICJ7cmVwbHl9Iik7CiAgICAgICAgICAgIH0KICAgICAgICB9KTsKICAgICAgICBmb3IgZXZlbnQgaW4gJmV2ZW50cyB7CiAgICAgICAgICAgIGxldCBjb3VudCA9IHxuYW1lOiAmc3RyfCBldmVudFsid3JpdGVyIl1bbmFtZV0uYXNfdTY0KCkudW53cmFwKCk7CiAgICAgICAgICAgIGxldCByZWNvcmRzID0gMzIgKiBjb3VudCgidHJhbnNhY3Rpb25zIik7CiAgICAgICAgICAgIGxldCBoZWFkZXIgPSB1NjQ6OmZyb20oY291bnQoImJ5dGVzX3dyaXR0ZW4iKSAlICg0MDk2ICsgMjQpID09IHJlY29yZHMgKyAzMik7CiAgICAgICAgICAgIGZvciAoc3VtLCBhZGQpIGluIHN1bS5pdGVyX211dCgpLnppcChbCiAgICAgICAgICAgICAgICAxLCBjb3VudCgic3luY3MiKSwgY291bnQoInRyYW5zYWN0aW9ucyIpLCBoZWFkZXIsIGNvdW50KCJieXRlc193cml0dGVuIiksIGNvdW50KCJwYWdlc19yZWFkIiksCiAgICAgICAgICAgIF0pIHsKICAgICAgICAgICAgICAgICpzdW0gKz0gYWRkOwogICAgICAgICAgICB9CiAgICAgICAgfQogICAgfQogICAgZXByaW50bG4hKCJDT1VOVEVEIGV2ZW50cyB7fSBzeW5jcyB7fSB0cmFuc2FjdGlvbnMge30gaGVhZGVycyB7fSBieXRlcyB7fSBwYWdlc19yZWFkIHt9Iiwgc3VtWzBdLCBzdW1bMV0sIHN1bVsyXSwgc3VtWzNdLCBzdW1bNF0sIHN1bVs1XSk7Cn0KCg== | base64 -d > /tmp/counted.rs; echo cz1vcGVuKCJjZi90ZXN0cy9kaXJlY3RvcnkucnMiKS5yZWFkKCkKbT0iLy8vIFNUT1JFLTEzIGFuZCBTVE9SRS00OTogYWRtaXNzaW9uIGNvc3RzIG5vIHN5bmMgb2YgaXRzIG93biIKYXNzZXJ0IHMuY291bnQobSk9PTEKb3BlbigiY2YvdGVzdHMvZGlyZWN0b3J5LnJzIiwidyIpLndyaXRlKHMucmVwbGFjZShtLG9wZW4oIi90bXAvY291bnRlZC5ycyIpLnJlYWQoKSttKSkK | base64 -d > /tmp/insert.py || failed=1
+          for side in head ca9613eeaa0d6a7ac025ed562ba8af95988549ad; do if [ $side != head ]; then git checkout -q -f $side; fi; python3 /tmp/insert.py; cargo build -q --locked --workspace --bins; cargo test -q --locked -p commonfabric-core-cf --test directory count_syncs -- --nocapture 2>&1 | grep -E "COUNTED|panicked|test result|^error" | sed "s/^/$side /"; done || failed=1
+          exit $failed
