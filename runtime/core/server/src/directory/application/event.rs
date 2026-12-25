@@ -26,6 +26,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin, event_fields},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
+    roles::{self, SpaceRoles},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance, following},
 };
@@ -37,6 +38,7 @@ use commonfabric_core_store::{
     history::{BranchEvent, Error as HistoryError},
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
+    members::Members,
     schema::RelationKey,
     sequencer::{
         BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
@@ -1781,7 +1783,7 @@ impl Live {
         }
         self.admit_images(peer, m, p, handler)?;
         let store = self.core.store();
-        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+        let roles = SpaceRoles::new(store.members());
         let resolver = crate::resolve::Resolver {
             verified: Some(&peer.verified),
             authority: &peer.authority,
@@ -1943,7 +1945,7 @@ impl Live {
                 .authorize_mount(peer, m, branch, instance, installed)
                 .ok_or(nothing);
         }
-        let (handler, required) = verb_access(peer, m.handler, &installed.plan, Some(&self.core))?;
+        let (handler, required) = self.verb_access(peer, m.handler, &installed.plan)?;
         Ok((instance, installed, handler, required))
     }
 
@@ -1965,6 +1967,17 @@ impl Live {
             })
     }
 
+    /// [`verb_access`] for a session that this space serves.
+    fn verb_access(
+        &self,
+        peer: &Peer,
+        handler: u32,
+        plan: &ExecutablePlan,
+    ) -> Result<(HandlerId, Role), ReasonClass> {
+        let members = self.core.store().members();
+        verb_access(peer, handler, plan, members, Some(&self.core))
+    }
+
     /// The least role that may send an event from a page. A handler that the
     /// pattern exports admits whoever its verb admits, if that person can read
     /// the page. An exported handler captures nothing from a list row, so the
@@ -1982,7 +1995,7 @@ impl Live {
         let exported = plan
             .handlers
             .get(&handler)
-            .and_then(|def| verb_access(peer, def.exported_verb?.0, plan, Some(&self.core)).ok())
+            .and_then(|def| self.verb_access(peer, def.exported_verb?.0, plan).ok())
             .filter(|&(target, _)| target == handler);
         let declared = match exported {
             Some((_, role)) => role,
@@ -2236,15 +2249,13 @@ impl ExecSpaceCore {
                     live.authorize_mount(peer, message, None, instance, installed)
                 }
             }
-            Invocation::Export(verb) => {
-                match verb_access(peer, verb.0, &installed.plan, Some(&live.core)) {
-                    Ok((handler, required)) => Some((instance, installed, handler, required)),
-                    Err(class) => {
-                        refusal = rejected(class);
-                        None
-                    }
+            Invocation::Export(verb) => match live.verb_access(peer, verb.0, &installed.plan) {
+                Ok((handler, required)) => Some((instance, installed, handler, required)),
+                Err(class) => {
+                    refusal = rejected(class);
+                    None
                 }
-            }
+            },
         };
         let Some(target) = target else {
             return live.settled(peer, message, refusal);
@@ -2343,6 +2354,7 @@ fn verb_access(
     peer: &Peer,
     handler: u32,
     plan: &ExecutablePlan,
+    members: &Members,
     core: Option<&SpaceInstance>,
 ) -> Result<(HandlerId, Role), ReasonClass> {
     let verb = VerbId(handler);
@@ -2359,12 +2371,10 @@ fn verb_access(
         .ok_or(ReasonClass::NotFound)?;
     if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
         // Only a session that can read learns which verbs there are (DATA-61).
-        let reads = core.is_none_or(|core| {
-            let members = commonfabric_core_exec::roles::SpaceRoles::new(core.store().members());
-            core.role(peer.session.principal)
-                .is_some_and(|role| role.min(peer.verified.cap()).can_read())
-                && peer.verified.admits_space(&members)
-        });
+        let members = SpaceRoles::new(members);
+        let reads = roles::role(peer.session.principal, &members)
+            .is_some_and(|role| role.min(peer.verified.cap()).can_read())
+            && peer.verified.admits_space(&members);
         return Err(if reads {
             ReasonClass::SCOPE
         } else {
@@ -3564,7 +3574,7 @@ impl Execution<'_> {
             let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
-            let (_, role) = verb_access(peer, verb.0, &forwarded.plan, self.core)?;
+            let (_, role) = live.verb_access(peer, verb.0, &forwarded.plan)?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
             {
@@ -5659,7 +5669,7 @@ impl super::Worker {
             );
             (handler, Role::Owner)
         } else {
-            verb_access(peer, verb, &installed.plan, None)?
+            verb_access(peer, verb, &installed.plan, store.members(), None)?
         };
         if !peer.active() || peer.verified.live(now()).is_err() {
             return Err(ReasonClass::ENDED.into());

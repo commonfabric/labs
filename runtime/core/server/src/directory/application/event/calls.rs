@@ -1268,8 +1268,7 @@ impl Live {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
         }
         if let Some(peer) = session
-            && let Err(class) =
-                verb_access(peer, verb.0, provider.plan.executable(), Some(&self.core))
+            && let Err(class) = self.verb_access(peer, verb.0, provider.plan.executable())
         {
             return Ok((self, Delivered::refused(class)));
         }
