@@ -185,10 +185,10 @@ Then come the labels, of which a failed value has exactly one, and the
 references.
 
 A pending export has a reason: 0 while a deeper source has not supplied its
-value, 1 when it is unavailable, and 2 when the instance inherits it from
-another plan and needs a watch of its own. The reasons in `Ended` are 0 moving,
-1 parking, 2 closing, 3 evidence expired or revoked, 4 over budget, and 5
-another epoch.
+value, 1 when it is unavailable, and 2 when it needs a watch of its own, because
+the instance inherits it from another plan than the image's or through inputs
+with another label. The reasons in `Ended` are 0 moving, 1 parking, 2 closing, 3
+evidence expired or revoked, 4 over budget, and 5 another epoch.
 
 ## Browser exports
 

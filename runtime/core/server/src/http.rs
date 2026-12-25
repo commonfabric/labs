@@ -1115,9 +1115,18 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
     )
         .into_response();
     if let Some(policy) = &asset.policy {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+        // Opening a page tells no other site where it was opened from, and the
+        // browser looks up the host of a link only for a press (CLIENT-110).
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            header::X_DNS_PREFETCH_CONTROL,
+            HeaderValue::from_static("off"),
+        );
     }
     if gzip {
         response

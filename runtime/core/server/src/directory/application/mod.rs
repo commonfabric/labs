@@ -4,7 +4,7 @@
 mod compose;
 pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, Trail, unavailable_instance};
+pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -26,7 +26,6 @@ pub(crate) use cursor::prediction_windows;
 mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
-pub(crate) use windows::review_path;
 
 pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
 

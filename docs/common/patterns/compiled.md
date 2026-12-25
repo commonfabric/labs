@@ -103,13 +103,14 @@ call has to read every row, `cf check` and `cf save` list a notice with the rule
 its rows hold a reference, a record or an array, or when the same handler also
 reads the list in another way.
 
-Declare an empty stored collection as `Default<Row[], []>`. An entry pattern
-can start a shared collection with public literals such as
+Declare an empty stored collection as `Default<Row[], []>`. An entry pattern can
+start a shared collection with public literals such as
 `Default<Row[], [{ flavor: "plum" }]>`. Use plain scalar fields without
 policies, scope overrides or field defaults. Passing rows at creation replaces
 the starting rows. Passing `[]` starts empty. In a handler, append an inline
 object literal with `rows.push({ flavor: "pear" })` or remove a row with
-`rows.remove(row)`. Read any field you still need into a `const` before you
+`rows.remove(row)`. A handler can add to one list in several places, such as the
+two branches of an `if`. Read any field you still need into a `const` before you
 remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
@@ -292,9 +293,9 @@ A new instance starts with public data only:
 - An input that names the readers of the new instance, as `UserRole<"owner">`
   uses it, must name at least one person. Otherwise the event is refused with
   `invalid`.
-- A web address that a person typed opens as an outside link only from a row that
-  their event added with `push`. An address in an argument or a first row does
-  not open.
+- A web address that a person typed opens as an outside link only from a field
+  that their event wrote, or from a row that it added with `push`. An address in
+  an argument or a first row does not open.
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
 
@@ -1876,6 +1877,20 @@ event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice
 is for information. It remains when the control shows a pending action.
 
+A pressed control that still waits for the server's answer after 150 ms, and
+whose result the page does not show yet, pulses slowly between 90 and 70 percent
+of its opacity, and the browser marks it `aria-busy`. With the reduced motion
+preference it fades to 70 percent and stays there. A checkbox, a select, a chip,
+a file picker, a submitting field and a row with `onClick` get this sign too. A
+control that a trusted surface confirms gets it after the confirmation. Typing
+does not, and neither does a set of tabs or a map. The control can still be
+used, and the sign ends when the server has accepted or refused every press of
+the control, or when the view is gone. While the connection is lost, the sign of
+a press stays. Only a press on a reviewed control that still waited in the page
+is refused then, with a message, and its sign ends. A control that sets
+`aria-busy` in the view keeps its own value and gets no sign. Neither does a
+control with a pending text, as the rest of this section describes.
+
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
 `cf-textarea` a nonempty `data-pending-group` and a `data-pending-text` string
@@ -1901,12 +1916,21 @@ confirmed result separate.
 
 ## Show a destination
 
-- An `a` with `href={row}` or an instance reference asks the host to show
-  that target. An outside link takes a string with scheme `http`, `https`,
-  `mailto` or `tel`. A string containing a Fabric address cannot stand in
-  for a reference. An absent or withheld destination leaves the children
-  visible. Use a constant or an unchanged URL entered by the person. The kernel
-  withholds URLs composed from query values.
+- An `a` with `href={row}` or an instance reference asks the host to show that
+  target. An outside link takes a string with scheme `http`, `https`, `mailto`
+  or `tel`. A string containing a Fabric address cannot stand in for a
+  reference. An absent or withheld destination leaves the children visible. A
+  `mailto` or `tel` address opens for everyone who sees the link. So does a
+  literal in the pattern, unless data that not everyone may read decides that it
+  is drawn, as in a row of a list whose type names its readers. A URL that a
+  person typed opens for each person whom its limits name, except in the
+  arguments and first rows of a [new
+  instance](#create-an-instance-in-a-handler). It counts as typed if a handler
+  stores the text of an input unchanged, before any check, branch or loop, and
+  the pattern does not export that handler. Do not trim it first: the link
+  ignores spaces around the address. Any other URL is composed by code, and its
+  link does not open. That includes a trimmed one, a template, a literal that
+  code chooses, and one that comes from another server.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
@@ -2181,3 +2205,8 @@ to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
+
+An entry with `interface:` in its name is what the pattern declares of another
+one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
+that type. Pass `--rename` for these entries, because an existing connection has
+their ID. After `--retire`, the save is refused while an instance is connected.

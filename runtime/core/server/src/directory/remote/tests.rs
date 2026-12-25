@@ -1932,6 +1932,14 @@ async fn a_later_change_can_take_an_event_that_waits_for_a_home() -> HostResult<
         // The rule runs for this change before the next one.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // Only the later change goes on waiting.
+    let one = async {
+        while host.directory.shared.catalog.pending_rules(None)?.len() > 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        HostResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), one).await??;
     host.place = follower;
     host.repair(home.home)?;
     host.keeps(&["seen by Ada"]).await

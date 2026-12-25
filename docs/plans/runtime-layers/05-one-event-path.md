@@ -55,7 +55,7 @@ rules and the commit.
 | Edits of collaborative text (`EDIT`) | yes | no | own code |
 | A handler whose result opens an instance (`opened_handlers`) | no | yes | no code for it |
 | A refresh of a control (`is_refresh`) | its pages | its pages | no |
-| An event formed under an earlier plan (`upgraded_plan`) | yes | yes | no |
+| An event formed under an earlier plan (`upgraded_plan`, which finds each argument by its name where both plans state names) | yes | yes | no |
 
 **Roles.** `page_role` asks for `writer` before it runs a handler that is not an
 exported verb, unless the handler only calls verbs and writes `PerSession` rows
@@ -192,9 +192,14 @@ quickly would fail after 7.
 fuel, as `Transaction::deliver` does. It accepts several calls, calls with
 writes, calls from a called handler, agents, restricted sessions, branches, and
 receivers with effects or new instances. Each write of each receiver gets the
-check of 1. *Tests,* `event_paths.rs`, `member_delivery.rs`: two calls and a
+check of 1. The label of what chose the receiver goes with the call, whether that
+is the sender's own reference or the private input of an instance that passes
+the verb on, and each write of the receiver is checked against its own readers.
+This replaces the two checks in `prepare` that refuse such a call before the
+receiver runs. *Tests,* `event_paths.rs`, `member_delivery.rs`: two calls and a
 write commit together, also for an agent; if the caller may not read one
-receiver, nothing is committed.
+receiver, nothing is committed; a call through a private reference commits if
+only its readers may read what the receiver writes.
 
 **4b. Calls and values of the tab.** (+300/-50) The browser adds the
 `PerSession` values of the mounted instances that have a verb with the called

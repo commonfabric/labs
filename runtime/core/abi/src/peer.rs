@@ -180,8 +180,9 @@ pub enum Pending {
     /// The instance has no such export, the viewer may not read it, or its
     /// value cannot leave the source.
     Unavailable,
-    /// The instance inherits it from another plan than the image's. A watch
-    /// of its own reads it.
+    /// The instance inherits it from another plan than the image's, or through
+    /// inputs whose label the image's audience does not have. A watch of its
+    /// own reads it.
     Separate,
 }
 
