@@ -87,7 +87,6 @@ impl Read<'_> {
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
-        audience: views::LinkAudience,
         image: &mut views::Image,
         links: &mut links::LinkWindow,
         targets: &mut BTreeSet<Target>,
@@ -96,7 +95,6 @@ impl Read<'_> {
             links.release_checked(
                 plan,
                 self.actor,
-                audience,
                 Some((
                     |handle| resolver.inside(self.store, handle),
                     |url: &str| resolver.outside(url),
@@ -108,14 +106,7 @@ impl Read<'_> {
                 *links = Default::default();
             }
         } else {
-            links.release(
-                plan,
-                self.actor,
-                audience,
-                self.host.links.as_deref(),
-                image,
-                targets,
-            );
+            links.release(plan, self.actor, self.host.links.as_deref(), image, targets);
         }
     }
 
@@ -911,11 +902,16 @@ impl Read<'_> {
             {
                 return Err(Box::new(UnavailableProjection));
             }
+            // A view that cannot be computed without its wish ends and leaves
+            // the others of this session open. A view of an embedded instance
+            // returns when the wish does.
             if matches!(walk, Err(Refusal::Refused))
-                && demand.projected_only
-                && counters
-                    .refused_wish
-                    .is_some_and(|id| demand.wishes.contains(&id))
+                && counters.refused_wish.is_some_and(|id| {
+                    demand.projected_only && demand.wishes.contains(&id)
+                        || supplied.get(&id).is_some_and(|value| {
+                            matches!(*value.value, commonfabric_core_exec::Value::Reason(_))
+                        })
+                })
             {
                 return Err(Box::new(roots::WishRefused));
             }
@@ -953,7 +949,6 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            let audience = views::LinkAudience::new(self.store.members());
             let mounts = if demand.project_children {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
@@ -1002,7 +997,6 @@ impl Read<'_> {
                     &display,
                     &result,
                     dictionary,
-                    audience,
                     &with_members,
                 )
                 .ok_or("Child projection unavailable")?;
@@ -1014,7 +1008,6 @@ impl Read<'_> {
             };
             self.release_links(
                 plan,
-                audience,
                 &mut result,
                 &mut demand.links,
                 &mut demand.targets_read,
@@ -1442,17 +1435,19 @@ impl ExecSpaceCore {
             read.labels,
             &current.relations,
         )?;
-        rows.extend(current.prediction_rows(
-            Release {
-                plan: &verified,
-                policy: &policy,
-                session: &peer.session,
-            },
-            root,
-            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
-            read.labels,
-            next_views,
-        )?);
+        rows.extend(with_release_reader(reader.clone(), || {
+            current.prediction_rows(
+                Release {
+                    plan: &verified,
+                    policy: &policy,
+                    session: &peer.session,
+                },
+                root,
+                &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
+                read.labels,
+                next_views,
+            )
+        })?);
         let mut remaining = baseline
             .rows
             .iter()
