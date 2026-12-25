@@ -658,7 +658,9 @@ impl Demand {
         })
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
-        let read = remote.iter().flat_map(|id| plan.views[id].inputs.clone());
+        let read = remote
+            .iter()
+            .flat_map(|id| plan.views[id].inputs.iter().cloned());
         let values = dependencies(plan, read.clone())
             .into_iter()
             .filter_map(|input| match input {
