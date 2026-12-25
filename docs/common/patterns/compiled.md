@@ -123,11 +123,11 @@ export default pattern((s: PatternState<State>) => {
 
 - The parameter has the fields that a handler bound directly to this event can
   read, and needs no type. An `input`, a `textarea` and a `select` send
-  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
-  text components send `e.value` when their text changes or is submitted.
-  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
-  `e.files` with `oncf-files`. The compiler lists the fields if you name another
-  one.
+  `e.value` with `onInput` and `onChange`, and a checkbox and a radio button send
+  `e.checked`. The text components send `e.value` when their text changes or is
+  submitted. `cf-message-input` sends `e.message` with `oncf-send`, and
+  `cf-file` sends `e.files` with `oncf-files`. The compiler lists the fields if
+  you name another one.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
 - An event that sends nothing, such as the submission of a form, takes an arrow

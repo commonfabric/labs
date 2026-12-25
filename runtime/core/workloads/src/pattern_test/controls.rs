@@ -756,29 +756,47 @@ impl Runner<'_> {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
-        // A pointer also goes down and up on a native element, at its place.
-        let pointed: Vec<_> = match action {
-            Activation::Press(Some([x, y])) if !tag.contains('-') && !reviewed => {
-                ["pointerdown", "pointerup", "click"]
-                    .into_iter()
-                    .filter_map(|event| events.get(&Text::from(event)))
-                    .map(|binding| PressEvent {
-                        binding,
-                        data: [
-                            ("fractionX".to_string(), json!(x)),
-                            ("fractionY".to_string(), json!(y)),
-                        ]
-                        .into(),
-                        kept: None,
-                    })
-                    .collect()
+        // A pointer also goes down and up on a native element, at its place. The
+        // element's own click has that place too, and the click then toggles a
+        // collapsible. A reviewed click follows on its own path.
+        let mut presses = presses.clone();
+        let mut then_review = false;
+        if let Activation::Press(Some([x, y])) = action
+            && !tag.contains('-')
+        {
+            let place = Map::from([
+                ("fractionX".to_string(), json!(x)),
+                ("fractionY".to_string(), json!(y)),
+            ]);
+            let own = |event: &str| {
+                let binding = events.get(&Text::from(event))?;
+                let data = place.clone();
+                Some(PressEvent {
+                    binding,
+                    data,
+                    kept: None,
+                })
+            };
+            let mut pointed: Vec<_> = ["pointerdown", "pointerup"]
+                .into_iter()
+                .filter_map(own)
+                .collect();
+            if let Some(clicks) = presses {
+                pointed.extend(clicks.into_iter().map(|mut press| {
+                    if events.values().any(|e| std::ptr::eq(e, press.binding)) {
+                        press.data.clone_from(&place);
+                    }
+                    press
+                }));
+                presses = Some(pointed);
+            } else {
+                then_review = reviewed;
+                if !reviewed {
+                    pointed.extend(own("click"));
+                }
+                presses = (!pointed.is_empty()).then_some(pointed);
             }
-            _ => vec![],
-        };
-        let presses = match presses {
-            None if !pointed.is_empty() => Some(&pointed),
-            presses => presses.as_ref(),
-        };
+        }
         if let (Activation::Press(_), Some(presses), None) = (action, presses, review) {
             // Each event the press sends is its own gesture, as in the
             // browser. They read the row as the press found it, and the
@@ -838,10 +856,12 @@ impl Runner<'_> {
                 let committed = matches!(disposition, Disposition::Committed { .. });
                 outcome = Some(disposition);
                 if !committed {
-                    break;
+                    return Ok(outcome);
                 }
             }
-            return Ok(outcome);
+            if !then_review {
+                return Ok(outcome);
+            }
         }
         let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
         let draft = if send {
