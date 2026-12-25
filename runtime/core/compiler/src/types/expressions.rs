@@ -1193,7 +1193,10 @@ impl<'a> Checker<'a, '_> {
             if let Some(w) = target {
                 self.require(&t, w, el.span())?
             }
-            types.push(t.wide());
+            types.push(match t {
+                T::Optional(item) => item.wide().optional(),
+                t => t.wide(),
+            });
         }
         if let Some(T::Tuple(ts)) = expected {
             if ts.len() != types.len() {

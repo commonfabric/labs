@@ -264,7 +264,7 @@ const typeErrors = new Set([
 const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
-    message: "String is not assignable to Optional",
+    message: "String is not assignable to Enum",
     line: 58,
     column: 16,
   }],

@@ -357,6 +357,16 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    /// The type of a variable that starts with this value and that no type is
+    /// declared for. It admits every text where the value is one of several.
+    fn broad(&self) -> Self {
+        match self {
+            Self::Optional(value) => value.broad().optional(),
+            Self::Nullable(value) => Self::Nullable(value.broad().into()),
+            value if value.string_enum() => Self::String,
+            value => value.wide(),
+        }
+    }
     pub(crate) fn text_change() -> Self {
         Self::record([
             ("from", T::Number),
@@ -1241,7 +1251,12 @@ impl<'a> Checker<'a, '_> {
         if self.assignable(a, b)? {
             Ok(())
         } else {
-            let mut message = format!("{} is not assignable to {}", a.plan(), b.plan());
+            // Both can be absent, or only `b`, so that is not the reason.
+            let (value, target) = match b {
+                T::Optional(target) => (a.without_absence(), (**target).clone()),
+                _ => (a.clone(), b.clone()),
+            };
+            let mut message = format!("{} is not assignable to {}", value.plan(), target.plan());
             if let (T::Array(x, from), T::Array(y, to)) = (a, b)
                 && *to != Mode::Readonly
                 && self.assignable(x, y)?
@@ -1421,15 +1436,6 @@ impl<'a> Checker<'a, '_> {
     /// leave out optional fields of the other, or of the record that `expected`
     /// declares.
     fn one_of(&mut self, a: Ty, b: Ty, expected: Option<&Ty>, s: Span) -> Result<Ty> {
-        for (all, some) in [(&a, &b), (&b, &a)] {
-            if let (T::Record(fields), T::Record(fewer)) = (all, some)
-                && fields.len() > fewer.len()
-                && self.assignable(some, all)?
-                && self.assignable(all, some)?
-            {
-                return Ok(all.clone());
-            }
-        }
         let joined = self.join(a.clone(), b.clone(), s);
         let Some(declared) = expected else {
             return joined;
@@ -1459,6 +1465,22 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn join(&mut self, a: Ty, b: Ty, s: Span) -> Result<Ty> {
+        // The record with more fields keeps what the other can leave out.
+        let (x, y) = (a.present(), b.present());
+        for (all, some) in [(&x, &y), (&y, &x)] {
+            if let (T::Record(fields), T::Record(fewer)) = (all, some)
+                && fields.len() > fewer.len()
+                && self.assignable(some, all)?
+                && self.assignable(all, some)?
+            {
+                let ty = match a.admits_null() || b.admits_null() {
+                    true => T::Nullable(all.clone().into()),
+                    false => all.clone(),
+                };
+                let absent = a != a.without_absence() || b != b.without_absence();
+                return Ok(if absent { ty.optional() } else { ty });
+            }
+        }
         if self.assignable(&a, &b)? {
             return Ok(b);
         }

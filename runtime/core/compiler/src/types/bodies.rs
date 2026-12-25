@@ -328,7 +328,7 @@ impl<'a> Checker<'a, '_> {
                 }
                 ty
             } else if let (None, Some(e)) = (context.get(i), &param.initializer) {
-                self.expr(e, None)?.wide()
+                self.expr(e, None)?.broad()
             } else {
                 context
                     .get(i)
@@ -343,6 +343,10 @@ impl<'a> Checker<'a, '_> {
             if let Some(e) = &param.initializer {
                 let inner = t.without_absence();
                 self.checked(e, &inner)?;
+                if param.type_annotation.is_some() {
+                    let place = (self.file.clone(), param.pattern.span().start);
+                    self.facts.bindings.insert(place, inner.clone());
+                }
                 self.bind(&param.pattern, inner)?;
                 t = t.optional();
             } else {

@@ -66,6 +66,31 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
              s.text = note(i > 1 ? { size: i } : { note: t, size: 1 }) + note(i > 1 ? plain : noted);",
         ),
         (
+            "type Row = { size: number; note?: string }; \
+             const note = (row: Row) => row.note ?? \"\"; \
+             const pick = (row?: Row) => { const plain = { size: 1 }; return note(row ?? plain); }; \
+             const or = (row?: Row) => { const plain = { size: 1 }; return row || plain; }; \
+             const early = (row: Row, now: boolean) => { const plain = { size: 1 }; if (now) return row; return plain; };",
+            "const row: Row = { size: 2, note: t }; const plain = { size: 3 }; const list = [plain, row]; \
+             s.text = pick(row) + note(or(row)) + note(early(row, i > 1)) + list.map(note).join() + note(i > 1 ? row : plain);",
+        ),
+        (
+            "type Row = { size: number; note?: string }; \
+             const note = (row: Row) => row.note ?? \"\"; \
+             const size = (row: { size: number }) => note(row); \
+             const either = (row: { size: number } | null) => row ? note(row) : \"-\";",
+            "const row = { size: 2, note: t, color: \"red\" }; s.text = size(row) + either(row) + either(null);",
+        ),
+        (
+            "const name = (n: number, t = n > 2 ? \"big\" : \"small\") => t;",
+            "s.text = name(i) + name(i, t);",
+        ),
+        (
+            "type Row = { size: number; note?: string };",
+            "s.text = [undefined, { size: 1, note: t }].map((row: Row = { size: 0 }) => row.note ?? \"\").join(); \
+             s.nums = [i > 1 ? 1 : undefined].map((x = 9) => x);",
+        ),
+        (
             "type Box = { nums: number[]; note?: string }; \
              const grow = (box: Box): number => { box.nums.push(4); return box.nums.length; };",
             "const own = [1]; const box = { nums: own }; s.size = grow(box); s.nums = own;",
@@ -73,6 +98,19 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
     ] {
         accepted(&source(declarations, body));
     }
+}
+
+/// The comparator of a view reads the defaults of the fields of both rows.
+#[test]
+fn a_view_sorts_rows_by_a_field_with_a_default() {
+    accepted(&request(
+        r#"import { pattern, UI, type PatternState, type Default } from '@commonfabric/pattern-language';
+type Item = { name: string; size?: number };
+type State = { items: Default<Item[], []> };
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <ul>{s.items.toSorted(({ size: a = 5 }, { size: b = 5 }) => a - b).map((item) => <li>{item.name}</li>)}</ul>,
+}));"#,
+    ));
 }
 
 /// A default runs in the calls that need it, so a change that it makes counts
@@ -153,6 +191,26 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "",
             "s.nums = [i, undefined].toSorted((a = 0, b = 0) => a - b).map((x) => x ?? 0);",
             "A comparator cannot give a default",
+        ),
+        (
+            "const name = (t: string, size = 10) => `${t}${size}`;",
+            "s.text = name(t, t);",
+            "String is not assignable to Number",
+        ),
+        (
+            "type Row = { size: number; note?: string };",
+            "const row: Row = { size: 1, note: t }; let plain = { size: 1 }; plain = row; s.size = plain.size;",
+            "also has the field `note`",
+        ),
+        (
+            "",
+            "const plain = { size: 1 }; const list = [plain, { size: 2, note: t }]; s.size = list.length;",
+            "also has the field `note`",
+        ),
+        (
+            "const notes = (rows: readonly { size: number; note?: string }[]) => rows.map((row) => row.note ?? \"\").join();",
+            "const list = [{ size: 1 }]; s.text = notes(list);",
+            "made without the field `note`",
         ),
     ] {
         let found = problem(declarations, body);

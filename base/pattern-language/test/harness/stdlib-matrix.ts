@@ -782,7 +782,7 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
       return [
         describe({ size: 1 }), describe(bare), describe(more), describe({ name: "a", size: 4 }),
         both(bare, null), both({ size: 1 }, bare, { size: 5 }), both(bare, { name: "b", size: 6 }, { name: "c", size: 7 }),
-        draw({ kind: "dot" }), draw({ kind: "line", from: bare }), draw({ kind: "line", from: { size: 8 }, to: more }),
+        draw({ kind: "dot" }), draw({ kind: "line", from: bare }), draw({ kind: "line", from: { size: 8 }, to: bare }),
         pair([undefined, { size: 9 }]), pair(["x", bare]),
         ...[bare, { size: 10 }].map(describe), ...[1, 2].map((size) => describe(size > 1 ? { size } : { name: "d", size })),
       ];
@@ -797,13 +797,50 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
       "none2b6c",
       "dot none",
       "none2open",
-      "none8none3",
+      "none8none2",
       "-none9",
       "xnone2",
       "none2",
       "none10",
       "d1",
       "none2",
+    ],
+  ),
+  "an optional field through a choice, a list and a second function": admitted(
+    `type Item = { size: number; name?: string };
+    const named = (item: Item) => item.name ?? "none";
+    const again = (item: { size: number }) => named(item);
+    const either = (item?: Item) => { const plain = { size: 0 }; return item ?? plain; };
+    const or = (item?: Item) => { const plain = { size: 0 }; return item || plain; };
+    const chosen = (item: Item, first: boolean) => { const plain = { size: 0 }; return first ? item : plain; };
+    function early(item: Item, first: boolean) { const plain = { size: 0 }; if (first) return item; return plain; }
+    export function probe() {
+      const item: Item = { size: 1, name: "a" }, plain = { size: 2 }, list = [plain, item, plain];
+      return [
+        named(either(item)), named(either()), named(or(item)), named(or()),
+        named(chosen(item, true)), named(chosen(item, false)), named(early(item, true)), named(early(item, false)),
+        list.map(named).join(), again(item), again({ size: 3 }), again(plain),
+        [undefined, item].map((one: Item = { size: 4 }) => named(one) + String(one.size)).join(),
+        [item, plain].map(({ name = "x", size }) => name + String(size)).join(),
+        [plain.size > 2 ? 1 : undefined, 5].map((n = 9) => n).join(),
+      ];
+    }`,
+    [
+      "a",
+      "none",
+      "a",
+      "none",
+      "a",
+      "none",
+      "a",
+      "none",
+      "none,a,none",
+      "a",
+      "none",
+      "none",
+      "none4,a1",
+      "a1,x2",
+      "9,5",
     ],
   ),
   "a call without a needed argument": rejected(

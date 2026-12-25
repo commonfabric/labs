@@ -5,6 +5,14 @@ use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use function::{Allocations, Projection, UNREACHABLE};
 use std::rc::Rc;
 
+/// Says why a record with the field `name` does not fit a type without it.
+fn extra_field(name: &str) -> String {
+    format!(
+        "This record also has the field `{name}`, which the type expected here does not have. \
+         Declare that type with `{name}?`, or write a record with only its fields."
+    )
+}
+
 impl<'a> Lower<'a, '_> {
     /// Records readiness only on the edge proved by the input's own guard.
     pub(super) fn narrow_wish(
@@ -404,7 +412,9 @@ impl<'a> Lower<'a, '_> {
 
     /// Copies the record `v` into the record or the tagged union `ty`. Such a
     /// value can lack optional fields of `ty`, and its fields can have narrower
-    /// types. Gives nothing if it lacks a field that `ty` needs.
+    /// types. Gives nothing if it lacks a field that `ty` needs, and refuses a
+    /// field that `ty` lacks. JavaScript keeps such a field, and later code can
+    /// read it.
     fn convert_record(
         &mut self,
         f: &mut Frame,
@@ -430,7 +440,12 @@ impl<'a> Lower<'a, '_> {
             (None, None) => return self.convert_tuple(f, v, ty, checked),
             _ => return Ok(None),
         };
-        self.graph.budget.charge(&f.file, 64 * wanted.len())?;
+        self.graph
+            .budget
+            .charge(&f.file, wanted.len() * (64 + held.len()))?;
+        if let Some(name) = held.iter().find(|name| !wanted.contains(name)) {
+            return Err(f.fail(&extra_field(name)));
+        }
         let given = checked.and_then(Ty::fields).cloned();
         let mut values = vec![];
         for (index, name) in (0..).zip(&wanted) {
@@ -540,9 +555,9 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// The type at which a parameter of type `declared` reads an argument of
-    /// type `given`. A record gets the optional fields that it lacks. A part that
-    /// has no conversion keeps its own type, since each call compiles the helper
-    /// for the types of its arguments.
+    /// type `given`. A record gets the optional fields that it lacks, and keeps
+    /// the fields that only it has. A part that has no conversion keeps its own
+    /// type, since each call compiles the helper for the types of its arguments.
     fn read_as(
         &mut self,
         file: &str,
@@ -570,10 +585,18 @@ impl<'a> Lower<'a, '_> {
             });
         }
         if let Some(payload) = self.nullable_payload(declared) {
+            if self.is_null(given) {
+                return Ok(declared);
+            }
             let checked = checked.map(Ty::present);
-            let converts = self.is_null(given)
-                || self.read_as(file, given, payload, checked.as_ref())? == payload;
-            return Ok(if converts { declared } else { given });
+            let read = self.read_as(file, given, payload, checked.as_ref())?;
+            return Ok(if read == payload {
+                declared
+            } else if read != given {
+                self.nullable(read)
+            } else {
+                given
+            });
         }
         if self.variants.contains_key(&declared) {
             let Some((_, case)) = self.tagged_case(declared, checked) else {
@@ -597,7 +620,7 @@ impl<'a> Lower<'a, '_> {
             }
             _ => return Ok(given),
         };
-        if self.built_in(given) || self.built_in(declared) {
+        if self.built_in(given) || self.built_in(declared) || self.has_fields(given, declared) {
             return Ok(given);
         }
         self.graph
@@ -641,9 +664,27 @@ impl<'a> Lower<'a, '_> {
             }
         }
         Ok(match names {
-            _ if same => declared,
-            Some((_, wanted)) => self.record_type(wanted, read),
-            None => given,
+            None => {
+                if same {
+                    declared
+                } else {
+                    given
+                }
+            }
+            Some((held, mut names)) => {
+                for (index, name) in (0..).zip(held) {
+                    if !names.contains(&name) {
+                        same = false;
+                        read.insert(names.len() as u32, fields[&index].clone());
+                        names.push(name);
+                    }
+                }
+                if same {
+                    declared
+                } else {
+                    self.record_type(names, read)
+                }
+            }
         })
     }
 
@@ -935,7 +976,14 @@ impl<'a> Lower<'a, '_> {
                     .get(&v.ty)
                     .and_then(|ns| ns.iter().position(|n| n == name))
                     .ok_or_else(|| {
-                        self.plan_error(&f.file, span, format!("unknown record field {name}"))
+                        self.plan_error(
+                            &f.file,
+                            span,
+                            format!(
+                                "This record was made without the field `{name}`. Declare its \
+                                 type where it is made, as in `const item: Item = {{ … }}`."
+                            ),
+                        )
                     })? as u32;
                 let mut trace = v.trace;
                 if self.member_records.contains(&v.ty)
@@ -1669,7 +1717,7 @@ impl<'a> Lower<'a, '_> {
                         if self.undefined(f, &p.value) {
                             continue;
                         }
-                        return Err(f.fail("unknown record field"));
+                        return Err(f.fail(&extra_field(&name)));
                     };
                     let field = index as u32;
                     let want = self.read_type(&fields[&field]);
@@ -1810,7 +1858,12 @@ impl<'a> Lower<'a, '_> {
             return Ok(result);
         }
         let v = self.expr(f, e)?;
-        if v.ty != ty && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. }) {
+        if v.ty != ty
+            && matches!(
+                self.plan.types[payload.0 as usize],
+                TypeDef::Enum { .. } | TypeDef::Record { .. }
+            )
+        {
             let checked = self.graph.checked(&f.file, e.span())?.clone();
             return self.convert_checked_value(f, v, ty, Some(&checked));
         }
@@ -2084,31 +2137,38 @@ impl<'a> Lower<'a, '_> {
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
         let null = self.admits_null(left.ty);
-        // Such a literal can leave out fields that the other record has.
+        // One of two records can leave out optional fields that the other has.
         let record = !truth
             && !and
+            && !self.is_row(&left)
+            && matches!(self.graph.checked(&f.file, span)?, Ty::Record(_));
+        let literal = record
             && matches!(
                 right.get_inner_expression(),
                 Expression::ObjectExpression(_)
-            )
-            && !self.is_row(&left)
-            && matches!(self.graph.checked(&f.file, span)?, Ty::Record(_));
+            );
         let other = if truth {
             self.condition(&mut evaluate, right)?
         } else if self.undefined(f, right) {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
-        } else if null && op == "??" || record {
+        } else if null && op == "??" || literal {
             let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
             self.expected(&mut evaluate, right, ty)?
         } else {
             self.expr(&mut evaluate, right)?
         };
         trace.extend(other.trace.clone());
+        let kept = match self.plan.types[left.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => left.ty,
+        };
+        let kept = self.nullable_payload(kept).unwrap_or(kept);
+        let record = literal || record && kept != other.ty && !self.is_row(&other);
         let absent = and
             && matches!(self.plan.types[left.ty.0 as usize], TypeDef::Optional { value }
             if self.always_true(value));
-        let ty = if (null && op != "||") || self.admits_null(other.ty) {
+        let ty = if (null && op != "||") || record || self.admits_null(other.ty) {
             self.scalar(&self.graph.checked(&f.file, span)?.clone())?
         } else if absent {
             self.optional(other.ty)
@@ -2155,7 +2215,14 @@ impl<'a> Lower<'a, '_> {
             };
             (Box::new(keep.arm(ty, Some(first.id))), first.allocations)
         };
-        let other = self.cast_value(&mut evaluate, other, ty, right.span())?;
+        let other = if record {
+            let place = right.get_inner_expression().span();
+            let checked = self.graph.checked(&f.file, place)?.clone();
+            self.convert_checked_value(&mut evaluate, other, ty, Some(&checked))
+                .map_err(|error| self.locate(&f.file, right.span(), error))?
+        } else {
+            self.cast_value(&mut evaluate, other, ty, right.span())?
+        };
         if !f.pure {
             f.branch.extend(evaluate.branch.iter().cloned());
         }

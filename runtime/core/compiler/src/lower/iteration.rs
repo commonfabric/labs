@@ -842,6 +842,18 @@ impl<'a> Lower<'a, '_> {
             if let Some(default) = &param.initializer
                 && let TypeDef::Optional { value: ty } = self.plan.types[value.ty.0 as usize]
             {
+                // The default can lack optional fields of the declared type.
+                let place = (f.file.clone(), param.pattern.span().start);
+                let ty = match self.graph.facts.bindings.get(&place) {
+                    Some(declared)
+                        if param.type_annotation.is_some()
+                            && matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. }) =>
+                    {
+                        let declared = declared.clone();
+                        self.scalar(&declared)?
+                    }
+                    _ => ty,
+                };
                 value = self.value_or(f, value, (ty, None), param.span, |this, inner| {
                     this.expected(inner, default, ty)
                 })?;
@@ -998,8 +1010,8 @@ impl<'a> Lower<'a, '_> {
         index: usize,
         arguments: &[Argument],
     ) -> bool {
-        // A later argument must not mutate the relation between evaluation
-        // of the snapshot and entry into the helper.
+        // A later argument or a default must not mutate the relation between
+        // the evaluation of the snapshot and the lookup.
         fn read(e: &Expression) -> bool {
             match e.get_inner_expression() {
                 Expression::Identifier(_)
@@ -1013,6 +1025,11 @@ impl<'a> Lower<'a, '_> {
         if !arguments[index + 1..]
             .iter()
             .all(|arg| arg.as_expression().is_some_and(read))
+            || !body
+                .params
+                .items
+                .iter()
+                .all(|param| param.initializer.as_deref().is_none_or(read))
         {
             return false;
         }

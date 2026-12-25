@@ -555,13 +555,18 @@ ends.
   TypeScript asks for an argument. A default value stands for `undefined` and
   not for `null`. It is computed at each call that leaves the argument out or
   passes `undefined`. It can use the parameters before it, and what it reads,
-  writes and calls belongs to the function. A record that is an argument, or
-  that stands after `??` or `||`, can leave out the optional fields of the
-  type that is read. A field that a handler takes from its event, or that a
+  writes and calls belongs to the function. A record can leave out the
+  optional fields of the type that is read, as an argument, as an item of a
+  list, as a result, and as one of the two values of `?:`, `??` or `||`. An
+  argument can also have fields that the type of its parameter lacks, and the
+  function keeps them. Elsewhere such a field is refused, because the value
+  would lose it. A field that a handler takes from its event, or that a
   callback takes from a row, can have a default value too, as in `({ title,
-  size = 1 }) => ...`. A default for the whole event or the whole row is
-  refused, and so is one for a state field, whose default stands in the state
-  type (LANG-19).
+  size = 1 }) => ...`. A default for the whole event is refused, because a
+  handler always gets one. A default for a whole row is refused in a view's
+  `filter` or `toSorted` over stored rows, for the same reason. A default for
+  a state field stands in the state type (LANG-19), so it is refused in the
+  parameter.
 - **LANG-36.** A handler that holds a row writes a field by assignment
   through the row: `mine.mark = mark`, or `state.count += 1` for a pattern's
   own count. Assigning to a binding that was destructured from a row would
