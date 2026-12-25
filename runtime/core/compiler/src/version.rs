@@ -51,8 +51,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A handler can `push` to a list that it takes from its state by name.",
     "A function can end with an assignment, and with a call that gives no value.",
-    "A page shows an instance that can be absent or `null`, and a list of texts.",
-    "Each arm of a condition in a page shows its own kind of value.",
+    "An event arrow passes values that the event sends by their own names. [refused]",
 ];
 
 /// The compiler's version. A higher one is a later compiler.

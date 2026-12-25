@@ -53,6 +53,8 @@ struct ControlEvents<'a> {
     pending: Vec<(Text, &'a Expression<'a>)>,
     disclosed: Option<Vec<ValueId>>,
     paired: bool,
+    /// The opening tag of the control.
+    tag: Span,
 }
 
 struct Projection {
@@ -63,6 +65,9 @@ struct Projection {
     affected: Map<InputId, Set<HoleId>>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
+    /// For each entry of `disclosures`, the error for a control that sends more.
+    undisclosed: Vec<Error>,
+
     forwarded_columns: Map<ValueId, (ValueId, FieldId)>,
     editors: PlanMap<HoleId, InputId>,
     private_texts: Vec<(HoleId, PrivateText)>,
@@ -94,6 +99,7 @@ impl Projection {
             affected: Map::new(),
             nodes: 0,
             disclosures: vec![],
+            undisclosed: vec![],
             forwarded_columns: Map::new(),
             editors: PlanMap::new(),
             private_texts: vec![],
@@ -161,8 +167,15 @@ impl<'a> Lower<'a, '_> {
         let receiver = FieldId(fields.len() as u32);
         let mut arguments = Map::new();
         if let Some(c) = call {
-            for (field, v) in self.event_values(f, interface, verb, ty, c)? {
-                arguments.insert(field, EventArgument::Column { field: p.column(v) });
+            for (field, value) in self.event_expressions(f, interface, verb, c)? {
+                let want = self.read_type(&fields[&field]);
+                let argument = match self.sent(f, value, &fields[&field])? {
+                    Some(sent) => sent,
+                    None => EventArgument::Column {
+                        field: p.column(self.expected(f, value, want)?),
+                    },
+                };
+                arguments.insert(field, argument);
             }
         } else {
             for (i, n) in self.event_names[&(interface, verb)].iter().enumerate() {
@@ -388,50 +401,27 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// Recognizes `event => send(event.detail)` on a message input. Only the
-    /// bound parameter may supply the payload, with the component's exact shape.
-    fn forwards_message(
+    /// The argument that holds a value which the event arrow takes from its event.
+    fn sent(
         &self,
         f: &Frame,
-        arrow: &ArrowFunctionExpression,
-        call: &CallExpression,
-    ) -> Result<bool> {
-        let [param] = arrow.params.items.as_slice() else {
-            return Ok(false);
+        value: &Expression,
+        field: &FieldType,
+    ) -> Result<Option<EventArgument>> {
+        let span = value.span();
+        let place = (f.file.clone(), span.start, span.end);
+        let Some(name) = self.graph.facts.event_values.get(&place) else {
+            return Ok(None);
         };
-        let [Argument::StaticMemberExpression(member)] = call.arguments.as_slice() else {
-            return Ok(false);
-        };
-        let Expression::Identifier(id) = &member.object else {
-            return Ok(false);
-        };
-        let Some(symbol) = param
-            .pattern
-            .get_binding_identifier()
-            .and_then(|i| i.symbol_id.get())
-        else {
-            return Ok(false);
-        };
-        if arrow.r#async
-            || arrow.params.rest.is_some()
-            || param.initializer.is_some()
-            || member.property.name != "detail"
-            || member.optional
-            || self
-                .graph
-                .symbol(&f.file, id)
-                .is_none_or(|key| key.1 != symbol)
-        {
-            return Ok(false);
+        let ty = &self.plan.types[field.ty.0 as usize];
+        if field.optional && matches!(ty, TypeDef::Array { .. } | TypeDef::Principal) {
+            return Err(f.fail(
+                "the handler's field for a file or a person has a value in every event, so write \
+                 it without `?`",
+            ));
         }
-        let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
-            return Ok(false);
-        };
-        Ok(event.fields().is_some_and(|fields| {
-            fields.len() == 1
-                && fields
-                    .get("message")
-                    .is_some_and(|field| field.ty == Ty::String)
+        Ok(Some(EventArgument::Payload {
+            name: name.as_str().into(),
         }))
     }
 
@@ -548,30 +538,25 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
         event: &Text,
     ) -> Result<EventBinding> {
-        let (handler, invocation) = if let Expression::ArrowFunctionExpression(a) =
-            e.get_inner_expression()
-        {
-            let Some(Expression::CallExpression(c)) = Body::arrow(a)
-                .returned()
-                .map(Expression::get_inner_expression)
-            else {
-                return Err(f.fail("call a bound handler in the event"));
-            };
-            if a.expression && event.index_key() == b"cf-send" && self.forwards_message(f, a, c)? {
-                (self.verb(f, &c.callee)?, None)
-            } else {
-                if !a.expression || !a.params.items.is_empty() {
-                    return Err(f.fail("use a parameterless event arrow"));
+        let (handler, invocation) =
+            if let Expression::ArrowFunctionExpression(a) = e.get_inner_expression() {
+                let Some(Expression::CallExpression(c)) = Body::arrow(a)
+                    .returned()
+                    .map(Expression::get_inner_expression)
+                else {
+                    return Err(f.fail("call a bound handler in the event"));
+                };
+                if !a.expression {
+                    return Err(f.fail("write one handler call in the event arrow"));
                 }
                 (self.verb(f, &c.callee)?, Some(c))
-            }
-        } else if let Expression::CallExpression(c) = e.get_inner_expression()
-            && matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_))
-        {
-            (self.verb(f, &c.callee)?, Some(c))
-        } else {
-            (self.verb(f, e)?, None)
-        };
+            } else if let Expression::CallExpression(c) = e.get_inner_expression()
+                && matches!(self.graph.operation(&f.file, c)?, Ty::Verb(_))
+            {
+                (self.verb(f, &c.callee)?, Some(c))
+            } else {
+                (self.verb(f, e)?, None)
+            };
         if handler.is_none() {
             let callee = invocation.map_or(e, |c| &c.callee);
             if let Some(Binding::Field(name)) = self.binding(f, callee)
@@ -626,13 +611,13 @@ impl<'a> Lower<'a, '_> {
                             as u32,
                     );
                     let want = self.read_type(&fields[&id]);
-                    let value = self.expected(f, &prop.value, want)?;
-                    arguments.insert(
-                        id,
-                        EventArgument::Column {
-                            field: p.column(value),
+                    let argument = match self.sent(f, &prop.value, &fields[&id])? {
+                        Some(sent) => sent,
+                        None => EventArgument::Column {
+                            field: p.column(self.expected(f, &prop.value, want)?),
                         },
-                    );
+                    };
+                    arguments.insert(id, argument);
                 }
                 self.unpredicted(f, e.span());
                 return Ok(EventBinding {
@@ -716,17 +701,21 @@ impl<'a> Lower<'a, '_> {
                     else {
                         return Err(f.fail("invalid event row"));
                     };
-                    let want = self.read_type(&fields[&id].clone());
-                    let value = self.expected(f, &prop.value, want)?;
-                    // LANG-122 admits literals independently of the disclosure set.
-                    // Keep them in the signed template, including inside a region.
-                    let argument = if self.reviewable(handler)
-                        && let Some(Operation::Constant { constant }) = f.definition(value.id)
-                    {
-                        EventArgument::Constant { value: *constant }
+                    let argument = if let Some(sent) = self.sent(f, &prop.value, &fields[&id])? {
+                        sent
                     } else {
-                        EventArgument::Column {
-                            field: p.column(value),
+                        let want = self.read_type(&fields[&id].clone());
+                        let value = self.expected(f, &prop.value, want)?;
+                        // LANG-122 admits literals independently of the disclosure set.
+                        // Keep them in the signed template, including inside a region.
+                        if self.reviewable(handler)
+                            && let Some(Operation::Constant { constant }) = f.definition(value.id)
+                        {
+                            EventArgument::Constant { value: *constant }
+                        } else {
+                            EventArgument::Column {
+                                field: p.column(value),
+                            }
                         }
                     };
                     if arguments.insert(id, argument).is_some() {
@@ -885,6 +874,12 @@ impl<'a> Lower<'a, '_> {
             std::mem::take(&mut p.private_texts)
                 .into_iter()
                 .map(|(hole, text)| (id, hole, text)),
+        );
+        let undisclosed = std::mem::take(&mut p.undisclosed).into_iter();
+        self.undisclosed.extend(
+            undisclosed
+                .zip(0..)
+                .map(|(error, node)| ((id, node), error)),
         );
         if !p.editors.is_empty() {
             self.plan
@@ -1767,6 +1762,7 @@ impl<'a> Lower<'a, '_> {
         p.editors.clone_from(&shared.editors);
         p.private_texts.clone_from(&shared.private_texts);
         p.disclosures.clone_from(&shared.disclosures);
+        p.undisclosed.clone_from(&shared.undisclosed);
         p.forwarded_columns.clone_from(&shared.forwarded_columns);
         let mut node = node.clone();
         let (TemplateNode::Element {
@@ -1816,6 +1812,14 @@ impl<'a> Lower<'a, '_> {
                 let node = p.disclosures.len() as u32;
                 p.disclosures
                     .push(choices.disclosed.clone().unwrap_or_default());
+                p.undisclosed.push(self.graph.error(
+                    &f.file,
+                    choices.tag,
+                    "LANG-122",
+                    "a reviewed control sends a value that it does not disclose. Show the value \
+                     in the same template and list it in `discloses`, or send what the person \
+                     entered",
+                ));
                 binding.target = EventBindingTarget::Reviewed {
                     handler,
                     node,
@@ -1837,6 +1841,7 @@ impl<'a> Lower<'a, '_> {
         choices: &mut ControlEvents<'a>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
+        choices.tag = open.span;
         let mut principal = None;
         let component = tag.starts_with("cf-");
         let vector = crate::types::jsx::drawing(tag);

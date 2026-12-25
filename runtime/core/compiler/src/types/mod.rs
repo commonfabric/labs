@@ -808,6 +808,9 @@ pub(crate) struct Facts<'a> {
     /// The type of each variable and parameter, by the position of its name.
     pub bindings: Map<(String, u32), Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    /// Arguments in an event arrow that hold a value of the event, by their
+    /// place, with the name under which the host sends the value.
+    pub event_values: Map<(String, u32, u32), String>,
     /// Calls and properties that `dates.ts` answers, by their place.
     pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
