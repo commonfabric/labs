@@ -23,7 +23,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 3 | Show a stored file on a page that knows its reader's profile | SHOW-38 | Showcase builder | `claude/showcase-stored-file` | ☐ | | | ☐ | ☐ | building; the fix is committed and its tests pass; the wider tests and the browser check are left |
 | 22 | An embedded view stays inside its own area | SHOW-39 | session of #10891 | | ☐ | | | ☐ | ☐ | open again: goes away when `{ref}` in JSX draws an instance in the same tree, which that session builds next. The confirmation of `25cb7e1188` was for a version that does not merge |
 | 4 | Shapes and colors in a drawing follow data |  | Showcase builder | `claude/showcase-drawing` | ✅ | #10995 | `1ce6a62552` | ✅ | ✅ | merged as `e12c58f59d` (head `a7ddd3ce00`, `main` taken in twice without a conflict); the Two Sleeves chart has 23% of the elements and is not slower |
-| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ✅ | #11167 | `e875f4cdd0` | ☐ | ☐ | handed over: checked in Chrome at `8fc755ffa5`; the new commit changes only two sentences of the guide, and its checks run |
+| 5 | Turn, move and scale |  | Showcase builder | `claude/showcase-transform` | ✅ | #11167 | `e875f4cdd0` | ✅ | ☐ | works in Chrome at `8fc755ffa5`; the new commit changes only two sentences of the guide. A message that a pattern can cover is item 50, because it can be covered without `transform` too. The crank with one drawing follows |
 | 6 | An event arrow can use what the event sends |  | Showcase builder | `claude/showcase-event-arrow` | ✅ | #11259 | `ffffd9a0c0` | ☐ | ☐ | handed over: checked in Chrome at `8ddcf6bec8`; the new commit refuses a whole selection in an arrow, and its checks run; merges after item 5 |
 | 7 | Where a press or a drop happened |  | Showcase builder | `claude/showcase-event-place` | ☐ | #11291 | | ☐ | ☐ | building: every point of the Confirm list passes in Chrome at `f2838fdbc5`; `main` merged since, CI runs again |
 | 33 | A drop says which row was dropped, and where |  | Showcase builder | `claude/showcase-drop-row` | ☐ | #11300 | | ☐ | ☐ | building: every point of the Confirm list passes in Chrome at `f2838fdbc5`, with Line 4 on one zone; `main` merged since, CI runs again |
@@ -43,16 +43,17 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 37 | A plan from an older compiler is compiled again |  | session "updates-server-recompile" | | ☐ | | | ☐ | ☐ | after #11237; the owner first counts which compiler changes save work |
 | 38 | The rows of a short list go to the page |  | session "incremental-views" | | ☐ | | | ☐ | ☐ | being examined; step 1 of the plan in #11304; the largest effect on presses; waits for the ruling of REPLICA-10 |
 | 39 | A verb that a parent passes in can be predicted |  |  | | ☐ | | | ☐ | ☐ | not started; part of step 2 of #11304 |
-| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 | | ☐ | ☐ | building: a draft, in CI; the server uses the plans that it has verified, and the worker computes the view once instead of twice |
+| 40 | The first view is drawn from the server's list of changes |  | Showcase confirmer | `claude/first-view-drawn-at-once` | ☐ | #11361 | | ☐ | ☐ | building: a draft; in the benchmark workflow three pages show their content after 82 to 92 ms instead of 131 to 168; two tests with labels and the check with older assets are left |
 | 41 | The first message is smaller |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started; compression waits for an answer in the specification |
 | 42 | Unchanged views and parts are not computed again |  |  | | ☐ | | | ☐ | ☐ | not started; largest effect on the server; count the parts first |
 | 43 | A finished view is checked once |  |  | | ☐ | | | ☐ | ☐ | not started; CFC code |
-| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | | ☐ | | | ☐ | ☐ | not started |
+| 44 | A first opening does not open spaces one after another |  | Showcase confirmer | `claude/open-spaces-together` | ☐ | #11366 | | ☐ | ☐ | building: a draft, in CI; a case with a space that needs another space of the same page is being repaired |
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after the current list |
 | 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
 | 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 | | ☐ | ☐ | building: a draft, in CI; the same code computes views on the server and in the browser |
+| 50 | A pattern cannot cover the message of its own refused press | | | | ☐ | | | ☐ | ☐ | not started; small, in `lib-shell` |
 
 Items 34 to 45 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
@@ -916,3 +917,22 @@ message says nothing that helps an author. Passing the fields one by one works.
 
 **Confirm.**
 - [ ] The test pattern compiles, and a press counts. Or the message shows the way that works.
+
+### 50. A pattern cannot cover the message of its own refused press
+
+Test pattern: [`cases/50-covered-message`](cases/50-covered-message).
+
+**Files:** `runtime/lib-shell/src/row/mount.ts` and the shell's styles.
+
+**Fault.** When a handler throws, the page shows its message in `main > p[role=alert]`, beside the view and in the same layer. An
+element of the pattern that is large and has a position lies over it. The person presses, and sees nothing. A press on the place of
+the message presses the pattern's button again. Seen in Chrome at `8fc755ffa5`. The message after a refused space act
+(`body > p`) is not covered.
+
+**Build.** The message is above the view, as the navigation is. It stays inside `main` for screen readers, or is
+announced as before. It takes no space in the pattern's layout.
+
+**Confirm.**
+- [ ] After a press on the large square, "Not today" can be read, and a press on the message does not press the square.
+- [ ] The same holds with `transform:scale(50)` in the square's style once item 5 has merged.
+- [ ] The message goes away as it does today.
