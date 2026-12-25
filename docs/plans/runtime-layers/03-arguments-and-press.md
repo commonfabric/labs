@@ -78,6 +78,9 @@ struct Provenance {
 }
 ```
 
+If the event was formed under an earlier plan, `upgraded_plan` moves each entry
+together with its argument.
+
 - `typed`: the limits, written by the sender, and the mark `cf:direct-event` of
   plan 4. A session that acts for somebody never sends `typed`. Its harness
   states the limits of the whole conversation for every value, also for one that
@@ -233,7 +236,8 @@ plan 5 lands first, `exec_core.rs` drops out.
    replaces (`previous_field_label`). For a disclosed field that still has the
    displayed value, use the released label there. Without that, a handler that
    posts a draft and clears it would be refused if the draft was filled from
-   another private field. The browser predicts with the same function. In
+   another private field. After change 5b of plan 2, only a draft of type `Text`
+   needs this. The browser predicts with the same function. In
    `cf test`, `.presses()` releases and `.sends()` does not.
    _Converted:_ the composers under `patterns/`,
    `patterns/examples/cfc-staged-publish` and
@@ -318,7 +322,7 @@ plan 5 lands first, `exec_core.rs` drops out.
 | A "Like" button exists only if a private value is true, and does not show the value | `trigger` keeps its limits, and so does what the press writes |
 | A hidden value chooses which text or which of two controls is shown | A press can reveal it if a disclosed value has the same limits: one bit for a choice of control, more if the text holds invisible characters. Open in the specification |
 | The same evidence is sent twice | The claim is consumed with the first commit. A retry of the same event returns its outcome |
-| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." |
+| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
 | A rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them. The same holds for an agent, unless its event has a statement (plan 8, change 9) |
 | The plan changes between display and press | `PlanChanged`. The audience comes from the plan that drew the control |
 | The control exists only while there is a draft | The condition has the limits of the draft, which is disclosed, so the press releases it too |
