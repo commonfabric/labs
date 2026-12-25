@@ -1,15 +1,16 @@
 [
     {
         "pulls": [
-            "11301"
+            11334
         ],
-        "commit": "b5a81ab714a0b1b9e81073d885a66481abfc79c8",
-        "main": "ca9613eeaa0d6a7ac025ed562ba8af95988549ad",
         "kinds": [
-            "previous deployment"
+            "clippy",
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2"
         ],
         "previous": [
-            "self"
+            "ca9613eeaa"
         ]
     }
 ]
