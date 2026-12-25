@@ -856,18 +856,18 @@ server's durable store (DATA-24).
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
-  `event` message carries their values. The message also carries each
-  session-scope list that the handler can read or that has a row which one of
-  these values names. It states every row of the list in order, with the fields
-  that the handler reads, and it states a list without rows too. On the server
-  these are inputs of the event, with the label of a value the acting principal
-  supplied, and the rows of a list exist for this run alone. The message has no
-  labels, so the client leaves out a whole list if not everybody may read each
-  part of it that the message would state. The server refuses an event as
-  `invalid` if its handler read a session-scope field or list that the message
-  does not carry, or if it would store a reference to a session-scope row. The
-  values are bounded in bytes. An event over the bound is refused as `budget`
-  with the bound `event-bytes` (CALL-29).
+  `event` message carries the values that they had before the handler ran. It
+  also carries each session-scope list that the handler can read or that has a
+  row which one of these values names. It states every row of the list in order,
+  with the fields that the handler reads, and it states a list without rows too.
+  On the server these are inputs of the event, with the label of a value the
+  acting principal supplied, and the rows of a list exist for this run alone.
+  The message has no labels, so the client leaves out a whole list if not
+  everybody may read each part of it that the message would state. The server
+  refuses an event as `invalid` if its handler read a session-scope field or
+  list that the message does not carry, or if it would store a reference to a
+  session-scope row. The values are bounded in bytes. An event over the bound is
+  refused as `budget` with the bound `event-bytes` (CALL-29).
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -2018,6 +2018,9 @@ run in a native application in place of a browser.
   first entry exceeds its budget, or when the JavaScript loaded before the
   first screen exceeds either ceiling. It warns when the WebAssembly build
   exceeds its limit in CLIENT-12, or their combined gzip size the total.
+  The check launches the page twice, each time in a new browser process and
+  profile. The time of the second launch has to meet the budget, and that of
+  the first is only reported.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
