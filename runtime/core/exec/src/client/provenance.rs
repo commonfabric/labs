@@ -163,7 +163,8 @@ impl Element<'_, '_> {
                     let value = attributes.get(&Text::from("value"));
                     self.tag = Some((tag.clone(), value.and_then(|value| value.hole())));
                 }
-                let outer = std::mem::replace(&mut self.inside, self.inside || found);
+                let outer = self.inside;
+                self.inside |= found;
                 for hole in attributes.values().filter_map(|value| value.hole()) {
                     self.hole(hole);
                 }
@@ -175,7 +176,8 @@ impl Element<'_, '_> {
             }
             TemplateNode::Guest { frame, events } => {
                 let found = self.events(events.len());
-                let outer = std::mem::replace(&mut self.inside, self.inside || found);
+                let outer = self.inside;
+                self.inside |= found;
                 for hole in frame.bindings.iter().filter_map(|binding| binding.hole) {
                     self.hole(hole);
                 }
