@@ -921,30 +921,26 @@ pub(super) fn declarations<'a>(
                     && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Collection)))
                     && graph.writes(module, site)
                 {
-                    let target = site
-                        .callee
-                        .as_member_expression()
-                        .and_then(|m| m.object().as_member_expression())
-                        .and_then(|m| m.static_property_info())
-                        .map(|(_, n)| n)
+                    let list = site.callee.as_member_expression();
+                    let target = list
+                        .and_then(|m| {
+                            sites::state_field(graph, module, callback.params, m.object())
+                        })
                         .ok_or_else(|| {
                             graph.error(
                                 module,
                                 site.span,
                                 "PLAN-12",
-                                "name the allocated relation directly",
+                                "Add the row to a list of the state, as in `s.items.push(...)`, or \
+                                 as in `items.push(...)` in a handler that starts with \
+                                 `({ title }, { items }) =>`. A constant such as \
+                                 `const items = s.items` holds the rows that the list had then",
                             )
                         })?;
+                    // Every `push` of the handler to this list adds to one sequence
+                    // of new rows.
                     let path = format!("{name}/row-create:{target}");
-                    if sites.values().any(|s| s == &path) {
-                        return Err(graph.error(
-                            module,
-                            site.span,
-                            "PLAN-12",
-                            "indistinguishable allocation sites, use separate declarations",
-                        ));
-                    }
-                    if fresh {
+                    if fresh && !decl.derived_sites.contains(&path) {
                         decl.derived_sites.push(path.clone());
                     }
                     counted.insert((key.0.clone(), key.1));

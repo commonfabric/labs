@@ -42,6 +42,47 @@ pub(super) fn parameter(params: &FormalParameters, index: usize) -> Option<Symbo
     id.symbol_id.get()
 }
 
+/// The field of the state that `list` names in a handler with these parameters:
+/// `items` for `s.items`, and for a variable that the second parameter or
+/// `const { items } = s` takes from the state.
+pub(super) fn state_field<'a>(
+    graph: &Graph<'a, '_>,
+    file: &str,
+    params: &FormalParameters,
+    list: &Expression,
+) -> Option<String> {
+    let list = list.get_inner_expression();
+    if let Some(member) = list.as_member_expression() {
+        return member.static_property_name().map(str::to_owned);
+    }
+    let Expression::Identifier(id) = list else {
+        return None;
+    };
+    let (_, variable) = graph.symbol(file, id)?;
+    let taken = |pattern: &BindingPattern| {
+        let BindingPattern::ObjectPattern(object) = pattern else {
+            return None;
+        };
+        let property = object.properties.iter().find(|property| {
+            let id = property.value.get_binding_identifier();
+            id.is_some_and(|id| id.symbol_id.get() == Some(variable))
+        });
+        Some(property?.key.static_name()?.into_owned())
+    };
+    let parameter = params.items.get(1).and_then(|p| taken(&p.pattern));
+    parameter.or_else(|| {
+        let AstKind::VariableDeclarator(constant) = graph.sources[file].decls.get(&variable)?
+        else {
+            return None;
+        };
+        let state = self::parameter(params, 1)?;
+        match constant.init.as_ref()?.get_inner_expression() {
+            Expression::Identifier(id) if graph.symbol(file, id)?.1 == state => taken(&constant.id),
+            _ => None,
+        }
+    })
+}
+
 /// Returns a property name for use in a path. A property name can hold any
 /// character, so the characters that a path uses itself get their code, such as
 /// `%2F`.

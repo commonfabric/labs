@@ -240,6 +240,50 @@ fn refused_with(request: &CompileRequest, message: &str, case: &str) {
 }
 
 #[test]
+fn a_handler_adds_rows_through_a_name_that_it_takes_from_the_state() {
+    let source = |state: &str, body: &str| {
+        request(&format!(
+            r#"
+import {{handler,pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ items: Default<{{ title: string }}[], []>; more: Default<{{ title: string }}[], []> }};
+const add = handler<{{ title: string }}, State>(({{ title }}, {state}) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ items: s.items.length, add: add(s) }}));"#
+        ))
+    };
+    // How many lists get rows. All rows of one list come from one site.
+    for (state, body, lists) in [
+        ("s", "s.items.push({ title })", 1),
+        ("s", "(s.items).push({ title })", 1),
+        ("{ items }", "items.push({ title })", 1),
+        ("{ items: list }", "list.push({ title })", 1),
+        ("s", "const { items } = s; items.push({ title })", 1),
+        (
+            "s",
+            "const { items: list } = s; list.push({ title }); s.items.push({ title })",
+            1,
+        ),
+        (
+            "{ items, more }",
+            "items.push({ title }); more.push({ title })",
+            2,
+        ),
+    ] {
+        let (_, plan) = accepted(&source(state, body));
+        let mut sites = std::collections::BTreeSet::new();
+        for function in &plan.functions {
+            function.body.operations(&mut |operation| {
+                if let Operation::RowCreate { site, .. } = operation {
+                    sites.insert(*site);
+                }
+            });
+        }
+        assert_eq!(sites.len(), lists, "{body}");
+    }
+    let snapshot = source("s", "const items = s.items; items.push({ title })");
+    refused_with(&snapshot, "as in `s.items.push(...)`", "a constant");
+}
+
+#[test]
 fn a_private_text_is_shown_only_by_the_control_that_edits_it() {
     let source = |fields: &str, body: &str, view: &str| {
         request(&format!(
@@ -1176,13 +1220,13 @@ fn collection_allocations_survive_local_renaming_and_report_scans() {
     let (b, q) = accepted(&r);
     assert_eq!(site(&p), site(&q));
     assert_eq!(a.plan_hash, b.plan_hash);
-    refused(
-        &request(&LIST.replace(
-            "s.items.push({title});",
-            "s.items.push({title});s.items.push({title});",
-        )),
-        "PLAN-12",
+    // Both rows come from one site.
+    let twice = LIST.replace(
+        "s.items.push({title});",
+        "s.items.push({title});s.items.push({title});",
     );
+    let (_, twice) = accepted(&request(&twice));
+    assert_eq!(site(&p), site(&twice));
 }
 
 #[test]
