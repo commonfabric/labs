@@ -1057,31 +1057,33 @@ mod visibility_tests {
     #[test]
     fn a_returned_session_value_names_its_rows_and_hides_no_other_row() {
         let (chosen, stored) = ([5; 32], [6; 32]);
-        // One value without a label or a reference table, for one event.
-        let mut result = 1u32.to_le_bytes().to_vec();
-        result.push(8);
-        // The instance and the plan.
-        result.extend([[2; 32], [3; 32]].concat());
-        for word in [1u32, 2, 4] {
-            result.extend(word.to_le_bytes());
+        // The result of a called instance names it before the plan.
+        for (tag, names) in [(4, &[[3; 32]][..]), (5, &[[2; 32], [3; 32]])] {
+            // One value without a label or a reference table, for one event.
+            let mut result = 1u32.to_le_bytes().to_vec();
+            result.push(8);
+            result.extend(names.concat());
+            for word in [1u32, 2, 4] {
+                result.extend(word.to_le_bytes());
+            }
+            result.extend([0, 1, 6]);
+            result.extend(chosen);
+            result.extend([0; 8]);
+            // A stored row without fields follows in the same delta.
+            let mut delta = 2u32.to_le_bytes().to_vec();
+            delta.push(tag);
+            delta.extend((result.len() as u32).to_le_bytes());
+            delta.extend(result);
+            delta.push(0);
+            delta.extend(7u32.to_le_bytes());
+            delta.extend(stored);
+            delta.extend([0; 18]);
+            let mut view = Visible::default();
+            let mut delivered = vec![];
+            view.apply(&delta, true, &mut delivered).unwrap();
+            assert_eq!(delivered, [chosen, stored]);
+            assert!(view.contains(stored));
         }
-        result.extend([0, 1, 6]);
-        result.extend(chosen);
-        result.extend([0; 8]);
-        // A stored row without fields follows in the same delta.
-        let mut delta = 2u32.to_le_bytes().to_vec();
-        delta.push(4);
-        delta.extend((result.len() as u32).to_le_bytes());
-        delta.extend(result);
-        delta.push(0);
-        delta.extend(7u32.to_le_bytes());
-        delta.extend(stored);
-        delta.extend([0; 18]);
-        let mut view = Visible::default();
-        let mut delivered = vec![];
-        view.apply(&delta, true, &mut delivered).unwrap();
-        assert_eq!(delivered, [chosen, stored]);
-        assert!(view.contains(stored));
     }
 
     #[test]

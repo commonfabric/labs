@@ -3839,25 +3839,25 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
 // with the outcome, so they do not wait with the title.
 #[test]
 fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
-    on_a_server_stack(Check::Press { rule: false });
+    on_a_server_stack(RENAMED, Check::Press { rule: false });
 }
 
 // An event with a call reads every input of the page. While one is in use, the
 // server answers `busy`, and the call has left nothing yet.
 #[test]
 fn a_call_that_was_busy_leaves_its_values_when_it_is_sent_again() {
-    on_a_server_stack(Check::Call);
+    on_a_server_stack(RENAMED, Check::Call);
 }
 
 /// Runs a check that applies events itself, which needs the stack of a server
 /// thread.
 #[cfg(test)]
-fn on_a_server_stack(check: Check) {
+fn on_a_server_stack(provider: &str, check: Check) {
     const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     let runtime = runtime.enable_all().thread_stack_size(STACK).build();
     let test = || {
-        let test = foreign_windows(RENAMED, check);
+        let test = foreign_windows(provider, check);
         runtime.unwrap().block_on(test).unwrap();
     };
     std::thread::scope(|scope| {
@@ -3877,8 +3877,8 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 /// The prompt is the title of an instance in another space. A new title asks
 /// again, also if that space is in use when the request is to be sent. A person
 /// who may not read the title gets no page and causes no request.
-#[tokio::test]
-async fn a_request_can_read_an_instance_of_another_space() -> HostResult<()> {
+#[test]
+fn a_request_can_read_an_instance_of_another_space() {
     let leaf = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Note">};
@@ -3893,16 +3893,14 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
             admitted: true,
             reads,
         };
-        foreign_windows(leaf, check).await?;
+        on_a_server_stack(leaf, check);
     }
-    Ok(())
 }
 
 /// The title keeps its label on the way into the page of another space. A
 /// service that may not have it gets no request, and the page reads why.
-#[tokio::test]
-async fn a_private_title_of_another_space_goes_only_to_a_service_that_may_have_it() -> HostResult<()>
-{
+#[test]
+fn a_private_title_of_another_space_goes_only_to_a_service_that_may_have_it() {
     let leaf = r#"
 import {pattern, type PatternState, type Default, type PerSpace, type Confidential, type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
@@ -3915,9 +3913,8 @@ export const Note=pattern((s:PatternState<State>)=>({title:s.name}));
             admitted,
             reads: true,
         };
-        foreign_windows(leaf, check).await?;
+        on_a_server_stack(leaf, check);
     }
-    Ok(())
 }
 
 #[tokio::test]
