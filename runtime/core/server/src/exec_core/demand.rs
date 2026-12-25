@@ -941,7 +941,8 @@ pub(crate) fn dependencies(
     visited
 }
 
-pub(super) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
+/// Adds every identifier in `value`: those of rows, and those of instances.
+pub(crate) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
     match value {
         Stored::Ref(id) => {
             ids.insert(*id);

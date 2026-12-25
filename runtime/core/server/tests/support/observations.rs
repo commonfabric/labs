@@ -1454,7 +1454,7 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
                 .values()
                 .find(|v| v.name.current.index_key() == name.as_bytes())
                 .unwrap();
-            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+            let seeks = commonfabric_core_exec::eval::indexed::handler_reads(
                 &plan,
                 &plan.handlers[&verb.handler],
             )

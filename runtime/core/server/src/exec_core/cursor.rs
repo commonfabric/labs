@@ -45,6 +45,11 @@ pub(crate) struct Named {
     /// The relations an event appends to. It creates rows in them and has no
     /// other effect on them, where a move counts as a removal.
     appends: BTreeSet<RelationId>,
+    /// The relations of which the request reads only rows that it has a
+    /// reference to: from a value of the plan's inputs, or from `arguments`.
+    references: BTreeSet<RelationId>,
+    /// The rows that the argument of an event refers to.
+    arguments: BTreeSet<[u8; 32]>,
     /// Whether the request evaluates a view. Any call in it reads its marker.
     evaluates: bool,
 }
@@ -60,6 +65,8 @@ impl Named {
             windows: Default::default(),
             search: None,
             appends: Default::default(),
+            references: Default::default(),
+            arguments: Default::default(),
             evaluates: false,
         }
     }
@@ -98,6 +105,8 @@ impl Named {
             seeks: Default::default(),
             search: None,
             appends: Default::default(),
+            references: Default::default(),
+            arguments: Default::default(),
             evaluates: self.evaluates,
         })
     }
@@ -531,6 +540,8 @@ pub(super) fn browser_view(
         posting_query,
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
+        references: BTreeSet::new(),
+        arguments: BTreeSet::new(),
         evaluates: true,
     };
     Some((named, browser))
@@ -548,13 +559,14 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
         .unwrap_or_default()
 }
 
-/// The relations an event of `handler` names: those of its effect summary,
-/// and those of the rows its argument and state inputs can reference. A
-/// handler that sends an event or creates an instance is not bounded.
+/// What an event of `handler` names: the relations that it scans or removes
+/// rows of, and those of which it reads rows by reference. `arguments` holds the
+/// rows that its argument refers to. A handler that sends an event or creates an
+/// instance is not bounded.
 pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,
-    arguments: PlanSet<RelationId>,
+    arguments: BTreeSet<[u8; 32]>,
 ) -> Option<Named> {
     let reviewed = plan.interface.reviewed_writers.contains(&handler);
     let handler = plan.handlers.get(&handler)?;
@@ -562,21 +574,9 @@ pub(crate) fn handler(
     if !effects.sends.is_empty() || !effects.creates_instances.is_empty() {
         return None;
     }
-    let mut relations = effects
-        .reads
-        .relations
-        .iter()
-        .chain(&effects.removes)
-        .copied()
-        .collect::<BTreeSet<_>>();
-    relations.extend(
-        effects
-            .reads
-            .fields
-            .iter()
-            .chain(&effects.writes)
-            .map(|field| field.relation),
-    );
+    let reads = commonfabric_core_exec::eval::indexed::handler_reads(plan, handler)?;
+    let mut relations: BTreeSet<_> = effects.removes.iter().copied().collect();
+    relations.extend(reads.scans);
     let mut parameters = vec![handler.argument_row_type];
     for input in handler.state.values() {
         // A collection the handler is given is not read by being given. A
@@ -590,8 +590,9 @@ pub(crate) fn handler(
             parameters.push(ty);
         }
     }
-    let mut mandatory = arguments.iter().copied().collect::<BTreeSet<_>>();
-    include_type_targets(plan, parameters, &mut mandatory)?;
+    let mut references = BTreeSet::new();
+    include_type_targets(plan, parameters, &mut references)?;
+    let mut mandatory = BTreeSet::new();
     let mut functions = vec![handler.function];
     for query in &effects.reads.queries {
         let query = plan.queries.get(query)?;
@@ -603,6 +604,9 @@ pub(crate) fn handler(
     // index. Keep the complete relation for every independent writer use.
     let mut windows = BTreeMap::new();
     if reviewed {
+        // The review adds references to the argument that the event does not
+        // hold, and it evaluates a view with the values of the session.
+        mandatory.append(&mut references);
         // A handler can be reached through several different template roots.
         // Only a single root proves which index window covers the review.
         if !plan.interface.presentations.is_empty() {
@@ -611,22 +615,35 @@ pub(crate) fn handler(
         let root = crate::http::root_view(plan)?;
         let display = view(plan, root, &[], None, &projected_windows(plan))?;
         windows = display.windows;
+        let used = used(effects);
         windows.retain(|r, w| {
             w.first.is_none()
                 && w.rows.is_some()
                 && !mandatory.contains(r)
                 && !relations.contains(r)
+                && !used.contains(r)
                 && !effects.creates.contains(r)
         });
         mandatory.extend(display.relations);
     }
-    let mut seeks = commonfabric_core_exec::eval::indexed::handler_seeks(plan, handler)?;
+    let mut seeks = reads.seeks;
+    let sought: BTreeSet<_> = seeks.iter().map(|(r, _)| *r).collect();
     seeks.retain(|(r, _)| {
         !mandatory.contains(r)
             && local_fields(plan, *r)
             && plan.relations[r].scope == Scope::PerSpace
             && commonfabric_core_exec::eval::indexed::plain_columns(plan, &plan.relations[r])
     });
+    for relation in sought.union(&used(effects)).copied() {
+        if seeks.iter().any(|(r, _)| *r == relation) {
+            continue;
+        }
+        if reviewed || sought.contains(&relation) {
+            mandatory.insert(relation);
+        } else {
+            references.insert(relation);
+        }
+    }
     relations.extend(mandatory);
     Some(Named {
         posting_query: None,
@@ -635,8 +652,19 @@ pub(crate) fn handler(
         relations,
         windows,
         search: None,
+        references,
+        arguments,
         evaluates: reviewed,
     })
+}
+
+/// The relations of which a handler with these effects reads or writes fields.
+fn used(effects: &EffectSummary) -> BTreeSet<RelationId> {
+    let fields = effects.reads.fields.iter().chain(&effects.writes);
+    let fields = fields.map(|field| field.relation);
+    fields
+        .chain(effects.reads.relations.iter().copied())
+        .collect()
 }
 
 /// The relations that a query reads, with the markers of the calls that it
@@ -679,6 +707,8 @@ fn scans(relations: BTreeSet<RelationId>) -> Named {
         windows: BTreeMap::new(),
         search: None,
         appends: BTreeSet::new(),
+        references: BTreeSet::new(),
+        arguments: BTreeSet::new(),
         evaluates: false,
     }
 }
@@ -775,6 +805,13 @@ pub(crate) struct Loaded {
     pub windows: BTreeMap<RelationId, SortedWindow>,
     pub search: Option<(QueryId, RelationId)>,
     pub appends: BTreeSet<RelationId>,
+    /// The relations of which the request needs the rows that `singletons` and
+    /// `arguments` refer to.
+    pub referenced: BTreeSet<RelationId>,
+    /// The relations that hold the plan's inputs.
+    pub singletons: BTreeSet<RelationId>,
+    /// The rows that the argument of an event refers to.
+    pub arguments: BTreeSet<[u8; 32]>,
 }
 
 impl Loaded {
@@ -785,10 +822,11 @@ impl Loaded {
 
 /// The relations to scan for a request that names `named`: those, the input
 /// singletons, the inputs of every demand rule's query, the sources of a relation
-/// that is not stored, and the relations their rows can reference. A
-/// relation the request reads as a window of an index is scanned only where
-/// one of those needs it too. Returns `None` where the plan does not bound
-/// them.
+/// that is not stored, and the relations their rows can reference. Of a
+/// relation that the request reads only by reference, the rows that the inputs and
+/// the argument refer to are enough. A relation the request reads as a window of an index is
+/// scanned only where one of those needs it too. Returns `None` where the plan
+/// does not bound them.
 pub(crate) fn loaded(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
@@ -802,6 +840,8 @@ pub(crate) fn loaded(
         mut windows,
         search,
         appends,
+        references,
+        arguments,
         evaluates,
     } = named;
     if let Some((_, r)) = search {
@@ -828,7 +868,22 @@ pub(crate) fn loaded(
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
     }
-    let scanned = scanned(plan, lock, relations, inputs.is_some(), evaluates)?;
+    // A row outside the groups that a view shows would add a group to it.
+    let whole = windows.values().filter(|w| w.first.is_some());
+    let whole = whole.map(|w| w.relation).collect();
+    let Scanned {
+        relations: scanned,
+        referenced,
+        singletons,
+    } = scanned(
+        plan,
+        lock,
+        relations,
+        references,
+        inputs.is_some(),
+        evaluates,
+        &whole,
+    )?;
     seeks.retain(|(r, _)| !scanned.contains(r));
     windows.retain(|r, _| !scanned.contains(r));
     Some(Loaded {
@@ -837,6 +892,9 @@ pub(crate) fn loaded(
         windows,
         appends: appends.difference(&scanned).copied().collect(),
         scanned,
+        referenced,
+        singletons,
+        arguments,
     })
 }
 
@@ -1092,20 +1150,32 @@ pub(crate) fn prefix(
     Some(vec![Some(value.clone())])
 }
 
-/// The relations a projection scans for a request that names `named`. A
-/// projection joins the responses of demand rules, so it needs what their
+struct Scanned {
+    relations: BTreeSet<RelationId>,
+    referenced: BTreeSet<RelationId>,
+    singletons: BTreeSet<RelationId>,
+}
+
+/// The relations a projection scans for a request that names `named`, and those
+/// of which it needs only the rows that an input or an argument refers to: the
+/// ones in `references`, and the ones that an input singleton can refer to. If
+/// one of `whole` is among them, it is scanned. A projection joins the responses of demand rules, so it needs what their
 /// queries read. The rule of a `once` or `agent` call has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
     mut named: BTreeSet<RelationId>,
+    references: BTreeSet<RelationId>,
     configured: bool,
     evaluates: bool,
-) -> Option<BTreeSet<RelationId>> {
+    whole: &BTreeSet<RelationId>,
+) -> Option<Scanned> {
+    let mut inputs = BTreeSet::new();
     if !configured || lock.is_some() {
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
-        named.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
+        inputs.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
     }
+    named.extend(&inputs);
     // Without a configured binding table, composition discovers providers
     // from stored handles. Their dependencies include the target space even
     // when the selected view reads a different relation.
@@ -1166,9 +1236,36 @@ fn scanned(
                 RelationSource::Interface { .. } => return None,
             }
         }
-        include_targets(plan, &mut named);
+        // A view gets the values of the session after the load, so they cannot
+        // say which rows they refer to. An event has them in its argument.
+        let session = |r: &RelationId| plan.relations[r].scope == Scope::PerSession;
+        let mut lists = named.clone();
+        lists.retain(|r| !inputs.contains(r) || evaluates && session(r));
+        include_targets(plan, &mut lists);
+        named.extend(lists);
+        let mut referenced = references.clone();
+        referenced.extend(inputs.iter().filter(|r| !session(r)));
+        include_targets(plan, &mut referenced);
+        referenced.retain(|r| !named.contains(r));
+        // The other relations take their rows from a query or a rule, answer for
+        // the rows that a reader may not see, or have fields that are added
+        // after the load.
+        let by_row = |r: &RelationId| {
+            let relation = &plan.relations[r];
+            matches!(relation.source, RelationSource::Stored)
+                && relation.scope != Scope::PerSession
+                && !relation.allow_skip
+                && local_fields(plan, *r)
+                && !plan.rules.contains_key(&RuleId(r.0))
+                && !whole.contains(r)
+        };
+        named.extend(referenced.iter().filter(|r| !by_row(r)));
         if named.len() == before {
-            return Some(named);
+            return Some(Scanned {
+                relations: named,
+                referenced,
+                singletons: inputs,
+            });
         }
     }
 }

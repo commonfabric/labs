@@ -1155,12 +1155,21 @@ impl Evaluator<'_> {
     }
 }
 
-/// Returns the handler's equality indexes, excluding any relation also
-/// reached by a scan or a move. Nested arms and called helpers count.
-pub fn handler_seeks(
+/// How a handler reaches the rows that it reads. It has a reference to every
+/// other row.
+pub struct HandlerReads {
+    /// The equality indexes that it reads, without those of `scans`.
+    pub seeks: BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>,
+    /// The relations that it scans, or moves rows of.
+    pub scans: BTreeSet<RelationId>,
+}
+
+/// Returns the equality indexes and the scans of the handler. Nested arms and
+/// called helpers count.
+pub fn handler_reads(
     plan: &ExecutablePlan,
     handler: &commonfabric_core_ir::plan::HandlerDef,
-) -> Option<BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>> {
+) -> Option<HandlerReads> {
     let mut seeks = BTreeSet::new();
     let mut mandatory = BTreeSet::new();
     let effects = &handler.effects;
@@ -1197,5 +1206,8 @@ pub fn handler_seeks(
         }
     }
     seeks.retain(|(r, _)| !mandatory.contains(r));
-    Some(seeks)
+    Some(HandlerReads {
+        seeks,
+        scans: mandatory,
+    })
 }

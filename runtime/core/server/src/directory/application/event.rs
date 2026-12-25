@@ -2571,8 +2571,8 @@ impl Execution<'_> {
             };
             argument.and_then(|argument| {
                 let ty = definition.argument_row_type;
-                let targets = client::event_relations(plan, ty, argument)?;
-                super::cursor::handler(plan, handler, targets)
+                let rows = client::event_rows(plan, ty, argument)?;
+                super::cursor::handler(plan, handler, rows)
             })
         };
         let mut projection = match direct {

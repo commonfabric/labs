@@ -1715,6 +1715,69 @@ impl Execution<'_> {
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }
+        if let Some(loaded) = &loaded
+            && !loaded.referenced.is_empty()
+        {
+            let key = |relation| RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            };
+            let visible = |relation, row: &commonfabric_core_store::image::Row| {
+                let shared = plan.relations[&relation].scope == Scope::PerSpace;
+                owns(relation, row.owner) && row.partition == if shared { 0 } else { partition }
+            };
+            let targets = |rows: &[ConfirmedRow]| {
+                let mut targets = std::collections::BTreeSet::new();
+                for value in rows.iter().flat_map(|row| row.row.fields.values()) {
+                    crate::exec_core::demand::collect(value, &mut targets);
+                }
+                targets
+            };
+            // A window or a search can have loaded some of these rows.
+            let mut known: std::collections::BTreeSet<_> = rows
+                .iter()
+                .filter(|row| loaded.referenced.contains(&row.relation))
+                .map(|row| row.row.id)
+                .collect();
+            let mut pending = loaded.arguments.clone();
+            for row in &rows {
+                if loaded.singletons.contains(&row.relation) {
+                    pending.append(&mut targets(std::slice::from_ref(row)));
+                }
+            }
+            // A release can introduce a relation that has no table yet.
+            let stored = reader.read(|s| Ok(s.relations())).ok()?;
+            // The rows that these rows reference are needed to decode them.
+            while !pending.is_empty() {
+                let mut found = Vec::new();
+                for id in pending {
+                    if !known.insert(id) {
+                        continue;
+                    }
+                    // An identifier can name an instance or a row of a scanned
+                    // relation. If the row is gone, the scan misses it as well.
+                    for &relation in &loaded.referenced {
+                        if !stored.contains(&key(relation)) {
+                            continue;
+                        }
+                        let row = match &historical {
+                            Some(render) => {
+                                let rows = render.state.rows.get(&key(relation));
+                                rows.and_then(|rows| rows.get(&id)).cloned()
+                            }
+                            None => reader.read(|s| s.get(key(relation), &id)).ok()?,
+                        };
+                        let row = row.map(commonfabric_core_store::image::Row::from);
+                        if let Some(row) = row.filter(|row| visible(relation, row)) {
+                            found.push(ConfirmedRow { relation, row });
+                            break;
+                        }
+                    }
+                }
+                pending = targets(&found);
+                rows.append(&mut found);
+            }
+        }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
             .ok()?;

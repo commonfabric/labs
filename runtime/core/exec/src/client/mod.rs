@@ -3200,6 +3200,27 @@ pub fn event_relations(
     Some(result)
 }
 
+/// The rows that the argument of an event refers to, if the argument has the
+/// declared type.
+pub fn event_rows(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    event: &Datum,
+) -> Option<std::collections::BTreeSet<[u8; 32]>> {
+    crate::eval::types::check(plan, ty, event).ok()?;
+    let mut rows = std::collections::BTreeSet::new();
+    let mut stack = vec![event];
+    while let Some(value) = stack.pop() {
+        if let Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. }) =
+            &*value.value
+        {
+            rows.insert(*row.id.as_bytes());
+        }
+        stack.extend(value.children());
+    }
+    Some(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
