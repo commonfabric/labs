@@ -475,6 +475,21 @@ HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```
 
+## Child runs
+
+A run starts a child with the loop's tool `delegate`. Allow it in `loop_tools`,
+and name the profiles of the children in `child_profiles`. To prepare a trip,
+one response can start a child that reads mail, one that looks for trains and
+one that reads the calendar. The three run at the same time if the tools of
+their profiles only read. A child that can change something runs alone, in its
+place among the calls.
+
+`child_runs_at_once` in the parent's profile says how many run at the same time,
+and four do where it is absent. The parent waits for all of them. A child that
+fails leaves the others running, and the parent is shown each return or failure.
+All of them count toward the parent's limits on cost and elapsed time, and
+canceling the parent cancels them.
+
 ## Browsing
 
 Allow `delegate` and name a browsing task in `child_profiles`. Give the task and
