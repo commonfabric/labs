@@ -1524,6 +1524,21 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// Presses the button of an open page. The browser queue writes the row, and
+/// the directory writes the one of a call from outside.
+async fn press_note(server: &Server, app: Space, lock: &PlanLock, nonce: u8) {
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    open_view(&mut tab, subscription(app.0, app.1, view)).await;
+    let mut press = event(app, nonce, SpaceVerbId::Leave, vec![0; 4], None);
+    press.handler = lock.handlers.active["entry#note"];
+    let reply = invoke_when_free(&mut tab, press).await;
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+}
+
 /// Writes the state beside an input whose value comes from somewhere else, in
 /// each way that stores a row, and expects the page to show `given` each time.
 async fn write_beside(
@@ -1541,12 +1556,12 @@ async fn write_beside(
 
     // The undo of the first event removes the row, and the undo of a later one
     // writes the row that was there before.
-    invoke_unit(&mut owner, app, "note", 100).await;
+    press_note(&server, app, lock, 100).await;
     shows(open(&server, 1, app, lock).await, &seen("nothing!"));
     result(&invoke_when_free(&mut owner, undo(101, 100)).await);
     shows(open(&server, 1, app, lock).await, &seen("nothing"));
     invoke_unit(&mut owner, app, "note", 102).await;
-    invoke_unit(&mut owner, app, "note", 103).await;
+    press_note(&server, app, lock, 103).await;
     shows(open(&server, 1, app, lock).await, &seen("nothing!!"));
     result(&invoke_when_free(&mut owner, undo(104, 103)).await);
     shows(open(&server, 1, app, lock).await, &seen("nothing!"));
@@ -1580,7 +1595,7 @@ const BESIDE: &str = r#"
 import {handler,pattern,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
 type State = {TITLE; seen:Default<string,"nothing">};
 const note = handler<{},Pick<State,"seen">>((_,s)=>{ s.seen = s.seen + "!"; });
-export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{`${s.title} ${s.seen}`}</p> }));
+export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <main><p>{`${s.title} ${s.seen}`}</p><button onClick={note(s)}>Note</button></main> }));
 "#;
 
 /// A wish stores nothing, so a handler can write the state beside it. The space
@@ -1608,6 +1623,42 @@ async fn a_handler_writes_state_beside_a_required_wish() {
     // Whatever these two answered, the space still takes events.
     let after = instance(&mut owner, target, &card, 112, &[("title", text("After"))]).await;
     shows(open(&server, 1, after, &card).await, "After");
+    server.stop().await;
+}
+
+/// The row that a handler wrote beside the wish has a label for it. That does
+/// not stand in the way of the default that a later save gives the field.
+#[tokio::test]
+async fn a_default_that_replaces_a_required_wish_is_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = space_for_root(&mut owner).await;
+    let card = pattern(&mut owner, target, CARD, 1).await;
+    let root = instance(&mut owner, target, &card, 2, &[("title", text("Root"))]).await;
+    designate(&mut owner, root).await;
+    let source = |title: &str| BESIDE.replace("TITLE", title);
+    let wish = source(r#"title:Wish<string,"space","title">"#);
+    let page = pattern(&mut owner, target, &wish, 3).await;
+    let app = instance(&mut owner, target, &page, 4, &[]).await;
+    let unwritten = instance(&mut owner, target, &page, 5, &[]).await;
+    invoke_unit(&mut owner, app, "note", 100).await;
+    shows(open(&server, 1, app, &page).await, "Root nothing!");
+
+    let plain = source(r#"title:Default<string,"untitled">"#);
+    let saved = upgrade(&mut owner, target, &plain, &page, 110, 1).await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    for (n, app, written) in [(0, app, "!"), (10, unwritten, "")] {
+        let seen = |more: &str| format!("untitled nothing{written}{more}");
+        shows(open(&server, 1, app, &lock).await, &seen(""));
+        press_note(&server, app, &lock, 120 + n).await;
+        shows(open(&server, 1, app, &lock).await, &seen("!"));
+        invoke_unit(&mut owner, app, "note", 121 + n).await;
+        shows(open(&server, 1, app, &lock).await, &seen("!!"));
+    }
     server.stop().await;
 }
 

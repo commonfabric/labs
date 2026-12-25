@@ -2257,9 +2257,30 @@ pub(crate) fn input_columns(
     Some(columns)
 }
 
+/// Labels each required field without a value that has its value `elsewhere`,
+/// and removes the label of the others. The store takes a row without a
+/// required value only if it has a label for it (STORE-23).
+pub(crate) fn label_absent(
+    def: &RelationDef,
+    row: &mut commonfabric_core_store::binding::Row,
+    elsewhere: impl Fn(FieldId) -> bool,
+) {
+    for (field, column) in &def.fields {
+        if column.ty.optional || row.fields.contains_key(&field.0) {
+            continue;
+        }
+        if elsewhere(*field) {
+            // That the row has no value tells no more than the row.
+            row.field_labels.insert(field.0, row.labels.existence);
+        } else {
+            row.field_labels.remove(&field.0);
+        }
+    }
+}
+
 /// The columns of the inputs that a wish supplies. [`input_columns`] leaves
 /// them out.
-fn wish_columns(
+pub(crate) fn wish_columns(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
 ) -> std::collections::BTreeSet<FieldUse> {
@@ -2328,18 +2349,22 @@ fn bind_columns(
             }
         }
         if let Some(existing) = rows.iter_mut().find(|r| r.relation == relation) {
-            // A labeled absence is a committed write too. Only a missing
-            // column takes its initial value and provenance from the seed.
+            // The labeled absence of an optional value is a committed write
+            // too. A required field has one if a wish or a link supplied its
+            // value when the row was written. That field and a missing column
+            // take their initial value and provenance from the seed.
             for (id, value) in seed.fields {
-                if !existing.row.field_labels.contains_key(&id)
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        existing.row.fields.entry(id)
+                let row = &mut existing.row;
+                if row.fields.contains_key(&id)
+                    || row.field_labels.contains_key(&id) && def.fields[&FieldId(id)].ty.optional
                 {
-                    slot.insert(value);
-                    if let Some(label) = seed.field_labels.get(&id) {
-                        existing.row.field_labels.insert(id, *label);
-                    }
+                    continue;
                 }
+                row.fields.insert(id, value);
+                match seed.field_labels.get(&id) {
+                    Some(label) => row.field_labels.insert(id, *label),
+                    None => row.field_labels.remove(&id),
+                };
             }
         } else {
             seed.partition = if def.scope == Scope::PerSpace {

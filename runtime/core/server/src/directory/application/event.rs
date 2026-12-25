@@ -4175,18 +4175,7 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
-            for (field, column) in &def.fields {
-                if column.ty.optional || stored.fields.contains_key(&field.0) {
-                    continue;
-                }
-                if elsewhere.contains(&field.0) {
-                    // That the row has no value tells no more than the row.
-                    let label = stored.labels.existence;
-                    stored.field_labels.insert(field.0, label);
-                } else {
-                    stored.field_labels.remove(&field.0);
-                }
-            }
+            super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
             let layout = match tables.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
