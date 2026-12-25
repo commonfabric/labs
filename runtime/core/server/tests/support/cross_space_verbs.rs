@@ -1281,19 +1281,16 @@ export const View = pattern((s:PatternState<State>)=>{
     chosen:s.chosen,kept:s.kept.length,seen:s.seen,
     [UI]:<div>
         {board!==undefined && <button onClick={()=>choose(s)({board})}>Choose</button>}
+        <button onClick={look(s)}>Look</button>
     </div>
     };
 });
 "#;
 
-/// SERVER-36. An event can store a reference to an instance in a space that the
-/// server cannot open. One that reads a value from there waits.
-#[tokio::test]
-async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
+/// A [`KEEPER`] with a reference to a board whose space the server cannot open,
+/// and the paths from and to which the database of that space was moved.
+async fn beside_a_closed_board() -> (Spaces, [std::path::PathBuf; 2]) {
     let mut spaces = Spaces::with(BOARD, KEEPER).await;
-    let (space, instance) = spaces.board;
-    let instance = Id::from_bytes(instance);
-    let handle = *ExternalInstance { space, instance }.handle().as_bytes();
     let file = spaces.file(spaces.board);
     let aside = file.with_extension("aside");
     let obstruct = |s: &Spaces| {
@@ -1303,8 +1300,25 @@ async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
         std::fs::create_dir(&file).unwrap();
     };
     spaces.restart(obstruct).await;
+    (spaces, [file, aside])
+}
 
-    let mut page = spaces.page(2).await;
+/// Sends an event once. The server makes the later events of a page wait after
+/// it answered one with `busy`.
+async fn sent(page: &mut Socket, event: &EventMessage) -> Outcome {
+    let mut frame = invoke(page, event.clone()).await;
+    let reply = frame.replies.pop();
+    reply.unwrap_or_else(|| frame.outcomes.remove(0)).kind
+}
+
+/// SERVER-36. An event can store a reference to an instance in a space that the
+/// server cannot open. One that reads a value from there waits.
+#[tokio::test]
+async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
+    let (mut spaces, [file, aside]) = beside_a_closed_board().await;
+    let (space, instance) = spaces.board;
+    let instance = Id::from_bytes(instance);
+    let handle = *ExternalInstance { space, instance }.handle().as_bytes();
     let keep = export(&spaces.view_shape, "keep").event.as_ref();
     let Some(Type::Record(fields)) = keep else {
         panic!("{keep:?}")
@@ -1317,25 +1331,20 @@ async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
         _ => (field.id, Argument::Text("Note".into())),
     });
     let entry = Argument::Record(entry.collect());
-    let look = spaces.exported("look", []);
-    let stores = [
-        (
-            "choose",
-            spaces.exported("choose", [Argument::Handle(handle)]),
-        ),
-        ("keep", spaces.exported("keep", [entry])),
-    ];
-    let first = invoke(&mut page, look.clone()).await;
-    let answer = &first.replies.first().unwrap_or(&first.outcomes[0]).kind;
-    assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
-    for (name, event) in stores {
+
+    let mut page = spaces.page(2).await;
+    let chosen = spaces.exported("choose", [Argument::Handle(handle)]);
+    let kept = spaces.exported("keep", [entry]);
+    for event in [chosen, kept] {
         // Sending the event again finds the first outcome.
         for _ in 0..2 {
-            let frame = invoke(&mut page, event.clone()).await;
-            let answer = &frame.replies.first().unwrap_or(&frame.outcomes[0]).kind;
-            assert_eq!(refused(answer), None, "{name}: {answer:?}");
+            let answer = sent(&mut page, &event).await;
+            assert_eq!(refused(&answer), None, "{answer:?}");
         }
     }
+    let look = spaces.exported("look", []);
+    let answer = sent(&mut page, &look).await;
+    assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
 
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(&aside, &file).unwrap();
@@ -1346,6 +1355,26 @@ async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
         let shown = read_rows(&mut spaces.tab, spaces.view, view).await;
         assert_value(&shown, Value::Number(count.to_bits()));
     }
+    spaces.stop().await;
+}
+
+/// SERVER-36. The event of a button that reads a value from a closed space waits
+/// as the call of a verb does.
+#[tokio::test]
+async fn a_button_that_reads_a_closed_space_waits_for_it() {
+    let (mut spaces, [file, aside]) = beside_a_closed_board().await;
+    let mut page = spaces.page(2).await;
+    let look = spaces.press("look");
+    let answer = sent(&mut page, &look).await;
+    assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    let looked = reply(&mut page, look).await;
+    assert_eq!(refused(&looked), None, "{looked:?}");
+    let view = export(&spaces.view_shape, "seen").id;
+    let shown = read_rows(&mut spaces.tab, spaces.view, view).await;
+    assert_value(&shown, Value::Number(1.0_f64.to_bits()));
     spaces.stop().await;
 }
 

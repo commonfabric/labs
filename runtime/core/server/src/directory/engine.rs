@@ -1053,13 +1053,16 @@ pub(super) fn invocation(
                     .any(|r| matches!(r.principal, RulePrincipal::Writer { .. })))
     });
     // The queue settles every event it runs. The directory writer can leave
-    // one unsettled while it lacks an instance on another server.
+    // one unsettled while it lacks an instance on another server, or in a space
+    // that is closed. It takes no event that depends on an earlier one.
     let references = !installed.plan.interface.requires.is_empty()
-        && live
-            .application
-            .directory
-            .upgrade()
-            .is_some_and(|directory| directory.remote.connected())
+        && event.dependencies.is_empty()
+        && (live.application.homes.closed.any() && live.names_elsewhere(&installed.plan)
+            || live
+                .application
+                .directory
+                .upgrade()
+                .is_some_and(|directory| directory.remote.connected()))
         && live.has_presentation(peer, 0, instance, &installed);
     // The queue commits only the events of writers.
     let admits_reader = peer.access(live).is_some_and(|role| role < Role::Writer)

@@ -31,6 +31,11 @@ impl ClosedSpaces {
     fn contains(&self, id: [u8; 32]) -> bool {
         self.0.read().expect("closed spaces").contains(&id)
     }
+
+    /// Whether this server has a space that it cannot open now.
+    pub fn any(&self) -> bool {
+        !self.0.read().expect("closed spaces").is_empty()
+    }
 }
 
 enum Offers {
