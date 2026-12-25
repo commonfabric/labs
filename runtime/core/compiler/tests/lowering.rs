@@ -15075,5 +15075,8 @@ mod instances;
 #[path = "lowering/loops.rs"]
 mod loops;
 
+#[path = "lowering/reference_inputs.rs"]
+mod reference_inputs;
+
 #[path = "lowering/statements.rs"]
 mod statements;

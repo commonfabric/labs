@@ -2020,12 +2020,15 @@ impl Schema<'_> {
                     )?;
                     let inputs = &self.interface(interface)?.inputs;
                     self.charge_scan(inputs.len())?;
-                    require(
-                        inputs.iter().all(|(id, input)| {
-                            input.ty.optional || bindings.contains_key(&InputId(id.0))
-                        }),
-                        InvalidBinding,
-                    )?;
+                    for (id, input) in inputs {
+                        // An input can state that it is optional in its type.
+                        require(
+                            input.ty.optional
+                                || matches!(self.ty(input.ty.ty)?, TypeDef::Optional { .. })
+                                || bindings.contains_key(&InputId(id.0)),
+                            InvalidBinding,
+                        )?;
+                    }
                 }
                 self.sub_bindings(sub, bindings, Some(row), bound)?
             }

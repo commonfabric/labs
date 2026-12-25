@@ -151,7 +151,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("expected a pattern reference path")),
             };
-            return self.reference_site(f, p, &path, value, args);
+            return self.reference_site(f, p, (&path, open.span), value, args);
         }
         self.application(f, p, open.span, args)
     }
@@ -423,7 +423,7 @@ impl<'a> Lower<'a, '_> {
                 .ok_or_else(|| f.fail("expected a slot input"))?;
             args.push((key.into_owned(), ArgumentValue::Expression(&prop.value)));
         }
-        let node = self.reference_site(f, p, &path, value, args)?;
+        let node = self.reference_site(f, p, (&path, c.span), value, args)?;
         let TemplateNode::Application { sub_plan, .. } = node else {
             unreachable!()
         };
@@ -439,11 +439,33 @@ impl<'a> Lower<'a, '_> {
         Ok(Some(node))
     }
 
+    /// The value of an attribute for an input of the type `ty`. A literal keeps
+    /// its own type.
+    fn attribute(&mut self, f: &mut Frame, arg: ArgumentValue<'a>, ty: TypeId) -> Result<Value> {
+        let text = match arg {
+            ArgumentValue::Expression(e) => return self.expected(f, e, ty),
+            ArgumentValue::True => {
+                return Ok(self.literal(f, TypeDef::Bool, Literal::Bool { value: true }));
+            }
+            ArgumentValue::String(s) => crate::frontend::jsx_attribute(s),
+        };
+        let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] else {
+            return Ok(self.literal(f, TypeDef::String, Literal::String { value: text }));
+        };
+        let tag = cases
+            .iter()
+            .find(|(_, n)| **n == text)
+            .map(|(&tag, _)| tag)
+            .ok_or_else(|| f.fail("unknown child enum literal"))?;
+        let constant = self.constant(ty, Literal::Enum { tag });
+        Ok(f.push(ty, Operation::Constant { constant }, Trace::new()))
+    }
+
     fn reference_site(
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
-        path: &str,
+        (path, span): (&str, Span),
         value: Value,
         args: Vec<(String, ArgumentValue<'a>)>,
     ) -> Result<TemplateNode> {
@@ -489,26 +511,30 @@ impl<'a> Lower<'a, '_> {
                             .ok_or_else(|| f.fail("expected a writable field"))?,
                     }
                 }
-                _ => {
-                    let v = match arg {
-                        ArgumentValue::Expression(e) => self.expected(f, e, ty)?,
-                        ArgumentValue::String(s) => self.literal(
-                            f,
-                            TypeDef::String,
-                            Literal::String {
-                                value: crate::frontend::jsx_attribute(s),
-                            },
-                        ),
-                        ArgumentValue::True => {
-                            self.literal(f, TypeDef::Bool, Literal::Bool { value: true })
-                        }
-                    };
-                    Capture::Column { field: p.column(v) }
+                arg => {
+                    let value = self.attribute(f, arg, ty)?;
+                    let value = self.cast_value(f, value, ty, span)?;
+                    Capture::Column {
+                        field: p.column(value),
+                    }
                 }
             };
             if bindings.insert(InputId(input.0), capture).is_some() {
                 return Err(f.fail("duplicate slot input"));
             }
+        }
+        // The contract does not say which inputs have a default.
+        let inputs = &self.plan.interface.requires[&interface].inputs;
+        let missing = inputs.iter().find(|(id, input)| {
+            let ty = &self.plan.types[input.ty.ty.0 as usize];
+            !matches!(ty, TypeDef::Optional { .. }) && !bindings.contains_key(&InputId(id.0))
+        });
+        if let Some((_, input)) = missing {
+            let name = String::from_utf8_lossy(input.name.current.index_key()).into_owned();
+            let message = format!(
+                "give the input `{name}` a value. A pattern reference has no default for an input."
+            );
+            return Err(self.graph.error(&f.file, span, "LANG-89", &message));
         }
         let mode = if p.item {
             SubPlanMode::PerRow {
@@ -675,24 +701,7 @@ impl<'a> Lower<'a, '_> {
                     }
                     v
                 }
-                ArgumentValue::Expression(e) => self.expected(f, e, ty)?,
-                ArgumentValue::True => {
-                    self.literal(f, TypeDef::Bool, Literal::Bool { value: true })
-                }
-                ArgumentValue::String(s) => {
-                    let text = crate::frontend::jsx_attribute(s);
-                    if let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] {
-                        let tag = cases
-                            .iter()
-                            .find(|(_, n)| **n == text)
-                            .map(|(&tag, _)| tag)
-                            .ok_or_else(|| f.fail("unknown child enum literal"))?;
-                        let constant = self.constant(ty, Literal::Enum { tag });
-                        f.push(ty, Operation::Constant { constant }, Trace::new())
-                    } else {
-                        self.literal(f, TypeDef::String, Literal::String { value: text })
-                    }
-                }
+                arg => self.attribute(f, arg, ty)?,
             };
             let value = self.cast_value(f, value, ty, span)?;
             self.pass(f, input, &value)?;
