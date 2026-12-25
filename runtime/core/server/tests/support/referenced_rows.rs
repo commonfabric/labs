@@ -115,9 +115,9 @@ type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:
 interface Item {title:string; at:number}
 interface State {items:Default<Item[],[]>; chosen:Confidential<Default<Item|null,null>,Reader>;
   told:Confidential<Default<string,"nothing">,Reader>}
-type Output = {fill:Verb<void>; choose:Verb<void>; clear:Verb<void>; tell:Verb<void>; count:number;
+type Output = {add:Verb<void>; choose:Verb<void>; clear:Verb<void>; tell:Verb<void>; count:number;
   told:Confidential<string,Reader>; [UI]:JSX.Element};
-const fill = handler<void,State>((_,s)=>{
+const add = handler<void,State>((_,s)=>{
   for (let n=0;n<400;n++) s.items.push({title:`item${n}`,at:n});
 });
 const choose = handler<void,State>((_,s)=>{
@@ -129,7 +129,7 @@ const tell = handler<void,State>((_,s)=>{
   s.told=s.chosen===null ? "no row" : `row ${s.chosen.title}`;
 });
 export const Page = pattern<State,Output>((s:PatternState<State>)=>({
-  fill:fill(s), choose:choose(s), clear:clear(s), tell:tell(s), count:s.items.length, told:s.told,
+  add:add(s), choose:choose(s), clear:clear(s), tell:tell(s), count:s.items.length, told:s.told,
   [UI]:<p>{s.told}</p>
 }));
 "#;
@@ -142,7 +142,7 @@ async fn a_private_reference_tells_nobody_else_whether_there_is_a_row() {
     let app = desk
         .install(&RESERVED.replace("READER", &did(&id(1))))
         .await;
-    press(&mut desk, app.address, "fill").await;
+    press(&mut desk, app.address, "add").await;
     joined(&mut desk).await;
     for (verb, told) in [
         ("choose", "row item7"),
@@ -164,7 +164,7 @@ const OWN: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
 interface Item {title:string; at:number}
 interface State {items:Default<Item[],[]>; selected:PerUser<Item|undefined>; said:PerUser<Default<string,"">>}
-const fill = handler<void,State>((_,s)=>{
+const add = handler<void,State>((_,s)=>{
   for (let n=0;n<400;n++) s.items.push({title:`item${n}`,at:n});
 });
 const first = handler<void,State>((_,s)=>{ s.selected=s.items.find(i=>i.at===7); });
@@ -173,7 +173,7 @@ const tell = handler<void,State>((_,s)=>{
   s.said=s.selected===undefined ? "no row" : `row ${s.selected.title}`;
 });
 export const Page = pattern((s:PatternState<State>)=>({
-  fill:fill(s), first:first(s), last:last(s), tell:tell(s), count:s.items.length, said:s.said,
+  add:add(s), first:first(s), last:last(s), tell:tell(s), count:s.items.length, said:s.said,
   [UI]:<p>{s.said}</p>
 }));
 "#;
@@ -183,7 +183,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 async fn two_people_refer_to_different_rows_of_one_list() {
     let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
     let app = desk.install(OWN).await;
-    press(&mut desk, app.address, "fill").await;
+    press(&mut desk, app.address, "add").await;
     press(&mut desk, app.address, "first").await;
     desk = desk.restart().await;
     joined(&mut desk).await;

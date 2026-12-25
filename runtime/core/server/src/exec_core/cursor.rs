@@ -31,7 +31,7 @@ use commonfabric_core_store::{
 
 use crate::{
     directory::Peer,
-    exec_core::demand::{collections, include_targets, include_type_targets},
+    exec_core::demand::{collections, dependencies, include_targets, include_type_targets},
 };
 
 /// The relations a request names and the indexes that can supply them.
@@ -218,6 +218,66 @@ fn sources<'a>(
         }
     }
     Some(collections(plan, seen.into_iter().cloned()))
+}
+
+/// Of the relations that `sources` finds for `inputs`, those of which only rows
+/// are read that an input of the plan refers to, or that such a row refers to.
+fn followed(plan: &ExecutablePlan, inputs: &[&ViewInput]) -> BTreeSet<RelationId> {
+    let row = |ty: TypeId| {
+        let mut ty = ty;
+        while let Some(TypeDef::Optional { value } | TypeDef::Available { value }) =
+            plan.types.get(ty.0 as usize)
+        {
+            ty = *value;
+        }
+        matches!(
+            plan.types.get(ty.0 as usize),
+            Some(TypeDef::Reference {
+                kind: RefKind::RowRef { .. },
+            })
+        )
+    };
+    let inputs = dependencies(plan, inputs.iter().copied().cloned());
+    let mut followed = BTreeSet::new();
+    let mut listed = BTreeSet::new();
+    let mut fields = vec![];
+    for input in &inputs {
+        match input {
+            ViewInput::BindingRelation { input, relation }
+                if plan.inputs.get(input).is_some_and(|i| row(i.ty)) =>
+            {
+                followed.insert(*relation);
+            }
+            ViewInput::ThroughField { field, target } => fields.push((field, *target)),
+            input => listed.extend(collections(plan, [input.clone()])),
+        }
+    }
+    fields.retain(|(field, target)| {
+        let relation = plan.relations.get(&field.relation);
+        let field_type = relation.and_then(|r| r.fields.get(&field.field));
+        let of_row = field_type.is_some_and(|f| row(f.ty.ty));
+        if !of_row {
+            listed.extend([field.relation, *target]);
+        }
+        of_row
+    });
+    // A row can be reached by several steps, in any order of the fields.
+    for _ in 0..fields.len() {
+        for (field, target) in &fields {
+            if followed.contains(&field.relation) {
+                followed.insert(*target);
+            }
+        }
+    }
+    for _ in 0..fields.len() {
+        for (field, target) in &fields {
+            if listed.contains(&field.relation) || !followed.contains(&field.relation) {
+                listed.extend([field.relation, *target]);
+            }
+        }
+    }
+    followed.retain(|r| !listed.contains(r));
+    followed
 }
 
 /// Direct reads bind both principal and session key to the viewer. The
@@ -481,6 +541,7 @@ pub(super) fn browser_view(
 ) -> Option<(Named, BrowserInputs)> {
     let mut browser = BrowserInputs::default();
     let (views, mut relations) = inspect(plan, root, true, &mut browser)?;
+    let mut references = BTreeSet::new();
     let mut shared = BTreeSet::new();
     let mut windows = BTreeMap::new();
     let mut search = None;
@@ -499,9 +560,12 @@ pub(super) fn browser_view(
         // An item template can bind the response without naming its stored
         // relation. Keep that row available to the same join as a full load.
         relations.extend(super::window::response_relations(plan, id));
-        let inputs = view.inputs.iter().chain(&query.inputs);
+        let inputs: Vec<_> = view.inputs.iter().chain(&query.inputs).collect();
+        let followed = followed(plan, &inputs);
         for relation in sources(plan, inputs)? {
-            if !relations.insert(relation) {
+            if followed.contains(&relation) {
+                references.insert(relation);
+            } else if !relations.insert(relation) {
                 shared.insert(relation);
             }
         }
@@ -543,7 +607,7 @@ pub(super) fn browser_view(
         posting_query,
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
-        references: BTreeSet::new(),
+        references,
         arguments: BTreeSet::new(),
         evaluates: true,
     };
