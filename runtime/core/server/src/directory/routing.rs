@@ -446,11 +446,17 @@ impl Peer {
             .clone()
             .try_acquire_many_owned(bytes.len() as u32)
         else {
-            self.closed.cancel();
+            {
+                eprintln!("CLOSE {}:{}", file!(), line!());
+                self.closed.cancel();
+            }
             return;
         };
         if self.output.try_send((at, (bytes, permit))).is_err() {
-            self.closed.cancel();
+            {
+                eprintln!("CLOSE {}:{}", file!(), line!());
+                self.closed.cancel();
+            }
         }
     }
 
@@ -780,7 +786,10 @@ impl Drop for Subscriber {
         if !self.demands.is_empty()
             && let Some(peer) = self.peer.upgrade()
         {
-            peer.closed.cancel();
+            {
+                eprintln!("CLOSE {}:{}", file!(), line!());
+                peer.closed.cancel();
+            }
         }
     }
 }
@@ -5139,7 +5148,10 @@ impl Shared {
                         Err(error) => {
                             for subscriber in live.subscribers.values() {
                                 if let Some(peer) = subscriber.peer.upgrade() {
-                                    peer.closed.cancel();
+                                    {
+                                        eprintln!("CLOSE {}:{}", file!(), line!());
+                                        peer.closed.cancel();
+                                    }
                                 }
                             }
                             slot.fence(&*error);
@@ -5760,7 +5772,10 @@ impl Live {
                 }
                 let ended = departed.remove(&caller.id).unwrap_or_default();
                 if let Err(error) = self.send_batch(caller, batch, &ended, &[], None, &release) {
-                    caller.closed.cancel();
+                    {
+                        eprintln!("CLOSE {}:{}", file!(), line!());
+                        caller.closed.cancel();
+                    }
                     author_result = Err(error);
                 }
             }
@@ -5953,7 +5968,10 @@ impl Live {
                 if super::application::combine_deliveries(&mut batch, delivery, rows, &mut policies)
                     .is_none()
                 {
-                    peer.closed.cancel();
+                    {
+                        eprintln!("CLOSE {}:{}", file!(), line!());
+                        peer.closed.cancel();
+                    }
                     return false;
                 }
                 if batch.replies.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
@@ -5966,9 +5984,13 @@ impl Live {
                 }
                 if self
                     .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &release)
+                    .inspect_err(|e| eprintln!("BATCH {e}"))
                     .is_err()
                 {
-                    peer.closed.cancel();
+                    {
+                        eprintln!("CLOSE {}:{}", file!(), line!());
+                        peer.closed.cancel();
+                    }
                 }
                 !subscriber.demands.is_empty()
             };
@@ -6013,9 +6035,13 @@ impl Live {
                 }
                 if self
                     .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &release)
+                    .inspect_err(|e| eprintln!("BATCH {e}"))
                     .is_err()
                 {
-                    peer.closed.cancel();
+                    {
+                        eprintln!("CLOSE {}:{}", file!(), line!());
+                        peer.closed.cancel();
+                    }
                 }
                 if subscriber.demands.is_empty() {
                     subscribers.remove(&peer.id);
@@ -6047,7 +6073,10 @@ impl Live {
                 .send_batch(peer, frame(), ended, &[], None, &Release::default())
                 .is_err()
         {
-            peer.closed.cancel();
+            {
+                eprintln!("CLOSE {}:{}", file!(), line!());
+                peer.closed.cancel();
+            }
         }
     }
 

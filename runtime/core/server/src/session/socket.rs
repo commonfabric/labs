@@ -1513,6 +1513,7 @@ async fn run(
                     }
                     if let ClientKind::Engine(core)=&kind
                         && matches!(bytes.get(5),Some(4|5)) && !supports_delivery(core,&bytes) {
+                        eprintln!("CLOSING undecodable {:?}", ServerMessage::decode(&bytes).map(|_| ()));
                         return Err(Closing::Features.into());
                     }
                     seq=seq.checked_add(1).ok_or(Closing::Restart)?;
@@ -1814,7 +1815,9 @@ fn end_message(reason: End) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+#[track_caller]
 fn closing(reason: Closing) -> Control {
+    eprintln!("CLOSING {reason:?} {}", std::panic::Location::caller());
     Control::Closing {
         reason,
         retry_after_ms: (reason == Closing::Restart).then_some(1000),

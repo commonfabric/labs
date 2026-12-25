@@ -317,7 +317,10 @@ impl Drop for Engine {
     fn drop(&mut self) {
         for client in self.clients.values() {
             if let Some(peer) = client.peer.upgrade() {
-                peer.closed.cancel();
+                {
+                    eprintln!("CLOSE {}:{}", file!(), line!());
+                    peer.closed.cancel();
+                }
             }
         }
     }
@@ -1682,7 +1685,10 @@ impl Live {
                         .is_some_and(|r| r.can_read())
                     {
                         peer.update_presence(engine.id, |reads| *reads = Default::default());
-                        peer.closed.cancel();
+                        {
+                            eprintln!("CLOSE {}:{}", file!(), line!());
+                            peer.closed.cancel();
+                        }
                     } else {
                         engine.queue.source_changed(client.session.acting.id);
                     }
@@ -2028,7 +2034,10 @@ impl Engine {
                 let id = client.session.acting.id;
                 if delivery.disconnect.contains(&id) {
                     if let Some(peer) = client.peer.upgrade() {
-                        peer.closed.cancel();
+                        {
+                            eprintln!("CLOSE {}:{}", file!(), line!());
+                            peer.closed.cancel();
+                        }
                     }
                     continue;
                 }
@@ -2183,7 +2192,10 @@ impl Engine {
                     continue;
                 };
                 if !peer.active() || peer.closed.is_cancelled() {
-                    peer.closed.cancel();
+                    {
+                        eprintln!("CLOSE {}:{}", file!(), line!());
+                        peer.closed.cancel();
+                    }
                     continue;
                 }
                 if peer.presence.get().is_some()
@@ -2220,7 +2232,10 @@ impl Engine {
                             )
                             .is_none()
                             {
-                                peer.closed.cancel();
+                                {
+                                    eprintln!("CLOSE {}:{}", file!(), line!());
+                                    peer.closed.cancel();
+                                }
                                 break;
                             }
                             pending.deltas.append(&mut frame.deltas);
@@ -2512,7 +2527,10 @@ impl Peer {
         shared: &Arc<super::create::Shared>,
         state: &Arc<crate::http::HttpState>,
     ) {
-        self.closed.cancel();
+        {
+            eprintln!("CLOSE {}:{}", file!(), line!());
+            self.closed.cancel();
+        }
         let id = self.id;
         let spaces = self
             .subs

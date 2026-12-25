@@ -967,6 +967,7 @@ async fn t_search_5_a_search_follows_a_referred_row_that_an_undo_brings_back() {
         let undo = event(space, n + 1, SpaceVerbId::Undo, one(&[n; 32]), None);
         for (change, count) in [(call(app, &desc, n, "remove"), 0), (undo, 1)] {
             receipt(&invoke(&mut owner, change).await);
+            eprintln!("STEP {n} {count}");
             let ServerMessage::Frame(frame) = next(&mut page).await else {
                 panic!("the page got no change")
             };
