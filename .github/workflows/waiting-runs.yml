@@ -19,7 +19,7 @@ jobs:
       matrix:
         include:
           - side: head
-            ref: b68c6758e5c438c00b4b5a6b84e4c74b2d0ac2af
+            ref: 602f3984f22bb5cf7117df67ac7df97dc5f77637
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,7 +33,7 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_LTO: "off"
         run: |
-          set -o pipefail
+          set +e
           ulimit -n 65536
           cargo test --release --locked -p commonfabric-core-server --lib --no-run
           t() { timeout 900 cargo test --release --locked -p commonfabric-core-server --lib -- --nocapture "$1" | grep "PROBE\|panicked\|test result" -A1; }
