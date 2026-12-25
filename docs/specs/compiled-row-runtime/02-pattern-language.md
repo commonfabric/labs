@@ -985,6 +985,14 @@ ends.
   reference with another interface, and an element can follow a reference after
   `??` (LANG-96) or `||`. The spelling is a placeholder that
   [the language survey](#the-language-survey) settles.
+
+  A `map` in a child can go over a list of an instance that an optional field of
+  the state names, as in `s.board?.items.map(…)` and
+  `(s.board?.items ?? []).map(…)`. While the field names no instance, or one
+  that the viewer may not read, the list is `undefined` with the label of the
+  field, because its absence tells as much as the reference. An empty field
+  keeps the label of what emptied it. A viewer who may not read that label gets
+  the list withheld, as any other value, whether the field is empty or not.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the

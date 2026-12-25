@@ -659,6 +659,32 @@ fn a_member_input_has_the_type_of_its_export() {
     }
 }
 
+#[test]
+fn an_instance_that_can_be_absent_supplies_an_optional_input() {
+    for is_optional in [false, true] {
+        let mut plan = member_input(is_optional);
+        let instance = plan.inputs[&INSTANCE].ty;
+        let instance = optional(&mut plan, instance);
+        plan.inputs
+            .insert(INSTANCE, input(instance, InputKind::Value));
+        let list = items(&mut plan).ty;
+        let absent = optional(&mut plan, list);
+        plan.inputs.get_mut(&MEMBER).unwrap().ty = absent;
+        verify_plan(&plan).unwrap();
+        mutation(&plan, InvalidBinding, |plan| {
+            plan.inputs.get_mut(&MEMBER).unwrap().ty = items(plan).ty;
+        });
+        // An export whose own type is optional is not made optional twice.
+        if !is_optional {
+            items(&mut plan).ty = absent;
+            verify_plan(&plan).unwrap();
+            mutation(&plan, InvalidBinding, |plan| {
+                plan.inputs.get_mut(&MEMBER).unwrap().ty = list;
+            });
+        }
+    }
+}
+
 /// A plan with a query over the rows of an optional array input.
 fn optional_rows() -> ExecutablePlan {
     let mut plan = query_fixture();

@@ -930,6 +930,31 @@ impl BrowserBindings {
         }
     }
 
+    /// Supplies the lists that `parent` reads from instances that can be absent.
+    /// [`Self::compose_inputs`] replaces those of an instance that it projects.
+    fn optional_lists(
+        &self,
+        parent: &mut world::Projection,
+        browser: &BrowserSession,
+        policy: &BrowserPolicy,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let asset = parent
+            .plan
+            .and_then(|hash| self.assets.installed_plan(hash));
+        let Some(plan) = asset.map(|asset| asset.installed.verified()) else {
+            return Ok(BTreeMap::new());
+        };
+        if !composition::lists_absent(&plan) {
+            return Ok(BTreeMap::new());
+        }
+        let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        let (labels, world) = (&mut parent.dictionary, &mut parent.world);
+        let mut lists = composition::absent_lists(&plan, caller.clearance(), labels, world)?;
+        let named = composition::named_lists(&plan, caller.clearance(), labels, world)?;
+        lists.extend(named);
+        Ok(lists)
+    }
+
     /// Follows authenticated input edges in the reader's image. The provider
     /// gets its own policies and dictionary, including the accepted event prefix.
     #[allow(clippy::too_many_arguments)]
@@ -945,11 +970,11 @@ impl BrowserBindings {
         mut demand: Option<&mut Demand>,
         depth: usize,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
-        let mut arguments = BTreeMap::new();
+        let (parent, worlds) = projection.split();
+        let mut arguments = self.optional_lists(parent, browser, policy)?;
         if !self.has_instances(policy.instance) {
             return Ok(arguments);
         }
-        let (parent, worlds) = projection.split();
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
@@ -974,7 +999,10 @@ impl BrowserBindings {
             {
                 return Err("Mismatched instance interface".into());
             }
-            let Some(datum) = row.fields.get(field) else {
+            // A field that was emptied under a label keeps an `undefined` with it.
+            let value = row.fields.get(field);
+            let Some(datum) = value.filter(|datum| !matches!(*datum.value, Value::Undefined))
+            else {
                 if matches!(consumer.types[slot.ty.0 as usize], TypeDef::Optional { .. }) {
                     continue;
                 }

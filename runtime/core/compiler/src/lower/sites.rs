@@ -414,7 +414,7 @@ fn name_part(name: &str) -> String {
 
 /// The path of what the variable takes from the value that `pattern` declares,
 /// such as `.to` in `{ to: address }`.
-fn path_in(pattern: &BindingPattern, variable: SymbolId) -> Option<String> {
+pub(super) fn path_in(pattern: &BindingPattern, variable: SymbolId) -> Option<String> {
     let rest = |rest: &BindingRestElement| {
         let path = path_in(&rest.argument, variable)?;
         Some(format!("...{path}"))

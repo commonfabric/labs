@@ -643,6 +643,13 @@ nothing while it holds no instance. To show something else instead, write
 `{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
 `null`. As everywhere in a pattern, it replaces only an absent value.
 
+A page can show a list of an instance that can be absent, such as
+`board?: InstanceRef<{ items: Item[] }>`. Write
+`{state.board?.items.map(…)}` or `{state.board && state.board.items.map(…)}`.
+Write `(state.board?.items ?? []).filter(…).map(…)` to filter or sort the list
+first. For a field that can be `null`, and for an instance in a row of a list,
+give the instance to a pattern of its own that shows the list.
+
 The two sides of a condition in braces can show different kinds of values. One
 can be an element and the other an instance, a text or a `map`, as in
 `{state.open ? state.card : <p>Closed</p>}`. A `map` cannot stand before `||`,

@@ -250,7 +250,15 @@ impl<'a> Checker<'a, '_> {
                 (self.file.clone(), s.start, s.end),
                 (call, (**target).clone(), vec![]),
             );
-            return Ok(self.method(obj, n, call, &args, s, expected)?.optional());
+            let result = self.method(obj, n, call, &args, s, expected)?;
+            if n == "map" && !result.placed_list() {
+                return Err(self.error(
+                    s,
+                    "`?.` before a list can only make elements of a page. Write \
+                     `(s.topic?.items ?? []).map(…)` for other values",
+                ));
+            }
+            return Ok(result.optional());
         }
         if let T::Generic(k) = callee {
             callee = self.generic(k, &ts, &args, s)?
@@ -601,21 +609,28 @@ impl<'a> Checker<'a, '_> {
         )
     }
 
-    /// The type of `get` in `response?.headers.get(name)` and of `at` in
-    /// `text.match(regexp)?.at(1)`. No other method can be called in an optional
-    /// chain.
+    /// The type of `get` in `response?.headers.get(name)`, of `at` in
+    /// `text.match(regexp)?.at(1)`, and of `map` in `s.topic?.items.map(item)`,
+    /// where `topic` is an instance. No other method can be called in an
+    /// optional chain.
     fn optional_method(&mut self, call: &'a CallExpression<'a>) -> Result<Option<Ty>> {
         let Some(m) = call.callee.as_member_expression() else {
             return Ok(None);
         };
-        let named = matches!(m.static_property_name(), Some("get" | "at"));
-        if !named || !crate::frontend::chain_links(m)[0].optional() {
+        let name = m.static_property_name();
+        let first = crate::frontend::chain_links(m)[0];
+        if !matches!(name, Some("get" | "at" | "map")) || !first.optional() {
+            return Ok(None);
+        }
+        let lists = name == Some("map");
+        if lists && !self.expr(first.object(), None)?.shows_instance() {
             return Ok(None);
         }
         let callee = self.chain(m)?;
         let known = matches!(&callee, T::Optional(method)
-            if matches!(&**method, T::Method(owner, _)
-                if matches!(**owner, T::Headers(_) | T::Match(_))));
+        if matches!(&**method, T::Method(owner, _)
+            if lists && matches!(**owner, T::Array(..))
+                || !lists && matches!(**owner, T::Headers(_) | T::Match(_))));
         if !known {
             return Ok(None);
         }

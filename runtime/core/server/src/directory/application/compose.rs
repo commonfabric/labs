@@ -1967,9 +1967,10 @@ impl Execution<'_> {
             labels,
             None,
         )?;
-        let composed = self
-            .live?
-            .compose_handles(peer, installed, skip, &mut current, trail);
+        let live = self.live?;
+        let composed = live
+            .compose_handles(peer, installed, skip, &mut current, trail)
+            .and_then(|()| live.compose_absent(installed, &mut current));
         if composed.is_none() {
             *labels = current.labels;
             return None;
@@ -2232,7 +2233,23 @@ impl Live {
         trail: &Trail,
     ) -> Option<Projection> {
         self.compose_handles(peer, installed, skip, &mut current, trail)?;
+        self.compose_absent(installed, &mut current)?;
         Some(current)
+    }
+
+    /// Supplies the lists that `current` reads from instances that are absent.
+    fn compose_absent(&self, installed: &InstancePlan, current: &mut Projection) -> Option<()> {
+        use crate::exec_core::composition::{absent_lists, lists_absent};
+        let plan = &installed.plan;
+        if !lists_absent(plan) {
+            return Some(());
+        }
+        let session = current.policy.session(&current.session, 0, &current.labels);
+        let (caller, _) = session.ok()?;
+        let (labels, world) = (&mut current.labels, &mut current.world);
+        let absent = absent_lists(plan, caller.clearance(), labels, world).ok()?;
+        current.home_inputs.extend(absent);
+        Some(())
     }
 
     /// Reads the values that `current` takes from the instances it refers to.

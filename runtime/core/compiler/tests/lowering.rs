@@ -13732,91 +13732,75 @@ fn the_message_about_a_list_of_an_instance_names_what_compiles() {
         request(&format!(
             r#"import {{type Default, type InstanceRef, pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
 type Topic = InstanceRef<{{ count: number; items: {{ title: string }}[]; tags: string[]; pair?: {{ title: string }}[] }}>;
-type State = {{ mine?: Topic; must: Topic; reqs: Default<{{ topic: Topic }}[], []>; own: Default<{{ title: string }}[], []> }};
+type State = {{ mine?: Topic; must: Topic; reqs: Default<{{ topic: Topic; near?: Topic }}[], []>; own: Default<{{ title: string }}[], []> }};
 {items}
-export default pattern((s: PatternState<State>) => {{ const near = s.mine; return {{ [UI]: <div>{{{shown}}}</div> }}; }});"#
+export default pattern((s: PatternState<State>) => {{ const near = s.mine; const {{ mine }} = s; return {{ [UI]: <div>{{{shown}}}</div> }}; }});"#
         ))
     };
-    // The instance, its list, and what shows an item.
-    let title = "(x) => <li>{x.title}</li>";
-    for (shown, instance, list, item) in [
+    // The list of an instance that can be absent.
+    let item = ".map((x) => <li>{x.title}</li>)";
+    let listed = [
+        "s.mine !== undefined && <ul>{s.mine.itemsITEM}</ul>",
+        "s.mine && s.mine.itemsITEM",
+        "s.mine?.itemsITEM",
+        "(s.mine?.items ?? [])ITEM",
+        "(s.mine?.items || [])ITEM",
+        "(s.mine ? s.mine.items : [])ITEM",
+        "(s.mine === undefined ? [] : s.mine.items).filter((x) => x.title !== \"\")ITEM",
+        "(s.mine !== undefined ? s.mine.items : []).slice(0, 3)ITEM",
+        "((s.mine && s.mine.items) || [])ITEM",
+        "s.must.items.concat(s.mine?.items ?? [])ITEM",
+        "Array.from(s.mine?.items ?? [])ITEM",
+        "(s.mine?.items ?? []).toSorted((a, b) => (a.title < b.title ? -1 : 1)).slice(0, 3)ITEM",
+        "[...(s.mine?.items ?? []), ...s.must.items]ITEM",
+        "(near?.items ?? [])ITEM",
+        "(mine?.items ?? [])ITEM",
+        "<>{(s.mine?.items ?? [])ITEM}{(mine?.items ?? [])ITEM}</>",
+        "(s.mine?.pair ?? [])ITEM",
+        "(s.must.pair ?? [])ITEM",
+        "(s.must.items ?? [])ITEM",
+        "(s.mine?.tags ?? []).map((x) => <li>{x}</li>)",
+    ];
+    let rejected = listed.map(|shown| {
+        let compiled = parity(&source("", &shown.replace("ITEM", item)));
+        matches!(compiled, CompileResponse::Rejected(_)).then_some((shown, compiled))
+    });
+    let rejected: Vec<_> = rejected.into_iter().flatten().collect();
+    assert!(rejected.is_empty(), "{rejected:#?}");
+    // Elsewhere such a list needs a list of its own.
+    let titles = "JSON.stringify(LIST.map((x) => x.title))";
+    let near = titles.replace("LIST", "s.mine?.items");
+    let message = refused(&source("", &near), "Type error").message;
+    assert!(
+        message.contains("`(s.topic?.items ?? []).map(…)`"),
+        "{message}"
+    );
+    // The list of an instance in a row, and the way that the message names.
+    for (shown, instance, list) in [
+        ("row.topic.itemsITEM", "row.topic", "items"),
+        ("(row.topic.pair ?? [])ITEM", "row.topic", "pair"),
+        ("row.near && row.near.itemsITEM", "row.near", "items"),
+        ("(row.near?.items ?? [])ITEM", "row.near", "items"),
         (
-            "s.mine !== undefined && <ul>{s.mine.items.map((x) => <li>{x.title}</li>)}</ul>",
-            "s.mine",
+            "(row.near === undefined ? [] : row.near.items)ITEM",
+            "row.near",
             "items",
-            title,
-        ),
-        (
-            "s.mine && s.mine.items.map((x) => <li>{x.title}</li>)",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "(s.mine?.items ?? []).map((x) => <li>{x.title}</li>)",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "(s.mine ? s.mine.items : []).map((x) => <li>{x.title}</li>)",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "(s.mine === undefined ? [] : s.mine.items).filter((x) => x.title !== \"\").map((x) => <li>{x.title}</li>)",
-            "s.mine",
-            "items",
-            title,
-        ),
-        (
-            "(near?.items ?? []).map((x) => <li>{x.title}</li>)",
-            "near",
-            "items",
-            title,
-        ),
-        (
-            "(s.must.items ?? []).map((x) => <li>{x.title}</li>)",
-            "s.must",
-            "items",
-            title,
-        ),
-        (
-            "(s.must.pair ?? []).map((x) => <li>{x.title}</li>)",
-            "s.must",
-            "pair",
-            title,
-        ),
-        (
-            "(s.mine?.tags ?? []).map((x) => <li>{x}</li>)",
-            "s.mine",
-            "tags",
-            "(x) => <li>{x}</li>",
-        ),
-        (
-            "s.reqs.map((row) => <div>{row.topic.items.map((x) => <li>{x.title}</li>)}</div>)",
-            "row.topic",
-            "items",
-            title,
         ),
     ] {
-        let message = refused(&source("", shown), "PLAN-61").message;
+        let in_row = |shown: &str| format!("s.reqs.map((row) => <div>{{{shown}}}</div>)");
+        let shown = in_row(&shown.replace("ITEM", item));
+        let message = refused(&source("", &shown), "PLAN-61").message;
         let named = format!("list `{list}` of the instance `{instance}` in this place");
         assert!(message.contains(&named), "{shown}: {message}");
         // What the message says to write compiles.
-        let mut advice = message.split('`').skip(5).step_by(2);
-        let (Some(part), Some(items), Some(guard)) = (advice.next(), advice.next(), advice.next())
-        else {
-            panic!("{shown}: {message}")
-        };
-        let written = if instance.starts_with("row.") {
-            format!("s.reqs.map((row) => <div>{part}</div>)")
+        let advice: Vec<_> = message.split('`').skip(5).step_by(2).collect();
+        let guard = if instance == "row.near" {
+            advice[2]
         } else {
-            format!("{guard}{part}")
+            ""
         };
-        let written = source(&items.replace('…', item), &written);
-        let compiled = parity(&written);
+        let items = advice[1].replace('…', "(x) => <li>{x.title}</li>");
+        let compiled = parity(&source(&items, &in_row(&format!("{guard}{}", advice[0]))));
         assert!(
             !matches!(compiled, CompileResponse::Rejected(_)),
             "{message}: {compiled:?}"

@@ -876,8 +876,18 @@ fn application(
         let Some(instance) = values.get(&member.instance) else {
             continue;
         };
+        let named = match &*instance.value {
+            Value::Some(named) => named,
+            // The list of an absent instance is absent as well.
+            Value::Undefined => {
+                let instance = instance.clone();
+                values.entry(id).or_insert(instance);
+                continue;
+            }
+            _ => instance,
+        };
         let (Value::Reference(Reference::Handle(handle)), Some(interface)) = (
-            &*instance.value,
+            &*named.value,
             instance_interface(child, child.inputs.get(&member.instance)?),
         ) else {
             return None;

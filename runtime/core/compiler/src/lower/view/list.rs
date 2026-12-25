@@ -1,7 +1,10 @@
 //! Keeps a list's scan identity through filtering, sorting, windows, search
 //! and the final projection of item holes and event arguments.
 use super::*;
-use crate::lower::search::Ranker;
+use crate::{
+    frontend::member_of,
+    lower::{search::Ranker, sites::path_in},
+};
 mod indexed;
 
 pub(super) struct CollectionRows {
@@ -97,18 +100,51 @@ impl Frame {
     }
 }
 
-/// The object and the field that `e` reads, as in `s.mine.items` or
-/// `s.mine?.items`.
-fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
-    let member = match e.get_inner_expression() {
-        Expression::StaticMemberExpression(member) => member,
-        Expression::ChainExpression(chain) => match &chain.expression {
-            ChainElement::StaticMemberExpression(member) => member,
-            _ => return None,
-        },
+/// Whether `e` is `[]`.
+fn empty(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
+}
+
+/// The list that `e` gives where an instance is there, if it gives no rows
+/// otherwise. A query reads no rows from the list of an absent instance, so the
+/// test adds nothing: `s.topic && s.topic.items`, `s.topic?.items ?? []` or
+/// `s.topic === undefined ? [] : s.topic.items`. `text` is the source.
+fn list_if_present<'e, 'a>(e: &'e Expression<'a>, text: &str) -> Option<&'e Expression<'a>> {
+    let written = |e: &Expression| {
+        let span = e.get_inner_expression().span();
+        text.get(span.start as usize..span.end as usize)
+    };
+    let absent = |e: &Expression| matches!(e.get_inner_expression(), Expression::Identifier(id) if id.name == "undefined");
+    let (test, there, list) = match e.get_inner_expression() {
+        Expression::LogicalExpression(either) if either.operator.as_str() == "&&" => {
+            (&either.left, true, &either.right)
+        }
+        Expression::LogicalExpression(either) => {
+            return empty(&either.right).then_some(&either.left);
+        }
+        Expression::ConditionalExpression(c) if empty(&c.alternate) => {
+            (&c.test, true, &c.consequent)
+        }
+        Expression::ConditionalExpression(c) if empty(&c.consequent) => {
+            (&c.test, false, &c.alternate)
+        }
         _ => return None,
     };
-    Some((&member.object, &member.property.name))
+    let (tested, present) = match test.get_inner_expression() {
+        Expression::BinaryExpression(b) => {
+            let present = match b.operator.as_str() {
+                "!==" => true,
+                "===" => false,
+                _ => return None,
+            };
+            let sides = [(&b.left, &b.right), (&b.right, &b.left)];
+            let (tested, _) = sides.into_iter().find(|(_, other)| absent(other))?;
+            (tested, present)
+        }
+        _ => (test, true),
+    };
+    let (instance, _) = member_of(list)?;
+    (present == there && written(tested) == written(instance)).then_some(list)
 }
 
 impl<'a> Lower<'a, '_> {
@@ -732,6 +768,26 @@ impl<'a> Lower<'a, '_> {
             e = init;
         }
         e.get_inner_expression()
+    }
+
+    /// The field of the state that `e` stands for, as `s.mine`, or a constant with
+    /// this value.
+    fn state_field(&self, f: &Frame, e: &'a Expression<'a>) -> Option<String> {
+        let source = self.list_initializer(&f.file, e);
+        for e in [e, source] {
+            if let Some(Binding::Field(name)) = self.binding(f, e) {
+                return Some(name);
+            }
+        }
+        // `const { mine } = s` copies the value of the field.
+        let Expression::Identifier(id) = source else {
+            return None;
+        };
+        let (file, symbol) = self.graph.symbol(&f.file, id)?;
+        let from = self.graph.sources[file.as_str()].taken.get(&symbol)?;
+        let whole = matches!(self.binding(f, from.value), Some(Binding::State));
+        let path = whole.then(|| path_in(from.pattern, symbol))??;
+        Some(path.strip_prefix('.')?.to_owned())
     }
 
     // Evaluate a captured array and its lookup tables once. Sorting and slicing
@@ -1895,29 +1951,10 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// What to write instead of listing `e` in this place, if `e` is a list of an
-    /// instance, or gives an empty list where that is absent. `None` for an
-    /// instance that a call gives, such as a part, because a page cannot pass
-    /// that to a pattern.
+    /// instance. `None` for an instance that a call gives, such as a part, because
+    /// a page cannot pass that to a pattern.
     fn list_of_instance(&self, file: &str, e: &'a Expression<'a>) -> Option<String> {
-        let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
-        let mut test = None;
-        let list = match e.get_inner_expression() {
-            Expression::LogicalExpression(either)
-                if either.operator.as_str() != "&&" && empty(&either.right) =>
-            {
-                either.left.get_inner_expression()
-            }
-            Expression::ConditionalExpression(c) if empty(&c.alternate) => {
-                test = Some(&c.test);
-                c.consequent.get_inner_expression()
-            }
-            Expression::ConditionalExpression(c) if empty(&c.consequent) => {
-                test = Some(&c.test);
-                c.alternate.get_inner_expression()
-            }
-            e => e,
-        };
-        let (object, list) = member_of(list)?;
+        let (object, list) = member_of(e)?;
         let instance = object.get_inner_expression().span();
         let checked = self.graph.checked(file, instance).ok()?.present();
         let Ty::Instance(_) = &checked else {
@@ -1932,29 +1969,8 @@ impl<'a> Lower<'a, '_> {
         {
             return None;
         }
-        let text = |span: Span| {
-            let source = self.graph.sources[file].program.source_text;
-            source.get(span.start as usize..span.end as usize)
-        };
-        let instance = text(instance)?;
-        // The advice repeats a test for an absent instance and no other one.
-        if let Some(test) = test {
-            let named = |e: &Expression| text(e.get_inner_expression().span()) == Some(instance);
-            let absent = |e: &Expression| match e.get_inner_expression() {
-                Expression::NullLiteral(_) => true,
-                Expression::Identifier(id) => id.name == "undefined",
-                _ => false,
-            };
-            let presence = match test.get_inner_expression() {
-                Expression::BinaryExpression(b) => {
-                    named(&b.left) && absent(&b.right) || absent(&b.left) && named(&b.right)
-                }
-                _ => named(test),
-            };
-            if !presence {
-                return None;
-            }
-        }
+        let source = self.graph.sources[file].program.source_text;
+        let instance = source.get(instance.start as usize..instance.end as usize)?;
         let guard = match checked.fields()?.get(list)?.ty {
             Ty::Optional(_) | Ty::Nullable(_) => format!("topic.{list} && "),
             _ => String::new(),
@@ -2045,13 +2061,19 @@ impl<'a> Lower<'a, '_> {
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
         }
+        let text = self.graph.sources[file.as_str()].program.source_text;
+        if let Some(list) = list_if_present(e, text) {
+            return self.list_source(pipe, list, site, depth + 1);
+        }
         // A direct array member already has a named binding. Feed it to
         // the keyed list so its provider occurrences survive reordering.
-        if let Expression::StaticMemberExpression(member) = e.get_inner_expression()
-            && let Some(Binding::Field(name)) = self.binding(base, &member.object)
+        if let Some((object, list)) = member_of(e)
+            && let Some(name) = self.state_field(base, object)
+            && let field = (name.clone(), list.to_owned())
             && let Some(&input) = self
                 .projections
-                .get(&(name.clone(), member.property.name.to_string()))
+                .get(&field)
+                .or_else(|| self.optional_lists.get(&field))
         {
             let ty = self.plan.inputs[&input].ty;
             let ty = match self.plan.types[ty.0 as usize] {

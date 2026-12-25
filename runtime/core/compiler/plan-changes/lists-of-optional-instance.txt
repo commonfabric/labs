@@ -1,0 +1,1 @@
+A page shows a list of an instance that can be absent.

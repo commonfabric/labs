@@ -1661,7 +1661,10 @@ impl<'a> Checker<'a, '_> {
                 } else if op == "&&" && child && (b.placed_list() || b.nullable_view()) {
                     c.showable(&l.right, &b)?;
                     T::View
-                } else if op == "&&" && a.present().always_true() {
+                } else if op == "&&"
+                    && (a.present().always_true()
+                        || !child && a.shows_instance() && matches!(b.present(), T::Array(..)))
+                {
                     let mut parts = vec![b];
                     if let T::Optional(_) = a {
                         parts.push(T::Undefined)
