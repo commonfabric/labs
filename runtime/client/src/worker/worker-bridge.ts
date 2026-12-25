@@ -1,5 +1,6 @@
 /** Main-thread connection to a dedicated browser-core worker. */
 
+import { readCoreReply } from "../protocol/binary.ts";
 import type { Bytes } from "../protocol/mod.ts";
 import type { CoreBridge } from "./core-bridge.ts";
 import type {
@@ -147,7 +148,10 @@ export function openWorkerCore(
           bytes: bytes.slice(),
           nowMs,
         });
-        if (!result.tick) throw new Error("Missing worker tick");
+        if (!result.tick) {
+          readCoreReply(result.bytes);
+          throw new Error("Missing worker tick");
+        }
         return [result.bytes, result.tick];
       },
       submit: (bytes, nowMs, mode, dispatched) =>
