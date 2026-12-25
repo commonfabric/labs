@@ -213,12 +213,16 @@ impl<'a> Reader<'a> {
     fn course(&self, entry: &PersonRequest) -> Option<Label> {
         let report = entry.lease.report.as_ref().map(|report| report.label);
         let result = entry.lease.result.as_ref().map(|(_, class)| *class);
-        let mut all = entry.request.binding.response_label.confidentiality.clone();
+        let mut course = Label {
+            confidentiality: entry.request.binding.response_label.confidentiality.clone(),
+            ..Default::default()
+        };
         for class in [report, result].into_iter().flatten() {
             let label = plain(self.classes.class_shape(class)?)?;
-            all = join_confidentiality(&all, &label.confidentiality);
+            course.confidentiality =
+                join_confidentiality(&course.confidentiality, &label.confidentiality);
         }
-        self.readable(&FactoredLabel::new(all, vec![]).ok()?)
+        self.readable(&FactoredLabel::new(course, vec![]).ok()?)
     }
 }
 
