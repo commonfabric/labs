@@ -5798,12 +5798,14 @@ impl Live {
                             Publication::Home(_) => "home".to_string(),
                             Publication::Clock(_) => "clock".into(),
                             Publication::Application(i, ..) => {
-                                format!("application {}", hex::encode(&i[..3]))
+                                format!("application {}", format!("{:02x?}", &i[..3]))
                             }
                             Publication::Session(i, _) => {
-                                format!("session {}", hex::encode(&i[..3]))
+                                format!("session {}", format!("{:02x?}", &i[..3]))
                             }
-                            Publication::Rebind(i) => format!("rebind {}", hex::encode(&i[..3])),
+                            Publication::Rebind(i) => {
+                                format!("rebind {}", format!("{:02x?}", &i[..3]))
+                            }
                             Publication::Removed(_) => "removed".into(),
                             Publication::Space => "space".into(),
                             Publication::Private => "private".into(),
@@ -5813,11 +5815,11 @@ impl Live {
                         let of: Vec<_> = read
                             .dependencies
                             .iter()
-                            .map(|d| hex::encode(&d[..3]))
+                            .map(|d| format!("{:02x?}", &d[..3]))
                             .collect();
                         eprintln!(
                             "DEBUG publish {kind} page {} of {of:?}",
-                            hex::encode(&read.instance()[..3])
+                            format!("{:02x?}", &read.instance()[..3])
                         );
                     }
                     // A membership or plan change can end an application read

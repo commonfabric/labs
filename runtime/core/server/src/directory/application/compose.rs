@@ -2014,7 +2014,7 @@ impl Execution<'_> {
         let views = outputs.filter(|(_, output)| taken(&output.name));
         eprintln!(
             "DEBUG compose {} outputs {}",
-            hex::encode(&id[..3]),
+            format!("{:02x?}", &id[..3]),
             installed.plan.interface.outputs.len()
         );
         below.alone = !installed
