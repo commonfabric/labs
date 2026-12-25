@@ -2529,7 +2529,7 @@ export const App = pattern((s:PatternState<State>)=>({{[UI]:<Part {props}/>}}));
         ("s.name", "Type error"),
         ("s.note", "Type error"),
         ("()=>{s.next();}", "PLAN-61"),
-        ("(at)=>s.next()", "PLAN-61"),
+        ("(at)=>s.next()", "Unresolved type"),
         ("()=>s.name(1)", "Type error"),
         ("()=>s.next(1)", "Type error"),
     ] {
