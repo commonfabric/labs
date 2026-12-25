@@ -601,6 +601,204 @@ fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
 }
 
+#[test]
+fn a_save_that_got_no_answer_is_sent_again_and_gives_its_result() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let dir = s.dir.path();
+    let path = dir.join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let saved = s.ok(&save);
+    assert_eq!(saved["revision"], 2);
+    // The answer did not arrive: nothing on this side knows of the save.
+    let receipt = dir
+        .join("journal")
+        .join(saved["client_event_id"].as_str().unwrap())
+        .with_extension("receipt");
+    let forget_files = || {
+        fs::write(dir.join("lock"), first["lock"].as_str().unwrap()).unwrap();
+        fs::remove_file(dir.join("lock.revisions")).unwrap();
+    };
+    fs::remove_file(&receipt).unwrap();
+    forget_files();
+    let again = s.ok(&save);
+    for field in ["client_event_id", "revision", "plan_hash", "lock"] {
+        assert_eq!(again[field], saved[field], "{field}");
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+
+    // `cf outcome` stores the answer and leaves the lock as it was.
+    fs::remove_file(&receipt).unwrap();
+    forget_files();
+    let id = saved["client_event_id"].as_str().unwrap();
+    assert_eq!(s.ok(&["outcome", id])["status"], "committed");
+    assert_eq!(s.ok(&save)["client_event_id"], id);
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
+
+    // The stored answer also counts when the server can no longer be asked.
+    make_old(&receipt.with_extension("entry"));
+    forget_files();
+    assert_eq!(s.ok(&save)["client_event_id"], id);
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
+
+    // Other source, another caller's event and another person do not get it.
+    fs::remove_file(&receipt).unwrap();
+    forget_files();
+    let id = "77".repeat(32);
+    let named = [&["--event-id", &id], &save[..]].concat();
+    assert_eq!(s.run(1, &named, 26)["revision"], 2);
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    assert_eq!(s.run(2, &save, 26)["revision"], 2);
+    fs::write(&path, format!("{original}\n// List of cakes.\n")).unwrap();
+    assert_eq!(s.run(1, &save, 26)["revision"], 2);
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+#[test]
+fn a_save_refused_for_a_missing_right_succeeds_after_the_grant() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let refused = s.command(2, &save).output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    assert_eq!(s.run(2, &save, 0)["revision"], 2);
+}
+
+/// The one journaled request that has no receipt.
+fn unanswered_entry(server: &Server) -> PathBuf {
+    let entries = fs::read_dir(server.dir.path().join("journal")).unwrap();
+    let mut entries = entries.map(|entry| entry.unwrap().path()).filter(|path| {
+        path.extension().is_some_and(|e| e == "entry") && !path.with_extension("receipt").exists()
+    });
+    let entry = entries.next().unwrap();
+    assert_eq!(entries.next(), None);
+    entry
+}
+
+#[test]
+fn a_save_without_an_answer_installs_once_if_the_server_never_got_it() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
+    // The server keeps nothing of a save that it refuses for a missing right.
+    let refused = s.command(2, &save).output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    for file in fs::read_dir(s.dir.path().join("journal")).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|e| e == "receipt")
+            && fs::read_to_string(&file).unwrap().contains("refused")
+        {
+            fs::remove_file(file).unwrap();
+        }
+    }
+    let entry = unanswered_entry(&s);
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    let saved = s.run(2, &save, 0);
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(
+        saved["client_event_id"],
+        entry.file_stem().unwrap().to_str().unwrap()
+    );
+}
+
+/// Moves a journaled request to a time that the server keeps nothing of.
+fn make_old(entry: &Path) {
+    // The time follows the header, the request with its length, and the event.
+    let mut bytes = fs::read(entry).unwrap();
+    let request = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let time = 8 + request + 32;
+    bytes[time..time + 8].copy_from_slice(&1_u64.to_le_bytes());
+    fs::write(entry, bytes).unwrap();
+}
+
+#[test]
+fn a_save_whose_answer_is_too_old_to_ask_for_is_a_new_one_and_says_so() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let saved = s.ok(&save);
+    let id = saved["client_event_id"].as_str().unwrap();
+    let entry = s.dir.path().join("journal").join(id);
+    fs::remove_file(entry.with_extension("receipt")).unwrap();
+    fs::write(s.dir.path().join("lock"), first["lock"].as_str().unwrap()).unwrap();
+    make_old(&entry.with_extension("entry"));
+
+    // It says so each time.
+    for _ in 0..2 {
+        let refused = s.run(1, &save, 26);
+        assert_ne!(refused["client_event_id"], id);
+        assert_eq!(refused["unanswered"], id);
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains("got no answer"), "{message}");
+    }
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+/// The server keeps a refusal over the revision, but not the revision that it
+/// had then.
+#[test]
+fn a_save_without_an_answer_that_was_refused_for_its_revision_gives_the_new_one() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let dir = s.dir.path();
+    let path = dir.join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::copy(dir.join("lock"), dir.join("theirs")).unwrap();
+    let save = |comment: &str, lock: &str, exit| {
+        fs::write(&path, format!("{original}\n// {comment}\n")).unwrap();
+        let args = [
+            "save",
+            &space,
+            "main.tsx",
+            "--revision",
+            "1",
+            "--lock",
+            lock,
+        ];
+        s.run(1, &args, exit)
+    };
+    assert_eq!(save("Theirs.", "theirs", 0)["revision"], 2);
+    let refused = save("Mine.", "lock", 26);
+    let id = refused["client_event_id"].as_str().unwrap();
+    let receipt = dir.join("journal").join(id).with_extension("receipt");
+    fs::remove_file(receipt).unwrap();
+    let again = save("Mine.", "lock", 26);
+    assert_eq!(again["revision"], 2);
+    assert_eq!(again["unanswered"], Value::Null);
+    assert_eq!(
+        again["message"],
+        "Revision mismatch. The installed source is unchanged."
+    );
+}
+
 /// Writes `main.tsx` in a working copy. `body` changes the handler and leaves
 /// every declaration, and so the lock, as it is.
 fn edit_handler(server: &Server, copy: &str, body: &str) {
@@ -2837,6 +3035,14 @@ fn work(s: &Server, kind: &str, step: impl FnOnce()) -> Vec<Value> {
         .collect()
 }
 
+/// Waits until the work log has the line of every event that the space of
+/// `instance` has answered. The server writes that line when the event's turn
+/// ends, which can be after the answer. A read takes a later turn.
+fn logged(s: &Server, instance: &str) {
+    let (space, _) = instance.rsplit_once('/').unwrap();
+    s.ok(&["read", &format!("{space}/~space/lineages")]);
+}
+
 /// The rows the space's reader read for requests of one kind among the
 /// requests `step` made.
 fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
@@ -2885,7 +3091,10 @@ fn a_request_reads_only_the_relations_it_names() {
             &s.origin.replace("ws://", "cf://"),
         );
         let note = format!("at {size}");
-        let event = rows_read(&s, "event", || rename(&s, &app, &note));
+        let event = rows_read(&s, "event", || {
+            rename(&s, &app, &note);
+            logged(&s, &app);
+        });
         let mut value = Value::Null;
         let scalar = rows_read(&s, "subscribe", || value = read(&s, &app, "note"));
         assert_eq!(value, json!(note));
@@ -4330,8 +4539,10 @@ fn an_append_reads_the_same_at_any_store_size_and_keeps_the_order() {
             stored.extend(next);
         }
         let last = vec![format!("at{size}")];
+        logged(&s, &address(&s));
         measured.push(rows_read(&s, "event", || {
-            committed(&s, "fill", json!({"0": last}))
+            committed(&s, "fill", json!({"0": last}));
+            logged(&s, &address(&s));
         }));
         stored.extend(last);
     }
@@ -4388,6 +4599,7 @@ fn a_checked_read_loads_every_relation_and_answers_the_same() {
     let rows = rows_read(&s, "event", || {
         let reply = call(&s, &format!("{app}/rename"), json!({"0":"checked"}));
         assert_eq!(reply["status"], "committed");
+        logged(&s, &app);
     });
     assert!(rows >= 1000, "the full handler projection read {rows} rows");
     assert_eq!(read("note"), "checked");
@@ -4435,16 +4647,16 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
             let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
             assert_eq!(reply["status"], "committed", "{reply}");
         }
-        // The first event after the fill loads the pages an event of this
-        // kind touches into the writer's cache.
-        rename(&format!("near {size}"));
         let events = work(&s, "event", || {
-            for n in 0..8 {
+            for n in 0..9 {
                 rename(&format!("{n} at {size}"));
             }
+            logged(&s, &app);
         });
-        assert_eq!(events.len(), 8, "{events:?}");
-        measured.push(events.iter().map(writer).collect::<Vec<_>>());
+        assert_eq!(events.len(), 9, "{events:?}");
+        // The first event after the fill loads the pages an event of this
+        // kind touches into the writer's cache.
+        measured.push(events[1..].iter().map(writer).collect::<Vec<_>>());
     }
     let stated = "(rows read, pages read, syncs, syncs of a new log's header) on the writer \
         for each of eight events at 500 rows, then at 3,000";
@@ -4460,13 +4672,15 @@ fn an_event_syncs_once_and_reads_the_same_at_any_store_size() {
     // its own. The event after it gives up the rest of its block and its
     // claim, so it syncs a reservation and a claim before its commit. The
     // event after that syncs once again.
-    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
     let events = work(&s, "event", || {
+        s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
         rename("after the grant");
         rename("and after that");
+        logged(&s, &app);
     });
-    let syncs = events.iter().map(|e| writer(e).2).collect::<Vec<_>>();
-    assert_eq!(syncs, [3, 1], "{events:?}");
+    assert_eq!(events.len(), 3, "{events:?}");
+    let renames = events[1..].iter().map(|e| writer(e).2);
+    assert_eq!(renames.collect::<Vec<_>>(), [3, 1], "{events:?}");
 }
 
 fn unified_server() -> Server {

@@ -288,6 +288,24 @@
         "Increment Counter 3",
         "Decrement Counter 3"
       ]
+    },
+    {
+      "name": "long-list",
+      "entry": "dev/benchmark/long-list.tsx",
+      "visitors": 10,
+      "calls": [
+        {
+          "verb": "addHundred",
+          "times": 20,
+          "arguments": {
+            "prefix": "$n"
+          }
+        }
+      ],
+      "presses": [
+        "Mark 1.3",
+        "Count for me"
+      ]
     }
   ]
 }
