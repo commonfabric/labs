@@ -169,17 +169,17 @@ jobs:
 
       # As a lane of deno.yml.
       - name: 🔍 Install the dependencies
-        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "suites", "counter-check", "loads"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "browser", "suites", "counter-check", "loads"]'), matrix.entry.kind)
         timeout-minutes: *install-timeout
         uses: ./.github/actions/deno-install
 
       - name: 🔧 Prepare the runner for every kind of test
-        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "suites", "counter-check", "loads"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "browser", "suites", "counter-check", "loads"]'), matrix.entry.kind)
         timeout-minutes: *build-timeout
         run: deno run -A --no-check --config deno.jsonc "$CHECKS/runner.ts"
 
       - name: ♻️ Restore the runtime's Rust dependencies
-        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "suites", "counter-check", "loads"]'), matrix.entry.kind)
+        if: contains(fromJSON('["rust 1/1", "rust 1/2", "rust 2/2", "rust 1/3", "rust 2/3", "rust 3/3", "typescript", "servers", "browser", "suites", "counter-check", "loads"]'), matrix.entry.kind)
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: runtime/core
@@ -211,6 +211,24 @@ jobs:
           exec deno run -A --no-check --unstable-lazy-dynamic-imports \
             --config deno.jsonc "$CHECKS/tests.ts" servers "$MAIN" \
             withDeployment,startDeployment,withServer,buildFixture
+
+      # Every test file that opens a page in a browser. Most of them start the
+      # server through a helper, so the part before this one does not have them.
+      - name: 🧪 Run the tests in a browser
+        id: browser
+        if: matrix.entry.kind == 'browser'
+        timeout-minutes: *work-timeout
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          echo "FAILED_TESTS=$RUNNER_TEMP/failed.json" >> "$GITHUB_ENV"
+          export FAILED_TESTS="$RUNNER_TEMP/failed.json"
+          files=$(git ls-files "runtime/client/*browser*.test.ts" \
+            "runtime/shell/test/row-*browser*.test.ts" \
+            runtime/shell/test/row-entry.test.ts \
+            runtime/shell/test/row-history-scrubber.test.ts | paste -sd, -)
+          exec deno run -A --no-check --unstable-lazy-dynamic-imports \
+            --config deno.jsonc "$CHECKS/tests.ts" files "$MAIN" "$files"
 
       # A tree that does not compile gives its place to the next one.
       - name: 🏗️ Compile every crate
@@ -246,7 +264,7 @@ jobs:
 
       # A failure that main has too is no failure of the pull request.
       - name: 🧪 Run the failed tests on main
-        if: ${{ !cancelled() && (steps.rust.outcome == 'failure' || steps.servers.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.rust.outcome == 'failure' || steps.servers.outcome == 'failure' || steps.browser.outcome == 'failure') }}
         timeout-minutes: *build-timeout
         env:
           GITHUB_TOKEN: ${{ github.token }}
