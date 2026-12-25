@@ -1,40 +1,11 @@
 [
     {
         "pulls": [
-            11305
+            "main"
         ],
+        "commit": "aa22c99638d669f5094c4912cbc04b2f33fe76e2",
+        "main": "aa22c99638d669f5094c4912cbc04b2f33fe76e2",
         "kinds": [
-            "clippy",
-            "rust 1/2",
-            "rust 2/2",
-            "previous deployment"
-        ],
-        "previous": [
-            "0bb94ca639"
-        ]
-    },
-    {
-        "pulls": [
-            11320
-        ],
-        "kinds": [
-            "clippy",
-            "rust 1/2",
-            "rust 2/2",
-            "previous deployment"
-        ],
-        "previous": [
-            "0bb94ca639"
-        ]
-    },
-    {
-        "pulls": [
-            11266
-        ],
-        "kinds": [
-            "clippy",
-            "rust 1/2",
-            "rust 2/2",
             "previous deployment"
         ],
         "previous": [
