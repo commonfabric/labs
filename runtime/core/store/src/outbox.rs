@@ -229,10 +229,10 @@ pub enum OutboxResponse {
 pub struct Binding {
     pub idempotent: bool,
 
-    /// The readers and the evidence of the answer, without the rules of the
-    /// request that release it. Only the queue of an agent, whose requests have no
-    /// such rule, uses these readers. The answer itself gets the label of the
-    /// request.
+    /// The readers and the evidence of the answer, without a rule of the request
+    /// that releases it. Only the queue of an agent uses these readers, and a
+    /// server loads no value with such a rule for a handler or a page. The answer
+    /// itself gets the label of the request.
     pub response_label: Label,
 
     pub instance: [u8; 32],
