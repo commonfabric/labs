@@ -1329,6 +1329,41 @@ function spaceReceipt(
   return committed.promise;
 }
 
+it("shows an updated FabriChat room on a page that is open", () =>
+  withPatterns(async ({ page, cli, open }) => {
+    const dir = await Deno.makeTempDir();
+    try {
+      const system = join(dir, "system");
+      const room = join(system, "fabrichat", "main.tsx");
+      const lock = join(dir, "room.lock");
+      await copy(systemPatterns, system);
+      const { address } = await cli("create");
+      const save = (...args: string[]) =>
+        cli("save", address, room, "--root", system, "--lock", lock, ...args);
+      const { lineage } = await save("--first");
+      const { instance } = await cli(
+        "instantiate",
+        address,
+        lineage,
+        "--bindings",
+        '{"attachments":[]}',
+      );
+      await open(instance);
+      const main = page.locator("main");
+      await main.getByText("Post in Design studio").waitFor();
+      const source = await Deno.readTextFile(room);
+      const updated = source.replace("Post in {title}", "Write in {title}");
+      expect(updated).not.toBe(source);
+      await Deno.writeTextFile(room, updated);
+      await save("--update-lock");
+      await main.getByText("Write in Design studio").waitFor();
+      expect(await page.getByText("Pattern subscription refused").count())
+        .toBe(0);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }));
+
 it("FabriChat creates a space, shares a file and thread, and enforces ownership in Chrome", () =>
   withPatterns(
     async ({ page: ada, cli, install, open, recipient, input: inputId }) => {
