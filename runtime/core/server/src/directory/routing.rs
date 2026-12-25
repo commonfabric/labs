@@ -16343,15 +16343,26 @@ export const Pages=pattern((s:PatternState<State>)=>{
     );
 
     fn compile_rules(code: &str) -> CompiledRules {
+        compile_after(code, None)
+    }
+
+    /// Compiles the next version of the pattern that has `lock`, or a new one.
+    fn compile_after(
+        code: &str,
+        lock: Option<commonfabric_core_compiler::PlanLock>,
+    ) -> CompiledRules {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
         let request = CompileRequest {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), code.into())].into(),
-            lock: None,
             edits: Default::default(),
-            lock_mode: LockMode::Init,
+            lock_mode: match lock {
+                Some(_) => LockMode::Update,
+                None => LockMode::Init,
+            },
+            lock,
             limits: Default::default(),
         };
         let response = compile_in_process(&request);
@@ -17738,6 +17749,24 @@ export const Relay=pattern((s:PatternState<State>)=>{
             Ok(())
         }
 
+        /// How many events the rules here have sent that run as the creator, and
+        /// how many that run as a person.
+        fn sent_as(&self, dir: &std::path::Path) -> HostResult<[usize; 2]> {
+            use commonfabric_core_ir::plan::RulePrincipal;
+            let file = super::super::sharded_path(&dir.join("data"), self.id);
+            let rows =
+                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
+            let mut sent = [0, 0];
+            for (id, rule) in &self.plan.rules {
+                if matches!(rule.principal, RulePrincipal::Writer { .. }) {
+                    let personal = commonfabric_core_exec::firing::personal(&rule.principal);
+                    let events = rows.snapshot().scan_relation(self.key(id.0))?;
+                    sent[usize::from(personal)] += events.len();
+                }
+            }
+            Ok(sent)
+        }
+
         /// How many events the first rule here has sent, with those that were
         /// refused.
         fn sent(&self, dir: &std::path::Path) -> HostResult<usize> {
@@ -18611,22 +18640,132 @@ export const Reader=pattern((s:PatternState<State>)=>{
             drop(turn);
             rules_have_run(shared).await?;
             assert_eq!(*asked.lock().unwrap(), [7]);
-            let file = super::super::sharded_path(&dir.path().join("data"), reader.id);
-            let rows =
-                commonfabric_core_store::binding::ParkedRead::open(file.join("space.sqlite"))?;
-            let mut sent = [0, 0];
-            for (id, rule) in &reader.plan.rules {
-                if matches!(
-                    rule.principal,
-                    commonfabric_core_ir::plan::RulePrincipal::Writer { .. }
-                ) {
-                    let personal = commonfabric_core_exec::firing::personal(&rule.principal);
-                    let events = rows.snapshot().scan_relation(reader.key(id.0))?;
-                    sent[usize::from(personal)] += events.len();
-                }
-            }
-            assert_eq!(sent, [2, agents], "writer {n}");
+            assert_eq!(reader.sent_as(dir.path())?, [2, agents], "writer {n}");
         }
+        Ok(())
+    }
+
+    /// Sends the answer of a model that is asked about the number of a board.
+    const MODEL_READER: &str = r#"
+import {pattern,handler,once,generateText,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; saved:Default<{kind:string}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const save=handler<{kind:string},State>(({kind},s)=>{s.saved.push({kind});});
+export const Reader=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=save(s);
+ const n=board===undefined?0:board.n;
+ const kind=generateText({prompt:n>0?`${n}`:undefined}).result;
+ return {connect:connect(s),send,
+ saved:once(send,kind?{kind}:undefined,`${n}`).pending};
+});"#;
+
+    /// Nobody opens a page of the space with the rule. Each change of the board
+    /// asks the model again, also if the person who made it has left.
+    #[tokio::test]
+    async fn a_rule_asks_a_model_about_a_value_of_another_space() -> HostResult<()> {
+        for ended in [false, true] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _output) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let reader = RuleSpace::install(&directory, &peer, MODEL_READER, |_| {}).await?;
+            let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+            board.open_to_all(dir.path())?;
+            let shared = &directory.shared;
+            let asked = Arc::new(Mutex::new(vec![]));
+            let mut turn = shared.turn(reader.id).await.unwrap();
+            turn.slot.wake(shared, reader.id)?;
+            reader.connect_services(shared, &mut turn, &peer, &[(7, "model")], &asked)?;
+            reader.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            drop(turn);
+            for changes in [1, 2] {
+                let mut turn = shared.turn(board.id).await.unwrap();
+                turn.slot.wake(shared, board.id)?;
+                board.submit(shared, &mut turn, 1 + changes, &peer, "add")?;
+                let person = peer.session.principal;
+                let writer = match ended {
+                    true => RuleWriter::ended(person),
+                    false => RuleWriter::new(person, None),
+                };
+                shared.invalidate_from(board.id, Some(RuleCause::detached(writer)))?;
+                drop(turn);
+                rules_have_run(shared).await?;
+                let changes = usize::from(changes);
+                assert_eq!(asked.lock().unwrap().len(), changes, "ended {ended}");
+                assert_eq!(reader.sent_as(dir.path())?, [changes, 0], "ended {ended}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The model is asked about a card whose page has a later version by now. All
+    /// lines are in one table, which has the fields of that version.
+    #[tokio::test]
+    async fn a_rule_asks_a_model_about_a_card_from_before_a_save() -> HostResult<()> {
+        let page = |field: &str| {
+            r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+interface Bare {}
+interface Line {text:string FIELD}
+type CardInput={lines:Line[]};
+export const Card=pattern<CardInput,{n:number}>((s:PatternState<CardInput>)=>({n:s.lines.length}));
+type State={lines:Default<Line[],[]>; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
+const make=handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare>=Card({lines:[{text:"first"}]});
+    s.cards.push({piece});
+});
+const lend=handler<void,State>((_,s)=>{
+    const piece:InstanceRef<Bare>=Card({lines:s.lines});
+    s.cards.push({piece});
+});
+export const Page=pattern((s:PatternState<State>)=>({make:make(s),lend:lend(s)}));"#
+                .replace("FIELD", field)
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = open_watched(dir.path())?;
+        let shared = &directory.shared;
+        let reader = RuleSpace::install(&directory, &peer, MODEL_READER, |_| {}).await?;
+        let owner = RuleSpace::install_seeded(&directory, &peer, 9, &page(""), |_| {}).await?;
+        let mut turn = shared.turn(owner.id).await.unwrap();
+        owner.act(shared, &mut turn, (1, &peer), "make", None)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let instances = live.core.instances(peer.session.principal)?;
+        let mut made = instances
+            .iter()
+            .map(|view| view.instance_id)
+            .filter(|id| *id.as_bytes() != owner.instance);
+        let card = made.next().unwrap();
+        assert_eq!(made.next(), None);
+        let field = r#"; color:Default<string,"red">"#;
+        let (request, compiled) = compile_after(&page(field), Some(owner.lock.clone()));
+        let later = compiled.plan_hash;
+        live.save_system(peer.session, owner.plan.header.lineage, request, compiled)?;
+        let store = live.core.store();
+        let head = |id| store.read(|s| s.instance(id));
+        let page = commonfabric_core_ir::identity::Id::from_bytes(owner.instance);
+        assert_eq!(head(page)?.unwrap().plan.0, later);
+        assert_eq!(head(card)?.unwrap().plan.0, owner.hash);
+        drop(turn);
+        directory.park_idle(std::time::Duration::ZERO)?;
+        owner.open_to_all(dir.path())?;
+
+        let asked = Arc::new(Mutex::new(vec![]));
+        let mut turn = shared.turn(reader.id).await.unwrap();
+        turn.slot.wake(shared, reader.id)?;
+        reader.connect_services(shared, &mut turn, &peer, &[(7, "model")], &asked)?;
+        let card = RuleSpace {
+            instance: *card.as_bytes(),
+            ..owner
+        };
+        reader.act(shared, &mut turn, (2, &peer), "connect", Some(&card))?;
+        drop(turn);
+        rules_have_run(shared).await?;
+        assert_eq!(*asked.lock().unwrap(), [7]);
+        assert_eq!(reader.sent_as(dir.path())?, [1, 0]);
         Ok(())
     }
 
