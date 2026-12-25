@@ -310,7 +310,7 @@ pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
         .unwrap()
 }
 
-async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
+pub(super) async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
     let target = space_for_root(&mut owner).await;
@@ -8687,7 +8687,7 @@ export const Page = pattern((s:PatternState<State>)=>{
 
 /// A page over a state with a field that only the first person may read, and
 /// with a text editor if `editing`.
-fn owned_page(state: &str, content: &str, editing: bool) -> String {
+pub(super) fn owned_page(state: &str, content: &str, editing: bool) -> String {
     let source = r#"
 import {handler,isUnavailable,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];

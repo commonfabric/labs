@@ -1466,13 +1466,17 @@ For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
 Each listed principal can satisfy that clause. Everyone must be able to read who
 is listed, but it does not matter who chose the names. Use `AnyOf` for
-alternatives across several inputs. In a composed instance a committed change to
-the bound `participants: Principal[]` field changes the audience on the next
-snapshot. Restrict who can edit that field. A list inside an unrelated row
-cannot supply this binding, and the input cannot be linked to such a list. To
-manage access to a whole room, use a separate space and change its membership.
+alternatives across several inputs. The audience is whoever the stored field
+`participants: Principal[]` names now. When a handler of the pattern changes that
+field, open pages follow: they lose the value or get it. An event that changes
+the field is itself decided by the people from before it, so nobody joins and
+sends something for the new audience in one press. Restrict who can edit that
+field. A list inside an unrelated row cannot supply this binding, and the input
+cannot be linked to such a list. To manage access to a whole room, use a separate
+space and change its membership.
 
-A list with nobody in it means that nobody reads the value yet. The rest of the
+A list with nobody in it means that nobody reads the value yet, and so does a
+list that not everyone may read. The rest of the
 instance works as usual. A person who may write the field can also write it
 then, although they cannot read it afterward. Whoever comes into the list later
 reads what was written before.
