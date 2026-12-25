@@ -935,6 +935,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 actor,
                 request.sub_id,
                 last,
+                &request.held_plan_hashes,
                 replacement,
             )
             .ok()?

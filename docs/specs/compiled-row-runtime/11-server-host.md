@@ -132,7 +132,9 @@ whole life.
   position where the change index still holds them, and otherwise with the
   window again. To find the changes to a view, it needs the value that each
   input of the view had at that position. If it does not know one of them, it
-  sends the window again.
+  sends the window again. It also does so if the client does not name the
+  current plan among the plans that it holds, because changes to rows cannot
+  bring a view to a new plan (CLIENT-26).
 - **SERVER-19.** Evidence that a person made a gesture is passed through to
   the core as the client supplied it. The host constructs none and fills in
   no default
