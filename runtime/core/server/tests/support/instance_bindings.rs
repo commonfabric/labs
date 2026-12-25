@@ -10496,3 +10496,141 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+const SCRATCH_RANKED: &str = r#"
+import {myRole,pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title,role:""+myRole()}));
+"#;
+
+/// The pages of the test above, opened by the owner of all spaces, without a press of
+/// another person. `far` tells whether the page has the second reference.
+async fn scratch_open_pages(far: bool, editing: bool) {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let called = pattern(&mut owner, middle, PASSED, 3).await;
+    let mut n = 4;
+    for (name, space) in [("near", near), ("other space", middle)] {
+        let lock = pattern(&mut owner, space, SCRATCH_RANKED, n).await;
+        let card = instance(&mut owner, space, &lock, n + 1, &[("title", text("first"))]).await;
+        let card = if space == near {
+            Value::Ref(card.1)
+        } else {
+            address(&server, card)
+        };
+        n += 2;
+        for read in ["title", "role"] {
+            let (state, content) = if far {
+                (
+                    "card:InstanceRef<{title:string;role:string}>;far:InstanceRef<{renamed:string}>",
+                    r#"<p>{s.log}</p><p>{s.far.renamed==="yes"?"called":"not yet"}</p>"#,
+                )
+            } else {
+                (
+                    "card:InstanceRef<{title:string;role:string}>",
+                    "<p>{s.log}</p>",
+                )
+            };
+            let page = owned_page(state, content, editing).replace(
+                "s.log=\"none\";",
+                &format!("s.log=isUnavailable(s.card.{read})?\"withheld\":s.card.{read};"),
+            );
+            let page = pattern(&mut owner, near, &page, n).await;
+            n += 1;
+            for _ in 0..12 {
+                let other =
+                    instance(&mut owner, middle, &called, n, &[("title", text("far"))]).await;
+                let mut inputs = vec![("card", card.clone())];
+                if far {
+                    inputs.push(("far", address(&server, other)));
+                }
+                let app = instance(&mut owner, near, &page, n + 1, &inputs).await;
+                let event = unit_event(&mut owner, app, "copy", n + 2).await;
+                n += 3;
+                let reply = invoke_when_free(&mut owner, event).await;
+                let shown = open(&server, 1, app, &page).await;
+                eprintln!(
+                    "SCRATCH {name} {read} editor {editing} far {far}: {:?}, shown {}",
+                    reply.outcomes[0].kind,
+                    matches!(shown, ServerMessage::First(_)),
+                );
+            }
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn scratch_pages_with_the_second_reference() {
+    scratch_open_pages(true, false).await;
+}
+
+#[tokio::test]
+async fn scratch_editor_pages_with_the_second_reference() {
+    scratch_open_pages(true, true).await;
+}
+
+#[tokio::test]
+async fn scratch_pages_without_the_second_reference() {
+    scratch_open_pages(false, false).await;
+}
+
+#[tokio::test]
+async fn scratch_editor_pages_without_the_second_reference() {
+    scratch_open_pages(false, true).await;
+}
+
+/// The owner opens a page that shows a card of another space, first while nothing else
+/// happens there and then while the card changes all the time.
+async fn scratch_page_beside_changes(editing: bool) {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let called = pattern(&mut owner, middle, PASSED, 3).await;
+    let far = instance(&mut owner, middle, &called, 4, &[("title", text("far"))]).await;
+    let content = r#"<p>{s.far.renamed==="yes"?"called":"not yet"}</p>"#;
+    let page = owned_page("far:InstanceRef<{renamed:string}>", content, editing);
+    let page = pattern(&mut owner, near, &page, 5).await;
+    let inputs = [("far", address(&server, far))];
+    let app = instance(&mut owner, near, &page, 6, &inputs).await;
+    let event = unit_event(&mut owner, far, "rename", 7).await;
+    for changing in [false, true] {
+        eprintln!("SCRATCH editor {editing}, changing {changing}: begins");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = changing.then(|| {
+            let (stop, event) = (stop.clone(), event.clone());
+            let url = format!("ws://{}/ws", server.addr);
+            tokio::spawn(async move {
+                let mut tab = socket::authenticate_url(url, 1).await;
+                let mut sent = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut event = event.clone();
+                    sent += 1;
+                    event.client_event_id = [sent.to_le_bytes().to_vec(), vec![7; 28]].concat();
+                    invoke_when_free(&mut tab, event).await;
+                }
+                sent
+            })
+        });
+        let mut shown = 0;
+        for _ in 0..60 {
+            let reply = open(&server, 1, app, &page).await;
+            shown += usize::from(matches!(reply, ServerMessage::First(_)));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let sent = match writer {
+            Some(writer) => writer.await.unwrap(),
+            None => 0,
+        };
+        eprintln!(
+            "SCRATCH editor {editing}, changing {changing}: shown {shown} of 60, {sent} changes"
+        );
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn scratch_page_beside_changes_of_its_card() {
+    scratch_page_beside_changes(false).await;
+}
+
+#[tokio::test]
+async fn scratch_editor_page_beside_changes_of_its_card() {
+    scratch_page_beside_changes(true).await;
+}

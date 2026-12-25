@@ -529,7 +529,9 @@ impl Subscription {
         // its outcome, before the rows. A new window waits for its rows.
         let results = fanout.is_some() && self.browser.as_ref().is_some_and(|b| b.has_results());
         let current = std::cell::RefCell::new(None);
-        let compute = |named| {
+        let compute = |named: Option<super::cursor::Named>| {
+            let narrowed = named.is_some();
+            let busy_before = live.application.busy_sources.borrow().len();
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
             let mut scan = None;
@@ -584,6 +586,31 @@ impl Subscription {
             if dependencies.contains(&live.core.space_id()) {
                 let root = live.reader.borrow_mut().read(|s| s.root_instance());
                 dependencies.extend(root.ok().flatten().map(|root| *root.id.as_bytes()));
+            }
+            if check_loads() {
+                let short = |id: &[u8; 32]| hex::encode(&id[..4]);
+                let worker = &live.application;
+                let read: Vec<_> = worker
+                    .observed
+                    .borrow()
+                    .iter()
+                    .map(|(id, o)| (short(id), o.basis.generation, o.basis.position))
+                    .collect();
+                let remote = worker.remote.borrow();
+                eprintln!(
+                    "LOADS view {} narrowed={narrowed} delta={delta} reader={} result={} failure={failure:?} busy before={busy_before} busy={:?} lacking={:?} closed={:?} read={read:?}",
+                    self.window.slot.0,
+                    short(&peer.session.principal.0),
+                    rendered.is_some(),
+                    worker
+                        .busy_sources
+                        .borrow()
+                        .iter()
+                        .map(short)
+                        .collect::<Vec<_>>(),
+                    remote.lacking.iter().map(short).collect::<Vec<_>>(),
+                    remote.closed.iter().map(short).collect::<Vec<_>>(),
+                );
             }
             (rendered, failure, dependencies)
         };

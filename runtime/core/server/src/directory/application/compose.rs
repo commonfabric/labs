@@ -2391,6 +2391,15 @@ impl Live {
                     match self.available(external, projected) {
                         Ok(expiry) => current.provider_expiry.include(expiry),
                         Err(reason) => {
+                            if crate::exec_core::cursor::check_loads() {
+                                eprintln!(
+                                    "LOADS no value of an instance: {reason:?}, in use {}",
+                                    self.application
+                                        .busy_sources
+                                        .borrow()
+                                        .contains(&address.space)
+                                );
+                            }
                             let world = &mut members.host.world;
                             unavailable_instance(world, &d.plan, id, interface, audience, reason);
                             // This comes before `external_arguments`, which also
