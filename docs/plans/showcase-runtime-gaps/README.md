@@ -51,7 +51,7 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 45 | The shell asks once for what it needs after the content |  |  | | ☐ | | | ☐ | ☐ | not started |
 | 46 | A handler bound directly to `oncf-selection-change` gets the selection, or is refused |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; tried in Chrome: every selection is refused; after the current list |
 | 47 | A child may read a field that only one handler writes |  | Showcase builder | `claude/showcase-child-reads` | ☐ | #11410 | | ☐ | ☐ | building: written, and CI builds it (draft) |
-| 48 | A child with a handler may take an object written in place |  | Showcase builder | | ☐ | | | ☐ | ☐ | not started; specified below; after item 47 |
+| 48 | A child with a handler may take an object written in place |  | Showcase builder | `claude/showcase-object-for-child` | ☐ | #11415 | | ☐ | ☐ | building: both causes get a message that shows the way that works (draft) |
 | 49 | The evaluator spends less on labels and memory |  | Showcase confirmer | `claude/evaluator-label-joins` | ☐ | #11363 |  | ☐ | ☐ | the draft #11363 is taken over by item 63 and then closed |
 | 50 | A pattern cannot cover the message of its own refused press | | | | ☐ | | | ☐ | ☐ | not started; small, in `lib-shell` |
 | 51 | A value from a row does not get the authorship of the person who presses | | | | ☐ | | | ☐ | ☐ | not started; security; built by the plan for the runtime's layers, see below |
