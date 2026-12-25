@@ -3,7 +3,7 @@
 
 use super::{
     cross_space_verbs::{holds, refused},
-    instance_bindings::{fork_now, instance, pattern},
+    instance_bindings::{fork_now, instance, pattern, text},
     *,
 };
 
@@ -204,7 +204,7 @@ import {{pattern, UI, type AnyOf, type Confidential, type CurrentPrincipal, type
 type Person<P> = {{type: "https://commonfabric.org/cfc/atom/User"; subject: P}};
 type State = {{
     secret: Confidential<Default<string, "hidden">, readonly [{readers}]>;
-    name: Default<string, "Board">;
+    name: string;
 }};
 export const Page = pattern((s: PatternState<State>) => ({{
     name: s.name, secret: s.secret, [UI]: <p>{{s.name}}</p>
@@ -212,7 +212,8 @@ export const Page = pattern((s: PatternState<State>) => ({{
 "#
     );
     let lock = pattern(&mut ana, space, &board, 30).await;
-    let board = instance(&mut ana, space, &lock, 31, &[]).await;
+    let name = [("name", text("Board"))];
+    let board = instance(&mut ana, space, &lock, 31, &name).await;
     // The page shows a value of the board, or draws the board's own view.
     for (nonce, shown) in [(32, "{s.board.name}"), (42, "{s.board}")] {
         let drawing = PAGE.replace("SHOWN", shown);
