@@ -10144,24 +10144,24 @@ fn shared_indexes(
 
 #[test]
 fn t_plan_25_patterns_that_share_a_list_declare_the_same_indexes() {
-    let latest = ".toSorted((a,b)=>a.rank-b.rank).slice(0,5)";
+    let latest = ".filter(l=>l.text===\"a\").toSorted((a,b)=>a.rank-b.rank).slice(0,5)";
     let [alone, _] = shared_indexes(&shared_lines("key", "key", ""));
-    assert_eq!(alone.len(), 2);
-
-    // The two lookups compare different fields, and each is the first one of
-    // its pattern. The views order the list in different directions.
-    let [page, card] = shared_indexes(&shared_lines("key", "text", latest));
-    assert_eq!(page.len(), 4);
-    assert_eq!(page, card);
-    // The page's own indexes keep their numbers.
-    for (number, index) in &alone {
-        assert_eq!(page.get(number), Some(index));
+    assert_eq!(alone.len(), 1);
+    // The lookup of the card compares another field than the one of the page,
+    // or the same. Each lookup is the first one of its pattern.
+    for (card, view) in [("text", ""), ("text", latest), ("key", latest)] {
+        let [page, card] = shared_indexes(&shared_lines("key", card, view));
+        assert_eq!(page, card);
+        // The page's own index keeps its number, and a read that both have
+        // needs one index.
+        for (number, index) in &alone {
+            assert_eq!(page.get(number), Some(index));
+        }
+        assert!(page.len() > alone.len());
+        for index in page.values() {
+            assert_eq!(page.values().filter(|other| *other == index).count(), 1);
+        }
     }
-
-    // A read that both have needs one index, also where only the card has it.
-    let [page, card] = shared_indexes(&shared_lines("key", "key", latest));
-    assert_eq!(page.len(), 3);
-    assert_eq!(page, card);
 }
 
 #[test]

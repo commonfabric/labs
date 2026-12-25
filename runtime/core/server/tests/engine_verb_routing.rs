@@ -2300,16 +2300,16 @@ async fn patterns_that_read_a_shared_list_in_different_ways_both_write_it() {
     use commonfabric_core_store::schema::Value;
     let source = notes_with(
         r#"interface Shown { total: number }
-interface Entry { text: string; rank: number }
+interface Entry { text: string; kind: string; rank: number }
 type Shared = { title: Default<string, "Note">; entries: Entry[] };
 const append = handler<void, Pick<Shared, "entries">>((_, s) => {
   if (s.entries.some(entry => entry.rank === 2)) return;
-  s.entries.push({ text: "child", rank: 2 });
+  s.entries.push({ text: "child", kind: "all", rank: 2 });
 });
 export const Note = pattern((s: PatternState<Shared>) => ({
   append: append(s),
   total: s.entries.length,
-  texts: s.entries.toSorted((a, b) => a.rank - b.rank).slice(0, 3),
+  texts: s.entries.filter(entry => entry.kind === "all").toSorted((a, b) => a.rank - b.rank).slice(0, 3).map(entry => ({ text: entry.text })),
   [UI]: <p>{s.title}</p>
 }));"#,
         r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
@@ -2322,7 +2322,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     .replace(
         r#""title">>((_, s) => { s.title = "Closed"; });"#,
         r#""topics">>((_, s) => {
-  const piece: InstanceRef<Shown> = Note({ title: "New", entries: [{ text: "own", rank: 9 }] });
+  const piece: InstanceRef<Shown> = Note({ title: "New", entries: [{ text: "own", kind: "all", rank: 9 }] });
   s.topics.push({ name: "keeps", piece });
 });"#,
     )
@@ -2331,7 +2331,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         r#""count" | "shared">>((_, s) => {
   for (let i = 0; i < 500; i++) {
     const rank = s.count * 500 + i;
-    s.shared.push({ text: `entry ${rank}.`, rank });
+    s.shared.push({ text: `entry ${rank}.`, kind: "all", rank });
   }"#,
     )
     .replace(
@@ -2342,7 +2342,8 @@ export const Note = pattern((s: PatternState<Shared>) => ({
     )
     .replace(
         "  count: s.count,\n",
-        "  last: s.shared.toSorted((a, b) => b.rank - a.rank).slice(0, 3),\n",
+        r#"  last: s.shared.filter(entry => entry.kind === "all").toSorted((a, b) => b.rank - a.rank).slice(0, 3).map(entry => ({ text: entry.text })),
+"#,
     );
     let (dir, hash, lock) = seed_pattern(&source);
     let child = PlanHash(compile_board(&source).links[0].plan_hash);
