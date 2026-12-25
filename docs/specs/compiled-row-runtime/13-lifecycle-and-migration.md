@@ -62,8 +62,9 @@ permanent identifiers, and a reader and a writer agree by identifier
 | --- | --- | --- |
 | A new field with a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
+| A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
-| A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; a relation is split or merged | A migration function | The affected rows, in logged batches |
+| A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; an optional field becomes required; a relation is split or merged | A migration function | The affected rows, in logged batches |
 | A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
