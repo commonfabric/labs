@@ -18781,7 +18781,9 @@ export const Page=pattern((s:PatternState<State>)=>({
             ..owner
         };
         reader.act(shared, &mut turn, (2, &peer), "connect", Some(&card))?;
-        drop(turn);
+        // The commit itself stores the request, which the server sends then.
+        assert!(turn.slot.live.as_ref().unwrap().application.pending);
+        shared.deliver(turn);
         rules_have_run(shared).await?;
         assert_eq!(*asked.lock().unwrap(), [7]);
         assert_eq!(reader.sent_as(dir.path())?, [1, 0]);
