@@ -3145,8 +3145,32 @@ fn mounted_references_route_both_field_and_verb_gestures() {
     }
 }
 
+/// CLIENT-46: the server compares the place that a page predicted with its own.
 #[test]
-fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependents() {
+fn each_run_of_one_plan_gives_a_new_row_the_same_place() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let mut other = plan.clone();
+    other.header.lineage = LineageId([7; 32]);
+    let place = |plan: &ExecutablePlan| {
+        let mut first = baseline(plan);
+        first.rows.clear();
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let [Change::Mount { instance, .. }] = core.tick(0.).unwrap().changes[..] else {
+            panic!()
+        };
+        core.submit(click(instance), 1.).unwrap();
+        let follow = core.submit(click(instance), 2.).unwrap().event.unwrap();
+        let (_, cause) = follow.causes.iter().next().unwrap();
+        cause.creation.place.unwrap()
+    };
+    assert_eq!(place(&plan), place(&plan));
+    assert_ne!(place(&plan), place(&other));
+}
+
+#[test]
+fn predicted_owner_uses_site_and_ordinal_and_only_its_own_answer_refuses_an_event() {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
     for allocated in [false, true] {
@@ -3163,14 +3187,10 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
         assert_eq!(follow.causes.len(), 1);
         let (provisional, cause) = follow.causes.iter().next().unwrap();
         assert_eq!(follow.owning_row, Some(*provisional.as_bytes()));
-        assert_eq!(
-            cause,
-            &AllocationCause {
-                event: create.id.clone(),
-                site: SiteId([3; 32]),
-                ordinal: 0
-            }
-        );
+        assert_eq!(cause.event, create.id);
+        let made = &cause.creation;
+        assert_eq!((made.site, made.ordinal), (SiteId([3; 32]), 0));
+        assert!(made.place.is_some());
         let mut allocations = vec![Allocation {
             site: SiteId([4; 32]),
             ordinal: 0,
@@ -3183,17 +3203,24 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
                 confirmed: [8; 32],
             });
         }
-        let settlement = Settlement {
+        let created = Settlement {
             id: create.id,
             outcome: Outcome::Committed,
             allocations,
         };
-        for sequence in 2..=3 {
+        // The server can find the row by its place although the answer lists
+        // no row with the predicted ordinal.
+        let refused = Settlement {
+            id: follow.id.clone(),
+            outcome: Outcome::Refused,
+            allocations: vec![],
+        };
+        for (sequence, settlement) in (2..).zip([created.clone(), created, refused]) {
             core.frame(Frame {
                 sequence,
                 plans: vec![],
                 deltas: vec![],
-                settlements: vec![settlement.clone()],
+                settlements: vec![settlement],
             })
             .unwrap();
             let batch = core.tick(3.).unwrap();
@@ -3201,7 +3228,7 @@ fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependen
                 batch.changes.iter().any(
                     |change| matches!(change,Change::Refused{event:Some(id)} if id==&follow.id)
                 ),
-                !allocated && sequence == 2
+                sequence == 4
             );
         }
     }
@@ -4106,6 +4133,87 @@ fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
                 .is_ok(),
             !active
         );
+    }
+}
+
+/// A browser can tell a row that it gets from one that it does not get. So the
+/// row must have nothing that its person may not read: no stored label, no label
+/// that the plan declares, and no private field that the row lacks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_row_for_prediction_has_nothing_that_its_reader_may_not_read() {
+    let public = fixture();
+    let mut private = fixture();
+    let readers = |value: &str| PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [PolicyAtom {
+                    kind: atom_kind::USER,
+                    parameters: vec![AtomParameter::Principal {
+                        value: value.into(),
+                    }],
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                }]
+                .into(),
+            }]
+            .into(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        authorized_writers: None,
+        represented_principal: None,
+    };
+    private.policies.insert(PolicyId(11), readers("ada"));
+    let relation = private.relations.get_mut(&REL).unwrap();
+    relation.fields.get_mut(&KEY).unwrap().floor = Some(PolicyId(11));
+
+    let plain = confirmed(1, 1);
+    let mut empty = plain.clone();
+    empty.row.fields.clear();
+    let mut labeled = plain.clone();
+    labeled.row.field_labels.insert(KEY.0, 1);
+    let mut unknown = plain.clone();
+    unknown.row.labels.existence = 2;
+    let mut evidence = plain.clone();
+    evidence.row.labels.integrity = 1;
+    let mut expired = plain.clone();
+    expired.row.expiry = Some(-1);
+    let class = |id| {
+        (id == 1).then(|| Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            integrity: vec![],
+        })
+    };
+    // The answers for Ada and for Ben.
+    for (plan, row, expected) in [
+        (&public, &plain, [true, true]),
+        (&public, &empty, [true, true]),
+        (&public, &labeled, [true, false]),
+        (&public, &unknown, [false, false]),
+        (&public, &evidence, [false, false]),
+        (&public, &expired, [false, false]),
+        (&private, &plain, [true, false]),
+        (&private, &empty, [true, false]),
+        (&private, &labeled, [true, false]),
+    ] {
+        let verified = verify_plan(plan).unwrap();
+        let mut first = baseline(plan);
+        for (person, expected) in ["ada", "ben"].into_iter().zip(expected) {
+            first.session.principal = person.into();
+            let release = release::Release {
+                plan: &verified,
+                policy: &first.policy,
+                session: &first.session,
+            };
+            let labels = LabelDictionary::new();
+            let (viewer, display) = first.policy.session(&first.session, 0, &labels).unwrap();
+            let clearances = [viewer.clearance(), &display];
+            let mut admission = release.admission(clearances, class).unwrap();
+            for _ in 0..2 {
+                assert_eq!(admission.admits(row), expected, "{person}, {row:?}");
+            }
+        }
     }
 }
 
