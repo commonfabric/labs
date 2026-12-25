@@ -1350,13 +1350,23 @@ instance works as usual. A person who may write the field can also write it
 then, although they cannot read it afterward. Whoever comes into the list later
 reads what was written before.
 
-A value can also keep the people whom a role had when the value was written.
-That happens to an event argument that declares readers itself, to what a
-handler copies or computes from a protected field, and to a row that a new
-instance gets if one clause names both the role and `CurrentPrincipal`. Such a
-value does not open to somebody who comes into the list later. An event argument
-that only the people of a role may read is refused if its sender is not one of
-them.
+Take somebody off the list, and they no longer read a field that names the role
+alone. That does not hold for every value. A value can keep the people whom a
+role had when the value was written. That happens to an event argument that
+declares readers itself, to what a handler copies or computes from a protected
+field, and to a row that a new instance gets if one clause names both the role
+and `CurrentPrincipal`. Such a value does not open to somebody who comes into the
+list later. If its field also names `CurrentPrincipal` in the same clause, as in
+"the person who writes it or a baker", **somebody who has left the list still
+reads it**. This holds until a stored label can name the list, which is the later
+step of change 1 in the
+[plan for authors](../../plans/runtime-layers/13-authors.md#changes).
+
+Until then, end somebody's access by storing the value in a field whose readers
+are the role alone, `Confidential<string, readonly [UserRole<"participants">]>`,
+or use a separate space and take the person out of it. Neither takes back what
+they have already received. An event argument that only the people of a role may
+read is refused if its sender is not one of them.
 
 An instance that names a role needs a value for that input when it is made. Pass
 an empty list, also if the input has a default.
