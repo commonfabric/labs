@@ -725,6 +725,7 @@ impl BrowserBindings {
         &self,
         plan: &ExecutablePlan,
         access: Option<composition::SpaceAccess>,
+        policy: &BrowserPolicy,
         reader: &BrowserSession,
         projection: &mut world::Projection,
         classes: &LabelStore,
