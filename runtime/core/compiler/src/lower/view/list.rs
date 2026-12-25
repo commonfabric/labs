@@ -1880,6 +1880,32 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    /// The instance and the field, if `e` is a list of an instance or gives
+    /// another value where that is absent. A required instance has an input for
+    /// each of its lists.
+    fn list_of_optional(&self, file: &str, e: &'a Expression<'a>) -> Option<(String, String)> {
+        let list = match e.get_inner_expression() {
+            Expression::LogicalExpression(either) => either.left.get_inner_expression(),
+            e => e,
+        };
+        let member = match list {
+            Expression::StaticMemberExpression(member) => &**member,
+            Expression::ChainExpression(chain) => match &chain.expression {
+                ChainElement::StaticMemberExpression(member) => &**member,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let instance = member.object.get_inner_expression().span();
+        let checked = self.graph.checked(file, instance).ok()?;
+        if !matches!(checked.present(), Ty::Instance(_)) {
+            return None;
+        }
+        let text = self.graph.sources[file].program.source_text;
+        let instance = text[instance.start as usize..instance.end as usize].to_owned();
+        Some((instance, member.property.name.to_string()))
+    }
+
     // Keep the query site through aliases. A constant can be declared far
     // from the map that needs row identity.
     fn list_source(
@@ -2048,6 +2074,16 @@ impl<'a> Lower<'a, '_> {
             return self.union(pipe, &file, sources, e.span());
         }
         let Expression::CallExpression(c) = e.get_inner_expression() else {
+            if let Some((instance, list)) = self.list_of_optional(&file, e) {
+                let message = format!(
+                    "`{instance}` is an instance that can be absent, and a page cannot list its \
+                     `{list}` in this place. Put the list into a pattern that takes the instance \
+                     as its argument, as in `{instance} && <Items topic={{{instance}}} />` with \
+                     `const Items = pattern(({{ topic }}: PatternState<{{ topic: Topic }}>) => \
+                     ({{ [UI]: <ul>{{topic.{list}.map((x) => <li>{{x.title}}</li>)}}</ul> }}))`",
+                );
+                return Err(self.plan_error(&file, e.span(), message));
+            }
             return Err(self.plan_error(&file, site, "expected a list pipeline"));
         };
         let args = c

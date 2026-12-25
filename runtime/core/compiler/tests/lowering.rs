@@ -13151,6 +13151,34 @@ fn collection_flow_helper_writes_reach_caller_aliases() {
 
 /// Every way that the messages name has to compile.
 #[test]
+fn the_message_about_a_list_of_an_optional_instance_names_what_compiles() {
+    let source = |shown: &str| {
+        request(&format!(
+            r#"import {{type InstanceRef, pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+type Topic = InstanceRef<{{ count: number; items: {{ title: string }}[] }}>;
+type State = {{ mine?: Topic }};
+const Items = pattern(({{ topic }}: PatternState<{{ topic: Topic }}>) => ({{ [UI]: <ul>{{topic.items.map((x) => <li>{{x.title}}</li>)}}</ul> }}));
+export default pattern((s: PatternState<State>) => ({{ [UI]: <div>{{{shown}}}</div> }}));"#
+        ))
+    };
+    for shown in [
+        "s.mine !== undefined && <ul>{s.mine.items.map((x) => <li>{x.title}</li>)}</ul>",
+        "s.mine && s.mine.items.map((x) => <li>{x.title}</li>)",
+        "(s.mine?.items ?? []).map((x) => <li>{x.title}</li>)",
+    ] {
+        let message = refused(&source(shown), "PLAN-61").message;
+        for part in [
+            "`s.mine` is an instance that can be absent",
+            "`s.mine && <Items topic={s.mine} />`",
+            "topic.items.map(",
+        ] {
+            assert!(message.contains(part), "{shown}: {message}");
+        }
+    }
+    accepted(&source("s.mine && <Items topic={s.mine} />"));
+}
+
+#[test]
 fn the_message_about_a_list_of_the_state_names_what_compiles() {
     let source = |helper: &str, body: &str| {
         request(&format!(
