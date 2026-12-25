@@ -177,7 +177,8 @@ impl Homes {
             .filter(|w| w.source == WishSource::Home)
             .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
         let root = self.get(person.0)?;
-        (fallback && root.admits(|l| auth.admits_read_label(l))).then_some((person, root))
+        (fallback && auth.admits_read_home() && root.admits(|l| auth.admits_read_label(l)))
+            .then_some((person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -232,7 +233,8 @@ impl Homes {
             };
         }
         if let Some(root) = own
-            && verified.is_none_or(|v| root.admits(|label| v.admits_label(label)))
+            && verified
+                .is_none_or(|v| v.owner_metadata() && root.admits(|label| v.admits_label(label)))
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -747,7 +749,7 @@ impl Snapshot {
             partition: partition(actor),
             ..Default::default()
         };
-        let lock = core.lineage_lock(root.lineage)?;
+        let lock = core.instance_lock(root.lineage, root.plan)?;
         let relations = plan
             .relations
             .iter()
@@ -1078,13 +1080,18 @@ impl Roots {
     /// The person whom the session reads for, if the person may read the space.
     pub(super) fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
-        role(person, &self.roles)?.can_read().then_some(person)
+        let auth = self.sessions.get(&actor.id)?;
+        (role(person, &self.roles)?.can_read() && auth.admits_read_space(&self.roles))
+            .then_some(person)
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
     /// that the session reads for if the actor may not read here.
     pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
-        if role(actor.principal, &self.roles).is_some_and(Role::can_read) {
+        let auth = self.sessions.get(&actor.id);
+        if role(actor.principal, &self.roles).is_some_and(Role::can_read)
+            && auth.is_none_or(|auth| auth.admits_space(&self.roles))
+        {
             return actor.principal;
         }
         self.reader(actor).unwrap_or(actor.principal)
@@ -1095,6 +1102,10 @@ impl Roots {
             .get(&actor.id)
             .is_none_or(|auth| auth.live(crate::lifecycle::now()).is_ok())
             && (role(actor.principal, &self.roles).is_some_and(Role::can_read)
+                && self
+                    .sessions
+                    .get(&actor.id)
+                    .is_none_or(|auth| auth.admits_space(&self.roles))
                 || self.reader(actor).is_some())
     }
 
@@ -1167,6 +1178,7 @@ impl Roots {
             auth,
             (auth.covers(&self.space)
                 && auth.cap().can_read()
+                && auth.admits_space(&self.roles)
                 && role(actor.principal, &self.roles).is_some_and(Role::can_read))
             .then_some(actor.principal),
             self.reader(actor),
@@ -1295,6 +1307,10 @@ impl BrowserBindings {
             .iter()
             .filter(|row| self.assets.root(row.plan).is_some())
             .collect::<Vec<_>>();
+        // A space that wakes usually holds all of this already.
+        if rows.is_empty() && store.roots_installed(owner, &instances)? {
+            return Ok(());
+        }
         store.write(|w| {
             let new = w.initialize_root(owner)?;
             for instance in &instances {

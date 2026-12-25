@@ -77,14 +77,61 @@ the results of work above the list, and of its own work that is the same for
 every row, do not count, however many there are.
 
 To hide a child, use a conditional such as
-`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
-side. When that side is selected, the child and its controls are absent.
+`{state.ready ? <p>Ready</p> : null}`. The literal `null`, or `undefined`, can
+go on either side. When that side is selected, the child and its controls are absent.
 
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
 Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
+
+**Send an entered value together with a value of the view.** Let the arrow of
+the event take one parameter, and pass a field of it to the handler.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  round: Default<number, 1>;
+  notes: Default<{ round: number; text: string }[], []>;
+}
+
+const add = handler<{ round: number; text: string }, State>((e, s) => {
+  s.notes.push({ round: e.round, text: e.text.trim() });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <cf-message-input
+        buttonText="Pin"
+        oncf-send={(e) => pin({ round: s.round, text: e.message })}
+      />
+    ),
+  };
+});
+```
+
+- The parameter has the fields that a handler bound directly to this event can
+  read, and needs no type. An `input`, a `textarea` and a `select` send
+  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
+  text components send `e.value` when their text changes or is submitted.
+  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
+  `e.files` with `oncf-files`. The compiler lists the fields if you name another
+  one.
+- Pass each value unchanged. The compiler refuses `e.message.trim()` in the
+  arrow, so compute with the value in the handler.
+- An event that sends nothing, such as a click, takes an arrow without a
+  parameter.
 
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
@@ -233,6 +280,9 @@ or the list whose fields or indexes changed. Creation works again when you save
 the earlier version. A new list is no problem, because it gets a table of its
 own.
 
+If you remove the created pattern from the source, its instances stay too. The
+pages that refer to them still show them.
+
 ```tsx
 // Shown as a compiled pattern.
 import {
@@ -330,6 +380,17 @@ A new instance starts with public data only:
   an argument or a first row does not open.
 - A `PatternRef` takes no rows, because its caller does not know the columns of
   the pattern behind it.
+
+An instance can store a `PatternRef` that another instance gave it. Two such
+references are equal if they name the same pattern in the same version of the
+same source, bind the same instances, and the same person bound them. A stored
+reference does not need the instance that supplied it. After an update of the
+source that has the pattern, it gives the version that the space runs. If the
+updated source no longer has the pattern, if a bound instance is removed, or if
+a bound instance no longer gives what the pattern needs, a view paints nothing
+for the reference, and the server refuses an event that creates an instance from
+it with `policy`. The same refusal applies if the pattern now requires an input
+that nothing binds. The rest of the view and the other rows stay as they are.
 
 `cf test` shows the values of an instance that a handler created. It does not run
 the events of that instance, so a test cannot call its verbs, and its `once` and
@@ -513,6 +574,29 @@ export const Board = pattern((state: PatternState<State>) => ({
   ),
 }));
 ```
+
+A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
+nothing while it holds no instance. To show something else instead, write
+`{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
+`null`. As everywhere in a pattern, it replaces only an absent value.
+
+The two sides of a condition in braces can show different kinds of values. One
+can be an element and the other an instance, a text or a `map`, as in
+`{state.open ? state.card : <p>Closed</p>}`. A `map` cannot stand before `||`,
+because a list without rows is a value too: ask for the length, as in
+`{state.rows.length > 0 ? state.rows.map(…) : <p>None</p>}`.
+`{state.open && state.title}` shows nothing while `state.open` is false. The same
+holds for what a `map` in braces returns for each entry.
+
+Two results differ from React. A boolean shows as `true` or `false`, so write
+`{state.open ? "yes" : "no"}`. `{state.count && state.title}` shows nothing for
+a count of 0, where React shows the 0.
+
+A list of texts, numbers or booleans in braces shows them one after the other,
+with nothing between them. An entry that is absent or `null` adds nothing. A
+row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
+instances that is no `map`. Write the field to show, or a `map` that says what
+to show of each entry.
 
 The instance can use any pattern that exports the declared fields. Its controls
 work as on its own page, except for shared editors and `PerSession` fields
@@ -1347,6 +1431,9 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+If the browser composes a page that also has a text editor, the place of an
+optional instance from a stored reference stays empty. Where the server composes
+the page, a text editor makes no difference.
 
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
@@ -2295,6 +2382,12 @@ export default pattern((s: PatternState<State>) => ({
 - A coordinate or a size is a number, as in `cx={6}`, or a text, as in
   `width="50%"`. `opacity`, `fill-opacity` and `stroke-opacity` are from 0 to 1.
 - `fill` and `stroke` take a color name or a color such as `#27476b`.
+- `transform` takes up to eight of `translate(x y)`, `scale(x y)` and
+  `rotate(degrees x y)`, with numbers that have no unit, as in
+  `` <g transform={`translate(${x} ${y}) rotate(-45)`}> ``. The second number of
+  `translate` and `scale` and the center of `rotate` can be left out. To animate
+  a turn, put the drawing in an element with a
+  [`transform` style](style.md#turn-move-and-scale).
 - The compiler refuses a literal that the attribute does not accept. If a
   computed value is not accepted, the browser leaves out that one attribute and
   names it in the console.
@@ -2421,7 +2514,7 @@ cf read "$app/count"
 Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
 which lets the next save from this directory refuse to overwrite someone
 else's. Leave that file out of version control. An upgrade changes every instance of that
-lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+lineage in the space, except the instances that a handler created. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
