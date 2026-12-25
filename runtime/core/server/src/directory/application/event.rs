@@ -3334,7 +3334,7 @@ impl Execution<'_> {
             let known = |id| self.foreign_instance(&external, id);
             target.instance().and_then(known).is_some()
         };
-        if !full && run.changes.iter().any(|entry| leaves(&entry.change)) {
+        if false && !full && run.changes.iter().any(|entry| leaves(&entry.change)) {
             return self.prepare(
                 input, installed, instance, handler, event, registry, true, prefix,
             );
