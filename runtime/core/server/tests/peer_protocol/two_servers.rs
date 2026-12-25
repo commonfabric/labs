@@ -648,8 +648,8 @@ async fn a_view_follows_an_instance_of_its_viewers_home_to_another_server() {
     pair.stop().await;
 }
 
-/// A card wishes for the home. The view that lists
-/// the card keeps the name. A view that lists an instance of the home follows it.
+/// A card wishes for the home. The view that lists the card keeps the name. A
+/// view that lists an instance of the home follows it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_view_keeps_what_a_card_of_its_own_space_wished() {
     let pair = Pair::start().await;
@@ -687,7 +687,7 @@ async fn a_view_follows_a_home_that_a_card_reads_by_an_address() {
     let pair = Pair::start().await;
     let mut owner = pair.consumer.client(OWNER).await;
     let mut own = pair.install_root(&mut owner, 60, PROFILE, true).await;
-    let card = pair.install_root(&mut owner, 70, NAMING_CARD, false).await;
+    let card = pair.consumer.install(&mut owner, 70, NAMING_CARD).await;
     show(&mut owner, &card.instance, &own.instance, 50).await;
     show(&mut owner, &pair.home.instance, &card.instance, 51).await;
     let mut session = pair.session(OWNER).await;
