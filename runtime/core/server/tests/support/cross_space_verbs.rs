@@ -1263,6 +1263,86 @@ async fn a_called_verb_waits_for_a_home_that_cannot_open() {
     spaces.stop().await;
 }
 
+/// A view that stores references to boards. Only `look` reads a board.
+const KEEPER: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Default,UI}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number}>;
+type Entry = {board:Board;note:string};
+type State = {board?:Board;kept:Default<Entry[],[]>;chosen:Default<number,0>;seen:Default<number,0>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const choose = handler<{board:Board},State>(({board},s)=>{s.board=board;s.chosen+=1;});
+const keep = handler<{entry:Entry},State>(({entry},s)=>{s.kept.push({board:entry.board,note:entry.note});});
+const look = handler<void,State>((_,s)=>{s.seen=(s.board?.n??-1)+1;});
+export const View = pattern((s:PatternState<State>)=>{
+    const {board}=s;
+    return {
+    connect:connect(s),choose:choose(s),keep:keep(s),look:look(s),
+    chosen:s.chosen,kept:s.kept.length,seen:s.seen,
+    [UI]:<div>
+        {board!==undefined && <button onClick={()=>choose(s)({board})}>Choose</button>}
+    </div>
+    };
+});
+"#;
+
+/// SERVER-36. What the server answers to events that name an instance in a
+/// space that it cannot open.
+#[tokio::test]
+async fn an_event_names_an_instance_in_a_closed_space() {
+    let mut spaces = Spaces::with(BOARD, KEEPER).await;
+    let (space, instance) = spaces.board;
+    let instance = Id::from_bytes(instance);
+    let stored = Argument::Handle(*ExternalInstance { space, instance }.handle().as_bytes());
+    let file = spaces.file(spaces.board);
+    let aside = file.with_extension("aside");
+    let obstruct = |_: &Spaces| {
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+    };
+    spaces.restart(obstruct).await;
+
+    let mut page = spaces.page(2).await;
+    let keep = export(&spaces.view_shape, "keep").event.as_ref();
+    let Some(Type::Record(fields)) = keep else {
+        panic!("{keep:?}")
+    };
+    let Type::Record(fields) = &fields[0].ty else {
+        panic!("{fields:?}")
+    };
+    let entry = fields.iter().map(|field| match field.name.as_str() {
+        "board" => (field.id, stored.clone()),
+        _ => (field.id, Argument::Text("Note".into())),
+    });
+    let entry = Argument::Record(entry.collect());
+    let events = [
+        ("look", spaces.exported("look", [])),
+        ("choose", spaces.exported("choose", [stored])),
+        ("keep", spaces.exported("keep", [entry])),
+    ];
+    let mut answers = vec![];
+    for (name, event) in &events {
+        let frame = invoke(&mut page, event.clone()).await;
+        let reply = frame.replies.first().unwrap_or(&frame.outcomes[0]);
+        answers.push((*name, reply.kind.clone()));
+    }
+    let busy = |(_, outcome): &(&str, Outcome)| matches!(outcome, Outcome::Busy { .. });
+    assert!(answers.iter().all(busy), "{answers:#?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    for (name, event) in events {
+        let outcome = reply(&mut page, event).await;
+        assert_eq!(refused(&outcome), None, "{name}: {outcome:?}");
+    }
+    for (name, count) in [("chosen", 1.0_f64), ("kept", 1.0), ("seen", 1.0)] {
+        let view = export(&spaces.view_shape, name).id;
+        let shown = read_rows(&mut spaces.tab, spaces.view, view).await;
+        assert_value(&shown, Value::Number(count.to_bits()));
+    }
+    spaces.stop().await;
+}
+
 #[tokio::test]
 async fn a_view_calls_a_board_that_the_persons_home_names() {
     let view = BUTTON_VIEW
