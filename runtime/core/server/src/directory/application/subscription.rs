@@ -333,14 +333,17 @@ impl Subscription {
             .filter(|p| p.hash == self.hash)
     }
 
-    // Keep the previous delivery until the directory holds all source turns.
+    // Keep the previous delivery until the directory holds all source turns,
+    // and while the next one `loses` a value that the page shows (CLIENT-25).
     fn defer(
         &mut self,
         live: &Live,
         delta: bool,
         dependencies: &std::collections::BTreeSet<[u8; 32]>,
+        loses: bool,
     ) -> bool {
-        self.deferred = delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow());
+        let busy = live.application.busy_sources.borrow();
+        self.deferred = delta && (loses || !dependencies.is_disjoint(&busy));
         if self.deferred {
             self.dependencies.extend(dependencies);
         }
@@ -628,7 +631,16 @@ impl Subscription {
             principal: did(&peer.session.principal.0),
             id: peer.id.to_vec(),
         };
-        if self.defer(live, delta, &dependencies) {
+        let recipient = &self.window.recipient;
+        let shown = recipient
+            .views(sub)
+            .map(|views| (views, recipient.mounts(sub)));
+        let loses = (delta || demand.resumed) && rendered.as_ref().is_some_and(|r| r.loses(shown));
+        // A page that opens its view again asks later, and shows what it has.
+        if loses && !delta {
+            return None;
+        }
+        if self.defer(live, delta, &dependencies, loses) {
             let policy = current.take()?;
             let release = Release {
                 plan: &verified,

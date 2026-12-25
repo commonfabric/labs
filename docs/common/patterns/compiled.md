@@ -472,13 +472,14 @@ when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the
 rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, or its value is still loading, only
-what shows the title is empty. The same holds for a list of the rows of such a
-value, or one that filters or sorts by it. If the provider failed, that list
+what shows the title is empty. A page that already shows the title keeps it
+while the value is loading again. The same holds for a list of the rows of such
+a value, or one that filters or sorts by it. If the provider failed, that list
 shows "This list is not available." The same test works for the result of a
 query, as in `isUnavailable(state.board.detail(page))`. A rule does not run on a
-value that is missing. The
-[counter list example](../../../patterns/examples/counter/list.tsx) stores
-references to counters in other spaces and shows which of them it cannot read.
+value that is missing. The [counter list
+example](../../../patterns/examples/counter/list.tsx) stores references to
+counters in other spaces and shows which of them it cannot read.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
