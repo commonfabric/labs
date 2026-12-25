@@ -285,14 +285,14 @@ async fn a_card_writes_after_its_page_got_another_version() {
     desk.add(card, "Milk").await;
 
     // The new version has another handler, and two fields that the cards do not know. Only
-    // that handler may write the first one.
-    let line = r#"interface Line {text:string;kind:WriteAuthorizedBy<Default<string,"plain">,typeof clear>;note?:string}"#;
+    // that handler may write the second one.
+    let line = r#"interface Line {text:string;kind:Default<string,"plain">;note?:WriteAuthorizedBy<string,typeof clear>}"#;
     let next = SOURCE
         .replace("LINES", "Line[]")
         .replace(
             "const own = handler",
             "const clear:(state:State)=>Verb<void> = handler<void,State>((_,s)=>{\
-             for (const line of s.lines) line.kind=\"cleared\";});\nconst own = handler",
+             for (const line of s.lines) line.note=\"cleared\";});\nconst own = handler",
         )
         .replace("own:own(s), make", "clear:clear(s), own:own(s), make")
         .replace("interface Line {text:string}", line)
