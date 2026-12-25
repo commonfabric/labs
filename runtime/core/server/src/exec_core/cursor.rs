@@ -47,6 +47,9 @@ pub(crate) struct Named {
     appends: BTreeSet<RelationId>,
     /// Whether the request evaluates a view. Any call in it reads its marker.
     evaluates: bool,
+    /// Whether the request also needs the rows that refer to an instance and
+    /// that it does not name.
+    composes: bool,
 }
 
 impl Named {
@@ -61,6 +64,7 @@ impl Named {
             search: None,
             appends: Default::default(),
             evaluates: false,
+            composes: true,
         }
     }
 
@@ -513,6 +517,7 @@ pub(super) fn browser_view(
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
         evaluates: true,
+        composes: true,
     };
     Some((named, browser))
 }
@@ -531,11 +536,14 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
 
 /// The relations an event of `handler` names: those of its effect summary,
 /// and those of the rows its argument and state inputs can reference. A
-/// handler that sends an event or creates an instance is not bounded.
+/// handler that sends an event or creates an instance is not bounded. If the
+/// argument has instances that are still `unresolved`, the event also needs the
+/// stored rows that refer to an instance.
 pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,
     arguments: PlanSet<RelationId>,
+    unresolved: bool,
 ) -> Option<Named> {
     let reviewed = plan.interface.reviewed_writers.contains(&handler);
     let handler = plan.handlers.get(&handler)?;
@@ -617,6 +625,7 @@ pub(crate) fn handler(
         windows,
         search: None,
         evaluates: reviewed,
+        composes: reviewed || unresolved,
     })
 }
 
@@ -658,6 +667,7 @@ fn scans(relations: BTreeSet<RelationId>) -> Named {
         search: None,
         appends: BTreeSet::new(),
         evaluates: false,
+        composes: true,
     }
 }
 
@@ -781,6 +791,7 @@ pub(crate) fn loaded(
         search,
         appends,
         evaluates,
+        composes,
     } = named;
     if let Some((_, r)) = search {
         relations.remove(&r);
@@ -806,7 +817,7 @@ pub(crate) fn loaded(
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
     }
-    let scanned = scanned(plan, lock, relations, inputs.is_some(), evaluates)?;
+    let scanned = scanned(plan, lock, relations, inputs.is_some(), evaluates, composes)?;
     seeks.retain(|(r, _)| !scanned.contains(r));
     windows.retain(|r, _| !scanned.contains(r));
     Some(Loaded {
@@ -1077,6 +1088,7 @@ fn scanned(
     mut named: BTreeSet<RelationId>,
     configured: bool,
     evaluates: bool,
+    composes: bool,
 ) -> Option<BTreeSet<RelationId>> {
     if !configured || lock.is_some() {
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
@@ -1085,7 +1097,7 @@ fn scanned(
     // Without a configured binding table, composition discovers providers
     // from stored handles. Their dependencies include the target space even
     // when the selected view reads a different relation.
-    if !configured && !plan.interface.requires.is_empty() {
+    if composes && !configured && !plan.interface.requires.is_empty() {
         for (&id, relation) in &plan.relations {
             if super::demand::carries_instances(plan, relation)? {
                 named.insert(id);

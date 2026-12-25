@@ -15,7 +15,7 @@ fn lock() -> String {
 }
 
 fn verb(plan: &ExecutablePlan) -> Option<Named> {
-    handler(plan, HANDLER, Default::default())
+    handler(plan, HANDLER, Default::default(), false)
 }
 
 #[test]
@@ -125,20 +125,9 @@ fn an_import_preserves_the_consumers_declared_read_set() {
     );
 }
 
-#[test]
-fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+/// A plan whose rows refer to an instance.
+fn referring_plan() -> ExecutablePlan {
     let mut plan = importing_plan();
-    let read = |plan: &ExecutablePlan, configured| {
-        scanned(
-            plan,
-            Some(lock().as_bytes()),
-            Default::default(),
-            configured,
-            true,
-        )
-        .unwrap()
-    };
-    assert!(!read(&plan, false).contains(&REL));
     let value = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Reference {
         kind: RefKind::Instance {
@@ -155,8 +144,39 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
         .unwrap()
         .ty
         .ty = optional;
+    plan
+}
+
+#[test]
+fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+    let read = |plan: &ExecutablePlan, configured| {
+        scanned(
+            plan,
+            Some(lock().as_bytes()),
+            Default::default(),
+            configured,
+            true,
+            true,
+        )
+        .unwrap()
+    };
+    assert!(!read(&importing_plan(), false).contains(&REL));
+    let plan = referring_plan();
     assert!(read(&plan, false).contains(&REL));
     assert!(!read(&plan, true).contains(&REL));
+}
+
+#[test]
+fn a_handler_needs_rows_with_instances_only_for_its_argument() {
+    let plan = referring_plan();
+    let scans = |names| {
+        let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
+        load.scan(REL, false)
+    };
+    let event = |unresolved| handler(&plan, HANDLER, Default::default(), unresolved).unwrap();
+    assert!(!scans(event(false)));
+    assert!(scans(event(true)));
+    assert!(scans(Named::rows(Default::default())));
 }
 
 #[test]
@@ -218,13 +238,13 @@ fn an_unresolved_row_reference_prevents_a_selective_load() {
 
 #[test]
 fn a_missing_lock_cannot_identify_the_singletons() {
-    assert!(scanned(&fixture(), None, Default::default(), false, true).is_none());
+    assert!(scanned(&fixture(), None, Default::default(), false, true, true).is_none());
 }
 
 #[test]
 fn an_invalid_lock_cannot_identify_the_singletons() {
     for bad in [&b"{}"[..], &[255]] {
-        assert!(scanned(&fixture(), Some(bad), Default::default(), false, true).is_none());
+        assert!(scanned(&fixture(), Some(bad), Default::default(), false, true, true).is_none());
     }
 }
 
@@ -265,7 +285,17 @@ fn interface(source: CollectionSource) {
         interface: InterfaceId(0),
         fields: Default::default(),
     };
-    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false, true).is_none());
+    assert!(
+        scanned(
+            &plan,
+            Some(lock().as_bytes()),
+            [REL].into(),
+            false,
+            true,
+            true
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -300,7 +330,7 @@ fn a_borrowed_collection_always_loads_its_rows() {
 #[test]
 fn an_argument_target_overrides_an_append() {
     let plan = fixture();
-    let names = handler(&plan, HANDLER, [REL].into()).unwrap();
+    let names = handler(&plan, HANDLER, [REL].into(), false).unwrap();
     let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
     assert!(load.scan(REL, false));
     assert!(load.appends.is_empty());
@@ -328,6 +358,7 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         search: None,
         appends: Default::default(),
         evaluates: true,
+        composes: true,
     };
     assert!(!named.independent_windows());
     let mut page = window();
@@ -349,6 +380,7 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         search: None,
         appends: Default::default(),
         evaluates: true,
+        composes: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
@@ -521,7 +553,7 @@ fn a_missing_view_has_no_relation_summary() {
 
 #[test]
 fn a_missing_handler_has_no_effect_summary() {
-    assert!(handler(&fixture(), HandlerId(42), Default::default()).is_none());
+    assert!(handler(&fixture(), HandlerId(42), Default::default(), false).is_none());
 }
 
 #[test]
@@ -532,6 +564,7 @@ fn a_missing_relation_has_no_source_summary() {
             Some(lock().as_bytes()),
             [RelationId(42)].into(),
             false,
+            true,
             true
         )
         .is_none()

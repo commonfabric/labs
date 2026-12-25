@@ -544,6 +544,10 @@ read or return a short page.
   only the rows entering or changing in a window delta, while engine
   clients continue to receive the cleared base rows of the window for local
   prediction.
+  An event whose handler does not read the rows that refer to an instance
+  does not load them, so it does not read that instance's space either. A
+  rule's event whose argument has an instance is the exception, because the
+  instance comes from such a row.
 - **VIEW-93.** Every `first` response for a maintained subscription (an
   initial `subscribe` without `once` and a slow-session or gap resync,
   CONN-15, SERVER-18, CONN-18) delivers the subscription's confirmed baseline
@@ -968,6 +972,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
 | A view that reads a wish, a link, a file reference, membership, or a dynamic instance disables its demand cache or falls back to a full-relation scan, or evicts active viewer classes at a small fixed slot cap | VIEW-31, VIEW-91, VIEW-92 | T-VIEW-28 | |
 | Discovering foreign references scans every row of a loaded relation on each turn, or link projection withholds confirmed base rows from predicting clients | VIEW-92 | T-VIEW-28 | |
+| Each event loads the rows that refer to another space and reads that space, although its handler reads neither | VIEW-92 | T-VIEW-28 | |
 | A view's work grows with its data until it reaches a bound, and the first report anyone receives is the error every viewer sees | VIEW-11, VIEW-94 | T-VIEW-29 | [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#3-warn-before-a-bound) |
 | An unsealed speculative micro-frame triggers a durable rule or writes a durable derived relation before its batch signature arrives | VIEW-93, STORE-88 | T-VIEW-28 | |
 
@@ -1201,7 +1206,8 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   that orders on a viewer-dependent field executes the declared per-member
   read of VIEW-86). Two rows sharing one foreign target keep its demand
   lease open when one row retargets and release the lease once when the
-  second row unloads. While a session streams unsealed micro-frames,
+  second row unloads. An event whose handler does not read those rows
+  does not read the other space. While a session streams unsealed micro-frames,
   maintained subscriptions receive `provisional` deltas on the frame tick
   while a concurrent `subscribe` with `once` receives only the durable
   baseline; when writer B seals while writer A's overlay remains open and A

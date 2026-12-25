@@ -2489,7 +2489,11 @@ impl Execution<'_> {
             argument.and_then(|argument| {
                 let ty = definition.argument_row_type;
                 let targets = client::event_relations(plan, ty, argument)?;
-                super::cursor::handler(plan, handler, targets)
+                // The instances in a press are resolved below. Those in any
+                // other argument come from stored rows.
+                let unresolved = !matches!(input, Input::Verb(..))
+                    && commonfabric_core_exec::instances::contains_instance_handle(plan, ty);
+                super::cursor::handler(plan, handler, targets, unresolved)
             })
         };
         let mut projection = match direct {
