@@ -49,7 +49,8 @@ jobs:
               previous: ((.previous // []) | join(" ")),
               suites: ((.suites // []) | join(" + ")),
               extra: ((.extra // []) | join(" ")),
-              without: ((.without // []) | join(" "))
+              without: ((.without // []) | join(" ")),
+              every: (.every // false)
             }
             # A job of its own runs the checks of the pull request, if it has one.
             | if ($kinds | index("own checks")) and .kind != "own checks"
@@ -80,6 +81,7 @@ jobs:
       SUITES: ${{ matrix.entry.suites }}
       KIND: ${{ matrix.entry.kind }}
       LEAVE_OUT: ${{ matrix.entry.without }}
+      EVERY_CRATE: ${{ matrix.entry.every }}
     steps:
       # The heads at this moment, so that no job checks an earlier state. The
       # summary names them.

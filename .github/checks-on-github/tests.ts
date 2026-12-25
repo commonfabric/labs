@@ -178,7 +178,9 @@ async function usedCrates(): Promise<string[]> {
     it.manifest_path.slice(it.manifest_path.indexOf("runtime/core/"))
       .replace(/Cargo\.toml$/, ""),
   ]));
-  const used = new Set<string>();
+  const used = new Set<string>(
+    Deno.env.get("EVERY_CRATE") === "true" ? folders.keys() : [],
+  );
   const use = (path: string) => {
     // The longest folder is that of the innermost crate.
     const [found] = [...folders].filter(([, folder]) => path.startsWith(folder))
