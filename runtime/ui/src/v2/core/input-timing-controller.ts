@@ -102,28 +102,16 @@ export class InputTimingController implements ReactiveController {
   flush(): void {
     const callback = this.pendingCallback;
     this.cancel();
-    callback?.();
+    if (!callback) return;
+    this.lastCallTime = Date.now();
+    callback();
   }
 
   /**
-   * Notify the controller that the input has lost focus
+   * Run any pending callback, because the input has lost focus
    */
   onBlur(): void {
-    // Execute pending callback if using blur strategy
-    if (this.options.strategy === "blur" && this.pendingCallback) {
-      this.pendingCallback();
-      this.pendingCallback = null;
-    }
-
-    // For debounce, execute any pending callback immediately on blur
-    if (this.options.strategy === "debounce" && this.timeoutId !== null) {
-      // Save the callback before cancel() clears it
-      const callback = this.pendingCallback;
-      this.cancel();
-      if (callback) {
-        callback();
-      }
-    }
+    this.flush();
   }
 
   /**
