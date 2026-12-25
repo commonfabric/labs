@@ -183,18 +183,58 @@ describe("ci capabilities", () => {
       );
     });
 
-    it("installs the WebKit of the Playwright the client pins", async () => {
-      const { context, ran } = machine(false);
+    const pinned = expect.stringMatching(/^playwright-core@[0-9.]+$/);
+    const bound = ["timeout", "--kill-after=30", "240"];
+
+    /** How the libraries that WebKit needs are installed. */
+    const libraries = [
+      "sudo",
+      ...bound,
+      "env",
+      expect.stringMatching(/^PATH=/),
+      "npx",
+      "-y",
+      pinned,
+      "install-deps",
+      "webkit",
+    ];
+
+    /** How WebKit itself is installed. */
+    const download = [...bound, "npx", "-y", pinned, "install", "webkit"];
+
+    it("installs the libraries and the WebKit of the Playwright the client pins", async () => {
+      const { context, ran, where } = machine(false);
       const opened = await webkit.open(context);
       expect(opened.env).toEqual({});
-      expect(ran).toEqual([[
-        "npx",
-        "-y",
-        expect.stringMatching(/^playwright-core@[0-9.]+$/),
-        "install",
-        "--with-deps",
-        "webkit",
-      ]]);
+      expect(ran).toEqual([libraries, download]);
+      const client = `${ROOT}/runtime/client`;
+      expect(where).toEqual([client, client]);
+    });
+
+    it("runs a command that fails again, and goes on once it succeeds", async () => {
+      const { context, ran } = machine(false);
+      let failures = 2;
+      await webkit.open({
+        ...context,
+        exec: async (command, args, options) => {
+          await context.exec(command, args, options);
+          if (failures-- > 0) throw new Error("stalled");
+          return "";
+        },
+      });
+      expect(ran).toEqual([libraries, libraries, libraries, download]);
+    });
+
+    it("throws where a command fails three times", async () => {
+      const { context, ran } = machine(true);
+      await expect(webkit.open(context)).rejects.toThrow("sudo failed");
+      expect(ran).toEqual([libraries, libraries, libraries]);
+    });
+
+    it("installs nothing in a dry run", async () => {
+      const { context, ran } = machine(false, true);
+      await webkit.open(context);
+      expect(ran).toEqual([]);
     });
   });
 });

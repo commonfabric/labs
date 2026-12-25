@@ -5,6 +5,7 @@ import {
   apt,
   type Capability,
   COMMON_CAPABILITIES,
+  type Exec,
   execOf,
   exported,
   onPath,
@@ -121,6 +122,34 @@ const binaryen: LabsCapability = {
   },
 };
 
+/** The most seconds one command that installs WebKit may take. */
+const WEBKIT_BOUND_SECONDS = 240;
+
+/** How often a command that installs WebKit runs before it fails. */
+const WEBKIT_TRIES = 3;
+
+/**
+ * Runs a command that installs WebKit in `cwd` until it succeeds, up to
+ * `WEBKIT_TRIES` times. Its output goes to the job's log, so a stall shows how
+ * far the command got.
+ *
+ * @throws where the last try fails too.
+ */
+async function repeated(
+  exec: Exec,
+  [command, ...args]: readonly string[],
+  cwd: string,
+): Promise<void> {
+  for (let left = WEBKIT_TRIES - 1;; left--) {
+    try {
+      await exec(command!, args, { cwd, inheritOutput: true });
+      return;
+    } catch (error) {
+      if (left === 0) throw error;
+    }
+  }
+}
+
 /**
  * The Playwright WebKit the shell's host tests drive, at the version of
  * Playwright the client pins, with the system libraries it needs.
@@ -147,15 +176,27 @@ const webkit: LabsCapability = {
       if (pinned === undefined) {
         throw new Error("runtime/client/deno.jsonc pins no playwright-core");
       }
+      // The servers that WebKit and the libraries it needs come from can
+      // stall, so `timeout` bounds both commands. A lane may not signal what
+      // `sudo` started, so `timeout` runs inside `sudo`, and `env` hands on
+      // the search path that `sudo` replaces.
+      const bound = ["timeout", "--kill-after=30", `${WEBKIT_BOUND_SECONDS}`];
+      const searchPath = `PATH=${Deno.env.get("PATH") ?? ""}`;
       // Deno's Node layer stops while Playwright unpacks WebKit, so Node
       // installs it.
-      await execOf(context)("npx", [
-        "-y",
-        pinned,
-        "install",
-        "--with-deps",
-        "webkit",
-      ], { cwd: client });
+      const playwright = ["npx", "-y", pinned];
+      const libraries = [...playwright, "install-deps", "webkit"];
+      const exec = execOf(context);
+      await repeated(
+        exec,
+        ["sudo", ...bound, "env", searchPath, ...libraries],
+        client,
+      );
+      await repeated(
+        exec,
+        [...bound, ...playwright, "install", "webkit"],
+        client,
+      );
     }
     return exported({});
   },
