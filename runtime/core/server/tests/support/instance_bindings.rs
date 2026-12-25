@@ -1888,16 +1888,17 @@ export const Page = pattern((s:PatternState<State>)=>{
         [UI]:<ul>
             <li>{"open "+(isUnavailable(s.open) ? "withheld" : tell(s.open))}</li>
             <li>{s.told}</li>
-            <li>{pending ? "waits" : s.sent}</li>
+            <li>{s.sent}</li>
+            <li>{pending ? "waits" : "done"}</li>
             <button onClick={note(s)}>Note</button>
         </ul>
     };
 });
 "#;
 
-/// A handler goes on without a text that its person may not read, also if a rule sends its
-/// event. The rule sees that the text is withheld, as the page does. Whether the main page
-/// stores a private text makes no difference to them.
+/// A handler and a rule go on without a text that their person may not read (DATA-93). The
+/// page can tell that it is withheld. Whether the main page stores a private text makes no
+/// difference to them.
 #[tokio::test]
 async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
     let dir = tempfile::tempdir().unwrap();
@@ -1910,7 +1911,7 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
     // At first the main page has no private text, and for the second instance it has two.
     for (n, app, open_text) in [(30, texts.app, "empty"), (40, second, "shared-2")] {
         let page = format!("open {open_text}");
-        let sent = format!("sent {open_text} withheld absent absent absent");
+        let sent = format!("sent {open_text} absent absent absent absent");
         let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
         let mut frame = open_view(&mut tab, subscription(app.0, app.1, view)).await;
         assert!(carries(&frame, &page), "{page}: {frame:?}");
@@ -1918,7 +1919,7 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
         while !carries(&frame, &sent) {
             assert!(!carries(&frame, "sent "), "{page}: {frame:?}");
             let next = tokio::time::timeout(limit, socket::receive(&mut tab)).await;
-            frame = next.expect("the rule sends its event");
+            frame = next.unwrap_or_else(|_| panic!("{page}: the page does not show {sent}"));
         }
 
         let call = unit_event(&mut member, app, "note", n).await;
