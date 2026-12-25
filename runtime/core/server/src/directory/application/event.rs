@@ -2991,7 +2991,7 @@ impl Execution<'_> {
             &query_bindings,
             &authority,
         );
-        let delegate = if let Input::Verb(peer, m, _, origin) = input {
+        let delegate = if let Input::Verb(peer, _, _, origin) = input {
             let delegate = match origin {
                 Origin::Live(_) => peer.provenance().map(|p| p.delegate),
                 Origin::Replay { delegate, .. } => delegate,

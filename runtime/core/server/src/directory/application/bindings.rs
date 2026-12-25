@@ -3253,6 +3253,7 @@ type State = {{"#,
             assert_eq!(actual, expected, "{channel}");
             let mut projected = policy.clone();
             projected.inputs.clear();
+            let table = [(1, only.clone())];
             let bytes = link_bytes(
                 &Release {
                     plan: &verified,
@@ -3261,6 +3262,7 @@ type State = {{"#,
                 },
                 request.clone(),
                 image,
+                if by.private { &table } else { &[] },
             );
             assert_eq!(contains(&bytes, &url), released || selected, "{channel}");
             assert!(!contains(&bytes, "https://x.test/secret"));
@@ -3273,6 +3275,7 @@ type State = {{"#,
         release: &Release<'_>,
         subscription: BrowserSubscription,
         image: views::Image,
+        labels: &[(u32, Label)],
     ) -> Vec<u8> {
         let first = client::First {
             sequence: 1,
@@ -3288,7 +3291,9 @@ type State = {{"#,
                 bytes: encode_executable(release.plan.executable()).unwrap(),
             }],
         };
-        let checked = release.first_views(&first, &[], &[], true, image).unwrap();
+        let checked = release
+            .first_views(&first, &[], labels, true, image)
+            .unwrap();
         commonfabric_core_abi::encode_first(&checked).unwrap()
     }
 
@@ -3542,6 +3547,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                 },
                 request,
                 image,
+                &[],
             )
         };
         let reader = deliver(&world, 2, false);

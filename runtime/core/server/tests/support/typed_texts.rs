@@ -30,16 +30,19 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// One person may read the list, and the page opens for nobody else.
+/// Two persons may read the list. The space has no class for its readers before
+/// somebody opens the page.
 const PRIVATE: &str = r#"
-import {handler,pattern,UI,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
-type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
+import {handler,pattern,UI,type AnyOf,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
+type User<S> = {type:"https://commonfabric.org/cfc/atom/User"; subject:S};
+type Reader = readonly [AnyOf<readonly [User<"FIRST">,User<"SECOND">]>];
 type State = {kept: Confidential<Default<{url:string}[],[]>, Reader>};
 const keep = handler<{value:string},State>((e,s)=>{
     const url = e.value.trim();
     if (url !== "") s.kept.push({url});
 });
 export const Page = pattern((s:PatternState<State>)=>({
+    keep: keep(s),
     [UI]:<div><input onInput={keep(s)}/>{s.kept.map((i)=><a href={i.url}>{i.url}</a>)}</div>
 }));
 "#;
@@ -166,7 +169,9 @@ fn shows(first: FirstMessage, url: &str) -> (bool, bool) {
 }
 
 async fn instantiate_page(server: &Server, source: &str) -> (FrameMessage, PlanLock, Space) {
-    let source = source.replace("READER", &did(&id(1)));
+    let source = source
+        .replace("FIRST", &did(&id(1)))
+        .replace("SECOND", &did(&id(2)));
     let modules = [("main.tsx", &*source)];
     instantiate_bound_root(server, "main.tsx", &modules, |_| Default::default()).await
 }
@@ -175,9 +180,9 @@ async fn instantiate_page(server: &Server, source: &str) -> (FrameMessage, PlanL
 /// has no class for them before the first event.
 #[tokio::test]
 async fn t_label_42_a_typed_address_opens_whatever_the_limits_of_its_field() {
-    for (source, handlers, readers) in [
-        (PAGE, &["entry#sign", "entry#note"][..], 2),
-        (PRIVATE, &["entry#keep"], 1),
+    for (source, handlers) in [
+        (PAGE, &["entry#sign", "entry#note"][..]),
+        (PRIVATE, &["entry#keep"]),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
@@ -193,7 +198,7 @@ async fn t_label_42_a_typed_address_opens_whatever_the_limits_of_its_field() {
             }
             Open::committed(&mut page, 2).await;
             for (_, url) in &urls {
-                for person in 1..=readers {
+                for person in [1, 2] {
                     open.check(person, url, true).await;
                 }
             }
@@ -220,7 +225,8 @@ async fn t_label_42_an_address_in_a_call_does_not_open() {
 }
 
 /// A branch adds no class to the space. The address keeps its mark there only
-/// if an event outside the branch has added the class before.
+/// if somebody typed one outside the branch before. A call adds the class of
+/// the same text without the mark.
 #[tokio::test]
 async fn t_label_42_an_address_typed_on_a_branch_opens_if_the_space_has_its_class() {
     for known in [false, true] {
@@ -231,15 +237,17 @@ async fn t_label_42_an_address_typed_on_a_branch_opens_if_the_space_has_its_clas
         let space = created.2;
         // Opening the page adds the class of the list itself.
         let (mut first, _) = open.show(1).await;
+        let mut owner = server.connect(1).await;
+        let before = "https://example.org/before";
         if known {
-            open.send(&mut first, "entry#keep", "https://example.org/before", 2)
-                .await;
+            open.send(&mut first, "entry#keep", before, 2).await;
             Open::committed(&mut first, 1).await;
         }
+        let argument = Argument::Text(before.into());
+        call(&mut owner, open.app, "keep", 7, vec![("value", argument)]).await;
         drop(first);
         let file = sharded_path(&dir.path().join("directory/data"), space.0).join("space.sqlite");
         let read = commonfabric_core_store::binding::ParkedRead::open(file).unwrap();
-        let mut owner = server.connect(1).await;
         let at = one(read.head().batch.to_le_bytes());
         let fork = invoke(&mut owner, event(space, 9, SpaceVerbId::Branch, at, None)).await;
         let Value::Bytes(branch) = result(&fork) else {
