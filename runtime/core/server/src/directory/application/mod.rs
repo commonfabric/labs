@@ -145,6 +145,8 @@ pub(super) struct Worker {
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The number of edges on the longest path the current read followed.
     pub height: std::cell::Cell<usize>,
+    /// How often `project_with()` ran since the work log last took the number.
+    pub projections: std::cell::Cell<u64>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -434,6 +436,7 @@ impl Worker {
             remote: Default::default(),
             cuts: Default::default(),
             height: Default::default(),
+            projections: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,
@@ -875,6 +878,8 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
+        let count = &self.application.projections;
+        count.set(count.get() + 1);
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
