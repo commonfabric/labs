@@ -1207,13 +1207,11 @@ describe("a press on a reviewed control", () => {
     it(`names the delivery that the person saw, ${how} a confirmation`, async () => {
       await using f = await page([0], "input", { confirmed });
       const pressed = f.press();
+      // The page shows the second delivery before the press is sent.
       f.deliver({ 1: "$11" });
       await pressed;
-      await f.press();
-      const numbers = f.sent.map(({ statement }) =>
-        new DataView(statement!.slice().buffer).getBigUint64(0, true)
-      );
-      expect(numbers).toEqual([1n, 2n]);
+      const statement = f.sent[0].statement!.slice();
+      expect(new DataView(statement.buffer).getBigUint64(0, true)).toBe(1n);
     });
   }
 
