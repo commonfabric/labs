@@ -4,7 +4,7 @@ Berni's goal of 25 December: a page of any showcase opens in less than 0.3 s, an
 today. This file has the measurements, the causes, and the items 34 to 45 that repair them. Their status is in the table of
 the [README](README.md).
 
-`deno task bench-pages` (labs#11324) measures both. It also counts bytes, rows, transactions and syncs, which are the same on
+`deno task bench-pages` measures both, and CI runs it on `main`. It also counts bytes, rows, transactions and syncs, which are the same on
 a busy machine, and it records whether a press waits for the server. **Every item ends with new accepted counts** in
 `runtime/client/bench/pages.work.json`, so that the gain cannot be lost unnoticed.
 
@@ -30,6 +30,34 @@ build one of them. The figures for presses and for the server's work stay.
 | Server's processor time for a press | 1.5 ms | 7 to 150 ms |
 
 Of 44 presses, one is complete before the server answers ("What if?" in Nine Assumptions).
+
+**Measured again on current `main`** (`ca9613eeaa`, 25 December) with `bench-pages`: patterns installed from their source, a load
+of 40 to 100, medians of 7 or 9 rounds, in ms. "All" is the last change after a press.
+
+| Page | Open again | First after a start | Press, first change | Press, all |
+| - | -: | -: | -: | -: |
+| Do You Know Anyone, notebook | 162 | 1,064 | 72 to 113 | 72 to 113 |
+| Nine-Part Machine, box office | 166 | 1,102 | | |
+| Shadow Line | 193 | 416 | 65 | 65 |
+| Nine-Part Machine | 194 | 353 | 15 | 51 to 55 |
+| One Paragraph | 198 | 279 | | |
+| Do You Know Anyone | 202 | 472 | | |
+| Oat Milk Court | 220 | 375 | | |
+| Oven 2 | 221 | 383 | | |
+| Nine Assumptions | 222 | 510 | | |
+| bar-42 | 255 | 370 | 69 to 80 | 69 to 80 |
+| Mika's Shop | 257 | 538 | 64 to 67 | 64 to 67 |
+| Snowed at Christmas | 263 | 405 | 13 to 17 | 29 to 48 |
+| Laundry Room | 273 | 404 | 15 | 78 to 82 |
+| Cuttings | 282 | 1,059 | 183 to 197 | 183 to 197 |
+| Line 4, blank network | **358** | 748 | 28 | 47 to 60 |
+| Two Sleeves | **403** | 629 | 145 | 145 |
+| Line 4 | **628** | 834 | 36 | 212 to 232 |
+
+- 14 of 17 pages open again within 300 ms. After a start of the server, 1 of 17 does.
+- The pages without presses need several people or a call before a press means something, so they were only opened.
+- A busy machine makes everything two to four times slower: the presses of bar-42 took 177 to 199 ms a few minutes earlier.
+- On the CI machine the three pages of the repository open in 115 to 149 ms, and their presses take 32 to 33 ms.
 
 ## Why a press waits
 
