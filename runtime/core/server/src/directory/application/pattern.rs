@@ -287,7 +287,7 @@ pub(super) fn extract(
 /// and only for a reference that it applies.
 #[derive(Default)]
 pub(super) struct Patterns {
-    pub branch: Option<u64>,
+    branch: Option<u64>,
     sources: BTreeMap<LineageId, Option<Program>>,
     patterns: BTreeMap<(LineageId, PlanHash), Option<Arc<Program>>>,
     /// The plans of the bound instances.
@@ -295,6 +295,14 @@ pub(super) struct Patterns {
 }
 
 impl Patterns {
+    /// The patterns as `branch` has them, or as the space has them.
+    pub(super) fn on(branch: Option<u64>) -> Self {
+        Self {
+            branch,
+            ..Default::default()
+        }
+    }
+
     /// Finds none if the reference cannot be used now: the source no longer has the
     /// pattern, or a bound instance does not give what it needs. Both can have
     /// changed since the reference was made (DATA-78, XSPACE-37).
