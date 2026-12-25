@@ -547,9 +547,8 @@ read or return a short page.
   An event does not load the rows of a list that refer to an instance if its
   handler does not read that list, so it does not read that instance's space
   either. The server can still load them where it cannot bound what the event
-  needs. Examples are a rule's event whose argument has an instance, a press
-  that reads an instance from a `PerSession` field, a reviewed writer, and a
-  handler that sends an event.
+  needs. Examples are a rule's event whose argument has an instance, a reviewed
+  writer, and a handler that sends an event.
 - **VIEW-93.** Every `first` response for a maintained subscription (an
   initial `subscribe` without `once` and a slow-session or gap resync,
   CONN-15, SERVER-18, CONN-18) delivers the subscription's confirmed baseline
