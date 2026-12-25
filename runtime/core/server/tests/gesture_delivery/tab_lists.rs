@@ -339,17 +339,22 @@ async fn a_stated_line_names_no_note_of_another_person() {
                 "const remember = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
   s.notes.push({ body: detail.value });
 });
-const link = handler<void, Pick<State, \"lines\"> & { own: Note }>((_, s) => {
-  s.lines.push({ text: \"noted\", note: s.own });
+const link = handler<{ note: Note }, State>(({ note }, s) => {
+  s.lines.push({ text: \"noted\", note });
 });
 const act =",
             )
             .replace(
                 "<button onClick={write(s)}>",
                 "<cf-textarea value=\"\" oncf-input={remember(s)} />\
-                 {s.notes.map((note) => <button onClick={link({ lines: s.lines, own: note })}>Link</button>)}\
+                 {s.notes.map((note) => <button onClick={() => linked({ note })}>Link</button>)}\
                  <button onClick={write(s)}>",
-            );
+            )
+            .replace(
+                "=> ({ [UI]:",
+                "=> { const linked = link(s); return { [UI]:",
+            )
+            .replace("</main> }));", "</main> }; });");
         let mut app = Harness::install(compile(&page), &[1, 2]).await;
         let mut presses = vec![];
         for (person, body) in [(0, "mine"), (1, "theirs")] {
