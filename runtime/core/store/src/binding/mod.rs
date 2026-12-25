@@ -2981,14 +2981,12 @@ impl Writer<'_> {
         let table = self.catalog.schema(relation)?.table(relation);
         let own = if space { "AND part = 0" } else { "" };
         self.write_op(|db| {
-            let last = db.query(
-                &format!(
-                    "SELECT max(id) FROM (
-                        SELECT id FROM {table} WHERE id > ? ORDER BY id LIMIT ?)"
-                ),
-                params![after, rows],
-                |r| r.get::<_, Option<Vec<u8>>>(0),
-            )?;
+            let sql = format!(
+                "SELECT max(id) FROM (SELECT id FROM {table} WHERE id > ? ORDER BY id LIMIT ?)"
+            );
+            let last = db.query(&sql, params![after, rows], |r| {
+                r.get::<_, Option<Vec<u8>>>(0)
+            })?;
             let Some(last) = last.into_iter().flatten().next() else {
                 return Ok(None);
             };

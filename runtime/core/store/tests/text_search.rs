@@ -855,6 +855,21 @@ fn file_backed_backfill_stays_within_the_wal_budget() {
     assert_eq!(ranked(&store, "last", false, 0, 1).hits.len(), 1);
 }
 
+/// The search tables are made with the first index. Before that, a build that
+/// asked for the numbers would have to stop, because an empty answer would mean
+/// that the list has no rows.
+#[test]
+fn a_store_without_search_tables_does_not_answer_that_no_row_has_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("space"));
+    assert!(store.read(|s| s.text_number_range(NOTES)).is_err());
+    assert!(store.read(|s| s.text_backfill(NOTES, 0, 10)).is_err());
+    create(&mut store, FIRST);
+    assert_eq!(store.read(|s| s.text_number_range(NOTES)).unwrap(), None);
+    let none = store.read(|s| s.text_backfill(NOTES, 0, 10)).unwrap();
+    assert!(none.is_none());
+}
+
 #[test]
 fn rows_get_their_numbers_in_steps_and_keep_them() {
     let dir = tempfile::tempdir().unwrap();
