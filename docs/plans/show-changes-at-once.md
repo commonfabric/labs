@@ -6,7 +6,7 @@ connection visibly so. This plan shows the change at once. The counts come from
 the sources of all 111 entries in `patterns/`, and the last section says how
 they were made.
 
-- [ ] Step 0: a sign on a control that waits
+- [x] Step 0: a sign on a control that waits
       ([#11262](https://github.com/commonfabric/labs/pull/11262))
 - [ ] Exact count from the compiled plans, and a trial that measures the drawing
 - [ ] Step 1: send the rows of a short list instead of its finished views
@@ -89,8 +89,7 @@ count.
 If a press has no answer after 150 ms and the page shows no result, the pressed
 control pulses and gets `aria-busy`. The answer, a refusal or the end of the
 view removes it. The rules are in the [client
-specification](../specs/compiled-row-runtime/09-client-and-rendering.md) once
-#11262 is merged.
+specification](../specs/compiled-row-runtime/09-client-and-rendering.md).
 
 ### 1. Send the rows of a short list
 
@@ -251,9 +250,9 @@ quantity, and not compressed. That check list opens with 200 items and not with
 | 4 | Below 1 KB |
 | 5 | Unknown |
 
-The limit of the module is 655,360 compressed bytes, of which about 631,000 are
+The limit of the module is 655,360 compressed bytes, of which about 626,000 are
 used. The page's script may have 750,000 bytes before compression, and has about
-740,000 with #11262.
+740,000.
 
 ## Open decisions
 
