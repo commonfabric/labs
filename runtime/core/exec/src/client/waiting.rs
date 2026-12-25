@@ -891,3 +891,6 @@ fn type_of(body: &Block, value: u32) -> Option<TypeId> {
     let (at, _) = views::producer(body, ValueId(value))?;
     body.instructions[at].result
 }
+
+#[cfg(test)]
+mod pairs_tool;
