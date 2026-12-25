@@ -269,15 +269,16 @@ async fn a_page_with_two_wished_lists_saves_its_own_fields() {
     tab.follow("space", vec!["ours Grey"]).await;
 }
 
-/// Offers a list whose texts only their writer may read.
+/// Offers a list whose texts only one person may read after `hide`.
 const PRIVATE: &str = r#"
 import {pattern,handler,type PatternState,type Default,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
 type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
 interface Tag {text:Confidential<string,Mine>;size:number}
 type State = {tags:Default<Tag[],[]>};
 const add = handler<{text:string;size:number},State>(({text,size},s)=>{s.tags.push({text,size});});
+const hide = handler<{text:Confidential<string,Mine>},State>(({text},s)=>{for (const tag of s.tags) tag.text=text;});
 export const Root = pattern((s:PatternState<State>)=>({
-    add:add(s),records:s.tags.map(tag=>({text:tag.text,size:tag.size}))
+    add:add(s),hide:hide(s),records:s.tags.map(tag=>({text:tag.text,size:tag.size}))
 }));
 "#;
 
@@ -300,7 +301,10 @@ async fn a_page_shows_no_field_of_a_list_that_its_viewer_may_not_read() {
         install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
     let reader = SpaceVerb::Grant(person(2), Role::Reader);
     commit(&mut owner, space, 9, reader).await;
-    add(&mut owner, root(space, &frame), 90, "Red", 7.0).await;
+    let root = root(space, &frame);
+    add(&mut owner, root, 90, "Blue", 7.0).await;
+    let text = vec![("text", Argument::Text("Red".into()))];
+    call(&mut owner, root, "hide", 91, text).await;
     let pages = [
         ("{size:number}", "`size ${tag.size}`", ["size 7", "size 7"]),
         (
