@@ -577,10 +577,17 @@ async function drive(page: Page) {
         // So does the mount after one that could not open its address again.
         live = await withhold(6);
         const description = "**/.well-known/cf-server*";
-        await page.route(description, (route) => route.abort());
+        await page.route(
+          description,
+          (route) => route.fulfill({ status: 200, body: "{}" }),
+        );
         live.close();
         await endedAs("first", "failed");
         expect(await unconfirmed()).toBe(0);
+        // The view reports why it could not move before it opens again.
+        expect(await page.evaluate(() => host.errors.splice(0))).toHaveLength(
+          1,
+        );
         await page.unroute(description);
         await mount("first");
         await counter("first", 7).waitFor();
