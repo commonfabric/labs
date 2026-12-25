@@ -7805,6 +7805,80 @@ async fn reads_and_follows(source: String, rooted: bool, elsewhere: bool) {
     shows(page, "second");
 }
 
+// A page shows the card that it names no matter when it was bound, and a wrapper
+// reads like the card behind it.
+#[tokio::test]
+async fn a_page_shows_a_card_whenever_it_was_connected() {
+    let card = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}));
+"#;
+    let page = r#"
+import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string}>;
+type State = {card?:Card;body:Default<Text,"">};
+const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s),
+    [UI]:<div>EDITOR<p>{s.card===undefined?"none":isUnavailable(s.card.title)?"gone":s.card.title}</p></div>
+}));
+"#;
+    let mut wrong = vec![];
+    for editor in ["", "<cf-code-editor $value={s.body}/>"] {
+        for wrapped in [false, true] {
+            let (dir, server, mut owner, [near, ..]) = three_spaces().await;
+            let cards = pattern(&mut owner, near, card, 1).await;
+            let mut shown =
+                instance(&mut owner, near, &cards, 2, &[("title", text("first"))]).await;
+            if wrapped {
+                let wrappers =
+                    pattern(&mut owner, near, &wrapping("{title:string}", false), 3).await;
+                let card = [("card", Value::Ref(shown.1))];
+                shown = instance(&mut owner, near, &wrappers, 4, &card).await;
+            }
+            let page = pattern(&mut owner, near, &page.replace("EDITOR", editor), 5).await;
+            for (n, when) in (6..).zip(["at creation", "before it opened", "while it was open"]) {
+                let card = [("card", Value::Ref(shown.1))];
+                let bound = if n == 6 { &card[..] } else { &[] };
+                let app = instance(&mut owner, near, &page, n, bound).await;
+                if n == 7 {
+                    call_connect(&server, dir.path(), near, app, shown).await;
+                }
+                // A browser's session. A program's session does not draw the page.
+                let url = format!("ws://{}/ws", server.addr);
+                let mut tab = socket::authenticate_url(url, 1).await;
+                let view = page.views.active["entry#Page.[UI]"];
+                let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                let ServerMessage::First(first) = reply else {
+                    panic!("{reply:?}")
+                };
+                let mut seen = contains_value(&first.rows, text("first"));
+                if n == 8 {
+                    assert_value(&first.rows, text("none"));
+                    call_connect(&server, dir.path(), near, app, shown).await;
+                    let update = timeout(LIMIT, socket::receive(&mut tab)).await.unwrap();
+                    let ServerMessage::Frame(frame) = &update else {
+                        panic!("{update:?}")
+                    };
+                    let mut deltas = frame.deltas.iter();
+                    seen = deltas.any(|d| contains_value(&d.delta, text("first")));
+                }
+                let again = open(&server, 1, app, &page).await;
+                let again = matches!(&again, ServerMessage::First(first)
+                    if contains_value(&first.rows, text("first")));
+                if !seen || !again {
+                    wrong.push((editor, wrapped, when, seen, again));
+                }
+            }
+            server.stop().await;
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "(editor, wrapped, connected, first, again): {wrong:#?}"
+    );
+}
+
 // The page's own positions do not move when the other instance changes.
 #[tokio::test]
 async fn a_root_shows_what_changed_while_its_reader_was_away() {
