@@ -443,6 +443,12 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
+  When a handler creates a row and leaves out such a field, the row starts
+  with the field's declared default. Nobody writes that value (§8.15.4), so
+  it needs neither the named writer, nor the gesture of LANG-121, nor the
+  principal that the field's `ownerPrincipal` names. It carries no evidence
+  of them unless the event has all that the field declares. A value that the
+  handler gives, equal to the default or not, needs all of them.
 - **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
   requires `h` and a verified gesture for the action `AddNote` on the
   surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty
