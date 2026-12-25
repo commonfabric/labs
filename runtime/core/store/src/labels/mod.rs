@@ -1184,11 +1184,11 @@ fn scan_after(
     last: Option<usize>,
     mut visit: impl FnMut(Record<'_>) -> Result<()>,
 ) -> Result<()> {
-    let last = last.map_or(i64::MIN, |last| last as i64);
+    let first = last.map_or(i64::MIN, |last| last as i64 + 1);
     let mut rejected = None;
     db.scan(
-        &format!("SELECT id, {column} FROM {table} WHERE id > ? ORDER BY id"),
-        [last],
+        &format!("SELECT id, {column} FROM {table} WHERE id >= ? ORDER BY id"),
+        [first],
         |row| {
             let id = row.get(0)?;
             let result = match row.get_ref(1)? {

@@ -718,6 +718,10 @@ fn a_shared_class_table_keeps_the_classes_that_it_was_taken_with() {
     }
 }
 
+fn factored_private(name: &str) -> FactoredLabel {
+    FactoredLabel::try_from(private(name)).unwrap()
+}
+
 /// Loads the labels on one reader connection. Gives them with the rows read.
 fn load(reader: &mut Reader) -> (LabelStore, u64) {
     reader.take_work();
@@ -757,13 +761,13 @@ fn a_reader_loads_only_the_label_records_that_follow_its_last_load() {
                 let id = tx.intern_class(private("new"))?;
                 tx.record_policy((LINEAGE, PolicyId(1)), policy(None))?;
                 tx.record_grant(grant(1, "release", "alice", Some(30)))?;
-                Ok((private("new"), id))
+                Ok((factored_private("new"), id))
             })
             .unwrap();
         let (current, third) = load(&mut reader);
         assert_eq!(current.position(), labels.position());
         assert_eq!(*current.shapes(), *labels.shapes());
-        assert_eq!(current.find_class(&FactoredLabel::from(class)), Some(id));
+        assert_eq!(current.find_class(&class), Some(id));
         assert_eq!(current.class_shape(id), labels.class_shape(id));
         assert_eq!(load(&mut reader).0.shapes(), current.shapes());
         again.push((second, third));
@@ -780,17 +784,20 @@ fn a_reader_keeps_no_class_that_was_rolled_back() {
     labels
         .write(&mut store, |tx| tx.intern_class(private("first")))
         .unwrap();
+    let mut reader = store.reader().unwrap();
     let mut lost = None;
     let error = labels.write::<()>(&mut store, |tx| {
-        lost = Some(tx.intern_class(private("lost"))?);
+        let id = tx.intern_class(private("lost"))?;
+        // The reader loads while the transaction is open.
+        assert_eq!(load(&mut reader).0.class_shape(id), None);
+        lost = Some(id);
         Err(Error::Write("rolled back"))
     });
     assert!(error.is_err());
     // A class that a request adds for itself is not stored either.
-    let mut reader = store.reader().unwrap();
     load(&mut reader)
         .0
-        .stage_class(&private("lost").into())
+        .stage_class(&factored_private("lost"))
         .unwrap();
     // The other class takes the number of the first.
     let mut labels = LabelStore::open(&store).unwrap();
@@ -800,7 +807,7 @@ fn a_reader_keeps_no_class_that_was_rolled_back() {
     assert_eq!(Some(kept), lost);
     for current in [LabelStore::open(&store).unwrap(), load(&mut reader).0] {
         assert_eq!(current.class_shape(kept), labels.class_shape(kept));
-        assert_eq!(current.find_class(&private("lost").into()), None);
+        assert_eq!(current.find_class(&factored_private("lost")), None);
     }
 }
 
