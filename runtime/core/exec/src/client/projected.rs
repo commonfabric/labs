@@ -546,8 +546,7 @@ impl Windows {
             }
         }
         // Parent ordinals index the delivered mounts, including omitted subtrees
-        // and scalar slots. Only rendered views have an entry for gesture routing.
-        let mut owner_images = PlanTable::<u32, Rc<views::Delivered>>::new();
+        // and scalar slots. Only rendered views have an entry in `rendered`.
         let confirmed_rows = OnceCell::new();
         let by_row = || {
             let mut rows = Confirmed::new();
@@ -644,18 +643,18 @@ impl Windows {
             else {
                 let world = World::default();
                 let nested;
-                let eval = if parent == 0 {
-                    evaluator
-                } else {
+                let eval = if let Some(entry) = owner_entry {
                     nested = Evaluator {
                         plan: &host,
                         world: &world,
-                        delivered: Some((&*owner_images[&m.parent], &[])),
+                        delivered: Some((&*entry.delivered, &[])),
                         // Query IDs and their room guards belong to one plan.
                         empty_rooms: None,
                         ..*evaluator
                     };
                     &nested
+                } else {
+                    evaluator
                 };
                 // A region keeps its row, so the row that the slot names comes first.
                 let inside = owners.clone().filter(|(_, _, row)| row.id == m.row);
@@ -761,7 +760,6 @@ impl Windows {
                 && Arc::ptr_eq(&old[pos].changes, &m.changes)
             {
                 let entry = old.swap_remove(pos);
-                owner_images.insert(index as u32 + 1, entry.delivered.clone());
                 rendered[index] = Some(self.entries.len());
                 self.entries.push(Entry { verbs, ..entry });
                 continue;
@@ -844,8 +842,6 @@ impl Windows {
                     other => Command::Render(other),
                 });
             }
-            // Several hidden slots can share the same list window.
-            owner_images.insert(index as u32 + 1, delivered.clone());
             rendered[index] = Some(self.entries.len());
             self.entries.push(Entry {
                 id: local,
