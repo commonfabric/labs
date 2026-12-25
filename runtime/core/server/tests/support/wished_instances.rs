@@ -213,10 +213,11 @@ async fn a_card_in_the_home_and_one_outside_that_find_each_other_open() {
     assert_eq!(cards.open(0).await, expected);
     assert_eq!(cards.open(1).await, expected);
 
-    // The card outside reads what the one in the home finds, which is itself.
+    // A handler of the card outside reads the one in the home. While it runs, nothing
+    // else reads its space, so the card in the home does not find the one outside.
     let app = cards.cards[1].0;
     call(&mut cards.owner, app, "copy", 81, vec![]).await;
-    let expected = ["Ada", "Grace", "Grace", "unavailable", "note: "];
+    let expected = ["Ada", "Grace", "unavailable", "unavailable", "note: "];
     assert_eq!(cards.open(1).await, expected);
 }
 
@@ -248,8 +249,7 @@ async fn a_handler_runs_without_the_card_that_it_does_not_read() {
     let (app, other) = (cards.cards[0].0, cards.spaces[2]);
     let grant = SpaceVerb::Grant(person(2), Role::Owner);
     commit(&mut cards.owner, other, 70, grant).await;
-    let mut second = cards.server.connect(2).await;
-    commit(&mut second, other, 71, SpaceVerb::Revoke(person(1))).await;
+    commit(&mut cards.owner, other, 71, SpaceVerb::Leave).await;
     let expected = ["Ada", "unavailable", "unavailable", "no note"];
     assert_eq!(cards.open(0).await, expected);
 
