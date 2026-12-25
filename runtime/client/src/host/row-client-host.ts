@@ -1348,7 +1348,19 @@ export class RowClientHost {
           !place?.instance || place.planHash !== key.planHash ||
           place.template !== key.templateId
         ) {
-          bound.editor.close("changed");
+          bound.editor.close(
+            "changed",
+            JSON.stringify([
+              "place",
+              place && [place.planHash, place.template, place.subId],
+              key,
+              bound.mount,
+              this.#connected,
+              this.#restoringConnection,
+              [...this.#subscriptions.keys()],
+              this.#baselines,
+            ]),
+          );
           continue;
         }
         bound.place = place;
@@ -1368,7 +1380,12 @@ export class RowClientHost {
     place: PaintedPlace,
   ): void {
     const view = this.#subscriptions.get(place.subId)?.view;
-    if (!view) return editor.close("changed");
+    if (!view) {
+      return editor.close(
+        "changed",
+        JSON.stringify(["view", place.subId, [...this.#subscriptions.keys()]]),
+      );
+    }
     if (view.branch !== undefined || place.path.length > maxPath) {
       return editor.close("unsupported");
     }

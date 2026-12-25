@@ -239,9 +239,9 @@ export class CollaborativeEditor {
    * Drops both document and presence and says why. The editor then shows the
    * template's text. At the limit it keeps the text that the server has sent.
    */
-  close(reason: EditorEnd) {
+  close(reason: EditorEnd, trace = "") {
     const kept = reason === "limit" ? this.#confirmed?.text : undefined;
-    this.#end(kept ?? this.#value, ends[reason]);
+    this.#end(kept ?? this.#value, ends[reason] + trace);
   }
 
   #end(text: string, reason: string) {
