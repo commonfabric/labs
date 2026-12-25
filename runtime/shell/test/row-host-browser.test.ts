@@ -561,18 +561,19 @@ async function drive(page: Page) {
 
         // So does the server's notice of a restart, after the interval it
         // states.
-        for (const session of sessions.filter((s) => s.open)) {
-          session.page.send(Buffer.from(encodeControl({
-            kind: "closing",
-            reason: "restart",
-            retryAfterMs: 200,
-          })));
-          session.page.close();
-        }
-        network.unavailable = 3;
+        const restart = () => {
+          for (const session of sessions.filter((s) => s.open)) {
+            session.page.send(Buffer.from(encodeControl({
+              kind: "closing",
+              reason: "restart",
+              retryAfterMs: 200,
+            })));
+            session.page.close();
+          }
+        };
+        restart();
         await counter("first", 4).click();
         await kept(5);
-        expect(network.unavailable).toBe(0);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
@@ -581,7 +582,18 @@ async function drive(page: Page) {
         const restored = await page.evaluate(() => host.restore());
         expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
         await mount("first");
-        await counter("first", 5).waitFor();
+        await mount("second");
+        await both(5);
+
+        // Views wait while a server that restarted refuses sessions. The
+        // intervals between attempts are short again in the new page.
+        await stale(5);
+        restart();
+        network.unavailable = 3;
+        await counter("first", 5).click();
+        await kept(6);
+        expect(network.unavailable).toBe(0);
+        expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
@@ -595,7 +607,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 5).waitFor();
+        await counter("third", 6).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);
