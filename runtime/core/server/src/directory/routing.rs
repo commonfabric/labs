@@ -11513,6 +11513,11 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
         Ok(matches!(outcome.kind, Outcome::Committed { .. }))
     }
 
+    fn one(deliveries: Vec<Delivery>) -> Delivery {
+        let [delivery] = deliveries.try_into().unwrap();
+        delivery
+    }
+
     /// The answer to a request about an editor.
     fn ask_editor(
         shared: &Shared,
@@ -11534,7 +11539,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             Default::default(),
             &mut false,
         )?;
-        let answer = Delivery::decode(&inbox.try_recv()?.0).unwrap();
+        let answer = one(Delivery::decode(&inbox.try_recv()?.0).unwrap());
         assert_eq!(answer.editor, *editor);
         Ok(answer.update)
     }
@@ -11873,7 +11878,8 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                 // Both get the edit, and only its author the event.
                 let mut edits = vec![];
                 while let Ok(packet) = inbox.try_recv() {
-                    edits.extend(Delivery::decode(&packet.0).map(|d| (d.editor, d.update)));
+                    let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
+                    edits.extend(deliveries.map(|d| (d.editor, d.update)));
                 }
                 let edit = |event| Update::Edit {
                     version,
@@ -11935,7 +11941,8 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
             )?;
             let mut updates = vec![];
             while let Ok(packet) = inbox.try_recv() {
-                updates.extend(Delivery::decode(&packet.0).map(|d| (d.editor, d.update)));
+                let deliveries = Delivery::decode(&packet.0).into_iter().flatten();
+                updates.extend(deliveries.map(|d| (d.editor, d.update)));
             }
             let change = commonfabric_core_ir::collaborative::Change {
                 from: 0,
@@ -11986,12 +11993,10 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                 close_view(shared, turn, owner, inbox, 1)?;
                 let mut carets = vec![];
                 while let Ok(packet) = others.try_recv() {
-                    if let Some(Delivery {
-                        update: Update::Presence { records, .. },
-                        ..
-                    }) = Delivery::decode(&packet.0)
-                    {
-                        carets.push(records.len());
+                    for delivery in Delivery::decode(&packet.0).into_iter().flatten() {
+                        if let Update::Presence { records, .. } = delivery.update {
+                            carets.push(records.len());
+                        }
                     }
                 }
                 assert_eq!(carets, [1, 0]);
@@ -12786,7 +12791,7 @@ export const Page = pattern((s: PatternState<PageState>) => ({
                 Default::default(),
                 &mut false,
             )?;
-            Ok(Delivery::decode(&output.try_recv()?.0).unwrap().update)
+            Ok(one(Delivery::decode(&output.try_recv()?.0).unwrap()).update)
         };
         assert_eq!(
             request(editor.clone(), Action::Snapshot)?,
@@ -12845,9 +12850,9 @@ export const Page = pattern((s: PatternState<PageState>) => ({
             )?;
             let mut outcome = None;
             while let Ok(packet) = output.try_recv() {
-                if let Some(delivery) = Delivery::decode(&packet.0) {
+                if let Some(deliveries) = Delivery::decode(&packet.0) {
                     assert!(valid);
-                    assert!(edit.replace(delivery.update).is_none());
+                    assert!(edit.replace(one(deliveries).update).is_none());
                 } else {
                     let (frame, _) = FrameMessage::decode_batch(&packet.0)?;
                     for o in frame.outcomes {

@@ -35,8 +35,9 @@ async fn next(s: &mut Socket) -> Update {
             .unwrap()
             .unwrap()
             .into_data();
-        if let Some(d) = Delivery::decode(&bytes) {
-            return d.update;
+        if let Some(mut deliveries) = Delivery::decode(&bytes) {
+            assert_eq!(deliveries.len(), 1);
+            return deliveries.remove(0).update;
         }
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes).unwrap() else {
             panic!("Unexpected message")

@@ -2317,6 +2317,7 @@ impl Engine {
                                 Some(
                                     &commonfabric_core_abi::collaborative::TEXT
                                         | &commonfabric_core_abi::collaborative::PRESENCE
+                                        | &commonfabric_core_abi::collaborative::PLACED
                                 )
                             )
                         {

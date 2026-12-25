@@ -80,6 +80,11 @@ fn updates() -> Vec<Update> {
     ]
 }
 
+/// The reasons that only a session with [`FEATURE`] gets.
+fn reasons() -> [Update; 4] {
+    [End::Limit, End::Changed, End::Unsupported, End::Unavailable].map(Update::Closed)
+}
+
 /// The message as a second session on the connection sends or gets it.
 fn routed(bytes: Vec<u8>) -> Vec<u8> {
     let route = Routing {
@@ -96,8 +101,6 @@ fn routed(bytes: Vec<u8>) -> Vec<u8> {
 fn shared_editor_vectors() {
     let mut vectors = include_str!("collaborative.hex").lines().map(bytes);
     for at in [None, Some(at())] {
-        let reasons = [End::Limit, End::Changed, End::Unsupported, End::Unavailable];
-        let reasons = reasons.map(Update::Closed);
         let placed = at.is_some();
         let editor = Editor { at, ..EDITOR };
         for action in requests() {
@@ -110,17 +113,33 @@ fn shared_editor_vectors() {
         }
         for update in updates()
             .into_iter()
-            .chain(reasons.into_iter().filter(|_| placed))
+            .chain(reasons().into_iter().filter(|_| placed))
         {
             let delivery = Delivery {
-                seq: 1,
                 editor: editor.clone(),
                 update,
             };
             let bytes = vectors.next().unwrap();
-            assert_eq!(delivery.encode().unwrap(), bytes);
-            assert_eq!(Delivery::decode(&bytes), Some(delivery.clone()));
-            assert_eq!(Delivery::decode(&routed(bytes)), Some(delivery));
+            assert_eq!(delivery.clone().encode().unwrap(), bytes);
+            assert_eq!(Delivery::decode(&bytes), Some(vec![delivery.clone()]));
+            assert_eq!(Delivery::decode(&routed(bytes)), Some(vec![delivery]));
+        }
+        if placed {
+            let mut second = editor.clone();
+            second.at.as_mut().unwrap().mount = 7;
+            let editors = vec![editor, second];
+            let all = updates().into_iter().chain(reasons());
+            let all: Vec<_> = all.map(|update| (update, editors.clone())).collect();
+            let bytes = vectors.next().unwrap();
+            assert_eq!(pack(&all).unwrap(), [bytes.clone()]);
+            let each = all.into_iter().flat_map(|(update, editors)| {
+                let to = move |editor| Delivery {
+                    editor,
+                    update: update.clone(),
+                };
+                editors.into_iter().map(to)
+            });
+            assert_eq!(Delivery::decode(&bytes), Some(each.collect()));
         }
     }
     for at in [None, Some(at())] {
@@ -143,7 +162,6 @@ fn shared_editor_vectors() {
 #[test]
 fn a_session_without_occurrences_gets_one_reason() {
     let delivery = |end| Delivery {
-        seq: 1,
         editor: EDITOR,
         update: Update::Closed(end),
     };
@@ -151,6 +169,26 @@ fn a_session_without_occurrences_gets_one_reason() {
         delivery(End::Limit).encode(),
         delivery(End::Withheld).encode()
     );
+}
+
+#[test]
+fn starts_another_message_when_one_is_long() {
+    let editor = |mount| Editor {
+        at: Some(Occurrence { mount, ..at() }),
+        ..EDITOR
+    };
+    let text = |version| Update::Snapshot {
+        version,
+        value: vec![65; 100_000],
+    };
+    let updates = (1..=6).map(|n| (text(n), vec![editor(n as u32)]));
+    let updates: Vec<_> = updates.collect();
+    let messages = pack(&updates).unwrap();
+    assert_eq!(messages.len(), 3);
+    let read = messages.iter();
+    let read = read.flat_map(|bytes| Delivery::decode(bytes).unwrap());
+    let read: Vec<_> = read.map(|d| (d.update, vec![d.editor])).collect();
+    assert!(read == updates);
 }
 
 #[test]
