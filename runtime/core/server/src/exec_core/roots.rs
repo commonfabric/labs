@@ -1091,8 +1091,7 @@ impl Roots {
         let auth = self.sessions.get(&actor.id);
         let for_person = auth.is_some_and(|auth| auth.live(crate::lifecycle::now()).is_ok())
             && self.reader(actor).is_some();
-        let own = role(actor.principal, &self.roles)
-            .filter(|_| auth.is_none_or(|auth| auth.admits_space(&self.roles)));
+        let own = role(actor.principal, &self.roles);
         SpaceAccess::new(own, for_person)
     }
 
