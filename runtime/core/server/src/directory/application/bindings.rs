@@ -3100,7 +3100,7 @@ type State = {{"#,
         for (&id, def) in &plan.policies {
             policy
                 .bindings
-                .insert(id, u32::from(!def.confidentiality.is_empty()));
+                .insert(id, u32::from(!def.confidentiality.clauses.is_empty()));
             if def.integrity != IntegrityExpr::None {
                 let mut floor = vec![];
                 integrity(&def.integrity, &member.principal, &mut floor).unwrap();
