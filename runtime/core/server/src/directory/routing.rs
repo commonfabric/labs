@@ -2931,16 +2931,6 @@ impl Shared {
     ) -> HostResult<()> {
         let cut = self.unpublished_cut(home);
         let (ranks, rule_targets) = self.delivery_graph(home, cut.is_some())?;
-        eprintln!(
-            "TRACE invalidate {} readers {:?} elsewhere {}",
-            u32::from_be_bytes([home[0], home[1], home[2], home[3]]),
-            ranks
-                .iter()
-                .flat_map(|g| g.keys())
-                .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-                .collect::<Vec<_>>(),
-            self.elsewhere(home),
-        );
         let targets = if writer.is_some() && cut.is_some() {
             self.rule_consumers(&ranks)?
         } else {
@@ -3580,19 +3570,7 @@ impl Shared {
                 let turn =
                     directory.refresh_once(id, inputs, ancestors, &spaces, wake, cause.clone());
                 match turn.await {
-                    Ok(refreshed) => {
-                        let how = match &refreshed {
-                            Refreshed::Done => "done",
-                            Refreshed::Departed => "departed",
-                            Refreshed::Refused { .. } => "refused",
-                            Refreshed::Failed => "failed",
-                        };
-                        eprintln!(
-                            "TRACE refresh {} {how}",
-                            u32::from_be_bytes([id[0], id[1], id[2], id[3]])
-                        );
-                        return refreshed;
-                    }
+                    Ok(refreshed) => return refreshed,
                     // The space has its inputs now. Its rules run again with
                     // these turns too.
                     Err(busy) => spaces.extend(busy),

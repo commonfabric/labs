@@ -152,13 +152,6 @@ async fn expire(shared: Arc<Shared>) {
     let lapsing = shared.cache().lapsing.clone();
     loop {
         let (changed, next) = shared.cache().expire(Instant::now());
-        eprintln!(
-            "TRACE expire {:?}",
-            changed
-                .iter()
-                .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-                .collect::<Vec<_>>()
-        );
         for space in changed {
             shared.changed(space);
         }

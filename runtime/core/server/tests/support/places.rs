@@ -302,9 +302,9 @@ struct Stage {
     page: Installed,
     /// How many events were sent.
     events: u8,
-    /// Whether a page was refused as not found although the value was only on
-    /// its way from the other server. The next page of that person shows it.
-    /// Change 1.5 lets the first one wait.
+    /// Whether a page was refused or ended as not found although the value was
+    /// only on its way from the other server. The next page of that person shows
+    /// it. Change 1.5 lets the page wait.
     late: Cell<bool>,
 }
 
@@ -580,11 +580,6 @@ impl Stage {
         let found = timeout(ANSWER, async {
             loop {
                 let mut message = session.next().await;
-                if self.place == TwoServers {
-                    let mut text = format!("{message:?}");
-                    text.truncate(900);
-                    eprintln!("TRACE {:?} {text}", start.elapsed());
-                }
                 if let ServerMessage::Refusal(refusal) = &message {
                     let refused = Refused(match refusal.reason {
                         Refusal::Refused => ReasonClass::Policy,
@@ -848,7 +843,7 @@ fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) 
     }
     if shape.exports.iter().any(|export| export.name == "[UI]") {
         // `{s.inner}` alone shows nothing for a field that can be absent.
-        let page = "<main>{s.inner === undefined ? null : s.inner}</main>";
+        let page = "<main>{s.inner === undefined ? null : <div>{s.inner}</div>}</main>";
         exports.push(format!("[UI]: {page}"));
     }
     format!(

@@ -31,8 +31,8 @@ use commonfabric_core_server::{
         consumer::{PeerConnector, Route},
     },
     protocol::{
-        ClientMessage, Disposition, Outcome, ReasonClass, ServerMessage, SubscribeMessage,
-        ViewWindow,
+        ClientMessage, Disposition, FrameMessage, Outcome, ReasonClass, RefusalMessage,
+        ServerMessage, SubscribeMessage, ViewWindow,
     },
 };
 use commonfabric_core_store::{events::PrincipalId, schema::Value};
@@ -218,6 +218,7 @@ impl Host {
             space_key: self.space_key(installed),
             instance: installed.row(),
             shape,
+            ended: None,
         }
     }
 }
@@ -247,6 +248,8 @@ pub struct Session {
     space_key: Vec<u8>,
     instance: [u8; 32],
     pub shape: Described,
+    /// The end of the view, which came with the last frame.
+    ended: Option<RefusalMessage>,
 }
 
 impl Session {
@@ -352,9 +355,18 @@ impl Session {
         received(&mut self.recv).await
     }
 
+    /// The next message. A frame can also end the view. The end then comes after
+    /// the frame, as a refusal.
     pub async fn next(&mut self) -> ServerMessage {
-        let message = self.receive().await;
-        ServerMessage::decode_positioned(&message).unwrap().0
+        if let Some(refusal) = self.ended.take() {
+            return ServerMessage::Refusal(refusal);
+        }
+        let bytes = self.receive().await;
+        let message = ServerMessage::decode_positioned(&bytes).unwrap().0;
+        if matches!(message, ServerMessage::Frame(_)) {
+            self.ended = FrameMessage::decode_batch(&bytes).unwrap().1.pop();
+        }
+        message
     }
 
     /// The outcome of the next event that settles.
