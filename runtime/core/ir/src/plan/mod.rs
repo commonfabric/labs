@@ -877,6 +877,9 @@ pub struct InterfaceDef {
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
     pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
+    /// The text fields in which a press on a control leaves its evidence
+    /// (LABEL-129).
+    pub commands: PlanMap<CommandControl, PlanKeys<FieldUse>>,
 }
 
 impl MinimumInterface {
@@ -963,6 +966,24 @@ impl ExecutablePlan {
         let column = definition.and_then(|definition| definition.fields.get(&field));
         column.is_some_and(|column| column.storage != StorageClass::CollaborativeText)
             && self.stored_readers(relation, Some(field)).next().is_some()
+    }
+
+    /// Whether a value of the type can itself be a text.
+    pub fn is_text(&self, ty: TypeId) -> bool {
+        let mut seen = PlanKeys::new();
+        let mut pending = vec![ty];
+        while let Some(ty) = pending.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match self.types.get(ty.0 as usize) {
+                Some(TypeDef::String) => return true,
+                Some(TypeDef::Optional { value }) => pending.push(*value),
+                Some(TypeDef::Union { cases }) => pending.extend(cases.values().copied()),
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Whether every value of the type is self-contained data, with no
@@ -1169,6 +1190,10 @@ impl Wire for InterfaceDef {
             writer.tag(0xf1)?;
             self.member_inputs.write(writer)?;
         }
+        if !self.commands.is_empty() {
+            writer.tag(0xf0)?;
+            self.commands.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1314,6 +1339,13 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.member_inputs = Wire::read(reader)?;
             if interface.member_inputs.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf0) {
+            reader.tag()?;
+            interface.commands = Wire::read(reader)?;
+            if interface.commands.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

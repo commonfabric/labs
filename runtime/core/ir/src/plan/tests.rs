@@ -1106,6 +1106,27 @@ fn a_type_is_data_unless_it_holds_a_reference_at_some_depth() {
     assert!(!plan.is_data(TypeId(99)));
 }
 
+// LABEL-129. A press leaves its evidence in a field that can hold a text.
+#[test]
+fn a_type_is_a_text_if_one_of_its_values_is() {
+    let is_text = |ty: TypeDef| {
+        let mut plan = generated_plan(0).executable;
+        plan.types.extend([TypeDef::String, ty]);
+        plan.is_text(TypeId(13))
+    };
+    let number = TypeId(2);
+    let or_text = |other| TypeDef::Union {
+        cases: PlanTable::from([(0, other), (1, ADDED)]),
+    };
+    assert!(is_text(TypeDef::String));
+    assert!(is_text(TypeDef::Optional { value: ADDED }));
+    assert!(is_text(or_text(number)));
+    assert!(!is_text(TypeDef::Array { element: ADDED }));
+    // A type can contain itself, and an unknown type is no text.
+    assert!(!is_text(TypeDef::Optional { value: TypeId(13) }));
+    assert!(!is_text(TypeDef::Optional { value: TypeId(99) }));
+}
+
 // DATA-32, LANG-59. An instance keeps a list that has a default. It takes any
 // other list as a reference to the rows of a collection.
 #[test]

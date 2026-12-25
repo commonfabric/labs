@@ -630,6 +630,7 @@ impl Runner<'_> {
             interface,
             role,
             audience: self.labels.public(),
+            path: Default::default(),
         };
         frame
             .project_reference(

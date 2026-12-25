@@ -2,7 +2,7 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass};
+use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
@@ -721,8 +721,13 @@ pub(crate) fn stored_readers(
 }
 
 fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
-    plan.policies
-        .values()
+    policy_parameters(plan.policies.values())
+}
+
+fn policy_parameters<'a>(
+    policies: impl Iterator<Item = &'a PolicyDef>,
+) -> impl Iterator<Item = &'a AtomParameter> {
+    policies
         .flat_map(|d| &d.confidentiality.clauses)
         .flat_map(|c| &c.alternatives)
         .flat_map(|a| &a.parameters)
@@ -760,12 +765,86 @@ pub(crate) fn roles_with_references(
     references: &References,
     labels: Option<&LabelStore>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
+    resolve_roles(parameters(plan), bindings, references, labels)
+}
+
+/// The policies that a plan declares for the values of one of its inputs: for
+/// the existence of the row, for all of its fields and for this one.
+pub(crate) fn policies<'a>(
+    plan: &'a ExecutablePlan,
+    column: Option<&FieldUse>,
+) -> Option<Vec<&'a PolicyDef>> {
+    if plan.policies.is_empty() {
+        return Some(vec![]);
+    }
+    let column = column?;
+    let relation = plan.relations.get(&column.relation)?;
+    let row = [
+        relation.policies.existence,
+        relation.policies.declared_floor,
+    ];
+    let field = relation.fields.get(&column.field)?.floor;
+    row.into_iter()
+        .chain([field])
+        .flatten()
+        .map(|id| plan.policies.get(&id))
+        .collect()
+}
+
+/// Whether no role that these policies use has expired at `time`. A role that
+/// is a field of another row ends with that row.
+pub(crate) fn current(policies: &[&PolicyDef], references: &References, time: u64) -> bool {
+    policy_parameters(policies.iter().copied()).all(|parameter| match parameter {
+        AtomParameter::Input { input } => references
+            .get(input)
+            .and_then(|role| role.expiry)
+            .is_none_or(|end| end >= time as i64),
+        _ => true,
+    })
+}
+
+/// The members of the roles that these policies use. None if a role is not bound,
+/// has expired or has no members at this snapshot, or if not everyone may know them.
+/// `plan` returns the plan of an instance that supplies one, as in [`reference`].
+pub(crate) fn policy_roles(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    policies: &[&PolicyDef],
+    bindings: &BTreeMap<InputId, Binding>,
+    plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
+) -> commonfabric_core_store::binding::Result<Option<BTreeMap<InputId, Vec<String>>>> {
+    let used = || policy_parameters(policies.iter().copied());
+    let mut references = References::new();
+    for parameter in used() {
+        let AtomParameter::Input { input } = parameter else {
+            continue;
+        };
+        let Some(binding) = bindings.get(input) else {
+            return Ok(None);
+        };
+        if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
+            references.insert(*input, role);
+        }
+    }
+    if !current(policies, &references, crate::lifecycle::now() / 1000) {
+        return Ok(None);
+    }
+    let labels = Some(&*labels);
+    Ok(resolve_roles(used(), bindings, &references, labels))
+}
+
+fn resolve_roles<'a>(
+    parameters: impl Iterator<Item = &'a AtomParameter>,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &References,
+    labels: Option<&LabelStore>,
+) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
     let public = |class| labels.map_or(class == 0, |labels| labels.is_public(class));
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
-    for p in parameters(plan) {
+    for p in parameters {
         let AtomParameter::Input { input } = p else {
             continue;
         };
@@ -1043,13 +1122,15 @@ pub fn attach(plan: &ExecutablePlan, policy: &BrowserPolicy, world: &mut World) 
 
 impl Live {
     /// Find the first declaring instance before checking the requested kind or
-    /// permission. A missing or ambiguous binding ends this member lookup.
+    /// permission. A missing or ambiguous binding ends this member lookup, and
+    /// so does an input that `person`, the reader of this peer, may not read.
     pub(super) fn member_owner(
         &self,
         peer: &Peer,
+        person: &crate::resolve::PathReader,
         mut id: [u8; 32],
         name: &ExportName,
-    ) -> Result<Option<([u8; 32], InstancePlan)>> {
+    ) -> Result<Passed<([u8; 32], InstancePlan)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
             match error.downcast::<commonfabric_core_store::binding::Error>() {
                 Ok(e) => AdminError::Store(*e),
@@ -1057,13 +1138,14 @@ impl Live {
             }
         };
         let token = String::from_utf16(&name.current.to_utf16()).map_err(|_| invalid())?;
-        let mut path = crate::resolve::ExportPath::default();
-        loop {
+        let mut path = crate::resolve::ExportPath::new(person);
+        let mut hidden = None;
+        let owner = loop {
             let Some(owner) = self.instance_plan(peer, id, None) else {
-                return Ok(None);
+                break None;
             };
             if owner.plan.interface.delegate.is_none() {
-                return Ok(Some((id, owner)));
+                break Some((id, owner));
             }
             let locks = crate::resolve::lock::retained(
                 self.core.store(),
@@ -1072,16 +1154,19 @@ impl Live {
             )
             .map_err(failure)?;
             if crate::resolve::lock::owns_member(&owner.plan, &locks, &token).map_err(failure)? {
-                return Ok(Some((id, owner)));
+                break Some((id, owner));
             }
-            let Some(next) = path
-                .next(self.core.store(), id, owner.hash, &owner.plan)
-                .map_err(failure)?
-            else {
-                return Ok(None);
+            let next = path.next(self.core.store(), id, owner.hash, &owner.plan);
+            let Some(next) = next.map_err(failure)? else {
+                hidden = path.hidden().then_some((id, owner));
+                break None;
             };
             id = next;
-        }
+        };
+        Ok(Passed {
+            hidden,
+            ..path.ends(owner)
+        })
     }
 }
 
@@ -1130,9 +1215,32 @@ fn validate_target(
         .map_err(|_| invalid())?;
     let reader = assets.root(hash).ok_or_else(invalid)?.installed.verified();
     if target.plan.interface.delegate.is_some() {
+        let person = live.path_reader(peer, None);
+        let member = || MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        };
+        // Whoever may not read the input of a wrapper can still name the wrapper: a
+        // reference shows its values to nobody. Then the minimum that the wrapper
+        // declares for the input has to have the member. This answer is the same
+        // wherever the input leads. Each read checks the declaring plan again.
+        let declaring =
+            |name: &ExportName, member: MinimumInterface| -> Result<Option<InstancePlan>> {
+                let passed = live.member_owner(peer, &person, instance, name)?;
+                if let Some((_, owner)) = passed.owner {
+                    return Ok(Some(owner));
+                }
+                let (_, wrapper) = passed.hidden.ok_or_else(invalid)?;
+                let program = super::compose::Program::load(live, &wrapper).ok_or_else(invalid)?;
+                let declared = reader.accepts_inherited(&member, &program.declaration().plan);
+                declared.then_some(None).ok_or_else(invalid)
+            };
         // A minimum can span several plans. Verify each field against the
         // declaration that will produce the value for this reader.
-        for field in expected.outputs.values() {
+        for (&id, field) in &expected.outputs {
             if field.ty.optional
                 || matches!(
                     reader.types[field.ty.ty.0 as usize],
@@ -1141,9 +1249,11 @@ fn validate_target(
             {
                 continue;
             }
-            let (_, owner) = live
-                .member_owner(peer, instance, &field.name)?
-                .ok_or_else(invalid)?;
+            let mut alone = member();
+            alone.outputs.insert(id, field.clone());
+            let Some(owner) = declaring(&field.name, alone)? else {
+                continue;
+            };
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
             if let Some(shape) = reader.field_result(field, &provider) {
@@ -1154,22 +1264,26 @@ fn validate_target(
                 return Err(invalid());
             }
         }
-        for query in expected.queries.values() {
+        for (&id, query) in &expected.queries {
             if matches!(reader.types[query.row_type.0 as usize], TypeDef::Row { .. }) {
                 continue;
             }
-            let (_, owner) = live
-                .member_owner(peer, instance, &query.name)?
-                .ok_or_else(invalid)?;
+            let mut alone = member();
+            alone.queries.insert(id, query.clone());
+            let Some(owner) = declaring(&query.name, alone)? else {
+                continue;
+            };
             let program = super::compose::Program::load(live, &owner).ok_or_else(invalid)?;
             let provider = program.declaration().plan;
             let binding = reader.member_query(query, &provider).ok_or_else(invalid)?;
             crate::exec_core::diagnostics::query_cost(&provider, binding.result.view);
         }
-        for verb in expected.verbs.values() {
-            let (_, owner) = live
-                .member_owner(peer, instance, &verb.name)?
-                .ok_or_else(invalid)?;
+        for (&id, verb) in &expected.verbs {
+            let mut alone = member();
+            alone.verbs.insert(id, verb.clone());
+            let Some(owner) = declaring(&verb.name, alone)? else {
+                continue;
+            };
             if !owner
                 .plan
                 .interface
@@ -1361,4 +1475,44 @@ pub(in crate::directory) fn rebind(
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_ir::plan::{Confidentiality, IntegrityExpr, PolicyAtom, PolicyClause};
+
+    // A role that is a field of another row ends with that row, for each policy that
+    // uses it and for no other.
+    #[test]
+    fn a_role_from_another_row_ends_with_that_row() {
+        let (role, other) = (InputId(1), InputId(2));
+        let uses = |input| PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: 0,
+                        parameters: vec![AtomParameter::Input { input }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        };
+        let ends = Reference {
+            value: Value::Array(vec![]),
+            label: Default::default(),
+            expiry: Some(100),
+        };
+        let references = References::from([(role, ends)]);
+        for (input, time, expected) in [(role, 100, true), (role, 101, false), (other, 101, true)] {
+            assert_eq!(current(&[&uses(input)], &references, time), expected);
+        }
+    }
 }
