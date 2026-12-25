@@ -138,6 +138,12 @@ export default pattern((s: PatternState<State>) => {
   one.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
+- `<cf-code-editor>` sends the selected text's place with
+  `oncf-selection-change`, in `detail`: the offsets `from` and `to`, the
+  `version` of the text they count in, and `hasUnconfirmedBefore`. An arrow can
+  pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
+  without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
+  `detail` with all four fields.
 - An event that sends nothing, such as a click, takes an arrow without a
   parameter.
 
@@ -373,6 +379,53 @@ A view can also pass a collection to a child, as in
 may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
+
+A child can also take an object that the view writes, as in
+`<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
+An input whose type is an `interface` refers to a stored row.
+
+A handler's state in a child holds stored fields of the page. To give such a
+handler another value, leave the field out of the type of its state and send the
+value with the event:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSession,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Both = { title: string; price: string };
+interface Part {
+  both: Both;
+  picks: PerSession<Default<number, 0>>;
+}
+const pick = handler<{ both: Both }, Pick<Part, "picks">>(({ both }, s) => {
+  if (both.title) s.picks += 1;
+});
+const Pair = pattern((s: PatternState<Part>) => ({
+  [UI]: (
+    <button type="button" onClick={() => pick(s)({ both: s.both })}>
+      {s.both.title}: {s.picks}
+    </button>
+  ),
+}));
+
+interface State {
+  title: Default<string, "Pear">;
+}
+export default pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <main>
+      <Pair both={{ title: s.title, price: "x" }} />
+    </main>
+  ),
+}));
+```
 
 A new instance starts with public data only:
 
@@ -2234,8 +2287,9 @@ used, and the sign ends when the server has accepted or refused every press of
 the control, or when the view is gone. While the connection is lost, the sign of
 a press stays. Only a press on a reviewed control that still waited in the page
 is refused then, with a message, and its sign ends. A control that sets
-`aria-busy` in the view keeps its own value and gets no sign. Neither does a
-control with a pending text, as the rest of this section describes.
+`aria-busy` in the view keeps its own value and gets no sign. The sign also ends
+when the page shows the pending text of the press, as the rest of this section
+describes, and does not come back if that text goes away before the answer.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting

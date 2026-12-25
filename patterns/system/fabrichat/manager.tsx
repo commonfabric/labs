@@ -8,9 +8,6 @@ import {
   handler,
   type InstanceRef,
   isReady,
-  isRefused,
-  isUnavailable,
-  type Members,
   myRole,
   pattern,
   type PatternState,
@@ -23,7 +20,7 @@ import {
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import type { EditorSlot, LiveRoom } from "./adapter.tsx";
+import type { EditorSlot } from "./adapter.tsx";
 import {
   displayName,
   type ProfileView,
@@ -43,7 +40,6 @@ import {
 /** The source instance and lock IDs belong to the same installed room plan. */
 interface Manager extends Starts {
   editor?: EditorSlot;
-  linked: Members<LiveRoom>;
   root: string;
 
   /** Number of the room's `firstTitle` input, which takes the typed name. */
@@ -178,18 +174,6 @@ export const FabriChatManager = pattern(
                   )}
                 </div>
               ))}
-              {s.linked.map((room) =>
-                isRefused(myRole(room)) || isUnavailable(room.title)
-                  ? <p>Chat unavailable.</p>
-                  : (
-                    <details>
-                      <summary>
-                        <a href={room}>{room.title}</a> · {myRole(room)}
-                      </summary>
-                      {room}
-                    </details>
-                  )
-              )}
               <h3>Offered</h3>
               {isReady(s.offers) &&
                 s.offers.filter((offer) => offer.note.startsWith("cf://")).map((
