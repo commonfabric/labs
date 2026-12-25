@@ -1,5 +1,7 @@
 /** Signed-in people who keep a page open without a browser. */
 
+import { delay } from "@std/async/delay";
+
 import { maxOf } from "@commonfabric/collections/math";
 
 import { browserSupport } from "../src/boot/manifest.ts";
@@ -67,13 +69,16 @@ export class Visitors implements AsyncDisposable {
   readonly #last: number[] = [];
 
   /**
-   * Returns when the last visitor received its last message, unless a visitor
-   * has received none since `since`. Both are milliseconds of the system's
-   * clock.
+   * Returns when the last visitor received its last message, once every visitor
+   * has received one since `since`. Returns `undefined` if one receives none
+   * within five seconds. Both are milliseconds of the system's clock.
    */
-  receivedAt(since: number): number | undefined {
-    if (this.#last.some((at) => at < since)) return;
-    return maxOf(this.#last);
+  async receivedAt(since: number): Promise<number | undefined> {
+    const missing = () => this.#last.some((at) => at < since);
+    for (let attempt = 0; missing() && attempt < 100; attempt++) {
+      await delay(50);
+    }
+    return missing() ? undefined : maxOf(this.#last);
   }
 
   /** Closes the connections. */

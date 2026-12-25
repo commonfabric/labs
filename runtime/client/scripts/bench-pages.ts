@@ -287,7 +287,8 @@ async function press(
   // Both clocks count from a time on the system's clock.
   const origin = await page.evaluate(() => performance.timeOrigin);
   const click = origin + state.click!;
-  const received = visitors.receivedAt(click);
+  // The page can be quiet before the server has reached the last visitor.
+  const received = await visitors.receivedAt(click);
   return { ...result, visitorsMs: received && received - click };
 }
 
