@@ -31,7 +31,7 @@ impl Tasks {
     fn source(functions: &str, list: &str) -> String {
         format!(
             r#"
-import {{agent, generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
+import {{generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
 type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
 {functions}
 interface Task {{ text: string; rank: number; parent?: Task }}
@@ -231,6 +231,32 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             1_000_000,
             &mut EvalCounters::default(),
         )
+    }
+
+    /// The value of the first column of a pattern without a list, with the label
+    /// of the value alone.
+    pub(super) fn first_value(&mut self) -> Datum {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let query = self.query();
+        let output = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        )
+        .query(
+            query,
+            &[],
+            &mut self.labels,
+            1_000_000,
+            &mut EvalCounters::default(),
+        );
+        first_field(&output.unwrap().rows[0].record)
     }
 
     /// Checks that `value` has every label that `expected` has.
