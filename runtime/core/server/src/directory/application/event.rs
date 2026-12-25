@@ -30,6 +30,7 @@ use commonfabric_core_exec::{
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::outbox::Outbox;
 use commonfabric_core_store::{
     binding::{self, Row, Store},

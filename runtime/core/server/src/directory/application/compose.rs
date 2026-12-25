@@ -8,7 +8,7 @@ use crate::{
     },
     http::PlanAssets,
 };
-use commonfabric_core_exec::{Reference, Value};
+use commonfabric_core_exec::{Datum, Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
 use crate::exec_core::{
