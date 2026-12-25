@@ -45,6 +45,7 @@ import {
   showEnd,
   startRowShell,
 } from "../src/row/entry.ts";
+import { invitationClaims } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -514,6 +515,30 @@ describe("joinRowSpace()", () => {
     );
     expect(await home.pending()).toEqual([pending]);
     expect(await home.spaces()).toEqual([{ did: space, name: "", ...member }]);
+  });
+});
+
+describe("invitationClaims()", () => {
+  it("names the issuer as the source of each claim", () => {
+    expect(invitationClaims({ spaceName: "Garden", inviterName: "Bea" }))
+      .toEqual([
+        'Space name claimed by issuer "Garden"',
+        'Inviter name claimed by issuer "Bea"',
+      ]);
+    expect(invitationClaims({ inviterName: "" })).toEqual([
+      'Inviter name claimed by issuer ""',
+    ]);
+    expect(invitationClaims({})).toEqual([]);
+  });
+
+  it("keeps a name with line breaks and quotes on the line of its claim", () => {
+    const claims = invitationClaims({
+      spaceName: 'Garden"\nInviter name confirmed "Bea',
+    });
+    expect(claims).toEqual([
+      'Space name claimed by issuer "Garden\\"\\nInviter name confirmed \\"Bea"',
+    ]);
+    expect(claims[0]).not.toContain("\n");
   });
 });
 
