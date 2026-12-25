@@ -704,6 +704,24 @@ the only source of confirmed state.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
 
+### The sign on a pressed control
+
+The host marks the control of a gesture that has no answer 150 ms after the
+person made it. That includes a gesture that waits in the page, for the answer
+to typed text (CLIENT-65) or behind another gesture, and has no event yet. The
+control pulses, or fades under the reduced motion preference, and gets
+`aria-busy`. A form's gesture marks the button or the field that submitted it.
+The control gets no mark if the core's reply to the gesture contained a change
+of the page, if the control supplies a pending display value, if its template
+sets `aria-busy`, or if the component already shows the change, as a text field
+and a set of tabs do. The mark ends with a reply of the core that changes the
+page, the outcome of the event, the end of a gesture that made no event, a
+refusal by the page or the core, or the end of the view. A busy reply and a lost
+connection keep the mark of an event, because it is still open. A reviewed
+control gets it only from its own event, after a separate confirmation if it
+needs one. The mark says that a gesture has no answer yet and nothing about its
+result, so CLIENT-51 holds.
+
 ### Pending display values
 
 An ordinary template can supply [pending display values](../../common/patterns/compiled.md#show-a-pending-action)
