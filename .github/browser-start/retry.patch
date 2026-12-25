@@ -1,0 +1,505 @@
+diff --git a/docs/specs/compiled-row-runtime/11-server-host.md b/docs/specs/compiled-row-runtime/11-server-host.md
+index e6e27904a31..f0df66f8448 100644
+--- a/docs/specs/compiled-row-runtime/11-server-host.md
++++ b/docs/specs/compiled-row-runtime/11-server-host.md
+@@ -409,7 +409,10 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
+   other in the order of their identifiers. One evaluation at a time waits for
+   the turn of a space, so its next writer waits for at most one, however many
+   spaces watch or are watched. These evaluations have workers of their own,
+-  half as many as the host has for its pages. If somebody changes the watching
++  half as many as the host has for its pages. If an evaluation fails, for
++  example because the watching space cannot be opened, the host logs it and
++  evaluates the rules again after a delay, which grows to 30 seconds. The other
++  work of the watching space goes on meanwhile. If somebody changes the watching
+   space while its rules wait for a cause, and the rules have to read that
+   source again because of it, that person's act takes the place of the cause.
+   The `WatchingRule` edges of a rule are the spaces that the server read when
+diff --git a/runtime/core/server/src/directory/application/event/issues/sources.rs b/runtime/core/server/src/directory/application/event/issues/sources.rs
+index f7201a8dc49..fa45d5f4231 100644
+--- a/runtime/core/server/src/directory/application/event/issues/sources.rs
++++ b/runtime/core/server/src/directory/application/event/issues/sources.rs
+@@ -205,8 +205,8 @@ impl Live {
+                 generation,
+                 position,
+             };
+-            let id = directory.catalog.queue_later(space, cut, chain)?;
+-            directory.watch_run(space, (id, cut), self.application.writer.upgrade());
++            directory.catalog.queue_later(space, cut, chain)?;
++            directory.watch_run(space, cut, self.application.writer.upgrade());
+         }
+         Ok(())
+     }
+diff --git a/runtime/core/server/src/directory/catalog.rs b/runtime/core/server/src/directory/catalog.rs
+index c639eb061c4..980d44be486 100644
+--- a/runtime/core/server/src/directory/catalog.rs
++++ b/runtime/core/server/src/directory/catalog.rs
+@@ -1095,23 +1095,22 @@ impl Catalog {
+     /// Queues the rules of `consumer` for the change `cut` because of a later act
+     /// in `consumer` itself. If they already wait for that change, they now run
+     /// for this act, which is the last one that the rows contain. The caller has
+-    /// the turn of `consumer`. Returns the ID of the queued change.
++    /// the turn of `consumer`.
+     pub(super) fn queue_later(
+         &self,
+         consumer: SpaceId,
+         cut: RuleCut,
+         (writer, depth): (&super::routing::RuleWriter, u32),
+-    ) -> HostResult<i64> {
++    ) -> HostResult<()> {
+         let mut db = self.db();
+         // Earlier changes whose insertion failed come first.
+         Self::enqueue_intents(&mut db, Some(cut.source))?;
+         let tx = db.transaction()?;
+-        let id = tx.query_row(
++        tx.execute(
+             "INSERT INTO rule_queue(consumer,source,generation,position,writer,depth)
+              VALUES(?,?,?,?,?,?)
+              ON CONFLICT(consumer,source,generation,position) DO UPDATE
+-             SET writer=excluded.writer,depth=min(depth,excluded.depth)
+-             RETURNING id",
++             SET writer=excluded.writer,depth=min(depth,excluded.depth)",
+             params![
+                 consumer,
+                 cut.source,
+@@ -1120,11 +1119,10 @@ impl Catalog {
+                 rmp_serde::to_vec(writer)?,
+                 depth
+             ],
+-            |row| row.get(0),
+         )?;
+         record_cut(&tx, consumer, cut.source, (cut.generation, cut.position))?;
+         tx.commit()?;
+-        Ok(id)
++        Ok(())
+     }
+ 
+     /// Whether a later change of the same source also waits to run the rules of
+diff --git a/runtime/core/server/src/directory/create.rs b/runtime/core/server/src/directory/create.rs
+index c0bc3c2bef8..2f0b28863e7 100644
+--- a/runtime/core/server/src/directory/create.rs
++++ b/runtime/core/server/src/directory/create.rs
+@@ -916,9 +916,9 @@ pub(crate) struct Shared {
+     pub(super) awaiting_projection: tokio::sync::Notify,
+     #[cfg(test)]
+     pub(super) awaited_sources: tokio::sync::watch::Sender<BTreeSet<SpaceId>>,
+-    /// The runs of rules that wait for the gate.
++    /// The runs of rules that wait for the gate or to try again.
+     #[cfg(test)]
+-    pub(super) refused_runs: tokio::sync::watch::Sender<BTreeSet<(SpaceId, SpaceId)>>,
++    pub(super) resting_runs: tokio::sync::watch::Sender<BTreeSet<(SpaceId, SpaceId)>>,
+     /// Keeps the sweeper from reopening fenced spaces.
+     #[cfg(test)]
+     pub(super) hold_fences: std::sync::atomic::AtomicBool,
+@@ -1300,7 +1300,7 @@ impl Directory {
+             #[cfg(test)]
+             awaited_sources: Default::default(),
+             #[cfg(test)]
+-            refused_runs: Default::default(),
++            resting_runs: Default::default(),
+             #[cfg(test)]
+             hold_fences: Default::default(),
+             #[cfg(test)]
+diff --git a/runtime/core/server/src/directory/fence.rs b/runtime/core/server/src/directory/fence.rs
+index a2327fba865..9996b6d0320 100644
+--- a/runtime/core/server/src/directory/fence.rs
++++ b/runtime/core/server/src/directory/fence.rs
+@@ -32,6 +32,12 @@ impl Faults {
+     /// A space that has not failed for this long starts over at the first delay.
+     const QUIET: Duration = Duration::from_secs(300);
+ 
++    /// How long to wait after a failure that follows `count` others.
++    pub fn delay(count: u32) -> Duration {
++        let delay = Self::FIRST_DELAY * 2_u32.pow(count.min(16));
++        delay.min(Self::LONGEST_DELAY)
++    }
++
+     /// Notes why the space is fenced. A turn can report one failure more than
+     /// once, and its first cause counts.
+     pub fn record(&mut self, error: &(dyn Error + 'static), now: Instant) {
+@@ -43,8 +49,7 @@ impl Faults {
+         }
+         self.corrupt = corrupt(error);
+         if !self.corrupt {
+-            let delay = Self::FIRST_DELAY * 2_u32.pow(self.count.min(16));
+-            self.reopen_at = Some(now + delay.min(Self::LONGEST_DELAY));
++            self.reopen_at = Some(now + Self::delay(self.count));
+         }
+         self.count += 1;
+         self.last = Some(now);
+diff --git a/runtime/core/server/src/directory/routing.rs b/runtime/core/server/src/directory/routing.rs
+index bcba26859e6..3ea57b993cf 100644
+--- a/runtime/core/server/src/directory/routing.rs
++++ b/runtime/core/server/src/directory/routing.rs
+@@ -3822,6 +3822,9 @@ impl Shared {
+                 return Ok(failed(&turn));
+             }
+             if rules.is_some() && turn.slot.live.is_none() {
++                let space = crate::auth::redacted_space(&id);
++                let error = "it has no record of an active space";
++                crate::auth::log_error(&format!("Cannot run the rules in {space}"), error);
+                 return Ok(Failed);
+             }
+             #[cfg(test)]
+@@ -3878,7 +3881,10 @@ impl Shared {
+             Ok(refreshed)
+         })
+         .await
+-        .unwrap_or(Ok(Failed))
++        .unwrap_or_else(|error| {
++            crate::auth::log_error("A refresh of a space did not end", error);
++            Ok(Failed)
++        })
+     }
+ 
+     /// Delivers a space's pending effects once the gate admits the space.
+@@ -17697,10 +17703,40 @@ export const Relay=pattern((s:PatternState<State>)=>{
+         retry_beside_a_sealed_board(true).await
+     }
+ 
+-    /// An attempt ends, and the queue cannot be read. Its changes stay there. An
+-    /// effect of a later event waits until the space is opened again.
++    /// The space with the rule cannot be opened when the board changes. Nothing
++    /// else happens in either of them afterwards.
++    #[tokio::test]
++    async fn a_rule_runs_again_after_its_space_could_not_be_opened() -> HostResult<()> {
++        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
++        let (_lease, peer, _output) = connect(&host);
++        let dir = tempfile::tempdir()?;
++        let directory = open_watched(dir.path())?;
++        let shared = &directory.shared;
++        let (board, [watcher, _]) = watched_board(&directory, &peer).await?;
++        shared.rules_rest(watcher.id).await;
++        drop(shared.turn(watcher.id).await.unwrap());
++        directory.park_idle(std::time::Duration::ZERO)?;
++        let record = super::super::layout::locate(&dir.path().join("records"), watcher.id)?;
++        let away = dir.path().join("away");
++        std::fs::rename(&record, &away)?;
++
++        let mut turn = shared.turn(board.id).await.unwrap();
++        board.act(shared, &mut turn, (2, &peer), "add", None)?;
++        drop(turn);
++        shared.rules_rest(watcher.id).await;
++        assert_eq!(watcher.sent(dir.path())?, 0);
++        // Its own effects do not wait for the rule.
++        assert!(!shared.failed_effects.lock().unwrap().contains(&watcher.id));
++        std::fs::rename(&away, &record)?;
++        rules_have_run(shared).await?;
++        assert_eq!(watcher.sent(dir.path())?, 1);
++        Ok(())
++    }
++
++    /// An attempt ends, and the queue cannot be read. Its changes stay there, and
++    /// the effects of the space do not wait for them.
+     #[tokio::test]
+-    async fn a_run_that_cannot_read_the_queue_holds_back_the_effects() -> HostResult<()> {
++    async fn a_run_that_cannot_read_the_queue_tries_again() -> HostResult<()> {
+         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+         let (_lease, peer, _output) = connect(&host);
+         let dir = tempfile::tempdir()?;
+@@ -17724,11 +17760,9 @@ export const Relay=pattern((s:PatternState<State>)=>{
+         let key = (watcher, board.id);
+         let attempt = runs::Attempt::after(key, vec![cause(7), cause(8)], Some(8));
+         let settled = shared.settle_run(&attempt, Refreshed::Done);
+-        assert!(matches!(settled, runs::Settled::Ended));
+-        assert!(shared.failed_effects.lock().unwrap().remove(&watcher));
+-        // Opening a space again evaluates the rules only for the change whose
+-        // event waits for its allowance.
+-        assert!(shared.waves.lock().unwrap().owned.iter().eq([&7]));
++        assert!(matches!(settled, runs::Settled::Failed));
++        assert!(!shared.failed_effects.lock().unwrap().contains(&watcher));
++        assert!(shared.waves.lock().unwrap().owned.is_empty());
+ 
+         shared
+             .hold_fences
+@@ -17746,29 +17780,6 @@ export const Relay=pattern((s:PatternState<State>)=>{
+         Ok(())
+     }
+ 
+-    /// The rules have failed for a change. A later act in their space has to read
+-    /// it, and finds the other space in use.
+-    #[tokio::test]
+-    async fn a_later_act_runs_the_rules_that_failed_for_a_change() -> HostResult<()> {
+-        let dir = tempfile::tempdir()?;
+-        let directory = open_watched(dir.path())?;
+-        let shared = &directory.shared;
+-        let [watcher, board] = [[1; 32], [2; 32]];
+-        let cut = RuleCut {
+-            source: board,
+-            generation: 0,
+-            position: 1,
+-        };
+-        let writer = RuleWriter::new(PrincipalId([1; 32]), None);
+-        let failed = shared.catalog.queue_later(watcher, cut, (&writer, 0))?;
+-        shared.waves.lock().unwrap().owned.insert(failed);
+-        let queued = shared.catalog.queue_later(watcher, cut, (&writer, 0))?;
+-        assert_eq!(queued, failed);
+-        shared.watch_run(watcher, (queued, cut), None);
+-        assert!(!shared.waves.lock().unwrap().owned.contains(&queued));
+-        Ok(())
+-    }
+-
+     /// The rule reads a value that its source computes from a third space, and
+     /// nobody has a page open.
+     #[tokio::test]
+diff --git a/runtime/core/server/src/directory/routing/runs.rs b/runtime/core/server/src/directory/routing/runs.rs
+index 4e1b5106445..b2a7059f0b2 100644
+--- a/runtime/core/server/src/directory/routing/runs.rs
++++ b/runtime/core/server/src/directory/routing/runs.rs
+@@ -167,7 +167,7 @@ impl Attempt {
+ }
+ 
+ impl Shared {
+-    /// The queued rules of a run that did not fail before.
++    /// The queued rules of a run that no wave owns.
+     fn unowned_rules(
+         &self,
+         waves: &Waves,
+@@ -178,21 +178,6 @@ impl Shared {
+         Ok(rules)
+     }
+ 
+-    /// As above, or none if the catalog cannot be read.
+-    fn left(&self, waves: &Waves, key: Key) -> Vec<PendingRule> {
+-        self.unowned_rules(waves, key).unwrap_or_else(|error| {
+-            crate::auth::log_error("Cannot settle rules", error);
+-            self.keep_queued(key.0);
+-            Vec::new()
+-        })
+-    }
+-
+-    /// Leaves the rules of `consumer` in the queue, which keeps them. The effects
+-    /// of the space wait until it is opened again, as after a wave that failed.
+-    fn keep_queued(&self, consumer: SpaceId) {
+-        self.failed_effects.lock().unwrap().insert(consumer);
+-    }
+-
+     /// Starts the runs for `pending`, whose writer has the session `peer`. The
+     /// result has the rules of the `mounted` spaces, which a wave runs.
+     pub(super) fn start_runs(
+@@ -211,16 +196,14 @@ impl Shared {
+         stay
+     }
+ 
+-    /// Lets the rules of `consumer` run for the change `cut`, which was queued
+-    /// with this ID. They run once more if they failed for it before.
++    /// Lets the rules of `consumer` run for the change `cut`, which is queued.
+     pub(in crate::directory) fn watch_run(
+         self: &Arc<Self>,
+         consumer: SpaceId,
+-        (id, cut): (i64, RuleCut),
++        cut: RuleCut,
+         peer: Option<Arc<Peer>>,
+     ) {
+         let mut waves = self.waves.lock().unwrap();
+-        waves.owned.remove(&id);
+         self.start_run(&mut waves, consumer, cut, peer);
+     }
+ 
+@@ -254,7 +237,7 @@ impl Shared {
+                 self.tasks.spawn(async move {
+                     directory.run_rules(key, &changed).await;
+                     #[cfg(test)]
+-                    directory.refused_runs.send_modify(|_| ());
++                    directory.resting_runs.send_modify(|_| ());
+                 });
+             }
+         }
+@@ -263,6 +246,7 @@ impl Shared {
+     /// Evaluates the rules of a run until no change waits for them.
+     async fn run_rules(self: &Arc<Self>, key: Key, changed: &tokio::sync::Notify) {
+         let mut held = BTreeSet::new();
++        let mut failures = 0;
+         loop {
+             let attempt = Attempt::new(key);
+             let refreshed = match self.attempt(&attempt, &held).await {
+@@ -285,27 +269,45 @@ impl Shared {
+             } = refreshed
+             {
+                 #[cfg(test)]
+-                self.refused_runs.send_modify(|runs| {
+-                    runs.insert(key);
+-                });
++                self.rest(key, true);
+                 let goes_on = self.await_gate(key.1, (space, was_known, changed)).await;
+                 #[cfg(test)]
+-                self.refused_runs.send_modify(|runs| {
+-                    runs.remove(&key);
+-                });
++                self.rest(key, false);
+                 // If the changed space has left, its changes wait for nothing here.
+                 // If the watching one has, they are no longer queued.
++                // If the queue cannot be read, the next attempt finds that too.
+                 let mut waves = self.waves.lock().unwrap();
+-                if !goes_on || self.left(&waves, key).is_empty() {
++                let left = self.unowned_rules(&waves, key);
++                if !goes_on || left.is_ok_and(|left| left.is_empty()) {
+                     waves.runs.waiting.remove(&key);
+                     return;
+                 }
+                 continue;
+             }
+             let settled = attempt.taken.lock().unwrap().settled.take();
+-            match settled.unwrap_or_else(|| self.settle_run(&attempt, refreshed)) {
++            let settled = settled.unwrap_or_else(|| self.settle_run(&attempt, refreshed));
++            if !matches!(settled, Settled::Failed) {
++                failures = 0;
++            }
++            match settled {
+                 Settled::Ended => return,
+                 Settled::Changed => (),
++                Settled::Failed => {
++                    if std::env::var_os("NEG_RETRY").is_some() {
++                        self.waves.lock().unwrap().runs.waiting.remove(&key);
++                        return;
++                    }
++                    let delay = crate::directory::fence::Faults::delay(failures);
++                    failures += 1;
++                    #[cfg(test)]
++                    self.rest(key, true);
++                    tokio::select! {
++                        _ = self.stop.cancelled() => return,
++                        _ = tokio::time::sleep(delay) => (),
++                    }
++                    #[cfg(test)]
++                    self.rest(key, false);
++                }
+                 Settled::Deferred(at) => {
+                     let delay = at.saturating_sub(crate::lifecycle::now());
+                     let delay = std::time::Duration::from_millis(delay);
+@@ -409,16 +411,28 @@ impl Shared {
+         worker.expect("rule runs")
+     }
+ 
+-    /// Waits until the rules of `consumer` have run or wait for the gate.
++    /// Notes whether a run waits for the gate or to try again.
++    #[cfg(test)]
++    fn rest(&self, key: Key, rests: bool) {
++        self.resting_runs.send_modify(|runs| {
++            match rests {
++                true => runs.insert(key),
++                false => runs.remove(&key),
++            };
++        });
++    }
++
++    /// Waits until the rules of `consumer` have run, or wait for the gate or to
++    /// try again.
+     #[cfg(test)]
+     pub(super) async fn rules_rest(&self, consumer: SpaceId) {
+-        let mut refused = self.refused_runs.subscribe();
+-        let rest = |refused: &BTreeSet<Key>| {
++        let mut resting = self.resting_runs.subscribe();
++        let rest = |resting: &BTreeSet<Key>| {
+             let waves = self.waves.lock().unwrap();
+             let mut runs = waves.runs.waiting.keys();
+-            runs.all(|key| key.0 != consumer || refused.contains(key))
++            runs.all(|key| key.0 != consumer || resting.contains(key))
+         };
+-        let _ = refused.wait_for(rest).await;
++        let _ = resting.wait_for(rest).await;
+     }
+ 
+     /// Settles the changes that `attempt` has evaluated the rules for, while it
+@@ -434,47 +448,33 @@ impl Shared {
+         let taken = std::mem::take(&mut *attempt.taken.lock().unwrap());
+         let (causes, deferred) = (taken.causes, taken.deferred);
+         let mut waves = self.waves.lock().unwrap();
+-        let (queued, unread) = match self.unowned_rules(&waves, key) {
+-            Ok(queued) => (queued, false),
+-            // The changes of the attempt are still known.
+-            Err(error) => {
+-                crate::auth::log_error("Cannot settle rules", error);
+-                (causes.clone(), true)
+-            }
+-        };
++        let queued = self.unowned_rules(&waves, key);
+         if self.fenced(consumer) || self.fenced(source) {
+             let run = waves.runs.waiting.remove(&key);
+             let peer = run.and_then(|run| run.peer);
+-            for rule in queued {
++            // The changes of the attempt are known even without the queue.
++            for rule in queued.unwrap_or(causes) {
+                 waves.stall(rule.id, peer.as_ref());
+             }
+             return Settled::Ended;
+         }
++        let failed = matches!(refreshed, Refreshed::Failed);
+         let causes = match refreshed {
+             // The fence has ended since. Reopening the space resumed no rules of a
+             // run that still existed.
+             Refreshed::Fenced => return Settled::Changed,
+-            Refreshed::Done => causes,
++            Refreshed::Done => Ok(causes),
++            Refreshed::Failed => Ok(Vec::new()),
+             _ => queued,
+         };
+-        let mut done: Vec<_> = causes.iter().map(|cause| cause.id).collect();
+-        let mut failed = matches!(refreshed, Refreshed::Failed);
+-        if !failed {
+-            done.retain(|&id| deferred.is_none_or(|(deferred, ..)| id != deferred));
+-            // The changes that this one now runs for as well do not come back.
+-            let keep = |(id, depth, _)| self.catalog.keep_depth(id, depth);
+-            let kept = deferred.map_or(Ok(()), keep);
+-            if unread {
+-                failed = true;
+-            } else if let Err(error) = kept.and_then(|()| self.catalog.finish_rules(&done)) {
+-                crate::auth::log_error("Cannot settle rules", error);
+-                failed = true;
++        let finish = |causes: Vec<PendingRule>| {
++            // The changes that a deferred one now runs for as well do not come back.
++            if let Some((id, depth, _)) = deferred {
++                self.catalog.keep_depth(id, depth)?;
+             }
+-        }
+-        if failed {
+-            waves.owned.extend(done);
+-            self.keep_queued(consumer);
+-        } else {
++            let mut done: Vec<_> = causes.iter().map(|cause| cause.id).collect();
++            done.retain(|&id| deferred.is_none_or(|(deferred, ..)| id != deferred));
++            self.catalog.finish_rules(&done)?;
+             #[cfg(test)]
+             if matches!(refreshed, Refreshed::Done) {
+                 let mut completed = self.completed_rules.lock().unwrap();
+@@ -482,15 +482,29 @@ impl Shared {
+                     *completed.entry((cause.cut, consumer)).or_default() += 1;
+                 }
+             }
+-        }
+-        match (self.left(&waves, key).last(), deferred) {
++            self.unowned_rules(&waves, key)
++        };
++        let left = match causes.and_then(finish) {
++            Ok(left) => left,
++            Err(error) => {
++                crate::auth::log_error("Cannot settle rules", error);
++                return Settled::Failed;
++            }
++        };
++        match (left.last(), deferred) {
+             (None, _) => {
+                 waves.runs.waiting.remove(&key);
+                 Settled::Ended
+             }
++            _ if failed => Settled::Failed,
+             (Some(last), Some((id, _, retry))) if last.id == id => match retry {
+                 RuleRetry::At(at) => Settled::Deferred(at),
+                 RuleRetry::Reopened => {
++                    let space = crate::auth::redacted_space(&consumer);
++                    crate::auth::log_error(
++                        &format!("Rules in {space} wait"),
++                        "this server refuses the plan of an instance that has them",
++                    );
+                     let run = waves.runs.waiting.remove(&key);
+                     let peer = run.and_then(|run| run.peer);
+                     waves.stall(id, peer.as_ref());
+@@ -507,6 +521,9 @@ pub(super) enum Settled {
+     Ended,
+     /// A later change waits.
+     Changed,
++    /// The rules could not run, or what they did could not be noted. The changes
++    /// stay in the queue, and the rules run for them again after a delay.
++    Failed,
+     /// The last change waits until this time for the allowance of a rule.
+     Deferred(u64),
+ }

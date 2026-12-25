@@ -1,0 +1,54 @@
+# Runs the server's unit tests with a change for #11112, and its new test without
+# the retry, with which it has to fail. This file is on a branch of its own and is
+# not for main.
+name: Run the checks of 11112
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/browser-start/retry.patch, .github/workflows/checks-11112.yml]
+
+permissions:
+  contents: read
+
+env:
+  COMMIT: 396e1eb0dfad200b561e2b4d76ebf8cf859399c4
+
+jobs:
+  check:
+    name: retry of failed rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: 📥 Check out the patch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/browser-start
+          persist-credentials: false
+      - run: cp .github/browser-start/retry.patch "$RUNNER_TEMP/"
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🧪 Run the new test with and without the retry
+        run: |
+          git apply "$RUNNER_TEMP/retry.patch"
+          cd runtime/core
+          run() { cargo test --locked -p commonfabric-core-server --lib -- "$@"; }
+          echo "WITH THE RETRY"
+          run could_not_be_opened cannot_read_the_queue reopening_waits_longer
+          echo "WITHOUT THE RETRY"
+          if NEG_RETRY=1 timeout 300 cargo test --locked -p commonfabric-core-server --lib -- could_not_be_opened; then
+            echo "RESULT: passed without the retry"; exit 1
+          else echo "RESULT: failed without the retry"; fi
+      - name: 🧪 Run all unit tests of the server
+        working-directory: runtime/core
+        run: cargo test --locked -p commonfabric-core-server --lib
