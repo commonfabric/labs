@@ -1,34 +1,16 @@
 [
     {
         "pulls": [
-            11344
+            11150
         ],
         "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ]
-    },
-    {
-        "pulls": [
-            11326
-        ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy",
             "own checks"
         ],
         "previous": [
             "ada0fd8007"
         ],
         "extra": [
-            "patterns"
+            "commands"
         ]
     }
 ]
