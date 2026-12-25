@@ -3916,6 +3916,14 @@ impl Execution<'_> {
                 _ => None,
             })
             .collect();
+        let created: std::collections::BTreeSet<_> = run
+            .changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Create(key, _) => Some(key),
+                _ => None,
+            })
+            .collect();
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -3998,8 +4006,7 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
-            let mut prior = std::mem::take(&mut stored.fields);
-            let prior_labels = std::mem::take(&mut stored.field_labels);
+            stored.rewrite(def, created.contains(&k));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
                 let column = FieldUse {
@@ -4014,6 +4021,8 @@ impl Execution<'_> {
                     {
                         return Err(ReasonClass::Policy);
                     }
+                    stored.fields.remove(&field.0);
+                    stored.field_labels.remove(&field.0);
                     continue;
                 }
                 if def.scope == Scope::PerSpace
@@ -4079,16 +4088,12 @@ impl Execution<'_> {
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
-                if !written.contains(&(&k, field))
-                    && client::has_optional_reference(plan, &def.fields[&field].ty)
-                    && let Some(value) = prior.remove(&field.0)
-                {
-                    stored.fields.insert(field.0, value);
-                    if let Some(&label) = prior_labels.get(&field.0) {
-                        stored.field_labels.insert(field.0, label);
-                    }
+                // The event may have read less than is stored: it reads a
+                // reference to a removed row as absent (DATA-15).
+                if !written.contains(&(&k, field)) && stored.has_stored(field.0) {
                     continue;
                 }
+                stored.fields.remove(&field.0);
                 stored.field_labels.insert(
                     field.0,
                     class_for(&v.label, def.fields[&field].write_ceiling)?,

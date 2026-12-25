@@ -1779,8 +1779,9 @@ const keep = handler<void, State>((_, s) => {
 });
 const show = handler<void, State>((_, s) => { s.open = s.stops.at(0); });
 const report = handler<void, State>((_, s) => {
+  const caption = s.open === undefined ? "Nothing is open" : s.open.name;
   const photo = s.photos.at(0);
-  if (photo !== undefined) photo.caption = s.open === undefined ? "Nothing is open" : s.open.name;
+  if (photo !== undefined) photo.caption = caption;
 });
 const remove = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);

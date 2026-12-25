@@ -1235,13 +1235,6 @@ pub(crate) fn optional_references(plan: &ExecutablePlan, field: &FieldType) -> V
     found
 }
 
-/// Whether a value of the field can have an optional reference. It reads as
-/// absent after its row is removed (DATA-15), so an event that writes other
-/// fields of the row cannot store what it read here. It keeps the stored value.
-pub fn has_optional_reference(plan: &ExecutablePlan, field: &FieldType) -> bool {
-    !optional_references(plan, field).is_empty()
-}
-
 /// The relations whose rows an optional reference in a row of `relation` can
 /// name. The reference reads as absent after the row is removed (DATA-15).
 pub fn optional_targets(
