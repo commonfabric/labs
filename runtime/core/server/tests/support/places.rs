@@ -46,8 +46,10 @@ const ANSWER: Duration = Duration::from_secs(40);
 /// How long a step waits for what is known not to happen yet: a rule that does
 /// not run, or a value of another server that never comes.
 const NOTHING: Duration = Duration::from_secs(5);
-/// The verb of the generated pattern that changes only its own state.
+/// The verb of the generated pattern that changes only its own state, and the
+/// field that counts its calls.
 const NUDGE: &str = "nudge";
+const NUDGES: &str = "nudges";
 
 /// Who does a step.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -309,6 +311,8 @@ struct Stage {
     page: Installed,
     /// How many events were sent.
     events: u8,
+    /// How many of them called [`NUDGE`].
+    nudges: u32,
     /// Whether a page ended as not found although the value was only on its way
     /// from the other server. The next page of that person showed it.
     late: Cell<bool>,
@@ -351,6 +355,7 @@ impl Stage {
             near,
             far,
             events: 0,
+            nudges: 0,
             late: Cell::new(false),
         };
         if place != Alone {
@@ -498,7 +503,7 @@ impl Stage {
     }
 
     /// Makes the change of `step`, and waits for the rule until `limit`. If it
-    /// did not run, an event in its own instance has to run it. Otherwise the
+    /// did not run, an event in its own instance has to run a rule. Otherwise the
     /// step would show nothing about the change.
     async fn wake(
         &mut self,
@@ -534,18 +539,23 @@ impl Stage {
             return Ok(Shown(value.clone()));
         }
         let mut session = self.session(Owner, true, &ClientKind::Row).await;
-        // The value of another server comes only to a page that shows it.
-        session.follow(&format!("noticed_{output}")).await;
         let start = Instant::now();
         while start.elapsed() < ANSWER {
             self.events += 1;
+            self.nudges += 1;
             session.call(NUDGE, vec![], self.events).await;
             assert_eq!(answer(&session.outcome().await), Done, "{NUDGE}");
-            if self.has_stored(&text, Duration::from_secs(1)).await {
+            // A rule that reads another space does not run at this event either,
+            // but the rule about the page's own value does.
+            let control = match self.place {
+                OneSpace => text.clone(),
+                _ => notice(NUDGES, self.nudges),
+            };
+            if self.has_stored(&control, Duration::from_secs(1)).await {
                 return Ok(Shown(Json::Null));
             }
         }
-        Err("the rule does not run at an event in its own instance either".into())
+        Err("no rule runs at an event in its own instance either".into())
     }
 
     /// Whether the space of the page stores `text` before `limit` is over.
@@ -845,7 +855,7 @@ fn notice(output: &str, value: impl fmt::Display) -> String {
 
 /// The source of a pattern that shows the instance that `shape` describes, with
 /// the `outputs` that the test reads, and calls its verbs. A rule notices each
-/// change of the outputs in `watched`.
+/// change of the outputs in `watched`, and one the calls of [`NUDGE`].
 fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) -> String {
     let mut inner = vec![];
     let mut fields = vec!["inner?: Inner".to_owned()];
@@ -853,40 +863,48 @@ fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) 
     let mut handlers = String::new();
     let mut exports = vec!["useInner: useInner(s)".to_owned()];
     if !watched.is_empty() {
-        fields.push("nudges?: number".into());
+        fields.push(format!("{NUDGES}?: number"));
         handlers += &format!(
             "const {NUDGE} = handler<void, State>((_, s) => {{
-  s.nudges = (s.nudges ?? 0) + 1;
+  s.{NUDGES} = (s.{NUDGES} ?? 0) + 1;
 }});
 "
         );
         exports.push(format!("{NUDGE}: {NUDGE}(s)"));
     }
-    for (name, ty) in outputs {
-        inner.push(format!("{name}: {ty}"));
-        exports.push(format!("{name}: s.inner?.{name}"));
-        if watched.contains(name) {
-            assert_eq!(*ty, "number", "a step can wait for a number only");
-            fields.push(format!("noticed_{name}?: string"));
-            let text = notice(name, "${value}");
-            handlers += &format!(
-                "const notice_{name} = handler<{{ value: {ty} }}, State>(({{ value }}, s) => {{
+    let mut watch = |name: &str, source: String| {
+        fields.push(format!("noticed_{name}?: string"));
+        let text = notice(name, "${value}");
+        handlers += &format!(
+            "const notice_{name} = handler<{{ value: number }}, State>(({{ value }}, s) => {{
   s.noticed_{name} = `{text}`;
 }});
 "
-            );
-            rules += &format!(
-                "  const notice_{name}_ = notice_{name}(s);
-  const {name} = s.inner?.{name};
+        );
+        rules += &format!(
+            "  const notice_{name}_ = notice_{name}(s);
+  const {name} = {source};
   const {name}_pending = once(
     notice_{name}_,
     {name} === undefined ? undefined : {{ value: {name} }},
     {name} ?? 0,
   ).pending;
 "
-            );
-            exports.push(format!("notice_{name}: notice_{name}_, {name}_pending"));
-            exports.push(format!("noticed_{name}: s.noticed_{name}"));
+        );
+        exports.push(format!("notice_{name}: notice_{name}_, {name}_pending"));
+        exports.push(format!("noticed_{name}: s.noticed_{name}"));
+    };
+    if !watched.is_empty() {
+        watch(NUDGES, format!("s.{NUDGES}"));
+    }
+    for name in watched {
+        watch(name, format!("s.inner?.{name}"));
+    }
+    for (name, ty) in outputs {
+        inner.push(format!("{name}: {ty}"));
+        exports.push(format!("{name}: s.inner?.{name}"));
+        if watched.contains(name) {
+            assert_eq!(*ty, "number", "a step can wait for a number only");
         }
     }
     for verb in shape.exports.iter().filter(|e| e.kind == ExportKind::Verb) {
