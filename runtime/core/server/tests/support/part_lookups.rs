@@ -460,6 +460,48 @@ impl Tab {
         render
     }
 
+    /// Clicks on the first part of the open page that takes a click, and returns
+    /// the outcome.
+    pub(super) async fn click_part(&mut self) -> Outcome {
+        const CHILD: u32 = 1 << 31;
+        let places = (0..64).flat_map(|part| (0..64).map(move |binding| (part, binding)));
+        let event = places.into_iter().find_map(|(part, binding)| {
+            let mut click = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes(), &[0]].concat();
+            for number in [CHILD + part, binding, 5] {
+                click.extend(number.to_le_bytes());
+            }
+            click.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
+            click.extend([0; 12]);
+            let reply = self.browser.submit(&click);
+            // The event is the last part of the reply, after its length.
+            (4..reply.len()).find_map(|at| {
+                let (length, event) = (&reply[at - 4..at], &reply[at..]);
+                let whole = length == (event.len() as u32).to_le_bytes();
+                match ClientMessage::decode(event) {
+                    Ok(ClientMessage::Event(event)) if whole => Some(event),
+                    _ => None,
+                }
+            })
+        });
+        let event = event.expect("no part takes a click");
+        let id = event.client_event_id.clone();
+        eprintln!("PRESS argument {:02x?}", event.arguments);
+        let bytes = ClientMessage::Event(event).encode().unwrap();
+        self.socket
+            .send(Message::Binary(bytes.into()))
+            .await
+            .unwrap();
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(&mut self.socket).await else {
+                continue;
+            };
+            let mut outcomes = frame.outcomes.into_iter();
+            if let Some(outcome) = outcomes.find(|o| o.client_event_id == id) {
+                return outcome.kind;
+            }
+        }
+    }
+
     /// Waits until the open page has painted each text.
     pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {

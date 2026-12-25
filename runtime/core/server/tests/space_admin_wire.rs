@@ -6310,6 +6310,8 @@ mod refused_plans;
 mod removed_instances;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
+#[path = "support/run_time_parts.rs"]
+mod run_time_parts;
 #[path = "support/saved_types.rs"]
 mod saved_types;
 #[path = "support/undone_rows.rs"]

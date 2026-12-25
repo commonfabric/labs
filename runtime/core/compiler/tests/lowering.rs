@@ -15095,5 +15095,8 @@ mod instances;
 #[path = "lowering/loops.rs"]
 mod loops;
 
+#[path = "lowering/run_time_parts.rs"]
+mod run_time_parts;
+
 #[path = "lowering/statements.rs"]
 mod statements;
