@@ -659,10 +659,12 @@ impl<'a> Lower<'a, '_> {
                         && self.provider_call(f, e).is_some() =>
                 {
                     let call = self.provider_call(f, e).unwrap();
-                    if let Expression::Identifier(child) = e.get_inner_expression() {
+                    if let Expression::Identifier(child) = e.get_inner_expression()
+                        && let Expression::Identifier(made) = call.callee.get_inner_expression()
+                    {
                         let message = format!(
-                            "A server cannot open this page yet, because `{0}` exists only on the page. Make the instance in a handler and store it, or write `{0}` as an element where it is shown.",
-                            child.name
+                            "A server cannot open a page that passes on `{}` yet, because nothing stores that instance. Make it in a handler and store it, or write `<{} />` on the page itself.",
+                            child.name, made.name
                         );
                         self.notice(&f.file, child.span, "LANG-59", &message);
                     }

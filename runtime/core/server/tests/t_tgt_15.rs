@@ -1319,9 +1319,13 @@ const count=handler<{name:string},State>(({name},s)=>{
   const found=s.notes.find((note)=>note.name===name);
   if(found) found.count=found.count+1;
 });
+const countTitle=handler<void,State>((_,s)=>{
+  const found=s.notes.find((note)=>note.name===s.title);
+  if(found) found.count=found.count+1;
+});
 export const Notes=pattern((s:PatternState<State>)=>({
   title:s.title,summary:s.title+": "+s.notes.map((note)=>note.name+" "+note.count).join(),
-  edit:edit(s),add:add(s),count:count(s),
+  edit:edit(s),add:add(s),count:count(s),countTitle:countTitle(s),
 }));
 "#;
     let tmp = tempfile::tempdir().unwrap();
@@ -1330,9 +1334,16 @@ export const Notes=pattern((s:PatternState<State>)=>({
         mut owner,
         target: space,
         lock,
+        plan,
         hash,
-        ..
     } = install_editor(tmp.path(), NOTES).await;
+    for name in ["count", "countTitle"] {
+        let verb = VerbId(lock.exports.active[&format!("verb:entry#Notes.{name}")]);
+        let mut handlers = plan.handlers.values();
+        let handler = handlers.find(|handler| handler.exported_verb == Some(verb));
+        let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(&plan, handler.unwrap());
+        assert_eq!(seeks.unwrap().len(), 1, "{name}");
+    }
     let instance = instantiate(&mut owner, space, &lock, 2).await;
     let (browser, session) = signed_socket(&server).await;
     let summary = lock.views.active["entry#Notes.summary"];
@@ -1399,7 +1410,11 @@ export const Notes=pattern((s:PatternState<State>)=>({
     send(verb("add"), text("milk"), None).await;
     let edit = (verb("edit"), text("Shopping"));
     send(verb("count"), text("milk"), Some(edit)).await;
-    let summary: Vec<_> = "Shopping: milk 1".encode_utf16().collect();
+    // The lookup uses the title that came with the event, not the stored one.
+    let edit = (verb("edit"), text("milk"));
+    let nothing = arguments(&Default::default()).unwrap();
+    send(verb("countTitle"), nothing, Some(edit)).await;
+    let summary: Vec<_> = "milk: milk 2".encode_utf16().collect();
     let summary: Vec<_> = summary.into_iter().flat_map(u16::to_le_bytes).collect();
     assert!(shown.windows(summary.len()).any(|part| part == summary));
     drop(browser);
