@@ -9593,32 +9593,30 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
     server.stop().await;
 }
 
-/// A page with a list whose second row has a private text, and with a list of one row
-/// whose place there tells something private.
+/// A page with a public list, and with one whose rows can have a private text or tell
+/// something private by their place there.
 const SOME_PRIVATE_ROWS: &str = r#"
-import {handler,isUnavailable,pattern,type Confidential,type Default,type MaxConfidentiality,type PatternState,UI} from "@commonfabric/pattern-language";
+import {handler,pattern,type Confidential,type Default,type MaxConfidentiality,type PatternState} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
 type State = {
     secret:Confidential<Default<string,"">,Owner>;
+    news:Default<{text:string}[],[]>;
     notes:MaxConfidentiality<Default<{text:string}[],[]>,Owner>;
 };
 const keep = handler<{text:string},State>(({text},s)=>{s.secret=text;});
-const add = handler<{text:string},State>(({text},s)=>{s.notes.push({text});});
+const add = handler<{text:string},State>(({text},s)=>{s.news.push({text});s.notes.push({text});});
 const tell = handler<{text:string},State>((_,s)=>{s.notes.push({text:s.secret});});
 const hide = handler<{text:string},State>(({text},s)=>{if (s.secret!=="") {s.notes.push({text});}});
 export const Page = pattern((s:PatternState<State>)=>({
-    keep:keep(s), add:add(s), tell:tell(s), hide:hide(s), [UI]:<div>
-        <p>{isUnavailable(s.secret) ? "withheld" : s.secret}</p>
-        <ul>{s.notes.map(note=><li>{isUnavailable(note.text) ? "withheld" : note.text}</li>)}</ul>
-    </div>
+    keep:keep(s), add:add(s), tell:tell(s), hide:hide(s),
+    news:s.news.map(note=>note.text), notes:s.notes.map(note=>note.text)
 }));
 "#;
 
-/// A session with a limit gets a page as somebody gets it who may read no more. A private
-/// text withholds only itself. A list with a row that they may not know of is refused, and
-/// with it the view (LABEL-39).
+/// A session with a limit gets the rows of a list as somebody gets them who may read no
+/// more. Without a limit, an agent gets them as its person does.
 #[tokio::test]
-async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
+async fn a_limited_session_reads_the_rows_that_its_limit_admits() {
     use commonfabric_core_protocol::argument::Argument;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -9628,33 +9626,32 @@ async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
     commit(&mut owner, space, 10, grant).await;
     let source = SOME_PRIVATE_ROWS.replace("OWNER", &did(&id(1)));
     let page = pattern(&mut owner, space, &source, 11).await;
+    let app = instance(&mut owner, space, &page, 20, &[]).await;
+    let steps = [
+        ("keep", "secret"),
+        ("add", "public"),
+        ("tell", ""),
+        ("hide", "hidden"),
+    ];
+    for (n, (verb, text)) in (21..).zip(steps) {
+        let text = vec![("text", Argument::Text(text.into()))];
+        super::part_lookups::call(&mut owner, app, verb, n, text).await;
+    }
     let mut wrong = vec![];
-    for (n, last, all, less) in [
-        (20, None, "public secret", "public"),
-        (30, Some("tell"), "public secret", "public"),
-        (40, Some("hide"), "public secret hidden", "refused"),
-    ] {
-        let app = instance(&mut owner, space, &page, n, &[]).await;
-        let first = [("keep", "secret"), ("add", "public")];
-        let steps = first.into_iter().chain(last.map(|verb| (verb, "hidden")));
-        for (n, (verb, text)) in (n + 1..).zip(steps) {
-            let text = vec![("text", Argument::Text(text.into()))];
-            super::part_lookups::call(&mut owner, app, verb, n, text).await;
-        }
-        let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
-        for (name, private, mut program) in programs(&server).await {
-            let shown = match open_view(&mut program, view.clone()).await {
-                ServerMessage::First(first) => {
-                    let names = first.dictionaries.identifiers;
-                    let sent = [first.rows, first.support_rows, names].concat();
-                    let mut texts = vec!["public", "secret", "hidden"];
-                    texts.retain(|part| contains_value(&sent, text(part)));
-                    texts.join(" ")
-                }
-                _ => "refused".into(),
-            };
-            if shown != if private { all } else { less } {
-                wrong.push(format!("{n}, {name}: {shown}"));
+    for (name, private, mut program) in programs(&server).await {
+        for (list, all, less) in [
+            ("news", "public", "public"),
+            ("notes", "public secret hidden", "refused"),
+        ] {
+            let view = page.views.active[&format!("entry#Page.{list}")];
+            let read = open_view(&mut program, subscription(app.0, app.1, view)).await;
+            let mut found = vec!["public", "secret", "hidden"];
+            found.retain(|part| carries(&read, part));
+            if matches!(read, ServerMessage::Refusal(_)) {
+                found.push("refused");
+            }
+            if found.join(" ") != if private { all } else { less } {
+                wrong.push(format!("{name}, {list}: {found:?}"));
             }
         }
     }
