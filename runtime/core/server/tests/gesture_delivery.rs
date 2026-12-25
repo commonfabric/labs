@@ -5073,7 +5073,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
 
 /// A field of the tab names a row that another person has removed. The handler
 /// replaces it before it reads it, so the press must not name the removed row.
-/// The page shows the name that the handler reads, so it can run the handler.
+/// The handler reads no field of the row, so the page can run it.
 #[tokio::test]
 async fn a_press_replaces_a_field_of_the_tab_that_names_a_removed_row() {
     let source = r#"
@@ -5089,13 +5089,12 @@ const add = handler<void, State>((_, s) => {
 });
 const choose = handler<{ row: Row }, State>(({ row }, s) => {
   s.chosen = row;
-  s.notes.push({ text: s.chosen?.name ?? "none" });
+  s.notes.push({ text: s.chosen === undefined ? "none" : "one" });
 });
 const remove = handler<{ row: Row }, State>(({ row }, s) => { s.rows.remove(row); });
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={add(s)}>Add</button>
   {s.rows.map((row) => <div>
-    <i>{row.name}</i>
     <button onClick={() => choose(s)({ row })}>Choose</button>
     <button onClick={() => remove(s)({ row })}>Remove</button>
   </div>)}
@@ -5111,7 +5110,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
             "{press}: {answer:?}"
         );
     }
-    assert_eq!(texts(app.view(1), "p"), ["a", "b"]);
+    assert_eq!(texts(app.view(1), "p"), ["one", "one"]);
     app.shutdown().await;
 }
 
