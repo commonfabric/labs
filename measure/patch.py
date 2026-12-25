@@ -20,8 +20,27 @@ sub(R + '/server/src/exec_core/text.rs', "                store.clear_text_site(
         }
         Ok(batch)""")
 sub(R + '/store/src/binding/mod.rs', "            self.wal_budget_rollbacks += 1;\n", "            self.wal_budget_rollbacks += 1;\n            eprintln!(\"TEXT undone at {frames} pages\");\n")
-sub(R + '/store/src/binding/mod.rs', "        if probe::take_wal_frames() >= limits.checkpoint {", """        let written = probe::take_wal_frames();
-        if written > 32 && result.is_ok() {
+# The pages that one transaction writes. The counter of the log hook is the length of the whole log.
+sub(R + '/store/src/binding/probe.c', "static int exceeds_wal_budget(ObservedFile *file,", """static _Thread_local sqlite3_int64 tx_bytes;
+
+int cf_store_take_tx_pages(void) {
+    int pages = (int)(tx_bytes / 4120);
+    tx_bytes = 0;
+    return pages;
+}
+
+static int exceeds_wal_budget(ObservedFile *file,""")
+sub(R + '/store/src/binding/probe.c', "    return end - file->wal_first_frame > file->wal_limit_bytes;", "    if (end - file->wal_first_frame > tx_bytes) tx_bytes = end - file->wal_first_frame;\n    return end - file->wal_first_frame > file->wal_limit_bytes;")
+sub(R + '/store/src/binding/probe.rs', "    fn cf_store_take_wal_frames() -> i32;", "    fn cf_store_take_wal_frames() -> i32;\n    fn cf_store_take_tx_pages() -> i32;")
+sub(R + '/store/src/binding/probe.rs', "pub(super) fn take_wal_frames() -> u32 {", """pub(super) fn take_tx_pages() -> i32 {
+    // SAFETY: the function reads and resets a thread-local integer.
+    unsafe { cf_store_take_tx_pages() }
+}
+
+pub(super) fn take_wal_frames() -> u32 {""")
+sub(R + '/store/src/binding/mod.rs', "        probe::take_wal_frames();\n        let combined", "        probe::take_wal_frames();\n        probe::take_tx_pages();\n        let combined")
+sub(R + '/store/src/binding/mod.rs', "        if probe::take_wal_frames() >= limits.checkpoint {", """        let written = probe::take_tx_pages();
+        if written > 0 && result.is_ok() {
             eprintln!("PAGES {written}");
         }
-        if written >= limits.checkpoint {""")
+        if probe::take_wal_frames() >= limits.checkpoint {""")
