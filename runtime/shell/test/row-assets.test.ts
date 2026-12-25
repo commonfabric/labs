@@ -1663,8 +1663,10 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
       const main = document.querySelector(".row-shell > main")!;
       const alert = document.createElement("p");
       alert.setAttribute("role", "alert");
+      alert.setAttribute("popover", "manual");
       alert.textContent = "Action refused";
       main.prepend(alert);
+      alert.showPopover();
       const notices = document.querySelector(".row-shell > section")!;
       const filler = document.createElement("div");
       filler.style.height = "900px";

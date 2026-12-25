@@ -115,7 +115,14 @@ export const shellStyles = `
     > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
   ) {
     max-width:none; padding:0; flex:1 0 0; min-height:min(32rem, calc(100dvh - 58px));
-    & > p[role=alert] { padding:12px clamp(12px, 3vw, 32px) }
+  }
+  /* The message of a refused action. The browser draws it over the view. */
+  & p[role=alert][popover] {
+    position:fixed; inset:66px 0 auto; box-sizing:border-box;
+    width:fit-content; max-width:min(44rem, calc(100vw - 24px)); margin:0 auto; padding:10px 14px;
+    color:var(--font-color); background:var(--shell-surface);
+    border:1px solid var(--shell-danger); border-radius:8px; font:14px/1.5 system-ui;
+    box-shadow:0 8px 36px #0f172a28,0 2px 6px #0f172a12
   }
   > main:not(.row-panel) {
     & :where(cf-iframe) { min-height:min(28rem, 65dvh) }

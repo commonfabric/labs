@@ -92,6 +92,12 @@ type MountCallbacks =
      * them. Without one, every face draws as not in the viewer's people.
      */
     people?: PeopleProvider;
+    /**
+     * Whether to draw the message of a refused action over the view, where no
+     * element of the pattern can cover it. The host styles its place.
+     */
+    noticeOnTop?: boolean;
+
     /** Keeps a rehearsal branch alive from submission through its receipt. */
     onSubmit?: () => void;
     /** Refreshes the timeline after a pattern action commits. */
@@ -214,7 +220,11 @@ export async function mountPattern(
         read: (location, signal) => files().read(location, signal),
       };
     };
-    const notice = new RefusalNotice(root, document.createElement("p"));
+    const notice = new RefusalNotice(
+      root,
+      document.createElement("p"),
+      callbacks.noticeOnTop,
+    );
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
     const guests = guestSession(
       server.base,

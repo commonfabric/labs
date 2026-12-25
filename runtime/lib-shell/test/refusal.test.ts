@@ -6,22 +6,32 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { RefusalNotice } from "../src/row/refusal.ts";
 
 /** A page whose first element can be the message. */
-function page() {
+function page(onTop = false, isConnected = true) {
   const shown: (string | null)[] = [];
   const alert = {
     role: "",
+    popover: "",
     textContent: "",
-    setAttribute(_name: string, value: string) {
-      this.role = value;
+    isConnected,
+    raised: 0,
+    setAttribute(name: "popover" | "role", value: string) {
+      this[name] = value;
+    },
+    showPopover() {
+      this.raised++;
     },
     remove() {
       shown.length = 0;
     },
   };
-  const notice = new RefusalNotice({
-    prepend: ({ textContent }: Pick<Element, "textContent">) =>
-      shown.splice(0, 1, textContent),
-  }, alert);
+  const notice = new RefusalNotice(
+    {
+      prepend: ({ textContent }: Pick<Element, "textContent">) =>
+        shown.splice(0, 1, textContent),
+    },
+    alert,
+    onTop,
+  );
   return { alert, notice, shown };
 }
 
@@ -32,6 +42,23 @@ describe("RefusalNotice", () => {
     notice.show("The page changed");
     expect(alert.role).toBe("alert");
     expect(shown).toEqual(["The page changed"]);
+    expect(alert.popover).toBe("");
+    expect(alert.raised).toBe(0);
+  });
+
+  it("raises each message over the view when the host asks for it", () => {
+    const { alert, notice } = page(true);
+    notice.show("Choose a room");
+    notice.show("The page changed");
+    expect(alert.role).toBe("alert");
+    expect(alert.popover).toBe("manual");
+    expect(alert.raised).toBe(2);
+  });
+
+  it("does not raise a message in a page that is closed", () => {
+    const { alert, notice } = page(true, false);
+    notice.show("The page changed");
+    expect(alert.raised).toBe(0);
   });
 
   describe(".settle()", () => {

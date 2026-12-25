@@ -1003,8 +1003,12 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.getByRole("button", { name: "grant…" }).press("Enter");
         const message = page.locator("body > p");
         await message.waitFor();
+        await page.getByRole("button", { name: "cover" }).press("Enter");
+        const refusal = page.locator("main > p[role=alert]");
+        await refusal.waitFor();
+        expect(await refusal.innerText()).toBe("Not today");
         await message.scrollIntoViewIfNeeded();
-        for (const own of [message, page.locator("nav a").first()]) {
+        for (const own of [message, refusal, page.locator("nav a").first()]) {
           expect(
             await own.evaluate((element) => {
               const { x, y, width, height } = element.getBoundingClientRect();

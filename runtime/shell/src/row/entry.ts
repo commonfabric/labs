@@ -701,6 +701,7 @@ async function browserRuntime(
         const viewCallbacks = (
           showTitle?: (value: string | undefined) => void,
         ) => ({
+          noticeOnTop: true,
           onTitleChange(value: string | undefined) {
             if (!showTitle) return;
             showTitle(value);
