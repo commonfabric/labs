@@ -1334,6 +1334,9 @@ impl Machine<'_, '_, '_> {
                         return Ok(Some(Slot::immutable(self.with_branch(out)?)));
                     }
                     if !self.environment.unread_as_pending {
+                        if let Some(needed) = self.environment.needed_unread {
+                            needed.set(true);
+                        }
                         return Err(Failure::unavailable());
                     }
                 } else if let Some(pending) = &world.issues

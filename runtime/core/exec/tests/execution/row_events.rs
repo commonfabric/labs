@@ -126,6 +126,50 @@ fn a_row_that_fails_after_its_call_sends_no_event() {
     assert_eq!((owners.len(), sent.failed.len()), (3, 1));
 }
 
+/// A list whose filter needs a result that Alice may not read is computed once
+/// more, with that call as pending. This costs no more fuel than a list whose call
+/// is pending. A filter that fails for another reason is computed once.
+#[test]
+fn a_list_that_needs_a_withheld_result_is_computed_once_more() {
+    let list = r#"{ send, list: s.tasks.filter((t) => once(send, { note: "x".repeat(t.text === "z" ? -1 : 1) }).pending === true).map((t) => t.rank) }"#;
+    let mut tasks = Tasks::new(list);
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, PUBLIC, "b", None);
+    let sent = send(&mut tasks).unwrap();
+    let mut calls = sent.events.iter();
+    let call = calls.find(|event| event.owner == Some(row_id(1))).unwrap();
+    let (output, pending) = tasks.measured_view();
+    assert_eq!(output.unwrap().rows.len(), 2);
+
+    let public = tasks.labels.public();
+    let finished = Datum::new(Value::Bool(false), public.clone());
+    let finished = Value::Record([(1, finished)].into());
+    let state = RowKey {
+        relation: RelationId(tasks.plan.rules.keys().next().unwrap().0),
+        id: call.marker,
+    };
+    for (label, rows, runs) in [(PUBLIC, 1, 1), (only_bob(), 2, 2)] {
+        let label = tasks.labels.intern(label).unwrap();
+        let result = Datum::new(finished.clone(), label);
+        let row = Row {
+            existence: public.clone(),
+            fields: [(FieldId(11), result)].into(),
+        };
+        tasks.world.rows.insert(state.clone(), row);
+        let (output, counts) = tasks.measured_view();
+        assert_eq!(output.unwrap().rows.len(), rows);
+        assert_eq!(counts.query_evaluations, runs * pending.query_evaluations);
+        if rows == 2 {
+            assert_eq!(counts.fuel_used, pending.fuel_used);
+        }
+    }
+    tasks.world.rows.remove(&state);
+    tasks.insert(3, PUBLIC, "z", None);
+    let (output, counts) = tasks.measured_view();
+    assert!(output.is_err());
+    assert_eq!(counts.query_evaluations, pending.query_evaluations);
+}
+
 /// The rows of a list with more than eight rows share the fuel of eight.
 #[test]
 fn each_row_has_the_fuel_of_the_whole_rule() {

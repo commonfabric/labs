@@ -190,6 +190,8 @@ pub struct Evaluator<'a> {
     pub(crate) isolated: bool,
     /// A finished call whose result the reader may not read reads as pending.
     pub(crate) unread_as_pending: bool,
+    /// Set once an expression of the query needed such a result.
+    pub(crate) needed_unread: Option<&'a std::cell::Cell<bool>>,
 }
 
 impl<'a> Evaluator<'a> {
@@ -264,6 +266,7 @@ impl<'a> Evaluator<'a> {
             depth: 0,
             isolated: false,
             unread_as_pending: false,
+            needed_unread: None,
         }
     }
 
