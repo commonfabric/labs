@@ -550,6 +550,8 @@ struct Projection {
     page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<subscription::PreviewRows>,
+    /// The relations of which every row that this reader can have was loaded.
+    complete: std::collections::BTreeSet<RelationId>,
     historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
@@ -1101,6 +1103,7 @@ impl Execution<'_> {
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
         let mut branch_keys = None;
+        let mut complete = std::collections::BTreeSet::new();
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
@@ -1156,6 +1159,7 @@ impl Execution<'_> {
                 ))
             }));
             branch_keys = Some(keys.clone());
+            complete.extend(plan.relations.keys());
             if installed.ui.is_some() {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
@@ -1313,6 +1317,7 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
+                                        complete.insert(relation);
                                         for row in relation_rows(snapshot, key, None)? {
                                             collect(key, row);
                                         }
@@ -1321,6 +1326,7 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
+                                    complete.insert(relation);
                                     for row in relation_rows(snapshot, key, None)? {
                                         collect(key, row);
                                     }
@@ -1374,6 +1380,7 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
+                                complete.insert(relation);
                                 for row in relation_rows(snapshot, key, None)? {
                                     collect(key, row);
                                 }
@@ -1384,6 +1391,7 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
+                        complete.insert(relation);
                         // A rule's rows can belong to an instance by a field.
                         let only = collection.or_else(|| {
                             let rule = plan.rules.contains_key(&RuleId(relation.0));
@@ -1740,8 +1748,7 @@ impl Execution<'_> {
                                 field.clone(),
                             ))
                         {
-                            row.row.fields.insert(field.field.0, value.value.clone());
-                            row.row.field_labels.insert(field.field.0, value.label);
+                            crate::exec_core::columns::place(field, &mut row.row, value);
                         }
                     }
                 }
@@ -1930,6 +1937,7 @@ impl Execution<'_> {
                     let directory = self.application.directory.upgrade()?;
                     preview_rows = Some(subscription::PreviewRows::capture(
                         &rows,
+                        &complete,
                         &policy,
                         &directory.preview_bytes,
                     )?);
@@ -1973,6 +1981,7 @@ impl Execution<'_> {
             (
                 Some(crate::exec_core::window::Inputs {
                     rows,
+                    complete: complete.clone(),
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
@@ -1980,7 +1989,13 @@ impl Execution<'_> {
                 BTreeMap::new(),
             )
         } else {
-            let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
+            let (caller, _) = policy.session(&session, 0, labels).ok()?;
+            let missing = client::MissingTarget::Gone {
+                loaded: &|r| complete.contains(&r),
+                reader: caller.clearance(),
+            };
+            let mut world =
+                client::materialize_with(&policy, plan, rows, labels, &classes, missing).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
@@ -2031,7 +2046,6 @@ impl Execution<'_> {
                 world.wishes.reset(id);
             }
             if plan.rules.keys().any(|&id| plan.reply(id).is_some()) {
-                let (caller, _) = policy.session(&session, 0, labels).ok()?;
                 let host = std::rc::Rc::new(Requests::new(
                     &installed.plan.verified(),
                     &policy,
@@ -2180,6 +2194,7 @@ impl Execution<'_> {
             page,
             mount_members,
             preview_rows,
+            complete,
             historical,
             member_branch,
             provider_rows,
@@ -2313,8 +2328,9 @@ pub(crate) fn input_columns(
 }
 
 /// Labels each required field without a value that has its value `elsewhere`,
-/// and removes the label of the others. The store takes a row without a
-/// required value only if it has a label for it (STORE-23).
+/// as with a wish or a value for each person, and removes the label of the
+/// others. The store takes a row without a required value only if it has a label
+/// for it (STORE-23).
 pub(crate) fn label_absent(
     def: &RelationDef,
     row: &mut commonfabric_core_store::binding::Row,

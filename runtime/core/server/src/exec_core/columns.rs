@@ -1,6 +1,7 @@
 //! Resolves occurrence fields under the authenticated reader's partition.
 
 use super::*;
+use commonfabric_core_exec::Datum;
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{Labeled, StateKey};
@@ -110,39 +111,101 @@ pub(crate) fn flag_key(plan: &ExecutablePlan, column: &FieldUse) -> SiteId {
     ))
 }
 
+type Encoded<T> = std::result::Result<T, commonfabric_core_exec::Refusal>;
+
+/// The stored form of `undefined` as the own value of a person or a session. The
+/// compiler numbers the members of a union from zero, so none has this number.
+/// The entry keeps the label that says who may learn that the value was removed.
+pub(crate) const ABSENT: Stored = Stored::Union(u32::MAX, None);
+
+/// Encodes a value that a person or a session gives to a scoped field.
+pub(crate) fn encode(plan: &ExecutablePlan, field: &FieldDef, value: &Datum) -> Encoded<Stored> {
+    // No room shows the presence field of a row to other sessions, so without a
+    // default nobody can give it a value.
+    let presence = field.storage == StorageClass::Presence;
+    if presence && field.default.is_none() {
+        return Err(commonfabric_core_exec::Refusal::Refused);
+    }
+    if !presence && field.ty.optional && matches!(*value.value, Value::Undefined) {
+        return Ok(ABSENT);
+    }
+    client::encode_field(plan, field.ty.ty, value)
+}
+
+/// Encodes what a person or a session without a value of its own reads in a
+/// scoped field: the declared default, or no value if none is declared.
+pub(crate) fn default(plan: &ExecutablePlan, field: &FieldDef) -> Encoded<Stored> {
+    let Some(id) = field.default else {
+        return Ok(ABSENT);
+    };
+    let Constant::Value { value, .. } = &plan.constants[id.0 as usize] else {
+        return Err(commonfabric_core_exec::Refusal::InvalidInput);
+    };
+    let public = LabelDictionary::new().public();
+    let value = commonfabric_core_exec::eval::constant_datum(value, &public);
+    client::encode_field(plan, field.ty.ty, &value)
+}
+
+/// Writes an encoded value and its label into the columns of a row.
+pub(crate) fn put(
+    fields: &mut BTreeMap<u32, Stored>,
+    labels: &mut BTreeMap<u32, u32>,
+    field: FieldId,
+    value: Stored,
+    label: u32,
+) {
+    if value == ABSENT {
+        fields.remove(&field.0);
+    } else {
+        fields.insert(field.0, value);
+    }
+    labels.insert(field.0, label);
+}
+
+/// Writes the default of a scoped field into the shared row. If the field requires
+/// a value and declares no default, a row keeps the value that it got before the
+/// field had this scope. No reader receives that value.
+pub(crate) fn share(
+    (field, def): (FieldId, &FieldDef),
+    (fields, labels): (&mut BTreeMap<u32, Stored>, &mut BTreeMap<u32, u32>),
+    default: Stored,
+    existence: u32,
+) {
+    let kept = default == ABSENT && !def.ty.optional && fields.contains_key(&field.0);
+    if !kept {
+        put(fields, labels, field, default, existence);
+    }
+}
+
+/// Gives a scoped field of a row the reader's own value.
+pub(crate) fn place(column: &FieldUse, row: &mut image::Row, own: &Labeled) {
+    let (fields, labels) = (&mut row.fields, &mut row.field_labels);
+    put(fields, labels, column.field, own.value.clone(), own.label);
+}
+
 /// Gives each scoped field of a shared row its declared default, and removes a
 /// field that declares none. A value in the row itself has no owner, so no reader
 /// can receive it.
-pub(crate) fn defaults(
-    plan: &ExecutablePlan,
-    rows: &mut [ConfirmedRow],
-) -> std::result::Result<(), commonfabric_core_exec::Refusal> {
-    if plan.interface.field_scopes.is_empty() {
-        return Ok(());
-    }
-    let public = LabelDictionary::new().public();
+pub(crate) fn defaults(plan: &ExecutablePlan, rows: &mut [ConfirmedRow]) -> Encoded<()> {
     for column in plan.interface.field_scopes.keys() {
         let relation = &plan.relations[&column.relation];
         if relation.scope != Scope::PerSpace {
             continue;
         }
-        let def = &relation.fields[&column.field];
-        let default = match def.default.map(|id| &plan.constants[id.0 as usize]) {
-            Some(Constant::Value { value, .. }) => {
-                let value = commonfabric_core_exec::eval::constant_datum(value, &public);
-                Some(client::encode_field(plan, def.ty.ty, &value)?)
-            }
-            _ => None,
-        };
+        let value = default(plan, &relation.fields[&column.field])?;
         for row in rows.iter_mut().filter(|r| r.relation == column.relation) {
             let (row, field) = (&mut row.row, column.field.0);
             // The header of a row has neither. An absent field can have a label.
-            if row.fields.remove(&field).is_some() || row.field_labels.contains_key(&field) {
-                row.field_labels.insert(field, row.labels.existence);
+            if row.fields.contains_key(&field) || row.field_labels.contains_key(&field) {
                 row.reference_labels.remove(&field);
-                if let Some(default) = &default {
-                    row.fields.insert(field, default.clone());
-                }
+                let (fields, labels) = (&mut row.fields, &mut row.field_labels);
+                put(
+                    fields,
+                    labels,
+                    column.field,
+                    value.clone(),
+                    row.labels.existence,
+                );
             }
         }
     }
@@ -177,9 +240,8 @@ pub(crate) fn flags(
         for chunk in ids.chunks(256) {
             let values = snapshot.owned_state(key, chunk)?;
             for row in rows.iter_mut().filter(|r| r.relation == column.relation) {
-                if let Some(v) = values.get(&Id::from_bytes(row.row.id)) {
-                    row.row.fields.insert(column.field.0, v.value.clone());
-                    row.row.field_labels.insert(column.field.0, v.label);
+                if let Some(own) = values.get(&Id::from_bytes(row.row.id)) {
+                    place(column, &mut row.row, own);
                 }
             }
         }
@@ -339,9 +401,8 @@ impl Viewer<'_, '_> {
                         .or_else(|| session.as_ref()?.get(&key)),
                     Scope::PerSpace => None,
                 };
-                if let Some(v) = value {
-                    r.row.fields.insert(field.field.0, v.value.clone());
-                    r.row.field_labels.insert(field.field.0, v.label);
+                if let Some(own) = value {
+                    place(field, &mut r.row, own);
                 }
             }
         }

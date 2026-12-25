@@ -512,7 +512,8 @@ impl Schema {
 
     /// The first field whose value the table refuses. A required field can have
     /// a label without a value. Its value then comes from somewhere else, as
-    /// from a wish or from a field of another instance.
+    /// from a wish or from a field of another instance, or it is the value of
+    /// one person or session (DATA-23).
     fn invalid_value(
         &self,
         fields: &BTreeMap<u32, Value>,

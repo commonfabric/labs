@@ -421,26 +421,28 @@ server. Export a single array value for a reader there.
 Match record fields by name. A provider can export more fields than the reader
 uses in a record, also inside a list, an optional value, a value that can be
 `null` or the values of a map. It can add a field later without a change to its
-readers. A reader stops working when the provider removes or renames a field
-the reader declares, or changes its type. The lock has an entry for the
-exported value and none for the fields inside it, so `--rename` cannot name
-such a field. `cf check` and `cf save` refuse such an update when a reader in
-the same space was bound with `instantiate` or `cf bind`. They do not see a
-reader in another space, or one whose reference a handler stored. Once the
-field is gone, that reader gets none of the provider's fields and queries until
-the provider has the field again. What shows them stays empty, and the rest of
-the page stays. A list whose filter, order or number of rows needs one of them
-shows "This list is not available." Use `isUnavailable` to show something else
-in either place. A handler that reads one of them is refused, and the
-message names the field or query. When the reader declares the exported value as
-optional, it reads `undefined` instead.
-Tuples and the members of a tagged union are matched whole, so adding a field
-to one member stops its readers in the same way. A wish also matches whole
-records. Keep the order and the tags of a union's members when you change it: a
-reader tells the members apart by their order. No check finds a new tag, or a
-swap of members whose fields have the same types. When a field of an exported
-record cannot be computed, a reader on the same server still gets the other
-fields. A reader on another server gets no part of the record.
+readers. If the reader declares a field as `tag?: string` or
+`tag: string | undefined`, the provider can also let its value be missing later.
+A reader stops working when the provider removes or renames a field the reader
+declares, or changes its type in another way. The lock has an entry for the
+exported value and none for the fields inside it, so `--rename` cannot name such
+a field. `cf check` and `cf save` refuse such an update when a reader in the
+same space was bound with `instantiate` or `cf bind`. They do not see a reader
+in another space, or one whose reference a handler stored. Once the field is
+gone, that reader gets none of the provider's fields and queries until the
+provider has the field again. What shows them stays empty, and the rest of the
+page stays. A list whose filter, order or number of rows needs one of them shows
+"This list is not available." Use `isUnavailable` to show something else in
+either place. A handler that reads one of them is refused, and the message names
+the field or query. When the reader declares the exported value as optional, it
+reads `undefined` instead. Tuples and the members of a tagged union are matched
+whole, so adding a field to one member stops its readers in the same way. A wish
+also matches whole records. Keep the order and the tags of a union's members
+when you change it: a reader tells the members apart by their order. No check
+finds a new tag, or a swap of members whose fields have the same types. When a
+field of an exported record cannot be computed, a reader on the same server
+still gets the other fields. A reader on another server gets no part of the
+record.
 
 To publish records from a stored collection, select their
 fields, for example with `state.items.map(item => ({ title: item.title }))`.
@@ -1145,9 +1147,12 @@ Stored fields, events and outputs can hold `null` too. A `filter`, a `find`, a
 value, `null` and a value apart. A view shows nothing for `null` and for a
 missing value. To sort by such a field, choose a value for `null` first.
 
-An update of an installed pattern cannot add `null` to the type of a stored
-field, or remove it. Add a new field instead. An iframe guest cannot receive or
-send `null` yet.
+An update of an installed pattern can make a stored field optional. The stored
+rows keep their values, but a default that the update removes goes away where
+nobody has written the field yet. The update cannot make an optional field
+required, add `null` to the type of a stored field or remove it, or add a field
+to a record that a field holds. Add a new optional field instead. An iframe
+guest cannot receive or send `null` yet.
 
 ## Choose the lifetime and the readers
 
@@ -1175,9 +1180,14 @@ A field of a list row can have its own scope, as in
 handler can give it a value in `push` or assign it later. The value then belongs
 to the person whom the handler runs for, or to their session if the field is
 `PerSession`. A person or a session without a value of its own reads the
-default. The field needs a `Default` for this: without one, an event that gives
-it a value is refused, also if its type allows `undefined`. `cf test` refuses
-every event that adds, changes or removes a row of a list with such a field.
+default. An optional field, as in `mine?: PerUser<string>`, needs none and then
+reads as `undefined`. So does one that a handler sets back to `undefined`. With
+a required field that has no `Default`, a person without a value sees the rest of
+the row and nothing in the place of the field, and an event that reads it is
+refused. `cf check` lists a notice with the rule `DATA-23` for such a field. A
+row, a record, a date and a file cannot be a default, so make a field of such a
+type optional. `cf test` refuses every event that adds, changes or removes a row
+of a list with such a field.
 
 A value that a handler read from `Confidential` data makes the whole new row
 confidential, because the row then shows something about that value. So `push`
@@ -1388,6 +1398,19 @@ unambiguously, so use distinct interfaces for separate collections.
   `PerUser` and `Confidential` collections.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
+- **Removed rows.** A stored reference stays when its row is removed. Make the
+  field optional if people can remove the row, as in `lesson?: Lesson`. It is
+  then `undefined`, so `note.lesson?.title ?? "No lesson"` works in a view and in
+  a handler that runs on the server. Through a required field, a view shows
+  nothing in that one place, and `isUnavailable(note.lesson.title)` is `true`. If
+  the `filter` or the sort of a list reads through it, the place is the whole
+  list. A handler that reads through it is refused. It can still compare the
+  reference, replace it, or remove the row that holds it.
+  - The optional field is `undefined` only for people who can know that the row
+    was there. If a role or the signed-in person decides who sees the rows of
+    that list, a shared reference stays, and reading through it shows nothing.
+  - A handler that changes only `PerSession` fields runs in the browser. It still
+    finds the reference to a removed row in a `PerSession` field.
 
 Omit `Default` inside `Presence<T>` when publishing should require an explicit
 action. With `Default`, the session automatically publishes the default value

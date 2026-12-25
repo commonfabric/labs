@@ -643,6 +643,40 @@ fn t_store_9_windows_seek_past_repeated_external_keys() {
 }
 
 #[test]
+fn a_row_that_is_written_again_starts_from_its_stored_fields() {
+    /// A field that only a later plan has.
+    const LATER: u32 = 7;
+    let plan = plan();
+    let relation = &plan.relations[&RELATION.relation];
+    let mut stored = row(1, GRANTED);
+    stored.fields.insert(LATER, Value::number(1.0));
+    stored.field_labels = [(2, WITHHELD), (LATER, GRANTED)].into();
+    let reference = ReferenceLabels {
+        link: GRANTED,
+        supplier: GRANTED,
+        requirement: GRANTED,
+    };
+    stored.reference_labels = [(2, reference), (LATER, reference)].into();
+
+    let mut row = stored.clone();
+    row.rewrite(relation, false);
+    assert_eq!(row, stored);
+    row.fields.remove(&2);
+    // An optional field can be stored as absent. Its label says so.
+    assert_eq!([2, 25, LATER].map(|id| row.has_stored(id, true)), [true; 3]);
+    assert!(!row.has_stored(2, false));
+
+    // An event that replaces the row writes all fields that its plan has.
+    let mut row = stored;
+    row.rewrite(relation, true);
+    assert_eq!(
+        [2, 25, LATER].map(|id| row.has_stored(id, true)),
+        [false, false, true]
+    );
+    assert_eq!(row.reference_labels, [(LATER, reference)].into());
+}
+
+#[test]
 fn t_store_23_and_24_pack_nested_values_and_compare_absence_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space");
@@ -1038,6 +1072,47 @@ fn an_append_position_follows_the_rows_of_its_owner_and_partition() {
     assert_eq!(next(13, 0), Some(0), "an owner with no rows");
     assert_eq!(next(11, 0), None, "a row has no position");
     assert_eq!(next(12, 0), None, "a row can expire");
+}
+
+/// A page may load a part of a list only while every reference in the list names
+/// a row that is there, and that no clock can remove.
+#[test]
+fn the_references_of_a_list_resolve_until_a_row_that_they_name_is_removed() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan()).unwrap();
+    let owner = id(99);
+    let resolve = |store: &Store, field| {
+        store
+            .read(|read| read.collection_references(RELATION, &owner, field, RELATION, &owner))
+            .unwrap()
+    };
+    let size = |store: &Store| {
+        let ids = store.read(|read| read.collection_ids(RELATION, &owner));
+        let len = store.read(|read| read.collection_len(RELATION, &owner));
+        assert_eq!(ids.unwrap().len(), len.unwrap());
+        store.read(|read| read.collection_len(RELATION, &owner))
+    };
+    // Each row names row 74.
+    let rows = [1, 2, 74].map(|number| row(number, 0));
+    store
+        .write(|write| rows.iter().try_for_each(|row| write.upsert(RELATION, row)))
+        .unwrap();
+    assert!(resolve(&store, 25));
+    assert!(!resolve(&store, 2), "a number is not a reference");
+    assert_eq!(size(&store).unwrap(), 3);
+
+    store
+        .write(|write| write.delete(RELATION, &id(74)))
+        .unwrap();
+    assert!(!resolve(&store, 25));
+    assert_eq!(size(&store).unwrap(), 2);
+
+    let mut expiring = row(74, 0);
+    expiring.expiry = Some(commonfabric_core_store::TimestampSecs(63));
+    store
+        .write(|write| write.upsert(RELATION, &expiring))
+        .unwrap();
+    assert!(!resolve(&store, 25), "the row can expire");
 }
 
 fn append_fallback(position: Option<u64>, expiry: Option<i64>) {
@@ -1621,6 +1696,14 @@ fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
         store.write(|tx| tx.upsert(RELATION, &first)),
         Err(Error::Format("Row is missing a required top-level field"))
     ));
+    // The label states that the value is absent, as in the shared row of a
+    // scoped field without a default.
+    let mut absent = row(3, GRANTED);
+    absent.field_labels = [(80, GRANTED)].into();
+    store.write(|tx| tx.upsert(RELATION, &absent)).unwrap();
+    let written = store.read(|r| r.get(RELATION, &absent.id)).unwrap();
+    assert_eq!(written, Some(absent.clone()));
+    store.write(|tx| tx.delete(RELATION, &absent.id)).unwrap();
     store.park().unwrap();
     let copy = dir.path().join("copy");
     std::fs::copy(&path, &copy).unwrap();
@@ -1710,6 +1793,70 @@ fn adding_a_required_field_needs_an_empty_relation() {
             .unwrap(),
         [original]
     );
+}
+
+/// An added column keeps its first value for the rows from before, also after the
+/// field no longer needs a value.
+#[test]
+fn a_required_field_can_become_optional() {
+    use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number};
+
+    let number = |n| Constant::Value {
+        ty: TypeId(0),
+        value: Literal::Number {
+            value: Number::new(n),
+        },
+    };
+    let required = |default| {
+        let mut column = field(0, StorageClass::Column);
+        column.ty.optional = false;
+        column.default = Some(ConstantId(default));
+        column
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("optional");
+    let mut store = Store::open(&path).unwrap();
+    let mut p = plan();
+    let edit = |p: &mut ExecutablePlan, id, def| {
+        let relation = p.relations.get_mut(&RELATION.relation).unwrap();
+        relation.fields.insert(FieldId(id), def);
+    };
+    store.install_plan(&p).unwrap();
+    let mut first = row(1, GRANTED);
+    store.write(|tx| tx.upsert(RELATION, &first)).unwrap();
+    p.constants.push(number(1.0));
+    edit(&mut p, 80, required(0));
+    store.install_plan(&p).unwrap();
+
+    // The same update adds another required field with a default.
+    p.constants.push(number(2.0));
+    edit(&mut p, 80, field(0, StorageClass::Column));
+    edit(&mut p, 81, required(1));
+    let needs =
+        |store: &Store, p: &ExecutablePlan| store.read(|r| r.needs_column_migration(p)).unwrap();
+    assert!(!needs(&store, &p));
+    store.install_plan(&p).unwrap();
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    for (id, value) in [(80, 1.0), (81, 2.0)] {
+        first.fields.insert(id, Value::number(value));
+        first.field_labels.insert(id, 0);
+    }
+    let read = |store: &Store, id: &[u8; 32]| store.read(|r| r.get(RELATION, id)).unwrap();
+    assert_eq!(read(&store, &first.id).as_ref(), Some(&first));
+    let mut second = row(2, GRANTED);
+    second.fields.insert(81, Value::number(3.0));
+    store.write(|tx| tx.upsert(RELATION, &second)).unwrap();
+    first.fields.remove(&80);
+    first.field_labels.remove(&80);
+    store.write(|tx| tx.upsert(RELATION, &first)).unwrap();
+    for row in [&first, &second] {
+        assert_eq!(read(&store, &row.id).as_ref(), Some(row));
+    }
+
+    // A row can lack the value now, so the field cannot require it again.
+    edit(&mut p, 80, required(0));
+    assert!(matches!(store.install_plan(&p), Err(Error::Format(_))));
 }
 
 #[test]

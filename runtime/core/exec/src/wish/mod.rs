@@ -1,7 +1,8 @@
 //! Reads through an authenticated root snapshot without creating a binding.
 
 use crate::{
-    Datum, Refusal, Value, VerifiedPlan, World, cfc,
+    Datum, Refusal, Value, VerifiedPlan, World,
+    cfc::{self, Session},
     eval::{Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
@@ -28,7 +29,9 @@ pub trait Root {
         false
     }
 
-    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal>;
+    /// The rows as this reader finds them, at the time of the session.
+    fn materialize(&self, reader: &Session, labels: &mut LabelDictionary)
+    -> Result<World, Refusal>;
 
     /// The handle by which the space `reader` names the instance that this root
     /// names `id` (DATA-95).
@@ -248,13 +251,7 @@ impl Evaluator<'_> {
         let (root, shape) = self.matched(id)?;
         let provider = root.plan();
         let world = root
-            .materialize(
-                self.session
-                    .event_time()
-                    .try_into()
-                    .map_err(|_| Unavailable::Refused)?,
-                labels,
-            )
+            .materialize(self.session, labels)
             .map_err(|_| Unavailable::Refused)?;
         let mut output = Evaluator::new(
             &provider,

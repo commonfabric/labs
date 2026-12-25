@@ -240,6 +240,33 @@ fn refused_with(request: &CompileRequest, message: &str, case: &str) {
 }
 
 #[test]
+fn a_default_is_a_literal_value_of_a_required_field() {
+    for (field, message) in [
+        (
+            r#"note?: Default<string, "x">"#,
+            "optional fields cannot also have defaults",
+        ),
+        ("count: Default<number, number>", "write a literal default"),
+        (
+            "items: Default<{ title: string }[], { title: string }[]>",
+            "write a literal default",
+        ),
+        (
+            "items: Default<{ title: string }[], [null]>",
+            "write a tuple of literal records for a collection default",
+        ),
+    ] {
+        let source = format!(
+            r#"
+import {{pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+type State = {{ {field} }};
+export default pattern((s: PatternState<State>) => ({{ title: "Page" }}));"#
+        );
+        refused_with(&request(&source), message, field);
+    }
+}
+
+#[test]
 fn a_handler_adds_rows_through_a_name_that_it_takes_from_the_state() {
     let source = |state: &str, body: &str| {
         request(&format!(
@@ -2279,6 +2306,64 @@ fn fabrichat_links_the_thread_editor_separately_from_the_room() {
     req.lock = Some(a.updated_lock.clone());
     req.lock_mode = LockMode::Check;
     assert_eq!(linked(&req).0, a);
+}
+
+/// Whoever has no value of their own reads the default or `undefined`.
+#[test]
+fn a_scoped_field_of_a_row_without_a_default_gets_a_notice() {
+    let notices = |request: &CompileRequest| {
+        let notices = accepted(request).0.diagnostics.into_iter();
+        let notices = notices.filter(|d| d.rule == "DATA-23");
+        notices.map(|d| d.message).collect::<Vec<_>>()
+    };
+    let source = |field: &str| {
+        request(&format!(
+            r#"
+import {{pattern,type Default,type PatternState,type PerSession,type PerUser}} from '@commonfabric/pattern-language';
+type Item={{title:string;{field}}};
+export default pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{tags:s.items.map(i=>({{tag:i.tag}}))}}));
+"#
+        ))
+    };
+    for field in [
+        "tag:string",
+        "tag?:PerUser<string>",
+        "tag:PerSession<string|undefined>",
+        "tag:PerUser<Default<string,''>>",
+    ] {
+        assert!(notices(&source(field)).is_empty(), "{field}");
+    }
+    // An installation gives the state of an instance its values.
+    let state = request(
+        r#"
+import {pattern,type PatternState,type PerUser} from '@commonfabric/pattern-language';
+export default pattern((s:PatternState<{tag:PerUser<string>}>)=>({tag:s.tag}));
+"#,
+    );
+    assert!(notices(&state).is_empty());
+    for field in [
+        "tag:PerUser<string>",
+        "tag:PerSession<number|null>",
+        "tag:PerUser<{x:number}>",
+    ] {
+        let notices = notices(&source(field));
+        let [message] = notices.as_slice() else {
+            panic!("{field}: {notices:?}")
+        };
+        assert!(
+            message.contains("`tag` of the rows of `items`"),
+            "{message}"
+        );
+    }
+    // The provider of a wished list stores its rows.
+    let wished = request(
+        r#"
+import {pattern,UI,isReady,type PatternState,type PerUser,type Wish} from '@commonfabric/pattern-language';
+type Item={title:string;tag:PerUser<string>};
+export default pattern((s:PatternState<{items:Wish<Item[],'space','items'>}>)=>({[UI]:isReady(s.items)?<ul>{s.items.map(i=><li>{i.tag}</li>)}</ul>:<p>none</p>}));
+"#,
+    );
+    assert!(notices(&wished).is_empty());
 }
 
 #[test]

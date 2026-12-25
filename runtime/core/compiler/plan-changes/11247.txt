@@ -1,0 +1,1 @@
+A pattern can read a record of another instance whose field can be `undefined` where its own type leaves the field out, and the other way round.

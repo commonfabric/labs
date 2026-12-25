@@ -929,6 +929,72 @@ async fn t_search_5_searches_match_the_rows_after_an_undo() {
     }
 }
 
+const TAUGHT: &str = r#"
+import {pattern,handler,UI,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Lesson {name:string}
+interface Item {title:string;lesson?:Lesson}
+interface State {needle:Default<string,"alpha">; lessons:Default<Lesson[],[]>; items:Default<Item[],[]>}
+const add=handler<{},State>((_,s)=>{
+    s.lessons.push({name:"first"});
+    s.items.push({title:"alpha result",lesson:s.lessons.at(0)});
+});
+const remove=handler<{},State>((_,s)=>{
+    const lesson=s.lessons.at(0);
+    if(lesson!==undefined)s.lessons.remove(lesson);
+});
+export const List=pattern((s:PatternState<State>)=>({
+    add:add(s), remove:remove(s),
+    hits:searchText(s.items.filter(n=>n.lesson!==undefined),s.needle,{fields:r=>[r.title]}).map(hit=>hit.row.title),
+    scanned:searchText(s.items.filter(n=>n.lesson!==undefined).slice(0),s.needle,{fields:r=>[r.title]}).map(hit=>hit.row.title),
+    [UI]:<div>{searchText(s.items.filter(n=>n.lesson!==undefined),s.needle,{
+        fields:r=>[r.title]
+    }).slice(0,10).map(hit=><p>{hit.row.title}</p>)}</div>
+}));
+"#;
+
+/// SEARCH-39. The undo of a removal brings the referred row back and writes no
+/// row that refers to it.
+#[tokio::test]
+async fn t_search_5_a_search_follows_a_referred_row_that_an_undo_brings_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Deployment::launch(dir.path(), false);
+    let mut owner = server.connect(1).await;
+    let (space, app, desc, _) = list_source(&mut owner, 10, TAUGHT.into()).await;
+    receipt(&invoke(&mut owner, call(app, &desc, 20, "add")).await);
+    let (mut page, first) = search_view(&server, app, &desc).await;
+    assert!(shows_result(&first.rows));
+    for n in [21, 23] {
+        let undo = event(space, n + 1, SpaceVerbId::Undo, one(&[n; 32]), None);
+        for (change, count) in [(call(app, &desc, n, "remove"), 0), (undo, 1)] {
+            receipt(&invoke(&mut owner, change).await);
+            if count == 0 {
+                let ServerMessage::Frame(frame) = next(&mut page).await else {
+                    panic!("the page got no change")
+                };
+                let shown = frame.deltas.iter().any(|delta| shows_result(&delta.delta));
+                assert!(!shown, "{n}");
+            } else {
+                // Today an undo ends the sessions of all open pages. This test
+                // does not need that, so it opens a page of its own.
+                page = search_view(&server, app, &desc).await.0;
+            }
+            check_hits(&server, &mut owner, app, &desc, count).await;
+            let scanned = read(&mut owner, app, export(&desc, "scanned")).await;
+            let ServerMessage::First(scanned) = scanned else {
+                panic!("{scanned:?}")
+            };
+            assert_eq!(shows_result(&scanned.rows), count > 0, "{n}");
+        }
+    }
+}
+
+/// The next message to an open page.
+async fn next(page: &mut Socket) -> ServerMessage {
+    timeout(LIMIT, socket::receive(page))
+        .await
+        .expect("a message to the page")
+}
+
 const NOTES: &str = r#"
 import {pattern,handler,UI,searchText,type Confidential,type CurrentPrincipal,type PatternState,type Default} from '@commonfabric/pattern-language';
 type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];

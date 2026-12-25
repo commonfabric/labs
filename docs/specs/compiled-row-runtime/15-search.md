@@ -497,6 +497,10 @@ export default pattern((state: PatternState<Input>) => {
   mapped value that neither the search nor a filter reads is computed only
   for the rows that the filter admits. Because it can fail, the class of such
   a row also joins the labels of the values that the map reads.
+  Removing a row writes none of the rows that refer to it (DATA-15), so
+  their entries in an index stay as they are. A search whose functions read
+  an optional reference therefore scans the collection while the page has a
+  reference to a row of that type that its reader does not find.
 - **SEARCH-40.** A search over any other computed collection reads an
   index only when the collection is kept (LANG-83). That includes a map
   whose function follows a reference or reads another collection, a filter
