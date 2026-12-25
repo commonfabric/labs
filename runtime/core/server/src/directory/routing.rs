@@ -5618,7 +5618,9 @@ impl Live {
         self.release(None, true, None, Publication::Clock(now))
     }
 
-    pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
+    pub(super) fn publish_now(&mut self, instance: SpaceId) -> HostResult<()> {
+        #[cfg(feature = "measure")]
+        super::measurement::record(super::measurement::Observation::Published);
         self.release(
             None,
             true,
@@ -16921,6 +16923,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     thread_local! {
         static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PUBLISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn observe_rows() {
@@ -16929,6 +16932,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             |event| match event {
                 Observation::Rows(rows) => LOADED.set(LOADED.get() + rows),
                 Observation::RuleRows(rows) => EVALUATED.set(EVALUATED.get() + rows),
+                Observation::Published => PUBLISHED.set(PUBLISHED.get() + 1),
                 _ => {}
             }
         });
@@ -16948,6 +16952,47 @@ export const Work=pattern((s:PatternState<State>)=>{
         LOADED.set(0);
         run()?;
         Ok(LOADED.get())
+    }
+
+    /// The events of ten rows are shown in one publication, or each in its own
+    /// where a commit may not wait for the next one.
+    #[tokio::test]
+    async fn the_events_of_many_rows_share_one_publication() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; notes:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{for (let i=0;i<10;i++) s.tasks.push({text:`task ${i}`});});
+const save=handler<{text:string},State>(({text},s)=>{s.notes.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let long = std::time::Duration::from_secs(3600);
+        for (limit, together) in [(long, true), (std::time::Duration::ZERO, false)] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                publication_limit: Some(limit),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            observe_rows();
+            PUBLISHED.set(0);
+            space.submit(shared, &mut turn, 1, &first, "add")?;
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let notes = space.relation("note");
+            assert_eq!(core.store().read(|s| s.scan_relation(notes))?.len(), 10);
+            let published = PUBLISHED.get();
+            assert_eq!(published == 1, together, "{published}");
+            assert!(together || published >= 10, "{published}");
+        }
+        Ok(())
     }
 
     #[tokio::test]

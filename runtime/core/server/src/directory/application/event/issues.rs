@@ -250,6 +250,15 @@ impl Live {
     }
 
     pub(in crate::directory) fn drain_issue_scan(
+        self,
+        retry: Option<u64>,
+        peer: Option<&Peer>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        self.publish_together(settings, |live| live.scan_issues(retry, peer, settings))
+    }
+
+    fn scan_issues(
         mut self,
         retry: Option<u64>,
         peer: Option<&Peer>,
@@ -450,6 +459,23 @@ impl Live {
     /// space that has no turn to give, the rule waits, and the result names the
     /// space (VIEW-95).
     pub(in crate::directory) fn fire_space_issues(
+        self,
+        cause: &PendingRule,
+        peer: Option<&Peer>,
+        current: bool,
+        held: &BTreeSet<SpaceId>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
+        let fire = |live: Self| {
+            let (live, retry, busy) =
+                live.run_space_issues(cause, peer, current, held, settings)?;
+            Ok((live, (retry, busy)))
+        };
+        let (live, (retry, busy)) = self.publish_together(settings, fire)?;
+        Ok((live, retry, busy))
+    }
+
+    fn run_space_issues(
         mut self,
         cause: &PendingRule,
         peer: Option<&Peer>,

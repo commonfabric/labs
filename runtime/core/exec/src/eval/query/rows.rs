@@ -143,12 +143,29 @@ impl<'a> Read<'a, '_> {
         let query = &self.evaluator.plan().queries[&id];
         let (params, _) = self.parameters(id, query, &[])?;
         self.scope_legacy_guards(query, &node_uses(query))?;
+        let mut lists = vec![Vec::new(); query.nodes.len()];
+        if !is_empty {
+            for node in &steps.shared {
+                let at = node.0 as usize;
+                self.charge(1)?;
+                let rows = self.node(id, query, &query.nodes[at], &lists, &params, None)?;
+                self.charge(rows.len())?;
+                lists[at] = rows;
+            }
+        }
         let prepared = try_map(&steps.nodes, |node| {
             let operator = &query.nodes[node.0 as usize].operator;
             let mut values = Vec::new();
             let mut guarded = Vec::new();
             let mut inputs = QueryInputs::default();
-            if let Operator::Project { arguments, .. } = operator {
+            if let Operator::Project {
+                function,
+                sources,
+                arguments,
+                ..
+            } = operator
+            {
+                (values, inputs) = self.query_arrays(*function, sources, &lists)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 guarded = self.append_arguments(&mut values, fixed, &params)?;
                 if !is_empty {

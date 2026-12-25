@@ -883,18 +883,18 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   where the call belongs to the row, so that no two rows can send under one key
   (LANG-136). What does not depend on the row is computed once, before the rows,
   with the fuel of one row. An event carries the label of its row and of that
-  part, and a failure of that part stops the events of all rows. A row that the principal of the rule may not read,
-  that faults, or that reaches a bound sends nothing. This is the same where the
-  page leaves out such a row (LABEL-40). Every other row sends its event all the
-  same, in a first run, after a change of a single value, and in a retry.
-  Each row has the whole fuel of the rule's budget, however many rows the
-  collection has. So whether a row sends its event depends on no other row.
-  The rows take turns. One evaluation stops once the rows that it took have used
-  the fuel of eight budgets, and a later one goes on with the next row. The common
-  rows, whose existence everyone who may read the collection may know, take turns
-  apart from the other rows, and each of the two groups has the fuel of four
-  budgets. So rows with fewer readers never delay a common row. What a row costs
-  can delay the rows after it in its own group.
+  part, and a failure of that part stops the events of all rows. A row that the
+  principal of the rule may not read, that faults, or that reaches a bound sends
+  nothing. This is the same where the page leaves out such a row (LABEL-40).
+  Every other row sends its event all the same, in a first run, after a change
+  of a single value, and in a retry. Each row has the whole fuel of the rule's
+  budget, however many rows the collection has. So whether a row sends its event
+  depends on no other row. The rows take turns. One evaluation stops once the
+  rows that it took have used the fuel of eight budgets, and a later one goes on
+  with the next row. The common rows, whose existence everyone who may read the
+  collection may know, take turns apart from the other rows, and each of the two
+  groups has the fuel of four budgets. So rows with fewer readers never delay a
+  common row. What a row costs can delay the rows after it in its own group.
   A commit has its first turn at once. Before each later turn, the space has ten
   times as long for other work as the last turn took. A commit whose rows did not
   all have their turn stays recorded until they had it. After a restart, its turns
@@ -907,9 +907,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   In every other case the query is evaluated as a whole: after a sort, a
   window, or a `flatMap`, where a callback reads its row's index, the array, a
   value of another instance, or a list in a way that depends on the row, and
-  where an exported list uses a constant that is computed before the `map`. One failure then stops the
-  events of all rows, and each event carries the label of everything the query
-  read.
+  where an exported list uses a constant that is computed before the `map`. One
+  failure then stops the events of all rows, and each event carries the label of
+  everything the query read.
 - **VIEW-111.** Where a trigger query is evaluated one row at a time, a commit
   evaluates the rows whose event it can change. These are the rows that it
   wrote, and the rows whose `once` call or model request it answered. A row that
@@ -919,8 +919,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   of the collection refer to. It also evaluates all rows where a clock, a wish
   or another instance can change an event. Where a row can refer to another row
   of the collection, or the rows share a value computed from the collection, it
-  evaluates all rows if it changes a row of the collection. A row belongs to the commit that changed it last, and
-  its event runs as the writer of that commit.
+  evaluates all rows if it changes a row of the collection. A row belongs to the
+  commit that changed it last, and its event runs as the writer of that commit.
 - **VIEW-70.** An event carries the number of rule firings between it and
   the gesture, response, or schedule that started the chain. The engine
   sets that number when it creates the firing, and no caller supplies it. A

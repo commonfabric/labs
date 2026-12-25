@@ -35,6 +35,10 @@ use crate::{HostResult, auth::did, queue::journal};
 /// of that time, at least one of each (EFFECT-83).
 pub(crate) const RESPONSE_SHARE: Duration = Duration::from_millis(25);
 
+/// How long pages wait at most for the first of several commits that a turn
+/// makes for responses and the events of rules (EFFECT-83).
+pub(crate) const PUBLICATION_LIMIT: Duration = Duration::from_millis(50);
+
 /// Decides which turns of a space run the events of responses (EFFECT-83).
 #[derive(Default)]
 pub(crate) struct Turns {

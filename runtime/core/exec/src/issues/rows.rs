@@ -1,5 +1,5 @@
 //! Which rules take the rows of a list one at a time.
-use super::reads::{computes, markers, reachable};
+use super::reads::{computes, markers, reachable, shared_nodes};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use std::collections::BTreeSet;
 
@@ -31,6 +31,9 @@ pub struct RowSteps {
     /// The filters after the scan, in order, and then the step that makes the
     /// call.
     pub(crate) nodes: Vec<NodeId>,
+    /// The steps that give the lists which these read, in order. They run once,
+    /// before the rows.
+    pub(crate) shared: BTreeSet<NodeId>,
 }
 
 impl RowSteps {
@@ -45,7 +48,8 @@ impl RowSteps {
         let (Some(sender), None) = (senders.next(), senders.next()) else {
             return None;
         };
-        let mut calls = (0..=end).filter(|at| step(query, *at).is_some_and(|s| s.1 == sender));
+        let step = |at| step(plan, query, at);
+        let mut calls = (0..=end).filter(|at| step(*at).is_some_and(|s| s.1 == sender));
         let (Some(mut at), None) = (calls.next(), calls.next()) else {
             return None;
         };
@@ -58,7 +62,7 @@ impl RowSteps {
         }
         let mut nodes = Vec::new();
         loop {
-            let (from, function, filters) = step(query, at)?;
+            let (from, function, filters) = step(at)?;
             if !(filters || nodes.is_empty()) || !reads_single_rows(plan, function)? {
                 return None;
             }
@@ -66,7 +70,11 @@ impl RowSteps {
             at = from.0 as usize;
             if let Operator::Scan { relation } = query.nodes.get(at)?.operator {
                 nodes.reverse();
-                return Some(Self { relation, nodes });
+                return Some(Self {
+                    relation,
+                    nodes,
+                    shared: shared_nodes(query),
+                });
             }
         }
     }
@@ -74,7 +82,7 @@ impl RowSteps {
 
 /// The input and the function of a step that works on one row at a time, and
 /// whether the step returns the rows it was given.
-fn step(query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
+fn step(plan: &ExecutablePlan, query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
     match &query.nodes.get(at)?.operator {
         Operator::Filter { from, predicate } => Some((from.node, *predicate, true)),
         Operator::Map {
@@ -90,11 +98,34 @@ fn step(query: &QueryDef, at: usize) -> Option<(NodeId, FunctionId, bool)> {
             filter,
             first: false,
             ..
-        } if sources.is_empty() && arguments.iter().all(single) => {
+        } if reads_lengths_only(plan, *function, sources.len()) && arguments.iter().all(single) => {
             Some((from.node, *function, *filter))
         }
         _ => None,
     }
+}
+
+/// Whether `function` reads nothing but the lengths of its first `lists`
+/// parameters. Other work with a list costs more in a longer one, and each row
+/// would repeat it. Work that all rows share is in a function of its own.
+fn reads_lengths_only(plan: &ExecutablePlan, function: FunctionId, lists: usize) -> bool {
+    if lists == 0 {
+        return true;
+    }
+    let Some(function) = plan.functions.get(function.0 as usize) else {
+        return false;
+    };
+    let mut body = function.body.clone();
+    // Reading a length is one step, however long the list is. A length that is
+    // read in a nested block counts as other work.
+    for step in &mut body.instructions {
+        if let Operation::ArrayLen { array } = step.operation
+            && (array.0 as usize) < lists
+        {
+            step.operation = Operation::OptionalNone;
+        }
+    }
+    (body.used_values().iter()).all(|value| value.0 as usize >= lists)
 }
 
 /// Whether `argument` is one value that is computed before the rows, also from

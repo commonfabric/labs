@@ -50,8 +50,10 @@ use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
+mod publication;
 pub(in crate::directory) use issues::RuleRetry;
 pub(super) use issues::{RuleKey, Settled};
+pub(super) use publication::Unpublished;
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
@@ -4702,7 +4704,6 @@ impl Live {
         self = self.activate_missing(settings)?;
         let registry = self.application.effects.clone();
         let mut spare = None;
-        let space = self.core.space_id();
         let store = self.core.into_store()?;
         let mut dispatcher = if let Some((mut dispatcher, bound)) = suspended.take() {
             spare = Some(dispatcher.resume_writer(store, bound)?);
@@ -4744,20 +4745,20 @@ impl Live {
         };
         // Publish one response at a time when a downstream writer rule
         // depends on this space. Pending responses remain in ingress order.
-        if replies.len() > 1
-            && self
-                .application
-                .directory
-                .upgrade()
-                .map(|d| d.catalog.rule_wakes(space, true))
-                .transpose()?
-                .is_some_and(|ids| !ids.is_empty())
-        {
+        if replies.len() > 1 && self.has_rules_downstream()? {
             replies.truncate(1);
             more = true;
         }
         self.application.pending |= more;
-        self.apply_responses(settings, &registry, publications, replies)
+        // Nothing follows a single response, so pages show it at once.
+        if replies.len() < 2 {
+            return self.apply_responses(settings, &registry, publications, replies);
+        }
+        let apply = |live: Self| {
+            let live = live.apply_responses(settings, &registry, publications, replies)?;
+            Ok((live, ()))
+        };
+        Ok(self.publish_together(settings, apply)?.0)
     }
 
     /// Brings the attached queue and directory image to the same durable cut.

@@ -69,7 +69,20 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
         Operator::Project { arguments, .. } => &arguments[..],
         _ => &[],
     });
-    let shared = reachable(plan, arguments.filter_map(QueryArgument::computation))?;
+    let mut shared = Vec::from_iter(arguments.filter_map(QueryArgument::computation));
+    let lists = shared_nodes(query).into_iter();
+    let lists = lists.map(|node| query.nodes.get(node.0 as usize).cloned());
+    let lists = QueryDef {
+        nodes: lists.collect::<Option<_>>()?,
+        ..query.clone()
+    };
+    shared.extend(lists.dependencies(plan).functions);
+    for node in &lists.nodes {
+        if let Operator::Scan { relation } = node.operator {
+            reads.referenced.insert(relation);
+        }
+    }
+    let shared = reachable(plan, shared)?;
     let mut everywhere = BTreeSet::new();
     for id in &shared {
         let function = plan.functions.get(id.0 as usize)?;
@@ -120,6 +133,23 @@ pub fn reads(plan: &ExecutablePlan, query: QueryId) -> Option<Reads> {
     reads.referenced.extend(referenced.into_inner());
     reads.relations.extend(markers(plan, functions)?);
     Some(reads)
+}
+
+/// The steps that give the lists which the callback of another step reads as a
+/// whole. They run before the rows of that step.
+pub(super) fn shared_nodes(query: &QueryDef) -> BTreeSet<NodeId> {
+    let mut found = BTreeSet::new();
+    // A step comes after its inputs.
+    for (at, node) in query.nodes.iter().enumerate().rev() {
+        if found.contains(&NodeId(at as u32)) {
+            node.operator.visit_inputs(|edge| {
+                found.insert(edge.node);
+            });
+        } else if let Operator::Project { sources, .. } = &node.operator {
+            found.extend(sources.iter().map(|edge| edge.node));
+        }
+    }
+    found
 }
 
 /// Whether the request of `rule` has the same key at every time.

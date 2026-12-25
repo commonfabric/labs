@@ -418,13 +418,8 @@ fn rows_can_share_a_value_computed_from_a_list() {
         ("s.tasks.map((u) => u.rank).join()", "1,2,3"),
     ] {
         let mut tasks = Tasks::new(&each(shared));
-        let (&rule, definition) = tasks.plan.rules.iter().next().unwrap();
-        let steps = RowSteps::new(&tasks.plan, rule);
-        let query = &tasks.plan.queries[&definition.query];
-        eprintln!("ZZ {shared} rows {}: {query:#?}", steps.is_some());
-        for f in query.dependencies(&tasks.plan).functions {
-            eprintln!("ZZ {f:?} {:#?}", tasks.plan.functions[f.0 as usize]);
-        }
+        let (&rule, _) = tasks.plan.rules.iter().next().unwrap();
+        assert!(RowSteps::new(&tasks.plan, rule).is_some(), "{shared}");
         tasks.insert(1, PUBLIC, "a", None);
         tasks.insert(2, private(), "b", None);
         tasks.insert(3, only_bob(), "c", None);
