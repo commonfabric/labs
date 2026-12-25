@@ -712,6 +712,7 @@ async fn measure_which_pages_open() {
             }
             let view = lock.views.active["entry#Page.[UI]"];
             let mut socket = socket::authenticate_url(url.clone(), 1).await;
+            eprintln!("MEASURED opens {name}");
             let reply = open_view(&mut socket, subscription(board.0, board.1, view)).await;
             let reply = match reply {
                 ServerMessage::First(_) => {

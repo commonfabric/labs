@@ -3,6 +3,7 @@
 //! at the branch position and released through the browser's sink checks.
 
 use super::*;
+use crate::exec_core::mounts::Traced as _;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
     exec_core::{demand::passes_collection, install},
@@ -1246,7 +1247,7 @@ impl Subscription {
         let mut windows = windows::Windows::new(installed, projection.policy.time);
         let browser = self.browser.is_some();
         let saved = if let Some(mount) = &self.browser {
-            let resumed = std::mem::take(&mut *mount.resumed.lock().ok()?);
+            let resumed = std::mem::take(&mut *mount.resumed.lock().tr().ok()?);
             let resumed = resumed_controls(
                 plan,
                 installed.hash,
@@ -1257,7 +1258,7 @@ impl Subscription {
             );
             for (field, value) in resumed {
                 // A sibling subscription can hold a newer value.
-                let mut mounted = mount.controls.lock().ok()?;
+                let mut mounted = mount.controls.lock().tr().ok()?;
                 mounted.controls.entry(field).or_insert(value);
             }
             apply_controls(
@@ -1266,21 +1267,24 @@ impl Subscription {
                 &projection.policy,
                 &mut projection.world,
                 &mut projection.labels,
-            )?
+            )
+            .tr()?
         } else {
             Default::default()
         };
         let mut request = request.clone();
-        let prepared = projection.prepare_search(
-            live,
-            peer,
-            &mut request,
-            installed,
-            verified,
-            !browser,
-            failure,
-            scan,
-        )?;
+        let prepared = projection
+            .prepare_search(
+                live,
+                peer,
+                &mut request,
+                installed,
+                verified,
+                !browser,
+                failure,
+                scan,
+            )
+            .tr()?;
         let request = &request;
         let policy = &projection.policy;
         let session = &projection.session;
@@ -1288,17 +1292,18 @@ impl Subscription {
         let labels = &mut projection.labels;
         let world = &mut projection.world;
         let project = if browser {
-            project_windows(installed, assets)?
+            project_windows(installed, assets).tr()?
         } else {
             plan.views[&request.view].template.is_some()
         };
         let mut image = if let Some(inputs) = projection.page.take() {
-            let installed = installed.checked()?;
+            let installed = installed.checked().tr()?;
             let identity = live.application.identity.clone();
             let token = self.window.token.clone();
             let labels = std::mem::take(labels);
             let (policy, session, request) = (policy.clone(), session.clone(), request.clone());
             live.projection_worker()
+                .tr()
                 .ok()?
                 .run(move |worlds| {
                     Ok(worlds.project_window(
@@ -1306,11 +1311,13 @@ impl Subscription {
                         browser, project,
                     ))
                 })
+                .tr()
                 .ok()??
                 .inspect_err(|&error| *failure = Some(error))
+                .tr()
                 .ok()?
         } else {
-            let (caller, display) = policy.session(session, 0, labels).ok()?;
+            let (caller, display) = policy.session(session, 0, labels).tr().ok()?;
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
             let mut eval = Evaluator::new(
@@ -1324,8 +1331,8 @@ impl Subscription {
             eval.prepared_search = prepared.as_ref();
             let assets_for_members;
             let members = if browser && inputs::member_input(plan).is_some() {
-                assets_for_members = windows.assets(live, installed.hash)?;
-                let mut views = super::cursor::mounted(plan, request.view, false)?.0;
+                assets_for_members = windows.assets(live, installed.hash).tr()?;
+                let mut views = super::cursor::mounted(plan, request.view, false).tr()?.0;
                 views.insert(request.view);
                 collection(
                     &projection.classes,
@@ -1342,7 +1349,8 @@ impl Subscription {
                         .map(|b| (b, &projection.contextual)),
                     projection.historical.as_deref_mut(),
                     dependencies,
-                )?
+                )
+                .tr()?
             } else if browser
                 && plan
                     .inputs
@@ -1352,7 +1360,7 @@ impl Subscription {
                 // A list over an array field reads through an input operator,
                 // even on a root without members. Resolve its rows in the
                 // viewer's snapshot so the membership label survives an empty list.
-                let (mut views, _) = super::cursor::mounted(plan, request.view, false)?;
+                let (mut views, _) = super::cursor::mounted(plan, request.view, false).tr()?;
                 views.insert(request.view);
                 let mut lists = views
                     .iter()
@@ -1365,7 +1373,7 @@ impl Subscription {
                     })
                     .peekable();
                 if lists.peek().is_some() {
-                    assets_for_members = windows.assets(live, installed.hash)?;
+                    assets_for_members = windows.assets(live, installed.hash).tr()?;
                     Some(Members::Configured(
                         crate::exec_core::Provider::arrays(
                             &eval,
@@ -1374,6 +1382,7 @@ impl Subscription {
                             labels,
                             lists,
                         )
+                        .tr()
                         .ok()?,
                     ))
                 } else {
@@ -1395,10 +1404,12 @@ impl Subscription {
             }
             let image = projection
                 .mounted
-                .image(live, request, &eval, &display, labels, project, None)?
+                .image(live, request, &eval, &display, labels, project, None)
+                .tr()?
                 .inspect_err(|&error| {
                     *failure = Some((error, error.visible(world, &display, labels)))
                 })
+                .tr()
                 .ok()?;
             windows.origins = projection.origins;
             windows.position = positions.space;
@@ -1412,10 +1423,11 @@ impl Subscription {
                     }
                     roster
                         .get_or_init(|| {
-                            let entries = projection.mount_members.as_ref()?.snapshot()?;
+                            let entries =
+                                projection.mount_members.as_ref().tr()?.snapshot().tr()?;
                             let mut mounted = policy.clone();
                             mounted.space_members = entries.into_iter().map(Into::into).collect();
-                            Some(mounted.session(session, 0, labels).ok()?.0)
+                            Some(mounted.session(session, 0, labels).tr().ok()?.0)
                         })
                         .as_ref()
                 };
@@ -1432,7 +1444,7 @@ impl Subscription {
                 );
                 dependencies.append(&mut windows.dependencies);
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
-                    return None;
+                    return None.tr();
                 }
                 collected?;
             }
@@ -1446,6 +1458,7 @@ impl Subscription {
                     .inspect_err(|&cause| {
                         *failure = Some((ReadFailure { cause, bound: None }, false))
                     })
+                    .tr()
                     .ok()?;
             }
             image
@@ -1468,17 +1481,13 @@ impl Subscription {
             // The reference read must not inherit cached destination decisions.
             live.release_links(peer, plan, &mut image, dependencies);
         } else {
-            self.destinations.borrow_mut().release(
-                live,
-                peer,
-                installed,
-                policy,
-                &mut image,
-                dependencies,
-            )?;
+            self.destinations
+                .borrow_mut()
+                .release(live, peer, installed, policy, &mut image, dependencies)
+                .tr()?;
         }
         if !browser && !subscription::admits_image(peer, &image) {
-            return None;
+            return None.tr();
         }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
@@ -1570,8 +1579,9 @@ impl Subscription {
         used.remove(&0);
         let classes = used
             .into_iter()
-            .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
-            .collect::<Option<Vec<_>>>()?;
+            .map(|id| Some((id, portable(projection.classes.class_shape(id).tr()?).tr()?)))
+            .collect::<Option<Vec<_>>>()
+            .tr()?;
         let mut expiry = projection.provider_expiry;
         expiry.include(windows.expiry);
         expiry.include(ProviderExpiry::shown(plan, request.view, policy.time));
