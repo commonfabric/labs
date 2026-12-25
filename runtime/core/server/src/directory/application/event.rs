@@ -3368,9 +3368,15 @@ impl Execution<'_> {
             if !client::tab_lists::knew_reads(plan, &run, &values) {
                 return Err(ReasonClass::Invalid);
             }
+            // The page keeps the rows of its lists itself. Only the fields that a
+            // tab has once take part in what the server shows.
+            let own = |key: &commonfabric_core_exec::RowKey| {
+                plan.relations[&key.relation].scope == Scope::PerSession
+                    && *key == client::session_key(policy.instance, key.relation, policy.partition)
+            };
             for entry in &run.changes {
                 if let Change::Set(key, field, value) = &entry.change
-                    && plan.relations[&key.relation].scope == Scope::PerSession
+                    && own(key)
                 {
                     let ty = &plan.relations[&key.relation].fields[field].ty;
                     ui.edits.borrow_mut().insert(
