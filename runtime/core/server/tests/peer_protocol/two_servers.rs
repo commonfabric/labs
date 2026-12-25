@@ -36,6 +36,8 @@ use commonfabric_core_store::events::PrincipalId;
 use futures_util::{FutureExt, StreamExt, stream::BoxStream};
 use std::{io, sync::Mutex};
 
+mod home_measurement;
+
 /// Paints a delivery for a page with the browser's core.
 fn paint(core: &mut Core, message: &ServerMessage) -> Vec<u8> {
     let reply = core.deliver(&message.encode().unwrap());
