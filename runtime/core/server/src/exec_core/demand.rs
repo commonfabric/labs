@@ -42,6 +42,10 @@ pub(super) struct Demand {
     /// The rows that the values of the tab named which its last events carried.
     /// The tab can copy a reference without an event (CLIENT-52).
     pub carried: BTreeMap<FieldUse, BTreeSet<[u8; 32]>>,
+    /// What the person could read when `removed` last held for the page.
+    pub rights: Option<Box<Rights>>,
+    /// The batch of the image that `removed` last looked at.
+    pub loaded: u64,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
     pub viewer_role: Option<Role>,
@@ -740,6 +744,8 @@ impl Demand {
             controls: Default::default(),
             chosen: Default::default(),
             carried: Default::default(),
+            rights: None,
+            loaded: 0,
             waiting: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
@@ -940,7 +946,7 @@ impl Demand {
             let source = root
                 .relation(key(plan, relation))
                 .ok_or("Missing support relation")?;
-            let row = source.slot(id).and_then(|slot| source.row(slot));
+            let row = source.slot(id).and_then(|slot| source.row_header(slot));
             if row.is_some_and(|row| {
                 reader.visible(plan, relation, &row) && knows(row.labels.existence)
             }) {
@@ -986,6 +992,16 @@ impl Demand {
         }
         Ok(removed)
     }
+}
+
+/// What decides, beside the row itself, whether a reader may know of a row. The
+/// time is not part of it: no reader gets a row whose label has a deadline.
+#[derive(PartialEq)]
+pub struct Rights {
+    /// With the time 0 and no removed rows.
+    pub policy: BrowserPolicy,
+    pub grants: (usize, usize),
+    pub roles: u64,
 }
 
 /// The rows that optional references in the values of a tab name.

@@ -1778,6 +1778,7 @@ impl BrowserBindings {
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
+        demand.loaded = self.loaded;
         let batch = read.sequencer.durable().batch;
         let resumed = crate::directory::application::resumed_controls(
             plan,
@@ -2254,9 +2255,23 @@ impl BrowserBindings {
                     });
                     // An event can bring a value of the tab and change no row.
                     let named = self.names_removed(peer.actor);
-                    let mut moved = moved || named && demand.chosen != demand.chosen(plan);
-                    // What the person may read can change without a change of a row.
-                    if named && !moved {
+                    let loaded = std::mem::replace(&mut demand.loaded, self.loaded) != self.loaded;
+                    let mut moved =
+                        moved || named && (loaded || demand.chosen != demand.chosen(plan));
+                    // What the person may read can change without a change of a
+                    // row. While it stays the same, so do the answers.
+                    let rights = (named && !demand.targets.is_empty()).then(|| demand::Rights {
+                        policy: client::BrowserPolicy {
+                            time: 0,
+                            ..policy.clone()
+                        },
+                        grants: labels.grant_revision(),
+                        roles: self.publication.role_revision,
+                    });
+                    let same = rights.as_ref() == demand.rights.as_deref()
+                        && !self.roots.has_read_grant(peer.actor);
+                    demand.rights = rights.map(Box::new);
+                    if named && !moved && !same {
                         let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
                         let gone: BTreeSet<_> = shown.removed.iter().map(Id::as_bytes).collect();
                         if !gone.is_empty() || !demand.chosen.is_empty() {
