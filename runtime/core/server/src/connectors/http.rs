@@ -452,7 +452,17 @@ impl Endpoint {
         let end = runs.position(|run| run.iter().all(|byte| *byte == b'\\'));
         let end = end.unwrap_or(pending.len());
         let first = end.saturating_sub(longest * LONGEST_ESCAPE);
-        let start = (first..end).find(|&at| self.starts_credential(&pending[at..end]));
+        // Any other byte stands for itself, and no credential begins with it.
+        let can_start = |byte: &u8| {
+            *byte == b'\\'
+                || self
+                    .secrets
+                    .iter()
+                    .any(|secret| secret.first() == Some(byte))
+        };
+        let start = (first..end)
+            .filter(|&at| can_start(&pending[at]))
+            .find(|&at| self.starts_credential(&pending[at..end]));
         pending.len() - start.unwrap_or(end)
     }
 

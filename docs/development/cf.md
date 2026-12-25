@@ -147,10 +147,10 @@ answers and refusals: pages and rules send their `GET` requests and model calls
 again, and the model calls cost money again. What a handler sent is not sent
 again.
 
-List under `models` only models that accept an answer schema
-(`response_format` with `json_schema`), because `generateObject` sends one and
-fails without it. A model writes at most 16,384 tokens for a call that states no
-`maxTokens`.
+If a pattern uses `generateObject`, list under `models` only models that accept
+an answer schema (`response_format` with `json_schema`). The call sends one and
+fails without it. `generateText` sends none. A model writes at most 16,384
+tokens for a call that states no `maxTokens`.
 
 `attempt_ms` limits how long the service may take to answer, counted from the
 moment the server sends the request. `request_ms` is counted from the event that
