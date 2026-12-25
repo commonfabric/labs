@@ -28,6 +28,10 @@ impl<'a> Checker<'a, '_> {
     /// Refuses a value for which a page would show nothing, and says what to
     /// write instead.
     pub(super) fn showable(&mut self, x: &'a Expression<'a>, value: &Ty) -> Result<()> {
+        // It stands for a list without rows.
+        if empty_list(x) {
+            return Ok(());
+        }
         let value = value.present();
         let mut inner = &value;
         let mut gap = None;
@@ -781,6 +785,11 @@ impl<'a> Checker<'a, '_> {
         c.children(&x.children)?;
         Ok(T::View)
     }
+}
+
+/// Whether `[]` is written here. As a child it shows nothing.
+pub(crate) fn empty_list(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
 }
 
 /// Says what to write instead of a child for which a page would show nothing.

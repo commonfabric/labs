@@ -3259,9 +3259,11 @@ fn a_page_shows_a_child_or_the_compiler_says_what_to_write() {
 import {{pattern,UI,type Default,type InstanceRef,type PatternState}} from '@commonfabric/pattern-language';
 type Notes = InstanceRef<{{ count: number }}>;
 type Tasks = InstanceRef<{{ open: number }}>;
+type One = InstanceRef<{{ kind: "one"; count: number }}>;
+type Two = InstanceRef<{{ kind: "two"; count: number }}>;
 type Row = {{ name: string; nick?: string; notes?: Notes; sure: Notes; words: Default<string[], []> }};
 type State = {{
-  notes: Notes; tasks: Tasks; maybe?: Notes; empty: Notes | null;
+  notes: Notes; tasks: Tasks; maybe?: Notes; empty: Notes | null; one: One; two: Two;
   rows: Default<Row[], []>; show: Default<boolean, false>; tags: Default<string[], []>;
   marks?: (string | number)[]; bytes: Uint8Array; title: Default<string, "">;
 }};
@@ -3278,6 +3280,7 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         ("s.show ? s.maybe : <b>closed</b>", 1, 1),
         ("s.show ? <b>closed</b> : s.empty", 1, 1),
         ("s.show ? s.notes : s.tasks", 2, 1),
+        ("s.show ? s.one : s.two", 2, 1),
         ("s.maybe ?? <b>none</b>", 1, 1),
         ("s.empty || <b>none</b>", 1, 1),
         ("s.rows.map((row) => row.notes)", 1, 0),
@@ -3302,6 +3305,13 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         ("s.title || <b>none</b>", 0, 1),
         ("s.rows.at(0)?.nick ?? <b>none</b>", 0, 1),
         ("s.maybe ?? \"none\"", 1, 1),
+        ("s.maybe ?? (s.show ? <b>none</b> : null)", 1, 2),
+        ("s.tags.length || \"none\"", 0, 1),
+        ("s.title || s.tags.length", 0, 1),
+        ("s.rows.at(0)?.nick ?? s.tags.length", 0, 1),
+        ("s.show && s.title && <b>open</b>", 0, 1),
+        ("(s.show && s.tags) && s.notes && <b>open</b>", 0, 1),
+        ("(s.title || s.tags.length) && <b>open</b>", 0, 1),
         ("s.show ? (s.title ? s.title : <b>none</b>) : null", 0, 2),
         (
             "s.show ? s.rows.map((row) => <li>{row.name}</li>) : null",
@@ -3313,7 +3323,26 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
             1,
             1,
         ),
+        ("s.show ? s.rows.map((row) => row.notes) : []", 1, 1),
+        (
+            "s.show ? [] : s.rows.map((row) => <li>{row.name}</li>)",
+            0,
+            1,
+        ),
         ("s.show && s.rows.map((row) => row.sure)", 1, 1),
+        // Each row shows what the callback returns.
+        ("s.rows.map((row) => row.nick ?? <b>none</b>)", 0, 1),
+        ("s.rows.map((row) => s.show && row.name)", 0, 1),
+        (
+            "s.rows.map((row) => s.show ? <b>open</b> : undefined)",
+            0,
+            1,
+        ),
+        (
+            "s.rows.map((row) => { const name = row.name; return s.show ? <b>open</b> : name; })",
+            0,
+            1,
+        ),
         ("s.rows.map((row) => row.notes ?? <b>none</b>)", 1, 1),
         ("s.rows.map((row) => s.show && row.sure)", 1, 1),
         ("s.show && s.maybe ? s.maybe : <b>none</b>", 1, 1),
@@ -3367,6 +3396,14 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         (
             "(s.show && s.maybe) || <b>none</b>",
             "Put the whole condition before `?`",
+        ),
+        (
+            "s.title || s.tags.length || <b>none</b>",
+            "Put the whole condition before `?`",
+        ),
+        (
+            "<svg>{s.title || <circle r=\"1\" />}</svg>",
+            "A drawing holds only the shapes",
         ),
         ("s.bytes", "Write a text, a number or an element"),
     ] {

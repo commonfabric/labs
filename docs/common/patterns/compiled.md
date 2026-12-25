@@ -477,10 +477,15 @@ only an absent value. `||` replaces `null` too.
 The two sides of a condition in braces can show different kinds of values. One
 can be an element and the other an instance, a text or a `map`, as in
 `{state.open ? state.card : <p>Closed</p>}`. `{state.open && state.title}` shows
-nothing while `state.open` is false.
+nothing while `state.open` is false. The same holds for what a `map` in braces
+returns for each entry.
 
-A list of texts or numbers in braces shows them one after the other, with
-nothing between them. A row, a record, a `Map` or a `Set` cannot stand in
+Two results differ from React. A boolean shows as `true` or `false`, so write
+`{state.open ? "yes" : "no"}`. `{state.count && state.title}` shows nothing for
+a count of 0, where React shows the 0.
+
+A list of texts, numbers or booleans in braces shows them one after the other,
+with nothing between them. A row, a record, a `Map` or a `Set` cannot stand in
 braces, nor can a list of instances that is no `map`. Write the field to show,
 or a `map` that says what to show of each entry.
 

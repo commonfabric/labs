@@ -34,6 +34,11 @@ export default pattern((s: PatternState<State>) => ({
         {s.note ?? <i>no note</i>}
         {s.open ? s.rows.map((row) => <u>{row.name}</u>) : null}
       </h6>
+      <p>
+        {s.open && s.title && <b>{s.title.length}</b>}
+        {s.tags.length || "no tags"}
+        {s.rows.map((row) => row.name === "Ben" ? <b>Ben!</b> : row.name)}
+      </p>
     </main>
   ),
 }));

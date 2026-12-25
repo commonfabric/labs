@@ -999,6 +999,12 @@ struct Checker<'a, 'b> {
     /// The expression that stands as a child of an element, just before it is
     /// checked. A page can show another kind of value in each arm of it.
     place: Option<Span>,
+    /// What the callback of each `map` that stands as a child returns. Each row
+    /// shows it as a child too.
+    placed_results: Set<(String, u32, u32)>,
+    /// The left side of a logical expression that stands as a child, just before
+    /// it is checked, and the operator.
+    left_side: Option<(Span, &'a str)>,
     /// The spread arguments of calls, by the position of the list.
     spreads: Set<(String, u32)>,
     /// The reads of the first row of a group that always has one, by position.
@@ -1048,6 +1054,8 @@ pub(crate) fn check<'a>(
         session_bindings: Set::new(),
         session_guard: false,
         place: None,
+        placed_results: Set::new(),
+        left_side: None,
         spreads: Set::new(),
         first_rows: Set::new(),
         depth: 0,
@@ -1476,6 +1484,25 @@ impl<'a> Checker<'a, '_> {
         Ok(!(text(&a) && text(&b)) && !self.assignable(&a, &b)? && !self.assignable(&b, &a)?)
     }
 
+    /// The type of `a ?? b` and of `a || b`, whose sides are `sides`. A page
+    /// shows each side in a place of its own if the two are never the same kind
+    /// of value.
+    fn fallback(
+        &mut self,
+        child: bool,
+        sides: [(&'a Expression<'a>, Ty); 2],
+        s: Span,
+    ) -> Result<Ty> {
+        let [(_, a), (_, b)] = &sides;
+        if child && !matches!(b, T::Null | T::Undefined) && self.differ(a, b)? {
+            for (side, ty) in &sides {
+                self.showable(*side, ty)?;
+            }
+            return Ok(T::View);
+        }
+        self.choice(child, sides, None, s)
+    }
+
     /// The type of an expression that gives one of two values. They need no
     /// common type if a page shows one of them in the place of the other.
     fn choice(
@@ -1485,6 +1512,16 @@ impl<'a> Checker<'a, '_> {
         declared: Option<&Ty>,
         s: Span,
     ) -> Result<Ty> {
+        // Instances with different interfaces stand in different places, also
+        // where a text field would tell their records apart.
+        if child
+            && declared.is_none()
+            && a.shows_instance()
+            && b.shows_instance()
+            && self.differ(&a, &b)?
+        {
+            return Ok(T::View);
+        }
         if !(child && (a.placed_list() || b.placed_list())) {
             match (self.join(a.clone(), b.clone(), s), declared) {
                 // Two records can differ in a field that the declared type

@@ -768,15 +768,19 @@ ends.
   the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. The two sides of a conditional child, and of `??` and
-  `||` in a child, can be of different kinds, such as an element and a text. The
-  child shows the side that is chosen, and `&&` shows its right side or nothing.
-  For `null` a child shows nothing and binds no event handlers. A child whose
-  value is `null` or absent shows no text. A list of texts, numbers, or booleans
-  shows them one after the other. Any other value that is no view and no text,
-  such as a row, a record, a `Map`, or bytes, is refused as a child, because a
-  page would show nothing for it. No field, input,
-  event, or output has a view type, and `[UI]` is a key of an object
+  a child of an element. The two sides of a conditional child, and of `??`,
+  `||` and `&&` in a child, can be of different kinds, such as an element and
+  a text. The child shows the side that is chosen. If the sides of `&&` are of
+  different kinds, the child shows the right side or nothing, so it shows
+  nothing for a count of 0 before a text. Sides of one kind give one value, as
+  in JavaScript, so `count && total` can show 0. What the callback of a `map`
+  in a child returns for a row follows these rules too. For `null` a child
+  shows nothing and binds no event handlers. A child whose value is `null` or
+  absent shows no text, and a boolean shows as `true` or `false`. A list of
+  texts, numbers, or booleans shows them one after the other. Any other value
+  that is no view and no text, such as a row, a record, a `Map`, or bytes, is
+  refused as a child, because a page would show nothing for it. No field,
+  input, event, or output has a view type, and `[UI]` is a key of an object
   literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.

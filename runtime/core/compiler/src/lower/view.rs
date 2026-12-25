@@ -1213,11 +1213,14 @@ impl<'a> Lower<'a, '_> {
             };
             let place = child.get_inner_expression().span();
             let ty = this.graph.checked(&inner.file, place)?.clone();
-            if matches!(ty, Ty::Null | Ty::Undefined) {
+            if matches!(ty, Ty::Null | Ty::Undefined) || crate::types::jsx::empty_list(child) {
                 this.template_root(inner, arm, None)
             } else if std::ptr::eq(child, test) {
                 // It starts where the whole expression starts, which names the
-                // region.
+                // region. It is no element, so a drawing cannot hold it.
+                if this.drawing {
+                    return Err(this.only_shapes(inner, place));
+                }
                 this.shown_value(inner, arm, child, &ty)
             } else {
                 this.shown(inner, arm, child)
