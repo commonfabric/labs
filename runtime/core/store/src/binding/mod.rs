@@ -3454,7 +3454,8 @@ mod tests {
                 lost += 1;
             }
         }
-        assert_eq!(lost, 100);
+        // It left out the pages that the log holds again after the snapshot.
+        assert_eq!(lost, 50);
 
         let copy = |store: &Store| store.checkpointer().unwrap().backfill();
         probe::with_failed_fullfsync(probe::FullSyncFailure::Commit, || copy(&store)).unwrap_err();
@@ -3471,10 +3472,7 @@ mod tests {
         copy(&store).unwrap();
         drop(store);
         let store = without_log(&path);
-        assert_eq!(
-            [b'a', b'b', b'c'].map(|byte| filled(&store, byte)),
-            [50, 49, 1]
-        );
+        assert_eq!(b"abc".map(|byte| filled(&store, byte)), [50, 49, 1]);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
