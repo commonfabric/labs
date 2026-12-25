@@ -2,6 +2,7 @@
 //! bindings as a top-level subscription. Mount identity includes the parent
 //! slot, so repeated occurrences of one instance keep separate DOM nodes.
 
+use crate::Traced as _;
 use std::cell::OnceCell;
 
 use super::*;
@@ -190,7 +191,7 @@ pub fn owners(
     image: &views::Image,
     labels: &mut LabelDictionary,
 ) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
-    let delivered = views::restore(eval.plan(), image, labels)?;
+    let delivered = views::restore(eval.plan(), image, labels).tr()?;
     let sub = Subscription {
         plan: request.plan,
         instance: request.instance.clone(),
@@ -209,7 +210,8 @@ pub fn owners(
         delivered: Some((&delivered, &sub.parameters)),
         ..*eval
     };
-    let scene = crate::subs::compose(&evaluator, &sub, labels, &mut Default::default(), BUDGET)?;
+    let scene =
+        crate::subs::compose(&evaluator, &sub, labels, &mut Default::default(), BUDGET).tr()?;
     scene_owners(eval.plan(), scene)
 }
 
@@ -344,7 +346,7 @@ fn hidden_region(
 }
 
 /// Shown where a member cannot be drawn.
-const UNAVAILABLE: &str = "This item is not available.";
+pub(crate) const UNAVAILABLE: &str = "This item is not available.";
 
 #[derive(Clone)]
 struct Entry {
@@ -772,12 +774,14 @@ impl Windows {
                 .get(&place.template)
                 .ok_or(Refusal::Missing)?;
             let slots = sites(&definition.root);
-            let Some(TemplateNode::MemberView { member: hole, .. }) =
-                slots.get(place.slot as usize)
-            else {
-                return Err(Refusal::InvalidInput);
+            // A part has no reference that a pending gesture can clear.
+            let reference = match slots.get(place.slot as usize) {
+                Some(TemplateNode::MemberView { member: hole, .. }) => {
+                    Some(definition.holes[hole].field)
+                }
+                Some(_) => None,
+                None => return Err(Refusal::InvalidInput),
             };
-            let field = definition.holes[hole].field;
             let owner = self.addresses.iter().find(|(p, addr)| {
                 let node = if parent == 0 {
                     nodes.get(addr).copied()
@@ -790,10 +794,11 @@ impl Windows {
                     && node.is_some_and(|node| {
                         node.template == place.template
                             && node.row.as_ref().is_some_and(|row| {
-                                // A pending gesture can have cleared the reference.
                                 row.id == place.row
-                                    && row.fields().is_ok_and(|fields| {
-                                        fields.get(&field.0).and_then(member).is_some()
+                                    && reference.is_none_or(|field| {
+                                        row.fields().is_ok_and(|fields| {
+                                            fields.get(&field.0).and_then(member).is_some()
+                                        })
                                     })
                             })
                     })

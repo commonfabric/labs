@@ -631,6 +631,40 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
     }
 }
 
+const BOARD: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type InstanceRef,type PerSession} from "@commonfabric/pattern-language";
+type Shown = {title:string};
+type State = {notes:Default<{note:InstanceRef<Shown>}[],[]>};
+const Form = pattern((s:PatternState<{own:PerSession<Default<string,"Kept">>}>)=>({[UI]:<i>{s.own}</i>}));
+const add = handler<{note:InstanceRef<Shown>},State>(({note},s)=>{s.notes.push({note});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]:<main><Form/>{s.notes.map(({note})=><section>{note}</section>)}</main>
+}));
+"#;
+
+const NOTE: &str = r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Note = pattern((s:PatternState<{text:Default<string,"Ada">}>)=>({title:s.text,[UI]:<p>{s.text}</p>}));
+"#;
+
+/// The directory draws the page of an instance that is not the root of its space.
+#[tokio::test]
+async fn a_part_keeps_a_field_beside_the_instances_that_the_page_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NOTE, 1).await;
+    let note = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, BOARD, 3).await;
+    let board = instance(&mut owner, space, &lock, 4, &[]).await;
+    let (_, first) = Tab::open(&server, "without a note", board, &lock).await;
+    assert_eq!(shown(&first), ["Kept"]);
+    let note = vec![("note", Argument::Handle(note.1))];
+    call(&mut owner, board, "add", 90, note).await;
+    let (_, first) = Tab::open(&server, "with a note", board, &lock).await;
+    assert_eq!(shown(&first), ["Ada", "Kept"]);
+}
+
 /// The server composes the pages with an editor, and gives each instance that
 /// they show labels of its own.
 #[tokio::test]
@@ -698,4 +732,73 @@ export default Page;"
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// TEMPORARY: which of these pages the server opens.
+#[tokio::test]
+async fn measure_which_pages_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NOTE, 1).await;
+    let note = instance(&mut owner, space, &lock, 2, &[]).await;
+    let list = "{s.notes.map(({note})=><section>{note}</section>)}";
+    let form = r#"const Form = pattern((s:PatternState<{own:PerSession<Default<string,"Kept">>}>)=>({[UI]:<i>{s.own}</i>}));"#;
+    let plain = r#"const Form = pattern((s:PatternState<{own:Default<string,"Kept">}>)=>({[UI]:<i>{s.own}</i>}));"#;
+    let own = r#"const Form = pattern((s:PatternState<{own:PerUser<Default<string,"Kept">>}>)=>({[UI]:<i>{s.own}</i>}));"#;
+    let titles = "{s.notes.map(({note})=><section>{note.title}</section>)}";
+    let count = "<b>{s.notes.length}</b>";
+    let cases = [
+        ("form and list", form, format!("<Form/>{list}")),
+        ("list and form", form, format!("{list}<Form/>")),
+        ("list", "", list.to_owned()),
+        ("form", form, "<Form/>".to_owned()),
+        ("plain part and list", plain, format!("<Form/>{list}")),
+        ("personal part and list", own, format!("<Form/>{list}")),
+        ("form and titles", form, format!("<Form/>{titles}")),
+        ("form and count", form, format!("<Form/>{count}")),
+    ];
+    let mut boards = vec![];
+    for (n, (name, part, body)) in cases.into_iter().enumerate() {
+        let n = 2 * n as u8 + 3;
+        let source = BOARD.replace("type PerSession}", "type PerSession,type PerUser}");
+        let (head, tail) = source.split_once("const Form").unwrap();
+        let (_, tail) = tail.split_once('\n').unwrap();
+        let source = format!("{head}{part}\n{tail}").replace(&format!("<Form/>{list}"), &body);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        boards.push((
+            name,
+            instance(&mut owner, space, &lock, n + 1, &[]).await,
+            lock,
+        ));
+    }
+    let url = format!("ws://{}/ws", server.addr);
+    for filled in [false, true] {
+        for (n, (name, board, lock)) in boards.iter().enumerate() {
+            if filled {
+                let note = vec![("note", Argument::Handle(note.1))];
+                call(&mut owner, *board, "add", 90 + n as u8, note).await;
+            }
+            let view = lock.views.active["entry#Page.[UI]"];
+            let mut socket = socket::authenticate_url(url.clone(), 1).await;
+            eprintln!("MEASURED opens {name}");
+            let reply = open_view(&mut socket, subscription(board.0, board.1, view)).await;
+            let reply = match reply {
+                ServerMessage::First(_) => {
+                    let mut browser = commonfabric_core_abi::Core::default();
+                    let answer = browser.deliver(&reply.encode().unwrap());
+                    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+                    let render = browser.tick(&clock);
+                    format!(
+                        "{:?} paints {:?}",
+                        &answer[..6.min(answer.len())],
+                        shown(&render)
+                    )
+                }
+                other => format!("{other:?}"),
+            };
+            eprintln!("MEASURED {name}, with a note {filled}: {reply}");
+        }
+    }
+    panic!("MEASURED all");
 }

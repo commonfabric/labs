@@ -1,5 +1,6 @@
 //! Recomputing query graph, with per-read work accounting.
 
+use crate::Traced as _;
 use crate::try_map;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
@@ -3489,15 +3490,17 @@ impl Evaluator<'_> {
         if self.delivered.is_none() {
             return Ok(None);
         }
-        let slot = crate::client::views::window_id(self.plan(), window)?;
-        let Some(output) = self.delivered_slot(query, slot, caller)? else {
+        let slot = crate::client::views::window_id(self.plan(), window).tr()?;
+        let Some(output) = self.delivered_slot(query, slot, caller).tr()? else {
             return Ok(None);
         };
-        let params = self.window_parameters(query, window, caller, labels, true)?;
+        let params = self
+            .window_parameters(query, window, caller, labels, true)
+            .tr()?;
         let mut read = self.window_read(output, labels, fuel, counters);
-        let (_, count) = read.window_bounds(window, &params, None)?;
+        let (_, count) = read.window_bounds(window, &params, None).tr()?;
         if output.rows.len() > count {
-            return Err(Refusal::Refused);
+            return Err(Refusal::Refused).tr();
         }
         Ok(Some(output))
     }
@@ -3534,12 +3537,14 @@ impl Evaluator<'_> {
         fuel: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        let params = self.window_parameters(query, window, caller, labels, false)?;
+        let params = self
+            .window_parameters(query, window, caller, labels, false)
+            .tr()?;
         let mut read = self.window_read(output, labels, fuel, counters);
-        let mut rows = read.window(&output.rows, window, &params, None)?;
+        let mut rows = read.window(&output.rows, window, &params, None).tr()?;
         // Which rows are inside the window depends on all of them.
         for row in &mut rows {
-            row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;
+            row.record.label = cfc::join(read.labels, &read.observation, &row.record.label).tr()?;
         }
         Ok(QueryOutput {
             rows,
