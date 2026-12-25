@@ -216,6 +216,9 @@ async function page(
   const errors: unknown[] = [];
   const made = new Map<string, number>();
   const frames = new Set<() => void>();
+
+  /** What the page does 150 ms after a press, as long as it waits. */
+  const signs = new Set<() => void>();
   let listener: RowTransportListener | undefined;
   let request = 0;
   let now = 1000;
@@ -397,6 +400,10 @@ async function page(
         return () => frames.delete(run);
       },
       delay(run, ms) {
+        if (ms === 150) {
+          signs.add(run);
+          return () => signs.delete(run);
+        }
         // Nothing that these tests expect waits for a real delay.
         const timer = ms ? undefined : setTimeout(run);
         return () => clearTimeout(timer);
@@ -519,6 +526,13 @@ async function page(
       await settled();
     },
     later: () => now += 1000,
+
+    /** Whether a button has the sign of a press that waits, 150 ms later. */
+    marked(index = 0) {
+      for (const run of signs) if (signs.delete(run)) run();
+      return root.elements("button")[index].getAttribute("aria-busy") ===
+        "true";
+    },
 
     /** Types into the field. One that reports `input` does so at once. */
     type(value: string) {
@@ -654,6 +668,36 @@ describe("a press on a reviewed control", () => {
     expect(f.refusals).toEqual([]);
   });
 
+  it("shows the newer value after a refusal when the person restored the text", async () => {
+    await using f = await page([0], "change");
+    f.deliver({ 0: "mine" });
+    f.type("mine!");
+    f.type("mine");
+    f.deliver({ 0: "theirs" });
+    await f.press();
+    expect(f.sent).toEqual([]);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("theirs");
+    await f.press();
+    f.expectSigned(f.sent[0], { 0: "theirs" });
+  });
+
+  it("waits for the answer to a text that the person restored", async () => {
+    await using f = await page([0], "change");
+    f.predictions.push([setHole(1, 0, "Hello")]);
+    f.type("Hello");
+    f.leave();
+    await f.settled();
+    f.type("Hello!");
+    f.type("Hello");
+    await f.press();
+    expect(f.sent).toHaveLength(1);
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    expect(f.sent).toHaveLength(2);
+    f.expectSigned(f.sent[1], { 0: "Hello" });
+    expect(f.refusals).toEqual([]);
+  });
+
   it("waits for the answer to typed text, with the later letters", async () => {
     await using f = await page();
     f.type("Hello");
@@ -685,6 +729,51 @@ describe("a press on a reviewed control", () => {
     f.expectSigned(f.sent[1], { 0: "Hello" });
     expect(f.sent[2].evidence).toBeUndefined();
     expect(f.refusals).toEqual([]);
+  });
+
+  for (const inWorker of [false, true]) {
+    const where = inWorker ? " with a core in a worker" : "";
+    it(`marks the button until the answer${where}`, async () => {
+      await using f = await page([0], "input", { inWorker });
+      f.type("Hello");
+      await f.press();
+      expect(f.sent).toHaveLength(1);
+      expect(f.marked()).toBe(true);
+      f.deliver({ 0: "Hello" }, [committed(1)]);
+      await f.settled();
+      await f.settled();
+      expect(f.sent).toHaveLength(2);
+      expect(f.marked()).toBe(true);
+      f.deliver({}, [committed(2)]);
+      await f.settled();
+      expect(f.marked()).toBe(false);
+    });
+
+    it(`ends the sign of a press that it refuses${where}`, async () => {
+      await using f = await page([0], "input", { inWorker });
+      f.type("Hello");
+      await f.press();
+      expect(f.marked()).toBe(true);
+      // The page has to paint this before it can refuse the press.
+      f.deliver({ 1: "$20" }, [], { painted: false });
+      f.connected(false);
+      await f.settled();
+      await f.settled();
+      expect(f.refusals).toHaveLength(1);
+      expect(f.marked()).toBe(false);
+    });
+  }
+
+  it("marks the button of a gesture that waits behind another", async () => {
+    await using f = await page([0], "input", { withList: true });
+    f.addRow("Bread");
+    f.unrelated();
+    f.deliver({}, [committed(1)]);
+    f.type("Hello");
+    await f.press();
+    await f.press(undefined, 1);
+    expect(f.sent).toHaveLength(2);
+    expect([f.marked(0), f.marked(1)]).toEqual([true, true]);
   });
 
   it("shows nothing that a waiting press would do", async () => {

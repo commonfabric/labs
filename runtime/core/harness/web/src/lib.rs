@@ -8,8 +8,8 @@ use commonfabric_core_fetch::{self as web, Internet, Network};
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, Content, DescribedTool, Destination, Digest, Disposition, EffectClass,
-    Health, IngestSource, ModelView, ProviderEntry, ProviderSource, RunsIn, Span, StatedOrigin,
-    Timestamp, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
+    Health, IngestSource, ModelView, ProviderEntry, ProviderSource, RunsIn, SourceRead, Span,
+    StatedOrigin, Timestamp, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -111,13 +111,15 @@ async fn fetch(network: &dyn Network, url: String, max: usize) -> Result<ToolOut
     if text.contains('\0') {
         return Err(Error::Type);
     }
+    let digest = Digest::of(text.as_bytes());
+    let page = SourceRead::page(final_url.clone(), digest.clone());
     let origin = StatedOrigin {
         origin: IngestSource::UrlFetch { url, final_url },
         authenticated: None,
         received_at: OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .map_err(|_| Error::Network)?,
-        value_digest: Digest::of(text.as_bytes()),
+        value_digest: digest,
     };
     let mut outcome = ToolOutcome::of(if (200..300).contains(&status) {
         Disposition::Ok
@@ -127,6 +129,7 @@ async fn fetch(network: &dyn Network, url: String, max: usize) -> Result<ToolOut
             correctable: (400..500).contains(&status),
         }
     });
+    outcome.sources = vec![page];
     outcome.origin = Some(origin);
     outcome.raw = Some(Content::Inline(
         json!({"status":status,"media":media,"text":text}),
