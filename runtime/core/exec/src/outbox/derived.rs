@@ -276,11 +276,14 @@ pub struct DerivedRequests {
 }
 
 // A browser presents both user facts for its subject. Other conditions,
-// such as expiry, can restrict access without naming another reader. A clause that
-// a space satisfies names no single reader.
+// such as expiry, can restrict access without naming another reader. A clause with
+// a space or an unknown atom may admit others.
 fn sole_reader(label: &Label) -> Option<&str> {
     let mut audiences = label.confidentiality.iter().filter_map(|clause| {
-        if clause.iter().any(|atom| matches!(atom, Atom::Space(_))) {
+        if clause
+            .iter()
+            .any(|atom| matches!(atom, Atom::Space(_) | Atom::Unknown { .. }))
+        {
             return None;
         }
         let users: BTreeSet<_> = clause
