@@ -978,7 +978,7 @@ impl Preview {
         let mut needs_address = false;
         views::release_links(
             plan,
-            views::LinkAudience::new(live.core.store().members()),
+            &crate::auth::did(&peer.session.principal.0),
             &mut image,
             |_| {
                 needs_address = true;
