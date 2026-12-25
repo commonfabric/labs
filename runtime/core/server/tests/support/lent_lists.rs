@@ -73,11 +73,7 @@ struct Desk {
 impl Desk {
     /// Installs a page whose list has this type.
     async fn open(lines: &str) -> Self {
-        let mut source = SOURCE.replace("LINES", lines);
-        if lines.contains("PerUser") {
-            // LANG-136. A rule cannot read a personal list.
-            source = source.replace(RULE, "").replace("ran.error ?? ", "");
-        }
+        let source = SOURCE.replace("LINES", lines);
         Self::install(&source).await
     }
 
@@ -338,6 +334,12 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
             for (person, taken) in [(1, true), (2, false)] {
                 let n = desk.next();
                 let mut caller = desk.server.connect(person).await;
+                // An event can name only an instance that its sender has looked up.
+                let Value::Text(address) = address(&desk.server, page) else {
+                    unreachable!()
+                };
+                let found = lookup_address(&mut caller, address.as_str().into()).await;
+                assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
                 let passed = vec![
                     ("text", Argument::Text("Bread".into())),
                     ("page", Argument::Handle(page.1)),
@@ -357,16 +359,16 @@ async fn a_card_writes_an_owners_list_for_the_owner_of_the_page_only() {
     }
 }
 
-/// A page whose list, or a field of it, only its team may read. A card gets its team
-/// from the page, or another one.
+/// A page with a list whose texts only its team may read. A card gets its team from the
+/// page, or another one.
 const TEAM: &str = r#"
 import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type JSX,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
 interface Line {text:FIELD}
-type Lines = {team:Principal[];lines:LIST};
+type Lines = {team:Principal[];lines:Line[]};
 interface Shown {[UI]:JSX.Element}
 const add = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});
 const Card = pattern((s:PatternState<Lines>)=>({add:add(s), texts:s.lines.map(l=>({text:l.text})), [UI]:<ul>{s.lines.map(l=><li>{l.text}</li>)}</ul>}));
-type State = {team:Principal[];others:Principal[];lines:LIST;cards:Default<{card:InstanceRef<Shown>}[],[]>};
+type State = {team:Principal[];others:Principal[];lines:Line[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
 const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
 const make = handler<void,State>((_,s)=>{
     const card:InstanceRef<Shown> = Card({team:s.team,lines:s.lines});
@@ -382,32 +384,27 @@ export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),m
 /// LABEL-46. The page says who may read its list. Another team of the card adds nobody.
 #[tokio::test]
 async fn a_card_shows_the_list_to_the_team_of_its_page_only() {
-    let secret = |of: &str| format!(r#"Confidential<{of},readonly [UserRole<"team">]>"#);
+    let field = r#"Confidential<string,readonly [UserRole<"team">]>"#;
     let team = |people: &[u8]| {
         let people = people.iter();
         let name = |&person: &u8| Some(Value::text(&did(&id(person)).as_str().into()));
         Value::Array(people.map(name).collect())
     };
-    for (field, list) in [
-        (secret("string"), "Line[]".to_owned()),
-        ("string".to_owned(), secret("Line[]")),
-    ] {
-        let source = TEAM.replace("FIELD", &field).replace("LIST", &list);
-        let teams = [("team", team(&[1, 2])), ("others", team(&[1, 3]))];
-        let mut desk = Desk::with(&source, &teams).await;
-        let page = desk.page;
-        let card = desk.make(page, "make").await;
-        assert_eq!(desk.press(1, card, "add", "Milk").await, None);
-        for target in [page, card] {
-            for (person, reads) in [(1, 1), (2, 1), (3, 0)] {
-                let shown = desk.shown(person, target, "Milk").await;
-                assert_eq!(shown, reads, "{list} for {person}");
-            }
+    let source = TEAM.replace("FIELD", field);
+    let teams = [("team", team(&[1, 2])), ("others", team(&[1, 3]))];
+    let mut desk = Desk::with(&source, &teams).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    assert_eq!(desk.press(1, card, "add", "Milk").await, None);
+    for target in [page, card] {
+        for (person, reads) in [(1, 1), (2, 1), (3, 0)] {
+            let shown = desk.shown(person, target, "Milk").await;
+            assert_eq!(shown, reads, "{target:?} for {person}");
         }
-        let other = desk.make(page, "mix").await;
-        assert_eq!(desk.shown(3, other, "Milk").await, 0);
-        assert_eq!(desk.shown(2, page, "Milk").await, 1);
     }
+    let other = desk.make(page, "mix").await;
+    assert_eq!(desk.shown(3, other, "Milk").await, 0);
+    assert_eq!(desk.shown(2, page, "Milk").await, 1);
 }
 
 /// VIEW-90. A rule inside the list belongs to the page. What it keeps for a row goes
@@ -426,6 +423,9 @@ async fn a_row_that_a_card_removes_takes_the_record_of_its_rule_along() {
     let mut desk = Desk::install(&source).await;
     let page = desk.page;
     let card = desk.make(page, "make").await;
+    // The first count of the rule makes the row that keeps the page's other values.
+    desk.add(card, "Bread").await;
+    assert_eq!(desk.press(1, card, "remove", "Bread").await, None);
     let empty = desk.stored();
     desk.add(card, "Milk").await;
     let view = desk.lock.views.active["entry#Page.counted"];
@@ -437,21 +437,6 @@ async fn a_row_that_a_card_removes_takes_the_record_of_its_rule_along() {
     );
     assert_eq!(desk.press(1, card, "remove", "Milk").await, None);
     assert_eq!(desk.stored(), empty);
-}
-
-/// A personal list stays personal in a card.
-#[tokio::test]
-async fn a_card_writes_a_personal_list_for_the_person_who_presses() {
-    let mut desk = Desk::open("PerUser<Line[]>").await;
-    let page = desk.page;
-    let card = desk.make(page, "make").await;
-    for (person, text) in [(1, "Milk"), (2, "Bread")] {
-        assert_eq!(desk.press(person, card, "add", text).await, None);
-    }
-    for target in [page, card] {
-        assert_eq!(desk.read(1, target, ["Milk", "Bread"]).await, [1, 0]);
-        assert_eq!(desk.read(2, target, ["Milk", "Bread"]).await, [0, 1]);
-    }
 }
 
 /// A page with two lists that differ only in the name of their rows' type. The card

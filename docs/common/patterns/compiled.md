@@ -303,9 +303,12 @@ The server refuses these changes from the new instance with `policy`:
 - The change sets a `PerSession` field of a row. This is not supported yet
   either.
 
-If the collection is `Confidential` for a role, such as
-`UserRole<"team">`, give both instances the same people for that role. The new
-instance does not open otherwise.
+A handler cannot create an instance with a collection that is `PerUser`, or that
+is `Confidential` as a whole. The server refuses it with `policy`, because it
+cannot store yet that only some people may know of the new instance. Use
+`Confidential` for the fields of a row instead. If such a field names a role, as
+`UserRole<"team">` does, give both instances the same people for that role. The
+new instance does not open otherwise.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same

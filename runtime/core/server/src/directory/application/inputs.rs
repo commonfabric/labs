@@ -1176,7 +1176,7 @@ pub(crate) fn collection_owner(
     let Some(input) = collection_input(plan, relation, bindings) else {
         return Ok(None);
     };
-    if plan.relations[&relation].scope == Scope::PerSession {
+    if plan.relations[&relation].scope != Scope::PerSpace {
         return Err(Format("Unavailable collection"));
     }
     let mut binding = bindings.remove(&input);
