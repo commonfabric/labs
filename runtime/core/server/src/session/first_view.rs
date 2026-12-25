@@ -16,7 +16,7 @@ enum Awaiting {
 }
 
 /// The view that an opening session asks for.
-pub(super) struct First {
+pub(crate) struct First {
     /// Resolves its address.
     request: Bytes,
 
