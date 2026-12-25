@@ -1847,7 +1847,7 @@ async fn a_program_reads_an_instance_that_the_main_page_offers() {
         assert!(carries(&read, "no card"), "{name}: {read:?}");
     }
 
-    let card = pattern(&mut owner, space, CARD, 15).await;
+    let card = save_as(&mut owner, space, CARD, 15, false).await;
     let card = instance(&mut owner, space, &card, 16, &[("title", text("A card"))]).await;
     let card = vec![("card", Argument::Handle(card.1))];
     super::part_lookups::call(&mut owner, root, "add", 17, card).await;
@@ -1875,10 +1875,12 @@ const tell = (text:string|undefined)=>text===undefined ? "absent" : text==="" ? 
 const note = handler<{},State>((_,s)=>{
     s.told="told "+tell(s.open)+" "+tell(s.written)+" "+tell(s.derived)+" "+tell(s.known);
 });
-const keep = handler<{text:string},State>(({text},s)=>{s.sent=text;});
+const keep = handler<{text:string},State>(({text},s)=>{
+    s.sent="sent "+text+" "+tell(s.written)+" "+tell(s.derived)+" "+tell(s.known);
+});
 export const Page = pattern((s:PatternState<State>)=>{
     const send = keep(s);
-    const text = "sent "+tell(s.open)+" "+tell(s.written)+" "+tell(s.derived)+" "+tell(s.known);
+    const text = tell(s.open)+" "+(isUnavailable(s.written) ? "withheld" : tell(s.written));
     const {pending} = once<PerUser<boolean>>(send, {text});
     return {
         note:note(s), send,
@@ -1892,8 +1894,9 @@ export const Page = pattern((s:PatternState<State>)=>{
 });
 "#;
 
-/// A handler and a rule go on without a text that their person may not read. Whether the
-/// main page stores one makes no difference to them.
+/// A handler goes on without a text that its person may not read, also if a rule sends its
+/// event. The rule sees that the text is withheld, as the page does. Whether the main page
+/// stores a private text makes no difference to them.
 #[tokio::test]
 async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
     let dir = tempfile::tempdir().unwrap();
@@ -1906,7 +1909,7 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
     // At first the main page has no private text, and for the second instance it has two.
     for (n, app, open_text) in [(30, texts.app, "empty"), (40, second, "shared-2")] {
         let page = format!("open {open_text}");
-        let sent = format!("sent {open_text} absent absent absent");
+        let sent = format!("sent {open_text} withheld absent absent absent");
         let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
         let mut frame = open_view(&mut tab, subscription(app.0, app.1, view)).await;
         assert!(carries(&frame, &page), "{page}: {frame:?}");
