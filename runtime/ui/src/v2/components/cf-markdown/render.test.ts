@@ -64,4 +64,13 @@ describe("the Markdown renderer", () => {
       expect(link?.hasAttribute("title")).toBe(false);
     });
   }
+
+  it("opens links in a new tab inside headings, lists and quotes", () => {
+    const link = "[a](https://example.test/)";
+    const page = rendered(`# ${link}\n\n- *${link}*\n\n> ~~${link}~~`);
+    const links = page.querySelectorAll(
+      'h1 > a[target="_blank"], li a[target="_blank"], blockquote a[target="_blank"]',
+    );
+    expect(links.length).toBe(3);
+  });
 });
