@@ -533,3 +533,39 @@ async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
     let label = |name: &str| row.field_labels[&fields[name]];
     assert_ne!(label("secret"), label("text"));
 }
+
+/// A card that requires a field keeps working in its own list after a save made
+/// the field optional. A card that borrows the page's list stops such a save,
+/// because the page could then add a line without the value.
+#[tokio::test]
+async fn a_field_that_an_older_instance_requires_can_become_optional() {
+    let required = page("; note:string", r#", note:"kept""#);
+    let optional = page("; note?:string", "");
+    let mut older = Older::new(&required).await;
+    older.save(optional.clone()).await;
+    for nonce in [70, 80] {
+        older.shows("whole", text("kept")).await;
+        older.call("add", nonce).await;
+        older.shows("lines", text("added")).await;
+        older.call("change", nonce + 1).await;
+        // The first line has the rank 7 before.
+        let rank = Value::number(f64::from(nonce / 10 + 1));
+        older.shows("lines", rank).await;
+        older = older.restart().await;
+    }
+    let (rows, fields) = older.stop().await.stored("entry#Page.lines");
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row.fields[&fields["note"]], text("kept"));
+    }
+
+    let mut older = Older::made_by("lend", &required).await;
+    let SaveResult::Rejected { diagnostics } = older.try_save(optional).await else {
+        panic!("the card would get lines without a value")
+    };
+    let reason = &diagnostics[0].message;
+    assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+    older.call("change", 70).await;
+    older.shows("turns", Value::number(1.)).await;
+    older.server.stop().await;
+}
