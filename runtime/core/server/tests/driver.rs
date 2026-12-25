@@ -283,6 +283,9 @@ mod vectors {
     fn reason(r: &Reason) -> Value {
         use call::Detail::*;
         let mut value = json!({"class": r.class().name()});
+        if let Some(case) = r.class().case() {
+            value["case"] = json!(case);
+        }
         if let Some(detail) = r.detail() {
             value["detail"] = match detail {
                 Position(n) | Field(n) => json!(n),
@@ -593,7 +596,9 @@ mod vectors {
         }
 
         fn check(&self) {
-            let (value, encoded) = self.decode().expect("Unexpected refusal");
+            let (value, encoded) = self
+                .decode()
+                .unwrap_or_else(|| panic!("Refused {} message {}", self.direction, self.hex));
             assert_eq!(value, self.value);
             if let Some(bytes) = encoded {
                 assert_eq!(
