@@ -298,6 +298,8 @@ State is declared by TypeScript types, and by nothing else.
 
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
+  A child input that its page leaves out reads as the child's default. So
+  does one for which the page's view passes an absent value.
 
   On an entry pattern, `Default<Row[], [{ title: "Dawn" }, { title: "Dusk" }]>`
   supplies starting rows for an ordinary per-space collection. Each row

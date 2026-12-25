@@ -535,6 +535,9 @@ pub struct World {
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub wishes: crate::wish::Sources,
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    /// The inputs of a part that read as their declared default, because its
+    /// page leaves them out. The elements of a list get their identity from the ID.
+    pub left_out: PlanTable<InputId, Id>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.

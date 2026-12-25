@@ -6644,6 +6644,8 @@ mod older_fields;
 mod older_indexes;
 #[path = "support/page_limits.rs"]
 mod page_limits;
+#[path = "support/part_defaults.rs"]
+mod part_defaults;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]

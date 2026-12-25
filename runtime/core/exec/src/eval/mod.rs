@@ -997,6 +997,23 @@ impl<'a> Evaluator<'a> {
     }
 }
 
+/// The inputs of `part` that read as their declared default, because its page does
+/// not pass them. Nothing stores a value for such a field yet (DATA-37). The
+/// browser has the session fields.
+pub fn left_out(
+    part: &ExecutablePlan,
+    passed: impl Fn(&InputId) -> bool,
+) -> impl Iterator<Item = InputId> {
+    part.inputs.iter().filter_map(move |(id, input)| {
+        let reads_default = input.default.is_some()
+            && input.wish.is_none()
+            && input.scope != Some(Scope::PerSession)
+            && !part.interface.member_inputs.contains_key(id)
+            && !passed(id);
+        reads_default.then_some(*id)
+    })
+}
+
 /// Converts a portable literal into a labeled value.
 pub fn constant_datum(value: &Literal, label: &TimedLabel) -> Datum {
     let value = Value::literal(value, label);

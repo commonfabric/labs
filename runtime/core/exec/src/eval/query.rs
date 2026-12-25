@@ -1517,6 +1517,18 @@ impl Read<'_, '_> {
             ),
             Operator::Input { input, arguments } => {
                 self.evaluator.world.withheld.read_input(input);
+                if let Some(&owner) = self.evaluator.world.left_out.get(input) {
+                    let list = self.evaluator.list_input(*input, self.labels)?;
+                    let output = QueryOutput::array_rows(
+                        self.evaluator.identity,
+                        owner,
+                        *input,
+                        &list,
+                        false,
+                    )
+                    .ok_or(Refusal::InvalidInput)?;
+                    return self.bound_output(output);
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(source) = self.evaluator.world.member_arrays.get(input) {
                     use crate::runtime::ArraySource;
@@ -2442,6 +2454,12 @@ impl Read<'_, '_> {
         let ParameterSource::Input { input } = declaration.source else {
             return Ok(None);
         };
+        // The default is the part's own choice for a value that nobody passed. It
+        // needs no evidence, and its label gives none (§8.10.3.1).
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
+        if self.evaluator.world.left_out.contains_key(&input) {
+            return Ok(None);
+        }
         if self.evaluator.plan.inputs[&input].wish.is_some()
             && !self.evaluator.world.inputs.contains_key(&input)
         {
@@ -3388,6 +3406,10 @@ impl Evaluator<'_> {
                     TypeDef::Optional { .. }
                 );
                 Some(self.looked_up(input, optional, labels))
+            }
+            ParameterSource::Input { input } if self.world.left_out.contains_key(&input) => {
+                let value = self.input(input, labels)?;
+                Some(super::with_presence(self.plan, parameter.ty, value))
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)

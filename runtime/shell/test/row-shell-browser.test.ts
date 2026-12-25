@@ -1129,6 +1129,15 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("shows the default of a field that only a part declares", async () => {
+    await exerciseInstance(
+      new URL("./part-default.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByText("Oven counts 7", { exact: true }).waitFor();
+        await page.getByText("Pan counts 3", { exact: true }).waitFor();
+      },
+    );
+  });
   it("renders the local draft and commits it with Add item", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),

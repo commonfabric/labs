@@ -16,6 +16,7 @@ import {pattern,handler,UI,type JSX,type PatternState,type PatternRef,type Insta
 type Given = {text:string;secret:string};
 type Kind = PatternRef<Given,{[UI]:JSX.Element}>;
 type Private = Confidential<Default<string,"secret">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type Hidden = Confidential<Default<{text:string}[],[]>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 type Author = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
 type Subject = readonly [{kind:"represents-principal";subject:CurrentPrincipal}];
 "#;
@@ -31,12 +32,13 @@ type State = {{
     secret:Private;
     note:RequiresIntegrity<Default<string,"">,Author>;
     kinds:Default<{{kind:Kind}}[],[]>;
+    hidden:Hidden;
 }};
 const write = handler<{{text:string}},Pick<State,"text">>(({{text}},s)=>{{s.text=text;}});
 const add = handler<{{kind:Kind}},Pick<State,"kinds">>(({{kind}},s)=>{{s.kinds.push({{kind}});}});
 export const Page = pattern((s:PatternState<State>)=>({{
     write:write(s), add:add(s),
-    [UI]:<main><b>{{`page ${{s.text}}`}}</b>{parts}{added}</main>
+    [UI]:<main><b>{{`page ${{s.text}} ${{s.hidden.length}}`}}</b>{parts}{added}</main>
 }}));
 export default Page;"#
     )
@@ -64,8 +66,9 @@ fn text(name: &'static str, value: &str) -> Vec<(&'static str, Argument)> {
     vec![(name, Argument::Text(value.into()))]
 }
 
-/// The author of a program chooses the numbers of its policies. The parts here
-/// use the numbers that the page has for weaker ones.
+/// The author of a program chooses the numbers of its policies and lists. The
+/// parts here use the numbers that the page has for other ones. A list with the
+/// label of the page's list would show a hidden one, or hide a public one.
 #[tokio::test]
 async fn a_part_of_another_program_keeps_its_own_policies() {
     let dir = tempfile::tempdir().unwrap();
@@ -84,22 +87,46 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
     let requirement = ("entry#Part.text:requirement", "entry#Page.note:requirement");
     let ceiling = ("render:public", "entry#Page.secret:floor");
     let parts = [
-        (requires("Author"), "{`author ${s.text}`}".into(), None),
+        (
+            requires("Author"),
+            "{`author ${s.text}`}".into(),
+            None,
+            None,
+        ),
         (
             requires("Subject"),
             "{`subject ${s.text}`}".into(),
             Some(requirement),
+            None,
         ),
-        ("Given".into(), public("{`open ${s.text}`}"), None),
+        ("Given".into(), public("{`open ${s.text}`}"), None, None),
         (
             "Given".into(),
             public("{`closed ${s.secret}`}"),
             Some(ceiling),
+            None,
+        ),
+        (
+            "Given & {own:Default<{text:string}[],[]>}".into(),
+            public("{`public list ${s.own.length}`}"),
+            None,
+            Some(("entry#Part.own", "entry#Page.hidden")),
+        ),
+        (
+            "Given & {own:Hidden}".into(),
+            public("{`hidden list ${s.own.length}`}"),
+            None,
+            Some(("entry#Part.own", "entry#Page.kinds")),
         ),
     ];
-    for (n, (input, content, number)) in parts.iter().enumerate() {
+    for (n, (input, content, number, list)) in parts.iter().enumerate() {
         let n = 10 * (n as u8 + 1);
         let mut chosen = lineage(n);
+        if let Some((own, pages)) = *list {
+            let number = lock.relations.active[pages];
+            chosen.relations.active.insert(own.into(), number);
+            chosen.fields.insert(number, Default::default());
+        }
         if let Some((own, pages)) = *number {
             let number = lock.policies.active[pages];
             chosen.policies.active.insert(own.into(), number);
@@ -107,6 +134,9 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
         let saved = save_with(&mut owner, space, &adder(input, content), n, chosen).await;
         if let Some((own, pages)) = *number {
             assert_eq!(saved.policies.active[own], lock.policies.active[pages]);
+        }
+        if let Some((own, pages)) = *list {
+            assert_eq!(saved.relations.active[own], lock.relations.active[pages]);
         }
         let bound = [("page", address(&server, app))];
         let adder = instance(&mut owner, space, &saved, n + 1, &bound).await;
@@ -121,15 +151,17 @@ async fn a_part_of_another_program_keeps_its_own_policies() {
     let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
     for (route, bytes) in [("sent", sent), ("shown", shown)] {
         let texts = [
-            "page written",
+            "page written 0",
             "author written",
             "subject written",
             "open written",
             "closed secret",
+            "public list 0",
+            "hidden list",
         ];
         assert_eq!(
             texts.map(|text| paints(&bytes, text)),
-            [true, true, false, true, false],
+            [true, true, false, true, false, true, false],
             "{route}"
         );
     }
@@ -157,7 +189,12 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
         let shows = instance(&mut owner, space, &around, n + 4, &bound).await;
         for (app, lock, outside) in [(app, &lock, false), (shows, &around, true)] {
             let (_, shown) = Tab::open(&server, "Page", app, lock).await;
-            let texts = ["Around", "page written", "mine written", "subject written"];
+            let texts = [
+                "Around",
+                "page written 0",
+                "mine written",
+                "subject written",
+            ];
             assert_eq!(
                 texts.map(|text| paints(&shown, text)),
                 [outside, true, true, false],
