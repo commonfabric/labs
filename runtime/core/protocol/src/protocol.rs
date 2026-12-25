@@ -14,7 +14,9 @@ pub use crate::space::{Create, CreateResult, Created, Genesis, Nonce, Review};
 use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::outcome::{self as call, Disposition, Minted, Reason, ReasonClass, Shown};
+pub use crate::outcome::{
+    self as call, Disposition, Minted, Reason, ReasonClass, Shown, Unsupported,
+};
 use crate::statement::{FIELD, Provenance};
 use wire::{Reader, Result, Writer};
 

@@ -878,7 +878,7 @@ export const List = pattern((s:PatternState<State>)=>({
             )
             .await
             .unwrap();
-        assert_eq!(reply["class"], "policy", "{reply}");
+        assert_eq!(reply["class"], "unsupported", "{reply}");
     }
     drop((writer, owner));
     server.stop().await;

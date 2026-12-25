@@ -26,7 +26,7 @@ use commonfabric_core_server::{
     directory::CreationPolicy,
     exec_core::Bootstrap,
     http::{PlanAssets, serve_directory},
-    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage},
+    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, Unsupported},
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -758,7 +758,7 @@ async fn t_effect_20_a_file_of_another_space_refuses_its_event_and_no_other() {
                 };
                 assert_eq!(
                     reason.class(),
-                    ReasonClass::Policy,
+                    ReasonClass::Unsupported(Unsupported::File),
                     "{name}, mounted: {mounted}"
                 );
             }
@@ -1094,7 +1094,7 @@ async fn t_effect_20_a_call_to_another_instance_cannot_store_a_foreign_file() {
         match outcome {
             Outcome::Committed { .. } if name == "tell" => {}
             Outcome::Refused { reason } if name == "pass" => {
-                assert_eq!(reason.class(), ReasonClass::Policy);
+                assert_eq!(reason.class(), ReasonClass::Unsupported(Unsupported::File));
             }
             outcome => panic!("{name}: {outcome:?}"),
         }
@@ -1153,7 +1153,7 @@ async fn t_effect_20_a_button_cannot_pass_a_foreign_file_to_another_instance() {
         match app.fire(0, gesture::click(name)).await.outcome {
             Some(Outcome::Committed { .. }) if name == "Tell" => {}
             Some(Outcome::Refused { reason }) if name == "Pass" => {
-                assert_eq!(reason.class(), ReasonClass::Policy);
+                assert_eq!(reason.class(), ReasonClass::Unsupported(Unsupported::File));
             }
             outcome => panic!("{name}: {outcome:?}"),
         }
