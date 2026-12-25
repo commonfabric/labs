@@ -75,6 +75,9 @@ pub(super) struct DirectoryInputs {
     bindings: Option<BTreeMap<InputId, Binding>>,
     pub(super) plan: PlanHash,
     references: Option<inputs::References>,
+
+    /// What the rows of the instance now say about the people of its roles.
+    present: inputs::Present,
     pub borrowed: BTreeMap<RelationId, [u8; 32]>,
     pub lock: Option<Arc<[u8]>>,
     pub roles: BTreeMap<InputId, Vec<String>>,
@@ -91,6 +94,7 @@ impl DirectoryInputs {
             borrowed: Default::default(),
             lock: None,
             references: Some(Default::default()),
+            present: Default::default(),
             roles: Default::default(),
         }
     }
@@ -195,6 +199,37 @@ impl DirectoryInputs {
         Ok(Some(references))
     }
 
+    /// Reads who has the roles of the instance now.
+    fn people(
+        &self,
+        snapshot: &binding::Snapshot<'_>,
+        plan: &ExecutablePlan,
+    ) -> binding::Result<inputs::Present> {
+        let Some(bindings) = &self.bindings else {
+            return Ok(Default::default());
+        };
+        let (lock, instance) = (self.lock.as_deref(), Id::from_bytes(self.instance));
+        inputs::Present::stored(snapshot, plan, lock, instance, bindings)
+    }
+
+    /// The addresses of the instance's own rows that say who has a role. A row
+    /// can have either of two, and it need not exist yet.
+    fn role_rows(&self, plan: &ExecutablePlan, identity: &SpaceIdentity) -> BTreeSet<[u8; 32]> {
+        let owner = Id::from_bytes(self.instance);
+        let bindings = self.bindings.iter();
+        let places = bindings.flat_map(|b| inputs::role_places(plan, self.lock.as_deref(), b));
+        places
+            .flat_map(|(_, place)| {
+                let relation = place.relation;
+                [
+                    client::session_key(self.instance, relation, 0).id,
+                    space_state(identity, owner, plan.header.lineage, relation),
+                ]
+            })
+            .map(|id| *id.as_bytes())
+            .collect()
+    }
+
     /// Validates a complete snapshot before exposing its roles and input addresses.
     fn configure(
         &mut self,
@@ -206,7 +241,8 @@ impl DirectoryInputs {
             ..Default::default()
         };
         if let (Some(bindings), Some(references)) = (&self.bindings, &self.references)
-            && let Some(roles) = inputs::roles_with_references(plan, bindings, references, labels)
+            && let Some(roles) =
+                inputs::roles_with_references(plan, bindings, &self.present, references, labels)
             && crate::directory::application::bind_resolved_inputs(
                 plan,
                 self.lock.as_deref(),
@@ -582,6 +618,7 @@ impl BrowserBindings {
         }
         self.reference_consumers.clear();
         self.programs.clear();
+        let identity = store.space_identity()?;
         let mut locks = BTreeMap::new();
         for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
             let Some(instance) = store.read(|s| s.instance(view.instance_id))? else {
@@ -616,6 +653,7 @@ impl BrowserBindings {
                     if let Some(id) = inputs::collection_owner(
                         snapshot,
                         &plan,
+                        instance.id,
                         relation,
                         &mut bindings,
                         labels.as_ref(),
@@ -648,7 +686,15 @@ impl BrowserBindings {
                 lock: lock.clone(),
                 plan: instance.plan,
                 references: Some(Default::default()),
+                present: Default::default(),
             };
+            directory.present = store.read(|s| directory.people(s, &plan))?;
+            for row in directory.role_rows(&plan, &identity) {
+                self.reference_consumers
+                    .entry(row)
+                    .or_default()
+                    .insert(owner);
+            }
             if directory.external().next().is_some() {
                 let labels = match &mut labels {
                     Some(labels) => labels,
@@ -751,6 +797,7 @@ impl BrowserBindings {
                 .ok_or("Missing directory asset")?
                 .installed
                 .verified();
+            directory.present = store.read(|s| directory.people(s, &plan))?;
             let inputs = directory.configure(&plan, Some(labels));
             for (input, _) in directory.external() {
                 if let Some(field) = inputs.get(input).or_else(|| state.inputs.get(input)) {

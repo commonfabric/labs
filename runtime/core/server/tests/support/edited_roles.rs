@@ -21,11 +21,12 @@ type State = {
     notes: Default<{text: Confidential<string, Bakers>}[], []>;
 };
 const first = handler<void, State>((_, s) => { s.notes.push({text: "the first note"}); });
+const second = handler<void, State>((_, s) => { s.notes.push({text: "the second note"}); });
 const later = handler<void, State>((_, s) => { s.notes.push({text: "the later note"}); });
 const join = handler<void, State>((_, s, {issuer}) => { s.bakers = [...s.bakers, issuer]; });
 const alone = handler<void, State>((_, s, {issuer}) => { s.bakers = [issuer]; });
 export const Page = pattern((s: PatternState<State>) => ({
-    first: first(s), later: later(s), join: join(s), alone: alone(s),
+    first: first(s), second: second(s), later: later(s), join: join(s), alone: alone(s),
     size: s.bakers.length === 1 ? "one baker" : s.bakers.length === 2 ? "two bakers" : "three bakers",
     shown: s.notes.map(note => note.text).join(" "),
     [UI]: <div>{s.notes.map(note => <p>{note.text}</p>)}</div>
@@ -120,7 +121,10 @@ async fn check(change: Change) {
     let carl = gets(&server, CARL, app, &page, note).await;
     results.push(("Carl, after joining", carl, everywhere));
 
-    received(&mut open_page).await;
+    // The page of a baker goes on when another one joins.
+    invoke_unit(&mut ana, app, "second", 26).await;
+    let live = holds(&received(&mut open_page).await, "the second note");
+    results.push(("Ben's open page, a baker", [live; 3], everywhere));
     match change {
         Change::Handler => invoke_unit(&mut ana, app, "alone", 24).await,
         Change::Binding => {

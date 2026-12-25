@@ -664,12 +664,15 @@ impl Live {
         if plan.plan.policies.is_empty() {
             return Ok(self);
         }
-        let bindings = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.bindings(Id::from_bytes(instance)))?;
+        let id = Id::from_bytes(instance);
+        let (bindings, present) = self.reader.borrow_mut().read(|s| {
+            let bindings = s.bindings(id)?;
+            let lock = plan.lock.as_deref();
+            let present = inputs::Present::stored(s, &plan.plan, lock, id, &bindings)?;
+            Ok((bindings, present))
+        })?;
         let mut labels = LabelStore::open(self.core.store())?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
+        let Some(roles) = inputs::roles(&plan.plan, &bindings, &present, Some(&labels)) else {
             return Ok(self);
         };
         let mut missing = Vec::new();
@@ -1276,6 +1279,7 @@ impl Execution<'_> {
                         let collection = inputs::collection_owner(
                             snapshot,
                             plan,
+                            id,
                             relation,
                             &mut bindings,
                             Some(&store),
@@ -1518,7 +1522,16 @@ impl Execution<'_> {
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
         let roles = if uses_roles {
-            inputs::roles_with_references(plan, &bindings, &references, Some(&store))?
+            let lock = installed.lock.as_deref();
+            let present = if installed.branch.is_some() {
+                inputs::Present::of_rows(plan, lock, instance, &bindings, &rows)
+            } else {
+                let id = Id::from_bytes(instance);
+                reader
+                    .read(|s| inputs::Present::stored(s, plan, lock, id, &bindings))
+                    .ok()?
+            };
+            inputs::roles_with_references(plan, &bindings, &present, &references, Some(&store))?
         } else {
             BTreeMap::new()
         };
