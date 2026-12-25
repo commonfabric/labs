@@ -5103,7 +5103,7 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.fire(1, click("Add")).await;
     app.fire(1, click("Add")).await;
     for (viewer, press) in [(0, "Choose"), (1, "Remove"), (0, "Choose")] {
-        let answer = app.fire(viewer, click(press)).await.outcome;
+        let answer = app.fire(viewer, click(press).nth(0)).await.outcome;
         assert!(
             matches!(answer, Some(Outcome::Committed { .. })),
             "{press}: {answer:?}"
