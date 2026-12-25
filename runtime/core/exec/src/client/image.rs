@@ -54,6 +54,21 @@ pub fn encode_field(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<
     stored(plan, ty, datum)?.ok_or(Refusal::InvalidInput)
 }
 
+/// Encodes what a handler returned. A result that is absent has the form of the
+/// result of a handler that returns nothing. A present one can lack the wrapper
+/// that `encode_field` expects.
+pub fn encode_result(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Stored, Refusal> {
+    let optional = matches!(
+        plan.types.get(ty.0 as usize),
+        Some(TypeDef::Optional { .. })
+    );
+    if optional && matches!(*datum.value, Value::Undefined) {
+        return Ok(Stored::Unit);
+    }
+    let wrapped = crate::eval::types::wrapped(plan, ty, datum, 0);
+    encode_field(plan, ty, wrapped.as_ref().unwrap_or(datum))
+}
+
 // An absent optional has no storage tag. Its parent carries the absence as
 // a missing record member, array slot or union payload.
 fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Stored>, Refusal> {
