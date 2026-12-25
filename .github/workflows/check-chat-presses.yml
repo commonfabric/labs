@@ -1,0 +1,66 @@
+# Counts the rows that a press in a chat room with generated messages decodes.
+# Nothing is deployed. The branch is deleted after the measurement.
+name: Measurement of presses in a chat (not a release)
+
+on:
+  push:
+    branches: [claude/measure-chat-typing]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out the branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Deno
+        uses: ./.github/actions/deno-setup
+
+      - name: Install dependencies
+        uses: ./.github/actions/deno-install
+
+      - name: Install the Rust toolchain
+        working-directory: runtime/core
+        run: rustup show
+
+      - name: Restore Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: compiled-row-release
+          cache-bin: "false"
+          save-if: "false"
+
+      - name: Install perf
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)"
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+
+      - name: Measure
+        env:
+          RUSTFLAGS: "-C force-frame-pointers=yes"
+          CFLAGS: "-fno-omit-frame-pointer"
+          CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+          PROFILE_DIR: ${{ runner.temp }}
+        run: |
+          nproc; free -m
+          cp measure/bench-typing.ts runtime/client/scripts/bench-pages.ts
+          cp measure/typing.json measure/pages/pages.json
+          deno task bench-pages --iterations 1 --pages "$PWD/measure/pages/pages.json"
+          sudo perf script --no-inline -F comm,tid,time,ip,sym -i "$RUNNER_TEMP/typing.data" > "$RUNNER_TEMP/typing.txt"
+          python3 measure/fold.py "$RUNNER_TEMP/typing.txt" "$RUNNER_TEMP/typing.folded"
+          gzip -k "$RUNNER_TEMP/typing.folded"
+
+      - name: Keep the profile
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: typing
+          path: ${{ runner.temp }}/typing.folded.gz
+          retention-days: 2
