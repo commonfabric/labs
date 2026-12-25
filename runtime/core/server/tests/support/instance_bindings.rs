@@ -1990,49 +1990,66 @@ async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
 
 /// A session that reads for another person reads a linked field with the access of
 /// that person, within the limits of the grant. The page shows the value itself or
-/// passes it to a part. Nothing that a session without the access receives has it.
+/// passes it to a part. No other session receives the value.
 #[tokio::test]
 async fn a_session_reads_a_linked_field_for_the_person_who_may_read_it() {
     use super::observations::{read_grant, read_grant_for};
     let items = r#"Default<{title: Confidential<string, Person<"OWNER">>}[], []>"#;
     let ui = "entry#Page.[UI]";
-    // The page is in space 10.
+    // The page is in space 10. The first grant is for what everybody may read.
     let grants = [
-        ("no grant", None, false),
-        ("no labels", Some(read_grant(10, true)), false),
-        ("another space", Some(read_grant_for(&[11], false)), false),
-        ("this space", Some(read_grant(10, false)), true),
+        None,
+        Some(read_grant(10, true)),
+        Some(read_grant_for(&[11], false)),
+        Some(read_grant(10, false)),
     ];
-    for (page, shown) in [("shows", COPY), ("passes", PASS)] {
+    let mut seen = vec![];
+    for (name, shown) in [("shows it", COPY), ("passes it", PASS)] {
         let mut test = linked_page(items, false, shown).await;
-        let view = test.reader.views.active[ui];
-        let list = test.page.views.active[ui];
+        let pages = [
+            (name, test.linked, test.reader.views.active[ui]),
+            ("has the list", test.app, test.page.views.active[ui]),
+        ];
         for member in [true, false] {
             if !member {
                 let revoke = SpaceVerb::Revoke(person(2));
                 commit(&mut test.owner, test.target, 30, revoke).await;
             }
-            for (name, grant, reads) in &grants {
-                for (app, view) in [(test.linked, view), (test.app, list)] {
-                    let own = app == test.app;
-                    let case = format!("{page}, own {own}, member {member}, {name}");
+            for (page, app, view) in pages {
+                let mut answers = vec![];
+                for grant in &grants {
                     let url = format!("ws://{}/ws", test.server.addr);
                     let (mut tab, _) =
                         socket::open_with_reader(url, 2, socket::browser(), grant.as_deref()).await;
                     let answer = open_view(&mut tab, subscription(app.0, app.1, view)).await;
-                    assert_eq!(gives(&answer, "item"), *reads, "{case}: {answer:?}");
-                    if *reads {
-                        continue;
-                    }
-                    // Somebody else can open the page only as a member of its space.
-                    if member || matches!(answer, ServerMessage::First(_)) {
+                    answers.push(if gives(&answer, "item") {
+                        "item"
+                    } else if matches!(answer, ServerMessage::Refusal(_)) {
+                        "refused"
+                    } else {
                         assert_withheld(answer, "item");
-                    }
+                        "unshown"
+                    });
                 }
+                seen.push(format!("{page}, member {member}: {}", answers.join(" ")));
             }
         }
         test.server.stop().await;
     }
+    // The answers without a grant and with each grant above. A page with a value
+    // beyond the limit of its session is refused as a whole. Change 8.1 of
+    // docs/plans/runtime-layers makes it a value that is not shown.
+    let expected = [
+        "shows it, member true: unshown refused unshown item",
+        "has the list, member true: unshown refused unshown item",
+        "shows it, member false: refused refused refused item",
+        "has the list, member false: refused refused refused item",
+        "passes it, member true: unshown refused unshown item",
+        "has the list, member true: unshown refused unshown item",
+        "passes it, member false: refused refused refused item",
+        "has the list, member false: refused refused refused item",
+    ];
+    assert_eq!(seen, expected);
 }
 
 /// The role is an input of the page that has the list. A page that only links to
@@ -9677,7 +9694,12 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
                             .any(|rows| rows.windows(text.len()).any(|part| part == text))
                     };
                     let texts = ["secret", "withheld", "none"];
-                    texts.into_iter().find(has).unwrap_or("nothing")
+                    let other = if withholds(&page.rows, false) {
+                        "unshown"
+                    } else {
+                        "nothing"
+                    };
+                    texts.into_iter().find(has).unwrap_or(other)
                 }
                 _ => "refused",
             });
@@ -9686,14 +9708,15 @@ async fn a_text_for_one_person_reaches_the_sessions_of_that_person() {
             [0..3, 3..6, 6..7, 7..9].map(|who| shown[who].join(" "));
         seen.push(format!("{name}: {owner} | {agent} | {reader} | {profile}"));
     }
-    // The sessions in the order above. A session that acts or reads for the owner does
-    // not find what the main page exports for the owner, so only the rest of the page is
-    // there. Not everybody reads the space of the page, so the whole page is beyond a
+    // The sessions in the order above. "unshown" is a page that says "Not shown to
+    // you" in the place of the text. A session that acts for the owner does not find
+    // what the main page exports for the owner, so only the rest of the page is there.
+    // One that reads for the owner finds it, within its limit. Not everybody reads the space of the page, so the whole page is beyond a
     // limit that names nobody, and is refused (IDENT-17). Change 8.1 of
     // docs/plans/runtime-layers gives a session with a limit the lookup.
     let expected = [
-        "main page: secret refused secret | secret refused secret | refused | secret refused",
-        "lookup: secret refused nothing | nothing refused nothing | none | none none",
+        "main page: secret refused secret | secret refused secret | unshown | secret refused",
+        "lookup: secret refused nothing | nothing refused nothing | unshown | secret unshown",
         "near: secret refused secret | secret refused secret | withheld | secret withheld",
         "far: secret refused secret | secret refused secret | withheld | withheld withheld",
     ];

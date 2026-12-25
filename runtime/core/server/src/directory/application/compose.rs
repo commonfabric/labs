@@ -5341,8 +5341,8 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 Ok(rows.len())
             };
 
-            // This person may read the space of the page and not the note. They
-            // get no page, and nothing is sent.
+            // This person may read the space of the page and not the note. The page
+            // says that the title is withheld, and nothing is sent.
             let view = lock.views.active["entry#Page.title"];
             let subscribe = ClientMessage::Subscribe(SubscribeMessage {
                 sub_id: 1,
@@ -5362,10 +5362,7 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             });
             let mut other = socket::authenticate_url(format!("{endpoint}/ws"), 2).await;
             let first = exchange(&mut other, subscribe.encode()?).await;
-            let ServerMessage::Refusal(refusal) = first else {
-                panic!("{first:?}")
-            };
-            assert_eq!(refusal.reason, crate::protocol::Refusal::NotFound);
+            assert!(withholds_all(&first), "{first:?}");
             shared.turn(space(&page)?).await?.slot.update(|live| {
                 let mut live = live.activate_missing(&shared.policy)?;
                 assert_eq!(requests(&mut live)?, 0);
@@ -5991,6 +5988,23 @@ export const Book = pattern((s:PatternState<State>)=>({
             })
             .flat_map(|fields| fields.values().flatten())
             .any(|field| field.value.as_ref() == Some(&expected))
+    }
+
+    /// Whether a page opens and says of each of its values that it is withheld.
+    fn withholds_all(reply: &ServerMessage) -> bool {
+        use commonfabric_core_ir::plan::UnavailableReason::Refused;
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let ServerMessage::First(first) = reply else {
+            return false;
+        };
+        let changes = decode_projection(&first.rows, false).unwrap();
+        let fields = changes.values().flatten().filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields.values().flatten()),
+            _ => None,
+        });
+        let mut fields = fields.flatten().peekable();
+        fields.peek().is_some()
+            && fields.all(|field| field.reason == Some(Refused) && field.value.is_none())
     }
 
     fn titles(reply: ServerMessage) -> Vec<String> {
