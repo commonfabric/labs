@@ -704,7 +704,7 @@ mod tests {
     #[test]
     fn frame_targets_stay_with_their_subscription_in_wire_order() {
         use super::super::{Reader, blob, frame_policies, id_from_bytes};
-        use commonfabric_core_ir::plan::PlanHash;
+        use commonfabric_core_ir::plan::{PlanHash, RelationId};
 
         let hash = PlanHash([5; 32]);
         let build = |subscriptions: &[u32]| {
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn a_frame_carries_what_an_event_left_in_its_tab_among_the_edits() {
         use commonfabric_core_exec::client::{SessionResult, TabChanges};
-        use commonfabric_core_ir::plan::PlanHash;
+        use commonfabric_core_ir::plan::{PlanHash, RelationId};
         let result = SessionResult {
             event: vec![7; 24],
             plan: PlanHash([5; 32]),

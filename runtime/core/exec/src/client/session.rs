@@ -262,7 +262,7 @@ fn list_changes(
             continue;
         }
         list.label = confidential(&declared, labels)?;
-        let mut say = |field, value| {
+        let say = |field, value| {
             let slot = (key.relation, field);
             Some(match returnable(plan, world, slot, value, labels) {
                 Some(value) => ListValue::Stated(value),
