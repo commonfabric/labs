@@ -136,10 +136,14 @@ export function sumWork(lines: string[]): Work {
   return sum;
 }
 
-/** Waits until the page and the server have been quiet for a while. */
+/**
+ * Waits until the page and the server have been quiet for a while. A busy
+ * machine makes longer pauses in the middle of the work, so the wait is twice the
+ * longest pause so far, within limits.
+ */
 async function quiet(page: Page, answered = false) {
   await page.waitForFunction(
-    ({ quietMs, answered }) => {
+    ({ leastMs, mostMs, answered }) => {
       const { changes, messages } = document.pageBench;
       if (answered) {
         const sent = messages.find((m) => m.sent);
@@ -147,14 +151,18 @@ async function quiet(page: Page, answered = false) {
           return false;
         }
       }
-      const last = Math.max(
-        document.pageBench.click ?? 0,
-        changes.at(-1)?.at ?? 0,
-        messages.at(-1)?.at ?? 0,
-      );
+      let last = document.pageBench.click ?? 0;
+      let longest = 0;
+      const times = [...changes, ...messages].map(({ at }) => at)
+        .filter((at) => at > last).sort((a, b) => a - b);
+      for (const at of times) {
+        longest = Math.max(longest, at - last);
+        last = at;
+      }
+      const quietMs = Math.min(mostMs, Math.max(leastMs, 2 * longest));
       return performance.now() - last > quietMs;
     },
-    { quietMs: 700, answered },
+    { leastMs: 700, mostMs: 4000, answered },
     { polling: 50 },
   );
 }
@@ -561,7 +569,18 @@ async function main() {
             results[listed.name] = samples;
             console.error("Timed " + listed.name);
           });
-        await attempt(listed.name, visit);
+        await attempt(listed.name, async () => {
+          try {
+            await visit();
+          } catch (error) {
+            // The error of a wait does not say what the page showed instead.
+            const body = page.locator("body");
+            console.error(
+              await body.ariaSnapshot({ timeout: 1000 }).catch(String),
+            );
+            throw error;
+          }
+        });
       }
     });
   } finally {
