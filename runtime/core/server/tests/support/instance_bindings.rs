@@ -9712,13 +9712,17 @@ async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
         let text = vec![("text", Argument::Text(text.into()))];
         super::part_lookups::call(&mut owner, app, verb, n, text).await;
     }
+    let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
     let mut wrong = vec![];
-    for (name, private, program) in programs(&server).await {
-        let (_, painted) = super::part_lookups::Tab::show(program, name, app, &page).await;
-        let texts = ["public", "withheld", "secret", "hidden"];
-        let shown = texts.map(|text| super::part_lookups::paints(&painted, text));
-        if shown != [true, !private, private, private] {
-            wrong.push(format!("{name}: {shown:?}"));
+    for (name, private, mut program) in programs(&server).await {
+        let read = open_view(&mut program, view.clone()).await;
+        let ServerMessage::First(first) = read else {
+            panic!("{name}: {read:?}")
+        };
+        let sent = [first.rows, first.dictionaries.identifiers].concat();
+        let sent = ["public", "secret", "hidden"].map(|part| contains_value(&sent, text(part)));
+        if sent != [true, private, private] {
+            wrong.push(format!("{name}: {sent:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
