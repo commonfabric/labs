@@ -363,6 +363,20 @@ impl Engine {
         }
     }
 
+    /// Notes the rows that the values of the tab of `peer` name which a
+    /// committed event carried.
+    pub(super) fn carry(
+        &mut self,
+        peer: &Peer,
+        page: (SpaceId, commonfabric_core_ir::plan::PlanHash),
+        named: &BTreeMap<commonfabric_core_ir::plan::FieldUse, BTreeSet<[u8; 32]>>,
+    ) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            let id = client.session.acting.id;
+            self.core.get_mut().carry(id, page, named);
+        }
+    }
+
     /// Leaves in the page of `peer` what `call` changes there when it commits.
     /// Gives false if no page shows the instance on its own.
     pub(super) fn await_call(

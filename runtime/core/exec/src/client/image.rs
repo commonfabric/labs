@@ -941,7 +941,7 @@ fn settle_row(
     policy: &super::BrowserPolicy,
     plan: &ExecutablePlan,
     key: RowKey,
-    (held, loaded): (Held, Loaded),
+    (exists, loaded): (Held, Loaded),
     reader: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
@@ -951,7 +951,7 @@ fn settle_row(
         plan,
         world,
         scope: definition.scope,
-        held,
+        held: exists,
         loaded,
         reader,
         shared: definition.scope != Scope::PerSession,
@@ -966,11 +966,18 @@ fn settle_row(
     if !missing {
         return Ok(());
     }
+    let of_tab = definition.scope == Scope::PerSession;
+    let mut held = Vec::new();
     let mut row = row.clone();
     for (id, value) in row.fields.iter_mut() {
+        let before = of_tab.then(|| value.clone());
         references.settle(&definition.fields[id].ty, value)?;
+        if let Some(before) = before.filter(|before| *before != *value) {
+            held.push(((key.clone(), *id), (value.clone(), before)));
+        }
     }
     let gone = references.gone;
+    world.held.extend(held);
     bury(world, plan, policy, &gone);
     world.rows.insert(key, row);
     Ok(())
@@ -1088,18 +1095,20 @@ impl SessionValue {
 }
 
 /// Applies DATA-15 to the values that a tab sends with an event. Returns the
-/// rows that they name and that the event does not find.
-pub fn settle_session_inputs(
+/// rows that they name and that the event does not find. `world` has the lists
+/// that the event states.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn settle_tab_values(
     world: &World,
     plan: &ExecutablePlan,
-    values: &mut PlanTable<(RowKey, FieldId), Datum>,
+    values: &mut super::TabValues,
     reader: &commonfabric_core_kernel::Clearance,
     loaded: &dyn Fn(RelationId) -> bool,
     labels: &mut LabelDictionary,
 ) -> Result<Gone, Refusal> {
     let mut gone = Gone::default();
-    for ((row, field), value) in values.iter_mut() {
-        let ty = &plan.relations[&row.relation].fields[field].ty;
+    for (slot, value) in values.iter_mut() {
+        let ty = &plan.relations[&slot.relation].fields[&slot.field].ty;
         let settled = SessionValue::new(world, plan, ty, value.clone(), reader, loaded, labels)?;
         *value = settled.datum;
         for (key, label) in &settled.gone {
@@ -1130,34 +1139,41 @@ pub fn session_key(instance: [u8; 32], relation: RelationId, partition: u32) -> 
 }
 
 /// A checked view can omit the durable singletons a committed handler
-/// overwrites. Only replay straight-line assignments from the event or
-/// literals. No instruction can read a missing row or copy its reference.
-/// These empty destinations live only in the replay image. The machine
-/// discards their writes and admits the session writes under CLIENT-54.
-pub(super) fn bind_write_only(
+/// overwrites. These empty destinations live only in the replay image. The
+/// machine discards their writes and admits the session writes under
+/// CLIENT-54. The caller drops a run that read a stored row. A stored value
+/// that the handler gets as an argument leaves no read behind. No run in the
+/// browser repeats what the server draws at random, the key behind the
+/// session, or the name of a new instance.
+pub(super) fn bind_written(
     world: &mut World,
     policy: &super::BrowserPolicy,
     plan: &crate::VerifiedPlan,
     handler: &HandlerDef,
     public: &TimedLabel,
 ) -> Result<(), Refusal> {
-    let body = &plan.functions[handler.function.0 as usize].body;
-    if !matches!(body.exit, Exit::Return { value: None })
-        || !body.instructions.iter().all(|i| match i.operation {
-            Operation::Constant { .. }
-            | Operation::RowGet {
-                row: ValueId(0), ..
-            } => true,
-            Operation::FieldSet { reference, value } => {
-                handler.state.contains_key(&ParameterId(reference.0))
-                    && value.0 as usize >= body.parameters.len()
+    let stored_value = |id: &InputId| {
+        let by_name = matches!(
+            plan.types[plan.inputs[id].ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Writable { .. }
             }
-            _ => false,
-        })
+        );
+        let own = world
+            .inputs
+            .get(id)
+            .is_some_and(|(row, _)| plan.relations[&row.relation].scope == Scope::PerSession);
+        !by_name && !own
+    };
+    let effects = &handler.effects;
+    if handler.state.values().any(stored_value)
+        || effects.context.contains(&ContextValue::Random)
+        || effects.context.contains(&ContextValue::SessionKey)
+        || !effects.creates_instances.is_empty()
     {
         return Err(Refusal::Missing);
     }
-    bind_missing(world, policy, plan, handler, public, Missing::WriteOnly)
+    bind_missing(world, policy, plan, handler, public, Missing::Written)
 }
 
 /// A state parameter occupies an argument slot even when no instruction
@@ -1174,7 +1190,7 @@ pub(super) fn bind_unused(
 }
 
 enum Missing {
-    WriteOnly,
+    Written,
     Unused,
 }
 
@@ -1207,22 +1223,17 @@ fn bind_missing(
             .filter(|(_, r)| r.row_type == row_type);
         let (&relation, def) = matches.next().ok_or(Refusal::Missing)?;
         let column = def.fields.get(&field).ok_or(Refusal::Missing)?;
-        let eligible_scope = match mode {
-            Missing::Unused => matches!(def.scope, Scope::PerSpace | Scope::PerUser),
-            Missing::WriteOnly => def.scope == Scope::PerSpace,
-        };
         if matches!(mode, Missing::Unused)
             && (plan.reads_parameter(handler.function, param)
                 || (column.default.is_none() && !column.ty.optional))
             || matches.next().is_some()
-            || !eligible_scope
+            || !matches!(def.scope, Scope::PerSpace | Scope::PerUser)
             || def.source != RelationSource::Stored
             || def.policies != RelationPolicies::default()
             || column.floor.is_some()
             || column.write_ceiling.is_some()
             || column.storage != StorageClass::Column
             || input.wish.is_some()
-            || input.default.is_some()
         {
             return Err(Refusal::Missing);
         }

@@ -388,15 +388,93 @@ impl Read<'_> {
         demand: &Demand,
         classes: &BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
     ) -> HostResult<Option<Box<Basis>>> {
-        let elsewhere = demand.join_responses
-            || demand.project_children
-            || !demand.missing_requests.is_empty()
-            || !demand.applied.is_empty()
-            || !demand.member_interfaces.is_empty()
-            || !demand.wishes.is_empty()
-            || !demand.targets_read.is_empty()
-            || self.host.has_instances(self.policy.instance)
-            || self.roots.has_read_grant(self.actor);
+        // Both patterns name every field, so that a new one does not compile
+        // before it has a place here. What can change with no change of a
+        // position belongs into `elsewhere` or into `Basis`.
+        let Demand {
+            // A page with one of these is computed at each commit.
+            join_responses,
+            // A basis for a page with parts also has to have the instance that
+            // each stored pattern reference comes from, the parts that failed,
+            // and the values that the tab holds for each drawn instance.
+            project_children,
+            missing_requests,
+            applied,
+            member_interfaces,
+            wishes,
+            targets_read,
+            // The basis has the positions of what these name, and the expiry.
+            mounted: _,
+            bindings: _,
+            controls: _,
+            prediction: _,
+            projected_editors: _,
+            expiry,
+            // `unchanged` or its caller compares these.
+            position: _,
+            viewer_role: _,
+            role_revision: _,
+            withdrawn: _,
+            cache: _,
+            read: _,
+            // These decide which rows the page is told are missing. The caller
+            // makes that list before it asks `unchanged`, and the list is a part
+            // of the policy.
+            chosen: _,
+            carried: _,
+            rights: _,
+            loaded: _,
+            // These follow from the plan and the subscription. The basis has the
+            // positions of the lists that the optional references name.
+            optional_targets: _,
+            optional_values: _,
+            subscription: _,
+            request_id: _,
+            parameters: _,
+            relations: _,
+            targets: _,
+            deferred: _,
+            children: _,
+            captures: _,
+            slots: _,
+            display_views: _,
+            session_inputs: _,
+            session_editors: _,
+            text_properties: _,
+            projected_only: _,
+            remote: _,
+            // These are results of a projection, or calls that wait for one.
+            links: _,
+            leaves: _,
+            waiting: _,
+        } = demand;
+        let Read {
+            roots,
+            host,
+            // The basis has the positions in these, and the policy.
+            root: _,
+            revisions: _,
+            reshaped: _,
+            labels: _,
+            policy: _,
+            store: _,
+            // An index for a search changes how it is computed, not its result.
+            sites: _,
+            // These stay the same for the subscription and its plan.
+            assets: _,
+            actor: _,
+            session: _,
+            identity: _,
+        } = self;
+        let elsewhere = *join_responses
+            || *project_children
+            || !missing_requests.is_empty()
+            || !applied.is_empty()
+            || !member_interfaces.is_empty()
+            || !wishes.is_empty()
+            || !targets_read.is_empty()
+            || host.has_instances(self.policy.instance)
+            || roots.has_read_grant(self.actor);
         let interface = &plan.interface;
         let outside_rows = !interface.field_scopes.is_empty()
             || !interface.text_contracts.is_empty()
@@ -423,7 +501,7 @@ impl Read<'_> {
                 .into_iter()
                 .try_for_each(|relation| due.schedule_expiry(snapshot, relation, now))
         })?;
-        let mut expiry = demand.expiry;
+        let mut expiry = *expiry;
         for (input, &end) in &due.inputs {
             if matches!(input, ViewInput::NextExpiry { .. }) && end > 0 {
                 expiry.include(ProviderExpiry(i64::try_from(end - 1).ok()));

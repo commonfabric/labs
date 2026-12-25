@@ -16,7 +16,7 @@ use std::{
 use commonfabric_core_ir::plan::ExecutablePlan;
 
 use crate::binding::Row;
-use crate::schema::outcome::ReasonClass;
+use crate::schema::outcome::{ReasonClass, Unsupported};
 use crate::{
     LabelClassId,
     binding::{Error, Result, Snapshot, Store, Writer},
@@ -1198,9 +1198,8 @@ impl<'a> Sequencer<'a> {
                 if logged.insert((unfit.relation, unfit.field)) {
                     eprintln!("Refused event with a row that its table cannot hold: {unfit}");
                 }
-                overlay
-                    .commit_decision
-                    .refuse(RefusalReason::class(ReasonClass::Unavailable));
+                let class = ReasonClass::Unsupported(Unsupported::Tables);
+                overlay.commit_decision.refuse(RefusalReason::class(class));
             }
             // The last event is always discarded on overflow. A singleton
             // bulk event therefore never copies its rows for recovery.
@@ -1361,7 +1360,9 @@ fn decide(
             .map(|(relation, row)| (*relation, row)),
         overlay.owned.iter().map(|write| &write.value.value),
     )? {
-        return Ok(Some(RefusalReason::class(ReasonClass::Policy)));
+        return Ok(Some(RefusalReason::class(ReasonClass::Unsupported(
+            Unsupported::File,
+        ))));
     }
     Ok(checker
         .as_deref_mut()
