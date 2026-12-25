@@ -184,30 +184,21 @@ fn release_code(
 }
 
 /// A list whose rows belong to the person who added them.
-const PRIVATE: &str = r#"import {handler,listWithSkip,pattern,type AllowListingSkip,type Confidential,type CurrentPrincipal,type Default,type PatternState} from '@commonfabric/pattern-language';
-type Own = readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:CurrentPrincipal}];
+const PRIVATE: &str = r#"import {handler,pattern,type Confidential,type CurrentPrincipal,type Default,type PatternState,type PerSpace} from '@commonfabric/pattern-language';
+type Private<T> = Confidential<T,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:CurrentPrincipal}]>;
 interface Note {title:string}
-type State = {items:AllowListingSkip<Confidential<Default<Note[],[]>,Own>>};
-const append = handler<{title:Confidential<string,Own>},State>(({title},s)=>{s.items.push({title});});
+type State = {items:PerSpace<Private<Default<Note[],[]>>>};
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
 export const List = pattern((s:PatternState<State>)=>({
     add:append(s),
-    titles:listWithSkip(s.items).map(i=>({title:i.title}))
+    titles:s.items.map(i=>({title:i.title}))
 }));"#;
 
-/// The titles that `person` reads.
-fn titles(s: &Server, app: &str, person: u8) -> Vec<Value> {
-    let read = s.call(person, &["read", &format!("{app}/titles")]);
-    let edits = read["edits"].as_array().unwrap().iter();
-    let rows = edits.filter(|edit| edit["op"] == "update");
-    rows.flat_map(|edit| edit["fields"].as_object().unwrap().values().cloned())
-        .collect()
-}
-
-/// A release rewrites the rows of a list for a new field and a new index. No
+/// A release copies the rows of a list for a new field and a new index. No
 /// person takes part in that, so `CurrentPrincipal` names nobody, and each row
 /// keeps the readers that it has.
 #[test]
-fn a_release_keeps_the_readers_of_rows_that_belong_to_two_people() {
+fn a_release_keeps_a_private_list_private() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
@@ -221,12 +212,16 @@ fn a_release_keeps_the_readers_of_rows_that_belong_to_two_people() {
         .unwrap()
         .to_owned();
     append_as(&s, &app, 1, "first");
-    append_as(&s, &app, 2, "second");
-    let own = |s: &Server, app: &str| {
-        assert_eq!(titles(s, app, 1), ["first"]);
-        assert_eq!(titles(s, app, 2), ["second"]);
+    let private = |s: &Server, app: &str| {
+        for (person, reads) in [(1, true), (2, false)] {
+            s.call(person, &["describe", app]);
+            let titles = format!("{app}/titles");
+            let read = s.command(person, &["read", &titles]).output().unwrap();
+            let read = String::from_utf8(read.stdout).unwrap();
+            assert_eq!(read.contains("first"), reads, "{person}: {read}");
+        }
     };
-    own(&s, &app);
+    private(&s, &app);
 
     // The space misses two releases and then gets to the last one.
     let field = PRIVATE.replace(
@@ -235,10 +230,7 @@ fn a_release_keeps_the_readers_of_rows_that_belong_to_two_people() {
     );
     assert_ne!(field, PRIVATE);
     release_code(&s, root, &source, lineage, 2, &field);
-    let index = field.replace(
-        "listWithSkip(s.items).map",
-        "listWithSkip(s.items).filter(i=>i.done === false).toSorted((a,b)=>a.title < b.title ? -1 : 1).map",
-    );
+    let index = field.replace("s.items.map", "s.items.filter(i=>i.title === 'first').map");
     assert_ne!(index, field);
     let last = release_code(&s, root, &source, lineage, 3, &index);
     s.wake(&source, lineage, &json!({"current":1}));
@@ -246,10 +238,10 @@ fn a_release_keeps_the_readers_of_rows_that_belong_to_two_people() {
         s.call(1, &["describe", &app])["plan_hash"],
         last["plan_hash"]
     );
-    own(&s, &app);
+    private(&s, &app);
     drop(s);
     let s = Server::start(root, &cli);
-    own(&s, &s.address(&app));
+    private(&s, &s.address(&app));
 }
 
 /// FOLLOW-24. The release is one that this server accepts, as if an earlier

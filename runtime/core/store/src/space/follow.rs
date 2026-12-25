@@ -594,8 +594,8 @@ pub struct Refusal {
     pub difference: Option<Vec<u8>>,
 }
 
-// Servers without a version of the comparison wrote `release_refusals`. No
-// release there is known to be refused by a later one, so nothing reads it.
+// The table `release_refusals` names no version of the comparison, so it is not
+// read, and each release in it is tried once more.
 impl Store {
     /// The refusal of `release`, unless a comparison earlier than `comparison`
     /// gave it (FOLLOW-24).

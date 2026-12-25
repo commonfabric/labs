@@ -1520,6 +1520,120 @@ fn split_and_merge_by_row_identity_then_retire_the_source_relation() {
     }
 }
 
+/// LIFE-7: a rule that both plans have adds nothing to a row that is copied for
+/// a new index, and asks for no new evidence. The rule can name the current
+/// principal, although nobody is that in a migration.
+#[test]
+fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
+    const Q: PolicyId = PolicyId(5);
+    let l = lock(&[POLICY, (5, LockScope::Policy, Some("own"))]);
+    let current = |kind| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("")
+    };
+    let mut claim = policy(&[], IntegrityExpr::None);
+    claim.represented_principal = Some(current(atom_kind::REPRESENTS_PRINCIPAL));
+    let claimed = labeled(FIELD, claim);
+    let mut own = policy(&[], IntegrityExpr::None);
+    own.confidentiality.clauses.insert(PolicyClause {
+        alternatives: [current(atom_kind::USER)].into(),
+    });
+    let mut private = claimed.clone();
+    private.policies.insert(Q, own);
+    private
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .policies
+        .declared_floor = Some(Q);
+    let indexed = |plan: &ExecutablePlan| {
+        let mut plan = plan.clone();
+        let keys = [
+            (OrderColumn::Field { field: F }, Direction::Descending),
+            (OrderColumn::RowIdentity, Direction::Ascending),
+        ]
+        .map(|(column, direction)| OrderKey { column, direction });
+        let index = IndexDef::Ordered { keys: keys.into() };
+        let relation = plan.relations.get_mut(&R).unwrap();
+        relation.indexes.insert(SearchIndexId(10), index);
+        plan
+    };
+    let mut stricter = private.clone();
+    let rule = &mut stricter.policies.get_mut(&Q).unwrap().confidentiality;
+    rule.clauses.insert(PolicyClause {
+        alternatives: [atom("Ada")].into(),
+    });
+    let next = [indexed(&claimed), indexed(&private)];
+    let [claimed, private, stricter, next_claimed, next_private] =
+        [&claimed, &private, &stricter, &next[0], &next[1]].map(|plan| verify_plan(plan).unwrap());
+
+    let populate = |fixture: &Fixture, plan: &VerifiedPlan<'_>| {
+        let mut store = fixture.populate(plan, 2);
+        let mut labels = LabelStore::open(&store).unwrap();
+        for (n, name) in [(0, "Ada"), (1, "Bo")] {
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                integrity: vec![IntegrityAtom::RepresentsPrincipal {
+                    subject: name.into(),
+                }],
+            };
+            let class = labels
+                .write(&mut store, |tx| tx.intern_class(label))
+                .unwrap();
+            store
+                .write(|w| {
+                    let mut row = w.get(KEY, &id(n))?.unwrap();
+                    row.labels.existence = class;
+                    row.labels.derived = class;
+                    row.field_labels.insert(F.0, class);
+                    w.upsert(KEY, &row)
+                })
+                .unwrap();
+        }
+        store
+    };
+    let rows = |space: &UpgradeSpace<'_>| {
+        [0, 1].map(|n| {
+            let row = space.row(R, id(n)).unwrap().unwrap();
+            (row.labels, row.field_labels)
+        })
+    };
+
+    let fixture = Fixture::new();
+    let mut store = populate(&fixture, &private);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let before = rows(&space);
+    let refusal = refused(&mut space, check(&private, &stricter, &l, &l), SECOND);
+    assert!(
+        matches!(refusal, Error::UnsupportedPolicy(Q)),
+        "{refusal:?}"
+    );
+    finish(&mut space, check(&private, &next_private, &l, &l), event(1)).unwrap();
+    assert_eq!(rows(&space), before);
+
+    // The evidence is for the value that was stored, not for a computed one.
+    let mut negate = plan();
+    constant(&mut negate, vec![INT], INT, FunctionKind::Pure, param(0));
+    negate.functions[0].body.instructions[0].operation = Operation::IntNegate { value: ValueId(0) };
+    let fixture = Fixture::new();
+    let mut store = populate(&fixture, &claimed);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let mut input = check(&claimed, &next_claimed, &l, &l);
+    let field = FieldUse {
+        relation: R,
+        field: F,
+    };
+    input.migrations.insert(field, mapping(&negate, &[(R, F)]));
+    let refusal = refused(&mut space, input, SECOND);
+    assert!(
+        matches!(refusal, Error::Integrity { target: FIELD, .. }),
+        "{refusal:?}"
+    );
+}
+
 /// LIFE-7: whoever may know of a row that a migration made may also know of
 /// each row that it came from. Stored rows do not hold the rules of their
 /// relation, so the migration adds them.
@@ -1645,11 +1759,8 @@ fn a_migrated_row_keeps_each_sources_rule_about_existence() {
             .migrations
             .insert(joined, mapping(&add, &[(R, F), (OTHER, G)]));
         finish(&mut space, input, event(3)).unwrap();
-        assert_eq!(
-            readers(&space, R),
-            [[ada.clone(), bo.clone()], [ada, bo]],
-            "{case}"
-        );
+        // `R` has its own rule in both plans, so each read adds it.
+        assert_eq!(readers(&space, R), [[bo.clone()], [bo]], "{case}");
     }
 }
 
