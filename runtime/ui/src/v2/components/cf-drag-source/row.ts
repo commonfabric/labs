@@ -103,10 +103,13 @@ export class RowCFDragSource extends BaseElement {
   private _startX = 0;
   private _startY = 0;
   private _pointerId?: number;
+
   /** Runs while a finger rests on the source and does not drag yet. */
   #hold: ReturnType<typeof setTimeout> | undefined;
+
   /** Whether the pointer moved after the drag began. */
   #moved = false;
+
   private _preview?: HTMLElement;
   private _boundPointerMove = this._handlePointerMove.bind(this);
   private _boundPointerUp = this._handlePointerUp.bind(this);
