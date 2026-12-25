@@ -1,0 +1,95 @@
+# Compares cold starts of the Lunch Poll page on main and on a pull request, in
+# turns on the same runner. This file is on a branch of its own and is not for main.
+name: Compare paired browser starts
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/browser-start/pair.ts, .github/workflows/paired-start.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paired-browser-start
+  cancel-in-progress: false
+
+env:
+  MAIN: 314a2cb28d67a8be0f228cb266a213d809b0e452
+  CHANGE: 0d780d84d98353d0b78c9e7fa2f20d6621ce3ce2
+
+jobs:
+  pairs:
+    name: "pairs ${{ matrix.runner }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [0, 1, 2, 3]
+    steps:
+      - name: 📥 Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.MAIN }}
+          persist-credentials: false
+      - name: 📥 Check out the scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: browser-start-files
+          sparse-checkout: .github/browser-start
+          persist-credentials: false
+      - name: 📥 Check out the change beside main
+        run: |
+          mv browser-start-files "$RUNNER_TEMP/scripts"
+          git fetch --depth 1 origin "$CHANGE"
+          git worktree add --detach "$RUNNER_TEMP/change" "$CHANGE"
+          for tree in . "$RUNNER_TEMP/change"; do
+            cp "$RUNNER_TEMP/scripts/.github/browser-start/pair.ts" "$tree/runtime/client/integration/pair.ts"
+          done
+          nproc
+      - name: 🦕 Set up Deno
+        uses: ./.github/actions/deno-setup
+      - name: 🔍 Install the dependencies
+        uses: ./.github/actions/deno-install
+      - name: 🔍 Install the dependencies of the change
+        working-directory: ${{ runner.temp }}/change
+        run: |
+          deno install --frozen=true
+          deno install --entrypoint --frozen=true runtime/shell/scripts/row-assets.ts runtime/shell/src/row/start.ts runtime/client/src/worker/core-worker.ts
+      - name: 🔧 Prepare the runner
+        run: deno run -A --no-check --config deno.jsonc "$RUNNER_TEMP/scripts/.github/browser-start/runner.ts"
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: ♻️ Give the change the same Rust dependencies
+        run: |
+          if [ -d runtime/core/target ]; then
+            cp -a runtime/core/target "$RUNNER_TEMP/change/runtime/core/target"
+          fi
+      - name: ⏱️ Measure in turns
+        env:
+          RUNNER: ${{ matrix.runner }}
+        run: |
+          main="$PWD"
+          start() {
+            local tree="$main"
+            if [ "$1" = change ]; then tree="$RUNNER_TEMP/change"; fi
+            # Chrome and the server read their files from the disk again.
+            sync
+            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            echo "START pair $2 $1"
+            (cd "$tree" && deno run -A --unstable-lazy-dynamic-imports runtime/client/integration/pair.ts) > "$RUNNER_TEMP/out" 2>&1 || true
+            grep -E '"startMs"|WASM startup' "$RUNNER_TEMP/out" || { tail -40 "$RUNNER_TEMP/out"; exit 1; }
+          }
+          for pair in 1 2 3 4 5 6 7 8; do
+            if [ $(( (pair + RUNNER) % 2 )) = 0 ]; then
+              start main "$pair"; start change "$pair"
+            else
+              start change "$pair"; start main "$pair"
+            fi
+          done
