@@ -1713,6 +1713,10 @@ impl Live {
 /// instances that all refer to each other can have many of those.
 const MAX_INDIRECT: usize = 16_384;
 
+/// The most results that one read keeps for one instance. Each of them can hold
+/// the whole state of the instance.
+const MAX_KEPT: usize = 256;
+
 /// The levels of one page, the page included.
 const MAX_LEVELS: usize = 12;
 
@@ -1895,11 +1899,15 @@ impl Trail {
         self.pass_on(&reach);
         // Another path can read what this one had no count left for.
         if !self.full() {
-            kept.borrow_mut().entry(id).or_default().push(Kept {
-                depth,
-                reach,
-                composed: composed.clone(),
-            });
+            let mut kept = kept.borrow_mut();
+            let kept = kept.entry(id).or_default();
+            if kept.len() < MAX_KEPT {
+                kept.push(Kept {
+                    depth,
+                    reach,
+                    composed: composed.clone(),
+                });
+            }
         }
         composed
     }
