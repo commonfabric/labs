@@ -1451,7 +1451,8 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let saved = app.settle(save).await;
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
-    assert_eq!(app.resumed_values(0), Some(vec![]));
+    let kept = app.resumed_values(0).unwrap();
+    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
     app.shutdown().await;
 }
 

@@ -113,7 +113,7 @@ pub(super) fn payload(
     labels: &mut LabelDictionary,
 ) -> Result<TabLists, Refusal> {
     for (relation, rows) in lists.iter_mut() {
-        for (field, value) in rows.iter_mut().flat_map(|row| &mut row.fields) {
+        for (field, value) in rows.iter_mut().flat_map(|row| row.fields.iter_mut()) {
             field_payload(
                 plan,
                 &plan.relations[relation].fields[field].ty,
@@ -262,12 +262,16 @@ pub(super) fn as_stated<'a>(
     world
 }
 
-/// Gives `world` the stated lists in the place of those that it has.
+/// Gives `world` the stated lists in the place of those that it has. A row that
+/// it already had keeps the fields that are not stated.
 pub fn state_lists(world: &mut World, lists: &TabLists, session: &Session, label: &TimedLabel) {
     for (&relation, rows) in lists {
+        let mut known = PlanTable::new();
         for key in world.ordered_keys(relation) {
-            world.rows.remove(&key);
             world.row_order.remove(&key);
+            if let Some(row) = world.rows.remove(&key) {
+                known.insert(key.id, row.fields);
+            }
         }
         for (position, row) in rows.iter().enumerate() {
             let key = RowKey {
@@ -279,9 +283,11 @@ pub fn state_lists(world: &mut World, lists: &TabLists, session: &Session, label
             world
                 .partitions
                 .insert(key.clone(), session.partition().to_vec());
+            let mut fields = known.remove(&row.id).unwrap_or_default();
+            fields.extend(row.fields.clone());
             let row = Row {
                 existence: label.clone(),
-                fields: row.fields.clone(),
+                fields,
             };
             world.rows.insert(key, row);
         }

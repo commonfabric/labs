@@ -181,16 +181,20 @@ async fn a_handler_that_stores_a_value_adds_a_line() {
     }
 }
 
-/// The page lacks the stored fields, so its own run could make another line than
-/// the server's run made. It then makes none.
+/// A page that the directory serves lacks the stored fields, so its own run could
+/// make another line than the server's run made. It then makes none. The engine
+/// sends the fields, and no page knows the members.
 #[tokio::test]
 async fn a_page_keeps_no_line_that_depends_on_the_space() {
-    for line in ["`${s.saved}!`", "`${members().length} people`"] {
-        let act = "s.saved = s.lines.at(-1)?.text ?? \"no line\";";
-        for page in pages(LIST, act) {
+    let act = "s.saved = s.lines.at(-1)?.text ?? \"no line\";";
+    for (line, engine) in [
+        ("`${s.saved}!`", "!"),
+        ("`${members().length} people`", "no line"),
+    ] {
+        for (page, kept) in pages(LIST, act).iter().zip([engine, "no line"]) {
             let page = page.replace("\"both\"", line);
             let app = press(&page, &["Both", "Act"]).await;
-            assert_eq!(texts(app.view(0), "p"), ["1", "no line"], "{line}");
+            assert_eq!(texts(app.view(0), "p"), ["1", kept], "{line}");
             app.shutdown().await;
         }
     }
@@ -289,7 +293,7 @@ async fn a_private_line_is_not_stored_for_everybody() {
     }
 }
 
-/// The directory takes at most 65,536 bytes of the tab's values in an event.
+/// The directory takes at most 65,536 bytes in an event.
 #[tokio::test]
 async fn a_list_that_is_too_large_for_an_event_changes_nothing() {
     let act = "s.count = s.lines.filter((line) => line.text !== \"\").length;";
@@ -307,10 +311,11 @@ async fn a_list_that_is_too_large_for_an_event_changes_nothing() {
     assert_eq!(reason.class(), ReasonClass::Budget);
     assert!(app.view(0).refused);
     assert_eq!(texts(app.view(1), "p"), ["0", ""]);
-    app.fire(0, click("Drop")).await;
-    app.fire(0, click("Drop")).await;
+    for _ in 0..4 {
+        app.fire(0, click("Drop")).await;
+    }
     committed(&app.fire(0, click("Act")).await);
-    assert_eq!(texts(app.view(1), "p"), ["6", ""]);
+    assert_eq!(texts(app.view(1), "p"), ["4", ""]);
     app.shutdown().await;
 }
 
@@ -334,15 +339,15 @@ async fn a_stated_line_names_no_note_of_another_person() {
                 "const remember = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
   s.notes.push({ body: detail.value });
 });
-const link = handler<void, Pick<State, \"lines\"> & { note: Note }>((_, s) => {
-  s.lines.push({ text: \"noted\", note: s.note });
+const link = handler<void, Pick<State, \"lines\"> & { own: Note }>((_, s) => {
+  s.lines.push({ text: \"noted\", note: s.own });
 });
 const act =",
             )
             .replace(
                 "<button onClick={write(s)}>",
                 "<cf-textarea value=\"\" oncf-input={remember(s)} />\
-                 {s.notes.map((note) => <button onClick={link({ lines: s.lines, note })}>Link</button>)}\
+                 {s.notes.map((note) => <button onClick={link({ lines: s.lines, own: note })}>Link</button>)}\
                  <button onClick={write(s)}>",
             );
         let mut app = Harness::install(compile(&page), &[1, 2]).await;
@@ -385,10 +390,11 @@ const act =",
 /// `docs/plans/runtime-layers/02-space-label-and-writes.md` plans in change 5
 /// that such a field stores the value together with its limits. The refusals
 /// here end with that change, and an event then has to state the limits too.
+/// The directory refuses to open a page with these fields.
 #[tokio::test]
 async fn a_tab_loses_no_reader_restriction_of_a_value() {
     let source = r#"
-import { type AnyOf, type Confidential, type CurrentPrincipal, type Default, generateText, handler, type MaxConfidentiality, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
+import { type AnyOf, type Confidential, type CurrentPrincipal, type Default, handler, type MaxConfidentiality, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
 type Me = { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal };
 type Pair = readonly [AnyOf<[Me, { type: "https://commonfabric.org/cfc/atom/User"; subject: "did:key:other" }]>];
 interface Line { text: string }
@@ -419,34 +425,31 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={pair(s)}>Pair</button><button onClick={both(s)}>Both</button>
   <button onClick={box(s)}>Box</button><button onClick={branch(s)}>Branch</button>
   <button onClick={line(s)}>Line</button><button onClick={save(s)}>Save</button>
-  <p>{s.saved}</p><i>{s.plain}</i><i>{s.wide}</i><i>{s.pair}</i><i>{s.box?.words ?? "-"}</i>ANSWER
+  <p>{s.saved}</p><i>{s.plain}</i><i>{s.wide}</i><i>{s.pair}</i><i>{s.box?.words ?? "-"}</i>
 </main> }));"#;
-    let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
-    for answer in ["", answer] {
-        let mut app = Harness::install(compile(&source.replace("ANSWER", answer)), &[1, 2]).await;
-        let secret = on("cf-input", "cf-input", json!({ "value": "secret" }));
-        committed(&app.fire(0, secret).await);
-        // The declaration of this field allows the same readers as the value.
-        app.fire(0, click("Team")).await;
-        let kept = ["-", "-", "team", "-"];
-        assert_eq!(texts(app.view(0), "i"), kept);
-        for name in ["Plain", "Wide", "Pair", "Both", "Box", "Branch"] {
-            let press = app.fire(0, click(name)).await;
-            assert!(
-                !matches!(press.outcome, Some(Outcome::Committed { .. })),
-                "{name}: {:?}",
-                press.outcome
-            );
-            assert_eq!(texts(app.view(0), "i"), kept, "{name}");
-        }
-        app.fire(0, click("Line")).await;
-        let save = app.fire(0, click("Save")).await;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let secret = on("cf-input", "cf-input", json!({ "value": "secret" }));
+    committed(&app.fire(0, secret).await);
+    // The declaration of this field allows the same readers as the value.
+    app.fire(0, click("Team")).await;
+    let kept = ["-", "-", "team", "-"];
+    assert_eq!(texts(app.view(0), "i"), kept);
+    for name in ["Plain", "Wide", "Pair", "Both", "Box", "Branch"] {
+        let press = app.fire(0, click(name)).await;
         assert!(
-            matches!(save.outcome, Some(Outcome::Refused { .. })),
-            "{:?}",
-            save.outcome
+            !matches!(press.outcome, Some(Outcome::Committed { .. })),
+            "{name}: {:?}",
+            press.outcome
         );
-        assert_eq!(texts(app.view(1), "p"), [""]);
-        app.shutdown().await;
+        assert_eq!(texts(app.view(0), "i"), kept, "{name}");
     }
+    app.fire(0, click("Line")).await;
+    let save = app.fire(0, click("Save")).await;
+    assert!(
+        matches!(save.outcome, Some(Outcome::Refused { .. })),
+        "{:?}",
+        save.outcome
+    );
+    assert_eq!(texts(app.view(1), "p"), [""]);
+    app.shutdown().await;
 }

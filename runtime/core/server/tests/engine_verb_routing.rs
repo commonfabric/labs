@@ -3117,8 +3117,7 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
 }
 
 /// A call from outside a page has no tab, so nobody states its lists (CLIENT-53).
-/// The engine refuses the handler. The directory, which serves a page with an
-/// answer, runs it on the declared default.
+/// The handler runs on the declared default.
 #[tokio::test]
 async fn a_call_without_a_page_finds_no_list_of_a_tab() {
     let board = [
@@ -3144,7 +3143,7 @@ async fn a_call_without_a_page_finds_no_list_of_a_tab() {
             r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b><span>{s.title}"#,
             1,
         );
-    for (source, title) in [(engine, vec![]), (directory, vec!["Filed 0"])] {
+    for source in [engine, directory] {
         let (dir, hash, lock, _) = seed_source(&source, false);
         let (addr, stop, task) = installed::serve(dir.path()).await;
         let mut caller = board_caller(addr).await;
@@ -3152,20 +3151,13 @@ async fn a_call_without_a_page_finds_no_list_of_a_tab() {
         event.handler = HandlerId(lock.exports.active["verb:entry#Topics.file"]);
         event.arguments.clear();
         let outcome = settle(&mut caller, &event).await;
-        let refused = matches!(&outcome, Outcome::Refused { reason } | Outcome::Rejected { reason }
-            if reason.class() == ReasonClass::Invalid);
-        assert_eq!(refused, title.is_empty(), "{outcome:?}");
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         drop(caller);
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         let stored = stored(dir.path(), &lock, "title");
-        let texts = title.into_iter().map(|title| {
-            let title = commonfabric_core_ir::plan::Text::from(title);
-            commonfabric_core_store::schema::Value::Text(title.index_key().to_vec())
-        });
-        let kept = stored.into_iter().filter(
-            |value| !matches!(value, commonfabric_core_store::schema::Value::Text(t) if t.is_empty()),
-        );
-        assert_eq!(kept.collect::<Vec<_>>(), texts.collect::<Vec<_>>());
+        let title = commonfabric_core_ir::plan::Text::from("Filed 0");
+        let title = commonfabric_core_store::schema::Value::Text(title.index_key().to_vec());
+        assert_eq!(stored, [title]);
     }
 }
