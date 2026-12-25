@@ -93,7 +93,7 @@ fn certified_world(labels: &LabelDictionary) -> World {
 }
 
 /// The label of a public value.
-fn public(labels: &LabelDictionary, certified: bool) -> TimedLabel {
+fn public(labels: &mut LabelDictionary, certified: bool) -> TimedLabel {
     labels
         .intern(Label {
             integrity: certified.then(receipt).into_iter().collect(),
@@ -110,7 +110,7 @@ fn receipt() -> IntegrityAtom {
 }
 
 /// The label of a value that only "reader" may read.
-fn private(labels: &LabelDictionary, certified: bool) -> TimedLabel {
+fn private(labels: &mut LabelDictionary, certified: bool) -> TimedLabel {
     labels
         .intern(Label {
             confidentiality: vec![vec![Atom::User("reader".into())]],
@@ -219,7 +219,7 @@ fn a_part_accepts_the_evidence_inside_an_optional_value_or_a_union() {
         let viewer = session(&labels, "reader", 0);
         let identity = SpaceIdentity::new(&[44; 32]);
         let mut world = certified_world(&labels);
-        let inner = Datum::new(Value::Int(17), private(&labels, true));
+        let inner = Datum::new(Value::Int(17), private(&mut labels, true));
         let value = wrapper.wrap(inner, labels.public());
         let position = (query, ParameterId(1));
         world.query_parameters.insert(position, value.clone());
@@ -253,8 +253,8 @@ fn a_wrapper_does_not_make_the_refusal_of_a_private_value_public() {
             let viewer = session(&labels, name, 0);
             let identity = SpaceIdentity::new(&[44; 32]);
             let mut world = certified_world(&labels);
-            let inner = Datum::new(Value::Int(17), private(&labels, certified));
-            let value = wrapper.wrap(inner, public(&labels, around));
+            let inner = Datum::new(Value::Int(17), private(&mut labels, certified));
+            let value = wrapper.wrap(inner, public(&mut labels, around));
             let position = (query, ParameterId(1));
             world.query_parameters.insert(position, value);
             let (bindings, writers) = Default::default();
@@ -332,8 +332,8 @@ fn a_handler_accepts_an_event_with_the_evidence_inside_an_optional_value_or_a_un
                 Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
             evaluator.origin = EventOrigin::Engine;
             evaluator.trigger = Some(&trigger);
-            let inner = Datum::new(Value::Int(17), private(&labels, certified));
-            let value = wrapper.wrap(inner, public(&labels, around));
+            let inner = Datum::new(Value::Int(17), private(&mut labels, certified));
+            let value = wrapper.wrap(inner, public(&mut labels, around));
             let event = Datum::new(Value::Record([(KEY.0, value)].into()), labels.public());
             let result = evaluator.handler(id, vec![event], 1, &mut labels, 65536);
             let expected = if certified {
@@ -381,8 +381,8 @@ fn an_answer_is_as_private_as_a_choice_between_the_wrappers() {
         let meets = body.add(boolean, Operation::LabelMeets { value, requirement });
         let function = body.finish(&mut plan, boolean, meets);
         let mut labels = LabelDictionary::new();
-        let inner = Datum::new(Value::Int(17), public(&labels, certified));
-        let choice = Wrapper::Union.wrap(inner, private(&labels, false));
+        let inner = Datum::new(Value::Int(17), public(&mut labels, certified));
+        let choice = Wrapper::Union.wrap(inner, private(&mut labels, false));
         let value = Wrapper::Optional.wrap(choice, labels.public());
         let answer = compared(&plan, function, vec![value], &mut labels);
         assert_eq!(*answer.value, Value::Bool(certified));
@@ -415,8 +415,9 @@ fn a_list_that_changes_inside_an_optional_value_is_tested_as_it_is() {
         let meets = body.add(boolean, Operation::LabelMeets { value, requirement });
         let function = body.finish(&mut plan, boolean, meets);
         let mut labels = LabelDictionary::new();
-        let args = [(1, true), (2, certified)]
-            .map(|(value, certified)| Datum::new(Value::Int(value), public(&labels, certified)));
+        let args = [(1, true), (2, certified)].map(|(value, certified)| {
+            Datum::new(Value::Int(value), public(&mut labels, certified))
+        });
         let answer = compared(&plan, function, args.to_vec(), &mut labels);
         assert_eq!(*answer.value, Value::Bool(certified));
     }
