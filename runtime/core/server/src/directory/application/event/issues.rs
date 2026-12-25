@@ -471,14 +471,13 @@ impl Live {
     }
 
     /// Whether the rules of `remote` also run for a later change, which finds
-    /// the same events, and `remote` holds none.
-    fn replaced(&self, remote: &Option<Remote<'_>>) -> HostResult<bool> {
+    /// the same events. The creator's events that `remote` holds pass to it.
+    fn superseded(&self, remote: &Option<Remote<'_>>) -> HostResult<bool> {
         let directory = self.application.directory.upgrade();
         let (Some(Remote { cause, .. }), Some(directory)) = (remote, directory) else {
             return Ok(false);
         };
-        Ok(directory.catalog.superseded(cause)?
-            && self.core.store().queued_issues(cause.id)?.is_empty())
+        directory.catalog.superseded(cause)
     }
 
     fn deferred_scan(&self, ingress: u64) -> HostResult<Option<DeferredScan>> {
@@ -929,7 +928,7 @@ impl Live {
                     false => BTreeMap::new(),
                 };
                 if let Some(&at) = closed.values().max() {
-                    if !self.replaced(&remote)? {
+                    if !self.superseded(&remote)? {
                         opens = opens.into_iter().chain([at]).min();
                         if let Some(scan) = local.as_mut() {
                             scan.wait_for(&closed, instance, rule.handler);
@@ -977,7 +976,7 @@ impl Live {
                     false => BTreeMap::new(),
                 };
                 if let Some(&at) = closed.values().max() {
-                    if !self.replaced(&remote)? {
+                    if !self.superseded(&remote)? {
                         opens = opens.into_iter().chain([at]).min();
                         if let Some(scan) = local.as_mut() {
                             scan.wait_for(&closed, instance, rule.handler);
@@ -1164,7 +1163,7 @@ impl Live {
                         if let Some(Remote { cause, .. }) = &remote {
                             restore::unpin_issue(self.core.store().path(), cause.id, target)?;
                         }
-                        if !self.replaced(&remote)? {
+                        if !self.superseded(&remote)? {
                             opens = opens.into_iter().chain(renews.max(home)).min();
                         }
                         continue;
