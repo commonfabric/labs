@@ -428,7 +428,7 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
     let delegation = Delegation::issue(
         &key(1),
         key(2).did().clone(),
-        None,
+        Some(key(99).did().clone()),
         Kind::ActsFor,
         Scope::ALL,
         0,
