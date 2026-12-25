@@ -73,7 +73,9 @@ fn describe_refusal(reply: &mut Value, json_only: bool) {
 /// The error of a save. One without an answer says how to find out more.
 fn unanswered(error: Box<dyn std::error::Error + Send + Sync>) -> Failure {
     let mut reply = crate::failure(error);
-    if reply["status"] == "unreachable" || reply["status"] == "closing" {
+    // The same command gets no other answer once the session has lost its rights.
+    let closing = reply["status"] == "closing" && reply["reason"] != "authority";
+    if reply["status"] == "unreachable" || closing {
         let message = reply["message"]
             .as_str()
             .unwrap_or("The server closed the session");

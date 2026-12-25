@@ -645,6 +645,15 @@ fn a_save_that_got_no_answer_is_sent_again_and_gives_its_result() {
         saved["lock"].as_str().unwrap()
     );
 
+    // The stored answer also counts when the server can no longer be asked.
+    make_old(&receipt.with_extension("entry"));
+    forget_files();
+    assert_eq!(s.ok(&save)["client_event_id"], id);
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
+
     // Other source, another caller's event and another person do not get it.
     fs::remove_file(&receipt).unwrap();
     forget_files();
@@ -716,6 +725,16 @@ fn a_save_without_an_answer_installs_once_if_the_server_never_got_it() {
     );
 }
 
+/// Moves a journaled request to a time that the server keeps nothing of.
+fn make_old(entry: &Path) {
+    // The time follows the header, the request with its length, and the event.
+    let mut bytes = fs::read(entry).unwrap();
+    let request = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let time = 8 + request + 32;
+    bytes[time..time + 8].copy_from_slice(&1_u64.to_le_bytes());
+    fs::write(entry, bytes).unwrap();
+}
+
 #[test]
 fn a_save_whose_answer_is_too_old_to_ask_for_is_a_new_one_and_says_so() {
     let s = Server::start();
@@ -730,13 +749,7 @@ fn a_save_whose_answer_is_too_old_to_ask_for_is_a_new_one_and_says_so() {
     let entry = s.dir.path().join("journal").join(id);
     fs::remove_file(entry.with_extension("receipt")).unwrap();
     fs::write(s.dir.path().join("lock"), first["lock"].as_str().unwrap()).unwrap();
-    // The time follows the header, the request with its length, and the event.
-    let entry = entry.with_extension("entry");
-    let mut bytes = fs::read(&entry).unwrap();
-    let request = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    let time = 8 + request + 32;
-    bytes[time..time + 8].copy_from_slice(&1_u64.to_le_bytes());
-    fs::write(&entry, bytes).unwrap();
+    make_old(&entry.with_extension("entry"));
 
     // It says so each time.
     for _ in 0..2 {

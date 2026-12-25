@@ -814,8 +814,9 @@ and retry once within the server's retry window.
   `outcome_target`. An admitted event can still settle. `not-recorded` may
   mean the server trimmed the record.
 - `replay ID` resends the journaled request to the same deployment within
-  its retry window. Use this for a lost `create` reply too. For a lost `save`
-  reply repeat the `save`, which also writes the lock.
+  its retry window. Use this for a lost reply to `create` or to a `save` with
+  `--first` too. For any other lost `save` reply repeat the `save` without
+  `--event-id`, which also writes the lock.
   A committed call can still return its receipt after you lose access to
   an instance passed as an argument. A new event ID would request a separate
   action.
