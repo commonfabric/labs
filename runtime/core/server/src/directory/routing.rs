@@ -2915,7 +2915,7 @@ impl Shared {
         }
     }
 
-    fn unpublished_cut(&self, home: SpaceId) -> Option<(u64, u64)> {
+    pub(super) fn unpublished_cut(&self, home: SpaceId) -> Option<(u64, u64)> {
         self.heads.get(home).and_then(|head| {
             let p = head.root.positions();
             let cut = (p.generation, p.space_position);
