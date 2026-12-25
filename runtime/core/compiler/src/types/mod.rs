@@ -802,6 +802,8 @@ pub(crate) struct Facts<'a> {
     pub instance_args: Map<(String, u32), Ty>,
     pub instance_sites: Map<(String, u32), String>,
     pub listing_permissions: Set<(String, u32)>,
+    /// Patterns that a runtime update must never loosen.
+    pub never_relax: Set<(String, u32)>,
     pub issue_attributes: Map<(String, u32), Attributes>,
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,

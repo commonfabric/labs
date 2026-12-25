@@ -16,6 +16,11 @@ pub(super) const INVITATIONS: u32 = 3;
 pub(super) const BINDINGS: u32 = 4;
 pub(super) const REDEMPTIONS: u32 = 5;
 pub(super) const INSTALLERS: u32 = 6;
+// 7 to 10 are in `following/cutover.rs`.
+/// The lineages whose plans no runtime update may loosen, by an owner's
+/// statement (LIFE-91). A server that does not know this projection can still
+/// open the space, which it cannot with an unknown administration record.
+pub(super) const NEVER_RELAX: u32 = 11;
 
 pub(super) fn definition(number: u32) -> Definition {
     Definition {

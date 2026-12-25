@@ -462,7 +462,7 @@ fn save_with_imports(
 }
 
 fn install(space: &mut SpaceInstance, id: u8, p: &ExecutablePlan, text: &str) -> Saved {
-    let SaveResult::Saved(result) = save(
+    let SaveResult::Saved(result, _) = save(
         space,
         session(OWNER),
         request(&[id; 16], SaveCondition::None),
@@ -680,7 +680,7 @@ fn conditional_saves_detect_handler_and_comment_edits_in_either_order() {
                     if id == 2 { "// A" } else { "// B" },
                 )
             };
-            let SaveResult::Saved(winner) = apply(&mut s, first).unwrap() else {
+            let SaveResult::Saved(winner, _) = apply(&mut s, first).unwrap() else {
                 panic!()
             };
             assert_eq!(winner.revision, 2);
@@ -841,7 +841,7 @@ fn saving_an_earlier_source_is_the_next_revision_and_keeps_every_row() {
         panic!()
     };
     assert_eq!(checked.refusal, None);
-    let SaveResult::Saved(returned) = again(&retired, &[5; 16], false).unwrap() else {
+    let SaveResult::Saved(returned, _) = again(&retired, &[5; 16], false).unwrap() else {
         panic!()
     };
     assert_eq!((returned.plan_hash, returned.revision), (first, 3));
@@ -1139,6 +1139,7 @@ fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
         assert_eq!(result.diagnostics, ["compiled"]);
         assert_eq!(
             result
+                .comparison
                 .changes
                 .iter()
                 .any(|c| matches!(c.change, Change::AddedField { .. })),
@@ -1258,7 +1259,11 @@ fn save_over(
             compiler_version: "v1",
             lock: &names,
             previous_lock: previous,
-            recompiled: recompiled.as_ref().map(|(bundle, plan)| (*bundle, plan)),
+            recompiled: recompiled.as_ref().map(|(bundle, plan)| Recompiled {
+                bundle: *bundle,
+                plan,
+                imports: &[],
+            }),
             consumers: &[],
             diagnostics: vec![],
         })
@@ -1271,7 +1276,7 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     let mut s = f.create();
     let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
     let first = request(&[1; 16], SaveCondition::Absent);
-    let SaveResult::Saved(saved) = save_over(&mut s, first, &strict, None).unwrap() else {
+    let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
         panic!()
     };
     let bundle = saved.bundle_id.unwrap();
@@ -1303,10 +1308,11 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
         panic!()
     };
     assert_eq!(result.refusal, None);
-    assert_eq!(result.changes.len(), 1);
-    assert_eq!(result.changes[0].change, Change::LoosenedConfidentiality);
-    assert_eq!(result.by_runtime, result.changes);
-    let SaveResult::Saved(second) = save_over(&mut s, next, &loose, basis).unwrap() else {
+    let changes = result.comparison.changes;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].change, Change::LoosenedConfidentiality);
+    assert_eq!(result.comparison.by_runtime, changes);
+    let SaveResult::Saved(second, _) = save_over(&mut s, next, &loose, basis).unwrap() else {
         panic!()
     };
 
@@ -1323,6 +1329,98 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
     versions(&s);
     drop(s);
     versions(&f.open());
+}
+
+/// T-LIFE-31. An owner states that no runtime update loosens a pattern. That holds
+/// until an owner withdraws it, also while the pattern has no instance.
+#[test]
+fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
+    let f = Fixture::new("never-relax");
+    let mut s = f.create();
+    let owner = session(OWNER);
+    let writer = session(WRITER);
+    grant(&mut s, WRITER, Role::Writer);
+    let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
+    let first = request(&[1; 16], SaveCondition::Absent);
+    let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
+        panic!()
+    };
+    let bundle = saved.bundle_id.unwrap();
+    let refusal = |s: &mut SpaceInstance, next: &ExecutablePlan, again: &ExecutablePlan| {
+        let check = SaveRequest {
+            check: true,
+            ..request(&[2; 16], SaveCondition::Revision(1))
+        };
+        let result = save_over(s, check, next, Some((bundle, again))).unwrap();
+        let SaveResult::Checked(result) = result else {
+            panic!()
+        };
+        result.refusal
+    };
+    let held = |s: &mut SpaceInstance| match refusal(s, &loose, &loose) {
+        None => false,
+        Some(SaveRefusal::HeldBack {
+            difference,
+            by_owner: true,
+            by_source: false,
+        }) => {
+            assert_eq!(difference.kind.name(), "confidentiality relaxed");
+            true
+        }
+        Some(other) => panic!("{other:?}"),
+    };
+    let listed = |s: &SpaceInstance| {
+        let all = s.lineages(OWNER).unwrap().into_iter();
+        all.map(|v| v.never_relax).collect::<Vec<_>>()
+    };
+    let created = s.instantiate(writer, LINEAGE, &BTreeMap::new(), false, 100);
+    let instance = created.unwrap().instance_id;
+    assert!(!held(&mut s));
+    assert_eq!(listed(&s), [false]);
+
+    policy(s.set_runtime_updates(writer, LINEAGE, true, 100));
+    assert!(!held(&mut s));
+    s.set_runtime_updates(owner, LINEAGE, true, 100).unwrap();
+    assert!(held(&mut s));
+    assert_eq!(listed(&s), [true]);
+    policy(s.set_runtime_updates(writer, LINEAGE, false, 100));
+
+    // The source can take back what the compiler loosened. What the source loosens
+    // itself is refused as such.
+    assert_eq!(refusal(&mut s, &strict, &loose), None);
+    assert!(matches!(
+        refusal(&mut s, &loose, &strict),
+        Some(SaveRefusal::Upgrade(
+            UpgradeRejection::LoosenedConfidentiality(_)
+        ))
+    ));
+
+    // Whoever made an instance can remove it, and ends no statement of an owner.
+    s.remove(writer, instance, 100).unwrap();
+    assert!(held(&mut s));
+    drop(s);
+
+    let mut s = f.open();
+    assert!(held(&mut s), "after the server opens the space again");
+    s.set_runtime_updates(owner, LINEAGE, false, 100).unwrap();
+    assert!(!held(&mut s));
+    assert_eq!(listed(&s), [false]);
+
+    // The statement ends with the lineage, and it is about this lineage alone.
+    s.set_runtime_updates(owner, LINEAGE, true, 100).unwrap();
+    let mut unrelated = strict.clone();
+    unrelated.header.lineage = LineageId([7; 32]);
+    let unknown = s.set_runtime_updates(owner, unrelated.header.lineage, true, 100);
+    assert!(matches!(
+        unknown,
+        Err(AdminError::Refused(ReasonClass::NotFound))
+    ));
+    assert!(s.never_relaxes(&strict).unwrap());
+    assert!(!s.never_relaxes(&unrelated).unwrap());
+    unrelated.interface.never_relax = true;
+    assert!(s.never_relaxes(&unrelated).unwrap());
+    s.forget(owner, LINEAGE, 100).unwrap();
+    assert!(!s.never_relaxes(&strict).unwrap());
 }
 
 #[test]
@@ -1360,7 +1458,10 @@ fn a_plan_is_a_basis_only_once_it_is_known_to_come_from_its_source() {
         .unwrap();
     let (plan, _) = s.compiled_version(LINEAGE, u64::MAX).unwrap().unwrap();
     assert_eq!(plan, running.plan_hash);
-    assert!(matches!(save(&mut s, &[3; 16]), Ok(SaveResult::Saved(_))));
+    assert!(matches!(
+        save(&mut s, &[3; 16]),
+        Ok(SaveResult::Saved(_, _))
+    ));
 }
 
 #[test]
@@ -1494,7 +1595,7 @@ fn check_and_save_refuse_dropped_or_retyped_row_links() {
     }
     assert!(matches!(
         save(&mut s, owner, req, &p, "keep"),
-        Ok(SaveResult::Saved(_))
+        Ok(SaveResult::Saved(_, _))
     ));
 }
 
@@ -1821,14 +1922,15 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
         branch: Some(id),
         ..request(&[2; 16], SaveCondition::Revision(1))
     };
-    let SaveResult::Rehearsed(saved, changes, _) =
+    let SaveResult::Rehearsed(saved, comparison) =
         save(&mut s, owner, req, &extended(true), "upgrade").unwrap()
     else {
         panic!()
     };
     assert_eq!(saved.revision, 2);
     assert!(
-        changes
+        comparison
+            .changes
             .iter()
             .any(|c| matches!(c.change, Change::AddedField { .. }))
     );
@@ -1965,7 +2067,7 @@ fn one_queue_turn_has_one_winner_and_retries_are_scoped_to_the_actor() {
         assert!(matches!(
             outcomes.as_slice(),
             [
-                Ok(SaveResult::Saved(Saved { revision: 2, .. })),
+                Ok(SaveResult::Saved(Saved { revision: 2, .. }, _)),
                 Err(AdminError::Save(SaveRefusal::Condition {
                     present_revision: Some(2)
                 }))
@@ -3242,7 +3344,7 @@ impl Texts {
         let mut s = f.create();
         assert!(matches!(
             self.save(&mut s, 1, false),
-            Ok(SaveResult::Saved(_))
+            Ok(SaveResult::Saved(_, _))
         ));
         s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
             .unwrap();
@@ -3298,7 +3400,7 @@ fn a_save_adds_an_index_to_more_rows_than_one_transaction_can_rewrite() {
     let mut replay = copy.create().into_store().unwrap();
     let mut s = NARROW.populated(&f, LARGE_ROWS, LARGE_BATCH);
     let hash = executable_hash(&NARROW.plan(true)).unwrap();
-    let SaveResult::Saved(saved) = NARROW.save(&mut s, 2, true).unwrap() else {
+    let SaveResult::Saved(saved, _) = NARROW.save(&mut s, 2, true).unwrap() else {
         panic!()
     };
     assert_eq!((saved.revision, saved.plan_hash), (2, hash));
@@ -3356,7 +3458,7 @@ fn a_save_that_exceeds_the_commit_limit_is_refused_and_keeps_the_running_plan() 
     drop(s);
     let mut s = f.open();
     assert_eq!(s.running(LINEAGE).unwrap().plan_hash, first.plan_hash);
-    let SaveResult::Saved(next) = WIDE.save(&mut s, 3, false).unwrap() else {
+    let SaveResult::Saved(next, _) = WIDE.save(&mut s, 3, false).unwrap() else {
         panic!()
     };
     assert_eq!(next.revision, 2);

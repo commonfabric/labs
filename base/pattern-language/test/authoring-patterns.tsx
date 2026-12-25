@@ -298,3 +298,17 @@ export function nullableReference(
   reference({ title: null });
   reference.bind({ title: null });
 }
+
+export function runtimeUpdateChecks() {
+  const body = () => ({ [UI]: <p>text</p> });
+  const stated = pattern(body, { runtimeUpdates: "never-relax" });
+  const declared = pattern<object, { title: string }>(
+    () => ({ title: "" }),
+    { runtimeUpdates: "never-relax" },
+  );
+  // @ts-expect-error A source states only that updates never relax it.
+  pattern(body, { runtimeUpdates: "allow" });
+  // @ts-expect-error The options name no other setting.
+  pattern(body, { updates: "never-relax" });
+  return { stated, declared };
+}

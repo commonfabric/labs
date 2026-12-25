@@ -754,9 +754,8 @@ fn defaults_renames_and_retirement_preserve_physical_rows_and_never_attest_a_def
     assert_eq!((report.rows_rewritten, report.turns_run), (0, 0));
     let old = space.row(R, id(0)).unwrap().unwrap();
     assert_eq!(old.fields[&G.0], Stored::Bool(true));
-    let default = space.label(old.field_labels[&G.0]).unwrap();
-    assert!(default.integrity().is_empty());
-    assert_eq!(default.confidentiality(), &[vec![Atom::User("Ada".into())]]);
+    // The default has neither evidence nor the rule of its field.
+    assert_eq!(old.field_labels[&G.0], 0);
     assert_eq!(
         space
             .label(old.field_labels[&F.0])
@@ -980,30 +979,37 @@ fn raised_integrity_checks_the_last_row_and_cannot_borrow_the_row_issuer() {
     }
 }
 
+/// A rule about who may read is added by each read, so a stricter one rewrites
+/// no row, also where a rule that needs evidence rewrites it.
 #[test]
-fn tightening_rewrites_each_affected_header_once_without_changing_values() {
-    let fixture = Fixture::new();
-    let a = plan();
-    let mut b = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
-    b.relations.get_mut(&R).unwrap().policies.declared_floor = Some(P);
-    let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
-    let mut store = fixture.populate(&a, 12);
-    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
-    let report = finish(
-        &mut space,
-        check(&a, &b, &lock(&[]), &lock(&[POLICY])),
-        event(1),
-    )
-    .unwrap();
-    assert_eq!(report.rows_rewritten, 12);
-    for n in 0..12 {
-        let row = space.row(R, id(n)).unwrap().unwrap();
-        assert_eq!(row.fields[&F.0], Stored::Int(n as i64));
-        assert_eq!(
-            space.label(row.labels.declared).unwrap().confidentiality(),
-            &[vec![Atom::User("Ada".into())]]
-        );
-        assert_eq!(row.visibility[&Index::Owner], row.labels.declared);
+fn a_stricter_label_is_not_written_into_stored_rows() {
+    let public = policy(&[], authored());
+    let stricter = policy(&["Ada"], IntegrityExpr::None);
+    let both = policy(&["Ada"], authored());
+    for (policy, rewritten) in [(stricter, 0), (both, 12), (public, 12)] {
+        let fixture = Fixture::new();
+        let a = plan();
+        let mut b = labeled(FIELD, policy);
+        b.relations.get_mut(&R).unwrap().policies.declared_floor = Some(P);
+        let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+        let mut store = fixture.populate(&a, 12);
+        for n in 0..12 {
+            attest(&mut store, n);
+        }
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let rows = |space: &UpgradeSpace<'_>| {
+            let row = |n| space.row(R, id(n)).unwrap().unwrap();
+            (0..12)
+                .map(row)
+                .map(|row| (row.fields, row.field_labels, row.labels, row.visibility))
+                .collect::<Vec<_>>()
+        };
+        let before = rows(&space);
+        let (old, new) = (lock(&[]), lock(&[POLICY]));
+        let input = check(&a, &b, &old, &new);
+        let report = finish(&mut space, input, event(1)).unwrap();
+        assert_eq!(report.rows_rewritten, rewritten);
+        assert_eq!(rows(&space), before);
     }
 }
 
@@ -1466,7 +1472,8 @@ fn a_migrated_row_keeps_each_sources_rule_about_existence() {
     ];
     for (case, rule) in rules.into_iter().enumerate() {
         // The rows of `R` move to a second relation, which states no rule. A
-        // later plan states one there, and the last one joins both in `R`.
+        // later plan states one there, and the last one joins both in `R`, whose own
+        // rule each read adds.
         let mut a = plan();
         a.policies.insert(P, policy(&["Ada"], IntegrityExpr::None));
         rule(&mut a.relations.get_mut(&R).unwrap().policies, P);
@@ -1577,11 +1584,7 @@ fn a_migrated_row_keeps_each_sources_rule_about_existence() {
             .migrations
             .insert(joined, mapping(&add, &[(R, F), (OTHER, G)]));
         finish(&mut space, input, event(3)).unwrap();
-        assert_eq!(
-            readers(&space, R),
-            [[ada.clone(), bo.clone()], [ada, bo]],
-            "{case}"
-        );
+        assert_eq!(readers(&space, R), [[bo.clone()], [bo]], "{case}");
     }
 }
 
@@ -1589,11 +1592,14 @@ fn a_migrated_row_keeps_each_sources_rule_about_existence() {
 fn interruption_before_publication_keeps_the_old_plan_and_live_writes() {
     let fixture = Fixture::new();
     let a = plan();
-    let b = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let b = labeled(FIELD, policy(&[], authored()));
     let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
     let (old, new) = (lock(&[]), lock(&[POLICY]));
     {
         let mut store = fixture.populate(&a, 32);
+        for n in 0..32 {
+            attest(&mut store, n);
+        }
         let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
         let mut engine = UpgradeEngine::begin(
             &mut space,
@@ -1626,7 +1632,7 @@ fn interruption_before_publication_keeps_the_old_plan_and_live_writes() {
 #[test]
 fn an_upgrade_with_a_commit_that_is_too_large_keeps_the_old_plan() {
     let a = plan();
-    let b = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let b = labeled(FIELD, policy(&[], authored()));
     let (a, b) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
     let (old, new) = (lock(&[]), lock(&[POLICY]));
     for (file, table) in [
@@ -1635,6 +1641,9 @@ fn an_upgrade_with_a_commit_that_is_too_large_keeps_the_old_plan() {
     ] {
         let fixture = Fixture::new();
         let mut store = fixture.populate(&a, 3);
+        for n in 0..3 {
+            attest(&mut store, n);
+        }
         let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
         let engine = UpgradeEngine::begin(
             &mut space,
@@ -2166,7 +2175,7 @@ fn retained_collection_checks_the_pinned_child_relation_across_parent_upgrades()
 fn retained_consumer_can_upgrade_after_provider_migration_and_reopen() {
     let fixture = Fixture::new();
     let parent = plan();
-    let next = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let next = labeled(FIELD, policy(&[], authored()));
     let mut consumer = retained_input();
     consumer.header.lineage = CONSUMER;
     let interface = InterfaceId(8);
@@ -2200,6 +2209,7 @@ fn retained_consumer_can_upgrade_after_provider_migration_and_reopen() {
     );
     {
         let mut store = fixture.populate(&a, 1);
+        attest(&mut store, 0);
         consumer_root(
             &mut store,
             &c,
@@ -2474,7 +2484,7 @@ fn cross_generation_binding(generated_provider: bool) {
 fn consumer_upgrade_reads_the_published_schema_of_an_inherited_provider() {
     let fixture = Fixture::new();
     let initial = plan();
-    let first = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let first = labeled(FIELD, policy(&[], authored()));
     let mut second = first.clone();
     stored(&mut second, &[(F, field(INT)), (G, field(INT))]);
     let fields = &mut second.relations.get_mut(&R).unwrap().fields;
@@ -2497,6 +2507,7 @@ fn consumer_upgrade_reads_the_published_schema_of_an_inherited_provider() {
     };
     {
         let mut store = fixture.populate(&a, 1);
+        attest(&mut store, 0);
         let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
         finish(
             &mut space,

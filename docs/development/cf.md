@@ -312,7 +312,10 @@ cf read "$app/count"
   [show a pending action](../common/patterns/compiled.md#show-a-pending-action)
   until then, and the notice remains. A `VIEW-11` notice names a read that
   scans or searches a collection. A `PLAN-104` notice says which values and
-  grants a guest receives. A replay can return the recorded installation
+  grants a guest receives. A `stored-rows` notice names a field or list that
+  now has `CurrentPrincipal` among its readers. On a read, that is the person
+  who reads, so the rule alone closes neither the rows that are already stored
+  nor a new row. A replay can return the recorded installation
   without compiling again or repeating the notices.
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An unknown
@@ -323,13 +326,14 @@ cf read "$app/count"
   writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
-- An update can add a public stored column with a literal default, such as
-  `note: Default<string, "">`, to a populated record table. The store reads
+- An update can add a stored column with a literal default, such as
+  `note: Default<string, "">`, to a populated record table. The column can be
+  confidential. The store reads
   that default without rewriting existing rows or crediting a writer.
   Changing the default later leaves those values intact. This applies to
   plain scalar columns with inline values when the update only adds
-  columns to that table. A default needing a separate blob or a policy
-  label requires migration for existing rows.
+  columns to that table. A default needing a separate blob, or a field that
+  only certain writers may write, requires migration for existing rows.
 - An update keeps the search index of a `searchText` call that searches the
   same stored fields of the same collection in the same order. The server
   builds the index again when someone next opens or writes to the pattern if
@@ -462,6 +466,13 @@ cf read "$app/count"
   [number and text encodings](#read-and-call) for negative zero, NaN,
   infinities or unpaired surrogates. `remove SPACE INSTANCE` removes an instance.
   `forget SPACE LINEAGE` forgets an unused lineage.
+- `runtime-updates SPACE LINEAGE never-relax` states, as an owner, that no
+  update of the runtime loosens a pattern, for example a label or who may
+  write. A save is then refused if it keeps something that only a newer
+  compiler loosened. The statement does not hold back a release that a follow
+  installs, because that is the publisher's update. `allow` withdraws the
+  statement. It leaves a statement in the pattern's source as it is. `lineages`
+  shows the statement in the column `neverRelax`.
 - `delete SPACE` requests reviewed deletion of the space.
 
 ## Releases and following

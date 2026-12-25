@@ -75,7 +75,7 @@ pub enum Audience {
 
 pub type InvitationId = [u8; 16];
 /// Built-in verb names and permanent wire identifiers for description.
-pub const SPACE_VERBS: [(&str, SpaceVerbId); 20] = [
+pub const SPACE_VERBS: [(&str, SpaceVerbId); 21] = [
     ("grant", SpaceVerbId::Grant),
     ("revoke", SpaceVerbId::Revoke),
     ("leave", SpaceVerbId::Leave),
@@ -96,6 +96,7 @@ pub const SPACE_VERBS: [(&str, SpaceVerbId); 20] = [
     ("unname", SpaceVerbId::Unname),
     ("record-delegation", SpaceVerbId::RecordDelegation),
     ("revoke-delegation", SpaceVerbId::RevokeDelegation),
+    ("runtime-updates", SpaceVerbId::RuntimeUpdates),
 ];
 
 /// Permanent handler identifiers within the reserved instance.
@@ -122,6 +123,8 @@ pub enum SpaceVerbId {
     Unname = 18,
     RecordDelegation = 19,
     RevokeDelegation = 20,
+    // 21 to 28 belong to releases and following.
+    RuntimeUpdates = 29,
 }
 
 pub use Surface as ReviewSurface;

@@ -11,7 +11,7 @@ use commonfabric_core_verify::{
     BOOTSTRAP_EXECUTION_PROFILE,
     upgrade::{
         LockScope, LockSnapshot,
-        compare::{Difference, Kind, differences, identifiers},
+        compare::{Difference, Kind, Linked, differences, identifiers, loosened},
     },
 };
 
@@ -618,6 +618,7 @@ fn a_reviewer_looks_first_at_what_weakens_a_protection_or_loses_data() {
         ConfidentialityRelaxed,
         IntegrityRelaxed,
         Writers,
+        WritersRemoved,
         IdentifierRetired,
         Unpaired,
     ];
@@ -724,16 +725,22 @@ fn a_child_with_a_new_hash_is_no_difference_of_its_parent() {
 
 #[test]
 fn an_embedded_pattern_that_receives_other_data_is_listed() {
+    let with_two_handlers = || {
+        let mut plan = plan();
+        let handler = plan.handlers[&HANDLER].clone();
+        plan.handlers.insert(HandlerId(20), handler);
+        plan
+    };
     // A use holds its bindings where it repeats for each row, and the page
     // holds them where the pattern is mounted once.
     let in_use = |binding: &Binding| {
-        let mut plan = plan();
+        let mut plan = with_two_handlers();
         let bindings = [(INPUT, binding.clone())].into();
         plan.sub_plans.insert(CHILD, child(bindings));
         plan
     };
     let in_page = |binding: &Binding| {
-        let mut plan = plan();
+        let mut plan = with_two_handlers();
         plan.sub_plans.insert(CHILD, child(Default::default()));
         template(&mut plan).root = TemplateNode::Application {
             sub_plan: CHILD,
@@ -811,13 +818,179 @@ fn an_embedded_pattern_that_receives_other_data_is_listed() {
         // The columns are read by the functions of the page's query.
         assert!(!differences(&with(&column(FIELD)), &with(&column(FieldId(20)))).is_empty());
     }
-    let found = between(&in_use(&column(FIELD)), &plan());
+    let found = between(&in_use(&column(FIELD)), &with_two_handlers());
     assert_eq!(found, [(Reads, "embedded pattern", Some(13))]);
 
     // The page can bind what the use bound before.
     let verb = verb(HANDLER, 0);
     let found = between(&in_use(&verb), &in_page(&verb));
-    assert!(found.iter().all(|(kind, ..)| *kind != Writers), "{found:?}");
+    let writes = |kind: &Kind| matches!(kind, Writers | WritersRemoved);
+    assert!(!found.iter().any(|(kind, ..)| writes(kind)), "{found:?}");
+}
+
+/// T-LIFE-31. What a compiler loosens counts in the plan that forbids it and in each
+/// plan that this one links, also where the root did not change itself.
+#[test]
+fn a_plan_forbids_a_later_compile_to_loosen_it_and_what_it_links() {
+    let hash = |n| PlanHash([n; 32]);
+    let linking = |target, stated| {
+        let mut plan = plan();
+        let mut used = child(Default::default());
+        used.target = SubPlanTarget::Plan { hash: target };
+        plan.sub_plans.insert(CHILD, used);
+        plan.interface.never_relax = stated;
+        plan
+    };
+    // The later compile lets everybody read what the innermost plan restricted.
+    let inner = |strict: bool| {
+        let mut plan = plan();
+        if !strict {
+            plan.views.get_mut(&VIEW).unwrap().label = LabelExpr::Dynamic;
+        }
+        plan
+    };
+    let found = |[root, middle, innermost]: [bool; 3], stated, reverse: bool| {
+        let version = |first, strict| {
+            let mut innermost_plan = inner(strict);
+            innermost_plan.interface.never_relax = innermost;
+            let plans: BTreeMap<_, _> = [
+                (hash(first + 1), linking(hash(first), middle)),
+                (hash(first), innermost_plan),
+            ]
+            .into();
+            (linking(hash(first + 1), root), plans)
+        };
+        let (old, new) = (version(10, !reverse), version(20, reverse));
+        let [old, new] = [&old, &new].map(|(root, plans)| Linked { root, plans });
+        assert_eq!(differences(old.root, new.root), BTreeSet::new());
+        let found = loosened(old, new, stated).into_iter();
+        found.map(|(at, d)| (at, d.kind)).collect::<Vec<_>>()
+    };
+    let relaxed = [(Some(hash(10)), ConfidentialityRelaxed)];
+    let none = [false; 3];
+    assert_eq!(found(none, false, false), []);
+    for (states, owner) in [
+        (none, true),
+        ([true, false, false], false),
+        ([false, true, false], false),
+        ([false, false, true], false),
+    ] {
+        assert_eq!(found(states, owner, false), relaxed, "{states:?}");
+        assert_eq!(found(states, owner, true), [], "{states:?}");
+    }
+}
+
+#[test]
+fn a_linked_plan_without_a_counterpart_counts_as_loosened() {
+    let linking = |target| {
+        let mut plan = plan();
+        let mut used = child(Default::default());
+        used.target = target;
+        plan.sub_plans.insert(CHILD, used);
+        plan
+    };
+    let [one, two] = [1, 2].map(|n| SubPlanTarget::Plan {
+        hash: PlanHash([n; 32]),
+    });
+    let reference = SubPlanTarget::Reference {
+        interface: InterfaceId(14),
+    };
+    let none = BTreeMap::new();
+    let found = |old: &ExecutablePlan, new: &ExecutablePlan, stated| {
+        let [old, new] = [old, new].map(|root| Linked { root, plans: &none });
+        let found = loosened(old, new, stated).into_iter();
+        found.map(|(_, d)| (d.kind, d.at)).collect::<Vec<_>>()
+    };
+    let (one, two, reference) = (linking(one), linking(two), linking(reference));
+    let missing = (Unpaired, Some(CHILD.0));
+    assert_eq!(found(&one, &one, true), []);
+    assert_eq!(found(&one, &two, true), [missing]);
+    assert_eq!(found(&one, &two, false), []);
+    assert!(found(&one, &reference, true).contains(&missing));
+    assert_eq!(found(&one, &reference, false), []);
+    // The pattern is no longer embedded.
+    assert!(!found(&one, &plan(), true).contains(&missing));
+}
+
+/// The source moves the pattern that the compiler loosened, unchanged or with another
+/// change, into a pattern of its own.
+#[test]
+fn a_linked_plan_is_compared_where_the_source_moved_it() {
+    let [strict, loose, moved, frame] = [1, 2, 3, 4].map(|n| PlanHash([n; 32]));
+    let inner = |loose: bool| {
+        let mut plan = plan();
+        if loose {
+            plan.views.get_mut(&VIEW).unwrap().label = LabelExpr::Dynamic;
+        }
+        plan
+    };
+    let linking = |site: u32, target, view: u32| {
+        let mut plan = plan();
+        let mut used = child(Default::default());
+        used.target = SubPlanTarget::Plan { hash: target };
+        plan.sub_plans.insert(SubPlanUseId(site), used);
+        let exported = plan.views[&VIEW].clone();
+        plan.views = [(ViewId(view), exported)].into();
+        plan.interface.verbs = Default::default();
+        plan
+    };
+    let mut changed = inner(true);
+    changed.constants[0] = Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 2 },
+    };
+    let old = (linking(40, strict, 50), [(strict, inner(false))].into());
+    let found = |plans: Vec<(PlanHash, ExecutablePlan)>, root| {
+        let new: (_, BTreeMap<_, _>) = (root, plans.into_iter().collect());
+        let old: &(_, BTreeMap<_, _>) = &old;
+        let [old, new] = [old, &new].map(|(root, plans)| Linked { root, plans });
+        let found = loosened(old, new, true).into_iter();
+        let found = found.filter(|(at, _)| at.is_some());
+        found.map(|(at, d)| (at, d.kind)).collect::<Vec<_>>()
+    };
+    let relaxed = [(Some(strict), ConfidentialityRelaxed)];
+    let again = found(vec![(loose, inner(true))], linking(40, loose, 50));
+    assert_eq!(again, relaxed);
+    for (hash, plan) in [(loose, inner(true)), (moved, changed)] {
+        let plans = vec![(hash, plan), (frame, linking(41, hash, 51))];
+        assert_eq!(found(plans, linking(42, frame, 50)), relaxed);
+    }
+    let kept = vec![(strict, inner(false)), (frame, linking(41, strict, 51))];
+    assert_eq!(found(kept, linking(42, frame, 50)), []);
+}
+
+#[test]
+fn only_a_change_that_can_let_more_through_loosens() {
+    let loosens = [ConfidentialityRelaxed, IntegrityRelaxed, Writers, Unpaired];
+    let rest = [
+        ConfidentialityTightened,
+        IntegrityTightened,
+        WritersRemoved,
+        Sends,
+        Stored,
+        Interface,
+        Reads,
+        IdentifierRetired,
+        IdentifierAdded,
+        Code,
+    ];
+    assert!(loosens.iter().all(|kind| kind.loosens()));
+    assert!(!rest.iter().any(|kind| kind.loosens()));
+
+    // The next version of the source can drop the statement. The compiler cannot.
+    let mut stated = plan();
+    stated.interface.never_relax = true;
+    let kinds = |old: &ExecutablePlan, new: &ExecutablePlan| {
+        let found = between(old, new).into_iter();
+        found
+            .map(|(kind, part, _)| (kind, part))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&stated, &plan()), [(IntegrityRelaxed, "never relax")]);
+    assert_eq!(
+        kinds(&plan(), &stated),
+        [(IntegrityTightened, "never relax")]
+    );
 }
 
 #[test]
@@ -1280,6 +1453,15 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| field(plan).floor = None),
         [(ConfidentialityRelaxed, "floor", Some(2))]
     );
+    // The rule of a relation holds for its fields. A restriction that moves there
+    // lets nobody else read the field, and one that moves back does.
+    let mut moved = plan();
+    let floor = field(&mut moved).floor.take();
+    relation(&mut moved).policies.declared_floor = floor;
+    let tightened = [(ConfidentialityTightened, "floor", Some(1))];
+    assert_eq!(between(&plan(), &moved), tightened);
+    let relaxed = [(ConfidentialityRelaxed, "floor", Some(1))];
+    assert_eq!(between(&moved, &plan()), relaxed);
     assert_eq!(
         changed(|plan| field(plan).ty.requires_integrity = Some(OTHER)),
         [(IntegrityTightened, "field type", Some(2))]
@@ -1296,7 +1478,7 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(writer),
         [
             (IntegrityTightened, "floor", Some(2)),
-            (Writers, "floor", Some(2))
+            (WritersRemoved, "floor", Some(2))
         ]
     );
     assert_eq!(
@@ -1305,7 +1487,7 @@ fn every_kind_of_change_is_listed_at_its_number() {
     );
     assert_eq!(
         changed(|plan| handler(plan).effects.writes_through_parameters.clear()),
-        [(Writers, "handler", Some(5))]
+        [(WritersRemoved, "handler", Some(5))]
     );
     // A second handler, and a second rule.
     let second = |plan: &mut ExecutablePlan| {
@@ -1319,7 +1501,12 @@ fn every_kind_of_change_is_listed_at_its_number() {
     assert_eq!(changed(second), found);
     let mut two = plan();
     second(&mut two);
-    assert_eq!(between(&two, &plan()), found);
+    // A handler that is gone writes nothing more.
+    let gone = [
+        (WritersRemoved, "handler", Some(20)),
+        (Interface, "handler", Some(20)),
+    ];
+    assert_eq!(between(&two, &plan()), gone);
     assert_eq!(
         changed(|plan| {
             second(plan);
@@ -1337,7 +1524,11 @@ fn every_kind_of_change_is_listed_at_its_number() {
     two.rules.insert(RuleId(20), rule);
     let found = [(Writers, "rule", Some(20)), (Sends, "rule", Some(20))];
     assert_eq!(between(&plan(), &two), found);
-    assert_eq!(between(&two, &plan()), found);
+    let gone = [
+        (WritersRemoved, "rule", Some(20)),
+        (Sends, "rule", Some(20)),
+    ];
+    assert_eq!(between(&two, &plan()), gone);
     // Another parameter bound to the same input writes one more field.
     assert_eq!(
         changed(|plan| {
@@ -1378,13 +1569,26 @@ fn every_kind_of_change_is_listed_at_its_number() {
     let number = SubPlanUseId(13);
     assert_eq!(
         changed(|plan| relation(plan).owner_column = Some(FIELD)),
-        [(Writers, "owner", Some(1))]
+        [(WritersRemoved, "owner", Some(1))]
     );
+    let mut owned = plan();
+    relation(&mut owned).owner_column = Some(FIELD);
+    assert_eq!(between(&owned, &plan()), [(Writers, "owner", Some(1))]);
     assert_eq!(
         changed(|plan| relation(plan).kind = RowKind::Statement { subject: FIELD }),
+        [(WritersRemoved, "statement", Some(1))]
+    );
+    let mut statement = plan();
+    relation(&mut statement).kind = RowKind::Statement { subject: FIELD };
+    assert_eq!(
+        between(&statement, &plan()),
         [(Writers, "statement", Some(1))]
     );
     let holes = || [(HoleId(0), INPUT)].into_iter().collect();
+    let mut edited = plan();
+    edited.interface.text_editors = [(VIEW, holes())].into_iter().collect();
+    let gone = [(WritersRemoved, "editor", Some(7))];
+    assert_eq!(between(&edited, &plan()), gone);
     assert_eq!(
         changed(|plan| {
             plan.interface.text_editors = [(VIEW, holes())].into_iter().collect();
@@ -1761,7 +1965,9 @@ fn the_exports_and_embedded_parts_of_a_plan_are_listed() {
     };
     let writes = [(Writers, "setter", Some(14))];
     assert_eq!(between(&setter(2), &setter(3)), writes);
-    assert_eq!(between(&setter(2), &plan()), writes);
+    assert_eq!(between(&plan(), &setter(2)), writes);
+    let gone = [(WritersRemoved, "setter", Some(14))];
+    assert_eq!(between(&setter(2), &plan()), gone);
 
     let provided = |ty| {
         let mut plan = plan();
@@ -1829,6 +2035,7 @@ fn every_kind_has_a_name_of_its_own() {
         ConfidentialityTightened,
         IntegrityTightened,
         Writers,
+        WritersRemoved,
         Sends,
         Stored,
         Interface,

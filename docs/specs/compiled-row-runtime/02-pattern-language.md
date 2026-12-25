@@ -890,6 +890,10 @@ ends.
   outside the language, because TypeScript gives such a pattern no
   outputs. A pattern is applied by calling it with its inputs, or as a
   JSX element. Its result is its outputs, its verbs, and its views.
+  `pattern` takes one option after the function,
+  `{ runtimeUpdates: "never-relax" }`, written out at the declaration. With
+  it, the source states that a runtime update never loosens the pattern
+  ([LIFE-91](13-lifecycle-and-migration.md#saving-a-pattern)).
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read

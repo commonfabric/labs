@@ -735,9 +735,8 @@ fn three_versions_project_defaults_and_retire_fields_without_touching_old_rows()
     assert_eq!(physical(space.home()), first);
     let old = space.row(R, id(1)).unwrap().unwrap();
     assert_eq!(old.fields[&FLAG.0], Stored::Bool(true));
-    let label = space.label(old.field_labels[&FLAG.0]).unwrap();
-    assert_eq!(label.confidentiality(), &[vec![Atom::User("Ada".into())]]);
-    assert!(label.integrity().is_empty());
+    // The default has neither evidence nor the rule of its field.
+    assert_eq!(old.field_labels[&FLAG.0], 0);
     let mut second = row(2, 22);
     second.fields.insert(FLAG.0, Stored::Bool(false));
     commit(&mut space, 3, second);

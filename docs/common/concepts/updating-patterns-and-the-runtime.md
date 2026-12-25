@@ -46,7 +46,7 @@ The rest of this document is about runtime updates.
 It may change what an installed pattern does. A compiler fix that changes
 nothing would not be a fix. In particular, it may:
 
-- **Tighten a label or a check.** Stored rows get the tighter label.
+- **Tighten a label or a check.** The tighter label holds for stored rows too.
 - **Relax a label or a check** that was stricter than it needed to be. If every
   relaxation needed a person's approval, we could never correct a rule that is
   too strict.
@@ -174,7 +174,7 @@ Find the first row that describes the change.
 | Data the core is built with: Unicode tables, time zones, SQLite, mathematical functions | Untouched. They run with the new data | Rebuild what was computed from the old data |
 | A faster executor, or a fix to an operation that was wrong | Untouched | The same |
 | A new operation, or a new part of the plan format | Untouched. Only newly compiled plans use it | Untouched |
-| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a label became tighter or a type changed |
+| A compiler fix that installed patterns should get, or a change after which the core cannot run an installed plan | The server compiles them again from their stored source | Rewritten only where a type changed or a label requires new evidence |
 | A change after which stored source no longer compiles or no longer means the same | See [When a change would break patterns](#when-a-change-would-break-patterns) | Depends on the change |
 
 ### Changing Unicode or time zone data
@@ -210,11 +210,12 @@ a browser gets the new build when it reloads.
 | Keeping a space open when the core cannot run one of its plans | Works on a server that holds many spaces. Only the instances of that plan, and of plans that link it, are unavailable. Their data stays, and the server's log names the plan. A branch on which a version was saved that does not decode is unavailable as a whole. Change 8 of [this plan](../../plans/runtime-layers/01-reasons.md) removes that limit. A worker that serves one space does not start when a stored plan does not decode |
 | Recompiling an installed pattern on the server's own decision | Not built, for patterns that an owner saved and for followed ones. An operation exists, and no command or message calls it |
 | Keeping write access and endorsements when a pattern is compiled again | Not built. The rule is that both carry over without a new statement (LABEL-126). Until it is built, an endorsement of the old plan does not cover the new one by itself |
-| Saving over a plan that an older compiler made | Works where the compiler relaxed a label or a check. Only what the new source loosens is refused (LIFE-96). A save is still refused where stored rows would have to be rewritten, which includes a label that the compiler tightened. After a label was relaxed, a handler that reads a field and writes the result back to it, such as `s.done = !s.done`, is refused on rows where it had done so before. A compiler change that relaxes a label has to wait until that works |
+| Saving over a plan that an older compiler made | Works where the compiler relaxed a label or a check. Only what the new source loosens is refused (LIFE-96). A label that the compiler tightened applies to stored rows without rewriting them. A save is still refused where stored rows would have to be rewritten, for example for a new type. After a label was relaxed, a handler that reads a field and writes the result back to it, such as `s.done = !s.done`, is refused on rows where it had done so before. A compiler change that relaxes a label has to wait until that works |
 | Relaxing a label in a runtime update without a save, or in a release that a follow brings | Not built. The upgrade check refuses every loosened label there, whether the source or the compiler caused it |
 | Comparing plans between two compilers | Works for the patterns in this repository. A pull request that changes the compiler shows the differences by kind in its job summary, and a warning for each kind of relaxed label. A difference fails the pull request only where the compiler gets no new version, or where it is a looser label, another writer, a retired number, a refusal or a plan that only one compiler makes, and the line of the new version does not name it. A comparison that cannot run fails it too. Generated patterns are not compared |
 | Checking that a server can update its own patterns | Works for Home, Proposals and Profile. `deno task check-system-patterns` fails a pull request where the update from the base commit's version is refused. It names the pattern and the reason |
-| The blind run, notices to publishers, and the setting that forbids relaxations | Not built |
+| The setting that forbids relaxations | A pattern states it with `pattern(fn, { runtimeUpdates: "never-relax" })`, and an owner for a pattern in a space with `cf runtime-updates`. A save is then refused if it keeps something that only a newer compiler relaxed, also in an embedded pattern, wherever the source puts it. It is accepted if the source states the stricter form itself, or after the owner withdraws the statement. A statement in the source cannot be withdrawn this way, and no command admits an update that it holds back. Where the server cannot compile the installed source again, only the labels of stored rows are judged, and the save says so. The statement holds back no release that a follow brings. `cf lineages` lists the owner's statement |
+| The blind run and notices to publishers | Not built |
 
 **The missing parts are not a reason to hold back a runtime update.** Until
 they exist:

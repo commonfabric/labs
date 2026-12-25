@@ -64,11 +64,12 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A renamed field or relation | The lock entry | Nothing |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; a relation is split or merged | A migration function | The affected rows, in logged batches |
-| A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
+| A declared label tightens | Nothing for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Nothing for confidentiality, because each read adds the installed declaration to the labels that a row stores (LABEL-72). A raised floor rewrites the rows it verifies, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
-- **LIFE-6.** A default supplied for old rows carries the declared label of
-  its field and none of the integrity that a write by a principal carries.
+- **LIFE-6.** A default supplied for old rows has the declared label of its
+  field, as each read adds it, and none of the integrity that a write by a
+  principal carries. A field that requires such integrity needs a migration.
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
@@ -111,9 +112,14 @@ source with the plan.
   space holds for that lineage: every entry of the stored lock is in it,
   unchanged. A save whose lock does not extend it is refused (LIFE-12).
   A save rewrites no row, so it also refuses a change that has to, such as a
-  tightened label or a field's new type. Such a change needs a migration
-  (LIFE-8). A tightened confidentiality label needs one too, although its author
-  writes no function.
+  raised integrity floor or a field's new type. Such a change needs a migration
+  (LIFE-8). A tightened confidentiality label needs none and applies to stored
+  rows from the save on. It also applies in an instance that keeps an earlier
+  plan and was given one of the lists, because each read of such a list adds what
+  the plan of its owner declares. The exception is a rule that names the current
+  principal. In a declaration that is whoever reads, so such a rule closes no
+  stored row, and the answer to the save and to its check says which fields and
+  lists it leaves as they were.
   A new index can still change how a relation is stored. The save then copies
   each row unchanged. Where the changed relations hold more rows than one commit
   should rewrite, the save copies them into private tables in earlier commits,
@@ -232,7 +238,7 @@ source with the plan.
   to its relation, or replace a limit on readers by a limit on writers.
 
   The second comparison applies only where the server could install that
-  result as a runtime update (LIFE-90, LIFE-91). The installed plan must be
+  result as a runtime update (LIFE-90). The installed plan must be
   known to come from the stored bundle, and the compiler's version must be
   higher than the one that the plan's source record names (PLAN-96). An
   older compiler, as after a rollback, would undo what the newer one
@@ -243,14 +249,27 @@ source with the plan.
   to come from the stored bundle. The server takes the bundle from its own
   record and never from the client.
 
+  Where a statement of LIFE-91 holds, the server also compiles the stored
+  bundle again if no label differs. A save is refused if its plan keeps
+  anything that this result loosens, in the pattern itself or in one that it
+  embeds. The refusal names the change and says whether the source or an owner
+  made the statement. So a source that states the stricter form itself is
+  accepted. Changes are compared by their place, and an embedded pattern is
+  also found where the source moved it. If the compiler and the source both
+  let another handler write one field, the save is refused. In the cases
+  above where the stored bundle gives no second plan, nobody can tell which
+  changes the compiler made. Then only the labels of stored rows are judged,
+  and the report of the save says why. A second compile that the server did
+  not finish is no such case. The save then fails and can be sent again.
+
   This holds for the saves that owners send. A server installs the patterns
   it ships, and the releases of a follow, against the plan the space runs
   alone.
 
-  Which rows need work follows from the plan the space runs alone, so a
-  label that the compiler tightened still needs its rows rewritten. A
-  looser declaration applies to stored rows too, and no row is rewritten
-  for it. A label that a row stores with its value stays. A handler that
+  Which rows need work follows from the plan the space runs alone. A label
+  that the compiler tightened or loosened applies to stored rows too, and no
+  row is rewritten for it. A label that a row stores with its value stays. A
+  handler that
   computes the field's next value from such a value is refused, because the
   result has a label that the field no longer allows. A check, a rehearsal
   on a branch, and a merge decide as the save does, and the report of a
@@ -272,17 +291,28 @@ source with the plan.
   compares again. Spaces that run one release share the result of one
   compile. The server runs these compiles one at a time, under its own
   principal's bounds (SERVER-53).
-- **LIFE-91.** A pattern's source, or an owner for an instance, may state
-  that a runtime update never loosens anything. This covers all that a
+- **LIFE-91.** A pattern's source, or an owner for a lineage in a space, may
+  state that a runtime update never loosens anything. This covers all that a
   comparison of the two plans shows: labels, writers, required gestures,
   and integrity floors, and a writer that the new plan adds. Such an
   update is then not installed in that space until an owner admits it.
   What counts is the statement that applied when the update began. A new
   plan cannot remove it, and only an owner ends one that an owner made.
-  Because all instances of a lineage in a space run one plan (LIFE-15),
-  the statement on one instance holds back all of them. Where the core no
-  longer runs the plan they hold, they stop until an owner decides. The
-  statement is off by default, and no surface offers it unasked.
+  An owner's statement stays until an owner withdraws it or forgets the
+  lineage. Whoever removes an instance does not end it. A statement in the
+  source of a pattern also covers the patterns that it embeds, and one in the
+  source of an embedded pattern covers that pattern. A release that a follow
+  installs is the publisher's update, so no statement holds it back. Where the
+  core no longer runs the plan they hold, the instances stop until an owner
+  decides. The statement is off by default, and no surface offers it unasked.
+
+  All members see an owner's statement. So a session that stated a bound on
+  what it reads cannot make or withdraw it (IDENT-26). A session that acts for
+  an owner without such a bound can. An owner's statement is not a record of
+  the space's administration, because a server that does not know a kind of
+  record cannot open the space. A server that does not know the statement
+  opens the space and does not follow it. A plan whose source makes the
+  statement does not decode there, and LIFE-98 applies to it.
 - **LIFE-92.** A build that replaces a form of plan, or an operation's
   meaning, also runs the old one, and compiles the plans that use it again
   in background turns, in parked spaces too. A later build drops the old
@@ -302,13 +332,15 @@ source with the plan.
   report is a declared release of information about sources that may be
   private, and §9.6.1 gives its rules and what it still discloses.
 
-  LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. None of
-  the four is built. LIFE-96 and LIFE-97 are. LIFE-90
-  also needs a change in how an upgrade tightens a label. It joins the new
-  clauses into the labels that each row stores, and a later correction
-  cannot tell them there from labels of other data. The upgrade has to keep
-  the two apart, or a correction does not reach the rows that a mistaken
-  compiler tightened.
+  LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. Of the
+  four, only a part of LIFE-91 is built: a source or an owner can make the
+  statement, and a save follows it (LIFE-96). An owner cannot admit an update
+  that it holds back. LIFE-96 and LIFE-97 are built. An upgrade that tightens a label
+  writes nothing into the rows. So a later correction opens the rows again that
+  a mistaken compiler closed. It does not open a value that took over the
+  declared label while the mistake was installed: one that a handler derived
+  from such a field, one passed to a new instance in a list, and one that an
+  undo restored.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-98.** A space opens when it holds a plan that the core cannot run,
@@ -484,7 +516,16 @@ anything in this section.
   reports such a column as skipped if the event gave it a value. A restored row
   has an entry in each index of its table's present layout and in no other
   one. The entry has the labels of the columns by which the table orders that
-  index, whatever the version that wrote the row declares.
+  index, whatever the version that wrote the row declares. On a branch, any other
+  instance runs the version with which the branch was made or that was saved on
+  it. A read there also adds the labels that the instance's plan on the main line
+  declares, so a stricter label closes the rows of a branch made before the save.
+  If the main line's plan does not decode, the instance is unavailable on the
+  branch. A field or a relation that the main line's plan no longer has keeps
+  the rules of the last version that had it, because its rows stay stored. The
+  same holds for a list that an instance of an earlier version was given.
+  Where the server cannot read a version that may have these rules, or cannot
+  resolve one of them, it withholds only that field or relation.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
@@ -1093,7 +1134,7 @@ an outcome, a retry key, and a place in the batch log
   space, for a lineage with a follow and for one without. The follow and
   the lock are unchanged, the recorded input names the host, and an owner
   reads the list of changes in the succession. A compiler that tightens a
-  label installs, and stored rows carry the tighter label. A compiler that
+  label installs, and the tighter label holds for stored rows. A compiler that
   loosens one installs, and a member reads a stored row that the old label
   kept closed. A row whose value was computed from its author's private
   data stays closed. An endorsement of the old plan holds for the new one
@@ -1148,12 +1189,26 @@ an outcome, a retry key, and a place in the batch log
   declaration, and a field whose stored value carries a label of its own is
   not. A save whose source loosens a label is refused, whether or not the
   compiler also changed it. Where that build gave a looser label, a save
-  that would tighten it is refused until its rows can be rewritten. Where a
+  tightens it, and a field of a row written before the save is closed to
+  whoever the new label leaves out, on a page, in a search, on a branch from
+  before or after the save, and to an instance in another space. Where a
   newer compiler gave a stricter label, a save by an older one keeps it. A
   stored lock that numbers its requests (PLAN-12) changes none of this. A
   release that an owner has taken over is judged in the same way once a
   server got its plan from its bundle, and against the installed plan alone
   before.
+- **T-LIFE-31. An update that may not loosen.** An owner states that no
+  runtime update loosens a pattern of the space. A save whose
+  label only a newer compiler made looser is then refused, also after a
+  restart and after a writer has removed the instance that the writer made. It
+  is admitted before the statement and after an owner withdraws it. The same
+  holds for the label of a view, for a label of an embedded pattern, also if
+  the source moves it into another pattern, for a rehearsal, and for a merge. A
+  source that states the stricter label itself is admitted throughout. A
+  statement in the source has the same effect, and the next source cannot drop
+  it together with the label. A member who is no owner can neither make nor
+  withdraw the statement. A session that acts for an owner can make it, and one
+  that also stated a bound on reads cannot withdraw it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

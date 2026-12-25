@@ -22,7 +22,8 @@ use commonfabric_core_compiler::{
     is_older,
 };
 use commonfabric_core_exec::space_instance::{
-    self as core, AdminError, CompiledSave, SaveCondition, SaveRefusal, SaveRequest, Saved,
+    self as core, AdminError, CompiledSave, Recompiled, SaveCondition, SaveRefusal, SaveRequest,
+    Saved,
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
@@ -35,8 +36,11 @@ use commonfabric_core_store::{
     history,
 };
 use commonfabric_core_verify::{
-    InstalledPlan,
-    upgrade::{LabelDifference, SchemaChange, UpgradeRejection, label_difference},
+    InstalledPlan, VerifiedPlan,
+    upgrade::{
+        LabelDifference, Target, UpgradePlan, UpgradeRejection, compare::Difference,
+        label_difference,
+    },
     verify_plan, with_plan_imports,
 };
 
@@ -510,15 +514,28 @@ pub(crate) struct Installed {
     pub plan: Option<commonfabric_core_ir::plan::ExecutablePlan>,
 
     pub source: commonfabric_core_store::binding::StoredSourceBundle,
+
+    /// Its source or an owner states that no runtime update loosens it (LIFE-91).
+    pub never_relax: bool,
+}
+
+/// What the compile of the installed source is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Needed {
+    /// Only the report of the save would say less without it.
+    Report,
+
+    /// The verdict on the save can depend on it.
+    Verdict,
 }
 
 impl Installed {
-    /// Returns how the labels differ if the comparison with the compiled
-    /// candidate can depend on what its compiler makes of the installed source
-    /// (LIFE-96). That needs a label that differs, and a compiler newer than
-    /// the one that is known to have made the installed plan from this source.
-    /// An older one would undo what the newer one tightened.
-    fn needs_basis(&self, candidate: &CompileResponse) -> Result<LabelDifference, Unjudged> {
+    /// Returns for what the save needs the plan that the candidate's compiler
+    /// makes of the installed source (LIFE-96). It does not need it unless a
+    /// label differs or the compiler may loosen nothing, and unless the compiler
+    /// is newer than the one that is known to have made the installed plan from
+    /// this source. An older one would undo what the newer one tightened.
+    fn needs_basis(&self, candidate: &CompileResponse) -> Result<Needed, Unjudged> {
         let plan = self.plan.as_ref().ok_or(None)?;
         let CompileResponse::Analyzed {
             executable: Some(compiled),
@@ -531,11 +548,17 @@ impl Installed {
         let candidate = decode_plan(&bytes).map_err(|_| None)?;
         let version = candidate.debug.ok_or(None)?.compiler_version;
         let installed = &self.source.compiler_version;
-        let difference = label_difference(plan, &candidate.executable);
-        if *installed == version || difference == LabelDifference::None {
-            Err(None)
-        } else if is_older(installed, &version) {
-            Ok(difference)
+        let needed = match label_difference(plan, &candidate.executable) {
+            LabelDifference::Looser => Some(Needed::Verdict),
+            _ if self.never_relax => Some(Needed::Verdict),
+            LabelDifference::Stricter => Some(Needed::Report),
+            LabelDifference::None => None,
+        };
+        let Some(needed) = needed.filter(|_| *installed != version) else {
+            return Err(None);
+        };
+        if is_older(installed, &version) {
+            Ok(needed)
         } else if is_older(&version, installed) {
             Err(Some(NEWER))
         } else {
@@ -717,6 +740,41 @@ fn no_longer_compiles(error: &CompileError) -> bool {
     )
 }
 
+/// Why the installed source gives no second plan, or the error that ends the save.
+/// Where the compiler may loosen nothing, a compile that the server did not finish
+/// ends the save, because the next one can succeed.
+fn no_basis(
+    error: CompileError,
+    needed: Needed,
+    never_relax: bool,
+) -> Result<Unjudged, CompileError> {
+    match error {
+        CompileError::Timeout | CompileError::CompilerFailed if never_relax => Err(error),
+        _ if no_longer_compiles(&error) => Ok(Some(FAILED)),
+        _ if needed == Needed::Report => Ok(None),
+        _ => Err(error),
+    }
+}
+
+#[test]
+fn an_unfinished_compile_ends_a_save_only_where_the_compiler_may_loosen_nothing() {
+    use Needed::{Report, Verdict};
+    let busy = || CompileError::Busy { retry_after_ms: 1 };
+    for unfinished in [|| CompileError::Timeout, || CompileError::CompilerFailed] {
+        assert!(matches!(
+            no_basis(unfinished(), Verdict, false),
+            Ok(Some(FAILED))
+        ));
+        assert!(no_basis(unfinished(), Verdict, true).is_err());
+    }
+    for never_relax in [false, true] {
+        let refused = no_basis(CompileError::MemoryLimit, Verdict, never_relax);
+        assert!(matches!(refused, Ok(Some(FAILED))));
+        assert!(no_basis(busy(), Verdict, never_relax).is_err());
+        assert!(matches!(no_basis(busy(), Report, never_relax), Ok(None)));
+    }
+}
+
 async fn wait(submitted: Submitted) -> Compilation {
     submitted?
         .await
@@ -766,8 +824,8 @@ impl Compilations {
     }
 
     /// Compiles the installed source again where the comparison with
-    /// `compiled` can depend on it. If the server has no capacity for that and a
-    /// label is looser, the save fails and the owner can send it again.
+    /// `compiled` can depend on it. If the server has no capacity for that and the
+    /// verdict needs it, the save fails and the owner can send it again (`no_basis`).
     async fn judge(
         &mut self,
         (request, response): (CompileRequest, CompileResponse),
@@ -778,6 +836,7 @@ impl Compilations {
         let Some(installed) = installed else {
             return Ok((request, response));
         };
+        let never_relax = installed.never_relax;
         // This decodes a whole plan.
         let compare = move || (installed.needs_basis(&response), response, installed.source);
         let (needed, response, source) = tokio::task::spawn_blocking(compare)
@@ -786,11 +845,9 @@ impl Compilations {
         let recompiled = match (needed, crate::source::stored_request(&source)) {
             (Err(why), _) => Err(why),
             (Ok(_), Err(_)) => Err(Some(FAILED)),
-            (Ok(difference), Ok(again)) => match wait(submit(pool, peer, &again)).await {
-                Err(error) if no_longer_compiles(&error) => Err(Some(FAILED)),
-                // Only the report would say more.
-                Err(_) if difference != LabelDifference::Looser => Err(None),
-                result => Ok(result?),
+            (Ok(needed), Ok(again)) => match wait(submit(pool, peer, &again)).await {
+                Ok(compiled) => Ok(compiled),
+                Err(error) => Err(no_basis(error, needed, never_relax)?),
             },
         };
         self.recompiled.insert(source.bundle_hash, recompiled);
@@ -1280,7 +1337,15 @@ impl Live {
         } else {
             compilations.basis(bundle)
         };
-        let recompiled = basis.as_ref().ok().map(|plan| plan.root.verified());
+        let again = basis.as_ref().ok().map(Prepared::basis).transpose()?;
+        let unjudged = basis.as_ref().err().copied().flatten();
+        if let Some((why, version)) = unjudged.zip(current)
+            && version.1 != prepared.hash
+            && let Ok(plan) = self.core.plan(PlanHash(version.1))
+            && self.core.never_relaxes(&plan).unwrap_or(true)
+        {
+            notices.push(unchecked(&files, why));
+        }
         if peer.access(self) != Some(core::Role::Owner) {
             return Ok((
                 reply.failure(ReasonClass::NotFound, SaveResult::Refused),
@@ -1317,19 +1382,20 @@ impl Live {
                         compiler_version: &version,
                         lock: &lock,
                         previous_lock: previous.as_ref().map(|p| (bundle, p)),
-                        recompiled: bundle.zip(recompiled.as_ref()),
+                        recompiled: bundle.zip(again.as_ref()).map(Basis::of),
                         consumers: &[],
                         diagnostics: vec![],
                     })
                 },
             )
         });
-        let report = |changes: Vec<SchemaChange>, by_runtime: Vec<SchemaChange>| Report {
+        let report = |comparison: &UpgradePlan| Report {
             plan_hash: Some(prepared.hash),
-            changes: changes
+            changes: comparison
+                .changes
                 .iter()
                 .map(|c| {
-                    let cause = if by_runtime.contains(c) {
+                    let cause = if comparison.by_runtime.contains(c) {
                         " (runtime update)"
                     } else {
                         ""
@@ -1339,10 +1405,10 @@ impl Live {
                 .collect(),
             refusal: None,
         };
-        let unjudged = basis.as_ref().err().copied().flatten();
         let saved = match result {
             Ok(core::SaveResult::Checked(check)) => {
-                reply.options.report = Some(report(check.changes, check.by_runtime));
+                reply.options.report = Some(report(&check.comparison));
+                notices.extend(open_rows(&files, &check.comparison));
                 let bytes = if let Some(r) = check.refusal {
                     reply.save_refusal(r, unjudged)
                 } else {
@@ -1355,11 +1421,15 @@ impl Live {
                 };
                 return Ok((bytes, false));
             }
-            Ok(core::SaveResult::Rehearsed(saved, changes, by_runtime)) => {
-                reply.options.report = Some(report(changes, by_runtime));
+            Ok(core::SaveResult::Rehearsed(saved, comparison)) => {
+                reply.options.report = Some(report(&comparison));
+                notices.extend(open_rows(&files, &comparison));
                 saved
             }
-            Ok(core::SaveResult::Saved(s)) => s,
+            Ok(core::SaveResult::Saved(saved, comparison)) => {
+                notices.extend(open_rows(&files, &comparison));
+                saved
+            }
             Err(AdminError::Save(SaveRefusal::Claim { actual })) => {
                 return Ok((
                     reply.failure(
@@ -1414,6 +1484,64 @@ impl Live {
         }
         Ok((Some(bytes), true))
     }
+}
+
+/// Tells the owner that the save was accepted without the check that a statement of
+/// LIFE-91 asks for.
+fn unchecked(files: &SourceFiles, why: &str) -> wire::Diagnostic {
+    wire::Diagnostic {
+        file: files.entry.clone(),
+        line: 1,
+        column: 1,
+        rule: "never-relax".into(),
+        severity: wire::Severity::Notice,
+        message: format!(
+            "The source or an owner states that no runtime update loosens this pattern. \
+             The server could not tell what the compiler loosened, because {why}. \
+             It judged only the labels of stored rows"
+        ),
+    }
+}
+
+/// Tells the owner which new rules do not close the rows that are stored.
+fn open_rows(files: &SourceFiles, comparison: &UpgradePlan) -> Vec<wire::Diagnostic> {
+    let lock = std::str::from_utf8(&files.lock)
+        .ok()
+        .and_then(|json| PlanLock::parse(json).ok());
+    let name = |target: &Target| {
+        let lock = lock.as_ref()?;
+        let find = |names: &std::collections::BTreeMap<String, u32>, id| {
+            let mut names = names.iter();
+            names.find_map(|(name, &n)| (n == id).then(|| name.clone()))
+        };
+        match *target {
+            Target::Relation(r) | Target::Existence(r) | Target::Index(r, _) => {
+                find(&lock.relations.active, r.0)
+            }
+            Target::Field(r, field) => {
+                let relation = find(&lock.relations.active, r.0)?;
+                let field = find(&lock.fields.get(&r.0)?.active, field.0)?;
+                Some(format!("{relation}.{field}"))
+            }
+        }
+    };
+    let names: std::collections::BTreeSet<_> =
+        comparison.open_to_reader.iter().filter_map(name).collect();
+    names
+        .into_iter()
+        .map(|name| wire::Diagnostic {
+            file: files.entry.clone(),
+            line: 1,
+            column: 1,
+            rule: "stored-rows".into(),
+            severity: wire::Severity::Notice,
+            message: format!(
+                "`{name}` now has `CurrentPrincipal` among its readers. On a read, that is \
+                 the person who reads. So the rule alone closes neither the rows that are \
+                 already stored nor a new row."
+            ),
+        })
+        .collect()
 }
 
 type Declaration = (
@@ -1523,6 +1651,31 @@ impl Prepared {
             .ok_or("Invalid declaration")?;
 
         Ok(plans)
+    }
+
+    fn basis(&self) -> HostResult<Basis<'_>> {
+        let mut imports = self.plans()?;
+        imports.pop(); // The root is the last one.
+        Ok(Basis {
+            root: self.root.verified(),
+            imports,
+        })
+    }
+}
+
+/// The compile of an installed source, as the core compares it with a save.
+struct Basis<'a> {
+    root: VerifiedPlan<'a>,
+    imports: Vec<SourcePlan<'a>>,
+}
+
+impl<'a> Basis<'a> {
+    fn of<'b>((bundle, basis): ([u8; 32], &'b Basis<'a>)) -> Recompiled<'b> {
+        Recompiled {
+            bundle,
+            plan: &basis.root,
+            imports: &basis.imports,
+        }
     }
 }
 
@@ -1649,7 +1802,8 @@ pub(super) fn replay(
         .map_err(|_| call::ReasonClass::Invalid)?;
     let bundle_before = previous.get(&lineage).map(|p| p.hash);
     let basis = compilations.basis(bundle_before).ok();
-    let recompiled = basis.as_ref().map(|plan| plan.root.verified());
+    let again = basis.as_ref().map(Prepared::basis).transpose();
+    let again = again.map_err(invalid)?;
     let previous_lock = previous
         .get(&lineage)
         .map(|p| p.lock.upgrade_snapshot().map(|v| (p.hash, v)))
@@ -1665,7 +1819,7 @@ pub(super) fn replay(
                     compiler_version: &compiled.version,
                     lock: &lock,
                     previous_lock: previous_lock.as_ref().map(|(h, v)| (Some(*h), v)),
-                    recompiled: bundle_before.zip(recompiled.as_ref()),
+                    recompiled: bundle_before.zip(again.as_ref()).map(Basis::of),
                     consumers: &[],
                     diagnostics: vec![],
                 })
@@ -1809,7 +1963,7 @@ impl Live {
             )
         });
         match result {
-            Ok(core::SaveResult::Saved(_)) => Ok(()),
+            Ok(core::SaveResult::Saved(..)) => Ok(()),
             Err(AdminError::Save(reason)) => Err(SystemRefusal::save(reason).into()),
             Err(AdminError::Refused(class)) => Err(SystemRefusal::class(class).into()),
             Err(AdminError::Store(binding::Error::WalBudgetExceeded)) => {
@@ -1831,6 +1985,32 @@ fn diagnosis(reason: SaveRefusal) -> Option<(&'static str, String)> {
             "migration-required",
             "The schema change requires a migration",
         ),
+        SaveRefusal::HeldBack {
+            difference,
+            by_owner,
+            by_source,
+        } => {
+            let Difference { kind, part, at } = difference;
+            let at = at.map(|at| format!(" {at}")).unwrap_or_default();
+            let who = match (by_owner, by_source) {
+                (true, false) => {
+                    "An owner states that no runtime update loosens this pattern. \
+                     `cf runtime-updates SPACE LINEAGE allow` withdraws that"
+                }
+                (true, true) => {
+                    "The source and an owner state that no runtime update loosens this. \
+                     `cf runtime-updates SPACE LINEAGE allow` withdraws only what the \
+                     owner states"
+                }
+                (false, _) => "The source states that no runtime update loosens this",
+            };
+            let message = format!(
+                "The compiler and not the source changed this: {}, at {part}{at}. {who}. \
+                 A source that states the stricter form itself can be saved",
+                kind.name(),
+            );
+            return Some(("never-relax", message));
+        }
         SaveRefusal::TooLarge => (
             "commit-pages",
             "The save is larger than one commit can hold",
@@ -1847,7 +2027,7 @@ fn diagnosis(reason: SaveRefusal) -> Option<(&'static str, String)> {
 /// `/health` returns the same rules for the server's own patterns.
 #[test]
 fn a_refused_save_reports_its_class_and_rule() {
-    use commonfabric_core_verify::upgrade::UpgradeRejection;
+    use commonfabric_core_verify::upgrade::compare::Kind;
     let rejected = |rule: &'static str, message: &'static str| Some((rule, message));
     for (reason, class, revision, expected) in [
         (
@@ -1871,6 +2051,25 @@ fn a_refused_save_reports_its_class_and_rule() {
             rejected(
                 "migration-required",
                 "The schema change requires a migration",
+            ),
+        ),
+        (
+            SaveRefusal::HeldBack {
+                difference: Difference {
+                    kind: Kind::Writers,
+                    part: "handler",
+                    at: Some(5),
+                },
+                by_owner: false,
+                by_source: true,
+            },
+            "invalid",
+            None,
+            rejected(
+                "never-relax",
+                "The compiler and not the source changed this: writers, at handler 5. \
+                 The source states that no runtime update loosens this. \
+                 A source that states the stricter form itself can be saved",
             ),
         ),
         (
