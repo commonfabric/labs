@@ -1835,6 +1835,9 @@ impl Runner<'_> {
             {
                 match pending.prepare(&mut self.store, principal).map_err(debug)? {
                     Ok(rows) => {
+                        let labels = &mut self.labels;
+                        let state =
+                            children::Children::labeled(state, &pending, labels, &self.store)?;
                         first = rows;
                         Some((pending, state))
                     }

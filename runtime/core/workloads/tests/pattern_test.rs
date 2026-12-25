@@ -2399,6 +2399,44 @@ fn a_member_does_not_read_what_another_one_stored_in_a_private_place() {
     }
 }
 
+/// The last step asks for a value that Ada's event gave the note.
+#[test]
+fn a_created_instance_keeps_private_what_it_got() {
+    let main = r#"import {type Confidential, type CurrentPrincipal, type Default, handler,
+  type InstanceRef, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
+interface Card { title: string; wish: string }
+export const Note = pattern((s: PatternState<{title: string; wish: Confidential<string, Own>}>) => ({
+  title: s.title, wish: s.wish, [UI]: <p>{s.title}</p>,
+}));
+interface State { cards: Default<{ card: InstanceRef<Card> }[], []> }
+const make = handler<void, State>((_, s) => {
+  const card: InstanceRef<Card> = Note({title: "New", wish: "Rye"});
+  s.cards.push({card});
+});
+export default pattern((s: PatternState<State>) => ({
+  make: make(s), titles: s.cards.map(row => row.card.title),
+  wishes: s.cards.map(row => row.card.wish),
+}));"#;
+    let tests = r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const own = test("own", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.sends(app.make, undefined),
+    ada.sees(app.wishes, ["Rye"]),
+    ben.sees(app.titles, ["New"]),
+    ben.sees(app.wishes, ["Rye"]),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::TestFailed, "{report}");
+    let failure = report.tests[0].failure.as_ref().unwrap();
+    assert_eq!(failure.step, r#"ben.sees(app.wishes, ["Rye"])"#, "{report}");
+}
+
 /// Two rules in sequence: a posted review is summarized by an agent run, and
 /// the settled run files its summary. Neither internal event is a test step.
 const REVIEWS: &str = r#"import {agent, handler, once, pattern, type Default, type PatternState} from "@commonfabric/pattern-language";

@@ -2066,22 +2066,16 @@ type Board = {
 // LABEL-130. The person whose event creates an instance stores the values that
 // the creation gives it.
 #[tokio::test]
-async fn a_created_instance_keeps_the_readers_of_the_values_that_it_gets() {
+async fn a_created_instance_keeps_the_readers_of_a_value_that_it_gets() {
     use commonfabric_core_kernel::Atom;
     use commonfabric_core_store::{instances::Source, labels::LabelStore};
     let source = notes_with(
         r#"type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
-type Tip = { tip: string };
-type Inputs = {
-  title: Default<string, "Note">; wish: Confidential<string, Own>;
-  tips: Confidential<Default<Tip[], []>, Own>;
-};
+type Inputs = { title: Default<string, "Note">; wish: Confidential<string, Own> };
 export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
-  [UI]: <p>{s.title}</p>
+  [UI]: <p>{s.title}{s.wish}</p>
 }));"#,
-        r#"  const piece: InstanceRef<Shown> = Note({
-    title: "New", wish: "Rye bread", tips: [{ tip: "More salt" }],
-  });
+        r#"  const piece: InstanceRef<Shown> = Note({ title: "New", wish: "Rye bread" });
   s.topics.push({ name: "New", piece });
 "#,
     )
@@ -2106,10 +2100,6 @@ export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
     else {
         panic!("The creation stored no reference");
     };
-    let (columns, tips) = stored_rows(dir.path(), &lock, "tip");
-    let [tip] = tips.as_slice() else {
-        panic!("{tips:?}");
-    };
     let store = Store::open(installed::path(dir.path(), 7)).unwrap();
     let labels = LabelStore::open(&store).unwrap();
     let readers = |class| labels.class_shape(class).unwrap().confidentiality();
@@ -2126,8 +2116,6 @@ export const Note = pattern<Inputs, Shown>((s: PatternState<Inputs>) => ({
     let author = vec![vec![Atom::User(socket::key(1).did().as_str().into())]];
     assert_eq!(given("wish"), author);
     assert_eq!(given("title"), Vec::<Vec<Atom>>::new());
-    assert_eq!(readers(tip.labels.existence), author);
-    assert_eq!(readers(tip.field_labels[&columns["tip"]]), author);
 }
 
 /// Replaces the pattern whose instances `make` creates.

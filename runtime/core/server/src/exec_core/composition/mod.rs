@@ -8,7 +8,7 @@ use commonfabric_core_exec::{
     eval::{EvalCounters, EventOrigin, QueryOutput},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
-use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
+use commonfabric_core_kernel::{LabelDictionary, MemoPosition, TimedLabel};
 
 mod members;
 pub use commonfabric_core_compiler::PlanLock as Lock;
@@ -252,6 +252,20 @@ impl State {
             }
         }
         self.lent = lent;
+        self
+    }
+
+    /// Gives bound values of a new instance the labels that the store keeps
+    /// with them.
+    pub(crate) fn with_stored_labels(mut self, inputs: BTreeMap<InputId, TimedLabel>) -> Self {
+        for (input, label) in inputs {
+            if let Some((key, field)) = self.base.inputs.get(&input)
+                && let Some(row) = self.base.rows.get_mut(key)
+                && let Some(value) = row.fields.get_mut(field)
+            {
+                value.label = label;
+            }
+        }
         self
     }
 

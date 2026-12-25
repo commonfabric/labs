@@ -2940,6 +2940,25 @@ impl Child {
         }
     }
 
+    /// Gives `state`, the new instance, the labels that `prepare` stored with
+    /// its bound values.
+    pub fn labeled(
+        &self,
+        state: crate::exec_core::composition::State,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<crate::exec_core::composition::State> {
+        let mut stored = BTreeMap::new();
+        for &input in self.places.keys() {
+            if let Source::Value(value) = &self.bindings[&input].source {
+                let shape = classes.class_shape(value.label);
+                let label = labels.intern(shape.ok_or("Unknown child label")?.clone())?;
+                stored.insert(input, label);
+            }
+        }
+        Ok(state.with_stored_labels(stored))
+    }
+
     /// Whether the creation writes rows that the whole space can read.
     pub(super) fn has_rows(&self) -> bool {
         self.rows.values().any(|rows| !rows.is_empty())
