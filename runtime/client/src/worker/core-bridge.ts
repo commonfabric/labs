@@ -16,7 +16,11 @@ export interface CoreBridge {
   deliver(buffer: Bytes): CoreReply;
 
   /** Runs both entries in order in a single worker exchange. */
-  deliverAndTick?(buffer: Bytes, nowMs: number): Promise<[Bytes, Bytes]>;
+  deliverAndTick?(
+    buffer: Bytes,
+    nowMs: number,
+    behind?: number,
+  ): Promise<[Bytes, Bytes]>;
 
   /** The bridge implements read-only preparation of reviewed gestures. */
   canPrepare?(): boolean;

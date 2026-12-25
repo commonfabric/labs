@@ -8,6 +8,7 @@ type Call =
     readonly entry: "deliver";
     readonly bytes: Bytes;
     readonly nowMs?: number;
+    readonly behind?: number;
   }
   | {
     readonly entry: "submit";

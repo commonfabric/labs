@@ -58,7 +58,7 @@ async function run(core: CoreBridge, call: WorkerCall): Promise<void> {
   const bytes = await execute(core, call);
   if (call.entry === "deliver" && call.nowMs !== undefined) {
     readCoreReply(bytes);
-    const tick = await core.tick(call.nowMs);
+    const tick = await core.tick(call.nowMs, call.behind);
     scope.postMessage({ id: call.id, bytes, tick }, [
       bytes.buffer,
       tick.buffer,

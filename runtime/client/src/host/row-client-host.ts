@@ -1933,12 +1933,14 @@ export class RowClientHost {
       const now = this.#clock.now();
       this.#options.entryCounter.count("deliver");
       this.#options.entryCounter.count("tick");
-      return core.deliverAndTick(fragment, now).then(([reply, tick]) => {
-        if (this.#closing) return;
-        accept(readCoreReply(reply));
-        this.#applyTick(readCoreReply(tick));
-        return done?.();
-      });
+      return core.deliverAndTick(fragment, now, this.#behind).then(
+        ([reply, tick]) => {
+          if (this.#closing) return;
+          accept(readCoreReply(reply));
+          this.#applyTick(readCoreReply(tick));
+          return done?.();
+        },
+      );
     }
     return this.#enter("deliver", () => core.deliver(fragment), (payload) => {
       accept(payload);
@@ -2562,11 +2564,18 @@ export class RowClientHost {
     this.#turn++;
     const { core } = this.#options;
     const now = this.#clock.now();
-    const older = (page: number, other: number) => Math.min(page, other);
-    const behind = this.#page - this.#waiting.reduce(older, this.#page);
-    return this.#enter("tick", () => core.tick(now, behind), (payload) => {
-      this.#applyTick(payload);
-    });
+    return this.#enter(
+      "tick",
+      () => core.tick(now, this.#behind),
+      (payload) => {
+        this.#applyTick(payload);
+      },
+    );
+  }
+
+  /** How many pages old the oldest gesture is that the core has yet to get. */
+  get #behind(): number {
+    return this.#page - Math.min(this.#page, ...this.#waiting);
   }
 
   /** Reserves the current frame so later deliveries share the next tick. */
