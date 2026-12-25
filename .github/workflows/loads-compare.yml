@@ -18,8 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - { name: rulebusy, ref: 3937c4e1ac091de2f46f67d46c347f488f4d8993 }
-          - { name: effects, ref: d6baa8f74665679f9ca2afaa96f74f728573c6bd }
+          - { name: rulebusy, ref: 475934bd028d51e778b528c866456f54e686ca68 }
     steps:
       - name: 📥 Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,6 +52,6 @@ jobs:
           else
             for t in rules_of_two_spaces_that_read_each_other_stop a_rule_runs_for_a_write_that_was_staged_before_its_edge; do for n in $(seq 40); do
               cargo test --locked -q -p commonfabric-core-server --lib -- $t --nocapture > out 2>&1 && echo "COMPARE $t ok" || { echo "COMPARE $t FAILED"; grep -a "CF_CHECK_LOADS\|left:" out | cut -c1-200; }
-              grep -a "RULE BUSY" out || true
+              grep -a "^RULE " out || true
             done; done
           fi
