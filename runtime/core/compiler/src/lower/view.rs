@@ -2906,7 +2906,9 @@ impl<'a> Lower<'a, '_> {
             };
             let mut nodes = vec![];
             let mut sources = vec![];
+            let mut guards = vec![];
             let live = if let Some(v) = pipeline {
+                guards = v.guards;
                 inputs.retain(|i| matches!(i, ViewInput::PolicyPosition));
                 inputs.extend(v.inputs);
                 let declared =
@@ -2972,7 +2974,15 @@ impl<'a> Lower<'a, '_> {
                     true
                 }
             });
-            self.wishes_guarded(&base, &collections, &parameters, &guard_slots, &live)?;
+            // A stage of a list that asks whether a wish has a value handles its refusal.
+            let mut unguarded = collections.clone();
+            unguarded.retain(|input, _| {
+                let test = guard_slots.get(input);
+                !guards
+                    .iter()
+                    .any(|guard| Some(&ValueId(guard.parameter.0)) == test)
+            });
+            self.wishes_guarded(&base, &unguarded, &parameters, &guard_slots, &live)?;
             let prefix = bound.len();
             let scans = self.scan_collections(
                 query,
@@ -3034,7 +3044,6 @@ impl<'a> Lower<'a, '_> {
                 .lock
                 .site_id(&format!("{path}/apply"))
                 .map_err(|_| Error::error(file, "PLAN-12", "missing projection site"))?;
-            let mut guards = vec![];
             let operator = if mapped {
                 Operator::Map {
                     from: sources.remove(0),

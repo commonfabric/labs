@@ -50,6 +50,7 @@ const PLAN_CHANGES: &[&str] = &[
     "A handler can add to one list in several places.",
     "A plan states the names of the arguments of its verbs and of the verbs it calls.",
     "A handler can `push` to a list that it takes from its state by name.",
+    "A `map` or `filter` can ask whether a wish has a value.",
     "A choice between a row and nothing keeps the row where its type does not name the list.",
     "A changed interface needs no decision about its name in the lock.",
 ];
