@@ -123,19 +123,25 @@ pub async fn save(client: &mut Client, address: &Address, mut save: Save) -> Res
     Ok(reply)
 }
 
-/// Saves as the same save did that this client got no answer for, if there is
-/// one, and returns its result. Otherwise sends `save`.
+/// Returns the result of the same save if this client sent one before and got
+/// no answer. Otherwise sends `save`. If the server can no longer say what became
+/// of the earlier one, the reply names it as `unanswered`.
 pub async fn save_again(client: &mut Client, address: &Address, save: Save) -> Result<Json> {
-    if let Some(id) = client.unanswered_save(address, &save)? {
-        let reply = client.replay(id).await?;
-        // The server no longer keeps what became of it. The revision that the
-        // new save names still protects a change that it cannot tell about.
+    let Some(earlier) = client.unanswered_save(address, &save)? else {
+        return self::save(client, address, save).await;
+    };
+    if !earlier.expired {
+        let reply = client.replay(earlier.event_id).await?;
         if reply["status"] != "unknowable" {
             check_lock(&reply)?;
             return Ok(reply);
         }
     }
-    self::save(client, address, save).await
+    // The revision that the new save names refuses it if the earlier one, or
+    // another person's, was installed.
+    let mut reply = self::save(client, address, save).await?;
+    reply["unanswered"] = json!(hex::encode(earlier.event_id));
+    Ok(reply)
 }
 
 fn check_lock(reply: &Json) -> Result<()> {

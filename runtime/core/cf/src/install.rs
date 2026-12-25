@@ -51,6 +51,11 @@ fn describe_refusal(reply: &mut Value, json_only: bool) {
             reply["class"] = json!("incompatible");
             "Incompatible upgrade. The installed source is unchanged."
         }
+        (Some("refused"), Some("guard"), _) if reply["unanswered"].is_string() => {
+            "Revision mismatch. An earlier try of this save got no answer, and it is too long ago to \
+             ask the server about it. The installed source can be yours: compare it with your files. \
+             `cf lineages` and `cf source` show it."
+        }
         (Some("refused"), Some("guard"), _) if reply["revision"].is_u64() => {
             "Revision mismatch. The installed source is unchanged."
         }

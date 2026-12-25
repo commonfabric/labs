@@ -295,7 +295,10 @@ cf read "$app/count"
   retry window it finds the same save in the journal, sends that again and
   returns its result, so a save that the server did finish is not refused for
   the revision that it raised itself. A save with other source or options, with
-  `--first` or with `--event-id` is a new one.
+  `--first` or with `--event-id` is a new one. After the retry window the repeated
+  command is a new save too. Its reply names the earlier one as `unanswered`,
+  and if it is refused, the message says that the installed source can be that
+  of the earlier try.
 - When the space holds the lineage and there is no record, for example because
   the lock came from version control, `save` and `check` are refused with class
   `guard` and no `revision`. After either `guard` refusal over a revision, find

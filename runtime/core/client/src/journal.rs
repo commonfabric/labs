@@ -24,6 +24,7 @@ use tempfile::NamedTempFile;
 
 use crate::retry::{BusyKind, Outage, busy_after, retry_after};
 use crate::session::Key;
+use crate::source::Unanswered;
 use crate::{
     Address, Client, ClientError, ClientResult, Entity, Id, Json, Label, Result, at, fixed, json,
     now, parse_lenient, space, usage, values,
@@ -638,13 +639,15 @@ impl Client {
     }
 
     /// Finds a journaled save without a receipt that is `request` under another
-    /// event and that the server still answers. Of several, returns the oldest,
+    /// event. Of several that the server still answers, returns the oldest,
     /// because the others met the revision that it raised.
     pub(crate) fn pending_save(
         &self,
         address: &Address,
         request: &(SourceMessage, Options),
-    ) -> Result<Option<Id>> {
+    ) -> Result<Option<Unanswered>> {
+        let expired = |entry: &Entry| now().saturating_sub(entry.timestamp) >= self.retry_window_ms;
+        let rank = |entry: &Entry| (expired(entry), entry.timestamp);
         let mut found: Option<Entry> = None;
         for id in self.journal.ids(true)? {
             // Another process can clear an entry, and a damaged one is no save.
@@ -652,10 +655,7 @@ impl Client {
             if entry.verb != "save"
                 || entry.target != address.to_string()
                 || entry.branch != self.branch
-                || now().saturating_sub(entry.timestamp) >= self.retry_window_ms
-                || found
-                    .as_ref()
-                    .is_some_and(|f| f.timestamp <= entry.timestamp)
+                || found.as_ref().is_some_and(|f| rank(f) <= rank(&entry))
             {
                 continue;
             }
@@ -679,7 +679,10 @@ impl Client {
                 found = Some(entry);
             }
         }
-        Ok(found.map(|entry| entry.client_event_id))
+        Ok(found.map(|entry| Unanswered {
+            event_id: entry.client_event_id,
+            expired: expired(&entry),
+        }))
     }
 
     /// Returns the original creation time and arguments for recovery on

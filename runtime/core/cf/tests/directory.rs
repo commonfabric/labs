@@ -660,10 +660,82 @@ fn a_save_refused_for_a_missing_right_succeeds_after_the_grant() {
     s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
     let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
     let save = [&save[..], &["1"]].concat();
-    let output = s.command(2, &save).output().unwrap();
-    assert!(!output.status.success(), "{output:?}");
+    let refused = s.command(2, &save).output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
     s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
     assert_eq!(s.run(2, &save, 0)["revision"], 2);
+}
+
+/// The one journaled request that has no receipt.
+fn unanswered_entry(server: &Server) -> PathBuf {
+    let entries = fs::read_dir(server.dir.path().join("journal")).unwrap();
+    let mut entries = entries.map(|entry| entry.unwrap().path()).filter(|path| {
+        path.extension().is_some_and(|e| e == "entry") && !path.with_extension("receipt").exists()
+    });
+    let entry = entries.next().unwrap();
+    assert_eq!(entries.next(), None);
+    entry
+}
+
+#[test]
+fn a_save_without_an_answer_installs_once_if_the_server_never_got_it() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
+    // The server keeps nothing of a save that it refuses for a missing right.
+    let refused = s.command(2, &save).output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    for file in fs::read_dir(s.dir.path().join("journal")).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|e| e == "receipt")
+            && fs::read_to_string(&file).unwrap().contains("refused")
+        {
+            fs::remove_file(file).unwrap();
+        }
+    }
+    let entry = unanswered_entry(&s);
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    let saved = s.run(2, &save, 0);
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(
+        saved["client_event_id"],
+        entry.file_stem().unwrap().to_str().unwrap()
+    );
+}
+
+#[test]
+fn a_save_whose_answer_is_too_old_to_ask_for_is_a_new_one_and_says_so() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let saved = s.ok(&save);
+    let id = saved["client_event_id"].as_str().unwrap();
+    let entry = s.dir.path().join("journal").join(id);
+    fs::remove_file(entry.with_extension("receipt")).unwrap();
+    fs::write(s.dir.path().join("lock"), first["lock"].as_str().unwrap()).unwrap();
+    // The time follows the header, the request with its length, and the event.
+    let entry = entry.with_extension("entry");
+    let mut bytes = fs::read(&entry).unwrap();
+    let request = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let time = 8 + request + 32;
+    bytes[time..time + 8].copy_from_slice(&1_u64.to_le_bytes());
+    fs::write(&entry, bytes).unwrap();
+
+    let refused = s.run(1, &save, 26);
+    assert_ne!(refused["client_event_id"], id);
+    assert_eq!(refused["unanswered"], id);
+    let message = refused["message"].as_str().unwrap();
+    assert!(message.contains("got no answer"), "{message}");
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
 }
 
 /// Writes `main.tsx` in a working copy. `body` changes the handler and leaves

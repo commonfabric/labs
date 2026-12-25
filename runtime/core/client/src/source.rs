@@ -7,6 +7,14 @@ use commonfabric_core_protocol::{
     source::{LockMode, SaveResult, SourceMessage, SourceResult},
 };
 
+/// An earlier save that got no answer here. See [`Client::unanswered_save`].
+pub struct Unanswered {
+    pub event_id: Id,
+
+    /// Whether the server can no longer be asked what became of it.
+    pub expired: bool,
+}
+
 /// An editor guards the lineage revision even for comment-only changes.
 pub enum Condition {
     First,
@@ -50,12 +58,12 @@ impl Client {
             .transpose()
     }
 
-    /// Returns the event of an earlier save that is the same as `save`, if this
-    /// client never learned what became of it. [`Client::replay`] then gives its
-    /// result, where a new event would meet the revision that it raised
-    /// (LIFE-66). A save that names no revision has none, because the same
-    /// source can be installed twice on purpose.
-    pub fn unanswered_save(&self, address: &Address, save: &Save) -> Result<Option<Id>> {
+    /// Finds an earlier save that is the same as `save` and that this client got
+    /// no answer for. Unless it is expired, [`Client::replay`] gives its result,
+    /// where a new event would meet the revision that it raised (LIFE-66). A
+    /// save that names no revision has none, because the same source can be
+    /// installed twice on purpose.
+    pub fn unanswered_save(&self, address: &Address, save: &Save) -> Result<Option<Unanswered>> {
         if save.check || !matches!(save.condition, Condition::Revision(_)) {
             return Ok(None);
         }
