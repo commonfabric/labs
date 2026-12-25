@@ -100,25 +100,34 @@ impl World {
         clearance: &Clearance,
         input: InputId,
     ) -> bool {
-        let Some((key, field)) = self.inputs.get(&input) else {
-            return false;
-        };
-        let Some(row) = self.rows.get(key) else {
-            return false;
-        };
-        let Some(value) = row.fields.get(field) else {
-            return false;
-        };
-        let Some(declared) = self.field_labels.get(&(key.relation, *field)) else {
-            return false;
-        };
-        let Ok(membership) = crate::cfc::row_membership(self, key, labels) else {
-            return false;
-        };
-        matches!(&*value.value, Value::Text(_))
-            && [&membership, &row.existence, declared, &value.label]
-                .into_iter()
+        self.text_labels(labels, input).is_some_and(|text| {
+            text.iter()
                 .all(|label| may_read_text(labels, clearance, label))
+        })
+    }
+
+    /// The labels of the text that `input` names: of its row, and of the field as
+    /// declared and as stored. A reader of all four may see the text and who is in
+    /// it. No other label of the page decides about that. `None` if this world has
+    /// no such text.
+    pub fn text_labels(
+        &self,
+        labels: &mut LabelDictionary,
+        input: InputId,
+    ) -> Option<[TimedLabel; 4]> {
+        let (key, field) = self.inputs.get(&input)?;
+        let row = self.rows.get(key)?;
+        let value = row.fields.get(field)?;
+        let declared = self.field_labels.get(&(key.relation, *field))?;
+        let membership = crate::cfc::row_membership(self, key, labels).ok()?;
+        matches!(&*value.value, Value::Text(_)).then(|| {
+            [
+                membership,
+                row.existence.clone(),
+                declared.clone(),
+                value.label.clone(),
+            ]
+        })
     }
 
     /// Projects a member text export under the provider's read policy.

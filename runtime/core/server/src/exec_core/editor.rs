@@ -133,9 +133,15 @@ impl ExecSpaceCore {
                 None,
                 only,
             )?;
-            host.roots
-                .check_local(actor, read.labels, projection.classes.keys().copied())?;
             let dictionary = &mut projection.dictionary;
+            // A session that reads by a grant needs it for the labels of this text.
+            // A row of a list that the grant does not cover withholds only itself.
+            let text = projection.world.text_labels(dictionary, input);
+            let public = dictionary.public().class_id();
+            let shapes = (text.iter().flatten())
+                .filter(|label| label.class_id() != public)
+                .map(|label| dictionary.resolve(label).ok());
+            host.roots.check_shapes(actor, read.labels, shapes)?;
             let (_, viewer) =
                 checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
             let mut reader = read.sequencer.store().reader()?;
