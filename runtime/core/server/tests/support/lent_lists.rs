@@ -73,6 +73,15 @@ struct Desk {
 impl Desk {
     /// Installs a page whose list has this type.
     async fn open(lines: &str) -> Self {
+        let mut source = SOURCE.replace("LINES", lines);
+        if lines.contains("PerUser") {
+            // LANG-136. A rule cannot read a personal list.
+            source = source.replace(RULE, "").replace("ran.error ?? ", "");
+        }
+        Self::install(&source).await
+    }
+
+    async fn install(source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let policy = serde_json::json!({
             "creators": {(did(&id(1))): 2},
@@ -93,12 +102,7 @@ impl Desk {
             )
             .await;
         }
-        let mut source = SOURCE.replace("LINES", lines);
-        if lines.contains("PerUser") {
-            // LANG-136. A rule cannot read a personal list.
-            source = source.replace(RULE, "").replace("ran.error ?? ", "");
-        }
-        let lock = pattern(&mut owner, space, &source, 1).await;
+        let lock = pattern(&mut owner, space, source, 1).await;
         let page = instance(&mut owner, space, &lock, 2, &[]).await;
         Self {
             dir,
@@ -278,4 +282,37 @@ async fn a_card_writes_a_personal_list_for_the_person_who_presses() {
         assert_eq!(desk.read(1, target, ["Milk", "Bread"]).await, [1, 0]);
         assert_eq!(desk.read(2, target, ["Milk", "Bread"]).await, [0, 1]);
     }
+}
+
+/// A page with two lists that differ only in the name of their rows' type. The card
+/// gets the second one.
+const TWO: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+interface Line {text:string}
+interface Kept {text:string}
+type Lines = {lines:Kept[]};
+interface Shown {[UI]:JSX.Element}
+const add = handler<{text:string},Lines>(({text},s)=>{s.lines.push({text});});
+const Card = pattern((s:PatternState<Lines>)=>({add:add(s), texts:s.lines.map(l=>({text:l.text})), [UI]:<ul>{s.lines.map(l=><li>{l.text}</li>)}</ul>}));
+type State = {first:Line[];second:Kept[];cards:Default<{card:InstanceRef<Shown>}[],[]>};
+const make = handler<void,State>((_,s)=>{
+    const card:InstanceRef<Shown> = Card({lines:s.second});
+    s.cards.push({card});
+});
+export const Page = pattern((s:PatternState<State>)=>({make:make(s), texts:s.second.map(l=>({text:l.text})), others:s.first.map(l=>({text:l.text})),
+    [UI]:<main>{s.first.map(l=><p>{l.text}</p>)}{s.second.map(l=><i>{l.text}</i>)}{s.cards.map(c=><div>{c.card}</div>)}</main>}));
+"#;
+
+#[tokio::test]
+async fn a_card_writes_to_the_list_that_it_got_and_to_no_other() {
+    let mut desk = Desk::install(TWO).await;
+    let page = desk.page;
+    let card = desk.make(page, "make").await;
+    desk.add(card, "Milk").await;
+    for target in [page, card] {
+        assert_eq!(desk.read(1, target, ["Milk"]).await, [1]);
+    }
+    let others = desk.lock.views.active["entry#Page.others"];
+    let others = rows(&mut desk.owner, page, others, None).await;
+    assert_eq!(times(&others, "Milk"), 0);
 }
