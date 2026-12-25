@@ -1184,6 +1184,32 @@ impl BrowserBindings {
             None,
             0,
         )?;
+        let kept = match plan.handlers.get(&handler) {
+            Some(definition) if rule.is_none() => {
+                provider::kept_handles(plan, definition, &policy, &message.session_values, &created)
+            }
+            _ => Default::default(),
+        };
+        if !kept.is_empty() {
+            self.compose_kept(
+                &mut guard,
+                actor,
+                &browser(&self.connections, actor),
+                &policy,
+                labels,
+                columns::Source::Overlay(overlay),
+                &|id| {
+                    crate::describe::visible_in(
+                        overlay.durable_snapshot(),
+                        actor.principal,
+                        labels,
+                        id,
+                    )
+                },
+                verified.hash(),
+                &kept,
+            )?;
+        }
         let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
@@ -1297,7 +1323,11 @@ impl BrowserBindings {
             dictionary,
         )?;
         home_inputs.extend(direct);
-        let externals = provider::resolve_external_handles(
+        let external = |id: Id| -> HostResult<
+            Option<commonfabric_core_store::instances::ExternalInstance>,
+        > { Ok(overlay.durable_snapshot().external_instance(id)?) };
+        let links = self.directory_links.get(&actor.id).map(Arc::as_ref);
+        let mut externals = provider::resolve_external_handles(
             &verified,
             &home_inputs,
             world,
@@ -1305,12 +1335,23 @@ impl BrowserBindings {
             self.identity.as_ref().ok_or("Missing mint")?,
             dictionary,
             &self.roots.homes,
-            self.directory_links.get(&actor.id).map(Arc::as_ref),
-            &|id| Ok(overlay.durable_snapshot().external_instance(id)?),
+            links,
+            &external,
             // The caller can pass a handle that only an unread wish resolves.
             &|_| true,
             None,
         )?;
+        externals.extend(provider::project_handles(
+            &verified,
+            world,
+            &session,
+            dictionary,
+            kept,
+            &self.roots.homes,
+            links,
+            &external,
+            None,
+        )?);
         // The sender has to look again before it acts on a row that the run of
         // an earlier event did not create where the sender expected it.
         let unnamed = |class| {

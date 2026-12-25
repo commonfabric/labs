@@ -645,9 +645,29 @@ impl Program {
         world: &mut World,
         session: &commonfabric_core_exec::cfc::Session,
     ) -> HostResult<BTreeMap<InputId, commonfabric_core_exec::Datum>> {
-        let reader = self.declaration();
         let id = site.handle;
         let interface = site.interface;
+        self.project_reference(
+            site, provider, frame, identity, labels, source, world, session,
+        )?;
+        self.declaration()
+            .input_arguments(input, id, interface, mark, labels, world)
+    }
+
+    /// Projects the fields that this program declares for an instance.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_reference(
+        &self,
+        site: crate::exec_core::composition::ReferenceSite,
+        provider: &Program,
+        frame: &Frame,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        source: Option<&mut LabelDictionary>,
+        world: &mut World,
+        session: &commonfabric_core_exec::cfc::Session,
+    ) -> HostResult<()> {
+        let reader = self.declaration();
         frame.project_reference(
             &reader.plan,
             site,
@@ -658,8 +678,7 @@ impl Program {
             source,
             world,
             session,
-        )?;
-        reader.input_arguments(input, id, interface, mark, labels, world)
+        )
     }
 
     /// Projected fields of a space-qualified handle enter the same
