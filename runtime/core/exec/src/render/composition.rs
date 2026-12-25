@@ -805,7 +805,7 @@ impl Evaluator<'_> {
         if let Err(fault) = &run.result
             && labels.can_access_id(clearance, &run.fuel_label) == Ok(true)
         {
-            return Err(cfc::query_fault(fault.fault));
+            return Err(cfc::query_fault(fault.fault.clone()));
         }
         cfc::event_admitted(&run, clearance, labels)?;
         let value = run.result.map_err(|_| Refusal::Refused)?;
