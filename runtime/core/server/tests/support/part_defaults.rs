@@ -19,7 +19,7 @@ const CARD: &str = r#"pattern((s:PatternState<{title:string; count:COUNT; words:
 /// `Card` stands alone, in another part and in each row. `Given` has values from
 /// the page.
 const PAGE: &str = r#"
-import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession,type PerUser} from "@commonfabric/pattern-language";
 type Word = {text:string};
 const Card = CARD;
 const Given = CARD;
@@ -71,6 +71,9 @@ const INSTANCES: (&str, &str) = (
 );
 const COUNTS: [&str; 2] = ["Default<number,7>", "PerUser<Default<number,7>>"];
 
+/// The browser binds this one to a column, which it keeps for the tab.
+const SESSION: &str = "PerSession<Default<number,7>>";
+
 /// The browser composes a page from the plans of its parts. If the page can show
 /// instances, the server draws the parts.
 #[tokio::test]
@@ -103,7 +106,8 @@ async fn a_page_shows_the_default_of_a_field_that_only_a_part_declares() {
 /// main page, or chosen afterwards.
 #[tokio::test]
 async fn the_main_page_shows_the_default_of_a_field_that_only_a_part_declares() {
-    for (count, chosen) in COUNTS.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+    let counts = COUNTS.into_iter().chain([SESSION]);
+    for (count, chosen) in counts.flat_map(|c| [(c, false), (c, true)]) {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let source = PAGE

@@ -37,6 +37,9 @@ pub(crate) fn imports(bytes: &[u8]) -> HostResult<Vec<Vec<u8>>> {
 pub(super) struct Selection {
     pub directory: Option<DirectoryInputs>,
     pub excluded: BTreeSet<[u8; 32]>,
+    /// The lock of a root that `instantiate` made. It names the session columns
+    /// of the parts that share the lineage of the root.
+    pub created: Option<Arc<PlanLock>>,
 }
 
 impl Selection {
@@ -902,6 +905,11 @@ impl BrowserBindings {
                 &self.seed
             };
             let root = self.assets.root(*hash).is_some();
+            let created = if root && owner != *store.configured_instance(lineage)?.as_bytes() {
+                installed_lock(store, *hash)?.map(Arc::new)
+            } else {
+                None
+            };
             // Same-lineage declarations are executable dependencies, not
             // independent relation schemas. Keep their bytes with the bindings.
             let imports = if let Some(prior) = &previous {
@@ -1042,6 +1050,7 @@ impl BrowserBindings {
                         selection: Arc::new(Selection {
                             directory: None,
                             excluded,
+                            created,
                         }),
                         owner,
                         descriptor: descriptor.unwrap_or(crate::persistence::encode(&current)?),
