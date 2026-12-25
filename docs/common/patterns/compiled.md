@@ -298,7 +298,8 @@ You can add a field to that `interface` later if the field is optional or has a
 default, unless the `interface` refers to itself. An instance that exists does
 not see the new field. For each other field, the version of the pattern that the
 instance runs decides. While the instance shares the list, a save is refused if
-it removes a field that this version has, or changes the field's type or scope.
+it removes a field that this version has or changes the field's type or scope,
+and also if the scope of the list changes.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
@@ -396,7 +397,9 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing.
+supply it. A rule does not run on a value that is missing. The
+[counter list example](../../../patterns/examples/counter/list.tsx) stores
+references to counters in other spaces and shows which of them it cannot read.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
