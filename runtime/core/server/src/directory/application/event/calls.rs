@@ -1190,8 +1190,8 @@ impl Live {
             let maker = delivery.maker();
             if delivery.call.limited && maker.is_none() {
                 return Ok(Some(Answer {
-                    refusal: Some(Disposition::Undisclosed),
-                    observation: None,
+                    unknown: true,
+                    ..Answer::unchanged(Disposition::Undisclosed)
                 }));
             }
             let session = maker.as_deref().filter(|_| delivery.call.limited);
