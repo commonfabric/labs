@@ -503,15 +503,7 @@ pub(crate) fn describe_plan(
             continue;
         }
         let required = verb_role(plan, v.handler);
-        let mut requirements = vec![
-            match required {
-                Role::Sender => "sender",
-                Role::Owner => "owner",
-                Role::Writer => "writer",
-                Role::Reader => "reader",
-            }
-            .into(),
-        ];
+        let mut requirements = vec![required.name().into()];
         if let Some(policy) = v.caller_requirements {
             requirements.push(format!("policy({})", policy.0));
         }
@@ -546,11 +538,7 @@ pub(crate) fn describe_plan(
             } else {
                 schema.ty(v.result, 0)?
             }),
-            needs_person: interface.reviewed_writers.contains(&v.handler)
-                || interface.trusted_actions.contains_key(&v.handler)
-                || v.caller_requirements
-                    .is_some_and(|id| plan.policies[&id].condition(atom_kind::UI_ACTION).is_some())
-                || plan.field_actions(v.handler).next().is_some(),
+            needs_person: plan.needs_gesture(v),
             callable: Some(callable),
             effects: effects(&v.effects),
             requirements,

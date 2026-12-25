@@ -2783,7 +2783,7 @@ fn convert_row(
         .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
     let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     row.fields = fields.into_owned();
     for (name, index) in &schema.indexes {
@@ -3533,6 +3533,7 @@ mod tests {
         for failure in failures {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("lost");
+            let other = scattered(&dir.path().join("other"));
             let mut store = scattered(&path);
             fill(&mut store, 1, 100, b'a').unwrap();
             let mut before = store.reader().unwrap();
@@ -3556,8 +3557,16 @@ mod tests {
             let copy = |store: &Store| store.checkpointer().unwrap().backfill();
             let refused = probe::with_failed_fullfsync(failure, || copy(&store));
             assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
-            // Its connection still has the lost pages in memory.
-            assert_eq!(filled(&store.db, b'z'), 50);
+            // SQLite shares one page memory between the connections of a process,
+            // so another one can take the pages that this one has. It then reads
+            // the rows from the log.
+            other.db.batch("PRAGMA shrink_memory").unwrap();
+            assert_eq!(
+                b"abz".map(|byte| filled(&store.db, byte)),
+                [50, 50, 0],
+                "{failure:?}"
+            );
+            // The store does not know which pages stayed in memory.
             let refused = fill(&mut store, 100, 100, b'c');
             assert!(
                 matches!(refused, Err(Error::CheckpointClosed)),

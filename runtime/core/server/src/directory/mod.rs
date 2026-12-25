@@ -387,7 +387,7 @@ pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use create::{Shared, Turn, rewind_files};
 pub(crate) use left::Left;
-pub(crate) use routing::{DeliveryQueue, Peer};
+pub(crate) use routing::{DeliveryQueue, Peer, SessionEnded};
 mod admin;
 mod branch;
 mod source;

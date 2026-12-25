@@ -1341,7 +1341,7 @@ fn write_values(
     schema.accepts_columns(row).map_err(Error::Format)?;
     let mut fields = Cow::Borrowed(&row.fields);
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     let packed = fields
         .iter()

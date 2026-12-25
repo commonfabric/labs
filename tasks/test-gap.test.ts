@@ -1508,6 +1508,25 @@ describe("test-gap", () => {
       );
     });
 
+    it("reaches the test that opens a data file the change edits", async () => {
+      await git(root, "checkout", "-q", "lib.ts");
+      await Deno.writeTextFile(
+        join(root, "reached.test.ts"),
+        'Deno.readTextFileSync("vectors/frames.json");\n',
+      );
+      await Deno.mkdir(join(root, "vectors"));
+      await Deno.writeTextFile(join(root, "vectors/frames.json"), "[]");
+      await git(root, "add", ".");
+      await git(root, "commit", "-q", "-m", "a test that opens a data file");
+      await git(root, "tag", "-f", "base");
+      await Deno.writeTextFile(join(root, "vectors/frames.json"), "[1]");
+      expect(await command(["--dry-run", "--base", "base"])).toBe(0);
+      const text = printed.join("\n");
+      expect(text).toContain("the change touches 1 file(s)");
+      expect(text).toContain("reached.test.ts");
+      expect(text).not.toContain("apart.test.ts");
+    });
+
     it("measures the change against `upstream/main` where it is given no base", async () => {
       await git(root, "update-ref", "refs/remotes/upstream/main", "base");
       expect(await command(["--dry-run"])).toBe(0);
