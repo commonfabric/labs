@@ -1310,9 +1310,8 @@ impl Live {
                         });
                     let made = (overlay.commit_decision.clone(), std::mem::take(effects));
                     let admitted = (queued, admitted_at_ms);
-                    let edits = ui.map(|ui| {
-                        calls::Edits::new(ui, controls, (instance, installed.hash), message)
-                    });
+                    let edits =
+                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
                     let (live, outcome) = self.make_call(
                         peer,
                         message,
@@ -1544,24 +1543,26 @@ impl Live {
                         let applied = applied(&receipt.disposition);
                         if applied {
                             session_changed = session != super::SessionValues::default();
-                            let result = |instance, plan, values| client::SessionResult {
+                            let result = |called, plan, values| client::SessionResult {
                                 event: message.client_event_id.clone(),
-                                instance,
+                                called,
                                 plan,
                                 values,
                             };
                             let own = ui.and_then(|ui| ui.returned.take());
-                            let called_values = called.as_mut().and_then(|c| c.returned.take());
+                            // A browser of an earlier build cannot read a result
+                            // that names its instance, nor the rest of that frame.
+                            let called_values = called
+                                .as_mut()
+                                .and_then(|c| c.returned.take())
+                                .filter(|_| peer.verified.called_values);
                             // The author's page brings both results, also if it
                             // does not show the called instance.
                             if self.application.receipts.always_shown(&store, message)? {
-                                returned.extend(own.map(|v| result(instance, installed.hash, v)));
-                                returned.extend(
-                                    called
-                                        .as_ref()
-                                        .zip(called_values)
-                                        .map(|(called, v)| result(called.instance, called.plan, v)),
-                                );
+                                returned.extend(own.map(|v| result(None, installed.hash, v)));
+                                returned.extend(called.as_ref().zip(called_values).map(
+                                    |(called, v)| result(Some(called.instance), called.plan, v),
+                                ));
                             }
                             let columns = session.columns.keys().map(|key| key.1).collect();
                             let batch = report.durable.batch;

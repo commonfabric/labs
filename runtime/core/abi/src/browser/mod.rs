@@ -182,6 +182,19 @@ impl Core {
         if fragment == 0x46 {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
+        if fragment == 0x48 {
+            let offered = match read.byte()? {
+                byte @ (0 | 1) => byte == 1,
+                _ => return Err(Error::Encoding),
+            };
+            // No optional field follows.
+            if read.u32()? != 0 {
+                return Err(Error::Encoding);
+            }
+            read.finish()?;
+            self.browser.send_called_values(offered);
+            return Ok(Writer::success());
+        }
         if fragment == 0x47 {
             read.finish()?;
             let mut edits = Vec::new();
@@ -350,8 +363,8 @@ impl Core {
                                     projected.push((subscription, views::read(read)?));
                                     continue;
                                 }
-                                4 => {
-                                    session.push(views::read_session(read)?);
+                                tag @ (4 | 5) => {
+                                    session.push(views::read_session(read, tag == 5)?);
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),

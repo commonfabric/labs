@@ -1567,7 +1567,7 @@ impl BrowserBindings {
             if let Some(values) = returned {
                 let result = client::SessionResult {
                     event: message.client_event_id.clone(),
-                    instance: policy.instance,
+                    called: None,
                     plan: verified.hash(),
                     values,
                 };
@@ -1713,7 +1713,7 @@ impl BrowserBindings {
                     if let Some(values) = mount.returned.take() {
                         let result = client::SessionResult {
                             event: message.client_event_id.clone(),
-                            instance: mount.instance,
+                            called: None,
                             plan: mount.plan,
                             values,
                         };
@@ -3552,6 +3552,13 @@ impl BrowserBindings {
                 return Err("Missing durable receipt".into());
             };
             let mut results = session_results.remove(&ingress).unwrap_or_default();
+            // A browser of an earlier build cannot read a result that names its
+            // instance, nor the rest of that frame.
+            let reads_called = self
+                .roots
+                .sessions
+                .get(&request.session.id)
+                .is_some_and(|session| session.called_values);
             if matches!(stored.disposition, Disposition::Committed { .. })
                 && let Some(peer) = self.peers.get_mut(&request.session.id)
             {
@@ -3564,9 +3571,10 @@ impl BrowserBindings {
                             None,
                         );
                     }
-                    results.extend(mount.returned.map(|values| client::SessionResult {
+                    let called = mount.returned.filter(|_| reads_called);
+                    results.extend(called.map(|values| client::SessionResult {
                         event: request.message.client_event_id.clone(),
-                        instance: mount.instance,
+                        called: Some(mount.instance),
                         plan: mount.plan,
                         values,
                     }));

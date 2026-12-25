@@ -789,8 +789,9 @@ impl Visible {
                 self.edits(&mut input, delivered)?;
                 continue;
             }
-            if tag == 4 {
-                delivered.extend(commonfabric_core_abi::resolve::session_rows(&mut input)?);
+            if matches!(tag, 4 | 5) {
+                let rows = commonfabric_core_abi::resolve::session_rows(&mut input, tag == 5)?;
+                delivered.extend(rows);
                 continue;
             }
             let key = (Source::Relation(input.u32()?), input.fixed()?);

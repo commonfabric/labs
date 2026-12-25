@@ -292,8 +292,9 @@ another instance.
 - Only 10 changes stored data: one record for each front page, which includes
   every home. An older server cannot open the space afterwards. Rehearse on a
   copy of a home (`docs/development/space-clone-rehearsal.md`).
-- 4b changes `SessionResult`. A tab that was open before needs a reload to see
-  tab values that a called pattern changed.
+- 4b changes `SessionResult`. The named feature `called-values` keeps the new
+  form from a tab that was open before. Such a tab works on, and needs a reload
+  to see tab values that a called pattern changed.
 
 ## Cost
 

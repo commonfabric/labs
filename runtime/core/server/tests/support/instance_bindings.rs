@@ -9291,10 +9291,17 @@ export const Page=pattern((s:PatternState<State>)=>({
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-// LABEL-32. The values that a called verb leaves in the caller's tab are read of its
-// instance too. They tell that it is there.
-#[tokio::test]
-async fn what_a_call_leaves_in_the_tab_tells_of_a_protected_instance() {
+/// Creates a page whose button calls the verb of a card, which writes a value per
+/// tab. With a text on the page, the other server engine runs the call.
+async fn leaving(
+    dir: &Path,
+    editing: bool,
+) -> (
+    PlanLock,
+    ([u8; 32], [u8; 32]),
+    ([u8; 32], [u8; 32]),
+    [u8; 32],
+) {
     let card = r#"
 import {handler,pattern,type PatternState,type PerSession} from "@commonfabric/pattern-language";
 type State={draft?:PerSession<string>};
@@ -9310,11 +9317,36 @@ export const Page=pattern((s:PatternState<State>)=>({
     [UI]:<div>EDITOR<button onClick={call(s)}>Call</button></div>
 }));
 "#;
-    let holds = |frame: &FrameMessage, text: &str| {
-        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let mut deltas = frame.deltas.iter();
-        deltas.any(|d| d.delta.windows(bytes.len()).any(|w| w == bytes))
+    let server = Server::start(dir, 99).await;
+    let mut owner = server.connect(1).await;
+    let place = space_for_root(&mut owner).await;
+    let lock = pattern(&mut owner, place, card, 11).await;
+    let note = instance(&mut owner, place, &lock, 12, &[]).await;
+    let editor = if editing {
+        "<cf-code-editor $value={s.body}/>"
+    } else {
+        ""
     };
+    let page = pattern(&mut owner, place, &source.replace("EDITOR", editor), 13).await;
+    let bound = [("card", Value::Ref(note.1))];
+    let app = instance(&mut owner, place, &page, 14, &bound).await;
+    let plan = describe_app(&mut owner, app).await.plan_hash.0;
+    drop(owner);
+    server.stop().await;
+    (page, app, note, plan)
+}
+
+/// Whether the rows of a frame contain a text.
+fn frame_holds(frame: &FrameMessage, text: &str) -> bool {
+    let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut deltas = frame.deltas.iter();
+    deltas.any(|d| d.delta.windows(bytes.len()).any(|w| w == bytes))
+}
+
+// LABEL-32. The values that a called verb leaves in the caller's tab are read of its
+// instance too. They tell that it is there.
+#[tokio::test]
+async fn what_a_call_leaves_in_the_tab_tells_of_a_protected_instance() {
     let [clause] = &alice().confidentiality[..] else {
         panic!()
     };
@@ -9324,23 +9356,7 @@ export const Page=pattern((s:PatternState<State>)=>({
     let mut wrong = vec![];
     for editing in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), 99).await;
-        let mut owner = server.connect(1).await;
-        let place = space_for_root(&mut owner).await;
-        let lock = pattern(&mut owner, place, card, 11).await;
-        let note = instance(&mut owner, place, &lock, 12, &[]).await;
-        let editor = if editing {
-            "<cf-code-editor $value={s.body}/>"
-        } else {
-            ""
-        };
-        let page = pattern(&mut owner, place, &source.replace("EDITOR", editor), 13).await;
-        let bound = [("card", Value::Ref(note.1))];
-        let app = instance(&mut owner, place, &page, 14, &bound).await;
-        let plan = describe_app(&mut owner, app).await.plan_hash.0;
-        drop(owner);
-        server.stop().await;
-
+        let (page, app, note, plan) = leaving(dir.path(), editing).await;
         for protected in [false, true] {
             if protected {
                 protect(dir.path(), note);
@@ -9357,13 +9373,46 @@ export const Page=pattern((s:PatternState<State>)=>({
             press.plan = Some(plan);
             let frame = invoke(&mut tab, press).await;
             let committed = matches!(frame.outcomes[0].kind, Outcome::Committed { .. });
-            let labeled = holds(&frame, reader);
-            if !committed || !holds(&frame, "left") || labeled != protected {
+            let labeled = frame_holds(&frame, reader);
+            if !committed || !frame_holds(&frame, "left") || labeled != protected {
                 wrong.push((editing, protected, format!("{frame:?}")));
             }
             drop(tab);
             server.stop().await;
         }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// CLIENT-54. A browser of an earlier build cannot read a result that names the
+// called instance. Its answer comes without one, so the next press works too.
+#[tokio::test]
+async fn a_session_that_does_not_name_called_values_gets_the_outcome_without_them() {
+    let mut wrong = vec![];
+    for editing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (page, app, _, plan) = leaving(dir.path(), editing).await;
+        let server = Server::start(dir.path(), 99).await;
+        let url = format!("ws://{}/ws", server.addr);
+        let view = page.views.active["entry#Page.[UI]"];
+        for (named, nonces) in [(false, [30, 31]), (true, [32, 33])] {
+            let mut tab = match named {
+                true => socket::authenticate_url(url.clone(), 1).await,
+                false => socket::authenticate_earlier(url.clone(), 1).await,
+            };
+            open_view(&mut tab, subscription(app.0, app.1, view)).await;
+            for nonce in nonces {
+                let mut press = event(app, nonce, SpaceVerbId::Leave, vec![0; 4], None);
+                press.handler = page.handlers.active["entry#call"];
+                press.plan = Some(plan);
+                let frame = invoke(&mut tab, press).await;
+                let committed = matches!(frame.outcomes[0].kind, Outcome::Committed { .. });
+                if !committed || frame_holds(&frame, "left") != named {
+                    wrong.push((editing, named, nonce, format!("{frame:?}")));
+                }
+            }
+        }
+        server.stop().await;
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

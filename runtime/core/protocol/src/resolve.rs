@@ -316,7 +316,7 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
                 r.take(36).ok()?;
             }
             3 => ids.views(&mut r).ok()?,
-            4 => ids.0.extend(session_rows(&mut r).ok()?),
+            tag @ (4 | 5) => ids.0.extend(session_rows(&mut r, tag == 5).ok()?),
             _ => return None,
         }
     }
@@ -330,14 +330,14 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
 }
 
 /// Reads the session values that an event left in its tab, and returns the rows
-/// that they name.
-pub fn session_rows(frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
+/// that they name. `called` says that the tag of the entry was 5, so the instance
+/// precedes the plan.
+pub fn session_rows(frame: &mut Reader<'_>, called: bool) -> Result<Vec<[u8; 32]>> {
     let len = frame.u32()? as usize;
     let mut r = Reader::payload(frame.take(len)?);
     let mut ids = Identifiers::default();
     crate::payload::identifier(&mut r)?;
-    // The instance and the plan.
-    r.take(64)?;
+    r.take(if called { 64 } else { 32 })?;
     let mut last = None;
     for _ in 0..r.count(65536, 9)? {
         ascend(&mut last, (r.u32()?, r.u32()?))?;

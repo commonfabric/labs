@@ -87,12 +87,12 @@ impl Edits {
     pub(super) fn new(
         ui: &bindings::Ui,
         mounted: Option<bindings::State>,
-        (instance, plan): ([u8; 32], PlanHash),
+        plan: PlanHash,
         event: &EventMessage,
     ) -> Self {
         let returned = ui.returned.take().map(|values| client::SessionResult {
             event: event.client_event_id.clone(),
-            instance,
+            called: None,
             plan,
             values,
         });

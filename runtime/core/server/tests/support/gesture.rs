@@ -280,8 +280,17 @@ impl Viewer {
             held: vec![],
             delivered: 0,
         };
+        viewer.offer_called_values(true);
         viewer.deliver(&ServerMessage::First(first), 0);
         viewer
+    }
+
+    /// Says to the core whether the server offers `called-values`, as the host
+    /// of a page does.
+    fn offer_called_values(&mut self, offered: bool) {
+        let mut control = b"CRAB\x01\x48\x05\0\0\0".to_vec();
+        control.extend([u8::from(offered), 0, 0, 0, 0]);
+        assert!(success(&self.core.deliver(&control)).is_empty());
     }
 
     fn paint(&mut self, op: u8, reply: Vec<u8>) -> Option<EventMessage> {
@@ -1092,8 +1101,21 @@ impl Harness {
     #[allow(dead_code)]
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> ServerMessage {
         let socket = authenticate(self.addr, SPACE, self.viewers[index].signer).await;
+        self.viewers[index].offer_called_values(true);
         self.resume(index, socket, installed::id(SPACE), self.root, plans)
             .await
+    }
+
+    /// Continues the same page on a session where neither side names
+    /// `called-values`, as with an earlier build of the browser or the server.
+    #[allow(dead_code)]
+    pub async fn reconnect_earlier(&mut self, index: usize) {
+        let url = format!("ws://{}/ws", self.addr);
+        let socket = authenticate_earlier(url, self.viewers[index].signer).await;
+        self.viewers[index].offer_called_values(false);
+        let held = self.viewers[index].held.clone();
+        self.resume(index, socket, installed::id(SPACE), self.root, held)
+            .await;
     }
 
     /// Continues a page of `visit` on a new session of its person.

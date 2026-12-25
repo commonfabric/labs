@@ -14,9 +14,9 @@ use crate::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionResult {
     pub event: Vec<u8>,
-    /// The instance that holds the fields. A handler can call the verb of
-    /// another one.
-    pub instance: [u8; 32],
+    /// The instance that holds the fields, if the handler called its verb.
+    /// Otherwise the fields are those of the instance that got the event.
+    pub called: Option<[u8; 32]>,
     /// The plan that declares the fields.
     pub plan: PlanHash,
     pub values: Vec<(FieldUse, views::Field)>,
@@ -181,7 +181,7 @@ impl BrowserCore {
         }
         let earlier = self.unshown.iter_mut().find(|unshown| {
             let left = &unshown.left;
-            unshown.space == space && left.instance == result.instance && left.plan == result.plan
+            unshown.space == space && left.called == result.called && left.plan == result.plan
         });
         let Some(unshown) = earlier else {
             self.unshown.push(Unshown {
@@ -228,11 +228,12 @@ impl BrowserCore {
         result: &SessionResult,
     ) -> Option<SessionOverlay> {
         let plan = plans[&result.plan].verified();
-        let edits = result.restore(&plan, result.instance, partition, &mut self.labels);
+        let instance = result.called?;
+        let edits = result.restore(&plan, instance, partition, &mut self.labels);
         Some(SessionOverlay {
             ordinal,
             space,
-            instance: result.instance.to_vec(),
+            instance: instance.to_vec(),
             plan: result.plan,
             edits: edits.ok()?,
             returned: true,
@@ -383,8 +384,11 @@ impl BrowserCore {
             }
         }
         for unshown in self.unshown.iter().filter(|left| left.space == space) {
+            let Some(instance) = unshown.left.called else {
+                continue;
+            };
             for slot in &unshown.lost {
-                let key = session_key(unshown.left.instance, slot.relation, unshown.partition);
+                let key = session_key(instance, slot.relation, unshown.partition);
                 carried.insert((key, slot.field), lacking.clone());
             }
         }

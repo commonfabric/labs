@@ -449,6 +449,9 @@ pub struct BrowserCore {
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
     subscriptions: BrowserMounts,
+    /// Whether the server of this session reads the values of a called instance
+    /// in an event.
+    called_values: bool,
     /// How many paints contained a new baseline of a view on the page.
     baselines: u32,
     /// What the page showed of each view before the last new baseline of it.
@@ -727,6 +730,12 @@ impl BrowserCore {
             self.session_local.retain(|state| !state.edits.is_empty());
         }
         session_payload(verified.executable(), values, &mut self.labels).map(Some)
+    }
+
+    /// Says whether the server of the current session offers `called-values`. An
+    /// earlier server refuses an event that has a value of a called instance.
+    pub fn send_called_values(&mut self, offered: bool) {
+        self.called_values = offered;
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -1081,7 +1090,8 @@ impl BrowserCore {
                     let (plan, owner) = (event.plan, self.session_owner(event));
                     let mut own = None;
                     for result in returned.iter().filter(|r| r.event == settlement.id) {
-                        if result.plan == plan && Some(result.instance) == owner {
+                        if result.called.is_none() || result.plan == plan && result.called == owner
+                        {
                             own = Some(result);
                         } else {
                             // The handler called a verb of this instance.
@@ -1889,7 +1899,7 @@ impl BrowserCore {
                 &mut self.labels,
             )?;
             let mut spare_values = vec![];
-            if let Some(handler) = running {
+            if let Some(handler) = running.filter(|_| self.called_values) {
                 // A part can show a button for a handler of the page's plan.
                 let page;
                 let (plan, world) = match route {
@@ -2365,7 +2375,9 @@ impl BrowserCore {
         let event = &self.pending[index];
         let policy = &self.snapshots[&event.subscription].policy;
         let plan = self.plans[&event.plan].verified();
-        let owner = result.instance;
+        let Some(owner) = self.session_owner(event) else {
+            return;
+        };
         let Ok(values) = result.restore(&plan, owner, policy.partition, &mut self.labels) else {
             return;
         };

@@ -521,7 +521,7 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
         let left = views::Field::pack(&plan, ty, &text("Saved"), &labels).unwrap();
         let result = SessionResult {
             event: event.id.clone(),
-            instance: event.instance.as_slice().try_into().unwrap(),
+            called: None,
             plan: event.plan,
             values: vec![(slot, left)],
         };

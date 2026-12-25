@@ -144,6 +144,12 @@ canonical envelopes.
   subscription must resume through a catch-up or a fresh baseline before a live
   resync can reuse its confirmed request. The first accepted baseline names the
   new session.
+- The host says whether the server of a connection offers `called-values`
+  (CLIENT-53) with a local control of kind `0x48`, whose body is one byte, 1 or
+  0, and an empty list of optional fields. It calls `deliver` with it before the
+  first message on a connection whose offer differs from the last one. A new
+  core expects no offer. The control consumes no delivery number, and its
+  success payload is empty.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, a list
   of named payload fields, and a u32 with the number of Baseline commands that
@@ -310,13 +316,16 @@ transport carries unchanged.
   relation and a row identity to remove. Tag 2 carries a support row. A tag 0
   update preserves an existing row's support status. Tag 3 carries the edits of
   the views. Tag 4 carries a blob with the values that one event of this session
-  left in the session fields of one instance: the identifier of the event, the
-  32-byte instance identity, a plan hash, and a list of values. A value is a u32
-  relation, a u32 field, the state and value of a view field, a list of label
-  blobs, and a list of row references, each with its u32 relation. A zero-length
-  blob leaves rows unchanged. To confirm a window change, the correlated delta
-  appends an optional 32-byte cursor and a u32 count after the edit list,
-  including an explicit zero edit count when the rows are unchanged.
+  left in the session fields of its own instance: the identifier of the event, a
+  plan hash, and a list of values. A value is a u32 relation, a u32 field, the
+  state and value of a view field, a list of label blobs, and a list of row
+  references, each with its u32 relation. Tag 5 carries the same for an instance
+  whose verb the event's handler called, with the 32-byte instance identity
+  before the plan hash. The server sends it only to a session that understands
+  `called-values` (CLIENT-54). A zero-length blob leaves rows unchanged. To
+  confirm a window change, the correlated delta appends an optional 32-byte
+  cursor and a u32 count after the edit list, including an explicit zero edit
+  count when the rows are unchanged.
 - A stream's hole blob carries an instance reference and a u32 hole number.
 
 Stored value tags are 0 unit, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob

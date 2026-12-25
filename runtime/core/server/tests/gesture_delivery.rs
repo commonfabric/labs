@@ -4767,6 +4767,58 @@ const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
     app.shutdown().await;
 }
 
+/// CLIENT-53 and CLIENT-54: a page that stays open while the server is replaced
+/// keeps working. Its session does not name `called-values`, so an event carries
+/// no value of the called member, and the answer leaves out what the verb wrote.
+#[tokio::test]
+async fn an_earlier_browser_or_server_goes_without_the_values_of_a_called_member() {
+    let source = MEMBERS
+        .replace("type PerUser,", "type PerUser, type PerSession,")
+        .replace(
+            "interface Pin { pinned: Default<boolean, false> }",
+            r#"interface Pin { pinned: Default<boolean, false>; mark: PerSession<Default<string, "none">> }
+const local = handler<void, Pin>((_, s) => { s.mark = "local"; });"#,
+        )
+        .replace("s.pinned = !s.pinned;", r#"s.pinned = !s.pinned; s.mark = "called";"#)
+        .replace(
+            r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            r#"<div><strong>{s.pinned ? "Pinned" : "Free"}</strong><em>{s.mark}</em>
+              <button type="button" onClick={local(s)}>Local</button>
+              <button type="button" onClick={toggle(s)}>Own</button></div>"#,
+        );
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let show = |app: &Harness| {
+        let view = app.view(0);
+        ["strong", "em"].map(|tag| view.all(tag).next().unwrap().text.clone())
+    };
+    app.reconnect_earlier(0).await;
+    app.fire(0, click("Local")).await;
+    assert_eq!(show(&app), ["Free", "local"]);
+
+    // The call commits, and the tab keeps its value. So does the next one.
+    for shown in ["Pinned", "Free"] {
+        let press = app.submit(0, click("Note"));
+        let sent = &press.event.as_ref().unwrap().session_values;
+        assert!(matches!(sent[..], [] | [0, 0, 0, 0]), "{sent:?}");
+        let outcome = app.settle(press).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(show(&app), [shown, "local"]);
+    }
+    // The page's own values come back as before.
+    app.fire(0, click("Own")).await;
+    assert_eq!(show(&app), ["Pinned", "called"]);
+
+    // On a session that names it, the tab gets what a call writes.
+    app.fire(0, click("Local")).await;
+    app.reconnect(0).await;
+    app.fire(0, click("Note")).await;
+    assert_eq!(show(&app), ["Free", "called"]);
+    app.shutdown().await;
+}
+
 /// Members with a draft of `length` characters that their verb copies and clears.
 fn drafts(length: usize) -> String {
     MEMBERS

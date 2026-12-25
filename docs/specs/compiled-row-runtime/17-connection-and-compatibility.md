@@ -117,6 +117,11 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  With `called-values`, an event carries the values per tab of the instances
+  that its handler calls, and its outcome comes with those that the called
+  verbs wrote (CLIENT-53, CLIENT-54). Without it the call runs all the same,
+  and the tab keeps the values of the called instance that it has. The server
+  of a client that comes through a router does not learn the feature.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,

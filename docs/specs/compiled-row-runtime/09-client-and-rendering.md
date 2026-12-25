@@ -884,7 +884,10 @@ server's durable store (DATA-24).
   An event with no tab behind it, such as one from a rule or from `cf call`,
   reads the defaults, and what it writes to session-scope rows ends with it. A
   press that calls a verb in another space belongs to its tab in the same way,
-  but the values of the tab do not travel with that call yet.
+  but the values of the tab do not travel with that call yet. The message
+  carries values of other instances than its own only if the server offers
+  `called-values` (CONN-5). Without them, a verb that needs one is refused if
+  the browser draws its instance, as above.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
@@ -924,7 +927,9 @@ server's durable store (DATA-24).
   session-scope fields of an instance that it draws inside a page, or that a
   page calls, in memory for as long as the session lasts. It drops what a call
   writes when no tab is behind it, and what a called verb writes to a
-  session-scope list.
+  session-scope list. It sends these values only to a session that
+  understands `called-values`. In any other tab the event commits, and the
+  fields of the called instance keep the values that they have there.
 - **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
   evaluated by the core in the browser. A value that stage computes for a
   hole whose sink class is not plain display is checked by the kernel in the
