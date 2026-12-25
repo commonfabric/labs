@@ -2188,3 +2188,8 @@ to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
+
+An entry with `interface:` in its name is what the pattern declares of another
+one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
+that type. Pass `--rename` for these entries, because an existing connection has
+their ID. After `--retire`, the save is refused while an instance is connected.
