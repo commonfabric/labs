@@ -77,7 +77,7 @@ async fn an_open_view_is_sent_again_on_the_same_identifier() {
     server.stop().await;
 }
 
-/// CLIENT-25. A save ends the views of the instances that it moves. The client
+/// CLIENT-25. A save ends the views of a page that shows instances. The client
 /// may subscribe again at once, so the page keeps what it shows until then.
 #[tokio::test]
 async fn a_save_lets_an_open_view_subscribe_again() {
@@ -86,32 +86,40 @@ async fn a_save_lets_an_open_view_subscribe_again() {
     let (mut owner, space) = setup(&server).await;
     let source = page("one", "{s.cards.map(row=><section>{row.card}</section>)}");
     let lock = pattern(&mut owner, space, &source, 1).await;
-    // The queue draws this instance. A save closes its connections.
-    instance(&mut owner, space, &lock, 2, &[]).await;
-    let app = instance(&mut owner, space, &lock, 3, &[]).await;
-    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
     let view = lock.views.active["entry#Page.[UI]"];
-    let held = first(&mut tab, "open", subscription(app.0, app.1, view)).await;
-
+    let mut tabs = vec![];
+    for n in [2, 3] {
+        let app = instance(&mut owner, space, &lock, n, &[]).await;
+        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let held = first(&mut tab, "open", subscription(app.0, app.1, view)).await;
+        tabs.push((n, app, tab, held));
+    }
     let options = options(4, Condition::ExpectedRevision(1));
     let next = source.replace("one", "two");
     let (saved, _) = save_next(&mut owner, space, &next, &lock, options).await;
     assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
-    let end = timeout(LIMIT, async {
-        loop {
-            if let Message::Binary(bytes) = tab.next().await.unwrap().unwrap() {
-                break ServerMessage::decode(&bytes).unwrap();
+    for (n, app, mut tab, held) in tabs {
+        let title = format!("instance {n}");
+        let end = timeout(LIMIT, async {
+            loop {
+                if let Message::Binary(bytes) = tab.next().await.unwrap().unwrap() {
+                    break ServerMessage::decode(&bytes).unwrap();
+                }
             }
-        }
-    });
-    let ServerMessage::Refusal(end) = end.await.unwrap() else {
-        panic!("the view did not end alone")
-    };
-    assert_eq!((end.sub_id, end.request_id), (view, held.request_id));
-    assert!(matches!(end.reason, Refusal::Busy { .. }), "{end:?}");
+        });
+        let end = end.await.unwrap();
+        let ServerMessage::Refusal(end) = end else {
+            panic!("{title}: {end:?}")
+        };
+        assert_eq!((end.sub_id, end.request_id), (view, 9), "{title}");
+        assert!(
+            matches!(end.reason, Refusal::Busy { .. }),
+            "{title}: {end:?}"
+        );
 
-    let again = subscribe_again(app, view, 20, Some(&held));
-    let reply = first(&mut tab, "after the save", again).await;
-    assert_ne!(reply.dictionaries.plans, held.dictionaries.plans);
+        let again = subscribe_again(app, view, 20, Some(&held));
+        let reply = first(&mut tab, &title, again).await;
+        assert_ne!(reply.dictionaries.plans, held.dictionaries.plans, "{title}");
+    }
     server.stop().await;
 }
