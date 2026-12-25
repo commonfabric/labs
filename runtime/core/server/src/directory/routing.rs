@@ -2479,6 +2479,9 @@ impl Shared {
             return Err(error);
         }
         if let Some(wait) = slot.fenced_for_ms() {
+            if let Request::View(ClientMessage::Event(event), _) = &request {
+                self.hold_revocation(peer, id, event)?;
+            }
             // An event that failed may have committed, and only the reopened
             // space can tell. Its client repeats the event until then.
             peer.defer_for(&request, wait);
@@ -5154,6 +5157,8 @@ impl Shared {
                 }
                 let previous = live.position;
                 let membership_position = live.core.membership_position();
+                let recording = (verb == SpaceVerbId::RevokeDelegation)
+                    .then(|| self.revocations_read.recording(id));
                 let (mut result, guard) =
                     match live.settle(peer, m, branch, &compiled, verb, presented) {
                         Ok(result) => result,
@@ -5190,6 +5195,9 @@ impl Shared {
                         slot.fence(&*error);
                         return Err(error);
                     }
+                }
+                if let Some(recording) = recording {
+                    recording.done();
                 }
                 if committed
                     && live.position > previous

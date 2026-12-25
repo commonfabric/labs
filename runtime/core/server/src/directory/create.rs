@@ -971,9 +971,9 @@ pub(crate) struct Shared {
     /// reported `GateClosed { current: None }`; cleared when the space mounts,
     /// opens, or is admitted locally again.
     departed_consumers: Mutex<BTreeSet<SpaceId>>,
-    /// Spaces whose files this process has read for revocations and kept
+    /// The homes whose files this process has read for revocations and kept
     /// since. Empty at a start, for the files can have changed before it.
-    revocations_read: Mutex<BTreeSet<SpaceId>>,
+    pub(super) revocations_read: super::revocations::Known,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     /// The sessions that read each space from another one. Locked after
     /// `registry`, so code that holds it must not ask whether a space is fenced.
@@ -1525,7 +1525,7 @@ fn reconcile(
                 }
                 let journal = layout::locate(&root.join("restore"), id)?;
                 catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
-                shared.revocations_read.lock().unwrap().insert(id);
+                shared.revocations_read.insert(id);
                 deadlines.extend(
                     live.application
                         .issue_deadlines
@@ -1952,8 +1952,11 @@ impl Shared {
     }
 
     /// Whether this host answers for the revocations of `id`'s home. The first
-    /// answer after a start, an eviction or an unmount puts the revocations in
-    /// the home's files on record.
+    /// answer after a start, an eviction, an unmount or a revocation that
+    /// failed puts the revocations in the home's files on record.
+    ///
+    /// The space can be fenced. Every revocation of the home is on record
+    /// then too, because a fenced space commits none.
     pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
         let Ok(_permit) = self.admit_local(id) else {
             return false;
@@ -1963,20 +1966,20 @@ impl Shared {
         {
             return false;
         }
-        if !self.revocations_read.lock().unwrap().contains(&id) {
+        let state = self.revocations_read.state(id);
+        if !state.known {
             let indexed = super::restore::recorded_revocations(&root, id)
                 .and_then(|proofs| self.catalog.index_revocations(id, &proofs));
             if let Err(error) = indexed {
                 crate::auth::log_error("Cannot read the revocations of a home", error);
                 return false;
             }
-            let mut read = self.revocations_read.lock().unwrap();
             // An unmount does not wait for this permit.
             if self.space_root(id) == root {
-                read.insert(id);
+                self.revocations_read.insert_since(id, state);
             }
         }
-        !self.fenced(id)
+        true
     }
 
     /// A fenced slot stays resident even without a writer or reader.
@@ -2939,7 +2942,7 @@ impl Shared {
             // hold before the gate admits it.
             let proofs = super::restore::recorded_revocations(&root, id)?;
             self.catalog.recover_revocations(id, &proofs)?;
-            self.revocations_read.lock().unwrap().insert(id);
+            self.revocations_read.insert(id);
         } else if !mounted {
             return Err("The space is open: evict it first".into());
         }
@@ -2974,7 +2977,7 @@ impl Shared {
         self.catalog.credit(id)?;
         turn.slot.record = Registration::Unknown;
         self.space_roots.write().unwrap().remove(&id);
-        self.revocations_read.lock().unwrap().remove(&id);
+        self.revocations_read.forget(id);
         self.failed_effects.lock().unwrap().remove(&id);
         self.mark_departed(id);
         Ok(())
@@ -2998,7 +3001,7 @@ impl Shared {
 
     fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
         let id = turn.id;
-        self.revocations_read.lock().unwrap().remove(&id);
+        self.revocations_read.forget(id);
         let slot = &mut turn.slot;
         // A delivery's next turn would find the space reopened under it.
         if let Some(delivery) = slot.delivery.take() {

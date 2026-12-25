@@ -25,7 +25,7 @@ use commonfabric_core_abi::space::{
     CREATE, CREATED, Create, CreateResult, Created, NONCE, REVIEW, Review,
 };
 use commonfabric_core_address::{Address, parse_strict};
-use commonfabric_core_exec::space_instance::Session as SpaceSession;
+use commonfabric_core_exec::space_instance::{Session as SpaceSession, SpaceVerbId};
 use commonfabric_core_identity::MlDsa65Did;
 use futures_util::{
     SinkExt,
@@ -475,6 +475,19 @@ async fn signed_lookup(
         peer.verified.covers(&space).then_some(wait)
     };
     if let Some(wait) = fenced() {
+        if let Invocation::Event(event, _) = &verified.message
+            && event.handler == SpaceVerbId::RevokeDelegation as u32
+        {
+            let (shared, peer, event) = (directory.shared.clone(), peer.clone(), event.clone());
+            tokio::task::spawn_blocking(move || {
+                shared
+                    .hold_revocation(&peer, space, &event)
+                    .map_err(|error| crate::auth::log_error("Cannot hold a revocation", error))
+            })
+            .await
+            .map_err(|_| Closing::Restart)?
+            .map_err(|()| Closing::Restart)?;
+        }
         return Ok(SignedLookup {
             verified,
             recorded: false,
