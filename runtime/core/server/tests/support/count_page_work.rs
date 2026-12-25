@@ -119,7 +119,8 @@ impl Bench {
     }
 
     /// Sends one event of person 1 from a tab, or from a connection without a page.
-    async fn send(&mut self, tab: Option<&mut Socket>, verb: &str) {
+    /// Returns the time until its answer.
+    async fn send(&mut self, tab: Option<&mut Socket>, verb: &str) -> Duration {
         let mut event = unit_event(&mut self.desk.owner, self.app, verb, 0).await;
         self.sent += 1;
         event.client_event_id = self.sent.to_le_bytes().repeat(8);
@@ -127,6 +128,7 @@ impl Bench {
         loop {
             event.created_at_ms = now() as f64;
             let bytes = ClientMessage::Event(event.clone()).encode().unwrap();
+            let start = std::time::Instant::now();
             tab.send(Message::Binary(bytes.into())).await.unwrap();
             let kind = 'reply: loop {
                 let message = ServerMessage::decode(&receive(tab).await).unwrap();
@@ -145,8 +147,57 @@ impl Bench {
             }
             let refused = super::cross_space_verbs::refused(&kind);
             assert!(refused.is_none(), "{verb}: {kind:?}");
-            return;
+            return start.elapsed();
         }
+    }
+
+    /// Opens the page of `source` for `count` people who join its first editor.
+    async fn editors(&mut self, source: &str, count: u8) -> (Editor, Vec<Socket>) {
+        let CompileResponse::Analyzed {
+            executable: Some(executable),
+            ..
+        } = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.to_owned())].into(),
+            lock: Some(self.lock.clone()),
+            edits: Default::default(),
+            lock_mode: LockMode::Update,
+            limits: Default::default(),
+        })
+        else {
+            panic!("Expected an executable")
+        };
+        let (plan, _) = decode_hashed_executable(&executable.plan_bytes).unwrap();
+        let (&view, holes) = plan.interface.text_editors.first_key_value().unwrap();
+        let hole = holes.first_key_value().unwrap().0.0;
+        let editor = Editor {
+            sub_id: self.view,
+            view: view.0,
+            hole,
+        };
+        let mut tabs = Vec::new();
+        for n in 0..count {
+            let writer = SpaceVerb::Grant(person(20 + n), Role::Writer);
+            let nonce = self.desk.next();
+            commit(&mut self.desk.owner, self.desk.space, nonce, writer).await;
+            let mut tab = self.tab(20 + n).await;
+            for action in [Action::Snapshot, Action::Join] {
+                let bytes = Request { editor, action }.encode().unwrap();
+                tab.send(Message::Binary(bytes.into())).await.unwrap();
+            }
+            settle().await;
+            loop {
+                let bytes = receive(&mut tab).await;
+                let update = Delivery::decode(&bytes).map(|delivery| delivery.update);
+                if let Some(Update::Presence { admitted, .. }) = update {
+                    assert!(admitted);
+                    break;
+                }
+                assert!(!matches!(update, Some(Update::Closed)), "{update:?}");
+            }
+            tabs.push(tab);
+        }
+        (editor, tabs)
     }
 
     async fn fill(&mut self, rows: u32) {
@@ -433,50 +484,7 @@ async fn count_caret() {
         for editors in [1, 10] {
             let mut bench = Bench::new(&source).await;
             bench.fill(rows).await;
-            let CompileResponse::Analyzed {
-                executable: Some(executable),
-                ..
-            } = compile_in_process(&CompileRequest {
-                entry: "main.tsx".into(),
-                modules: [("main.tsx".into(), source.clone())].into(),
-                lock: Some(bench.lock.clone()),
-                edits: Default::default(),
-                lock_mode: LockMode::Update,
-                limits: Default::default(),
-            })
-            else {
-                panic!("Expected an executable")
-            };
-            let (plan, _) = decode_hashed_executable(&executable.plan_bytes).unwrap();
-            let (&view, holes) = plan.interface.text_editors.first_key_value().unwrap();
-            let hole = holes.first_key_value().unwrap().0.0;
-            let editor = Editor {
-                sub_id: bench.view,
-                view: view.0,
-                hole,
-            };
-            let mut tabs = Vec::new();
-            for n in 0..editors {
-                let writer = SpaceVerb::Grant(person(20 + n), Role::Writer);
-                let nonce = bench.desk.next();
-                commit(&mut bench.desk.owner, bench.desk.space, nonce, writer).await;
-                let mut tab = bench.tab(20 + n).await;
-                for action in [Action::Snapshot, Action::Join] {
-                    let bytes = Request { editor, action }.encode().unwrap();
-                    tab.send(Message::Binary(bytes.into())).await.unwrap();
-                }
-                settle().await;
-                loop {
-                    let bytes = receive(&mut tab).await;
-                    let update = Delivery::decode(&bytes).map(|delivery| delivery.update);
-                    if let Some(Update::Presence { admitted, .. }) = update {
-                        assert!(admitted);
-                        break;
-                    }
-                    assert!(!matches!(update, Some(Update::Closed)), "{update:?}");
-                }
-                tabs.push(tab);
-            }
+            let (editor, mut tabs) = bench.editors(&source, editors).await;
             for at in 1..=2 {
                 measure::take();
                 let action = Action::Publish(Selection {
@@ -495,6 +503,136 @@ async fn count_caret() {
             report("caret", rows, &format!("{editors} editors"), "hit");
             drop(tabs);
             bench.desk.server.stop().await;
+        }
+    }
+}
+
+/// Prints the middle and the 99 % value of `times`, without the first tenth.
+fn times(what: &str, mut times: Vec<Duration>) {
+    times.drain(..times.len() / 10);
+    times.sort();
+    println!(
+        "TIME {what} | n {} | middle {} us | 99 % {} us",
+        times.len(),
+        times[times.len() / 2].as_micros(),
+        times[times.len() * 99 / 100].as_micros(),
+    );
+}
+
+/// The memory of this process, server and clients together.
+fn resident() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+    line.and_then(|l| l.trim().strip_suffix(" kB")?.trim().parse().ok())
+        .unwrap_or_default()
+}
+
+/// Times presses beside a shared text, and the memory of its open pages.
+#[tokio::test]
+async fn time_edits() {
+    if !alone() {
+        return;
+    }
+    for edits in [10, 100, 1000] {
+        let mut bench = Bench::new(&page(NOTE)).await;
+        bench.fill(10).await;
+        let (verb, rounds) = match edits {
+            10 => ("type", 1),
+            _ => ("typeMore", edits / 100),
+        };
+        for _ in 0..rounds {
+            bench.send(None, verb).await;
+            settle().await;
+        }
+        let mut tab = Some(bench.tab(1).await);
+        for pages in ["a page open", "no page open"] {
+            settle().await;
+            for press in ["hit", "at", "old"] {
+                let mut taken = vec![];
+                for _ in 0..330 {
+                    taken.push(bench.send(tab.as_mut(), press).await);
+                }
+                times(&format!("{press} | {edits} edits | {pages}"), taken);
+            }
+            tab = None;
+        }
+        let mut taken = vec![];
+        for _ in 0..110 {
+            let url = format!("ws://{}/ws", bench.desk.server.addr);
+            let mut tab = socket::authenticate_url(url, 1).await;
+            let request = subscription(bench.app.0, bench.app.1, bench.view);
+            let start = std::time::Instant::now();
+            exchange(&mut tab, request).await;
+            taken.push(start.elapsed());
+        }
+        times(&format!("open | {edits} edits | -"), taken);
+        settle().await;
+        let mut pages = vec![];
+        for count in [0, 1, 10, 100] {
+            while pages.len() < count {
+                pages.push(bench.tab(20 + pages.len() as u8).await);
+            }
+            bench.send(None, "hit").await;
+            settle().await;
+            println!("MEMORY {edits} edits | {count} pages | {} kB", resident());
+        }
+        drop(pages);
+        bench.desk.server.stop().await;
+    }
+}
+
+/// Times the movement of a caret until the tab that moved it has its answer.
+#[tokio::test]
+async fn time_caret() {
+    if !alone() {
+        return;
+    }
+    let source = page(NOTE);
+    for rows in [10, 100, 1000] {
+        for editors in [1, 10] {
+            let mut bench = Bench::new(&source).await;
+            bench.fill(rows).await;
+            let (editor, mut tabs) = bench.editors(&source, editors).await;
+            settle().await;
+            // The tabs have not read yet that the others joined.
+            for tab in &mut tabs {
+                let quiet = Duration::from_millis(200);
+                while tokio::time::timeout(quiet, receive(tab)).await.is_ok() {}
+            }
+            let mut taken = vec![];
+            for n in 0..330 {
+                let at = 1 + n % 2;
+                let action = Action::Publish(Selection {
+                    version: 0,
+                    from: at,
+                    to: at,
+                    name: "Avery".encode_utf16().collect(),
+                });
+                let bytes = Request { editor, action }.encode().unwrap();
+                let start = std::time::Instant::now();
+                tabs[0].send(Message::Binary(bytes.into())).await.unwrap();
+                room(&mut tabs[0], None).await;
+                taken.push(start.elapsed());
+                for tab in &mut tabs[1..] {
+                    room(tab, Some(at)).await;
+                }
+            }
+            times(&format!("caret | {rows} rows | {editors} editors"), taken);
+            drop(tabs);
+            bench.desk.server.stop().await;
+        }
+    }
+}
+
+/// Waits for the list of carets, or for the one that has a caret at `at`.
+async fn room(tab: &mut Socket, at: Option<u32>) {
+    loop {
+        let update = Delivery::decode(&receive(tab).await).map(|delivery| delivery.update);
+        if let Some(Update::Presence { admitted, records }) = update {
+            assert!(admitted);
+            if at.is_none_or(|at| records.iter().any(|r| r.selection.from == at)) {
+                return;
+            }
         }
     }
 }
