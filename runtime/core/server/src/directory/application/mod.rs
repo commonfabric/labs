@@ -1820,11 +1820,7 @@ impl Execution<'_> {
         }
         // A branch keeps the references that its rows had, but makes no others. So
         // the store of the space has each of them.
-        let patterns = if let Some(live) = self.live {
-            pattern::extract(live.core.store(), plan, &mut rows)?
-        } else {
-            vec![]
-        };
+        let patterns = pattern::extract(&mut reader, plan, &mut rows)?;
         // A projection that reads fields after ranking still needs its
         // source rows. It can use the same postings as a mounted template
         // when the stored collection is complete and unmodified. Live postings

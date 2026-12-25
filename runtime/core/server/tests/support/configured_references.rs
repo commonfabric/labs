@@ -556,8 +556,9 @@ async fn a_branch_shows_the_offers_of_its_chat() {
     let (n, lock) = (room.next(), &room.installer);
     let saved = upgrade_on(&mut room.owner, room.space, &source, lock, n, 1, branch).await;
     assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+    // Both offers use one template, and a page gets its fixed text once.
     let texts = ["one", "Reds", "Blues", "From "];
-    assert_eq!(room.page_on(branch, 1, &texts).await, [1, 1, 1, 2]);
+    assert_eq!(room.page_on(branch, 1, &texts).await, [1; 4]);
     assert_eq!(room.page(&["first", "Reds", "From "]).await, [1, 1, 0]);
 }
 
