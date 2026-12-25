@@ -297,6 +297,22 @@ impl SpaceInstance {
         self.store.source_lock(saved.plan_hash)
     }
 
+    /// The lock that names the parts of an instance's version. An instance that
+    /// stays on an earlier version of its pattern lacks the names that a later
+    /// save added, and has some that it retired.
+    pub fn instance_lock(
+        &self,
+        lineage: LineageId,
+        plan: PlanHash,
+    ) -> binding::Result<Option<Vec<u8>>> {
+        if self.running(lineage).is_some_and(|s| s.plan_hash != plan)
+            && let Some(lock) = self.store.source_lock(plan)?
+        {
+            return Ok(Some(lock));
+        }
+        self.lineage_lock(lineage)
+    }
+
     /// The source record of an installed plan. The record of a release names a
     /// compiler only after [`Self::record_compiler`], and "release" before.
     pub fn installed_source(&self, hash: PlanHash) -> binding::Result<Option<StoredSourceBundle>> {

@@ -210,11 +210,14 @@ of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The same happens
-when its view starts to need another index, for example for the first five rows
-of a list in another order. The server's log names the pattern or the list whose
-fields or indexes changed. Creation works again when you save the earlier
-version. A new list is no problem, because it gets a table of its own.
+event that creates an instance is refused with `unavailable`. The instances that
+exist keep their version of the pattern and go on working. A row that one of
+them adds has the default of each field that its version lacks. What a person
+enters there for a field that you removed is not kept. Creation is also
+refused when its view starts to need another index, for example for the first
+five rows of a list in another order. The server's log names the pattern or the
+list whose fields or indexes changed. Creation works again when you save the
+earlier version. A new list is no problem, because it gets a table of its own.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -281,6 +284,10 @@ collection can change them. The server refuses a change from the new instance
 with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
+
+You can add a field to that `interface` later if the field is optional or has a
+default. An instance that exists does not see the new field. While an instance
+shares the list, a save that removes a field or changes its type is refused.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
