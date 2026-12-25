@@ -13189,6 +13189,12 @@ export default pattern((s: PatternState<State>) => {{ const near = s.mine; retur
             title,
         ),
         (
+            "(s.mine === undefined ? [] : s.mine.items).filter((x) => x.title !== \"\").map((x) => <li>{x.title}</li>)",
+            "s.mine",
+            "items",
+            title,
+        ),
+        (
             "(near?.items ?? []).map((x) => <li>{x.title}</li>)",
             "near",
             "items",
@@ -13244,6 +13250,7 @@ export default pattern((s: PatternState<State>) => {{ const near = s.mine; retur
     for shown in [
         "(s.mine?.items ?? s.own).map((x) => <li>{x.title}</li>)",
         "(s.must.items && s.own).map((x) => <li>{x.title}</li>)",
+        "(s.must.count > 1 ? s.must.items : []).filter((x) => x.title !== \"\").map((x) => <li>{x.title}</li>)",
     ] {
         let message = refused(&source("", shown), "PLAN-61").message;
         assert!(!message.contains("<Items"), "{shown}: {message}");

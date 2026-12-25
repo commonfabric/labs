@@ -1900,6 +1900,7 @@ impl<'a> Lower<'a, '_> {
     /// that to a pattern.
     fn list_of_instance(&self, file: &str, e: &'a Expression<'a>) -> Option<String> {
         let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+        let mut test = None;
         let list = match e.get_inner_expression() {
             Expression::LogicalExpression(either)
                 if either.operator.as_str() != "&&" && empty(&either.right) =>
@@ -1907,9 +1908,11 @@ impl<'a> Lower<'a, '_> {
                 either.left.get_inner_expression()
             }
             Expression::ConditionalExpression(c) if empty(&c.alternate) => {
+                test = Some(&c.test);
                 c.consequent.get_inner_expression()
             }
             Expression::ConditionalExpression(c) if empty(&c.consequent) => {
+                test = Some(&c.test);
                 c.alternate.get_inner_expression()
             }
             e => e,
@@ -1929,10 +1932,29 @@ impl<'a> Lower<'a, '_> {
         {
             return None;
         }
-        let instance = self.graph.sources[file]
-            .program
-            .source_text
-            .get(instance.start as usize..instance.end as usize)?;
+        let text = |span: Span| {
+            let source = self.graph.sources[file].program.source_text;
+            source.get(span.start as usize..span.end as usize)
+        };
+        let instance = text(instance)?;
+        // The advice repeats a test for an absent instance and no other one.
+        if let Some(test) = test {
+            let named = |e: &Expression| text(e.get_inner_expression().span()) == Some(instance);
+            let absent = |e: &Expression| match e.get_inner_expression() {
+                Expression::NullLiteral(_) => true,
+                Expression::Identifier(id) => id.name == "undefined",
+                _ => false,
+            };
+            let presence = match test.get_inner_expression() {
+                Expression::BinaryExpression(b) => {
+                    named(&b.left) && absent(&b.right) || absent(&b.left) && named(&b.right)
+                }
+                _ => named(test),
+            };
+            if !presence {
+                return None;
+            }
+        }
         let guard = match checked.fields()?.get(list)?.ty {
             Ty::Optional(_) | Ty::Nullable(_) => format!("topic.{list} && "),
             _ => String::new(),
