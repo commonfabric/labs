@@ -430,8 +430,7 @@ impl Tab {
 
     /// Whether a message had the text, painted or not.
     pub(super) fn received(&self, text: &str) -> bool {
-        let mut parts = self.received.windows(text.len());
-        parts.any(|part| part == text.as_bytes())
+        super::cross_space_verbs::holds(&self.received, text)
     }
 
     fn paint(&mut self, message: &[u8]) -> Vec<u8> {

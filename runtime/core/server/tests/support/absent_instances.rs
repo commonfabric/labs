@@ -2,7 +2,7 @@
 
 use super::{
     instance_bindings::{
-        address, designate, instance, pattern, save_as, send_text, space_for_root,
+        address, designate, instance, open_view, pattern, save_as, send_text, space_for_root,
     },
     part_lookups::{Tab, call, paints, times},
     *,
@@ -193,13 +193,12 @@ import {pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-l
 export const Page = pattern((_s:PatternState<{hits:Default<number,0>}>)=>({[UI]:<p>{"plain page"}</p>}));
 "#;
 
-/// Saves the main page and names one of its instances as the root.
-async fn name_a_main_page(owner: &mut Socket, space: Space) -> Space {
+/// Saves the main page and makes an instance of it.
+async fn make_a_main_page(owner: &mut Socket, space: Space) -> Space {
     let source = MAIN_PAGE.replace("OWNER", &did(&id(1)));
     let lock = save_as(owner, space, &source, 31, true).await;
     let main = instance(owner, space, &lock, 32, &[]).await;
     send_text(owner, main, "keep", "secret-1", 33).await;
-    designate(owner, main).await;
     main
 }
 
@@ -228,8 +227,9 @@ async fn pages_that_look_up(server: &Server, app: Space, lock: &PlanLock) -> [Ta
     tabs.try_into().ok().unwrap()
 }
 
-/// The rows of the main page are not in memory while nobody reads them. A page
-/// that looks something up needs them as soon as the space has the main page.
+/// The rows of the main page are not in memory while nobody reads them. Pages
+/// that look something up are open when the space gets its main page. Making a
+/// pattern or an instance would close them, so both exist before.
 #[tokio::test]
 async fn open_pages_find_the_main_page_that_their_space_gets_later() {
     let dir = tempfile::tempdir().unwrap();
@@ -240,8 +240,9 @@ async fn open_pages_find_the_main_page_that_their_space_gets_later() {
     commit(&mut owner, space, 20, grant).await;
     let lock = pattern(&mut owner, space, LOOKS_UP, 21).await;
     let app = instance(&mut owner, space, &lock, 22, &[]).await;
+    let main = make_a_main_page(&mut owner, space).await;
     let _before = pages_that_look_up(&server, app, &lock).await;
-    let main = name_a_main_page(&mut owner, space).await;
+    designate(&mut owner, main).await;
     // The server ends the connections of a space that gets its main page. A
     // browser then connects and opens its page again.
     let tabs = pages_that_look_up(&server, app, &lock).await;
@@ -249,8 +250,8 @@ async fn open_pages_find_the_main_page_that_their_space_gets_later() {
     server.stop().await;
 }
 
-/// Here the space is open and has its main page before the first page looks
-/// something up in it.
+/// Here a page without a lookup is open in a space that has its main page. The
+/// first page that looks something up opens beside it.
 #[tokio::test]
 async fn the_first_page_with_a_lookup_finds_a_main_page_that_nobody_reads() {
     let dir = tempfile::tempdir().unwrap();
@@ -260,12 +261,13 @@ async fn the_first_page_with_a_lookup_finds_a_main_page_that_nobody_reads() {
     let grant = SpaceVerb::Grant(person(2), Role::Writer);
     commit(&mut owner, space, 20, grant).await;
     let plain = pattern(&mut owner, space, PLAIN, 21).await;
-    let app = instance(&mut owner, space, &plain, 22, &[]).await;
-    let (_plain, shown) = Tab::open(&server, "a plain page", app, &plain).await;
-    assert!(paints(&shown, "plain page"));
-    let main = name_a_main_page(&mut owner, space).await;
+    let other = instance(&mut owner, space, &plain, 22, &[]).await;
     let lock = pattern(&mut owner, space, LOOKS_UP, 23).await;
     let app = instance(&mut owner, space, &lock, 24, &[]).await;
+    let main = make_a_main_page(&mut owner, space).await;
+    designate(&mut owner, main).await;
+    let (_plain, shown) = Tab::open(&server, "a plain page", other, &plain).await;
+    assert!(paints(&shown, "plain page"));
     let tabs = pages_that_look_up(&server, app, &lock).await;
     follow_the_main_page(&mut owner, main, tabs).await;
     server.stop().await;
