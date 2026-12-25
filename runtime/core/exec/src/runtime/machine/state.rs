@@ -443,12 +443,7 @@ impl Machine<'_, '_, '_> {
             .transpose()?
             .and_then(|verb| verb.caller_requirements);
         if let Some(id) = requirement {
-            // This asks who calls. An event without a value is no evidence of that.
-            let event = self.tested(event.ok_or_else(Failure::invalid_value)?)?;
-            self.branch_on()?;
-            if !self.carries(id, &event)? {
-                return Err(Failure::read_refused());
-            }
+            self.check_integrity(Some(id), event.ok_or_else(Failure::invalid_value)?)?;
         }
         let Some(TypeDef::Row { fields }) =
             self.plan.types.get(handler.argument_row_type.0 as usize)
@@ -554,17 +549,18 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Withholds a required-integrity argument or field at the read boundary. An
-    /// absent value needs no evidence (`cfc::meets`).
+    /// Withholds a required-integrity argument or field at the read boundary.
     pub(super) fn check_integrity(
         &mut self,
         requirement: Option<PolicyId>,
         value: &Datum,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            let tested = self.tested(value)?;
+            self.operand(&value.label)?;
+            let tested = crate::cfc::tested(value);
+            self.operand(&tested.label)?;
             self.branch_on()?;
-            if !crate::cfc::absent(&tested) && !self.carries(requirement, &tested)? {
+            if !self.meets_requirement(requirement, &tested.label)? {
                 return Err(Failure::read_refused());
             }
         }
@@ -598,12 +594,11 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
-    pub(super) fn carries(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
+    pub(super) fn meets_requirement(&mut self, id: PolicyId, label: &TimedLabel) -> Step<bool> {
         if let Some(policy) = self.plan.policies.get(&id)
-            && let Some(met) =
-                self.matches_claim(&policy.integrity, &crate::cfc::tested(value).label)?
+            && let Some(value) = self.matches_claim(&policy.integrity, label)?
         {
-            return Ok(met);
+            return Ok(value);
         }
         let floor = self
             .environment
@@ -611,7 +606,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or_else(Failure::policy_unavailable)?;
-        Ok(crate::cfc::carries(self.labels, floor, value)?)
+        Ok(self.labels.satisfies_integrity_id(floor, label)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {
@@ -836,11 +831,13 @@ impl Machine<'_, '_, '_> {
     /// (LABEL-108): who wrote it, and who gave it by a press (LABEL-129). A
     /// person's own event writes under its own name instead. An optional field,
     /// or one of several types, wraps the value that a person wrote.
-    fn passed_claims(&self, value: &Datum) -> Step<Vec<IntegrityAtom>> {
+    fn passed_claims(&self, mut value: &Datum) -> Step<Vec<IntegrityAtom>> {
         if self.environment.origin != EventOrigin::Engine {
             return Ok(vec![]);
         }
-        let value = crate::cfc::tested(value);
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+            value = inner;
+        }
         Ok(Self::resolve(self.labels, &value.label)?
             .integrity()
             .iter()
@@ -1501,16 +1498,14 @@ impl Machine<'_, '_, '_> {
         value.label = self.operation_label()?;
         self.add_evidence(&mut value, kept)?;
         self.attest(key, field, &mut value, false, None)?;
+        crate::cfc::cover(&mut value);
         let text = self.text_write(
             (key.clone(), field),
             &value,
             field_info.storage == StorageClass::CollaborativeText,
             row.fields.get(&field),
         )?;
-        // The commit recognizes a copy by the identity of the staged value.
-        let mut read = value.clone();
-        crate::cfc::cover(&mut read);
-        row.fields.insert(field, read);
+        row.fields.insert(field, value.clone());
         self.stage(
             frame,
             Destination::Field(key.relation, field),

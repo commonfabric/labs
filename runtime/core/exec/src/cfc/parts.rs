@@ -6,7 +6,7 @@ use super::{
     AtomParameter, Clearance, LabelDictionary, Refusal, Session, TimedLabel, World, atom_kind, ir,
 };
 use crate::{Datum, Value, runtime::Versioned};
-use commonfabric_core_kernel::{IntegrityPattern, KernelFault, Label};
+use commonfabric_core_kernel::{IntegrityPattern, Label};
 
 type Floors = ir::PlanTable<ir::PolicyId, Vec<IntegrityPattern>>;
 
@@ -81,67 +81,28 @@ pub fn integrity_floor(
     Ok(floor)
 }
 
-/// The value, and then each value inside it if it is optional or a union.
-pub fn layers(value: &Datum) -> impl Iterator<Item = &Datum> {
-    std::iter::successors(Some(value), |value| match &*value.value {
-        Value::Some(inner) | Value::Union { payload: inner, .. } => Some(inner),
-        _ => None,
-    })
-}
-
 /// The value whose label a requirement for integrity tests (LABEL-92). An
 /// expression that makes an optional value or a union gives it a label of its
-/// own. That label is about the choice, and not about the value inside. The
-/// answer has the confidentiality of every layer.
-pub fn tested(value: &Datum) -> &Datum {
-    layers(value).last().unwrap_or(value)
-}
-
-/// Whether `value` has the evidence that `floor` asks for. `undefined` has none
-/// unless its own label has it. This is the answer of `label.meets`.
-pub fn carries(
-    labels: &LabelDictionary,
-    floor: &Clearance,
-    value: &Datum,
-) -> Result<bool, KernelFault> {
-    labels.satisfies_integrity_id(floor, &tested(value).label)
-}
-
-/// Whether there is no value, also inside an optional value or a union. An empty
-/// list or text is a value.
-pub fn absent(value: &Datum) -> bool {
-    matches!(*tested(value).value, Value::Undefined)
-}
-
-/// Whether `value` meets a requirement for integrity. Where there is no value,
-/// there is nothing to prove, so an absent value meets every requirement. A value
-/// without the evidence is withheld, and never becomes an absent one.
-///
-/// This is about evidence only. Whether a reader may know that a value is absent
-/// depends on the confidentiality of its label, which each caller checks apart
-/// from this.
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/176
-pub fn meets(
-    labels: &LabelDictionary,
-    floor: &Clearance,
-    value: &Datum,
-) -> Result<bool, KernelFault> {
-    Ok(absent(value) || carries(labels, floor, value)?)
+/// own. That label is about the choice, and not about the value inside.
+pub fn tested(mut value: &Datum) -> &Datum {
+    while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*value.value {
+        value = inner;
+    }
+    value
 }
 
 /// Gives the values inside an optional value or a union the label of the whole.
-/// The store has one label for a field, and returns it with each value inside.
-/// The fields of a record and the elements of a list keep their labels here.
+/// The store has one label for a field, and returns it with each of them.
 pub(crate) fn cover(value: &mut Datum) {
+    let label = value.label.clone();
     let mut value = value;
     while matches!(*value.value, Value::Some(_) | Value::Union { .. }) {
-        let label = value.label.clone();
         let (Value::Some(inner) | Value::Union { payload: inner, .. }) =
             Rc::make_mut(&mut value.value)
         else {
             return;
         };
-        inner.label = label;
+        inner.label = label.clone();
         value = inner;
     }
 }
@@ -158,9 +119,9 @@ pub fn meets_requirements(
     let met = inputs.iter().all(|(id, value)| {
         let required = part.inputs.get(id).and_then(|i| i.requires_integrity);
         required.is_none_or(|policy| {
-            floors
-                .get(&policy)
-                .is_some_and(|floor| meets(labels, floor, value) == Ok(true))
+            floors.get(&policy).is_some_and(|floor| {
+                labels.satisfies_integrity_id(floor, &tested(value).label) == Ok(true)
+            })
         })
     });
     if !met {

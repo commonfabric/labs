@@ -409,7 +409,10 @@ pub fn returned(
     } else {
         let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
         let unit = matches!(plan.types[ty.0 as usize], TypeDef::Unit);
-        let content = crate::cfc::tested(value);
+        let mut content = value;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*content.value {
+            content = inner;
+        }
         let stored = match &*content.value {
             Value::Undefined if !unit => None,
             Value::Bool(returned) if untyped => Some(Stored::Bool(*returned)),

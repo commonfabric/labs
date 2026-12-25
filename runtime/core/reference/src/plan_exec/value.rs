@@ -201,15 +201,15 @@ impl Datum {
     /// Gives the values inside an optional value or a union the label of the whole.
     /// The store has one label for a field, and returns it with each of them.
     pub(super) fn cover(&mut self) {
+        let label = self.label.clone();
         let mut value = self;
         while matches!(*value.value, Value::Some(_) | Value::Union { .. }) {
-            let label = value.label.clone();
             let (Value::Some(inner) | Value::Union { payload: inner, .. }) =
                 Rc::make_mut(&mut value.value)
             else {
                 return;
             };
-            inner.label = label;
+            inner.label = label.clone();
             value = inner;
         }
     }

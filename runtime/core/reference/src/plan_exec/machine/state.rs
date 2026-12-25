@@ -175,12 +175,7 @@ impl Machine<'_, '_, '_> {
             .transpose()?
             .and_then(|verb| verb.caller_requirements);
         if let Some(id) = requirement {
-            // This asks who calls. An event without a value is no evidence of that.
-            let event = self.tested(event.ok_or(RunFault::InvalidValue)?)?;
-            self.branch_on()?;
-            if !self.carries(id, &event)? {
-                return Err(RunFault::ReadRefused.into());
-            }
+            self.check_integrity(Some(id), event.ok_or(RunFault::InvalidValue)?)?;
         }
         let Some(TypeDef::Row { fields }) =
             self.plan.types.get(handler.argument_row_type.0 as usize)
@@ -244,16 +239,17 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Withholds a required-integrity argument or field at the read boundary.
-    /// Where there is no value, there is nothing to prove.
     pub(super) fn check_integrity(
         &mut self,
         requirement: Option<PolicyId>,
         value: &Datum,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            let tested = self.tested(value)?;
+            self.operand(&value.label)?;
+            let tested = value.tested();
+            self.operand(&tested.label)?;
             self.branch_on()?;
-            if !matches!(*tested.value, Value::Undefined) && !self.carries(requirement, &tested)? {
+            if !self.meets_requirement(requirement, &tested.label)? {
                 return Err(RunFault::ReadRefused.into());
             }
         }
@@ -288,11 +284,11 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
-    pub(super) fn carries(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
+    pub(super) fn meets_requirement(&mut self, id: PolicyId, label: &TimedLabel) -> Step<bool> {
         if let Some(policy) = self.plan.policies.get(&id)
-            && let Some(met) = self.matches_claim(&policy.integrity, &value.tested().label)?
+            && let Some(value) = self.matches_claim(&policy.integrity, label)?
         {
-            return Ok(met);
+            return Ok(value);
         }
         let floor = self
             .environment
@@ -300,9 +296,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or(RunFault::PolicyUnavailable)?;
-        Ok(self
-            .labels
-            .satisfies_integrity_id(floor, &value.tested().label)?)
+        Ok(self.labels.satisfies_integrity_id(floor, label)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {
@@ -451,7 +445,10 @@ impl Machine<'_, '_, '_> {
         // it by a press, also in an optional field or one of several types,
         // which wraps the value.
         if self.environment.origin == EventOrigin::Engine {
-            let written = value.tested();
+            let mut written = value;
+            while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*written.value {
+                written = inner;
+            }
             evidence.extend(
                 self.labels
                     .resolve(&written.label)?

@@ -2464,10 +2464,12 @@ impl Read<'_, '_> {
             .integrity
             .get(&requirement)
             .ok_or(Refusal::Refused)?;
-        for layer in cfc::layers(value) {
-            self.observe(&layer.label)?;
-        }
-        cfc::meets(self.labels, floor, value).map_err(|_| Refusal::Refused)
+        self.observe(&value.label)?;
+        let tested = cfc::tested(value);
+        self.observe(&tested.label)?;
+        self.labels
+            .satisfies_integrity_id(floor, &tested.label)
+            .map_err(|_| Refusal::Refused)
     }
 
     fn guarded_integrity(
