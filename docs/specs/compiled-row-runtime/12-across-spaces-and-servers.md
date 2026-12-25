@@ -638,7 +638,10 @@ fields may carry.
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
-  consumer's plan expects fails the binding.
+  consumer's plan expects fails the binding. If a provider passes on the
+  exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
+  the space, or that the check cannot follow for another reason, an upgrade
+  is checked against what the provider declares for that input.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
