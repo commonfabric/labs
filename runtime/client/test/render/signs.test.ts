@@ -3,6 +3,7 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { UploadedFile } from "../../src/protocol/blob.ts";
 import type { RenderEvent } from "../../src/render/change.ts";
 import type { TemplateNode } from "../../src/render/ir.ts";
 import {
@@ -14,11 +15,23 @@ import {
   template,
 } from "../fixtures.ts";
 
+const uploaded = new UploadedFile("notes.txt", {
+  kind: "blob",
+  hash: "11".repeat(32),
+  space: "22".repeat(32),
+  mediaType: "text/plain",
+  size: 1n,
+}, new Uint8Array());
+
 /** Mounts `node` and starts a sign for each gesture it reports. */
 function page(node: TemplateNode) {
   let presses = 0;
   const timers = new Set<() => void>();
   const { document, root, renderer } = fixture({
+    files: {
+      upload: () => Promise.resolve(uploaded),
+      read: () => Promise.reject(new Error("Unexpected read")),
+    },
     onEvent: (gesture: RenderEvent) =>
       renderer.pendingSigns.start(gesture, `${++presses}`, (callback) => {
         timers.add(callback);
@@ -125,6 +138,37 @@ describe("signs", () => {
     wait();
     expect(control("cf-chip").getAttribute("aria-busy")).toBe("true");
     expect(control("cf-tabs").getAttribute("aria-busy")).toBe(null);
+  });
+
+  it("marks a file picker after the upload", async () => {
+    const { control, timers, wait } = page(element("cf-file", [], [], [[
+      "cf-files",
+      {
+        ...binding(),
+        arguments: new Map([[0, { kind: "Payload", name: "files" }]]),
+      },
+    ]]));
+    const files = [new File(["a"], "notes.txt")];
+    control("cf-file").dispatch(
+      new CustomEvent("cf-files", { detail: { files } }),
+    );
+    expect(timers.size).toBe(0);
+    await new Promise<void>((resolve) => setTimeout(resolve));
+    wait();
+    expect(control("cf-file").getAttribute("aria-busy")).toBe("true");
+  });
+
+  it("marks a reviewed control that submits itself", () => {
+    const { control, document, wait } = page(
+      element("cf-submit-input", [], [
+        ["data-ui-action", { kind: "Constant", value: 1 }],
+      ], [["submit", binding()]]),
+    );
+    const input = control("cf-submit-input");
+    document.activeElement = input;
+    input.dispatch(new Event("submit"));
+    wait();
+    expect(input.getAttribute("aria-busy")).toBe("true");
   });
 
   describe("in a form", () => {

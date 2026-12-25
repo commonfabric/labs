@@ -21,10 +21,11 @@ const presses = new Set([
   "submit",
 ]);
 
-/** Components that show a change themselves. Tabs also contain their panels. */
+/** Components that show a change themselves, or that are much larger than it. */
 const showChanges = new Set([
   "cf-code-editor",
   "cf-input",
+  "cf-map",
   "cf-message-input",
   "cf-tabs",
   "cf-textarea",
@@ -33,7 +34,9 @@ const showChanges = new Set([
 
 /** Whether the control already shows the change that `event` reports. */
 function showsChange(element: DomElement, { type }: Pick<Event, "type">) {
-  if (type !== "change" && type !== "cf-change") return false;
+  if (type !== "change" && type !== "cf-change" && type !== "cf-click") {
+    return false;
+  }
   if (element.localName !== "input") {
     return showChanges.has(element.localName);
   }
@@ -92,7 +95,7 @@ export class PendingSigns {
     const control = (Reflect.get(event, "submitter") ??
       this.#document.activeElement) as DomElement | null;
     if (!control || !form.contains(control)) return form;
-    return control.getAttribute("data-ui-action") === null
+    return control === form || control.getAttribute("data-ui-action") === null
       ? control
       : undefined;
   }
