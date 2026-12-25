@@ -21,14 +21,15 @@ export const Page = pattern((s:PatternState<State>)=>({NAME, title:s.title}));
 
 /// A page that looks up `name` and shows it in `PLACE`.
 const PAGE: &str = r#"
-import {pattern,handler,UI,type Default,type PatternState,type Wish} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,type Default,type PatternState,type Text,type Wish} from "@commonfabric/pattern-language";
 type Name = {name?:Wish<string,"WHERE","name">};
-type State = Name & {body:Default<string,"">;note:Default<string,"no note">};
+type State = Name & {body:Default<Text,"">;note:Default<string,"no note">};
 const Part = pattern((s:PatternState<Name>)=>({[UI]:<b>{s.name ?? "no name"}</b>}));
 const copy = handler<{},State>((_,s)=>{s.note=s.name===undefined ? "found nothing" : "found "+s.name;});
-export const Page = pattern((s:PatternState<State>)=>({
+const Page = pattern((s:PatternState<State>)=>({
     copy:copy(s), [UI]:<div><i>{s.note}</i>PLACE</div>
 }));
+export default Page;
 "#;
 
 const PLACES: [(&str, &str); 3] = [
