@@ -625,12 +625,13 @@ impl Frame {
     }
 }
 
-/// The type of a field says to which list its rows belong.
-pub(super) const NEVER_ONE_ROW: &str = "One side is a stored row, and the other is a copy of a \
-                                        row or a row of another list, so they are never the \
-                                        same. A field holds a reference to a row if its type is \
-                                        the type of one list only. Give each list an interface \
-                                        of its own.";
+pub(super) const NEVER_ONE_ROW: &str = "One side is a stored row, and the other is a copy or a row of \
+                                        another list, so they are never the same. If a field \
+                                        should hold the row itself, its type has to be an \
+                                        `interface` that only one list uses. Otherwise compare \
+                                        a field of both, as in `a.name === b.name`";
+pub(super) const TWO_RECORDS: &str = "These two records have different types and cannot be compared. \
+                                      Compare a field of both, as in `a.name === b.name`";
 
 const RECORD_IS_FIXED: &str = "A record cannot be changed. Assign a new one, such as \
                                `{ ...record, field: value }`, to a `let`.";

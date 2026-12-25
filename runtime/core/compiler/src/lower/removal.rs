@@ -145,18 +145,20 @@ impl Lower<'_, '_> {
 
     /// Says why two values of these types cannot be compared or added.
     pub(super) fn unlike(&self, a: TypeId, b: TypeId) -> &'static str {
-        let row_or_copy = |ty: TypeId| {
-            let present = match self.plan.types[ty.0 as usize] {
+        let row = |ty: TypeId| self.row_relation(ty).is_some();
+        let record = |ty: TypeId| {
+            let ty = match self.plan.types[ty.0 as usize] {
                 TypeDef::Optional { value } => value,
                 _ => ty,
             };
-            self.row_relation(ty).is_some()
-                || matches!(self.plan.types[present.0 as usize], TypeDef::Record { .. })
+            matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. })
         };
-        if row_or_copy(a) && row_or_copy(b) {
-            function::NEVER_ONE_ROW
-        } else {
-            "mixed numeric operands"
+        match (row(a), row(b)) {
+            (true, true) => function::NEVER_ONE_ROW,
+            (true, false) if record(b) => function::NEVER_ONE_ROW,
+            (false, true) if record(a) => function::NEVER_ONE_ROW,
+            (false, false) if record(a) && record(b) => function::TWO_RECORDS,
+            _ => "mixed numeric operands",
         }
     }
 

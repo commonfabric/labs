@@ -13215,11 +13215,25 @@ export default pattern((s: PatternState<State>) => ({{ find: find(s) }}));"#
     let compare = "if (s.tasks.find((t) => t === link.task)) s.found += 1;";
     accepted(&source("Chore", "Task", compare));
     let d = refused(&source("Task", "Task", compare), "PLAN-61");
-    assert!(d.message.contains("an interface of its own"), "{d:?}");
+    assert!(d.message.contains("only one list uses"), "{d:?}");
     let missing = "if (isUnavailable(link.task.title)) s.found += 1;";
     accepted(&source("Chore", "Task", missing));
     let d = refused(&source("Task", "Task", missing), "PLAN-14");
-    assert!(d.message.contains("the type of one list only"), "{d:?}");
+    assert!(d.message.contains("only one list uses"), "{d:?}");
+    // A row that the handler copied is another case, and so are two records.
+    for (body, advice) in [
+        (
+            "const copy = { ...link }; if (copy === link) s.found += 1;",
+            "a.name === b.name",
+        ),
+        (
+            "const a = { x: 1 }; const b = { x: 1, y: s.found }; if (a === b) s.found += 1;",
+            "different types",
+        ),
+    ] {
+        let d = refused(&source("Chore", "Task", body), "PLAN-61");
+        assert!(d.message.contains(advice), "{d:?}");
+    }
 }
 
 #[test]
