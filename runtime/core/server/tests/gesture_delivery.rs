@@ -1571,6 +1571,28 @@ async fn a_page_shows_an_exchange_and_its_return_that_were_saved_while_it_had_no
     app.shutdown().await;
 }
 
+// A required field becomes optional. A row that the page got before the save
+// has a value in it, and a later one need not.
+#[tokio::test]
+async fn a_page_shows_rows_with_and_without_a_field_that_became_optional() {
+    let first = people(
+        "name: string; town: string",
+        "name: \"Ada\", town: \"London\"",
+        "<p>{person.name} from {person.town}.</p>",
+    );
+    let optional = people(
+        "name: string; town?: string",
+        "name: \"Grace\"",
+        "<p>{person.name} from {person.town ?? \"nowhere\"}.</p>",
+    );
+    let after = [
+        "AddAda from London.",
+        "AddAda from London.Grace from nowhere.",
+    ];
+    let app = pages_show_saves(&first, "AddAda from London.", &[(&optional, after)]).await;
+    app.shutdown().await;
+}
+
 /// The page sends session values without their labels. It therefore keeps a
 /// draft that only one person may read, and the server refuses the handler.
 #[tokio::test]

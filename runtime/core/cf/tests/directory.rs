@@ -4167,6 +4167,73 @@ fn an_upgrade_that_adds_a_window_answers_as_the_whole_relation() {
     upgraded_window(&Server::checking_loads());
 }
 
+/// Each message refers to its text, and one can quote another.
+const ROOM: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Body { text:string }
+interface Message { body?:Body; quote?:Message }
+interface State { bodies:Default<Body[],[]>; messages:Default<Message[],[]> }
+const post = handler<{text:string;time:number},State>(({text,time},s)=>{
+  if (time < 0) throw new Error("No time.");
+  s.bodies.push({text});
+  const body = s.bodies.at(-1);
+  if (body === undefined) throw new Error("No body.");
+  s.messages.push({body});
+});
+const repeat = handler<void,State>((_,s)=>{
+  const last = s.messages.at(-1);
+  if (last === undefined) throw new Error("No message.");
+  s.messages.push({body:last.body,quote:last});
+});
+export const Room = pattern((s:PatternState<State>)=>({
+  post:post(s),
+  repeat:repeat(s),
+  said:s.messages.map((m)=>m.body?.text ?? ""),
+}));
+"#;
+
+#[test]
+fn stored_references_stay_good_when_their_entity_takes_a_field() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, ROOM);
+    let send = |verb: &str, arguments: Value| {
+        let reply = s.ok(&["call", &format!("{app}/{verb}"), &arguments.to_string()]);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    let read = |view: &str| column(&s.ok(&["read", &format!("{app}/{view}")]));
+    send("post", json!({"text":"First","time":1}));
+
+    let next = ROOM
+        .replace("{ text:string }", "{ text:string; posted?:number }")
+        .replace("push({text})", "push({text,posted:time})")
+        .replace(
+            "  said:",
+            "  times:s.messages.map((m)=>m.body?.posted ?? 0),\n  said:",
+        );
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+    s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    // The text from before has no time. The next one has its own, also where
+    // another message refers to it again.
+    assert_eq!(read("said"), [json!("First")]);
+    send("post", json!({"text":"Second","time":2}));
+    send("repeat", json!({}));
+    assert_eq!(
+        read("said"),
+        [json!("First"), json!("Second"), json!("Second")]
+    );
+    let times: Vec<_> = read("times").iter().map(Value::as_f64).collect();
+    assert_eq!(times, [Some(0.0), Some(2.0), Some(2.0)]);
+}
+
 const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
 type Item = {key:string};
 type State = {items:Default<Item[],[]>};
