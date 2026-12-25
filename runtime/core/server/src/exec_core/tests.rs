@@ -722,10 +722,18 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     Ok(())
 }
 
-/// A page loads its rows only after a change to something that it shows, or
-/// when one of its rows expires.
+/// A page loads its rows only after a change to something that it shows or to
+/// its reader, or when one of its rows expires. A row whose label ends at some
+/// time has no position for that, so its page loads its rows at each change.
 #[test]
 fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        None,
+        Row(RelationId, u8),
+        Labeled(RelationId, u8),
+        Role(Role),
+    }
     let dir = tempfile::tempdir()?;
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
@@ -746,18 +754,22 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         actor.principal,
         hash,
     ));
-    let write = |store: &mut Store, relation, id, expiry| -> HostResult<()> {
+    let write = |store: &mut Store, relation, id, expiry, label| -> HostResult<()> {
         let relation = key(&plan, relation);
         let mut row = empty([id; 32], instance, 0, &store.indexes(relation)?);
         row.version = 1;
         row.expiry = expiry;
+        row.labels.existence = label;
         row.fields.insert(KEY.0, Stored::Int(i64::from(id)));
         store.write(|w| w.upsert(relation, &row))?;
         Ok(())
     };
     let now = policy_time(&Sequencer::open(&mut store, Default::default())?)?;
-    write(&mut store, REL, 1, None)?;
-    write(&mut store, REL, 2, Some(now + 100))?;
+    let mut ends = Label::public();
+    ends.confidentiality = vec![vec![Atom::Expires(now as u64 / 1000 + 1000)]];
+    let ends = labels.intern_labels(&mut store, &[ends])?[0];
+    write(&mut store, REL, 1, None, 0)?;
+    write(&mut store, REL, 2, Some(now / 1000 + 100), 0)?;
     let sequencer = Sequencer::open(&mut store, Default::default())?;
     let read = CoreRead {
         worlds: &mut Worlds::default(),
@@ -770,24 +782,41 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
     drop(sequencer);
 
     let mut revision = 0;
-    for (change, time, loads, rows) in [
-        (Some((hidden, 3)), 0, 0, 2),
-        (Some((REL, 4)), 1, 1, 3),
-        (Some((hidden, 5)), 2, 0, 3),
-        (None, 2, 0, 3),
+    // The change, the seconds since the start, and what they cost and show.
+    for (change, time, [loads, deltas, rows]) in [
+        (Change::Row(hidden, 3), 0, [0, 0, 2]),
+        (Change::Row(REL, 4), 1, [1, 1, 3]),
+        (Change::Row(hidden, 5), 2, [0, 0, 3]),
+        (Change::None, 2, [0, 0, 3]),
         // The row can be read in the second in which it expires.
-        (Some((hidden, 6)), 100, 0, 3),
-        (Some((hidden, 7)), 101, 1, 2),
-        (Some((hidden, 8)), 102, 0, 2),
+        (Change::Row(hidden, 6), 100, [0, 0, 3]),
+        (Change::Row(hidden, 7), 101, [1, 1, 2]),
+        (Change::Row(hidden, 8), 102, [0, 0, 2]),
+        (Change::Role(Role::Reader), 103, [1, 1, 2]),
+        (Change::Row(hidden, 9), 104, [0, 0, 2]),
+        (Change::Labeled(REL, 10), 105, [1, 1, 3]),
+        (Change::Row(hidden, 11), 106, [1, 0, 3]),
     ] {
         let mut changed = vec![];
-        if let Some((relation, id)) = change {
-            write(&mut store, relation, id, None)?;
-            revision += 1;
-            changed.push((key(&plan, relation), [id; 32]));
-            core.bindings
-                .revisions
-                .insert(key(&plan, relation), revision);
+        match change {
+            Change::None => {}
+            Change::Role(role) => {
+                store.set_member(
+                    commonfabric_core_store::members::Subject::Principal(actor.principal),
+                    Some(role),
+                )?;
+                core.bindings.roots.roles =
+                    commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+            }
+            Change::Row(relation, id) | Change::Labeled(relation, id) => {
+                let label = matches!(change, Change::Labeled(..)).then_some(ends);
+                write(&mut store, relation, id, None, label.unwrap_or(0))?;
+                revision += 1;
+                changed.push((key(&plan, relation), [id; 32]));
+                core.bindings
+                    .revisions
+                    .insert(key(&plan, relation), revision);
+            }
         }
         let sequencer = Sequencer::open(&mut store, Default::default())?;
         world::LOADS.set(0);
@@ -795,7 +824,7 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
             actor.id,
             &sequencer,
             &mut labels,
-            now + time,
+            now + time * 1000,
             None,
             vec![],
             &changed,
@@ -807,7 +836,7 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         if !cursor::check_loads() {
             assert_eq!(world::LOADS.get().min(1), loads, "{case}");
         }
-        assert_eq!(frame.deltas.len(), loads, "{case}");
+        assert_eq!(frame.deltas.len(), deltas, "{case}");
         let shown = &core.bindings.peers[&actor.id].recipient.views(1).unwrap()[&(VIEW, 0)];
         assert_eq!(shown.rows.len(), rows, "{case}");
     }
