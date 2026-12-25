@@ -2274,10 +2274,10 @@ fn a_download_slot_is_free_again_when_it_is_dropped() {
     assert!(take(99).is_some());
 }
 
-/// Downloads a picture from an address that a person pasted into the shell's
-/// own field, and stores it as a file of that person whose label says that it
-/// is from the web (EFFECT-76, LABEL-105). The address reaches no event, label
-/// or log. An agent's session is refused.
+/// Downloads a picture from an address that a person or their agent gave, and
+/// stores it as a file of that person whose label says that it is from the web
+/// (EFFECT-76, LABEL-105). The address reaches no event, label or log. An
+/// agent's address is not checked for what the agent has read (Q29).
 async fn upload_address(State(state): State<Arc<HttpState>>, request: Request) -> Response {
     let headers = request.headers();
     let Some(peer) = session_peer(&state, headers) else {

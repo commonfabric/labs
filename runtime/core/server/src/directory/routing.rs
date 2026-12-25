@@ -14078,10 +14078,10 @@ export default pattern((s: PatternState<State>) => {{
         Ok(())
     }
 
-    /// EFFECT-76. An agent has its person's role. An address that it writes
-    /// could carry what it has read to the site that the address names.
+    /// EFFECT-76. An agent has its person's role. Nothing checks yet whether
+    /// the address that it writes holds what it has read (Q29).
     #[tokio::test]
-    async fn t_effect_20_a_session_that_acts_for_a_writer_cannot_have_an_address_downloaded()
+    async fn t_effect_20_a_session_that_acts_for_a_writer_has_an_address_downloaded()
     -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, writer, _output) = connect_as(&host, AuthorityCase::Direct, 5);
@@ -14099,13 +14099,13 @@ export default pattern((s: PatternState<State>) => {{
         let (id, _) = create_space(&directory, &writer)?;
         let shared = &directory.shared;
         assert!(shared.may_download(shared.turn(id).await?, &writer));
-        assert!(!shared.may_download(shared.turn(id).await?, &agent));
+        assert!(shared.may_download(shared.turn(id).await?, &agent));
         let stored = shared.upload(
             shared.turn(id).await?,
             &agent,
             "image/png".into(),
             b"loaf",
-            false,
+            true,
         );
         assert!(matches!(stored, Ok(Some(Ok(_)))));
         Ok(())

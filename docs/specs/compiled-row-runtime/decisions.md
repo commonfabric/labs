@@ -177,7 +177,7 @@ and an implementer does not settle one silently.
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
 | Q26 | How long may one event hold a space's writer? `event-bytes` bounds it, and the large-store targets ask for an event of at least 8 MiB | 20, 06 |
 | Q28 | May a service that keeps a person's root key sign as the person: a device's delegation on the one-time code it made, and each renewal the linked device asks for, with nobody present (IDENT-27 to IDENT-29)? | 22, 24 |
-| Q29 | May an agent have the server download a picture from an address that the agent writes, before the server can check the address for private data that the agent has read? A text that the agent reads can make it put such data there, and the server sends the address to that site (EFFECT-76). Built: no | 10, 08 |
+| Q29 | How does the server learn what an agent has read, so that it can check the address of a picture that the agent asks it to download? The owner allowed the download without the check on 2026-12-25, so an agent can take private data to a website in the address (EFFECT-76) | 10, 08 |
 
 ## Rulings the CFC specification has to make
 

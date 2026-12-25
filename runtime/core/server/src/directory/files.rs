@@ -260,12 +260,10 @@ pub(crate) fn admit(
 
 impl Shared {
     /// Whether the server may download a file for `peer` from an address that
-    /// `peer` gave. An agent can write what it has read into an address, and
-    /// the server cannot check that, so a session that acts for a person has
-    /// no such request (EFFECT-76, Q29).
+    /// `peer` gave. The address of an agent can hold what the agent has read.
+    /// The server does not know that and does not check it: Q29 (EFFECT-76).
     pub(crate) fn may_download(&self, mut turn: Turn, peer: &Peer) -> bool {
         turn.slot.wake(self, turn.id).is_ok()
-            && !peer.session.acts_for
             && peer.verified.live(now()).is_ok()
             && turn
                 .slot
