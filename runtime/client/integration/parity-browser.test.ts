@@ -390,7 +390,11 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         article(viewer).getByRole("button", { name, exact: true });
       await alice.page.getByText("New Topic", exact).click();
       await alice.input("Display name").fill("Alice");
+      await alice.input("Body").fill("One");
       await file("Alpha", 1);
+      await alice.page.getByText("1 filed", exact).waitFor();
+      expect(await alice.input("Title").inputValue()).toBe("");
+      expect(await alice.input("Body").inputValue()).toBe("");
       await file("Beta", 2);
       await card(alice, /^#2 Beta/);
       await card(bob, /^#1 Alpha/);
@@ -424,6 +428,9 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await alice.click("Post Comment");
       const comment = article(bob).locator("ol").getByText("First", exact);
       await comment.waitFor();
+      await article(alice).locator("ol").getByText("First", exact).waitFor();
+      expect(await alice.input("Link URL").inputValue()).toBe("");
+      expect(await alice.input("Comment").inputValue()).toBe("");
       await alice.click("Retract link");
       await link.waitFor({ state: "detached" });
       await article(bob).getByText("Link retracted by Alice", exact).waitFor();
