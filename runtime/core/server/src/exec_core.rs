@@ -72,12 +72,12 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     > {
         Ok(Err(UnavailableReason::Refused))
     }
-    /// Reads the output `name` of the root of another space, given as the space
-    /// and its root, if that root passes the output on from another instance.
+    /// Reads those of the outputs `names` that the root of another `space` passes
+    /// on from other instances.
     fn look_up(
         &self,
-        _root: ([u8; 32], [u8; 32]),
-        _name: &Text,
+        _space: [u8; 32],
+        _names: &BTreeSet<Text>,
         _labels: &mut commonfabric_core_kernel::LabelDictionary,
         _display: bool,
     ) -> Option<passed_on::Found> {
@@ -1175,6 +1175,7 @@ impl BrowserBindings {
             request.admitted_at_ms(),
         )?;
         let upload = worlds.uploads.remove(&request.ingress());
+        worlds.supplying.begin();
         let mut guard = worlds.project(
             &verified,
             self.viewer(actor, policy.instance, columns::Source::Overlay(overlay)),
@@ -1212,7 +1213,7 @@ impl BrowserBindings {
         )?;
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
-        let homes = self.roots.attach(actor, plan, world);
+        let mut homes = self.roots.attach(actor, plan, world);
         let (mut session, viewer) =
             checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
         if let Some(directory) = &self.installations[&policy.instance].selection.directory {
@@ -1323,7 +1324,7 @@ impl BrowserBindings {
             depth: 0,
         };
         lookups.supply(
-            &homes,
+            &mut homes,
             plan,
             |id| wished.contains(id),
             world,
@@ -2870,6 +2871,7 @@ impl Bindings for BrowserBindings {
                 .is_some(),
         )?;
         self.promote_instances(image, store, policy.instance)?;
+        self.prepare_passed_on(store, image)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
         if !plan.interface.text_contracts.is_empty()
@@ -2969,6 +2971,9 @@ impl Bindings for BrowserBindings {
                 continue;
             };
             self.promote_instances(image, store, instance)?;
+            if plan.inputs.values().any(|input| input.wish.is_some()) {
+                self.prepare_passed_on(store, image)?;
+            }
             let mut required = state
                 .inputs
                 .values()

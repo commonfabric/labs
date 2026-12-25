@@ -2598,7 +2598,7 @@ impl Execution<'_> {
             session,
             mut world,
             mut home_inputs,
-            homes,
+            mut homes,
             mut external_fields,
             mut borrowed,
             mut labels,
@@ -2620,7 +2620,7 @@ impl Execution<'_> {
                     peer,
                     (instance, installed),
                     &read,
-                    &homes,
+                    &mut homes,
                     changed,
                     &mut world,
                     &mut labels,
@@ -3510,7 +3510,7 @@ impl Execution<'_> {
             let destination = provider.declaration();
             let mut recipient = live
                 .execution()
-                .composed(peer, forwarded, false, &mut labels, &Trail::page(id))
+                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if let Input::Call(call) = input {

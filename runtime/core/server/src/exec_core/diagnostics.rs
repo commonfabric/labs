@@ -109,6 +109,11 @@ pub(crate) fn provider(error: &(dyn Error + 'static)) {
     report(None, None, "composition", "provider", error);
 }
 
+/// Names the limit that ended a lookup (XSPACE-59). Its reader sees only an error.
+pub(crate) fn lookup_limit(limit: &'static str, most: usize) {
+    eprintln!("Lookup unavailable limit={limit} most={most}");
+}
+
 /// Reports an instance that lacks what its reader requires (VIEW-80). The page
 /// shows only a gap.
 pub(crate) fn unfit(error: &super::composition::Unfit) {

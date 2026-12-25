@@ -15,7 +15,7 @@ mod members;
 mod passed;
 pub use commonfabric_core_compiler::PlanLock as Lock;
 pub use members::*;
-pub(crate) use passed::{Supplied, behind, passes_on};
+pub(crate) use passed::{behind, passes_on};
 
 /// Resolves a structural contract against this declaration's own installed lock.
 pub struct Declaration<'a> {

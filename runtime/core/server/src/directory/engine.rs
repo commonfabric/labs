@@ -970,18 +970,15 @@ impl crate::exec_core::DirectoryLinks for Destinations {
 
     fn look_up(
         &self,
-        (space, root): (SpaceId, SpaceId),
-        name: &commonfabric_core_ir::plan::Text,
+        space: SpaceId,
+        names: &std::collections::BTreeSet<commonfabric_core_ir::plan::Text>,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
         display: bool,
     ) -> Option<crate::exec_core::passed_on::Found> {
+        use crate::exec_core::passed_on::{Found, target};
         use commonfabric_core_exec::wish::Unavailable;
-        let unread = |reason| crate::exec_core::passed_on::Found {
-            supplied: Err(reason),
-            root,
-            expiry: Default::default(),
-        };
-        let withheld = Some(unread(Unavailable::Withheld));
+        let withheld = Some(Found::without(names, Unavailable::Withheld, labels));
+        let syncing = Some(Found::without(names, Unavailable::Syncing, labels));
         let Some(peer) = self.peer.upgrade() else {
             return withheld;
         };
@@ -997,28 +994,22 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             return withheld;
         };
         let mut reads = self.reads.lock().unwrap();
-        // The root is a direct dependency even when the first acquire needs a
+        // The space is a direct dependency even when the first acquire needs a
         // retry.
-        let wrapper = (peer.id, root);
+        let wrapper = (peer.id, target(space, names));
         reads.upstream.entry(wrapper).or_default().insert(space);
         reads.remote.begin(&peer, display);
-        // No server has the root of a home that another server holds.
         if directory.elsewhere(space) {
-            return withheld;
+            return syncing;
         }
         let held = reads.reserved.contains_key(&space);
         let Some(turn) = reads.target(&directory, space) else {
-            let busy = reads.busy.contains(&space);
-            return if busy {
-                Some(unread(Unavailable::Syncing))
-            } else {
-                withheld
-            };
+            return syncing;
         };
         let read = reads.lend(&directory, self.space, wrapper, &turn, |live| {
-            live.passed_output(
+            live.passed_outputs(
                 &peer,
-                name,
+                names,
                 Some(super::views::members_label(live)),
                 labels,
                 &mut Default::default(),
@@ -1028,12 +1019,13 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         if held {
             reads.reserved.insert(space, turn);
         }
+        // The space is not loaded.
         let Some((found, ready)) = read else {
-            return withheld;
+            return syncing;
         };
         let mut found = found?;
         if !ready {
-            found.supplied = Err(Unavailable::Syncing);
+            found.wait();
         }
         Some(found)
     }

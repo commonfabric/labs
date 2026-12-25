@@ -205,7 +205,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         };
         world.wishes.reset(live.core.space_id());
         let homes = &live.application.homes;
-        let home = homes.attach(actor, Some(&peer.verified), part, &[], world);
+        let mut home = homes.attach(actor, Some(&peer.verified), part, &[], world);
         let mut wishes = open.iter().filter_map(|id| part.inputs[id].wish.as_ref());
         if wishes.any(|wish| wish.source == WishSource::Home) {
             let people = std::iter::once(actor).chain(home.person);
@@ -218,7 +218,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             let found = live.look_up(
                 peer,
                 open.iter().filter_map(|id| part.inputs[id].wish.as_ref()),
-                &home,
+                &mut home,
                 &mut world.wishes,
                 labels,
                 &mut self.windows.dependencies,
@@ -501,7 +501,7 @@ impl Live {
         execution.render_positions = Some(action.positions);
         let labels = &mut LabelDictionary::new();
         let mut original =
-            execution.composed(peer, installed, true, labels, &Trail::page(instance))?;
+            execution.composed(peer, installed, true, labels, &Trail::new(instance))?;
         self.review_action(
             peer,
             instance,
@@ -547,7 +547,7 @@ impl Live {
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
-                let trail = Trail::page(instance);
+                let trail = Trail::new(instance);
                 fresh = self
                     .execution()
                     .composed(peer, &installed, true, dictionary, &trail)?;

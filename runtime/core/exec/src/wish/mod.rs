@@ -9,7 +9,7 @@ use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
 use std::{
     cell::RefCell,
@@ -46,6 +46,24 @@ pub trait Passed {
     fn output(&self) -> &QueryOutput;
 }
 
+/// What the host found of an output that a root passes on.
+#[derive(Clone)]
+pub struct Supplied {
+    pub output: Result<Rc<dyn Passed>, Unavailable>,
+    /// The label of what decided whether there is a value. A lookup without a
+    /// value has it, in the dictionary of the reader (VIEW-83).
+    pub label: TimedLabel,
+}
+
+impl Supplied {
+    pub fn without(reason: Unavailable, label: TimedLabel) -> Self {
+        Self {
+            output: Err(reason),
+            label,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unavailable {
     Space,
@@ -56,6 +74,9 @@ pub enum Unavailable {
     /// The reader may not read the offer.
     Withheld,
     Integrity,
+    /// The value cannot be computed, or its path is a cycle or goes too far
+    /// (XSPACE-59).
+    Error,
     /// The value is still arriving from another space.
     Syncing,
     /// An event asks for a value of this space, which the server cannot read
@@ -111,9 +132,9 @@ pub struct Misfit {
 pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Offers>,
-    passed: BTreeMap<(WishSource, Text), Result<Rc<dyn Passed>, Unavailable>>,
+    passed: BTreeMap<(WishSource, Text), Supplied>,
     absent: BTreeSet<(PlanHash, InputId)>,
-    withheld: BTreeSet<(PlanHash, InputId)>,
+    withheld: BTreeMap<(PlanHash, InputId), TimedLabel>,
     matches: Rc<RefCell<Matches>>,
     /// Hears of a wish that asks for another type than the one on offer.
     pub misfit: Option<Rc<dyn Fn(Misfit)>>,
@@ -135,9 +156,9 @@ impl Sources {
     }
 
     /// Records that the host binds this wish of a plan without a value,
-    /// because the reader may not read the offer.
-    pub fn withhold(&mut self, plan: PlanHash, input: InputId) {
-        self.withheld.insert((plan, input));
+    /// because the reader may not read the offer. `label` is that of the reason.
+    pub fn withhold(&mut self, plan: PlanHash, input: InputId, label: TimedLabel) {
+        self.withheld.insert((plan, input), label);
     }
 
     /// Reads the wish `input` again after [`Self::withhold`].
@@ -161,22 +182,17 @@ impl Sources {
     /// Supplies the output `name` that the root of `source` passes on from
     /// another instance, or the reason why it has no value. Every wish for that
     /// name reads this and not the root's own rows.
-    pub fn pass_on(
-        &mut self,
-        source: WishSource,
-        name: Text,
-        output: Result<Rc<dyn Passed>, Unavailable>,
-    ) {
-        self.passed.insert((source, name), output);
+    pub fn pass_on(&mut self, source: WishSource, name: Text, supplied: Supplied) {
+        self.passed.insert((source, name), supplied);
     }
 
     /// Makes an event that reads `name` wait for `space`, if the value is still
-    /// arriving. Without a space to wait for, the value is withheld.
-    pub fn await_arrival(&mut self, source: WishSource, name: &Text, space: Option<[u8; 32]>) {
-        if let Some(output) = self.passed.get_mut(&(source, name.clone()))
-            && matches!(output, Err(Unavailable::Syncing))
+    /// arriving. An event that reads a value which waits for no space is refused.
+    pub fn await_arrival(&mut self, source: WishSource, name: &Text, space: [u8; 32]) {
+        if let Some(supplied) = self.passed.get_mut(&(source, name.clone()))
+            && matches!(supplied.output, Err(Unavailable::Syncing))
         {
-            *output = Err(space.map_or(Unavailable::Withheld, Unavailable::Away));
+            supplied.output = Err(Unavailable::Away(space));
         }
     }
 
@@ -196,7 +212,7 @@ fn resolve(
         .interface
         .outputs
         .iter()
-        .filter(|(_, o)| o.name.current == spec.name);
+        .filter(|(_, o)| o.name.answers(&spec.name));
     let (&view, output) = matches.next().ok_or(Unavailable::Export)?;
     if matches.next().is_some() {
         return Err(Unavailable::Shape);
@@ -235,6 +251,24 @@ fn name(wish: &WishSpec) -> String {
 }
 
 impl Evaluator<'_> {
+    /// What the host supplied for the wish `id`.
+    fn passed(&self, id: InputId) -> Option<&Supplied> {
+        // A browser reads what its server resolved, so nothing is supplied there.
+        if cfg!(target_arch = "wasm32") {
+            return None;
+        }
+        let spec = self.plan.inputs.get(&id)?.wish.as_ref()?;
+        let passed = &self.world.wishes.passed;
+        passed.get(&(spec.source, spec.name.clone()))
+    }
+
+    /// The label of the wish `id` where it has no value. It is public unless the
+    /// path to the offer has a label.
+    pub(crate) fn absence(&self, id: InputId, labels: &LabelDictionary) -> TimedLabel {
+        let supplied = self.passed(id);
+        supplied.map_or_else(|| labels.public(), |supplied| supplied.label.clone())
+    }
+
     /// What serves the wish `id`, and the output that matches it. This reads no
     /// rows.
     fn matched(&self, id: InputId) -> Result<(Supplier<'_>, Match), Unavailable> {
@@ -247,7 +281,7 @@ impl Evaluator<'_> {
             WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
             WishSource::Home => self.session.home_space(),
         };
-        let passed = sources.passed.get(&(spec.source, spec.name.clone()));
+        let passed = self.passed(id);
         let root = match sources.roots.get(&space) {
             Some(Offers::From(root)) => Some(&**root),
             _ if passed.is_some() => None,
@@ -263,7 +297,7 @@ impl Evaluator<'_> {
         }
         let supplier = match (passed, root) {
             (Some(passed), root) => {
-                Supplier::Passed(&**passed.as_ref().map_err(|&error| error)?, root)
+                Supplier::Passed(&**passed.output.as_ref().map_err(|&error| error)?, root)
             }
             (None, Some(root)) => Supplier::Root(root),
             (None, None) => return Err(Unavailable::Space),
@@ -402,17 +436,20 @@ impl Evaluator<'_> {
     pub fn wish(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Unavailable> {
         match self.resolved(id, labels) {
             Err(Unavailable::Withheld) if !self.isolated && self.optional_wish(id) => {
-                Ok(Datum::new(Value::Undefined, labels.public()))
+                Ok(Datum::new(Value::Undefined, self.absence(id, labels)))
             }
             result => result,
         }
     }
 
-    /// Whether a handler or a rule goes on without the wish `id`, which the
-    /// host has bound without a value.
-    pub(crate) fn goes_without(&self, id: InputId) -> bool {
-        let bound = (self.plan.hash(), id);
-        !self.isolated && self.world.wishes.withheld.contains(&bound) && self.optional_wish(id)
+    /// The label of the wish `id`, if the host has bound it without a value and a
+    /// handler or a rule goes on without it.
+    pub(crate) fn goes_without(&self, id: InputId) -> Option<&TimedLabel> {
+        if self.isolated {
+            return None;
+        }
+        let bound = self.world.wishes.withheld.get(&(self.plan.hash(), id));
+        bound.filter(|_| self.optional_wish(id))
     }
 
     /// Whether the reader may not read the offer for the wish `id`.
@@ -428,7 +465,7 @@ impl Evaluator<'_> {
         let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
         let (shape, mut output) = match self.offer(id, labels) {
             Err(Unavailable::Export | Unavailable::Root) if self.optional_wish(id) => {
-                return Ok(Datum::new(Value::Undefined, labels.public()));
+                return Ok(Datum::new(Value::Undefined, self.absence(id, labels)));
             }
             result => result?,
         };
@@ -505,16 +542,17 @@ impl Evaluator<'_> {
         let value = match self.wish(id, labels) {
             Ok(value) => return value,
             Err(Unavailable::Integrity) if optional => Value::Undefined,
-            // Only a mismatch between the two plans is an error (VIEW-79). It
-            // depends on no stored value, so every other cause reads as
+            // A mismatch between the two plans is an error (VIEW-79), and so is
+            // an output that the host could not read. Every other cause can
+            // depend on a stored value without telling its label, so it reads as
             // refused (VIEW-83).
             Err(_) => Value::Reason(match self.matched(id) {
-                Err(Unavailable::Shape) => UnavailableReason::Error,
+                Err(Unavailable::Shape | Unavailable::Error) => UnavailableReason::Error,
                 Err(Unavailable::Syncing | Unavailable::Away(_)) => UnavailableReason::Syncing,
                 _ => UnavailableReason::Refused,
             }),
         };
-        Datum::new(value, labels.public())
+        Datum::new(value, self.absence(id, labels))
     }
 
     fn wish_integrity<'a>(

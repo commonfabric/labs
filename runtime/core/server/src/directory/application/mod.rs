@@ -734,7 +734,7 @@ impl Live {
             installed,
             skip,
             &mut LabelDictionary::new(),
-            &Trail::page(instance),
+            &Trail::new(instance),
         )
     }
 
@@ -762,7 +762,7 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
-        self.compose_projection(peer, installed, skip, current, &Trail::page(instance))
+        self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
 }
 
@@ -823,7 +823,7 @@ impl Offer {
         // A spread can pass on what the plan does not declare.
         let missing = plan.is_some_and(|plan| {
             let mut outputs = plan.interface.outputs.values();
-            plan.interface.delegate.is_none() && outputs.all(|output| output.name.current != *name)
+            plan.interface.delegate.is_none() && outputs.all(|output| !output.name.answers(name))
         });
         Some(if missing {
             Self::Missing(root.id)

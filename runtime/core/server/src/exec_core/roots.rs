@@ -1,7 +1,10 @@
 //! Publishes committed root images to readers of the same principal.
 
 use super::*;
-use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
+use commonfabric_core_exec::{
+    Datum, Refusal, VerifiedPlan, World,
+    wish::{self, Supplied},
+};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
@@ -229,6 +232,7 @@ impl Homes {
                 empty_home: false,
                 person: Some(person),
                 profile: own.map(|root| (address, root)),
+                passed: Default::default(),
             };
         }
         if let Some(root) = own
@@ -259,6 +263,8 @@ pub(crate) struct WishInputs {
     empty_home: bool,
     pub person: Option<PrincipalId>,
     profile: Option<([u8; 32], Arc<Snapshot>)>,
+    /// What the profile passes on by a spread, as far as lookups have asked.
+    passed: BTreeSet<Text>,
 }
 
 fn optional_home(plan: &ExecutablePlan, def: &InputDef) -> bool {
@@ -315,7 +321,11 @@ impl WishInputs {
                 generation: root.generation,
                 instance: root.policy.instance,
                 plan: root.hash,
-                export_rev: root.revisions.get(&wish.name).copied().unwrap_or_default(),
+                export_rev: root
+                    .revisions
+                    .get(root.current(&wish.name))
+                    .copied()
+                    .unwrap_or_default(),
                 loaded: root.loaded,
                 authority: root.policy.position,
                 roles: root.role_revision,
@@ -326,7 +336,7 @@ impl WishInputs {
     }
 
     /// The space that a wish reads, and the root there that supplies it.
-    pub(super) fn source<'a>(
+    fn source<'a>(
         &'a self,
         roots: &'a Roots,
         actor: ActingSession,
@@ -334,24 +344,43 @@ impl WishInputs {
     ) -> ([u8; 32], Option<&'a Arc<Snapshot>>) {
         match wish.source {
             WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
-            WishSource::Home => self.home_source(actor.principal, &wish.name),
+            WishSource::Home => {
+                let root = self.home(&wish.name);
+                let profile = self.profile.as_ref().map(|(_, profile)| profile);
+                let person = match (root, profile) {
+                    (Some(root), Some(profile)) if Arc::ptr_eq(root, profile) => actor.principal,
+                    _ => self.person.unwrap_or(actor.principal),
+                };
+                (person.0, root)
+            }
         }
     }
 
-    /// The home that a lookup of `name` by `actor` reads, and the root there that
-    /// supplies it.
-    pub(crate) fn home_source(
-        &self,
+    /// Asks the homes that `actor` reads for those of the outputs `names` that
+    /// they pass on from other instances. `read` gets a space, its root and the
+    /// names to ask for. The person's root answers what the profile lacks.
+    pub(crate) fn ask_homes(
+        &mut self,
         actor: PrincipalId,
-        name: &Text,
-    ) -> ([u8; 32], Option<&Arc<Snapshot>>) {
-        let root = self.home(name);
-        let profile = self.profile.as_ref().map(|(_, profile)| profile);
-        let person = match (root, profile) {
-            (Some(root), Some(profile)) if Arc::ptr_eq(root, profile) => actor,
-            _ => self.person.unwrap_or(actor),
-        };
-        (person.0, root)
+        mut names: BTreeSet<Text>,
+        mut read: impl FnMut([u8; 32], &Snapshot, BTreeSet<Text>) -> BTreeMap<Text, Supplied>,
+    ) -> BTreeMap<Text, Supplied> {
+        let mut found = BTreeMap::new();
+        if let Some((_, profile)) = &self.profile {
+            let mut answers = ask(actor.0, profile, &names, &mut read);
+            answers.retain(|name, supplied| {
+                let lacks = matches!(supplied.output, Err(wish::Unavailable::Export));
+                !lacks || profile.exports(name)
+            });
+            names.retain(|name| !profile.exports(name) && !answers.contains_key(name));
+            self.passed.extend(answers.keys().cloned());
+            found.append(&mut answers);
+        }
+        if let Some(root) = &self.root {
+            let person = self.person.unwrap_or(actor);
+            found.append(&mut ask(person.0, root, &names, &mut read));
+        }
+        found
     }
 
     /// The end of the period that the time inputs of the Home exports hold
@@ -381,8 +410,14 @@ impl WishInputs {
         self.profile
             .as_ref()
             .map(|(_, root)| root)
-            .filter(|root| root.exports(name))
+            .filter(|_| self.from_profile(name))
             .or(self.root.as_ref())
+    }
+
+    /// Whether the profile has the output `name`, of its own or through a spread.
+    fn from_profile(&self, name: &Text) -> bool {
+        let profile = self.profile.as_ref();
+        profile.is_some_and(|(_, root)| root.exports(name)) || self.passed.contains(name)
     }
 
     pub(crate) fn needs_binding(&self) -> bool {
@@ -434,7 +469,7 @@ impl WishInputs {
                 WishSource::Home => self.home(&wish.name),
             };
             if !world.inputs.contains_key(&input)
-                && supplier.is_some_and(|s| s.refused.contains(&wish.name))
+                && supplier.is_some_and(|s| wish::Root::refused(&**s, &wish.name))
             {
                 let refused = Value::Reason(UnavailableReason::Refused);
                 values.insert(input, Datum::new(refused, labels.public()));
@@ -457,7 +492,7 @@ impl WishInputs {
                     && wish.source == WishSource::Home
                     && !world.inputs.contains_key(&input)
                     && !values.contains_key(&input)
-                    && profile.exports(&wish.name)
+                    && self.from_profile(&wish.name)
                 {
                     // A handler does not run on an offer below its floor.
                     let optional = selected.is_some() && eval.optional_wish(input);
@@ -482,20 +517,39 @@ impl WishInputs {
             }
         }
         for input in withheld {
-            world.wishes.withhold(plan.hash(), input);
+            // The reason that stands for the value has the label of the absence.
+            let label = values[&input].label.clone();
+            world.wishes.withhold(plan.hash(), input, label.clone());
             if selected.is_none() {
-                values.insert(input, Datum::new(Value::Undefined, labels.public()));
+                values.insert(input, Datum::new(Value::Undefined, label));
             }
         }
         Ok(values)
     }
 }
 
+/// Asks the `root` of a space for those of the outputs `names` that it can pass on.
+pub(super) fn ask(
+    space: [u8; 32],
+    root: &Snapshot,
+    names: &BTreeSet<Text>,
+    read: &mut impl FnMut([u8; 32], &Snapshot, BTreeSet<Text>) -> BTreeMap<Text, Supplied>,
+) -> BTreeMap<Text, Supplied> {
+    let names = names.iter().filter(|name| root.may_pass_on(name));
+    let names = names.cloned().collect::<BTreeSet<_>>();
+    if names.is_empty() {
+        return Default::default();
+    }
+    read(space, root, names)
+}
+
 fn target(space: [u8; 32], source: Option<&Arc<Snapshot>>, wish: &WishSpec) -> Target {
     Target::Wish {
         space,
         instance: source.map(|root| root.policy.instance),
-        name: wish.name.clone(),
+        name: source
+            .map_or(&wish.name, |root| root.current(&wish.name))
+            .clone(),
     }
 }
 
@@ -949,7 +1003,7 @@ impl Snapshot {
             .interface
             .outputs
             .iter()
-            .find(|(_, o)| &o.name.current == name)
+            .find(|(_, o)| o.name.answers(name))
         else {
             return 0;
         };
@@ -972,7 +1026,7 @@ impl Snapshot {
             .interface
             .outputs
             .iter()
-            .find(|(_, o)| &o.name.current == name);
+            .find(|(_, o)| o.name.answers(name));
         ProviderExpiry::views(plan, export.map(|(id, _)| id), now)
     }
 
@@ -985,7 +1039,7 @@ impl Snapshot {
     /// its own as a member of an instance.
     pub(crate) fn may_pass_on(&self, name: &Text) -> bool {
         let plan = wish::Root::plan(self);
-        !self.refused.contains(name)
+        !wish::Root::refused(self, name)
             && composition::passes_on(&plan, name, |input| {
                 let own =
                     |def: &InputDef| def.wish.is_some() || self.policy.inputs.contains_key(input);
@@ -993,18 +1047,30 @@ impl Snapshot {
             })
     }
 
+    /// The current name of the output that a lookup of `name` gets.
+    fn current<'a>(&'a self, name: &'a Text) -> &'a Text {
+        let mut outputs = wish::Root::plan(self)
+            .executable()
+            .interface
+            .outputs
+            .values();
+        outputs
+            .find(|o| o.name.answers(name))
+            .map_or(name, |o| &o.name.current)
+    }
+
     pub(crate) fn exports(&self, name: &Text) -> bool {
         wish::Root::plan(self)
             .interface
             .outputs
             .values()
-            .any(|o| &o.name.current == name)
+            .any(|o| o.name.answers(name))
     }
 }
 
 impl wish::Root for Snapshot {
     fn refused(&self, name: &Text) -> bool {
-        self.refused.contains(name)
+        self.refused.contains(self.current(name))
     }
 
     fn plan(&self) -> VerifiedPlan<'_> {
@@ -1272,9 +1338,9 @@ impl Roots {
         labels: &mut LabelDictionary,
         time: u64,
         demand: &mut Demand,
-        supply: impl FnOnce(&WishInputs, &mut World, &mut LabelDictionary, &mut Demand),
+        supply: impl FnOnce(&mut WishInputs, &mut World, &mut LabelDictionary, &mut Demand),
     ) -> HostResult<BTreeMap<InputId, Datum>> {
-        let homes = self.designate(actor, part, world);
+        let mut homes = self.designate(actor, part, world);
         for id in open {
             if let Some(wish) = &part.inputs[id].wish {
                 let (space, source) = homes.source(self, actor, wish);
@@ -1284,7 +1350,7 @@ impl Roots {
                 }
             }
         }
-        supply(&homes, world, labels, demand);
+        supply(&mut homes, world, labels, demand);
         homes.bind_selected(part, world, session, identity, labels, Some(open))
     }
 }
@@ -1417,7 +1483,19 @@ impl BrowserBindings {
             .installed
             .verified();
         self.promote_exports(store, image, &plan, *root.id.as_bytes())?;
-        if self.passes_on_a_lookup(root.plan) {
+        self.prepare_passed_on(store, image)
+    }
+
+    /// Loads what the instances hold from which the root passes outputs on to
+    /// lookups. A person can bind the root to another instance at any time.
+    pub(super) fn prepare_passed_on(
+        &self,
+        store: &Store,
+        image: &mut MemoryImage,
+    ) -> HostResult<()> {
+        if let Some(root) = self.published_root(store)?
+            && self.passes_on_a_lookup(root.plan)
+        {
             self.promote_instances(image, store, *root.id.as_bytes())?;
         }
         Ok(())

@@ -4,22 +4,27 @@
 
 use super::{
     Execution, InstancePlan, Live, Peer, Projection, ProviderExpiry, Ui,
-    compose::{Program, SourceLoan, Trail, passed_on},
+    compose::{Program, SourceLoan, Trail, ViewRead, passed_on},
     exports::export_name,
 };
 use crate::exec_core::{
-    composition::{Supplied, behind},
-    passed_on::Found,
+    composition::behind,
+    passed_on::{Found, without},
     roots::WishInputs,
 };
-use commonfabric_core_exec::{World, wish::Unavailable};
+use crate::protocol::ReasonClass;
+use commonfabric_core_exec::{
+    World,
+    wish::{Supplied, Unavailable},
+};
 use commonfabric_core_ir::plan::{InputId, Text, WishSource, WishSpec};
-use commonfabric_core_kernel::{Label, LabelDictionary};
+use commonfabric_core_kernel::{Label, LabelDictionary, TimedLabel};
 use std::collections::{BTreeMap, BTreeSet};
 
 type Space = [u8; 32];
-/// The spaces that were read, by the session and the space of the root.
-pub(in crate::directory) type Sources = BTreeMap<(Space, Space), BTreeSet<Space>>;
+/// The spaces that the last read of a lookup in another space needed, by the
+/// session, the space of the root and the name.
+pub(in crate::directory) type Sources = BTreeMap<(Space, Space, Text), BTreeSet<Space>>;
 
 impl Live {
     /// Supplies the unbound lookups of `current` for which a root passes the
@@ -40,11 +45,11 @@ impl Live {
                 let unbound = !current.world.inputs.contains_key(&id);
                 def.wish.as_ref().filter(|_| unbound)
             }),
-            &current.homes,
+            &mut current.homes,
             &mut current.world.wishes,
             &mut current.labels,
             &mut current.dependencies,
-            &trail.lookup(),
+            trail,
         );
         let Some(expiry) = expiry else {
             return Some(());
@@ -78,42 +83,45 @@ impl Live {
         &self,
         peer: &Peer,
         lookups: impl Iterator<Item = &'a WishSpec>,
-        homes: &WishInputs,
+        homes: &mut WishInputs,
         wishes: &mut commonfabric_core_exec::wish::Sources,
         labels: &mut LabelDictionary,
         dependencies: &mut BTreeSet<Space>,
         trail: &Trail,
     ) -> Option<ProviderExpiry> {
-        let mut expiry = None::<ProviderExpiry>;
+        let mut names = BTreeMap::<WishSource, BTreeSet<Text>>::new();
         for wish in lookups {
-            if wishes.passes_on(wish.source, &wish.name) {
-                continue;
+            if !wishes.passes_on(wish.source, &wish.name) {
+                let names = names.entry(wish.source).or_default();
+                names.insert(wish.name.clone());
             }
-            let found = match wish.source {
-                WishSource::Space => self
-                    .reads_root(peer)
-                    .then(|| {
-                        self.passed_output(peer, &wish.name, None, labels, dependencies, trail)
-                    })
-                    .flatten(),
+        }
+        let mut expiry = None::<ProviderExpiry>;
+        for (source, names) in names {
+            let mut read = |found: Option<Found>| {
+                let Some(found) = found else {
+                    return Default::default();
+                };
+                expiry.get_or_insert_default().include(found.expiry);
+                found.supplied
+            };
+            let supplied = match source {
+                WishSource::Space if self.reads_root(peer) => {
+                    read(self.passed_outputs(peer, &names, None, labels, dependencies, trail))
+                }
+                WishSource::Space => continue,
                 WishSource::Home => {
-                    let home = homes.home_source(peer.session.principal, &wish.name);
-                    home.1
-                        .filter(|root| root.may_pass_on(&wish.name))
-                        .and_then(|root| {
-                            if home.0 == self.core.space_id() {
-                                let name = &wish.name;
-                                self.passed_output(peer, name, None, labels, dependencies, trail)
-                            } else {
-                                let root = (home.0, root.instance());
-                                self.passed_elsewhere(peer, root, &wish.name, labels, trail)
-                            }
+                    homes.ask_homes(peer.session.principal, names, |space, _, names| {
+                        read(if space == self.core.space_id() {
+                            self.passed_outputs(peer, &names, None, labels, dependencies, trail)
+                        } else {
+                            self.passed_elsewhere(peer, space, &names, labels, trail)
                         })
+                    })
                 }
             };
-            if let Some(found) = found {
-                expiry.get_or_insert_default().include(found.expiry);
-                wishes.pass_on(wish.source, wish.name.clone(), found.supplied);
+            for (name, supplied) in supplied {
+                wishes.pass_on(source, name, supplied);
             }
         }
         expiry
@@ -126,13 +134,13 @@ impl Live {
             && peer.read_access(self).is_some_and(|role| role.can_read())
     }
 
-    /// Reads the output `name` of this space's root, if the root passes it on.
+    /// Reads those of the outputs `names` that this space's root passes on.
     /// `readers` is the label of the people who may read this space, if the
-    /// lookup comes from another space.
-    pub(in crate::directory) fn passed_output(
+    /// lookups come from another space.
+    pub(in crate::directory) fn passed_outputs(
         &self,
         peer: &Peer,
-        name: &Text,
+        names: &BTreeSet<Text>,
         readers: Option<Label>,
         labels: &mut LabelDictionary,
         dependencies: &mut BTreeSet<Space>,
@@ -140,119 +148,166 @@ impl Live {
     ) -> Option<Found> {
         let root = self.reader.borrow_mut().read(|s| s.root_instance());
         let root = *root.ok()??.id.as_bytes();
-        // A later version of the root can pass the output on.
+        // A later version of the root can pass the outputs on.
         dependencies.insert(root);
-        let installed = self
-            .instance_plan(peer, root, None)
-            .filter(|installed| installed.existence == Default::default())?;
+        let installed = self.instance_plan(peer, root, None)?;
         let interface = &installed.plan.interface;
         if interface.delegate.is_none() && interface.requires.is_empty()
             || installed.ui.as_ref().is_some_and(Ui::configured)
-            || !Program::load(self, &installed)?
-                .declaration()
-                .passes_on(name)
         {
+            return None;
+        }
+        let program = Program::load(self, &installed)?;
+        let declaration = program.declaration();
+        let passed = names.iter().filter(|name| declaration.passes_on(name));
+        let names = passed.cloned().collect::<BTreeSet<_>>();
+        if names.is_empty() {
             return None;
         }
         let mut expiry = ProviderExpiry::default();
         let supplied = self.read_passed(
             peer,
-            (root, name),
+            (root, &installed.existence, &names),
             readers,
             labels,
             (dependencies, &mut expiry),
             trail,
         );
-        Some(Found {
-            supplied: supplied.unwrap_or(Err(Unavailable::Withheld)),
-            root,
-            expiry,
-        })
+        Some(Found { supplied, expiry })
     }
 
-    /// Returns `None` if the reader gets no value, whatever the cause.
+    /// Reads the outputs `names` of `root`, whose existence has the label
+    /// `existence`. Outputs that come from the same instance are read together.
     fn read_passed(
         &self,
         peer: &Peer,
-        (root, name): (Space, &Text),
+        (root, existence, names): (Space, &Label, &BTreeSet<Text>),
         readers: Option<Label>,
         labels: &mut LabelDictionary,
         (dependencies, expiry): (&mut BTreeSet<Space>, &mut ProviderExpiry),
         trail: &Trail,
-    ) -> Option<Supplied> {
+    ) -> BTreeMap<Text, Supplied> {
         let away = readers.is_some();
-        if away && !peer.access(self)?.can_read() {
-            return None;
-        }
+        let public = labels.public();
+        // The label of a protected root is this space's, and another space does
+        // not take it over.
+        let admitted = !away
+            || *existence == Default::default()
+                && peer.access(self).is_some_and(|role| role.can_read());
+        let start = readers.unwrap_or_else(|| existence.clone());
         // An empty clause admits no one.
-        let readers = readers.unwrap_or_default();
-        if readers.confidentiality.iter().any(Vec::is_empty) {
-            return None;
-        }
-        let audience = labels.intern(readers).ok()?;
-        let token = String::from_utf16(&name.to_utf16()).ok()?;
-        let person = self.path_reader(peer, None);
-        let passed = self.member_owner(peer, &person, root, &export_name(&token));
-        dependencies.extend(person.passed());
-        let passed = passed.ok()?;
-        let audience = passed_on(labels, &audience, passed.label.clone()).ok()?;
-        let (owner, installed) = passed.owner?;
-        if installed.existence != Default::default() {
-            return None;
-        }
-        dependencies.insert(owner);
-        let program = Program::load(self, &installed)?;
-        let trail = if away {
-            trail.leave(owner)?
-        } else {
-            trail.enter(owner)?
+        let admitted = admitted && !start.confidentiality.iter().any(Vec::is_empty);
+        let Some(start) = admitted.then(|| labels.intern(start).ok()).flatten() else {
+            return without(names, Unavailable::Withheld, &public);
         };
-        let mut execution = self.execution();
-        execution.capture = away.then_some(super::Capture::Provider);
-        let own = &mut LabelDictionary::new();
-        let mut nested = execution.composed(peer, &installed, true, own, &trail)?;
-        expiry.include(nested.provider_expiry);
-        dependencies.append(&mut nested.dependencies);
-        let frame = nested.frame(installed.hash)?;
-        let identity = &self.application.identity;
-        let supplied = frame.supply(
-            &program.declaration(),
-            program.query_plan(Some(identity)),
-            identity,
-            &mut nested.labels,
-            name,
-            labels,
-            &audience,
-        );
-        Some(behind(&passed.label, supplied))
+        let mut supplied = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        let person = self.path_reader(peer, None);
+        for name in names {
+            let lacking = |reason, label: &TimedLabel| Supplied::without(reason, label.clone());
+            let passed = match String::from_utf16(&name.to_utf16()) {
+                Ok(token) => self.member_owner(peer, &person, root, &export_name(&token)),
+                Err(_) => Err(ReasonClass::Invalid.into()),
+            };
+            let Ok(passed) = passed else {
+                supplied.insert(name.clone(), lacking(Unavailable::Error, &start));
+                continue;
+            };
+            let Ok(audience) = passed_on(labels, &start, passed.label.clone()) else {
+                supplied.insert(name.clone(), lacking(Unavailable::Withheld, &public));
+                continue;
+            };
+            // A reference to the root withholds a protected instance too.
+            let readable = |(owner, installed): &(Space, InstancePlan)| {
+                *owner == root || installed.existence == Default::default()
+            };
+            let Some((owner, installed)) = passed.owner.filter(readable) else {
+                supplied.insert(name.clone(), lacking(Unavailable::Withheld, &audience));
+                continue;
+            };
+            let (_, names) = owners.entry(owner).or_insert_with(|| (installed, vec![]));
+            names.push((name, passed.label, audience));
+        }
+        dependencies.extend(person.passed());
+        for (owner, (installed, names)) in owners {
+            dependencies.insert(owner);
+            let mut read = self.compose_owner(peer, owner, &installed, away, trail);
+            if let Ok((_, nested)) = &mut read {
+                expiry.include(nested.provider_expiry);
+                dependencies.append(&mut nested.dependencies);
+            }
+            let mut framed = read.and_then(|(program, mut nested)| {
+                let frame = nested.frame(installed.hash);
+                Ok((program, frame.ok_or(Unavailable::Error)?, nested))
+            });
+            for (name, path, audience) in names {
+                let output = match &mut framed {
+                    Err(reason) => Supplied::without(*reason, audience),
+                    Ok((program, frame, nested)) => {
+                        let identity = &self.application.identity;
+                        let output = frame.supply(
+                            &program.declaration(),
+                            program.query_plan(Some(identity)),
+                            identity,
+                            &mut nested.labels,
+                            name,
+                            labels,
+                            &audience,
+                        );
+                        behind(&path, output)
+                    }
+                };
+                supplied.insert(name.clone(), output);
+            }
+        }
+        supplied
     }
 
-    /// Reads the output `name` of the root of another space, if that root passes
-    /// it on. The read borrows the turn of that space, as a read of a reference
-    /// does.
+    /// Composes the instance `owner`, which has the values that a root passes on.
+    fn compose_owner(
+        &self,
+        peer: &Peer,
+        owner: Space,
+        installed: &InstancePlan,
+        away: bool,
+        trail: &Trail,
+    ) -> Result<(Program, Projection), Unavailable> {
+        let program = Program::load(self, installed).ok_or(Unavailable::Error)?;
+        let trail = trail.look_up(owner, away).ok_or(Unavailable::Error)?;
+        let mut execution = self.execution();
+        execution.capture = away.then_some(super::Capture::Provider);
+        let _read = ViewRead::new(&self.application);
+        let labels = &mut LabelDictionary::new();
+        match execution.composed(peer, installed, true, labels, &trail) {
+            Some(nested) => Ok((program, nested)),
+            None if self.application.busy_sources.borrow().is_empty() => Err(Unavailable::Error),
+            None => Err(Unavailable::Syncing),
+        }
+    }
+
+    /// Reads those of the outputs `names` that the root of another `space` passes
+    /// on. The read borrows the turn of that space, as a read of a reference does.
     fn passed_elsewhere(
         &self,
         peer: &Peer,
-        (space, root): (Space, Space),
-        name: &Text,
+        space: Space,
+        names: &BTreeSet<Text>,
         labels: &mut LabelDictionary,
         trail: &Trail,
     ) -> Option<Found> {
         let worker = &self.application;
-        let unread = |reason| {
-            Some(Found {
-                supplied: Err(reason),
-                root,
-                expiry: Default::default(),
-            })
-        };
-        if !peer.verified.covers(&space) || !worker.follows(space) {
-            return unread(Unavailable::Withheld);
+        if !peer.verified.covers(&space) {
+            return Some(Found::without(names, Unavailable::Withheld, labels));
+        }
+        if !worker.follows(space) {
+            return Some(Found::without(names, Unavailable::Error, labels));
         }
         let Some(source) = self.acquire_source(space) else {
-            return unread(Unavailable::Syncing);
+            return Some(Found::without(names, Unavailable::Syncing, labels));
         };
-        let live = source.slot.live.as_deref()?;
+        let Some(live) = source.slot.live.as_deref() else {
+            return Some(Found::without(names, Unavailable::Syncing, labels));
+        };
         let readers = super::super::views::members_label(live);
         // Keep what this read consults apart from the other space's own reads.
         let observed = live.application.observed.take();
@@ -260,9 +315,9 @@ impl Live {
         let height = live.application.height.take();
         let (found, attempt, images) = {
             let loan = SourceLoan::new(worker, self.core.space_id(), &live.application);
-            let found = live.passed_output(
+            let found = live.passed_outputs(
                 peer,
-                name,
+                names,
                 Some(readers),
                 labels,
                 &mut Default::default(),
@@ -273,22 +328,24 @@ impl Live {
         let observed = live.application.observed.replace(observed);
         let cuts = live.application.cuts.replace(cuts);
         let height = live.application.height.replace(height);
-        let mut found = found?;
         worker.absorb_cuts(self.core.space_id(), cuts);
         worker.rise(height);
-        let upstream = observed.keys().copied().chain(attempt.all()).chain(images);
-        // A page can look up several names, each with its own sources.
+        let sources = observed.keys().copied().chain(attempt.all()).chain(images);
+        let sources = sources.filter(|id| *id != self.core.space_id());
+        let sources = sources.collect::<BTreeSet<_>>();
         let mut passed = worker.passed.borrow_mut();
-        let sources = passed.entry((peer.id, space)).or_default();
-        sources.extend(upstream.filter(|id| *id != self.core.space_id()));
+        for name in names {
+            passed.insert((peer.id, space, name.clone()), sources.clone());
+        }
         drop(passed);
         let blocked = self.blocked_by(space, &attempt);
         let agreed = observed
             .into_values()
             .all(|observation| worker.record_observation(space, observation).is_some());
+        let mut found = found?;
         // Loading a cold relation can republish the same batch.
         if blocked || !agreed || self.observe(space).is_none() {
-            found.supplied = Err(Unavailable::Syncing);
+            found.wait();
         }
         Some(found)
     }
@@ -296,8 +353,8 @@ impl Live {
 
 impl Execution<'_> {
     /// Supplies the lookups `inputs` of an event for which a root passes the
-    /// output on. The event waits for a value that is still arriving, if it
-    /// reads that value. Returns whether there are any, or `None` if an earlier
+    /// output on. The event waits for a space that is busy, if it reads a value
+    /// from there. Returns whether there are any, or `None` if an earlier
     /// event of the same batch changed what one of them reads, which no read
     /// finds yet.
     #[allow(clippy::too_many_arguments)]
@@ -306,7 +363,7 @@ impl Execution<'_> {
         peer: &Peer,
         (instance, installed): (Space, &InstancePlan),
         inputs: &BTreeSet<InputId>,
-        homes: &WishInputs,
+        homes: &mut WishInputs,
         changed: bool,
         world: &mut World,
         labels: &mut LabelDictionary,
@@ -316,12 +373,15 @@ impl Execution<'_> {
         };
         let mut any = false;
         let mut dependencies = BTreeSet::new();
-        let unbound = inputs.iter().filter(|id| !world.inputs.contains_key(id));
-        let lookups = unbound.filter_map(|id| installed.plan.inputs[id].wish.as_ref());
-        for wish in lookups.collect::<Vec<_>>() {
+        for source in [WishSource::Space, WishSource::Home] {
+            let unbound = inputs.iter().filter(|id| !world.inputs.contains_key(id));
+            let lookups = unbound.filter_map(|id| installed.plan.inputs[id].wish.as_ref());
+            let lookups = lookups.filter(|wish| wish.source == source);
+            // The event waits only for a space that these lookups need.
+            let _read = ViewRead::new(&live.application);
             let supplied = live.look_up(
                 peer,
-                std::iter::once(wish),
+                lookups.clone(),
                 homes,
                 &mut world.wishes,
                 labels,
@@ -330,7 +390,11 @@ impl Execution<'_> {
             );
             any |= supplied.is_some();
             let busy = live.application.busy_sources.borrow().first().copied();
-            world.wishes.await_arrival(wish.source, &wish.name, busy);
+            if let Some(busy) = busy {
+                for wish in lookups {
+                    world.wishes.await_arrival(source, &wish.name, busy);
+                }
+            }
         }
         let stale = any && changed && dependencies.contains(&instance);
         (!stale).then_some(any)

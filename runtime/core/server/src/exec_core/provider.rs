@@ -987,7 +987,7 @@ impl BrowserBindings {
             .check_local(actor, labels, source.classes.keys().copied())?;
         let (session, _) = checked(policy.session(browser, 0, &source.dictionary))?;
         let mut world = source.world.clone();
-        let homes = self.roots.attach(actor, plan, &mut world);
+        let mut homes = self.roots.attach(actor, plan, &mut world);
         if let Some(demand) = demand.as_deref_mut() {
             demand
                 .expiry
@@ -1006,7 +1006,7 @@ impl BrowserBindings {
             depth: depth + 1,
         };
         lookups.supply(
-            &homes,
+            &mut homes,
             plan,
             |_| true,
             &mut world,

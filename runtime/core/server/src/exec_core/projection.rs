@@ -385,6 +385,7 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
+        worlds.supplying.begin();
         let mut projection = worlds.project(
             verified,
             self.host.viewer(
@@ -448,6 +449,7 @@ impl Read<'_> {
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
+        worlds.supplying.begin();
         demand.begin(self.policy.time);
         self.evaluate_at(
             verified,
@@ -511,7 +513,7 @@ impl Read<'_> {
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
-        let homes = self.roots.attach(self.actor, plan, world);
+        let mut homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
             demand.cache.park();
@@ -539,7 +541,7 @@ impl Read<'_> {
                 |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id);
             let wishes = demand.wishes.clone();
             self.lookups(&visible, 0).supply(
-                &homes,
+                &mut homes,
                 plan,
                 |id| wishes.contains(id),
                 world,

@@ -104,7 +104,7 @@ impl Execution<'_> {
             .interface
             .outputs
             .iter()
-            .filter(|(_, output)| names.contains(&&output.name.current))
+            .filter(|(_, output)| names.iter().any(|name| output.name.answers(name)))
             .map(|(&view, _)| view)
             .collect::<Vec<_>>();
         if !views.is_empty() && changed && root.id == Id::from_bytes(instance) {

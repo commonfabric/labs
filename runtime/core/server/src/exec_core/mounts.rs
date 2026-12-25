@@ -1140,7 +1140,7 @@ impl Source for Windows<'_, '_> {
         self.demand.expiry.include(guard.next_expiry(policy.time));
         let (mut world, mut labels) = guard.into_parts();
         let (session, display) = policy.session(read.session, 0, &labels).ok()?;
-        let homes = read.roots.attach(read.actor, &verified, &mut world);
+        let mut homes = read.roots.attach(read.actor, &verified, &mut world);
         homes.track(
             read.roots,
             read.actor,
@@ -1151,7 +1151,7 @@ impl Source for Windows<'_, '_> {
         );
         let lookups = read.lookups(&visible, trail.depth());
         lookups.supply(
-            &homes,
+            &mut homes,
             &verified,
             |_| true,
             &mut world,

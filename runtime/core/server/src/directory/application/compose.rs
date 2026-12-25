@@ -1720,75 +1720,60 @@ impl Live {
 /// it, a few instances that all refer to each other have many paths.
 const MAX_INDIRECT: usize = 16_384;
 
+/// The most levels of one trail.
+const MAX_LEVELS: usize = 12;
+
 /// The levels from the root of a page to the instance being read or drawn. An
 /// application is on the level below its page and belongs to the same instance.
+/// A lookup goes to an instance as on its own page, so the levels start there.
 #[derive(Clone)]
 pub(crate) struct Trail {
     levels: Vec<[u8; 32]>,
+    /// How many levels there are before the last lookup.
+    above: usize,
+    /// The instances that lookups went to. A lookup does not go to one of them
+    /// again, and between two lookups no instance is on two levels, so every
+    /// trail ends.
+    lookups: Vec<[u8; 32]>,
     /// Whether it came here from another space.
     crossed: bool,
-    /// Whether it is at the page itself, which nothing refers to.
-    page: bool,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
 impl Trail {
-    /// Starts outside every instance. The first one entered is read as on its
-    /// own page.
+    /// Starts outside every instance, for the lookups of a page.
     pub fn outside() -> Self {
         Self {
             levels: vec![],
+            above: 0,
+            lookups: vec![],
             crossed: false,
-            page: false,
-            indirect: Default::default(),
-        }
-    }
-
-    pub fn new(root: [u8; 32]) -> Self {
-        Self {
-            levels: vec![root],
-            crossed: false,
-            page: false,
             indirect: Default::default(),
         }
     }
 
     /// Starts at the page of `root`.
-    pub fn page(root: [u8; 32]) -> Self {
-        Self {
-            page: true,
-            ..Self::new(root)
-        }
-    }
-
-    /// Where a lookup starts. The lookups of a page start outside every
-    /// instance, because the output that they read can come from the page.
-    pub(super) fn lookup(&self) -> Self {
-        if !self.page {
-            return self.clone();
-        }
-        Self {
-            indirect: self.indirect.clone(),
-            ..Self::outside()
-        }
+    pub fn new(root: [u8; 32]) -> Self {
+        Self::outside().restart(root)
     }
 
     /// Starts at `instance`, as on its own page, and counts with this trail.
     pub fn restart(&self, instance: [u8; 32]) -> Self {
         Self {
             levels: vec![instance],
+            above: 0,
+            lookups: vec![],
             crossed: false,
-            page: false,
             indirect: self.indirect.clone(),
         }
     }
 
     pub fn depth(&self) -> usize {
-        self.levels.len().saturating_sub(1)
+        (self.above + self.levels.len()).saturating_sub(1)
     }
 
-    /// Goes from an instance to one that it refers to or looks up. Returns `None`
-    /// where that closes a cycle, or goes too deep.
+    /// Goes from an instance to one that it refers to. Returns `None` where that
+    /// closes a cycle, or goes too deep.
     pub fn enter(&self, instance: [u8; 32]) -> Option<Self> {
         if self.levels.contains(&instance) {
             return None;
@@ -1805,6 +1790,32 @@ impl Trail {
             crossed: true,
             ..self.restart(instance)
         })
+    }
+
+    /// Goes to the instance that has the value which a lookup reads. The lookup
+    /// can come from that instance itself, as long as no lookup led there. Returns
+    /// `None` where it closes a cycle, or at a limit, which the log names.
+    pub(super) fn look_up(&self, instance: [u8; 32], away: bool) -> Option<Self> {
+        if !away && self.lookups.contains(&instance) {
+            return None;
+        }
+        if !away && self.above + self.levels.len() >= MAX_LEVELS {
+            crate::exec_core::diagnostics::lookup_limit("depth", MAX_LEVELS);
+            return None;
+        }
+        if self.count().is_none() {
+            crate::exec_core::diagnostics::lookup_limit("instances", MAX_INDIRECT);
+            return None;
+        }
+        let mut next = self.restart(instance);
+        // Another space can use the same identifiers, and starts its own levels.
+        next.crossed = self.crossed || away;
+        if !away {
+            next.above = self.above + self.levels.len();
+            next.lookups.clone_from(&self.lookups);
+        }
+        next.lookups.push(instance);
+        Some(next)
     }
 
     fn count(&self) -> Option<()> {
@@ -1829,11 +1840,10 @@ impl Trail {
     }
 
     fn below(&self, instance: [u8; 32]) -> Option<Self> {
-        if self.depth() + 1 >= 12 {
+        if self.depth() + 1 >= MAX_LEVELS {
             return None;
         }
         let mut next = self.clone();
-        next.page = false;
         next.levels.push(instance);
         Some(next)
     }
@@ -1894,11 +1904,8 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
 }
 
 #[test]
-fn a_trail_starts_outside_and_counts_on_in_another_space() {
-    let page = Trail::outside().enter([0; 32]).unwrap();
-    assert_eq!(page.depth(), 0);
-    assert!(page.enter([0; 32]).is_none());
-
+fn a_trail_counts_on_in_another_space() {
+    let page = Trail::new([0; 32]);
     // The other space starts its own levels, and can use the same identifiers.
     let away = page.enter([1; 32]).unwrap().leave([2; 32]).unwrap();
     assert_eq!(away.depth(), 0);
@@ -1909,6 +1916,40 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     assert!(away.full());
     assert!(away.enter([1; 32]).is_none());
     assert!(away.leave([3; 32]).is_none());
+    assert!(away.look_up([3; 32], false).is_none());
+}
+
+#[test]
+fn a_lookup_goes_to_an_instance_once_from_a_page_or_a_reference() {
+    // The page can look up a value of its own, and so can what it refers to.
+    let page = Trail::new([0; 32]);
+    assert!(page.look_up([0; 32], false).is_some());
+    let own = page
+        .enter([1; 32])
+        .unwrap()
+        .look_up([0; 32], false)
+        .unwrap();
+    assert_eq!(own.depth(), 2);
+
+    // The value refers to the card, which looks up the same value.
+    let card = own.enter([1; 32]).unwrap();
+    assert!(card.look_up([0; 32], false).is_none());
+    assert!(card.look_up([1; 32], false).is_some());
+
+    // The levels before a lookup count.
+    let mut deep = page.clone();
+    for level in 1..12 {
+        deep = deep.look_up([level; 32], false).unwrap();
+    }
+    assert_eq!(deep.depth(), 11);
+    assert!(deep.look_up([12; 32], false).is_none());
+    assert!(deep.enter([12; 32]).is_none());
+
+    // A lookup in another space starts there.
+    let away = deep.look_up([12; 32], true).unwrap();
+    assert_eq!(away.depth(), 0);
+    assert!(away.look_up([12; 32], false).is_none());
+    assert!(away.look_up([1; 32], false).is_some());
 }
 
 /// Adds the label of the inputs that led to an instance to the label that its

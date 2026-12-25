@@ -675,7 +675,7 @@ impl Subscription {
                 self.upstream.extend(provider.upstream());
             }
         }
-        for ((recipient, home), sources) in live.application.passed.borrow().iter() {
+        for ((recipient, home, _), sources) in live.application.passed.borrow().iter() {
             if *recipient == peer.id && dependencies.contains(home) {
                 self.upstream.extend(sources);
             }

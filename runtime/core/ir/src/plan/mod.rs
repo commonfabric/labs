@@ -1407,7 +1407,12 @@ record! {
 impl ExportName {
     /// A provider can retain a reader's name as a declared alias (DATA-34).
     pub fn accepts(&self, reader: &Self) -> bool {
-        self.current == reader.current || self.former.contains(&reader.current)
+        self.answers(&reader.current)
+    }
+
+    /// Whether a reader that asks for `name` gets this export.
+    pub fn answers(&self, name: &Text) -> bool {
+        self.current == *name || self.former.contains(name)
     }
 }
 

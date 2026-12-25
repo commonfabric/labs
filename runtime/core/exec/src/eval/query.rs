@@ -1568,12 +1568,15 @@ impl Read<'_, '_> {
                 }
                 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
                 if arguments.is_empty() && self.evaluator.plan.inputs[input].wish.is_some() {
-                    let output =
-                        self.evaluator
-                            .wish_rows(*input, self.labels)
-                            .inspect_err(|_| {
-                                self.counts.refused_wish = Some(*input);
-                            })?;
+                    let output = match self.evaluator.wish_rows(*input, self.labels) {
+                        Ok(output) => output,
+                        Err(refusal) => {
+                            self.counts.refused_wish = Some(*input);
+                            let absence = self.evaluator.absence(*input, self.labels);
+                            self.observe(&absence)?;
+                            return Err(refusal);
+                        }
+                    };
                     return self.bound_output(output);
                 }
                 let mut values = PlanTable::new();
@@ -3365,8 +3368,9 @@ impl Evaluator<'_> {
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
-            ParameterSource::Input { input } if self.goes_without(input) => {
-                Some(Datum::new(Value::Undefined, labels.public()))
+            ParameterSource::Input { input } if self.goes_without(input).is_some() => {
+                let label = self.goes_without(input).cloned();
+                label.map(|label| Datum::new(Value::Undefined, label))
             }
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             ParameterSource::Input { input }
