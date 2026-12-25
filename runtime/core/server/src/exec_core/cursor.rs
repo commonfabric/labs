@@ -103,6 +103,7 @@ impl Named {
             search: None,
             appends: Default::default(),
             evaluates: self.evaluates,
+            text_edits: true,
         })
     }
 
