@@ -5291,3 +5291,45 @@ export default"#,
         }
     }
 }
+
+/// Temporary: prints what a page of the directory shows after each step.
+#[tokio::test]
+async fn probe_directory_private_text() {
+    let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+    for field in [
+        "PerUser<Confidential<string, Mine> | undefined>",
+        "PerUser<string | undefined>",
+    ] {
+        for answer in ["", answer] {
+            let source = PRIVATE_DRAFT
+                .replace("SCOPE<Confidential<string, Mine> | undefined>", field)
+                .replace("type SCOPE", "type PerUser")
+                .replace("VALUE", "s.draft")
+                .replace("ANSWER", &format!("<i>{{s.draft}}</i>{answer}"));
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            let say = |app: &Harness, step: &str| {
+                let page = app.view(0);
+                println!(
+                    "PROBE {field} {} {step}: control {:?} text {:?} refused {}",
+                    answer.len(),
+                    page.one("cf-input").value,
+                    page.one("i").text,
+                    page.refused
+                );
+            };
+            say(&app, "first");
+            let typed = app.submit(0, edit("Milk"));
+            say(&app, "typed");
+            let result = app.settle(typed).await;
+            println!("PROBE outcome {:?}", result.outcome);
+            say(&app, "settled");
+            app.fire(1, click("Next")).await;
+            say(&app, "after another write");
+            app.reconnect(0).await;
+            say(&app, "reconnected");
+            app.reload(0).await;
+            say(&app, "reloaded");
+            app.shutdown().await;
+        }
+    }
+}
