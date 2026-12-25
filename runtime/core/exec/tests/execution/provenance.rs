@@ -399,3 +399,79 @@ fn a_tab_field_that_an_event_carries_is_stated_too() {
     page.presses_suggest();
     assert!(!stored(&mut page).0);
 }
+
+const PRIVATE_DRAFT: &str = r#"
+import {
+  type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState,
+  type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Me = readonly [{
+  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}];
+interface State {
+  cards: { text: Confidential<string, Me> }[];
+  draft: PerSession<Confidential<Default<string, "">, Me>>;
+}
+const take = handler<{ text: string }, State>(({ text }, s) => { s.draft = text; });
+const store = handler<void, State>((_, s) => {
+  const card = s.cards[0];
+  if (card) card.text = s.draft;
+});
+export const ListView = pattern((s: PatternState<State>) => {
+  const edit = take(s);
+  return {
+    [UI]: <main>
+      <button onClick={store(s)}>Store</button>
+      {s.cards.map((card) => (
+        <button onClick={() => edit({ text: card.text })}>Edit</button>
+      ))}
+    </main>,
+  };
+});
+"#;
+
+/// The page can send this draft only from its own run of the handler. It
+/// states the limits that the copied text brought into the draft.
+#[test]
+fn a_draft_has_the_limits_of_a_private_text_that_the_page_copied_into_it() {
+    let (mut first, compiled) = session_draft::draft(PRIVATE_DRAFT, |_| {});
+    for class in first.policy.bindings.values_mut() {
+        *class = 1;
+    }
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#ListView.cards"];
+    let text = lock.fields[&relation].active["text"];
+    let mut row = confirmed(1, 1);
+    row.relation = RelationId(relation);
+    row.row.occurrence = Some(1u64.to_be_bytes().to_vec());
+    row.row.fields = [(text, Stored::text(&"Milk".into()))].into();
+    row.row.field_labels.insert(text, 1);
+    first.rows.push(row);
+    let own = Label {
+        confidentiality: vec![only(&["reader"])],
+        ..Default::default()
+    };
+    let mut core = BrowserCore::default();
+    core.first_with_labels(first, vec![(1, own)]).unwrap();
+    let paint = core.tick(1.).unwrap();
+    let mounts: Vec<_> = (paint.changes.iter())
+        .filter_map(|change| match change {
+            Change::Mount { instance, .. } => Some(*instance),
+            _ => None,
+        })
+        .collect();
+    let [page, card] = mounts[..] else {
+        panic!("the page shows one card: {mounts:?}")
+    };
+    assert_eq!(core.submit(click(card), 2.).unwrap().event, None);
+    let event = core.submit(click(page), 3.).unwrap().event.unwrap();
+    let sent: Vec<_> = (event.session_values.values())
+        .map(|value| (*value.value).clone())
+        .collect();
+    assert_eq!(sent, [Value::Text("Milk".into())]);
+    let expected = Stated {
+        limits: vec![only(&["reader"])],
+        ..Default::default()
+    };
+    assert_eq!(event.provenance.fields, [expected]);
+}
