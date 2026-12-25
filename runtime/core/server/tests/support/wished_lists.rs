@@ -10,7 +10,7 @@ use commonfabric_core_protocol::argument::Argument;
 const ROOT: &str = r#"
 import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
 type Item = {title:string; note?:string};
-type State = {items:Default<Item[],[]>; one:Default<Item,{title:"One"}>};
+type State = {items:Default<Item[],[]>; name:Default<string,"One">};
 const add = handler<{title:string},State>(({title},s)=>{ s.items.push({title,note:"kept"}); });
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s),
@@ -18,8 +18,8 @@ export const Page = pattern((s:PatternState<State>)=>({
     mapped:s.items.map((x)=>({title:x.title})),
     whole:s.items.map((x)=>({title:x.title,note:x.note})),
     titles:s.items.map((x)=>x.title),
-    one:s.one,
-    made:{title:s.one.title},
+    made:{title:s.name},
+    wider:{title:s.name,note:s.name},
     [UI]:<p>Home</p>
 }));
 "#;
@@ -69,8 +69,8 @@ async fn a_wish_finds_a_list_and_a_record_by_the_names_of_their_fields() {
         ("mapped", list),
         ("whole", list),
         ("titles", texts),
-        ("one", record),
         ("made", record),
+        ("wider", record),
     ]
     .into_iter()
     .enumerate()
