@@ -7,10 +7,8 @@ shift 2
 bins=$RUNNER_TEMP/bins
 for commit in "$new" "$old"; do
   git checkout --quiet --force --detach "$commit" || exit 1
-  (cd runtime/core && cargo build --locked --bins) || exit 1
-  mkdir -p "$bins/$commit"
-  find runtime/core/target/debug -maxdepth 1 -type f -perm -u+x \
-    -exec cp {} "$bins/$commit/" \;
+  deno run -A --no-check runtime/client/scripts/native-fixture.ts \
+    "$bins/$commit" || exit 1
 done
 code=0
 try() { # PAGE SERVER FILE

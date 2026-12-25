@@ -11,7 +11,7 @@ test = '''    #[test]
         with_editor_page(&source, |shared, turn, [(owner, inbox), _], page| {
             let root = crate::http::root_view(&page.plan.plan).unwrap().0;
             let first = placed_editors(turn.id, &page, 1)[1].clone();
-            for (id, n) in [(61, 100), (62, 1000)] {
+            for (id, n) in [(60, 1), (61, 100), (62, 250), (63, 1000)] {
                 open_view(shared, turn, owner, inbox, page.instance, root, n)?;
                 let start = Instant::now();
                 let (mut messages, mut last) = (0, start.elapsed());
@@ -37,6 +37,10 @@ test = '''    #[test]
                     last = one.elapsed();
                 }
                 let opened = start.elapsed();
+                if n == 1000 {
+                    eprintln!("== {n} editors: all open after {opened:?}, the last one took {last:?}");
+                    break;
+                }
                 let start = Instant::now();
                 fill_editor(shared, turn, owner, inbox, &page, id, &format!("text {id}"))?;
                 let written = start.elapsed();

@@ -73,6 +73,12 @@ for name in "$@"; do
       run=(python3 -I "$here/rows/older_card.py" "$old" "$cf") ;;
     optional-field) what="An optional field, with $commit as the release before"
       run=(python3 -I "$here/rows/optional_field.py" "$old" "$cf") ;;
+    index-change) what="Lists whose indexes change, with $commit as the release before"
+      run=(python3 -I "$here/rows/index-change/index_change.py" "$old" "$cf") ;;
+    one-index-set) what="Two patterns with different indexes on one list"
+      run=(python3 -I "$here/rows/one-index-set/one_index_set.py" "$old" "$cf") ;;
+    one-index-set-large) what="The same with 200,000 lines"
+      run=(env FILL=400 python3 -I "$here/rows/one-index-set/one_index_set.py" "$old" "$cf") ;;
     patterns) what="All pattern tests"
       run=(patterns "$cf" "$old") ;;
     spaces) what="The time to open 1,000 spaces"
