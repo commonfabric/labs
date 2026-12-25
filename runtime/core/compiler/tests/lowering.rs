@@ -6169,15 +6169,14 @@ fn component_properties_and_events_have_registered_types() {
     let with = |added: &str| src.replace("<cf-empty-state", &format!("{added}<cf-empty-state"));
     let claim = "<cf-cfc-authorship $value={s.text} author={s.text}/>";
     accepted(&request(&with(claim)));
-    for removed in [
-        "<cf-link-preview url={s.text}/>",
-        &claim.replace("/>", " avatar={s.text}/>"),
+    for (removed, message) in [
+        ("<cf-link-preview url={s.text}/>", "use <a href> instead"),
+        (
+            claim.replace("/>", " avatar={s.text}/>").as_str(),
+            "remove avatar, which draws nothing",
+        ),
     ] {
-        let src = with(removed);
-        assert!(
-            matches!(parity(&request(&src)), CompileResponse::Rejected(_)),
-            "{removed}"
-        );
+        refused_with(&request(&with(removed)), message, removed);
     }
     for (old, bad) in [
         ("message={s.text}", "message={42}"),
