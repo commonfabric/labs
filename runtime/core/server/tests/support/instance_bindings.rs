@@ -9900,7 +9900,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         commit(&mut owner, space, next(), writer).await;
     }
     let lock = pattern(&mut owner, near, note, next()).await;
-    let roster = first.exports.active["input:entry#Page.team"];
+    let roster = lock.exports.active["input:entry#Page.team"];
     let mut leads = vec![];
     for (name, closed) in [("an open note", false), ("a closed note", true)] {
         let bound = [
