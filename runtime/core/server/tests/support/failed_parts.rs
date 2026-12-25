@@ -32,16 +32,18 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// A page that shows each part that another program adds.
+/// A page with a part that needs more than its limit until somebody writes the
+/// text. It also shows each part that another program adds.
 const OPEN_PAGE: &str = r#"
 import {handler,pattern,UI,type Default,type JSX,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
 type Kind = PatternRef<{text:string;secret:string},{[UI]:JSX.Element}>;
 type State = {text:Default<string,"empty">; kinds:Default<{kind:Kind}[],[]>};
 const write = handler<{text:string},Pick<State,"text">>(({text},s)=>{s.text=text;});
 const add = handler<{kind:Kind},Pick<State,"kinds">>(({kind},s)=>{s.kinds.push({kind});});
+const Long = pattern((s:PatternState<{text:string}>)=>({[UI]:<p>{`length ${"x".repeat(s.text==="empty" ? 20000000 : 4).length}`}</p>}));
 export const Page = pattern((s:PatternState<State>)=>({
     write:write(s), add:add(s),
-    [UI]:<main><b>{`page ${s.text}`}</b>{s.kinds.map(row=><row.kind text={s.text} secret={s.text}/>)}</main>
+    [UI]:<main><b>{`page ${s.text}`}</b><Long text={s.text}/>{s.kinds.map(row=><row.kind text={s.text} secret={s.text}/>)}</main>
 }));
 "#;
 
@@ -126,22 +128,23 @@ async fn an_older_browser_gets_an_empty_place_for_a_part_that_cannot_be_drawn() 
     let server = Server::start(dir.path(), 99).await;
     let modules = [("main.tsx", OPEN_PAGE)];
     let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
-    // The part needs more than its limit until somebody writes the text.
     let content = r#"{`length ${"x".repeat(s.text==="empty" ? 20000000 : 4).length}`}"#;
     let part = adder("{text:string;secret:string}", content);
     let saved = save_with(&mut owner, space, &part, 2, lineage(2)).await;
-    // The queue of the space draws the page of its root, and the directory draws
-    // those of the other instances.
-    for (n, name) in [(10, "root"), (20, "another instance")] {
+    // The queue of the space draws the page of its root, which cannot show the
+    // part of another program. The directory draws those of the other instances.
+    for (n, name, parts) in [(10, "root", 1), (20, "another instance", 2)] {
         let app = match name {
             "root" => root_instance(&mut owner, space, &lock, n).await,
             _ => instance(&mut owner, space, &lock, n, &[]).await,
         };
-        let bound = [("page", address(&server, app))];
-        let part = instance(&mut owner, space, &saved, n + 1, &bound).await;
-        call(&mut owner, part, "add", n + 2, text("name", "part")).await;
+        if parts == 2 {
+            let bound = [("page", address(&server, app))];
+            let part = instance(&mut owner, space, &saved, n + 1, &bound).await;
+            call(&mut owner, part, "add", n + 2, text("name", "part")).await;
+        }
         let mut tabs = vec![];
-        for (features, named) in [(vec!["base"], 0), (vec!["base", "failed-parts"], 1)] {
+        for (features, named) in [(vec!["base"], 0), (vec!["base", "failed-parts"], parts)] {
             let title = format!("{name} {features:?}");
             let (tab, first) = Tab::open_as(&server, &features, &title, app, &lock).await;
             assert_eq!(times(&first, "page empty"), 1, "{title}");
@@ -151,7 +154,8 @@ async fn an_older_browser_gets_an_empty_place_for_a_part_that_cannot_be_drawn() 
         }
         call(&mut owner, app, "write", n + 3, text("text", "written")).await;
         for (title, mut tab) in tabs {
-            tab.follow(&title, vec!["page written", "length 4"]).await;
+            let update = tab.follow(&title, vec!["page written", "length 4"]).await;
+            assert_eq!(times(&update, UNAVAILABLE), 0, "{title}");
         }
     }
     server.stop().await;
