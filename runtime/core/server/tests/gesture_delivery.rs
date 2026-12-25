@@ -464,6 +464,15 @@ import {
 } from "@commonfabric/pattern-language";
 interface State { title: WriteAuthorizedBy<Default<string, "">, typeof rename> }
 const rename = handler<{ text: string }, State>(({ text }, s) => { s.title = text; });
+DECLARED
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={() => rename(s)({ text: "Pear" })}>Pear</button>
+    <h2>{s.title}</h2>
+    CHILD
+  </main>,
+}));"#;
+    let declared_count = r#"
 interface CountState { text: string; uses: PerSession<Default<number, 0>> }
 const use = handler<void, CountState>((_, s) => { if (s.text === "Pear") s.uses += 1; });
 const Count = pattern((s: PatternState<CountState>) => ({
@@ -472,24 +481,26 @@ const Count = pattern((s: PatternState<CountState>) => ({
     <h4>{`${s.text || "nothing"} ${s.uses}`}</h4>
   </div>,
 }));
+"#;
+    let declared_eat = r#"
 const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string }> }>) => ({
   [UI]: <button onClick={() => s.rename({ text: `${s.text} core` })}>Eat</button>,
 }));
-export default pattern((s: PatternState<State>) => ({
-  [UI]: <main>
-    <button onClick={() => rename(s)({ text: "Pear" })}>Pear</button>
-    <h2>{s.title}</h2>
-    CHILD
-  </main>,
-}));"#;
+"#;
     // A page opens only if no part that the server draws shows a session field,
     // and the server draws the parts of a page that passes a verb.
     let count = [("Use", "nothing 0"), ("Pear", "Pear 0"), ("Use", "Pear 1")];
     let eat = [("Pear", "Pear"), ("Eat", "Pear core")];
-    let count = ("<Count text={s.title} />", "h4", &count[..]);
-    let eat = ("<Eat text={s.title} rename={rename(s)} />", "h2", &eat[..]);
-    for (child, place, steps) in [count, eat] {
-        let page = compile(&source.replace("CHILD", child));
+    let count = (declared_count, "<Count text={s.title} />", "h4", &count[..]);
+    let eat = (
+        declared_eat,
+        "<Eat text={s.title} rename={rename(s)} />",
+        "h2",
+        &eat[..],
+    );
+    for (declared, child, place, steps) in [count, eat] {
+        let page = source.replace("DECLARED", declared).replace("CHILD", child);
+        let page = compile(&page);
         let mut app = Harness::install(page, &[1]).await;
         for &(press, shown) in steps {
             app.fire(0, click(press)).await;
