@@ -20,14 +20,19 @@ fn only_bob() -> Label {
     }
 }
 
+/// The pattern's rule that sends events.
+fn sending_rule(tasks: &Tasks) -> RuleId {
+    let mut rules = tasks.plan.rules.iter();
+    let sends = |rule: &RuleDef| !matches!(rule.trigger, RuleTrigger::Demand { .. });
+    *rules.find(|(_, rule)| sends(rule)).unwrap().0
+}
+
 /// Evaluates the pattern's rule that sends events, as `alice`.
 pub(super) fn send(tasks: &mut Tasks) -> Result<Sent, Failure> {
     let verified = verify_plan(&tasks.plan).unwrap();
     let alice = session(&tasks.labels, "alice", 1);
     let identity = SpaceIdentity::new(&[8; 32]);
-    let mut rules = tasks.plan.rules.iter();
-    let sends = |rule: &RuleDef| !matches!(rule.trigger, RuleTrigger::Demand { .. });
-    let rule = *rules.find(|(_, rule)| sends(rule)).unwrap().0;
+    let rule = sending_rule(tasks);
     let world = &mut tasks.world;
     trigger(&verified, world, &alice, &identity, rule, &mut tasks.labels)
 }
@@ -88,6 +93,85 @@ fn a_private_row_leaves_the_events_of_the_other_rows_public() {
             let (shown, _) = public_events(&mut tasks, &sent);
             let texts: Vec<_> = shown.iter().map(|(_, text)| &text[..]).collect();
             assert_eq!(texts.join(" "), rows, "{list} {secret}");
+        }
+    }
+}
+
+/// Gives `s.prompt` the text "b" with `label` in every query that takes it.
+fn set_prompt(tasks: &mut Tasks, label: Label) {
+    let label = tasks.labels.intern(label).unwrap();
+    for (&query, definition) in &tasks.plan.queries {
+        for parameter in &definition.parameters {
+            let prompt = Datum::new(Value::Text("b".into()), label.clone());
+            let parameters = &mut tasks.world.query_parameters;
+            parameters.insert((query, parameter.id), prompt);
+        }
+    }
+}
+
+/// Whether an event is sent depends on its key, so the event is as private as
+/// each value in the key, also where the event itself says nothing.
+#[test]
+fn an_event_has_the_labels_of_the_values_in_its_key() {
+    for (key, hidden) in [
+        ("t.text", 1),
+        ("{ rank: t.rank, text: t.text }", 1),
+        // These keys do not read the private text beside them.
+        ("{ rank: t.rank }", 0),
+        ("{ task: t }", 0),
+        // Every row uses the prompt, which is private.
+        ("{ text: s.prompt, task: t }", 4),
+    ] {
+        let list = format!(
+            r#"{{ send, list: s.tasks.map((t) => once(send, {{ note: "x" }}, {key}).pending) }}"#
+        );
+        let mut tasks = with_secret(&list, "a");
+        set_prompt(&mut tasks, private());
+        let sent = send(&mut tasks).unwrap();
+        assert!(sent.failed.is_empty(), "{key}");
+        let (shown, private) = public_events(&mut tasks, &sent);
+        assert_eq!((shown.len(), private), (4 - hidden, hidden), "{key}");
+    }
+}
+
+/// A page can pass the answer to one of its parts, which gets it without the
+/// label of the row around it. So the answer itself has the labels of the key,
+/// also where it comes from a public event with an equal key.
+#[test]
+fn the_answer_of_once_has_the_labels_of_the_values_in_its_key() {
+    for (key, prompt, expected) in [
+        ("s.prompt", private(), private()),
+        ("{ text: s.prompt }", private(), private()),
+        ("{ text: s.prompt }", PUBLIC, PUBLIC),
+    ] {
+        let list = format!(r#"{{ send, sent: once(send, {{ note: "x" }}, {key}).pending }}"#);
+        let mut tasks = Tasks::new(&list);
+        set_prompt(&mut tasks, PUBLIC);
+        let sent = send(&mut tasks).unwrap();
+        let [event] = sent.events.as_slice() else {
+            panic!("expected one event: {key}")
+        };
+        let marker = RowKey {
+            relation: RelationId(sending_rule(&tasks).0),
+            id: event.marker,
+        };
+        set_prompt(&mut tasks, prompt);
+        let expected = tasks.labels.intern(expected).unwrap();
+        for pending in [true, false] {
+            if !pending {
+                let public = tasks.labels.public();
+                let reply = Datum::new(Value::Bool(false), public.clone());
+                let reply = Value::Record([(1, reply)].into());
+                let row = Row {
+                    existence: public.clone(),
+                    fields: [(ExecutablePlan::REPLY, Datum::new(reply, public))].into(),
+                };
+                tasks.world.partitions.insert(marker.clone(), vec![1]);
+                tasks.world.rows.insert(marker.clone(), row);
+            }
+            let answer = tasks.first_value();
+            assert_eq!(*answer.value, Value::Bool(pending), "{key}");
+            assert_eq!(answer.label, expected, "{key} {pending}");
         }
     }
 }
@@ -397,10 +481,7 @@ fn rows_can_share_a_single_value() {
     let query = tasks.plan.rules.values().next().unwrap().query;
     let parameter = tasks.plan.queries[&query].parameters[0].id;
     for (label, rows, hidden) in [(PUBLIC, vec![(3, "b c".into())], 1), (private(), vec![], 2)] {
-        let label = tasks.labels.intern(label).unwrap();
-        let prompt = Datum::new(Value::Text("b".into()), label);
-        let parameters = &mut tasks.world.query_parameters;
-        parameters.insert((query, parameter), prompt);
+        set_prompt(&mut tasks, label);
         let sent = send(&mut tasks).unwrap();
         assert_eq!(public_events(&mut tasks, &sent), (rows, hidden));
     }

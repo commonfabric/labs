@@ -45,6 +45,8 @@ interface Manager extends Starts {
   editor?: EditorSlot;
   linked: Members<LiveRoom>;
   root: string;
+
+  /** Number of the room's `firstTitle` input, which takes the typed name. */
   titleInput: number;
   directInput: number;
   offers: Wish<

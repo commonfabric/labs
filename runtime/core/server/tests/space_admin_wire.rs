@@ -227,6 +227,33 @@ fn result(f: &FrameMessage) -> &Value {
     v
 }
 
+/// Reads at most `count` rows of a view after the row `after`.
+async fn page(
+    s: &mut Socket,
+    target: Space,
+    view: u32,
+    after: Option<[u8; 32]>,
+    count: u32,
+) -> Result<FirstMessage, Refusal> {
+    let ClientMessage::Subscribe(mut m) =
+        ClientMessage::decode(&subscription(target.0, target.1, view)).unwrap()
+    else {
+        panic!()
+    };
+    let cursor = after.map(Vec::from).unwrap_or_default();
+    m.window = ViewWindow { cursor, count };
+    let options = ReadOptions {
+        once: true,
+        ..Default::default()
+    };
+    let bytes = m.encode_scoped(&options, None).unwrap();
+    match ServerMessage::decode(&exchange(s, bytes).await).unwrap() {
+        ServerMessage::First(first) => Ok(first),
+        ServerMessage::Refusal(refused) => Err(refused.reason),
+        other => panic!("{other:?}"),
+    }
+}
+
 async fn read(
     s: &mut Socket,
     target: Space,
@@ -735,6 +762,87 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     server.stop().await;
 }
 
+/// READ-21. A page begins after the last row of the page before it. If that row
+/// was removed since, the server refuses the page, and does not answer that the
+/// list has ended. The reader goes on after an earlier row.
+#[tokio::test]
+async fn a_page_after_a_removed_row_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    for n in 2..6 {
+        let grant = SpaceVerb::Grant(person(n), Role::Reader);
+        commit(&mut owner, target, 40 + n, grant).await;
+    }
+    // Reads one member at a time, and notes who it is.
+    let who = |rows: &[u8]| {
+        let mut people = 1..6;
+        people.find(|&n| contains_value(rows, Value::Bytes(id(n).to_vec())))
+    };
+    let mut listed: Vec<([u8; 32], u8)> = vec![];
+    loop {
+        let after = listed.last().map(|(row, _)| *row);
+        let first = page(&mut owner, target, 3, after, 1).await.unwrap();
+        listed.push((ids(&first.rows)[0], who(&first.rows).unwrap()));
+        if first.dictionaries.identifiers.last() == Some(&0) {
+            break;
+        }
+    }
+    assert_eq!(listed.len(), 5);
+
+    // A member other than the owner leaves after the page with their row.
+    let at = (1..4).find(|&at| listed[at].1 != 1).unwrap();
+    let revoke = SpaceVerb::Revoke(person(listed[at].1));
+    commit(&mut owner, target, 50, revoke).await;
+    let refused = page(&mut owner, target, 3, Some(listed[at].0), 9).await;
+    assert_eq!(refused.unwrap_err(), Refusal::NotFound);
+    let rest = page(&mut owner, target, 3, Some(listed[at - 1].0), 9).await;
+    let mut expected: Vec<_> = listed[at + 1..].iter().map(|(row, _)| *row).collect();
+    expected.sort();
+    assert_eq!(ids(&rest.unwrap().rows), expected);
+    server.stop().await;
+}
+
+/// READ-21. A change of a role moves nobody in the list, so a reader who goes
+/// through its pages meanwhile meets each member once.
+#[tokio::test]
+async fn a_member_keeps_their_place_when_their_role_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    for n in 2..8 {
+        let grant = SpaceVerb::Grant(person(n), Role::Reader);
+        commit(&mut owner, target, 40 + n, grant).await;
+    }
+    let who = |rows: &[u8]| {
+        let mut people = 1..8;
+        people.find(|&n| contains_value(rows, Value::Bytes(id(n).to_vec())))
+    };
+    let mut listed: Vec<([u8; 32], u8)> = vec![];
+    let everybody = loop {
+        let after = listed.last().map(|(row, _)| *row);
+        let first = page(&mut owner, target, 3, after, 1).await.unwrap();
+        listed.push((ids(&first.rows)[0], who(&first.rows).unwrap()));
+        if first.dictionaries.identifiers.last() == Some(&0) {
+            break listed.iter().map(|(_, n)| *n).collect::<Vec<_>>();
+        }
+        // The roles of the member just read and of one further on change.
+        if listed.len() == 3 {
+            let next = listed[2].1;
+            let unread = (2..8).filter(|n| listed.iter().all(|(_, read)| read != n));
+            for n in unread.take(1).chain([next]).filter(|&n| n != 1) {
+                let grant = SpaceVerb::Grant(person(n), Role::Writer);
+                commit(&mut owner, target, 60 + n, grant).await;
+            }
+        }
+    };
+    let mut expected: Vec<_> = (1..8).map(|n| (id(n), n)).collect();
+    expected.sort();
+    let expected: Vec<_> = expected.into_iter().map(|(_, n)| n).collect();
+    assert_eq!(everybody, expected);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn administration_branch_and_reviewed_recovery() {
     let dir = tempfile::tempdir().unwrap();
@@ -982,13 +1090,12 @@ async fn authority_is_rechecked_for_every_directory_request() {
             .scoped(1, vec![], Some(scope.encode().unwrap()))
             .await;
         assert!(matches!(control, Control::Welcome { .. }));
-        subscribe(&mut s, target, 1).await;
         if scope.reads.is_some() {
-            assert!(matches!(
-                read(&mut s, target, 3, vec![], None).await,
-                ServerMessage::Refusal(_)
-            ));
+            for view in 1..=3 {
+                assert_hidden(&mut s, target, view).await;
+            }
         } else {
+            subscribe(&mut s, target, 1).await;
             subscribe(&mut s, target, 3).await;
         }
         assert!(matches!(
@@ -1114,7 +1221,7 @@ export const List = pattern((s:PatternState<State>)=>({
     );
     assert!(
         matches!(&invoke(&mut writer, call(8,"manage")).await.outcomes[0].kind,
-        Outcome::Refused{reason} if reason.class() == ReasonClass::Policy)
+        Outcome::Refused{reason} if reason.class() == ReasonClass::Role(Role::Owner))
     );
     assert!(matches!(
         invoke(&mut owner, call(9, "manage")).await.outcomes[0].kind,
@@ -1124,6 +1231,24 @@ export const List = pattern((s:PatternState<State>)=>({
         role: Ceiling::Reader,
         reads: Some(vec![]),
         ..Scope::ALL
+    };
+    let (mut limited, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    // The space has no `everyone` entry, so a public bound is sent none of it.
+    assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
+    assert_hidden(&mut limited, app, export("count").id).await;
+    // It does not learn either that the act needs another role.
+    assert!(matches!(
+        &invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        Outcome::Refused { reason } | Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::NotFound
+    ));
+    // A bound that names the owner is sent the interface, under its own role.
+    let scope = Scope {
+        reads: Some(vec![key(1).did().clone()]),
+        ..scope
     };
     let (mut limited, control) = server
         .scoped(1, vec![], Some(scope.encode().unwrap()))
@@ -1142,7 +1267,7 @@ export const List = pattern((s:PatternState<State>)=>({
         ServerMessage::First(_)
     ));
     assert!(matches!(
-        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        invoke(&mut limited, call(10, "edit")).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
     let refused = invoke(&mut sender, call(4, "edit")).await;
@@ -1155,10 +1280,12 @@ export const List = pattern((s:PatternState<State>)=>({
         matches!(accepted.outcomes[0].kind, Outcome::Committed { .. }),
         "{accepted:?}"
     );
-    assert!(matches!(
-        read(&mut owner, app, export("count").id, vec![], None).await,
-        ServerMessage::First(_)
-    ));
+    // Only `manage` by the owner and `add` by the sender took effect. The
+    // outcome of an edit under the public bound does not say so itself.
+    assert_value(
+        &rows(&mut owner, app, export("count").id, None).await,
+        Value::Number(2f64.to_bits()),
+    );
     server.stop().await;
 }
 
@@ -2293,15 +2420,17 @@ export const Home = pattern((s: PatternState<State>) => ({
     let source = r#"
 import {handler, isUnavailable, pattern, UI, type Default, type PatternState, type PerSpace,
     type Wish} from '@commonfabric/pattern-language';
-type State = {count: PerSpace<Default<number,0>>; profile?: Wish<{name: string},"home","profile">};
-const add = handler<void,State>((_, s) => { s.count = s.count + 1; });
+type State = {count: PerSpace<Default<number,0>>; people: PerSpace<Default<{name: string}[],[]>>;
+    profile?: Wish<{name: string},"home","profile">};
+const add = handler<void,State>((_, s) => { s.count = s.count + 1; s.people.push({name: "Ada"}); });
 const greet = handler<void,State>((_, s) => {
     if (s.profile !== undefined) s.count = s.count + s.profile.name.length;
 });
 export const Page = pattern((s: PatternState<State>) => ({
     add: add(s), greet: greet(s), count: s.count,
     offer: isUnavailable(s.profile) ? "Not readable" : s.profile === undefined ? "Make one" : s.profile.name,
-    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b></main>
+    [UI]: <main><p>Rehearsal {s.count}</p><b>{s.profile?.name}</b>
+        <ul>{s.people.filter((p) => p.name !== s.profile?.name).map((p) => <li>{p.name}</li>)}</ul></main>
 }));
 "#;
     let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", source)]).await;
@@ -2333,6 +2462,22 @@ export const Page = pattern((s: PatternState<State>) => ({
     assert_wish_refused(&refused, "profile");
     let count = rows(&mut owner, app, view("count"), None).await;
     assert_value(&count, Value::Number(1.0_f64.to_bits()));
+    // The list of the person whose home does not fit has a reason, which only a
+    // page that can show it receives.
+    for (person, understands, shown) in [
+        (1, vec!["base", "list-reason"], true),
+        (1, vec!["base"], false),
+        (2, vec!["base"], true),
+    ] {
+        let url = format!("ws://{}/ws", server.addr);
+        let features = understands.iter().map(|name| name.to_string()).collect();
+        let browser = socket::browser();
+        let (mut page, _) = socket::open_with_features(url, person, browser, None, features).await;
+        let request = subscription(app.0, app.1, view("[UI]"));
+        let reply = instance_bindings::open_view(&mut page, request).await;
+        let first = matches!(reply, ServerMessage::First(_));
+        assert_eq!(first, shown, "{person} {understands:?} {reply:?}");
+    }
     server.stop().await;
 }
 
@@ -2570,6 +2715,132 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
         Value::text(&"Guest".into()),
     );
     drop(reader);
+    server.stop().await;
+}
+
+/// The server leaves out an open page that a commit cannot change. This page has
+/// no parts, and no row of it changes with the members of the space.
+#[tokio::test]
+async fn a_page_without_parts_follows_the_roles_of_its_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {members,myRole,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"}<b>{members().length}</b>
+        <i>{s.notes.length===0?"No notes":"Notes"}</i>
+        <p>{members().filter(m=>m.role==="reader").length}</p></div>
+}));
+"#;
+    let modules = [("main.tsx", source)];
+    let made = instantiate_bound_root(&server, "main.tsx", &modules, |_| Default::default());
+    let (frame, lock, target) = made.await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut ana, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    let word = |text: &str| Value::text(&text.into());
+    let count = |members: f64| Value::Number(members.to_bits());
+    for value in [word("Writer"), count(2.0), count(0.0)] {
+        assert_value(&first.rows, value);
+    }
+    // The role of the viewer changes, and then that of somebody else. A frame
+    // has only the values that differ.
+    for (nonce, change, values) in [
+        (
+            11,
+            SpaceVerb::Grant(person(2), Role::Reader),
+            [word("Other"), count(1.0)],
+        ),
+        (
+            12,
+            SpaceVerb::Grant(person(2), Role::Writer),
+            [word("Writer"), count(0.0)],
+        ),
+        (
+            13,
+            SpaceVerb::Grant(person(3), Role::Reader),
+            [count(3.0), count(1.0)],
+        ),
+        (
+            14,
+            SpaceVerb::Grant(person(3), Role::Writer),
+            [count(0.0), count(0.0)],
+        ),
+        (15, SpaceVerb::Revoke(person(3)), [count(2.0), count(2.0)]),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut ana).await).unwrap();
+        assert!(ended.is_empty(), "{nonce}");
+        let [delta] = &frame.deltas[..] else {
+            panic!("{nonce} {frame:?}")
+        };
+        for value in values {
+            assert_value(&delta.delta, value);
+        }
+    }
+    commit(&mut owner, target, 16, SpaceVerb::Revoke(person(2))).await;
+    let ended = receive(&mut ana).await;
+    assert!(FrameMessage::decode_batch(&ended).is_err(), "{ended:?}");
+    server.stop().await;
+}
+
+/// The browser makes the list of members itself. It gets the members again when
+/// one of them has another role, also if nothing else on the page changes.
+/// This is about the members that arrive.
+/// `a_page_without_parts_follows_the_roles_of_its_space` covers whether a changed
+/// role alone makes the server compute a page.
+#[tokio::test]
+async fn a_page_gets_the_members_again_when_a_role_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {members,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{members().map(m=><p>{m.role==="reader"?"Guest":"Member"}</p>)}</div>
+}));
+"#;
+    let modules = [("main.tsx", source)];
+    let made = instantiate_bound_root(&server, "main.tsx", &modules, |_| Default::default());
+    let (frame, lock, target) = made.await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    commit(
+        &mut owner,
+        target,
+        11,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut ana, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    // A member's entry has the role, a flag, and the person.
+    let has = |bytes: &[u8], role: Role| {
+        let mut entry = vec![role as u8, 1];
+        let Subject::Principal(ben) = person(3) else {
+            unreachable!()
+        };
+        entry.extend(ben.0);
+        bytes.windows(entry.len()).any(|part| part == entry)
+    };
+    assert!(has(&first.dictionaries.identifiers, Role::Reader));
+    for (nonce, role, before) in [
+        (12, Role::Writer, Role::Reader),
+        (13, Role::Reader, Role::Writer),
+    ] {
+        commit(&mut owner, target, nonce, SpaceVerb::Grant(person(3), role)).await;
+        let (frame, _) = FrameMessage::decode_batch(&receive(&mut ana).await).unwrap();
+        let members = &frame.dictionaries.identifiers;
+        assert!(has(members, role) && !has(members, before), "{role:?}");
+    }
     server.stop().await;
 }
 
@@ -3267,6 +3538,32 @@ fn assert_value(rows: &[u8], value: Value) {
     assert!(contains_value(rows, value), "{rows:?}");
 }
 
+/// The next server opens the space after such a refusal and answers the same.
+#[tokio::test]
+async fn a_writer_who_grants_a_role_is_told_that_it_needs_an_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let verb = SpaceVerb::Grant(person(3), Role::Reader);
+    let mut grant = None;
+    for _ in 0..2 {
+        let server = Server::start(dir.path(), 99).await;
+        if grant.is_none() {
+            let (mut owner, target) = setup(&server).await;
+            let role = SpaceVerb::Grant(person(2), Role::Writer);
+            commit(&mut owner, target, 3, role).await;
+            grant = Some(event(target, 4, verb.id(), verb.arguments(), None));
+        }
+        let mut writer = server.connect(2).await;
+        let denied = invoke(&mut writer, grant.clone().unwrap()).await;
+        assert!(
+            matches!(&denied.replies[0].kind, Outcome::Rejected { reason }
+                if reason.class() == ReasonClass::Role(Role::Owner)),
+            "{denied:?}"
+        );
+        drop(writer);
+        server.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let dir = tempfile::tempdir().unwrap();
@@ -3882,7 +4179,7 @@ export const List = pattern((s: PatternState<State>) => ({
     assert_eq!(
         receipt.disposition,
         Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::Policy)
+            reason: call::Reason::new(ReasonClass::Unsupported(Unsupported::Branch))
         }
     );
     assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
@@ -4262,7 +4559,7 @@ fn assert_merge(value: &Value, reasons: &[Option<ReasonClass>]) {
         assert_eq!(fields[&2], Value::text(&status.into()), "{value:?}");
         assert_eq!(
             fields.get(&3).cloned(),
-            reason.map(|r| Value::Enum(r as u32))
+            reason.map(|r| Value::Enum(r.code().into()))
         );
     }
 }
@@ -5935,6 +6232,15 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
         SpaceVerb::Grant(Subject::Everyone, Role::Reader),
     )
     .await;
+    // The view is data of its own space too, which has no `everyone` entry.
+    assert_hidden(&mut limited, book.app, titles).await;
+    commit(
+        &mut owner,
+        book.target,
+        9,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
     assert_value(
         &rows(&mut limited, book.app, titles, None).await,
         Value::text(&"Note".into()),
@@ -5943,6 +6249,26 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
         result(&invoke(&mut owner, book.call("copy", 8, book.external())).await),
         &Value::Unit
     );
+    // A session that may only send has the same answer for each verb that it may
+    // not send, also if there is no such verb (DATA-61).
+    let scope = Scope {
+        role: Ceiling::Sender,
+        ..Scope::ALL
+    };
+    let (mut sender, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    let exported = book.call("copy", 9, book.external());
+    let mut missing = book.call("copy", 10, book.external());
+    missing.handler ^= 1 << 20;
+    for event in [exported, missing] {
+        let denied = invoke(&mut sender, event).await;
+        assert!(
+            matches!(&denied.replies[0].kind, Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound),
+            "{denied:?}"
+        );
+    }
     server.stop().await;
 }
 
@@ -6225,10 +6551,15 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         senders.push((socket, m));
     }
     let (mut warm, m) = senders.pop().unwrap();
-    assert_eq!(
-        result(&invoke(&mut warm, m).await),
-        &Value::Number(1f64.to_bits())
-    );
+    // The server writes the line of an event into its work log when the event's
+    // turn ends, which can be after the answer. The space handles its events one
+    // turn after the other, so the answer to a repeat follows that line.
+    for _ in 0..2 {
+        assert_eq!(
+            result(&invoke(&mut warm, m.clone()).await),
+            &Value::Number(1f64.to_bits())
+        );
+    }
     let path = dir.path().join("work.jsonl");
     fs::write(&path, "").unwrap();
     let retry = senders[0].1.clone();
@@ -6254,7 +6585,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     .await;
     let mut values = replies.into_iter().flatten().collect::<Vec<_>>();
     assert_eq!(values.len(), usize::from(N) - usize::from(disconnect));
-    let work = fs::read_to_string(path).unwrap();
     if disconnect {
         // Replay covers both disconnects before admission and lost replies.
         // In either case every increment must appear exactly once.
@@ -6267,6 +6597,12 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     let expected = values[0];
     values.sort();
     assert_eq!(values, (2..=N + 1).collect::<Vec<_>>());
+    assert_eq!(
+        result(&invoke(&mut warm, retry).await),
+        &Value::Number(f64::from(expected).to_bits())
+    );
+    // The answer to the repeat follows the lines of all the calls before it.
+    let work = fs::read_to_string(path).unwrap();
     let syncs = work
         .lines()
         .map(|l| {
@@ -6277,21 +6613,25 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         .sum::<u64>();
     eprintln!("{N} concurrent calls used {syncs} writer syncs");
     assert!(syncs > 0 && syncs < u64::from(N), "{work}");
-    assert_eq!(
-        result(&invoke(&mut warm, retry).await),
-        &Value::Number(f64::from(expected).to_bits())
-    );
 }
 
+#[path = "support/configured_references.rs"]
+mod configured_references;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 
+#[path = "support/absent_instances.rs"]
+mod absent_instances;
+#[path = "support/editor_page_instances.rs"]
+mod editor_page_instances;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/page_limits.rs"]
+mod page_limits;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
@@ -6304,6 +6644,8 @@ mod prediction_rows;
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
+#[path = "support/removed_patterns.rs"]
+mod removed_patterns;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
