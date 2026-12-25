@@ -731,6 +731,8 @@ pub(super) fn protects_alike(
         })
     };
     own.scope == lent.scope
+        && own.kind == lent.kind
+        && own.owner_column == lent.owner_column
         && own.allow_skip == lent.allow_skip
         && scopes(plan) == scopes(lender)
         && list_policies(own)
@@ -755,12 +757,14 @@ fn list_policies(list: &RelationDef) -> [Option<PolicyId>; 6] {
     ]
 }
 
-/// Whether a policy names an input or another policy of its plan. Another plan
+/// Whether a policy names a part of its plan by a number. Another plan
 /// can use the same number for something else.
 fn names_plan(policy: &PolicyDef) -> bool {
     fn parameter(of: &AtomParameter) -> bool {
         match of {
-            AtomParameter::Input { .. } | AtomParameter::Policy { .. } => true,
+            AtomParameter::Input { .. }
+            | AtomParameter::Parameter { .. }
+            | AtomParameter::Policy { .. } => true,
             AtomParameter::Tuple { values } => values.iter().any(parameter),
             _ => false,
         }

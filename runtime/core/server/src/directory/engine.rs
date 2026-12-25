@@ -17,8 +17,8 @@ use crate::{
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{
-    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
-    UnavailableReason, VerbId,
+    EventTarget, ExecutablePlan, HandlerDef, HandlerId, InputDef, PlanHash, RefKind, RulePrincipal,
+    TypeDef, UnavailableReason, VerbId,
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -1088,8 +1088,20 @@ pub(super) fn invocation(
     .then_some(Invocation::Action)
 }
 
-/// Whether another instance lends a list to this one.
+/// Whether another instance lends a list to this one. It reads the store only
+/// for a plan that takes a list.
 fn borrows(live: &Live, instance: [u8; 32], plan: &ExecutablePlan) -> bool {
+    let takes_list = |input: &InputDef| {
+        matches!(
+            plan.types[input.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Collection { .. }
+            }
+        )
+    };
+    if !plan.inputs.values().any(takes_list) {
+        return false;
+    }
     let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
     let bindings = live.reader.borrow_mut().read(|s| s.bindings(id));
     bindings.is_ok_and(|bindings| !super::application::inputs::lent(plan, &bindings).is_empty())

@@ -170,7 +170,8 @@ impl Live {
     }
 
     /// Scans the state of the instance that an event creates, and of those whose
-    /// lists it changes for a borrower. The event of a `once` in a new instance
+    /// lists it changes for a borrower. The caller has scanned the instance of
+    /// `source`, which can lend a list too. The event of a `once` in a new instance
     /// follows the commit that first gives it a value, and that can be the
     /// creating commit (LANG-136).
     pub(super) fn stage_other_issues(
@@ -181,7 +182,8 @@ impl Live {
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
         let mut staged = false;
-        for (instance, plan) in effects.others() {
+        let scanned = source.target().instance;
+        for (instance, plan) in effects.others().filter(|(id, _)| *id != scanned) {
             staged |= self.stage_issue_scan(source, person, instance, plan, overlay)?;
         }
         Ok(staged)

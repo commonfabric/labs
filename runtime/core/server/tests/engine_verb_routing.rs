@@ -2302,7 +2302,7 @@ export const Note = pattern((s: PatternState<Shared>) => ({
   strike: strike(s),
   total: s.entries.length,
   texts: s.entries.map(entry => entry.text),
-  [UI]: <p>{s.title}</p>
+  [UI]: <p>{s.title}<button onClick={append(s)}>Append</button></p>
 }));"#,
         r#"  const piece: InstanceRef<Shown> = Note({ title: "New", entries: s.shared });
   s.topics.push({ name: "shares", piece });
@@ -2352,6 +2352,7 @@ export const Topics = pattern((s: PatternState<Board>) => {
 
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let list = lock.views.active["entry#Note.texts"];
+    let drawn = lock.views.active["entry#Note.[UI]"];
     let space = installed::id(7).to_vec();
     let mut owners = std::collections::BTreeMap::from([("creator", topics[0].owner)]);
     for (call, (kind, shown, hidden)) in (5..).zip([
@@ -2383,6 +2384,16 @@ export const Topics = pattern((s: PatternState<Board>) => {
                 "{kind} {verb}: {outcome:?}"
             );
         }
+        // The page of the new instance has a button for the same handler.
+        let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
+        let (mut page, _) =
+            socket::subscription(page, space.clone(), instance.to_vec(), false, drawn).await;
+        let event = click(&page, child, &lock, "append", call + 20);
+        let outcome = settle(&mut page, &event).await;
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{kind} button: {outcome:?}"
+        );
         let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), 1).await;
         let (_page, first) =
             socket::subscription(page, space.clone(), instance.to_vec(), false, list).await;
@@ -2399,6 +2410,8 @@ export const Topics = pattern((s: PatternState<Board>) => {
     let mut expected = [
         ("creator", "entry 1"),
         ("creator", "child"),
+        ("creator", "child"),
+        ("keeps", "child"),
         ("keeps", "child"),
     ]
     .map(|(owner, text)| (owners[owner], Value::Text(text.into())));
@@ -2406,7 +2419,7 @@ export const Topics = pattern((s: PatternState<Board>) => {
     rows.sort_by_key(key);
     expected.sort_by_key(key);
     assert_eq!(rows, expected);
-    assert_eq!(stored(dir.path(), &lock, "seen"), [number(3)]);
+    assert_eq!(stored(dir.path(), &lock, "seen"), [number(4)]);
 }
 
 // LANG-59. A person can create an instance on a page of someone else, and is
@@ -2458,8 +2471,8 @@ export const Topics = pattern((s: PatternState<Board>) => ({
     let linked = Some(ReasonClass::Unsupported(Unsupported::Linked));
     let policy = Some(ReasonClass::Policy);
     for (entries, others, stranger) in [
-        ("Entry[]", committed.clone(), committed.clone()),
-        ("Owned<Entry[]>", linked.clone(), policy),
+        ("Entry[]", committed, committed),
+        ("Owned<Entry[]>", linked, policy),
     ] {
         let source = SOURCE.replace("ENTRIES", entries);
         let (dir, hash, lock) = seed_pattern(&source);
@@ -2468,7 +2481,8 @@ export const Topics = pattern((s: PatternState<Board>) => ({
         let view = lock.views.active["entry#Topics.[UI]"];
         for (person, handler) in [(1, "one"), (2, "two")] {
             let (mut page, _) = socket::connect_view(addr, 7, hash, person, false, view).await;
-            let outcome = settle(&mut page, &click(&page, hash, &lock, handler, person)).await;
+            let event = click(&page, hash, &lock, handler, person);
+            let outcome = settle(&mut page, &event).await;
             assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         }
         stop.send(()).unwrap();
@@ -2492,22 +2506,16 @@ export const Topics = pattern((s: PatternState<Board>) => ({
         let compiled = compile_board(&source);
         // Each group of calls has a server of its own, so that the test can
         // read the store in between.
-        for (group, calls) in [
-            vec![
-                (1, "Note", note("one"), "append", committed.clone()),
-                (2, "Note", note("one"), "append", stranger),
-                (2, "Note", note("two"), "append", others),
-                (1, "Note", note("one"), "pass", committed.clone()),
-            ],
-            vec![],
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for group in 0..2 {
             let calls = if group == 0 {
-                calls
+                vec![
+                    (1, "Note", note("one"), "append", committed),
+                    (2, "Note", note("one"), "append", stranger),
+                    (2, "Note", note("two"), "append", others),
+                    (1, "Note", note("one"), "pass", committed),
+                ]
             } else {
-                vec![(1, "Leaf", created("leaf")[0].1, "write", linked.clone())]
+                vec![(1, "Leaf", created("leaf")[0].1, "write", linked)]
             };
             let (addr, stop, task) = installed::serve(dir.path()).await;
             for (at, (person, entry, instance, verb, refusal)) in calls.into_iter().enumerate() {
@@ -2523,7 +2531,7 @@ export const Topics = pattern((s: PatternState<Board>) => ({
                 let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), person).await;
                 let (mut page, _) =
                     socket::subscription(page, space, instance.to_vec(), false, list).await;
-                let id = 10 * (group as u8 + 1) + at as u8;
+                let id = 10 * (group + 1) + at as u8;
                 let mut event =
                     socket::browser_event(&page, 7, PlanHash(plan.plan_hash), &[id; 32]);
                 event.handler = HandlerId(verb);
@@ -2542,6 +2550,56 @@ export const Topics = pattern((s: PatternState<Board>) => ({
             task.await.unwrap().unwrap();
         }
     }
+}
+
+// LANG-59. An event of `once` in the new instance starts no rules in the
+// instance that lends the list, so it does not change the list.
+#[tokio::test]
+async fn an_event_of_once_does_not_change_a_lent_collection() {
+    const SOURCE: &str = r#"
+import {
+  type Default, handler, type InstanceRef, once, pattern, type PatternState, UI,
+} from "@commonfabric/pattern-language";
+interface Shown { total: number }
+interface Entry { text: string }
+type Lent = { runs: Default<number, 0>; entries: Entry[] };
+const count = handler<{ by: number }, Pick<Lent, "runs">>(({ by }, s) => { s.runs = s.runs + by; });
+const write = handler<{ text: string }, Pick<Lent, "entries">>(({ text }, s) => {
+  s.entries.push({ text });
+});
+export const Note = pattern((s: PatternState<Lent>) => {
+  const counts = count(s);
+  const writes = write(s);
+  const counted = once(counts, { by: 1 });
+  const written = once(writes, { text: "rule" });
+  return {
+    counts, writes, counted: counted.pending, error: written.error, total: s.entries.length,
+    [UI]: <p>{s.entries.length}</p>,
+  };
+});
+type Board = { shared: Entry[]; pieces: Default<{ piece: InstanceRef<Shown> }[], []> };
+const make = handler<void, Board>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ entries: s.shared });
+  s.pieces.push({ piece });
+});
+export const Topics = pattern((s: PatternState<Board>) => ({
+  count: s.shared.length, made: s.pieces.length,
+  [UI]: <div><button onClick={make(s)}>Make</button></div>,
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(SOURCE);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    save(addr, &lock, 1, SOURCE).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut page, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let event = click(&page, hash, &lock, "make", 1);
+    let outcome = settle(&mut page, &event).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    drop(page);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    assert_eq!(stored(dir.path(), &lock, "runs"), [number(1)]);
+    assert_eq!(stored(dir.path(), &lock, "text"), []);
 }
 
 #[tokio::test]

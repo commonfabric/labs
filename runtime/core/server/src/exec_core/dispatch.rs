@@ -276,8 +276,8 @@ impl Edits {
             let before = overlay.get(k, &id)?;
             let state = &host.installations[&instance];
             let owner = if let Some(directory) = &state.selection.directory {
-                // The directory writer runs the handlers of an instance that
-                // borrows a list.
+                // The directory writer runs the events of an instance that
+                // borrows a list. This one belongs to a caller of it.
                 if directory.borrowed.contains_key(&r) {
                     return Err("Borrowed collection is read-only".into());
                 }

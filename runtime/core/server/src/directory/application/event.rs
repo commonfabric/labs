@@ -2403,7 +2403,9 @@ impl Execution<'_> {
         (borrower, installed): ([u8; 32], &InstancePlan),
         relation: RelationId,
     ) -> Result<Lender, ReasonClass> {
-        let core = self.core.ok_or(ReasonClass::Unavailable)?;
+        const LINKED: ReasonClass = ReasonClass::Unsupported(Unsupported::Linked);
+        // The merge of a branch runs its events again without the space.
+        let core = self.core.ok_or(LINKED)?;
         let store = core.store();
         let found = self.reader.borrow_mut().read(|s| {
             let Some(row) = s.instance(Id::from_bytes(id))? else {
@@ -2426,7 +2428,7 @@ impl Execution<'_> {
             // these two reads here.
             || super::inputs::lent(&plan, &bindings).contains_key(&relation)
         {
-            return Err(ReasonClass::Unsupported(Unsupported::Linked));
+            return Err(LINKED);
         }
         Ok(Lender { id, plan, hash })
     }
@@ -4130,6 +4132,11 @@ impl Execution<'_> {
             {
                 if installed.branch.is_some() {
                     return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                }
+                // The commits of the other events start no rules in the
+                // instance that lends the list.
+                if !matches!(input, Input::Verb(..) | Input::Call(_) | Input::Response(_)) {
+                    return Err(ReasonClass::Unsupported(Unsupported::Linked));
                 }
                 let borrower = (instance, installed);
                 lenders.insert(k.relation, self.lender(id, borrower, k.relation)?);
