@@ -128,7 +128,8 @@ named features.
   message holds the updates for many editors of the session. It has each
   update once, with the addresses of the editors that get it, and the
   updates of an editor are in their order. So a change of a text that a page
-  shows in a thousand editors is one message. Without the feature, a message
+  shows in a thousand editors is one message. The server divides a large
+  set of updates into several messages. Without the feature, a message
   has one update for one editor, an address names an editor in the page's own
   view and in no part of it, and the server refuses it if a part has an
   editor at the same hole. The optional `replica` feature covers the fields

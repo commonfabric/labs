@@ -340,6 +340,18 @@ export function encodeMessage(message: RowMessage): Bytes {
   return writer.finishMessage(extensions, message.session);
 }
 
+/** How to pass over the payload of a message kind that has a session route. */
+function routedPayload(kind: number): "message" | "seq" | "fields" | undefined {
+  if (kind <= 12 || kind >= 34 && kind <= 36 || kind === 45) return "message";
+  if (kind >= 20 && kind <= 29) return kind % 2 ? "seq" : "fields";
+  if (kind === 17 || kind === 37 || kind === 38) return "fields";
+}
+
+/** Whether `routeFrame()` can route this message kind. */
+export function hasRoute(kind: number): boolean {
+  return routedPayload(kind) !== undefined;
+}
+
 /** Translates a row frame between the connection and a single-session client.
  * Reads the positional payload to locate the extension list. A tag in a blob
  * cannot select a session. Only the route changes, preserving unknown fields.
@@ -347,13 +359,10 @@ export function encodeMessage(message: RowMessage): Bytes {
 export function routeFrame(bytes: Bytes, target?: number) {
   const { kind, body } = readEnvelope(bytes);
   const reader = new FrameReader(body, "payload");
-  if (kind <= 12 || kind >= 34 && kind <= 36 || kind === 45) {
-    readMessage(reader, kind);
-  } else if (kind >= 20 && kind <= 29) {
-    if (kind % 2) reader.u64();
-  } else if (kind !== 17 && kind !== 37 && kind !== 38) {
-    throw new TypeError("Unsupported session message");
-  }
+  const payload = routedPayload(kind);
+  if (!payload) throw new TypeError("Unsupported session message");
+  if (payload === "message") readMessage(reader, kind);
+  else if (payload === "seq") reader.u64();
   const prefix = body.length - reader.rest().length;
   const fields: [number, Bytes][] = [];
   const { session = 0 } = new FrameReader(body.subarray(prefix), "payload")

@@ -20,6 +20,16 @@ fn address(field: Field) -> Room {
     (field.relation, field.row, field.field)
 }
 
+/// The place that a read of an editor's text depends on. Neither the row nor the
+/// mount chooses a text, so all editors of one template share this place.
+fn place(editor: &Editor) -> Editor {
+    let mut place = editor.clone();
+    if let Some(at) = &mut place.at {
+        (at.row, at.mount) = (None, 0);
+    }
+    place
+}
+
 pub(crate) trait Recipient {
     type Key: Copy + Ord;
     fn key(&self) -> Self::Key;
@@ -96,9 +106,8 @@ impl Letter<'_> {
     fn add(&mut self, update: Update) {
         let Parcel { updates, of } = &mut *self.parcel;
         let known = of.entry(self.field).or_default();
-        let same = known
-            .iter()
-            .find(|&&at| at >= self.after && updates[at].0 == update);
+        let later = known.partition_point(|&at| at < self.after);
+        let same = known[later..].iter().find(|&&at| updates[at].0 == update);
         let at = same.copied().unwrap_or_else(|| {
             known.push(updates.len());
             updates.push((update, vec![]));
@@ -368,6 +377,8 @@ impl<S: Recipient> Relay<S> {
     }
 
     /// Reads the streams that `due` selects and adds what is new in them.
+    /// Editors of one place that have the same version share one read. They are
+    /// next to each other.
     fn read_streams(
         &mut self,
         out: &mut Outbox<S>,
@@ -378,6 +389,7 @@ impl<S: Recipient> Relay<S> {
             crate::exec_core::Cursor<'_>,
         ) -> Result<crate::exec_core::Stream, End>,
     ) {
+        let mut last = None;
         self.streams.retain(|key, s| {
             let (id, editor) = (key.0, &key.1);
             let Some(session) = s.session.upgrade().filter(|c| !c.closed()) else {
@@ -393,16 +405,26 @@ impl<S: Recipient> Relay<S> {
                 return true;
             }
             s.read = true;
-            let result = read(
-                &session,
-                editor,
-                crate::exec_core::Cursor {
-                    streaming: s.streaming,
-                    base: s.version,
-                    pending: s.resume.take().as_deref(),
-                    publishing: s.publish.is_some(),
-                },
-            );
+            let pending = s.resume.take();
+            let cursor = crate::exec_core::Cursor {
+                streaming: s.streaming,
+                base: s.version,
+                pending: pending.as_deref(),
+                publishing: s.publish.is_some(),
+            };
+            let result = if cursor.pending.is_some() || cursor.publishing {
+                read(&session, editor, cursor)
+            } else {
+                let question = (id, place(editor), s.streaming, s.version);
+                match &last {
+                    Some((asked, answer)) if *asked == question => Result::clone(answer),
+                    _ => {
+                        let answer = read(&session, editor, cursor);
+                        last = Some((question, answer.clone()));
+                        answer
+                    }
+                }
+            };
             let stream = match result {
                 Ok(stream) if s.field.is_none_or(|f| f == address(stream.field)) => stream,
                 other => {
@@ -725,7 +747,8 @@ mod tests {
         const TEXTS: u32 = 4;
         let (mut relay, client) = (Relay::default(), Arc::<Client>::default());
         for mount in 0..MAX_STREAMS as u32 {
-            let editor = editor(mount);
+            let mut editor = editor(mount);
+            editor.at.as_mut().unwrap().template = mount % TEXTS;
             let action = Action::Resume {
                 base: 8,
                 event: None,
@@ -733,9 +756,10 @@ mod tests {
             relay.request(&client, Control { editor, action });
         }
         let mut refresh = |version| {
-            relay.refresh_with(&Reads::All, |_, editor, cursor| {
+            relay.refresh_with(&Reads::All, |client, editor, cursor| {
+                client.reads.fetch_add(1, Ordering::Relaxed);
                 let base = cursor.base.unwrap();
-                let text = editor.at.as_ref().unwrap().mount % TEXTS;
+                let text = editor.at.as_ref().unwrap().template;
                 Ok(crate::exec_core::Stream {
                     field: field(text as u8),
                     version,
@@ -753,6 +777,36 @@ mod tests {
             assert_eq!(editors.len(), MAX_STREAMS / TEXTS as usize);
         }
         assert_eq!(client.messages.load(Ordering::Relaxed), 1);
+        assert_eq!(client.reads.load(Ordering::Relaxed), 2 * TEXTS as usize);
+    }
+
+    #[test]
+    fn editors_with_another_version_get_their_own_changes() {
+        let (mut relay, client) = (Relay::default(), Arc::<Client>::default());
+        for (mount, base) in [(1, 7), (2, 7), (3, 8)] {
+            let action = Action::Resume { base, event: None };
+            let editor = editor(mount);
+            relay.request(&client, Control { editor, action });
+        }
+        relay.refresh_with(&Reads::All, |client, _, cursor| {
+            client.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::exec_core::Stream {
+                field: field(5),
+                version: 9,
+                len: 1,
+                updates: (cursor.base.unwrap() + 1..=9).map(edit).collect(),
+            })
+        });
+        let mut sent = std::mem::take(&mut *client.sent.lock().unwrap());
+        for (_, editors) in &mut sent {
+            editors.sort();
+        }
+        let editors = |mounts: &[u32]| mounts.iter().map(|&m| editor(m)).collect::<Vec<_>>();
+        assert_eq!(
+            sent,
+            [(edit(8), editors(&[1, 2])), (edit(9), editors(&[1, 2, 3]))]
+        );
+        assert_eq!(client.reads.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -772,9 +826,10 @@ mod tests {
             }
         }
         for (mount, first) in first {
-            let got = (parcel.updates.iter())
-                .filter(|(_, editors)| editors.contains(&editor(mount)))
-                .map(|(update, _)| update.clone());
+            let got = (parcel.updates.iter()).flat_map(|(update, editors)| {
+                let of = editors.iter().filter(|e| **e == editor(mount));
+                of.map(|_| update.clone())
+            });
             let expected = (first..=9).map(edit);
             assert_eq!(got.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
         }

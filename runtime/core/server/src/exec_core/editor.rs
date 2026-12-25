@@ -136,6 +136,7 @@ struct Place {
 }
 
 /// The current address and permitted steps for one subscriber.
+#[derive(Clone)]
 pub(crate) struct Stream {
     pub field: Field,
     pub version: u64,

@@ -11796,8 +11796,15 @@ export const Page = pattern((s: PatternState<PageState>) => ({{
                 let [message] = &messages[..] else {
                     panic!("{} messages", messages.len());
                 };
-                let mounts = message.iter().map(|d| d.editor.at.as_ref().unwrap().mount);
-                assert!(mounts.collect::<BTreeSet<_>>().into_iter().eq(0..EDITORS));
+                let mut mounts: Vec<_> = (message.iter())
+                    .map(|d| d.editor.at.as_ref().unwrap().mount)
+                    .collect();
+                mounts.sort_unstable();
+                assert!(mounts.into_iter().eq(0..EDITORS));
+                for delivery in message {
+                    assert_eq!(delivery.update, message[0].update);
+                }
+                assert!(matches!(message[0].update, Update::Edit { .. }));
             }
             Ok(())
         })

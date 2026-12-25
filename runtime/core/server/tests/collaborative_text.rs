@@ -21,6 +21,7 @@ use commonfabric_core_ir::{collaborative::Change, plan::decode_hashed_executable
 use commonfabric_core_server::protocol::{ClientMessage, EventMessage, Outcome, ServerMessage};
 use futures_util::{SinkExt, StreamExt};
 use socket::Socket;
+use std::collections::BTreeSet;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn send(s: &mut Socket, bytes: Vec<u8>) {
@@ -349,6 +350,56 @@ async fn exercise_editors(source: &str) {
             value: "aABbc".encode_utf16().collect()
         }
     );
+    // A page opens all of its editors at once.
+    let (page, _) = connect(2).await;
+    let (template, ..) = plan.shared_editors().next().unwrap();
+    let (mut requests, mut answers) = page.inner.split();
+    let open = async {
+        for mount in 0..MAX_STREAMS as u32 {
+            for action in [Action::Snapshot, Action::Join] {
+                let editor = Editor {
+                    at: Some(Occurrence {
+                        space: installed::id(1),
+                        instance,
+                        path: vec![],
+                        plan: hash.0,
+                        template: template.0,
+                        row: None,
+                        mount,
+                    }),
+                    ..editor.clone()
+                };
+                let request = Request { editor, action }.encode().unwrap();
+                requests
+                    .feed(Message::Binary(request.into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        requests.flush().await.unwrap();
+    };
+    let opened = async {
+        let (mut texts, mut rooms) = (BTreeSet::new(), BTreeSet::new());
+        while texts.len() < MAX_STREAMS || rooms.len() < MAX_STREAMS {
+            let bytes = answers.next().await.unwrap().unwrap().into_data();
+            let Some(deliveries) = Delivery::decode(&bytes) else {
+                ServerMessage::decode(&bytes).expect("the session goes on");
+                continue;
+            };
+            for Delivery { editor, update } in deliveries {
+                let mount = editor.at.unwrap().mount;
+                assert!(match update {
+                    Update::Snapshot { version: 2, .. } => texts.insert(mount),
+                    Update::Presence { admitted: true, .. } => rooms.insert(mount),
+                    other => panic!("{other:?}"),
+                });
+            }
+        }
+    };
+    let both = async { tokio::join!(open, opened) };
+    tokio::time::timeout(socket::LIMIT, both)
+        .await
+        .expect("waiting for the editors of a page");
     drop((alice, bob));
     stop.send(()).unwrap();
     let ended = tokio::time::timeout(socket::LIMIT, task).await;
