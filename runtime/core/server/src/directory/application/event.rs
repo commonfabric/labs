@@ -2534,10 +2534,13 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
-            if !projection.seeks.is_empty()
-                || !projection.borrowed.is_empty()
-                || !projection.external_fields.is_empty()
-            {
+            // An index does not have the rows that the edit writes.
+            if !full && !projection.seeks.is_empty() {
+                return self.prepare(
+                    input, installed, instance, handler, event, registry, true, prefix,
+                );
+            }
+            if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
                 return Err(ReasonClass::Invalid);
             }
             let mut written: Vec<_> = rows

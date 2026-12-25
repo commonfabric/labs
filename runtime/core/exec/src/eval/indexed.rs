@@ -305,7 +305,7 @@ use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
     Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
     OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
-    TypeId, ValueId, WindowAnchor,
+    ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use std::collections::BTreeMap;
