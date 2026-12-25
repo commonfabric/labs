@@ -204,14 +204,15 @@ pub fn inputs(
                 });
             }
         }
-        let output = evaluator.read_view(id, &[], None, labels, BUDGET, &mut counters)?;
+        let mut output = evaluator.read_view(id, &[], None, labels, BUDGET, &mut counters);
         if let Some(w) = window {
-            Ok(evaluator
-                .template_window(def.query, w, &[], &output, labels, BUDGET, &mut counters)?
-                .rows)
-        } else {
-            Ok(output.rows)
+            output = output.and_then(|rows| {
+                evaluator.template_window(def.query, w, &[], &rows, labels, BUDGET, &mut counters)
+            });
         }
+        let readers = [evaluator.session.clearance(), display];
+        let output = counters.listed(output, readers, labels)?;
+        Ok(output.map(|output| output.rows))
     })?;
     if fields.is_empty() {
         return Ok(Default::default());
