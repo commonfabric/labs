@@ -324,8 +324,8 @@ Tests read the actor's delivered projection, including active branches and list
 windows. They cannot observe styles from a stylesheet or browser layout. For
 `cf-message-input`, fill the field and then press it. The compiled `cf-send`
 binding receives that session's draft as `message`. A successful send consumes
-the draft. The binding can forward the event with
-`oncf-send={(event) => submit(event.detail)}`.
+the draft. An arrow can add a value of the view with
+`oncf-send={(e) => submit({ round: state.round, message: e.message })}`.
 
 An interactive `cf-chip` and every `cf-list-item` are buttons named by their
 label, or by their default-slot text where they have some. A removable chip adds
