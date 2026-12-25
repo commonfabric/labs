@@ -21,7 +21,7 @@ type State = {
 };
 const share = handler<{value:string},State>((e,s)=>{
     const url = e.value.trim();
-    if (!s.shared.some((i)=>i.url===url)) s.shared.push({url});
+    if (url !== "") s.shared.push({url});
 });
 const sign = handler<{value:string},State>((e,s)=>{
     const url = e.value.trim();
