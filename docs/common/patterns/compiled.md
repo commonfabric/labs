@@ -210,11 +210,18 @@ of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The same happens
-when its view starts to need another index, for example for the first five rows
-of a list in another order. The server's log names the pattern or the list whose
-fields or indexes changed. Creation works again when you save the earlier
-version. A new list is no problem, because it gets a table of its own.
+event that creates an instance is refused with `unavailable`. The instances that
+exist keep their version of the pattern and go on working. A row that one of
+them adds has the default of each field that its version lacks. What a person
+enters there for a field that you removed is not kept. Two things can fail in
+them. They cannot add a row if a field that their version lacks has no default,
+or one whose readers depend on the person. A value that they show from a field
+that you removed is not available if that field had no such default. Creation is
+also refused when its view starts to need another index, for example for the
+first five rows of a list in another order. The server's log names the pattern
+or the list whose fields or indexes changed. Creation works again when you save
+the earlier version. A new list is no problem, because it gets a table of its
+own.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -1265,11 +1272,11 @@ unambiguously, so use distinct interfaces for separate collections.
 - **Removed rows.** A stored reference stays when its row is removed. Make the
   field optional if people can remove the row, as in `lesson?: Lesson`. It is
   then `undefined`, so `note.lesson?.title ?? "No lesson"` works in a view and in
-  a handler. Through a required field, a view shows nothing in that one place,
-  and `isUnavailable(note.lesson.title)` is `true`. If the `filter` or the sort of
-  a list reads through it, the place is the whole list. A handler that reads
-  through it is refused. It can still compare the reference, replace it, or
-  remove the row that holds it.
+  a handler that runs on the server. Through a required field, a view shows
+  nothing in that one place, and `isUnavailable(note.lesson.title)` is `true`. If
+  the `filter` or the sort of a list reads through it, the place is the whole
+  list. A handler that reads through it is refused. It can still compare the
+  reference, replace it, or remove the row that holds it.
   - The optional field is `undefined` only for people who can know that the row
     was there. If a role or the signed-in person decides who sees the rows of
     that list, a shared reference stays, and reading through it shows nothing.

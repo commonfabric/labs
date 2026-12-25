@@ -496,7 +496,15 @@ impl Foreign {
             .iter()
             .map(|row| row.read(head))
             .collect::<Option<Vec<_>>>()?;
-        let missing = client::MissingTarget::Gone(&|r| self.complete.contains(&r));
+        let session = BrowserSession {
+            principal: did(&peer.session.principal.0),
+            id: peer.id.to_vec(),
+        };
+        let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+        let missing = client::MissingTarget::Gone {
+            loaded: &|r| self.complete.contains(&r),
+            reader: caller.clearance(),
+        };
         let mut world =
             client::materialize_with(&policy, plan, rows, &mut labels, &classes, missing).ok()?;
         let id = Id::from_bytes(policy.instance);
@@ -504,11 +512,6 @@ impl Foreign {
         inputs::attach(plan, &policy, &mut world)?;
         Frame::prepare(plan, &mut world, &mut labels).ok()?;
         world.wishes.reset(head.space);
-        let session = BrowserSession {
-            principal: did(&peer.session.principal.0),
-            id: peer.id.to_vec(),
-        };
-        let (caller, _) = policy.session(&session, 0, &labels).ok()?;
         Some((
             Frame::directory(
                 self.program.hash,

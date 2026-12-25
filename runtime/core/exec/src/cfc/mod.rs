@@ -222,7 +222,7 @@ impl Session {
         ))
     }
 
-    pub(crate) fn event_time(&self) -> i64 {
+    pub fn event_time(&self) -> i64 {
         self.time
     }
 
@@ -341,13 +341,14 @@ pub(crate) fn membership(
 }
 
 /// The label of a read of one row. The read is refused if the host left out
-/// that row. Other rows do not matter.
+/// that row, unless this reader finds nothing there (DATA-15). Other rows do not
+/// matter.
 pub(crate) fn row_membership(
     world: &World,
     key: &RowKey,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if world.omitted.contains_key(key) {
+    if world.omitted.contains_key(key) && !world.tombstones.contains_key(key) {
         return Err(Refusal::Refused);
     }
     membership_bound(world, key.relation, labels)
@@ -387,6 +388,24 @@ pub(crate) fn project_field(
         .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
     value.label = project_label(world, ty, &value.label, declared, labels)?;
     Ok(value)
+}
+
+/// Whether a row lacks a value that this plan requires. A later save can have
+/// removed the field. Only what a view does with it then fails (VIEW-79). A
+/// field that each person has a value of can be without one.
+pub(crate) fn lost(
+    plan: &ir::ExecutablePlan,
+    column: ir::FieldUse,
+    stored: Option<&Datum>,
+) -> bool {
+    let ty = &plan.relations[&column.relation].fields[&column.field].ty;
+    !plan.interface.field_scopes.contains_key(&column)
+        && stored.is_none_or(|value| matches!(*value.value, Value::Undefined))
+        && !ty.optional
+        && !matches!(
+            plan.types[ty.ty.0 as usize],
+            ir::TypeDef::Optional { .. } | ir::TypeDef::Unit
+        )
 }
 
 /// Applies field policy to an encoded value without decoding its payload.

@@ -603,6 +603,69 @@ export const Topics = pattern((s:PatternState<Settings>)=>({
     task.await.unwrap().unwrap();
 }
 
+/// The server evaluates a page with an optional reference again when somebody
+/// removes a row that such a reference can name. Bob may not know of Ana's rows, so
+/// no frame tells Bob that something happened to one (DATA-15).
+#[tokio::test]
+async fn a_change_of_a_hidden_row_sends_nothing_to_the_other_page() {
+    let source = r#"
+import { handler, pattern, UI, type Confidential, type CurrentPrincipal,
+  type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Task { title: string }
+interface Link { note: string; task?: Task }
+interface State {
+  tasks: Confidential<Default<Task[], []>, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal
+  }]>;
+  links: Default<Link[], []>;
+}
+const add = handler<void, State>((_, s) => { s.tasks.push({ title: "first" }); });
+const edit = handler<void, State>((_, s) => {
+  for (const task of s.tasks) task.title = "second";
+});
+const remove = handler<void, State>((_, s) => {
+  const task = s.tasks.find((task) => task.title === "second");
+  if (task) s.tasks.remove(task);
+});
+const say = handler<void, State>((_, s) => { s.links.push({ note: "hello" }); });
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    {s.links.map((link) => <p>{link.note}: {link.task?.title ?? "none"}</p>)}
+    <button onClick={add(s)}>Add</button>
+    <button onClick={edit(s)}>Edit</button>
+    <button onClick={remove(s)}>Remove</button>
+    <button onClick={say(s)}>Say</button>
+  </div>
+}));
+"#;
+    let (dir, hash, lock) = seed_pattern(source);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut ana, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut bob, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    for (id, name) in (1..).zip(["say", "add", "edit", "remove", "say"]) {
+        let mut event = socket::browser_event(&ana, 7, hash, &[id; 32]);
+        event.arguments.clear();
+        event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        let outcome = settle(&mut ana, &event).await;
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{name}: {outcome:?}"
+        );
+    }
+    for _ in 0..2 {
+        let ServerMessage::Frame(frame) = socket::receive(&mut bob).await else {
+            panic!("Expected a frame")
+        };
+        assert!(contains(&frame.deltas[0].delta, "hello"), "{frame:?}");
+    }
+    drop((ana, bob));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    // The third event did remove Ana's row.
+    assert!(stored(dir.path(), &lock, "title").is_empty());
+}
+
 #[tokio::test]
 async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     let (dir, hash, lock, file_handler) = seed_board();

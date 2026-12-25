@@ -40,7 +40,23 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// The row that a reference leads to. A row that this reader may not know of
+    /// reads as one that is gone (DATA-15).
     pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
+        let gone = self
+            .environment
+            .gone
+            .is_some_and(|gone| gone.contains_key(key));
+        if (gone || self.environment.world.tombstones.contains_key(key))
+            && !self.overlay.rows.contains_key(key)
+        {
+            return None;
+        }
+        self.scanned_row(key)
+    }
+
+    /// The row that a scan of its list comes to.
+    fn scanned_row(&self, key: &RowKey) -> Option<&Row> {
         if let Some(target) = self.environment.world.references.get(key) {
             return target.get(self.environment.session).ok();
         }
@@ -289,7 +305,7 @@ impl Machine<'_, '_, '_> {
     }
 
     fn scan_reference(&mut self, key: &RowKey, cursor: bool) -> Step<Option<TimedLabel>> {
-        let Some(row) = self.row(key) else {
+        let Some(row) = self.scanned_row(key) else {
             return Ok(None);
         };
         let label = row.existence.clone();
@@ -362,6 +378,10 @@ impl Machine<'_, '_, '_> {
             .get(&key.relation)
             .and_then(|relation| relation.fields.get(&field))
             .ok_or_else(Failure::invalid_plan)?;
+        if self.isolated && crate::cfc::lost(self.plan, column, Some(&value)) {
+            self.use_read_label(&value.label)?;
+            return Err(Failure::unavailable());
+        }
         // RULING-PENDING(LABEL-95) Moving a stored position can reveal
         // a later edit whose label differs from the original selection.
         if let Some((address, version)) = self.position_binding(&(key.clone(), field)) {
@@ -1620,7 +1640,7 @@ impl Machine<'_, '_, '_> {
             self.attest(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);
         }
-        if self.row(&key).is_some() {
+        if self.scanned_row(&key).is_some() {
             return Err(Failure::invalid_value());
         }
         let row = Row {

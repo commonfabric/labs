@@ -331,7 +331,8 @@ impl Read<'_, '_> {
                 hits,
             }))
         };
-        if site.scan_only {
+        let outdated = functions.is_some_and(|f| f.outdated(self.evaluator.world));
+        if site.scan_only || outdated {
             return scan(self);
         }
         if let Some(page) = &page
@@ -392,12 +393,6 @@ impl Read<'_, '_> {
                     audit_required: false,
                 },
             }));
-        }
-        if functions.is_some_and(|f| f.selects_absent(&parts)) {
-            return match page {
-                Some(_) => Ok(None),
-                None => scan(self),
-            };
         }
         let owners: Vec<&[u8]> = match &page {
             Some(page) => vec![page.owner],

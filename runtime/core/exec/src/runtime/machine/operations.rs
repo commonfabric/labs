@@ -874,7 +874,7 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 }
                 self.use_read_label(&link.label)?;
-                let mut unavailable = self
+                let unavailable = self
                     .environment
                     .world
                     .references
@@ -883,19 +883,21 @@ impl Machine<'_, '_, '_> {
                 if unavailable.is_some() && self.handler.is_some() {
                     return Err(Failure::read_refused());
                 }
-                if unavailable.is_none() {
-                    let read = self.read_field(key, *field, &link);
-                    // A handler in the browser does not run without the row,
-                    // since the server can have it.
-                    let known = self.handler.is_none() || !self.environment.world.partial;
-                    match read {
-                        Ok(_) => {}
+                // A handler in the browser does not run without the row, since the
+                // server can have it. A row can also lack the field, and a view
+                // then goes on without it.
+                let known = self.handler.is_none() || !self.environment.world.partial;
+                let unavailable = match unavailable {
+                    None => match self.read_field(key, *field, &link) {
+                        Ok(_) => None,
                         Err(failure) if known && failure.is_removed_row() => {
-                            unavailable = Some(UnavailableReason::Error);
+                            Some(UnavailableReason::Error)
                         }
+                        Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
                         Err(failure) => return Err(failure),
-                    }
-                }
+                    },
+                    unavailable => unavailable,
+                };
                 Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
             }
             MyRole { viewer, reference } => {

@@ -106,5 +106,20 @@
       "retention": "Kept for 30 days.",
       "removal": "Removed by `DELETE /reports/flavors-2026-12-18.csv`."
     }
+  ],
+  "sources": [
+    {
+      "kind": "query",
+      "address": "cf://bakery.example/did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV/cfrow1:ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12/flavors",
+      "input": {
+        "day": "Friday"
+      },
+      "position": 81,
+      "user_position": 12,
+      "before": 0,
+      "rows": 2,
+      "more": false,
+      "whole": true
+    }
   ]
 }
