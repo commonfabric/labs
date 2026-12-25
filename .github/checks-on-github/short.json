@@ -1,59 +1,14 @@
 [
     {
         "pulls": [
-            11341
+            11301
         ],
         "kinds": [
             "rust 1/2",
-            "rust 2/2",
-            "clippy"
-        ]
-    },
-    {
-        "pulls": [
-            11266
-        ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
+            "previous deployment"
         ],
         "previous": [
             "ca9613eeaa"
-        ]
-    },
-    {
-        "pulls": [
-            11308,
-            11097
-        ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy",
-            "own checks"
-        ],
-        "previous": [
-            "ca9613eeaa"
-        ],
-        "extra": [
-            "way-back"
-        ]
-    },
-    {
-        "pulls": [
-            11222
-        ],
-        "kinds": [
-            "own checks"
-        ],
-        "previous": [
-            "ca9613eeaa"
-        ],
-        "extra": [
-            "patterns"
         ]
     }
 ]
