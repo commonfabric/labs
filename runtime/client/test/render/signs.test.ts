@@ -32,11 +32,14 @@ function page(node: TemplateNode) {
       upload: () => Promise.resolve(uploaded),
       read: () => Promise.reject(new Error("Unexpected read")),
     },
-    onEvent: (gesture: RenderEvent) =>
-      renderer.pendingSigns.start(gesture, `${++presses}`, (callback) => {
+    onEvent(gesture: RenderEvent) {
+      const signs = renderer.pendingSigns;
+      signs.start(gesture, (callback) => {
         timers.add(callback);
         return () => timers.delete(callback);
-      }),
+      });
+      signs.sent(gesture, `${++presses}`);
+    },
   });
   renderer.registerTemplate(
     key(1),

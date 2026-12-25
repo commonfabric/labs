@@ -1,4 +1,4 @@
-/** Marks a pressed control while its event waits for the server's answer. */
+/** Marks a pressed control until the server has answered the press. */
 
 import type { RenderEvent } from "./change.ts";
 import type { DomElement, DomHost, DomNode } from "./dom.ts";
@@ -44,8 +44,14 @@ function showsChange(element: DomElement, { type }: Pick<Event, "type">) {
   return kind !== "checkbox" && kind !== "radio";
 }
 
+/** One press without an answer. */
+interface Wait {
+  readonly element: DomElement;
+  readonly cancel: () => void;
+}
+
 /**
- * Presses whose events have no outcome yet. The control stays usable, and
+ * Presses that have no outcome yet. The control stays usable, and
  * `aria-busy` makes no announcement. The animation leaves the control's own
  * styles in place.
  */
@@ -56,10 +62,12 @@ export class PendingSigns {
   /** Controls whose template sets `aria-busy` itself. */
   readonly #declared = new WeakSet<DomElement>();
   readonly #origins = new WeakMap<RenderEvent, DomElement>();
-  readonly #open = new Map<string, { element: DomElement; cancel(): void }>();
+
+  /** Each wait by its gesture, and by its event once the core has made one. */
+  readonly #open = new Map<RenderEvent | string, Wait>();
   readonly #shown = new Map<
     DomElement,
-    { events: Set<string>; pulse?: Pick<Animation, "cancel"> }
+    { waits: Set<Wait>; pulse?: Pick<Animation, "cancel"> }
   >();
 
   constructor(document: DomHost, root: DomNode) {
@@ -100,43 +108,56 @@ export class PendingSigns {
       : undefined;
   }
 
-  /** Marks the control of `gesture` if the event `id` is still open later. */
+  /** Marks the control of `gesture` if there is still no answer later. */
   start(
     gesture: RenderEvent,
-    id: string,
     delay: (callback: () => void, delayMs: number) => () => void,
   ) {
     const element = this.#origins.get(gesture);
     if (!element) return;
-    const cancel = delay(() => this.#show(element, id), signDelayMs);
-    this.#open.set(id, { element, cancel });
+    const wait: Wait = {
+      element,
+      cancel: delay(() => this.#show(wait), signDelayMs),
+    };
+    this.#open.set(gesture, wait);
   }
 
-  /** Ends the wait of one event. */
-  finish(id: string) {
-    const open = this.#open.get(id);
-    if (!open) return;
-    this.#open.delete(id);
-    open.cancel();
-    const shown = this.#shown.get(open.element);
-    if (!shown?.events.delete(id) || shown.events.size) return;
-    this.#shown.delete(open.element);
-    open.element.removeAttribute("aria-busy");
+  /** Lets the wait of `gesture` last until the event `id` has its outcome. */
+  sent(gesture: RenderEvent, id: string) {
+    const wait = this.#open.get(gesture);
+    if (!wait) return;
+    this.#open.delete(gesture);
+    this.#open.set(id, wait);
+  }
+
+  /** Ends the wait of an event, or of a gesture that made none. */
+  finish(key: RenderEvent | string) {
+    const wait = this.#open.get(key);
+    if (!wait) return;
+    this.#open.delete(key);
+    wait.cancel();
+    const shown = this.#shown.get(wait.element);
+    if (!shown?.waits.delete(wait) || shown.waits.size) return;
+    this.#shown.delete(wait.element);
+    wait.element.removeAttribute("aria-busy");
     shown.pulse?.cancel();
   }
 
-  /** Ends the wait of every event that `waits` no longer names. */
-  clear(waits: (id: string) => boolean = () => false) {
-    for (const id of [...this.#open.keys()]) if (!waits(id)) this.finish(id);
+  /** Ends every wait, or that of each event which `waits` no longer names. */
+  clear(waits?: (id: string) => boolean) {
+    for (const key of [...this.#open.keys()]) {
+      if (!waits || (typeof key === "string" && !waits(key))) this.finish(key);
+    }
   }
 
-  #show(element: DomElement, id: string) {
+  #show(wait: Wait) {
+    const { element } = wait;
     if (!this.#root.contains(element)) return;
     const shown = this.#shown.get(element);
-    if (shown) return void shown.events.add(id);
+    if (shown) return void shown.waits.add(wait);
     element.setAttribute("aria-busy", "true");
     this.#shown.set(element, {
-      events: new Set([id]),
+      waits: new Set([wait]),
       pulse: this.#pulse(element),
     });
   }

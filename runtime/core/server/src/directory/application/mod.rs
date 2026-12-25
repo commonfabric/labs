@@ -1672,43 +1672,23 @@ impl Execution<'_> {
                 }
             }
         }
-        let local =
-            if installed.branch.is_some() && installed.ui.is_some() && skip {
-                bindings::local_rows(plan, &policy, &rows)
-            } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
-                // Pin candidates before materialization consumes the page. Only
-                // a fully released row may enter the recipient's prediction set.
-                rows.iter()
-                    .filter(|entry| {
-                        let row = &entry.row;
-                        self.windows
-                            .is_some_and(|keys| keys.contains(&entry.relation))
-                            && row.partition == 0
-                            && row.labels.declared == 0
-                            && row.labels.integrity == 0
-                            && row.labels.link == 0
-                            && row.reference_labels.is_empty()
-                            && std::iter::once(&row.labels.existence)
-                                .chain(row.field_labels.values())
-                                .chain(row.fields.keys().map(|f| {
-                                    row.field_labels.get(f).unwrap_or(&row.labels.derived)
-                                }))
-                                .all(|&id| {
-                                    cursor::resolved_class(&store, id).is_some_and(|shape| {
-                                        clearance.allows(shape)
-                                            || delegated.is_some_and(|p| {
-                                                crate::describe::clearance_at(p, &store, time)
-                                                    .allows(shape)
-                                            })
-                                    })
-                                })
-                            && cursor::local_fields(plan, entry.relation)
-                    })
-                    .cloned()
-                    .collect()
-            } else {
-                vec![]
-            };
+        let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
+            bindings::local_rows(plan, &policy, &rows, |_| true)
+        } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
+            // Pin candidates before materialization consumes the page. The
+            // checked page then says which of them the viewer gets.
+            rows.iter()
+                .filter(|entry| {
+                    self.windows
+                        .is_some_and(|keys| keys.contains(&entry.relation))
+                        && entry.row.partition == 0
+                        && cursor::local_fields(plan, entry.relation)
+                })
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
         for &id in policy
