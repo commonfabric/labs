@@ -881,7 +881,7 @@ async fn t_search_5_an_upgrade_keeps_the_indexes_of_unchanged_searches() {
 
 /// More rows than a search reads without its index.
 const LARGE: &str = r#"
-import {pattern,handler,UI,isSyncing,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+import {pattern,handler,UI,isUnavailable,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
 interface Item {title:string;body:string}
 interface State {items:Default<Item[],[]>; found:Default<{hits:number}[],[]>}
 const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"needle"}); });
@@ -922,12 +922,12 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
             count:s.items.length"#,
         )
         .replace("(s:PatternState<State>)=>({", r#"(s:PatternState<State>)=>{
-            const shown=searchText(s.items,"needle",{fields:r=>[r.body]}).slice(0,10).map(hit=>hit.row.title);
+            const found=searchText(s.items,"needle",{fields:r=>[r.body]});
             return {"#)
         .replace(
             "<div>{s.items.length}</div>\n}));",
-            r#"<div>{isSyncing(shown)&&<b>preparing</b>}{shown.map(title=><p>{title}</p>)}
-                {shown.length===0?"nothing":"some"}</div>
+            r#"<div>{isUnavailable(found)&&<b>preparing</b>}{found.slice(0,10).map(hit=><p>{hit.row.title}</p>)}
+                {found.length===0?"nothing":"some"}</div>
             };});"#,
         );
     let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;

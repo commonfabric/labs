@@ -321,12 +321,9 @@ impl Writer<'_> {
                 Coverage::Commit
             });
         };
-        // Before a build reserves its numbers, a new row is one of those that
-        // it will number.
-        if new
-            && (build.phase != Phase::Clear
-                || self.reserved_text_numbers(build.relation)?.is_some())
-        {
+        // Before the first build of a list reserves its numbers, a new row is one
+        // of those that it will number. A later build finds them numbered.
+        if new && (build.phase != Phase::Clear || self.numbers_text_rows(build.relation)?) {
             self.change_text_number(key, true)?;
         }
         let number = self.write_op(|db| {
@@ -393,6 +390,21 @@ impl Writer<'_> {
             }
             keep(db, relation, &(last + 1..end + 1))?;
             Ok(end)
+        })
+    }
+
+    /// Whether a build has begun to number the rows of this list.
+    fn numbers_text_rows(&self, relation: RelationKey) -> Result<bool> {
+        if self.reserved_text_numbers(relation)?.is_some() {
+            return Ok(true);
+        }
+        self.write_op(|db| {
+            let any = db.query(
+                "SELECT 1 FROM search_rows WHERE relation=? LIMIT 1",
+                [relation.relation.0],
+                |_| Ok(()),
+            )?;
+            Ok(!any.is_empty())
         })
     }
 
