@@ -874,7 +874,12 @@ impl Execution<'_> {
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
             let person = p.verified.reader(&core.space_id())?;
-            core.role(person)?.can_read().then_some(person)
+            (core.role(person)?.can_read()
+                && p.verified
+                    .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                        core.store().members(),
+                    )))
+            .then_some(person)
         });
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
@@ -2131,6 +2136,9 @@ impl Execution<'_> {
                 let auth = &peer?.verified;
                 let direct = self.core.is_some_and(|core| {
                     core.role(actor).is_some_and(|r| r.can_read())
+                        && auth.admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                            core.store().members(),
+                        ))
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
