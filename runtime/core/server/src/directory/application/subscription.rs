@@ -715,8 +715,13 @@ impl Subscription {
             read.chain([self.instance]).collect()
         });
         live.with_space_engine(|engine| {
-            self.window
-                .observe(engine, &rendered.pins, targets, instances, &peer.people());
+            self.window.observe(
+                engine,
+                &rendered.pins,
+                targets,
+                instances,
+                peer.session.principal,
+            );
             Ok(())
         })
         .ok()?;

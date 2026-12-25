@@ -321,17 +321,8 @@ impl Peer {
         relay.replace(self.id, space, combined);
     }
 
-    /// Whose own rows a page of the session can show: those of its person, and
-    /// in a Home those of the person it reads for.
-    pub(super) fn people(&self) -> Vec<commonfabric_core_store::events::PrincipalId> {
-        [Some(self.session.principal), self.verified.read_home()]
-            .into_iter()
-            .flatten()
-            .collect()
-    }
-
     pub(super) fn uses_home(&self, id: SpaceId) -> bool {
-        self.people().iter().any(|person| person.0 == id)
+        self.session.principal.0 == id || self.verified.read_home().is_some_and(|p| p.0 == id)
     }
 
     pub(super) fn reader(
@@ -5584,7 +5575,7 @@ pub(super) enum Publication {
     Removed(SpaceId),
     /// The instance of an event, the other instance that it wrote, and the
     /// person who owns each row that changed, if they all have one owner. Only
-    /// their pages and those that read for them can have such a row.
+    /// their pages can have such a row.
     Application(
         SpaceId,
         Option<SpaceId>,
@@ -5874,7 +5865,7 @@ impl Live {
                         && matches!(
                             &publication,
                             Publication::Application(_, _, _, Some(person))
-                                if !peer.people().contains(person)
+                                if peer.session.principal != *person
                         );
                     if spared && !check_loads {
                         return true;
@@ -5908,7 +5899,7 @@ impl Live {
                                 }
                                 use crate::exec_core::window::Change;
                                 let change = self.with_space_engine(|engine| {
-                                    Ok(read.window.change(engine, &peer.people()))
+                                    Ok(read.window.change(engine, peer.session.principal))
                                 });
                                 match change.unwrap_or(Change::Shown) {
                                     Change::Shown => {}

@@ -124,34 +124,32 @@ impl Window {
             .unwrap_or_default()
     }
 
-    /// The last change to the rows that `people` can have in `instances`.
+    /// The last change to the rows that `person` can have in `instances`.
     fn revision_in(
         &self,
         engine: &ExecSpaceCore,
         instances: &BTreeSet<[u8; 32]>,
-        people: &[PrincipalId],
+        person: PrincipalId,
     ) -> u64 {
         let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
             let key = super::key(&self.plan, id);
-            people.iter().flat_map(move |person| {
-                instances.iter().map(move |&instance| {
-                    let owner =
-                        crate::directory::application::owner(instance, person.0, relation.scope);
-                    engine.bindings.revisions.of(key, owner)
-                })
+            instances.iter().map(move |&instance| {
+                let owner =
+                    crate::directory::application::owner(instance, person.0, relation.scope);
+                engine.bindings.revisions.of(key, owner)
             })
         });
         relations.max().unwrap_or_default()
     }
 
     /// What has changed since the page was computed, or since the last call.
-    pub(crate) fn change(&self, engine: &ExecSpaceCore, people: &[PrincipalId]) -> Change {
+    pub(crate) fn change(&self, engine: &ExecSpaceCore, person: PrincipalId) -> Change {
         let revision = self.revision(engine);
         if self.revision.get() == revision {
             return Change::None;
         }
         match &self.shown {
-            Some((instances, last)) if *last == self.revision_in(engine, instances, people) => {
+            Some((instances, last)) if *last == self.revision_in(engine, instances, person) => {
                 self.revision.set(revision);
                 Change::Elsewhere
             }
@@ -165,12 +163,12 @@ impl Window {
         pins: &super::WindowTargets,
         targets: BTreeSet<super::Target>,
         instances: Option<BTreeSet<[u8; 32]>>,
-        people: &[PrincipalId],
+        person: PrincipalId,
     ) {
         self.lease.update(engine, pins, targets);
         self.revision.set(self.revision(engine));
         self.shown = instances.map(|instances| {
-            let last = self.revision_in(engine, &instances, people);
+            let last = self.revision_in(engine, &instances, person);
             (instances, last)
         });
     }

@@ -107,20 +107,9 @@ struct Tab {
 
 impl Tab {
     async fn open(server: &Server, person: u8, app: Space, lock: &PlanLock) -> Self {
-        Self::reading_for(server, person, None, app, lock).await
-    }
-
-    /// Opens a page in a session that can have a grant to read for somebody.
-    async fn reading_for(
-        server: &Server,
-        person: u8,
-        grant: Option<&[u8]>,
-        app: Space,
-        lock: &PlanLock,
-    ) -> Self {
         // A connection of another kind gets rows, which the browser cannot read.
         let url = format!("ws://{}/ws", server.addr);
-        let (mut socket, _) = socket::open_with_reader(url, person, socket::browser(), grant).await;
+        let (mut socket, _) = socket::open_with_reader(url, person, socket::browser(), None).await;
         let request = subscription(app.0, app.1, lock.views.active["entry#Page.[UI]"]);
         let first = open_view(&mut socket, request).await;
         assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
@@ -358,10 +347,10 @@ async fn a_page_follows_what_a_failed_instance_on_it_reads() {
     link.server.stop().await;
 }
 
-/// A session that reads for a person can show their own values on a page in
-/// their Home. Such a page follows that person, and so does their own page.
+/// The page finds the value through the root of the Home, which is another
+/// instance. The value belongs to the person alone.
 #[tokio::test]
-async fn a_page_in_a_home_follows_the_person_it_is_read_for() {
+async fn a_page_in_a_home_follows_what_it_looks_up_there() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let modules = [("main.tsx", HOME)];
@@ -372,21 +361,13 @@ async fn a_page_in_a_home_follows_the_person_it_is_read_for() {
     };
     let home: Space = (space.0, root.as_slice().try_into().unwrap());
     let mut owner = server.connect(1).await;
-    let grant = SpaceVerb::Grant(person(2), Role::Reader);
-    commit(&mut owner, space, 20, grant).await;
     let lock = pattern(&mut owner, space, LOOKUP, 21).await;
     let app = instance(&mut owner, space, &lock, 22, &[]).await;
-    let grant = super::observations::read_grant(1, false);
-    let mut own = Tab::open(&server, 1, app, &lock).await;
-    let mut reader = Tab::reading_for(&server, 2, Some(&grant), app, &lock).await;
-    for tab in [&mut own, &mut reader] {
-        tab.shows("home mine 0").await;
-    }
+    let mut tab = Tab::open(&server, 1, app, &lock).await;
+    tab.shows("home mine 0").await;
     for n in 1..=2 {
         invoke_unit(&mut owner, home, "count", 30 + n).await;
-        for tab in [&mut own, &mut reader] {
-            tab.shows(&format!("home mine {n}")).await;
-        }
+        tab.shows(&format!("home mine {n}")).await;
     }
     server.stop().await;
 }
