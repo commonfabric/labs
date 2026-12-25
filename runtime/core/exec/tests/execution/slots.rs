@@ -214,7 +214,13 @@ fn member(kind: u8) -> Id {
     Id::from_bytes([kind; 32])
 }
 
+/// The number that a contract gives the input 1 of its patterns.
+const BOUND: ExportFieldId = ExportFieldId(101);
+
 impl Snapshot for Library {
+    fn slot_input(&self, _: PlanHash, field: ExportFieldId) -> Option<InputId> {
+        Some(InputId(if field == BOUND { 1 } else { field.0 }))
+    }
     fn child(
         &self,
         key: &ChildKey,
@@ -552,7 +558,7 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
         let reference = Reference::Pattern {
             use_id,
             bindings: [(
-                InputId(1),
+                InputId(BOUND.0),
                 Datum::new(Value::Int(kind.into()), labels.public()),
             )]
             .into(),

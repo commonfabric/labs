@@ -11,7 +11,6 @@ use crate::{
 use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
-use crate::exec_core::composition::Unfit;
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
 };
@@ -566,7 +565,9 @@ fn root_prefix(path: &str) -> Option<&str> {
     }
 }
 
-fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
+/// Finds the name of a pattern by what it exports and takes. The lock names these
+/// for the pattern alone.
+fn exported_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
     let root_view = crate::http::root_view(plan);
     if let Some(root) = lock.views.active.iter().find_map(|(path, n)| {
         let id = ViewId(*n);
@@ -577,7 +578,7 @@ fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<
     }) {
         return Some(root);
     }
-    if let Some(root) = lock.exports.active.iter().find_map(|(path, n)| {
+    lock.exports.active.iter().find_map(|(path, n)| {
         let rest = path
             .strip_prefix("verb:")
             .filter(|_| plan.interface.verbs.contains_key(&VerbId(*n)))
@@ -586,7 +587,11 @@ fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<
                     .filter(|_| plan.inputs.contains_key(&InputId(*n)))
             })?;
         root_prefix(rest)
-    }) {
+    })
+}
+
+fn declaration_name<'a>(plan: &'a ExecutablePlan, lock: &'a PlanLock) -> Option<&'a str> {
+    if let Some(root) = exported_name(plan, lock) {
         return Some(root);
     }
     if let Some((root, _, _, _)) = crate::exec_core::cursor::singletons(plan, lock).next() {
@@ -619,6 +624,40 @@ impl Program {
             lock,
             name,
         })
+    }
+
+    /// The program of the pattern that a place of this one names.
+    pub(crate) fn part(&self, place: SubPlanUseId) -> Option<Self> {
+        match self.declaration().plan.sub_plans.get(&place)?.target {
+            SubPlanTarget::Plan { hash } => self.with(hash),
+            SubPlanTarget::Reference { .. } => None,
+        }
+    }
+
+    /// The program of another pattern of the same source.
+    pub(super) fn with(&self, hash: PlanHash) -> Option<Self> {
+        let plan = self.assets.entries.get(&hash)?.installed.verified();
+        let name = declaration_name(plan.executable(), &self.lock)?.to_owned();
+        Some(Self {
+            assets: self.assets.clone(),
+            hash,
+            lock: self.lock.clone(),
+            name,
+        })
+    }
+
+    /// Finds the pattern of this source that had the plan `earlier` in another
+    /// version of it. A source cannot link its own plan.
+    pub(super) fn successor(&self, earlier: &VerifiedPlan) -> Option<Self> {
+        let lineage = self.declaration().plan.header.lineage;
+        let name = exported_name(earlier.executable(), &self.lock)?;
+        let (&hash, _) = self.assets.entries.iter().find(|&(&hash, asset)| {
+            let plan = asset.installed.verified();
+            hash != self.hash
+                && plan.header.lineage == lineage
+                && exported_name(plan.executable(), &self.lock) == Some(name)
+        })?;
+        self.with(hash)
     }
 
     pub(crate) fn input_name(&self, id: InputId) -> Option<&str> {
@@ -970,15 +1009,17 @@ impl Live {
                 return Some(Ok(source.expiry));
             }
             if elsewhere {
-                return self.project_remote(
-                    &directory,
-                    peer,
-                    host,
-                    reader,
-                    (handle, interface, known),
-                    address,
-                    labels,
-                );
+                return self
+                    .project_remote(
+                        &directory,
+                        peer,
+                        host,
+                        reader,
+                        (handle, interface, known),
+                        address,
+                        labels,
+                    )
+                    .map(Ok);
             }
             let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
@@ -1009,8 +1050,8 @@ impl Live {
     }
 
     /// Returns the image that shows `peer` a remote instance an event names,
-    /// or `None` while one can still arrive. A refusal and a mismatched
-    /// interface look like an absent instance.
+    /// or `None` while one can still arrive. A refusal looks like an absent
+    /// instance.
     pub(super) fn argument_image(
         &self,
         directory: &crate::directory::Shared,
@@ -1028,11 +1069,7 @@ impl Live {
             ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
-            RemoteLookup::Ready(image)
-                if image.visible() && reader.accepts_slot(interface, &image.plan.verified()) =>
-            {
-                Ok(Some(image))
-            }
+            RemoteLookup::Ready(image) if image.visible() => Ok(Some(image)),
             RemoteLookup::Pending => Ok(None),
             RemoteLookup::Ready(_) | RemoteLookup::Refused => {
                 // No other image can change this answer.
@@ -1102,12 +1139,12 @@ impl Live {
         (handle, interface, known): (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
-    ) -> Option<HostResult<ProviderExpiry>> {
+    ) -> Option<ProviderExpiry> {
         let worker = &self.application;
         if !worker.remote.borrow().display {
             worker.remote.borrow_mut().touched.insert(address.space);
             host.world.withheld.instance(handle, address.space);
-            return Some(Ok(ProviderExpiry(None)));
+            return Some(ProviderExpiry(None));
         }
         let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
         let lookup = worker
@@ -1140,7 +1177,7 @@ impl Live {
         }
         worker.rise(image.hops);
         worker.record_image(address.space, &image)?;
-        let projected = image.project(
+        image.project(
             peer,
             reader,
             &mut host.world,
@@ -1148,7 +1185,7 @@ impl Live {
             (handle, interface, known),
             labels,
         )?;
-        Some(projected.map(|()| ProviderExpiry(None)))
+        Some(ProviderExpiry(None))
     }
 
     // A wrapper keeps its handle while each field is evaluated by the
@@ -1315,9 +1352,6 @@ impl Live {
         }
         let provider = Program::load(self, &target)?;
         let pd = provider.declaration();
-        if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return Some(Err(Unfit::new(reader, &pd.plan).into()));
-        }
         let mut execution = self.execution();
         execution.capture = Some(Capture::Provider);
         let current = execution.project_with(
@@ -1436,9 +1470,6 @@ impl Live {
         }
         let provider = Program::load(live, &target)?;
         let pd = provider.declaration();
-        if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return Some(Err(Unfit::new(reader, &pd.plan).into()));
-        }
         let trail = if external.is_some() {
             trail.leave(*id.as_bytes())?
         } else {
@@ -1750,6 +1781,15 @@ impl Trail {
         }
     }
 
+    /// Starts outside every instance and counts with this trail. A part of a page
+    /// can show the instance that the page belongs to.
+    pub fn aside(&self) -> Self {
+        Self {
+            indirect: self.indirect.clone(),
+            ..Self::outside()
+        }
+    }
+
     pub fn depth(&self) -> usize {
         self.levels.len().saturating_sub(1)
     }
@@ -1856,6 +1896,8 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(next.enter([2; 32]).is_some());
     assert!(next.enter([2; 32]).is_none());
     assert!(next.restart([2; 32]).enter([3; 32]).is_some());
+    let part = next.aside().enter([0; 32]).unwrap();
+    assert!(part.enter([3; 32]).unwrap().enter([4; 32]).is_none());
     assert!(trail.enter([2; 32]).is_some());
 }
 
@@ -1919,28 +1961,22 @@ pub(crate) fn unavailable_instance(
 
 impl Live {
     /// A provider that fails is unavailable to its reader (VIEW-80). The next
-    /// read tries it again, because the failure can belong to the host. One
-    /// that does not fit its reader stays unavailable until either changes.
+    /// read tries it again, because the failure can belong to the host.
     fn available<T>(
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         projected: Option<HostResult<T>>,
-    ) -> Result<T, UnavailableReason> {
-        match projected {
-            Some(Ok(value)) => return Ok(value),
-            Some(Err(error)) => {
-                if let Some(unfit) = error.downcast_ref() {
-                    crate::exec_core::diagnostics::unfit(unfit);
-                    return Err(UnavailableReason::Error);
-                }
+    ) -> Option<T> {
+        match projected? {
+            Ok(value) => Some(value),
+            Err(error) => {
                 crate::exec_core::diagnostics::provider(&*error);
                 if let Some(address) = external {
                     self.application.cuts.borrow_mut().insert(address.space);
                 }
+                None
             }
-            None => {}
         }
-        Err(self.absence(external))
     }
 
     /// Projects the instances that wishes of `reader` return into its world.
@@ -1984,19 +2020,12 @@ impl Live {
                     (&mut *labels, &mut *dependencies),
                     trail,
                 );
-                match self.available(external, projected) {
-                    Ok(expiry) => expires.include(expiry),
-                    Err(reason) => {
-                        unavailable_instance(
-                            &mut host.world,
-                            reader,
-                            id,
-                            interface,
-                            audience,
-                            reason,
-                        );
-                        self.withhold_busy(&mut host.world, id, external);
-                    }
+                if let Some(expiry) = self.available(external, projected) {
+                    expires.include(expiry);
+                } else {
+                    let reason = self.absence(external);
+                    unavailable_instance(&mut host.world, reader, id, interface, audience, reason);
+                    self.withhold_busy(&mut host.world, id, external);
                 }
             }
         }
@@ -2136,6 +2165,7 @@ impl Live {
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();
+        let mut missing = BTreeMap::new();
         for (id, edges) in targets {
             // Nothing on the page may tell where a reference leads that this
             // person may not read. The page is as if the reference were empty.
@@ -2170,13 +2200,13 @@ impl Live {
                         (&mut current.labels, &mut current.dependencies),
                         trail,
                     );
-                    match self.available(external, projected) {
-                        Ok(expiry) => current.provider_expiry.include(expiry),
-                        Err(reason) => {
-                            let world = &mut host.world;
-                            unavailable_instance(world, &d.plan, id, interface, audience, reason);
-                            self.withhold_busy(&mut host.world, id, external);
-                        }
+                    if let Some(expiry) = self.available(external, projected) {
+                        current.provider_expiry.include(expiry);
+                    } else {
+                        let reason = self.absence(external);
+                        let world = &mut host.world;
+                        unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                        self.withhold_busy(&mut host.world, id, external);
                     }
                     current.home_inputs.extend(
                         program
@@ -2227,23 +2257,6 @@ impl Live {
             }
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
-            let delegated = target.plan.interface.delegate.is_some();
-            let (edges, unfit): (Vec<_>, Vec<_>) =
-                edges.into_iter().partition(|(_, _, interface)| {
-                    delegated || d.plan.accepts_slot(*interface, &pd.plan)
-                });
-            for (_, _, interface) in unfit {
-                crate::exec_core::diagnostics::unfit(&Unfit::new(&d.plan, &pd.plan));
-                let reason = UnavailableReason::Error;
-                let known = existence.clone();
-                unavailable_instance(&mut host.world, &d.plan, id, interface, known, reason);
-                program
-                    .external_arguments(id, interface, &mut current.labels, &mut host.world)
-                    .ok()?;
-            }
-            if edges.is_empty() {
-                continue;
-            }
             let mut execution = self.execution();
             execution.render_positions = current.historical.as_ref().map(|render| render.positions);
             let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
@@ -2376,7 +2389,11 @@ impl Live {
                         };
                         if input.is_none() && skip && !d.plan.interface.listing_reads.is_empty() {
                             for &export in &fields.fields {
-                                let name = &contract.outputs[&export].name;
+                                let required = &contract.outputs[&export];
+                                if !d.plan.gives_field(required, &declaration.plan) {
+                                    continue;
+                                }
+                                let name = &required.name;
                                 let Some(output) = declaration
                                     .plan
                                     .interface
@@ -2409,42 +2426,26 @@ impl Live {
                                 }
                             }
                         }
-                        let projected = owner_frame.project_reference(
-                            &d.plan,
-                            crate::exec_core::composition::ReferenceSite {
-                                selected: Some(fields),
-                                handle: id,
-                                interface,
-                                audience: existence.clone(),
-                                path,
-                                role: peer.access(self)?,
-                            },
-                            &declaration,
-                            || selected.query_plan(None),
-                            &self.application.identity,
-                            &mut current.labels,
-                            None,
-                            &mut host.world,
-                            &host.session,
-                        );
-                        match projected {
-                            Ok(()) => {}
-                            Err(error) => {
-                                crate::exec_core::diagnostics::unfit(error.downcast_ref()?);
-                                exports.retain(|(handle, contract, _), _| {
-                                    (*handle, *contract) != (id, interface)
-                                });
-                                let reason = UnavailableReason::Error;
-                                let world = &mut host.world;
-                                let known = audience.clone();
-                                unavailable_instance(world, &d.plan, id, interface, known, reason);
-                                let labels = &mut current.labels;
-                                program
-                                    .external_arguments(id, interface, labels, world)
-                                    .ok()?;
-                                continue 'edges;
-                            }
-                        }
+                        owner_frame
+                            .project_reference(
+                                &d.plan,
+                                crate::exec_core::composition::ReferenceSite {
+                                    selected: Some(fields),
+                                    handle: id,
+                                    interface,
+                                    audience: existence.clone(),
+                                    path,
+                                    role: peer.access(self)?,
+                                },
+                                &declaration,
+                                || selected.query_plan(None),
+                                &self.application.identity,
+                                &mut current.labels,
+                                None,
+                                &mut host.world,
+                                &host.session,
+                            )
+                            .ok()?;
                         providers.insert(Id::from_bytes(owner), selected);
                     }
                     if let Some((input, mark)) = &input {
@@ -2532,6 +2533,10 @@ impl Live {
                 let has_view = crate::http::web_view(&target.plan).is_some();
                 let flag =
                     |b| commonfabric_core_exec::Datum::new(Value::Bool(b), existence.clone());
+                let lacking = || {
+                    let reason = Value::Reason(UnavailableReason::Error);
+                    commonfabric_core_exec::Datum::new(reason, existence.clone())
+                };
                 host.world
                     .member_unavailable
                     .insert((id, interface, None), flag(false));
@@ -2546,7 +2551,27 @@ impl Live {
                         existence.clone(),
                     ),
                 );
+                // What the instance does not give, as in `project_exports`.
+                let missing = missing.entry((interface, target.hash)).or_insert_with(|| {
+                    let fields = contract.outputs.iter();
+                    fields
+                        .filter(|(_, required)| !d.plan.gives_field(required, &pd.plan))
+                        .map(|(&export, _)| export)
+                        .inspect(|&export| {
+                            let export =
+                                commonfabric_core_exec::eval::member::Member::Window(export);
+                            let reader = d.plan.hash();
+                            crate::exec_core::diagnostics::ungiven(reader, target.hash, export)
+                        })
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
                 for (&export, required) in &contract.outputs {
+                    if missing.contains(&export) {
+                        let slot = (id, interface, Some(export));
+                        host.world.member_values.remove(&slot);
+                        host.world.member_unavailable.insert(slot, lacking());
+                        continue;
+                    }
                     let Some(name) = pd.projection_name(&d.plan, required).ok()? else {
                         let slot = (id, interface, Some(export));
                         host.world.member_values.insert(
@@ -2586,6 +2611,15 @@ impl Live {
                             );
                             continue;
                         }
+                        Err(Unreadable::Missing(label)) => {
+                            let label = current.labels.join_ids(&existence, &label).ok()?;
+                            let reason = Value::Reason(UnavailableReason::Error);
+                            host.world.member_unavailable.insert(
+                                (id, interface, Some(export)),
+                                commonfabric_core_exec::Datum::new(reason, label),
+                            );
+                            continue;
+                        }
                         Err(Unreadable::Withheld(source)) => {
                             let slot = (id, interface, Some(export));
                             host.world.member_values.remove(&slot);
@@ -2605,7 +2639,12 @@ impl Live {
                                 || matches!(
                                     d.plan.types[required.ty.ty.0 as usize],
                                     TypeDef::Optional { .. }
-                                ) => {}
+                                ) =>
+                        {
+                            let slot = (id, interface, Some(export));
+                            host.world.member_values.remove(&slot);
+                            host.world.member_unavailable.insert(slot, lacking());
+                        }
                         Err(_) => return None,
                     }
                 }
@@ -2633,15 +2672,11 @@ impl Live {
                 audit: &mut audit,
             };
             host.listing(&d, query, via, &mut current.labels, &mut options, |id| {
-                let value = exports
-                    .get(&(id, interface, field))
-                    .ok_or("Missing listing export")?;
-                Ok((
-                    declarations
-                        .get(&value.instance)
-                        .ok_or("Unknown provider")?,
-                    value,
-                ))
+                let Some(value) = exports.get(&(id, interface, field)) else {
+                    return Ok(None);
+                };
+                let provider = declarations.get(&value.instance);
+                Ok(Some((provider.ok_or("Unknown provider")?, value)))
             })
             .ok()?;
         }
@@ -3116,7 +3151,7 @@ pub(super) fn capture(
     installed: &InstancePlan,
     entry: &Staged,
     frame: &Frame,
-    origins: &BTreeMap<SubPlanUseId, pattern::Origin>,
+    origins: &pattern::Origins,
     class: impl Fn(&commonfabric_core_kernel::TimedLabel) -> Option<u32>,
 ) -> HostResult<Child> {
     let Change::CreateInstance { target, instance } = &entry.change else {
@@ -3125,42 +3160,26 @@ pub(super) fn capture(
     let Value::Reference(Reference::Pattern { use_id, bindings }) = &*target.value else {
         return Err("Missing configuration".into());
     };
-    let origin = origins.get(use_id).ok_or("Unknown configuration")?;
-    let source = live
-        .instance_plan(peer, *origin.id.as_bytes(), None)
-        .ok_or("Missing configurator")?;
+    let origin = origins.get(*use_id).ok_or("Unknown configuration")?;
     let host = Program::load(live, installed).ok_or("Missing host")?;
-    let source = Program::load(live, &source).ok_or("Missing origin")?;
-    let d = source.declaration();
-    let SubPlanTarget::Plan { hash } = d.plan.sub_plans[use_id].target else {
-        return Err("Invalid configuration".into());
-    };
-    let plan = source
-        .assets
-        .entries
-        .get(&hash)
-        .ok_or("Missing child")?
-        .installed
-        .verified();
-    let name = declaration_name(plan.executable(), &source.lock).ok_or("Missing declaration")?;
-    let child = Declaration {
-        plan,
-        lock: &source.lock,
-        name,
-    };
+    let mut patterns = pattern::Patterns::default();
+    let child = patterns.find(live, origin);
+    let child = child.ok_or("Unavailable configuration")?;
+    let child = child.declaration();
     let mut endpoints = BTreeMap::new();
-    for v in bindings.values() {
+    for (&input, v) in bindings {
         let Value::Reference(Reference::Handle(id)) = *v.value else {
             return Err("Missing handle".into());
         };
-        if !entry.bound_verbs.contains_key(&id) {
-            endpoints.insert(
-                id,
-                live.instance_plan(peer, *id.as_bytes(), None)
-                    .ok_or("Missing provider")?
-                    .hash,
-            );
+        if entry.bound_verbs.contains_key(&id) {
+            continue;
         }
+        // `find` has checked the instances that the reference itself binds.
+        if !origin.bindings.contains_key(&input) && !patterns.fits(live, &child, input, v) {
+            return Err("Unusable instance".into());
+        }
+        let provider = live.instance_plan(peer, *id.as_bytes(), None);
+        endpoints.insert(id, provider.ok_or("Missing provider")?.hash);
     }
     let class = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
         class(l).ok_or_else(|| "Missing capture label".into())
@@ -3168,7 +3187,7 @@ pub(super) fn capture(
     if target.label != entry.label || instance.label != entry.label {
         return Err("Inconsistent instance label".into());
     }
-    let captured = frame.capture(&host.declaration(), &d, &child, entry, &endpoints, class)?;
+    let captured = frame.capture(&host.declaration(), &child, entry, &endpoints, class)?;
     Ok(Child {
         label: class(&entry.label)?,
         plan: child.plan.executable().clone(),
