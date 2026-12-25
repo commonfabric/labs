@@ -5045,7 +5045,7 @@ const next = handler<void, State>((_, s) => {
   s.shown = !s.shown;
   s.title = `${s.title ?? ""}x`;
   s.total = s.total + s.step;
-  s.entries.push({ step: s.step, shown: s.shown, title: s.title });
+  s.entries.push({ step: s.step, shown: s.shown, title: s.title ?? "" });
 });
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={next(s)}>Next</button><i>{s.step}</i><b>{s.total}</b>
@@ -5084,15 +5084,15 @@ interface State {
   first?: PerSession<string>;
 }
 const note = handler<void, State>((_, s) => {
-  const before = s.first === undefined ? "missing" : s.first;
+  const before = s.first ?? "missing";
   s.changed = s.changed * 2;
   s.first = "set";
-  s.notes.push({ text: `${s.kept} ${s.changed} ${before} ${s.first}` });
+  s.notes.push({ text: `${s.kept} ${s.changed} ${before} ${s.first ?? ""}` });
 });
 const begin = handler<void, State>((_, s) => {
   const missing = s.first === undefined;
   if (missing) s.first = "begun";
-  s.notes.push({ text: `${missing ? "new" : "old"} ${s.first}` });
+  s.notes.push({ text: `${missing ? "new" : "old"} ${s.first ?? ""}` });
 });
 const set = handler<void, State>((_, s) => {
   s.first = "other";
