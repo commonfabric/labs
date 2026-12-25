@@ -145,7 +145,6 @@ impl Diagnostic {
     }
 }
 
-// Temporary: another compiler than the one of the base commit.
 /// Canonical executable bytes and the accompanying, unhashed compiler report.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledPlan {
