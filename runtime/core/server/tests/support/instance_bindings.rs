@@ -2397,11 +2397,13 @@ async fn a_rule_without_an_offer_tells_only_those_who_may_know_the_reason() {
     }
     let source = r#"
 import {
-    pattern,type AnyOf,type Confidential,type Default,type PatternState,
+    pattern,type AnyOf,type Confidential,type Default,type PatternState,type Principal,
+    type UserRole,
 } from "@commonfabric/pattern-language";
 type User<S> = {type:"https://commonfabric.org/cfc/atom/User";subject:S};
 type State = {
-    text:Confidential<Default<string,"secret">,readonly [User<"FIRST">]>;
+    first:Principal;
+    text:Confidential<Default<string,"secret">,readonly [UserRole<"first">]>;
     flag:Confidential<Default<boolean,true>,readonly [AnyOf<readonly [User<"FIRST">,User<"SECOND">]>]>;
 };
 export const Page = pattern((s:PatternState<State>)=>({text:s.text, chosen:s.flag ? s.text : "x"}));
@@ -2409,7 +2411,8 @@ export const Page = pattern((s:PatternState<State>)=>({text:s.text, chosen:s.fla
     .replace("FIRST", &did(&id(1)))
     .replace("SECOND", &did(&id(2)));
     let lock = save_as(&mut owner, space, &source, 20, true).await;
-    let root = instance(&mut owner, space, &lock, 21, &[]).await;
+    let first = [("first", text(&did(&id(1))))];
+    let root = instance(&mut owner, space, &lock, 21, &first).await;
     designate(&mut owner, root).await;
     let source = r#"
 import {
