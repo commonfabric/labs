@@ -2103,6 +2103,17 @@ pub(crate) mod tests {
         );
     }
 
+    /// Takes a maintenance turn as a mounted space does, and returns whether it
+    /// ended a build.
+    fn turn(store: &mut Store, checked: &mut Checked) -> bool {
+        assert!(store.text_maintenance_pending());
+        if store.text_build_turn() {
+            return ExecSpaceCore::advance_text_build(store, checked).unwrap();
+        }
+        store.maintain_text_indexes().unwrap();
+        false
+    }
+
     /// A store whose rows arrived in another order than that of their
     /// identifiers. Every fifth row belongs to a person.
     fn unindexed(path: &std::path::Path, plan: &ExecutablePlan, rows: u32) -> Store {
@@ -2269,8 +2280,7 @@ pub(crate) mod tests {
             let mut live: BTreeSet<_> = (0..ROWS).collect();
             let (mut next, mut steps) = (ROWS, 0);
             loop {
-                assert!(store.text_maintenance_pending());
-                let done = ExecSpaceCore::advance_text_build(&mut store, checked).unwrap();
+                let done = turn(&mut store, checked);
                 steps += 1;
                 let clearing = store
                     .text_builds()
@@ -2368,7 +2378,7 @@ pub(crate) mod tests {
             directory.index.id
         );
         while count(&entries) == 0 {
-            assert!(!ExecSpaceCore::advance_text_build(&mut store, checked).unwrap());
+            assert!(!turn(&mut store, checked));
         }
         let mut rows = store.read(|s| s.scan_relation(relation)).unwrap();
         rows.retain(|row| row.partition == 0);
@@ -2385,7 +2395,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         assert_eq!(count("SELECT count(*) FROM search_rows"), 1498);
-        while !ExecSpaceCore::advance_text_build(&mut store, checked).unwrap() {}
+        while !turn(&mut store, checked) {}
         assert_eq!(count("SELECT count(*) FROM search_members"), 1498 + 1198);
         assert_eq!(count("SELECT count(*) FROM search_rows"), 1498);
     }
@@ -2418,7 +2428,7 @@ pub(crate) mod tests {
         .unwrap();
         let checked = &mut Checked::default();
         let sites = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, checked).unwrap();
-        while !ExecSpaceCore::advance_text_build(&mut store, checked).unwrap() {}
+        while !turn(&mut store, checked) {}
         let site = &sites.sites[&plan.header.lineage][&QUERY];
         let members: u32 = db
             .query_row(
