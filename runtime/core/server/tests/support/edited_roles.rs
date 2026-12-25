@@ -805,3 +805,123 @@ async fn another_pattern_does_not_change_the_people_of_a_role() {
     }
     server.stop().await;
 }
+
+/// Everything that the open pages have received and not read yet.
+async fn drain(tabs: &mut [Socket]) {
+    for tab in tabs {
+        while let Ok(Some(Ok(_))) = timeout(Duration::from_millis(50), tab.next()).await {}
+    }
+}
+
+/// Prints how long a note takes to every open page: alone, right after Carl joined
+/// the list, and right after Carl left it.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn measure_a_changed_role() {
+    let everybody = |count: u32| {
+        let digest = |n: u32| {
+            let mut digest = [77; 32];
+            digest[..4].copy_from_slice(&n.to_le_bytes());
+            Some(text(&did(&digest)))
+        };
+        let mut list: Vec<_> = [ANA, BEN]
+            .iter()
+            .map(|&n| Some(text(&did(&id(n)))))
+            .collect();
+        list.extend((2..count).map(digest));
+        Value::Array(list)
+    };
+    let leave = "const leave = handler<void, State>((_, s, {issuer}) => {\n    \
+        s.bakers = s.bakers.filter(baker => baker !== issuer);\n});\nconst nobody =";
+    let source = BAKERY.replacen("const nobody =", leave, 1).replacen(
+        "nobody: nobody(s)",
+        "leave: leave(s), nobody: nobody(s)",
+        1,
+    );
+    for count in [2, 100, 1000] {
+        for pages in [1, 20] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::start(dir.path(), 99).await;
+            let (mut ana, space) = setup(&server).await;
+            admit(&mut ana, space).await;
+            let page = pattern(&mut ana, space, &source, 20).await;
+            let given = [("bakers", everybody(count))];
+            let app = instance(&mut ana, space, &page, 21, &given).await;
+            invoke_unit(&mut ana, app, "first", 22).await;
+            let mut tabs = vec![];
+            for _ in 0..pages {
+                tabs.push(stay(&server, BEN, app, &page).await);
+            }
+            let mut carl = server.connect(CARL).await;
+            let mut times = [vec![], vec![], vec![]];
+            let mut nonce = 30;
+            for _ in 0..10 {
+                for (times, verb) in times.iter_mut().zip([None, Some("join"), Some("leave")]) {
+                    drain(&mut tabs).await;
+                    let start = std::time::Instant::now();
+                    if let Some(verb) = verb {
+                        invoke_unit(&mut carl, app, verb, nonce).await;
+                    }
+                    invoke_unit(&mut ana, app, "second", nonce + 1).await;
+                    for tab in &mut tabs {
+                        assert!(gets_words(tab, "the second note").await);
+                    }
+                    times.push(start.elapsed().as_micros());
+                    nonce += 2;
+                }
+            }
+            let [note, join, leave] = times.map(|mut times| {
+                times.sort_unstable();
+                times[5]
+            });
+            let database = super::instance_bindings::database(dir.path(), space.0);
+            drop((tabs, carl, ana));
+            server.stop().await;
+            let store = commonfabric_core_store::binding::Store::open(database).unwrap();
+            let labels = commonfabric_core_store::labels::LabelStore::open(&store).unwrap();
+            let classes = labels.next_class(0).unwrap();
+            println!(
+                "ROLE people={count} pages={pages} note_us={note} join_and_note_us={join} \
+                 leave_and_note_us={leave} classes={classes}"
+            );
+        }
+    }
+}
+
+/// Prints how many commits 100 messages take that an open page sends at once, in a
+/// space where a pattern has a role.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn measure_commits_of_messages() {
+    for round in 0..5 {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let (mut ana, space) = setup(&server).await;
+        admit(&mut ana, space).await;
+        let page = pattern(&mut ana, space, BAKERY, 20).await;
+        let given = [("bakers", people(&[ANA, BEN]))];
+        let app = instance(&mut ana, space, &page, 21, &given).await;
+        let mut tab = stay(&server, ANA, app, &page).await;
+        let mut message = unit_event(&mut ana, app, "second", 22).await;
+        let before = ids(&rows(&mut ana, space, 10, None).await).len();
+        let start = std::time::Instant::now();
+        for n in 100..200u8 {
+            message.client_event_id = vec![n; 32];
+            let bytes = ClientMessage::Event(message.clone()).encode().unwrap();
+            tab.send(Message::Binary(bytes.into())).await.unwrap();
+        }
+        let mut answers = 0;
+        while answers < 100 {
+            let next = timeout(LIMIT, tab.next()).await.unwrap();
+            if let Message::Binary(bytes) = next.unwrap().unwrap()
+                && let Ok((frame, _)) = FrameMessage::decode_batch(&bytes)
+            {
+                answers += frame.outcomes.len();
+            }
+        }
+        let time = start.elapsed().as_millis();
+        let commits = ids(&rows(&mut ana, space, 10, None).await).len() - before;
+        println!("COMMITS round={round} messages=100 commits={commits} ms={time}");
+        server.stop().await;
+    }
+}
