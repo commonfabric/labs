@@ -306,6 +306,8 @@ private `condition`, and at the latest with change 10 of plan 13, whose notice
 names this form: let a conditional expression add the label of the condition to
 its result, and not to the branch label. This holds if each arm only passes on a
 constant or a stored value. Otherwise an amount can depend on the condition.
+Between the expressions of a view this is done already (LABEL-31), because a view
+writes nothing.
 
 ## Stored data and running clients
 
@@ -340,7 +342,7 @@ after changes 2 and 4, and two servers that exchange data both need 3b.
 In XSPACE-65, an answer holds for the stated time, and only an act needs a fresh
 one. XSPACE-68 names the clause and not a list. PLAN-76, PLAN-80 and PLAN-87
 change with change 5, and CORE-73 (fuel) with its constant charge. STORE-76 and
-STORE-83 change with 5a. D12, LABEL-31 and PLAN-40 stay.
+STORE-83 change with 5a. D12, LABEL-31 and PLAN-40 stay for handlers and rules.
 
 CFC §8.12.5 gets the two labels of a write from
 [specs#173](https://github.com/commonfabric/specs/pull/173), which is open.

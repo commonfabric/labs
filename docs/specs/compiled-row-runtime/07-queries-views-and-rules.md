@@ -656,7 +656,8 @@ computation never receives an unavailable value as if it were data.
   error, with the label of the fault (CORE-58), and so has each variable
   and collection it could have changed. The other expressions keep their
   values, and so do the other properties of an object that one of them is
-  part of. A statement that gives no value is part of no expression if it
+  part of. What an expression branched on stays with it within the same bounds
+  (LABEL-31). A statement that gives no value is part of no expression if it
   changes nothing, such as a call that only checks its argument, or if it
   contains a `throw`, since the statements after it may then not run. In a
   function that computes one row of a list, its failure makes each field

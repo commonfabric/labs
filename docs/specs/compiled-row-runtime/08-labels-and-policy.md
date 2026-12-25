@@ -418,8 +418,9 @@ The reference interpreter in [Core execution](04-core-execution.md) gives
 the meaning. In summary:
 
 - **LABEL-29.** Each value carries a label. Each run of a function has one
-  _branch label_, which starts empty and only grows (D12). When a run
-  branches on a value, the value's label is joined into the branch label.
+  _branch label_, which starts empty and only grows (D12), except between the
+  expressions of a view (LABEL-31). When a run branches on a value, the value's
+  label is joined into the branch label.
 - **LABEL-30.** Everything a run returns, writes, enqueues, or faults with
   after that point carries the branch label, whether or not the branch
   assigned it. A value that an untaken arm would have assigned, an early
@@ -473,7 +474,8 @@ the meaning. In summary:
     interpreter in the core, which gives each operation its explicit inputs
     (§8.9.1.2).
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
-  narrowing, and this design has none (PLAN-40). A list of the values the
+  narrowing. This design has one, between the expressions of a view, and none
+  anywhere else (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
   or leaves an outer block assigns nothing and still tells an observer
   which way the branch went, a local array, `Map`, or `Set` is changed in
@@ -482,6 +484,34 @@ the meaning. In summary:
   evidence either: two paths that reach a branch at the same depth can
   carry different labels. The owner has ruled that there is no narrowing
   for now ([Rulings needed](#rulings-needed)).
+  - _In a view_, one function computes several expressions (VIEW-79). The
+    compiler chose to put them into one function, and their order in it says
+    nothing. So what one expression branches on stays with that expression.
+    With `{s.note !== "" && <b>{s.note}</b>}` beside a button that copies
+    `s.name`, the name keeps its own label, before the condition and after it.
+  - The boundary is an instruction of the view's own function that gives a
+    result, because a failure in it ends there too (VIEW-79). When it ends, the
+    branch label is again what it was before. What the instruction branched on
+    is in the label of its result. It also joins the label of each variable that
+    a block of the instruction assigns. If the instruction can change a
+    collection, directly, through another name, in a function that it calls, or
+    inside another container, it joins the label of every collection that the
+    run made so far, in whichever block it is. It does so whether or not
+    anything changed. A change branches on the value that leads to the
+    collection, so what chose the collection earlier is part of this.
+  - The executor reads from the plan, and not from the course of the run, what
+    an instruction can assign and change. It goes by types: a value that is
+    absent in this run counts like the list that it could have been. What it
+    cannot rule out counts as changed.
+  - A failure that makes collections unavailable (VIEW-79) has the label of
+    what led to them, since which ones those are depends on it.
+  - The branch label keeps growing where later expressions can depend on the
+    instruction in another way: if a block of it can leave the block that the
+    instruction is in, as with an early `return`, and if it has no result, since
+    a failure in it then ends more than itself. Inside a function that the view
+    calls, it keeps growing until that function returns.
+  - Fuel is spent by the run as a whole. A view that runs out of it is
+    unavailable as a whole, under the label of everything it read (LABEL-117).
 - **LABEL-80.** A test for whether a row is present carries the same label
   whether it finds the row or not: the label of the key, joined with the
   existence label the relation declares for rows the test could match.
@@ -1409,7 +1439,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Gesture evidence signed by the session's signing key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
 | A label check performed by the kernel in the browser | Accepted for a value derived from session-scope rows, from redacted label entries. |
 | Guest frames as opaque functions | A guest frame's output carries the join of everything delivered to it. |
-| Ending a branch's contribution to the branch label | There is no narrowing for now: the branch label only grows (D12, LABEL-31). |
+| Ending a branch's contribution to the branch label | There is no narrowing for now: the branch label only grows (D12, LABEL-31). The one exception: in a view, what an expression branches on stays with that expression and with what it could have changed. |
 | Membership and order labels kept apart from value labels in a projection | Kept apart. What decided membership, joins, and order goes to the existence component (LABEL-36 to LABEL-38). |
 | Fields of a joined annotation keeping separate labels | They keep separate labels. |
 | Statements, acceptance rules, and private statements kept in the issuer's partition | A statement whose existence is confidential is stored in its issuer's partition (LABEL-44). |

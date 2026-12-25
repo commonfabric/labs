@@ -645,7 +645,9 @@ The instructions, by group:
   label. The representation has no field that says so, and the rule of the
   reference interpreter, that the branch label never shrinks (D12), is the
   only rule for the reference interpreter, the executor, and the static
-  flow check (LABEL-31).
+  flow check. The one exception, between the expressions of a view, is made
+  by the executor from the function's blocks, assignments and changes to
+  collections, and a plan cannot ask for it (LABEL-31).
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues

@@ -195,6 +195,9 @@ struct Frame<'a> {
     slots: Vec<Slot>,
     next: usize,
     control_dependent: bool,
+    /// The branch label from before the instruction that runs, where the
+    /// function computes expressions of a view.
+    before: Option<TimedLabel>,
 }
 
 impl<'a> Frame<'a> {
@@ -216,6 +219,7 @@ impl<'a> Frame<'a> {
             slots: arguments,
             next: 0,
             control_dependent: false,
+            before: None,
         })
     }
 
@@ -354,6 +358,10 @@ struct Machine<'p, 'e, 'k> {
     legacy_reasons: bool,
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
+    /// What each instruction that a view ran under a new condition can decide.
+    expressions: isolation::Expressions,
+    /// How many of `collections` have this branch label in theirs.
+    labelled: Vec<(TimedLabel, usize)>,
     trace_reads: bool,
     positions: Option<Positions>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -474,6 +482,8 @@ pub(crate) fn execute(
         handed: query.handed,
         legacy_reasons,
         isolated: evaluator.isolated && handler.is_none(),
+        expressions: Default::default(),
+        labelled: Default::default(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -496,6 +506,7 @@ pub(crate) fn execute(
         for (index, rows) in query.scans {
             let arg = &mut inputs[index];
             *arg = Slot::scan(rows, arg.datum.label.clone());
+            vm.collections.extend(arg.mutable.clone());
         }
         let value =
             if handler.is_none() && vm.environment.plan.endorsed_operation(function).is_some() {
@@ -666,11 +677,21 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    fn branch_label(&self) -> TimedLabel {
+        self.branch.clone().unwrap_or_else(|| self.labels.public())
+    }
+
     fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
-        if let Some(branch) = &self.branch {
-            value.label = self.labels.observe(&value.label, branch)?;
-        }
+        self.branch_into(&mut value.label)?;
         Ok(value)
+    }
+
+    /// Adds what decided that the run is here.
+    fn branch_into(&mut self, label: &mut TimedLabel) -> Step<()> {
+        if let Some(branch) = &self.branch {
+            *label = self.labels.observe(label, branch)?;
+        }
+        Ok(())
     }
 
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
@@ -1158,12 +1179,16 @@ impl<'p> Machine<'p, '_, '_> {
         #[cfg(not(target_arch = "wasm32"))] prefix: &mut Option<(Projection, TimedLabel, u64)>,
     ) -> Step<Datum> {
         loop {
+            self.end_expression(stack)?;
             self.operands = None;
             self.charge(1)?;
             let top = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
             if let Some(instruction) = top.block.instructions.get(top.next) {
                 let pc = top.next as u32;
                 top.next += 1;
+                if self.isolated && calls == self.environment.depth {
+                    top.before = Some(self.branch_label());
+                }
                 let mut resumed = None;
                 let nested = match &instruction.operation {
                     Operation::Block { arm } => Some((0, &arm.body, &arm.arguments)),
@@ -1338,9 +1363,11 @@ impl<'p> Machine<'p, '_, '_> {
             stack.truncate(leave);
             if let Some(parent) = stack.last_mut() {
                 self.publish(parent, output)?;
+                self.end_expression(stack)?;
                 #[cfg(not(target_arch = "wasm32"))]
                 // Resuming a saved prefix starts with an unconditional frame.
-                if parent.next == 4
+                if let Some(parent) = stack.last_mut()
+                    && parent.next == 4
                     && parent.unconditional()
                     && let Some((project, entry, fuel)) = prefix.take()
                 {
@@ -1381,7 +1408,7 @@ impl<'p> Machine<'p, '_, '_> {
         depth: usize,
     ) -> Step<Datum> {
         self.branch_on()?;
-        let branch = self.branch.clone().unwrap_or_else(|| self.labels.public());
+        let branch = self.branch_label();
         let mut world = std::borrow::Cow::Borrowed(self.environment.world);
         if !self.overlay.staged.is_empty() {
             super::apply_rows(
