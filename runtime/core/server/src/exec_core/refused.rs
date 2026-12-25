@@ -2,11 +2,19 @@
 //! browser is asked to subscribe again (CLIENT-25).
 
 use super::*;
+use crate::queue::Reopen;
 use commonfabric_core_store::sequencer::RowKey;
 
-/// The time after which the browser asks again, so that a page is evaluated at
-/// most once in it however often its rows change.
-pub(crate) const RETRY_AFTER_MS: u32 = 1_000;
+/// The shortest and the longest time between two evaluations of a page that
+/// reached a limit. The longest one lets a person see their page again soon
+/// after its data fits.
+pub(crate) const MIN_WAIT: Duration = Duration::from_secs(1);
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// The time between two evaluations, as a multiple of the time that the last
+/// one took. One page thereby uses at most about 5% of its space's worker,
+/// unless one evaluation takes longer than `MAX_WAIT` allows for.
+const WAIT_FACTOR: u32 = 20;
 
 /// A longer collection is not loaded for a refused page alone. A page can show
 /// a few rows of such a collection without loading it.
@@ -15,10 +23,93 @@ pub(super) const MAX_LOADED_ROWS: usize = 10_000;
 /// How many changed rows a commit reads from the store for all refused pages.
 const MAX_READ_ROWS: usize = 1_000;
 
+/// The refusal that makes the client ask again after `wait`, rounded up so that
+/// the client does not ask too soon.
+pub(crate) fn busy(wait: Duration) -> Refusal {
+    let ms = wait.as_nanos().div_ceil(1_000_000);
+    Refusal::Busy {
+        retry_after_ms: u32::try_from(ms).unwrap_or(u32::MAX),
+    }
+}
+
+/// What a session subscribes to, whatever number it gives the subscription. A
+/// smaller window is another page, since a client may ask for one at once.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Page {
+    instance: Vec<u8>,
+    view: u32,
+    parameters: Vec<u8>,
+    cursor: Vec<u8>,
+    count: Option<u32>,
+}
+
+impl Page {
+    pub(super) fn requested(request: &SubscribeMessage) -> Self {
+        Self {
+            instance: request.instance.clone(),
+            view: request.view,
+            parameters: request.parameters.clone(),
+            cursor: request.window.cursor.clone(),
+            count: Some(request.window.count),
+        }
+    }
+
+    /// The page of an open view.
+    pub(super) fn open(demand: &Demand) -> Self {
+        let view = &demand.subscription;
+        let cursor = view.window.after.map(|id| id.as_bytes().to_vec());
+        Self {
+            instance: view.instance.clone(),
+            view: view.view.0,
+            parameters: demand.parameters.clone(),
+            cursor: cursor.unwrap_or_default(),
+            count: view.window.count,
+        }
+    }
+}
+
+/// When the pages of each session that reached a limit may be evaluated again.
+/// An `unsubscribe` leaves the time as it is, so that a client cannot ask
+/// sooner with a new subscription.
+#[derive(Default)]
+pub(super) struct Waits(BTreeMap<(SessionId, Page), Instant>);
+
+impl Waits {
+    /// Records an evaluation that reached a limit at `now` and took `took`.
+    pub(super) fn begin(&mut self, id: SessionId, page: Page, now: Instant, took: Duration) {
+        self.0.retain(|_, until| *until > now);
+        let wait = took.saturating_mul(WAIT_FACTOR).clamp(MIN_WAIT, MAX_WAIT);
+        self.0.insert((id, page), now + wait);
+    }
+
+    /// The time for which the page may not be evaluated, if there is any left.
+    pub(super) fn left(&self, id: SessionId, page: &Page, now: Instant) -> Option<Duration> {
+        let until = self.0.get(&(id, page.clone()))?;
+        let left = until.saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// The time after which the client asks again. It is never shorter than
+    /// `MIN_WAIT`, so that the client asks once for changes that come together.
+    fn named(&self, id: SessionId, page: &Page, now: Instant) -> Duration {
+        self.left(id, page, now).unwrap_or_default().max(MIN_WAIT)
+    }
+
+    /// Forgets a page that was evaluated within the limits.
+    pub(super) fn end(&mut self, id: SessionId, page: Page) {
+        self.0.remove(&(id, page));
+    }
+
+    pub(super) fn end_session(&mut self, id: SessionId) {
+        self.0.retain(|(session, _), _| *session != id);
+    }
+}
+
 /// A `subscribe` that was refused at a limit.
 pub(super) struct RefusedView {
     pub actor: ActingSession,
     pub request_id: u32,
+    pub page: Page,
     pub instance: [u8; 32],
     pub plan: PlanHash,
     /// The collections that the page reads.
@@ -64,12 +155,36 @@ impl BrowserBindings {
         let view = RefusedView {
             actor,
             request_id: request.request_id,
+            page: Page::requested(request),
             instance,
             plan: hash,
             relations,
         };
         self.refused.insert((actor.id, request.sub_id), view);
         Ok(())
+    }
+
+    /// Tells the client to subscribe again to an open view that reached a
+    /// limit at `now`, in an evaluation that took `took`.
+    pub(super) fn reopen_limited(
+        &mut self,
+        id: SessionId,
+        limited: LimitedView,
+        now: Instant,
+    ) -> Reopen {
+        let LimitedView {
+            sub_id,
+            request_id,
+            page,
+            took,
+        } = limited;
+        self.waits.begin(id, page.clone(), now, took);
+        Reopen {
+            session: id,
+            sub_id,
+            request_id,
+            wait: self.waits.named(id, &page, now),
+        }
     }
 
     pub(super) fn forget_refused(&mut self, id: SessionId, sub: u32) {
@@ -91,7 +206,8 @@ impl BrowserBindings {
         labels: &LabelStore,
         changed: &[RowKey],
         time: i64,
-    ) -> Vec<(SessionId, u32, u32)> {
+        now: Instant,
+    ) -> Vec<Reopen> {
         let previous = self.previous.take();
         let mut refused = std::mem::take(&mut self.refused);
         refused.retain(|_, view| self.roots.can_read(view.actor));
@@ -145,7 +261,12 @@ impl BrowserBindings {
                 self.shows_change(view, labels, rows, changed, time)
                     .unwrap_or(false)
             })
-            .map(|((session, sub), view)| (session, sub, view.request_id))
+            .map(|((session, sub_id), view)| Reopen {
+                session,
+                sub_id,
+                request_id: view.request_id,
+                wait: self.waits.named(session, &view.page, now),
+            })
             .collect();
         self.refused = refused;
         ready
@@ -193,6 +314,15 @@ impl BrowserBindings {
     }
 }
 
+/// An open view that a commit brought to a limit.
+pub(super) struct LimitedView {
+    pub sub_id: u32,
+    pub request_id: u32,
+    pub page: Page,
+    /// How long the evaluation took that reached the limit.
+    pub took: Duration,
+}
+
 /// Those of `relations` whose rows, together with the rows that they can
 /// reference, are loaded or can be loaded for a refused page.
 fn loadable(
@@ -220,4 +350,88 @@ fn loadable(
         needed.is_disjoint(&long)
     });
     Ok(short)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(count: u32) -> Page {
+        Page {
+            instance: vec![1; 32],
+            view: 7,
+            parameters: vec![],
+            cursor: vec![],
+            count: Some(count),
+        }
+    }
+
+    /// The wait grows with the time that an evaluation took, between two bounds.
+    #[test]
+    fn a_page_waits_twenty_times_as_long_as_its_evaluation_took() {
+        let (id, now) = (SessionId(1), Instant::now());
+        for (took, wait) in [
+            (0, 1_000),
+            (50, 1_000),
+            (51, 1_020),
+            (400, 8_000),
+            (3_000, 60_000),
+            (12_000, 60_000),
+        ] {
+            let mut waits = Waits::default();
+            waits.begin(id, page(5), now, Duration::from_millis(took));
+            let named = waits.named(id, &page(5), now);
+            assert_eq!(named, Duration::from_millis(wait), "{took}");
+            assert_eq!(waits.left(id, &page(5), now), Some(named));
+            assert_eq!(waits.left(id, &page(5), now + named), None);
+        }
+    }
+
+    /// The time runs from the last evaluation, so a page that has waited for
+    /// long is named only the shortest time.
+    #[test]
+    fn a_wait_runs_from_the_last_evaluation() {
+        let (id, start) = (SessionId(1), Instant::now());
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut waits = Waits::default();
+        waits.begin(id, page(5), start, Duration::from_millis(400));
+        for (ms, left, named) in [
+            (3_000, 5_000, 5_000),
+            (7_500, 500, 1_000),
+            (90_000, 0, 1_000),
+        ] {
+            let time = waits.left(id, &page(5), after(ms)).unwrap_or_default();
+            assert_eq!(time, Duration::from_millis(left));
+            let time = waits.named(id, &page(5), after(ms));
+            assert_eq!(time, Duration::from_millis(named));
+        }
+    }
+
+    /// Only the page itself waits, and only for the session that asked for it.
+    #[test]
+    fn a_wait_holds_one_page_of_one_session() {
+        let (id, other, now) = (SessionId(1), SessionId(2), Instant::now());
+        let held = |waits: &Waits, id, count| waits.left(id, &page(count), now).is_some();
+        let mut waits = Waits::default();
+        waits.begin(id, page(5), now, Duration::ZERO);
+        waits.begin(id, page(6), now, Duration::ZERO);
+        waits.begin(other, page(5), now, Duration::ZERO);
+        // A client that is refused a window can ask for a smaller one at once.
+        assert!(!held(&waits, id, 2));
+        waits.end(id, page(5));
+        assert!(!held(&waits, id, 5) && held(&waits, id, 6) && held(&waits, other, 5));
+        waits.end_session(id);
+        assert!(!held(&waits, id, 6) && held(&waits, other, 5));
+
+        // Waits that are over take no memory once another one begins.
+        let later = now + MIN_WAIT;
+        waits.begin(id, page(6), later, Duration::ZERO);
+        assert_eq!(waits.0.len(), 1);
+    }
+
+    #[test]
+    fn a_wait_is_rounded_up_to_milliseconds() {
+        let wait = busy(Duration::from_micros(1_001));
+        assert_eq!(wait, Refusal::Busy { retry_after_ms: 2 });
+    }
 }

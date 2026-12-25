@@ -10,6 +10,7 @@ use super::{
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::argument::Argument;
+use std::time::{Duration, Instant};
 
 /// The view makes a text whose length is a stored number. `NOTES` can add a
 /// private list, whose readers alone may know that it is empty.
@@ -222,7 +223,7 @@ impl Tab<'_> {
 
     async fn receive(&mut self) -> ServerMessage {
         let message = socket::receive(&mut self.socket);
-        let limit = std::time::Duration::from_secs(30);
+        let limit = Duration::from_secs(30);
         tokio::time::timeout(limit, message)
             .await
             .expect("a message")
@@ -238,20 +239,41 @@ impl Tab<'_> {
         }
     }
 
-    /// The next message asks the browser to subscribe again.
-    #[track_caller]
-    fn asks(message: ServerMessage, sub_id: u32, request_id: u32) {
+    /// Asks for a page as `open` does, and again whenever the server says that
+    /// it is too soon. Also returns the time of the last request.
+    async fn wait_and_open(
+        &mut self,
+        page: usize,
+        sub_id: u32,
+        request_id: u32,
+    ) -> (Instant, ServerMessage) {
+        loop {
+            let asked = Instant::now();
+            let message = self.open(page, sub_id, request_id).await;
+            if !is_busy(&message) {
+                return (asked, message);
+            }
+            Tab::asks(message, sub_id, request_id).await;
+        }
+    }
+
+    /// The message asks the browser to subscribe again. Returns after the time
+    /// that it names.
+    async fn asks(message: ServerMessage, sub_id: u32, request_id: u32) {
         let ServerMessage::Refusal(refusal) = message else {
             panic!("{message:?}")
         };
-        let reason = Refusal::Busy {
-            retry_after_ms: 1_000,
+        assert_eq!((refusal.sub_id, refusal.request_id), (sub_id, request_id));
+        let Refusal::Busy { retry_after_ms } = refusal.reason else {
+            panic!("{refusal:?}")
         };
-        assert_eq!(
-            (refusal.sub_id, refusal.request_id, refusal.reason),
-            (sub_id, request_id, reason)
-        );
+        assert!(retry_after_ms <= 60_000, "{retry_after_ms}");
+        tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await;
     }
+}
+
+fn is_busy(message: &ServerMessage) -> bool {
+    matches!(message, ServerMessage::Refusal(r) if matches!(r.reason, Refusal::Busy { .. }))
 }
 
 #[track_caller]
@@ -310,7 +332,7 @@ async fn an_open_page_opens_again_when_its_data_is_within_the_limit() {
 
     call(&mut owner, page, "resize", 50, size(2e7)).await;
     for tab in [&mut *first, &mut *second] {
-        Tab::asks(tab.reply().await, 1, 11);
+        Tab::asks(tab.reply().await, 1, 11).await;
         limited(tab.open(0, 1, 13).await);
     }
 
@@ -318,7 +340,7 @@ async fn an_open_page_opens_again_when_its_data_is_within_the_limit() {
     // shows that nothing was sent to the other person before its answer.
     let text = vec![("text", Argument::Text("private".into()))];
     call(&mut owner, page, "keep", 51, text).await;
-    Tab::asks(first.reply().await, 1, 13);
+    Tab::asks(first.reply().await, 1, 13).await;
     opened(second.open(1, 3, 14).await, 3);
     limited(first.open(0, 1, 15).await);
 
@@ -333,9 +355,9 @@ async fn an_open_page_opens_again_when_its_data_is_within_the_limit() {
     }
 
     call(&mut owner, page, "resize", 53, size(3.0)).await;
-    Tab::asks(first.reply().await, 1, 15);
+    Tab::asks(first.reply().await, 1, 15).await;
     opened(first.open(0, 1, 16).await, 1);
-    Tab::asks(second.reply().await, 1, 13);
+    Tab::asks(second.reply().await, 1, 13).await;
     opened(second.open(0, 1, 16).await, 1);
     server.stop().await;
 }
@@ -373,6 +395,43 @@ async fn a_refused_page_that_nobody_waits_for_is_forgotten() {
     // Nobody is asked to subscribe before the answer to another request.
     opened(tabs[0].open(1, 3, 13).await, 3);
     refused(tabs[1].open(1, 3, 13).await, 3);
+    server.stop().await;
+}
+
+/// The server itself keeps the time between two evaluations of a page that
+/// reached a limit. A browser that asks sooner is told how long to wait, also
+/// if it has unsubscribed and uses another number.
+#[tokio::test]
+async fn a_page_that_reached_a_limit_is_not_evaluated_before_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let pages = pages(&mut owner, &page(PRIVATE_TEXTS.0, PRIVATE_TEXTS.1)).await;
+    let (app, _) = pages[0];
+    call(&mut owner, app, "resize", 50, size(2e7)).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let mut tab = Tab {
+        socket: socket::authenticate_url(url, 1).await,
+        pages: &pages,
+    };
+    // On a machine that takes more than a second for the two answers, the
+    // second one says nothing.
+    let mut request = 10;
+    loop {
+        request += 2;
+        let (asked, first) = tab.wait_and_open(0, 1, request).await;
+        limited(first);
+        let end = UnsubscribeMessage { sub_id: 1 };
+        tab.send(ClientMessage::Unsubscribe(end)).await;
+        let early = tab.open(0, 2, request + 1).await;
+        if asked.elapsed() < Duration::from_secs(1) {
+            Tab::asks(early, 2, request + 1).await;
+            break;
+        }
+    }
+    call(&mut owner, app, "resize", 51, size(3.0)).await;
+    let (_, message) = tab.wait_and_open(0, 2, request + 2).await;
+    opened(message, 2);
     server.stop().await;
 }
 
@@ -455,7 +514,7 @@ async fn a_page_over_a_long_list_opens_again_after_a_row_is_removed() {
     };
     limited(tab.open(0, 1, 11).await);
     call(&mut owner, app, "drop", 25, size(2e7)).await;
-    Tab::asks(tab.reply().await, 1, 11);
+    Tab::asks(tab.reply().await, 1, 11).await;
     opened(tab.open(0, 1, 12).await, 1);
     server.stop().await;
 }

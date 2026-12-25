@@ -135,6 +135,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// Numeric column bindings supplied by the instance installer.
@@ -250,6 +251,7 @@ pub struct BrowserBindings {
     indexes: BTreeMap<RelationKey, Vec<Index>>,
     peers: BTreeMap<SessionId, Peer>,
     refused: BTreeMap<(SessionId, u32), refused::RefusedView>,
+    waits: refused::Waits,
     /// The image before the last commit, if a page is refused at a limit.
     previous: Option<image::Root>,
     retry: Option<Arc<RetrySubscriptions>>,
@@ -500,6 +502,7 @@ impl BrowserBindings {
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
             refused: BTreeMap::new(),
+            waits: Default::default(),
             previous: None,
             retry: None,
             revisions: BTreeMap::new(),
@@ -2274,6 +2277,7 @@ impl BrowserBindings {
                     continue;
                 }
                 if !demand.remote.is_empty() && !kept {
+                    let begun = Instant::now();
                     let projected = if unavailable {
                         Err(projection::UnavailableProjection.into())
                     } else {
@@ -2289,7 +2293,12 @@ impl BrowserBindings {
                             frame.settlements.retain(|s| {
                                 peer.recipient.pending_subscription(&s.id) != Some(sub)
                             });
-                            ends.limited.push((sub, demand.request_id));
+                            ends.limited.push(refused::LimitedView {
+                                sub_id: sub,
+                                request_id: demand.request_id,
+                                page: refused::Page::open(demand),
+                                took: begun.elapsed(),
+                            });
                             continue;
                         }
                         // Withdraw the old values, keeping the demand live so a
@@ -2621,7 +2630,7 @@ impl BrowserBindings {
         self.peers.insert(id, peer);
         if result.is_ok() {
             let replaced = ends.replaced.iter().map(|first| first.sub_id);
-            for sub in replaced.chain(ends.limited.iter().map(|&(sub, _)| sub)) {
+            for sub in replaced.chain(ends.limited.iter().map(|view| view.sub_id)) {
                 self.unsubscribe(
                     CoreRead {
                         sequencer: seq,
@@ -2634,10 +2643,11 @@ impl BrowserBindings {
             }
             let refusals = ends.replaced.into_iter().map(|first| (id, first));
             deliveries.refusals.extend(refusals);
-            let limited = ends.limited.into_iter();
-            deliveries
-                .repeats
-                .extend(limited.map(|(sub, request)| (id, sub, request)));
+            let now = Instant::now();
+            for view in ends.limited {
+                let reopen = self.reopen_limited(id, view, now);
+                deliveries.reopens.push(reopen);
+            }
         }
         result
     }
@@ -3146,6 +3156,30 @@ impl Bindings for BrowserBindings {
         self.forget_refused(id, sub);
     }
 
+    fn wait_left(
+        &self,
+        id: SessionId,
+        request: &SubscribeMessage,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.waits.left(id, &refused::Page::requested(request), now)
+    }
+
+    fn begin_wait(
+        &mut self,
+        id: SessionId,
+        request: &SubscribeMessage,
+        now: Instant,
+        took: Duration,
+    ) {
+        self.waits
+            .begin(id, refused::Page::requested(request), now, took);
+    }
+
+    fn end_waits(&mut self, id: SessionId) {
+        self.waits.end_session(id);
+    }
+
     fn publish(&mut self, root: &image::Root) {
         self.root = Some(root.clone());
         self.publication.publish(&self.roots, root);
@@ -3269,7 +3303,11 @@ impl Bindings for BrowserBindings {
         let previous = read.worlds.active.get(&sub).copied();
         self.refused.remove(&sub);
         Ok(match self.first(image, &mut read, actor, &request) {
-            Ok(reply) => ViewReply::Delivery(reply),
+            Ok(reply) => {
+                let page = refused::Page::requested(&request);
+                self.waits.end(actor.id, page);
+                ViewReply::Delivery(reply)
+            }
             Err(error) => {
                 read.worlds.set_subscription(sub, previous);
                 if self
@@ -3396,8 +3434,8 @@ struct Ends {
     /// Checked empty replacements for views that the viewer may not have.
     replaced: Vec<FirstMessage>,
 
-    /// Views that reached a limit, with their last request.
-    limited: Vec<(u32, u32)>,
+    /// Views that reached a limit.
+    limited: Vec<refused::LimitedView>,
 }
 
 struct PeerProjection {
@@ -3647,8 +3685,14 @@ impl BrowserBindings {
             }
         }
         let store = resources.sequencer.store();
-        let ready = self.take_changed(store, resources.labels, &report.changed, delivery_time);
-        delivery.repeats.extend(ready);
+        let ready = self.take_changed(
+            store,
+            resources.labels,
+            &report.changed,
+            delivery_time,
+            Instant::now(),
+        );
+        delivery.reopens.extend(ready);
         Ok(delivery)
     }
 }
@@ -3664,6 +3708,26 @@ pub trait Bindings {
     }
 
     fn forget_refused(&mut self, _id: SessionId, _sub: u32) {}
+
+    fn wait_left(
+        &self,
+        _id: SessionId,
+        _request: &SubscribeMessage,
+        _now: Instant,
+    ) -> Option<Duration> {
+        None
+    }
+
+    fn begin_wait(
+        &mut self,
+        _id: SessionId,
+        _request: &SubscribeMessage,
+        _now: Instant,
+        _took: Duration,
+    ) {
+    }
+
+    fn end_waits(&mut self, _id: SessionId) {}
 
     fn resync_withdrawn(
         &mut self,
@@ -4320,6 +4384,29 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
 
     fn forget_refused(&mut self, id: SessionId, sub: u32) {
         self.bindings.forget_refused(id, sub);
+    }
+
+    fn wait_left(
+        &self,
+        id: SessionId,
+        request: &SubscribeMessage,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.bindings.wait_left(id, request, now)
+    }
+
+    fn begin_wait(
+        &mut self,
+        id: SessionId,
+        request: &SubscribeMessage,
+        now: Instant,
+        took: Duration,
+    ) {
+        self.bindings.begin_wait(id, request, now, took);
+    }
+
+    fn end_waits(&mut self, id: SessionId) {
+        self.bindings.end_waits(id);
     }
 
     fn resync_withdrawn(

@@ -447,12 +447,17 @@ states what a committed outcome and a refusal carry:
   the space. When a commit changes, adds, or removes a row of the view's own
   pattern that this person may read completely, the server sends one `busy`
   that names the refused `subscribe`, and the client subscribes again after
-  the stated time of one second. The server evaluates a refused view for no
-  other reason, so it is evaluated at most once per such commit and once per
-  second. Other changes, such as one to an instance of another pattern or the
-  passing of time, send no `busy`. Neither does the removal of a row from a
-  long collection that the server has not loaded, because it cannot tell who
-  could read the row.
+  the stated time. The server evaluates a refused view for no other reason.
+  It waits after an evaluation that reached a bound for twenty times as long
+  as the evaluation took, but at least one second and at most one minute, so
+  that one view takes only a small part of the time of its space. The `busy`
+  states what is left of this time, or one second if less is left. A
+  `subscribe` of the same view and window that comes from the session before
+  the time is over is answered with `busy` and what is left, and evaluates
+  nothing. A new session does not wait. Other changes, such as one to an
+  instance of another pattern or the passing of time, send no `busy`. Neither
+  does the removal of a row from a long collection that the server has not
+  loaded, because it cannot tell who could read the row.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not

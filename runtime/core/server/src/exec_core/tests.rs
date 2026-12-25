@@ -946,18 +946,30 @@ fn a_refused_page_loads_only_a_short_list() -> HostResult<()> {
         assert_eq!(root.relation(relation).is_some(), !long);
         core.bindings.publish(&root);
 
-        let asked = vec![(actor.id, request.sub_id, request.request_id)];
+        let now = std::time::Instant::now();
+        let asked = || {
+            vec![crate::queue::Reopen {
+                session: actor.id,
+                sub_id: request.sub_id,
+                request_id: request.request_id,
+                wait: refused::MIN_WAIT,
+            }]
+        };
         let removed = row(1).id;
         store.write(|w| w.delete(relation, &removed))?;
         let changed = [(relation, removed)];
-        let ready = core.bindings.take_changed(&store, &labels, &changed, time);
-        assert_eq!(ready, if long { vec![] } else { asked.clone() });
+        let ready = core
+            .bindings
+            .take_changed(&store, &labels, &changed, time, now);
+        assert_eq!(ready, if long { vec![] } else { asked() });
         if long {
             let added = row(rows + 1);
             store.write(|w| w.upsert(relation, &added))?;
             let changed = [(relation, added.id)];
-            let ready = core.bindings.take_changed(&store, &labels, &changed, time);
-            assert_eq!(ready, asked);
+            let ready = core
+                .bindings
+                .take_changed(&store, &labels, &changed, time, now);
+            assert_eq!(ready, asked());
         }
     }
     Ok(())

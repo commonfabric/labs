@@ -2082,10 +2082,13 @@ impl Engine {
                     client.session.unsubscribed(first.sub_id);
                     self.end(client, first.sub_id)?;
                 }
-                for &(session, sub_id, request_id) in &delivery.repeats {
-                    if session == id {
+                for reopen in &delivery.reopens {
+                    if reopen.session == id {
+                        let sub_id = reopen.sub_id;
                         client.session.expect_reply();
-                        client.session.repeat(sub_id, request_id);
+                        client
+                            .session
+                            .reopen(sub_id, reopen.request_id, reopen.wait);
                         self.end(client, sub_id)?;
                     }
                 }

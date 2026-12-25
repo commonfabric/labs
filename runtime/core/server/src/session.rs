@@ -290,10 +290,10 @@ impl Session {
     }
 
     /// Ends an open view, if `sub_id` is one, and tells the client to subscribe
-    /// again (CLIENT-25). `request_id` names the request of a view that is not
-    /// open. The message counts as a reply, so a caller that answers no request
-    /// calls `expect_reply` first.
-    pub fn repeat(&self, sub_id: u32, request_id: u32) {
+    /// again after `wait` (CLIENT-25). `request_id` names the request of a view
+    /// that is not open. The message counts as a reply, so a caller that answers
+    /// no request calls `expect_reply` first.
+    pub fn reopen(&self, sub_id: u32, request_id: u32, wait: std::time::Duration) {
         let ended = self
             .output
             .lock()
@@ -304,9 +304,7 @@ impl Session {
             seq: 0,
             sub_id,
             request_id: ended.map_or(request_id, |view| view.opened),
-            reason: crate::protocol::Refusal::Busy {
-                retry_after_ms: crate::exec_core::refused::RETRY_AFTER_MS,
-            },
+            reason: crate::exec_core::refused::busy(wait),
         }));
     }
 
