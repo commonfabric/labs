@@ -249,8 +249,9 @@ export interface Suite {
    * for a suite whose units hold tests written in different files, as a
    * Rust target's tests are written in its modules' files. A change
    * touching such a unit makes mandatory only its tests written in a file
-   * the change names. Absent, a change touching a unit makes all its tests
-   * mandatory.
+   * the change names, unless `unitsForChange` maps the change onto the unit,
+   * which makes all its tests mandatory. Absent, a change touching a unit
+   * makes all its tests mandatory.
    */
   filesOfTest?(unit: Unit, test: TestIdentity): readonly string[];
 

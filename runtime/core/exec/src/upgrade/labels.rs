@@ -115,7 +115,10 @@ impl Classes {
             Index::Owner => true,
         });
         let missing = missing_defaults(plan, relation, |id| {
-            row.fields.contains_key(&id) || row.field_labels.contains_key(&id)
+            // A required field has a label and no value if a wish or a link
+            // supplied it. If it has a default now, that is its value.
+            row.fields.contains_key(&id)
+                || row.field_labels.contains_key(&id) && def.fields[&FieldId(id)].ty.optional
         })?;
         for given in missing {
             if let Some(value) = given.value {

@@ -223,5 +223,36 @@
     "refused": [
       "fill:red"
     ]
+  },
+  "transform": {
+    "accepted": [
+      "translate(3 4) rotate(-45)",
+      "rotate(45 50 50)",
+      "scale(2)",
+      "scale(-1,1)",
+      "translate(1e2)\n,rotate(+.5)",
+      "scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1)"
+    ],
+    "refused": [
+      "",
+      "none",
+      "rotate(45deg)",
+      "rotate(1 2)",
+      "rotate(1 2 3 4)",
+      "scale()",
+      "scale(1 2 3)",
+      "translate(1 2",
+      "translate(1 2))",
+      "translate((1))",
+      "translate(3.)",
+      "rotate(1e309)",
+      "skewX(3)",
+      "matrix(1 0 0 1 0 0)",
+      "translateX(3)",
+      "Rotate(1)",
+      "rotate(var(--a))",
+      "rotate(1) x",
+      "scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1) scale(1)"
+    ]
   }
 }

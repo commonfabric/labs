@@ -927,9 +927,31 @@ fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() 
     assert_eq!(row.field_labels[&6], 0);
 }
 
+/// `with_note`, and a row needs no note.
+fn with_optional_note() -> ExecutablePlan {
+    let mut p = with_note("unused");
+    let field = &mut p.relations.get_mut(&R).unwrap().fields;
+    let field = field.get_mut(&FieldId(3)).unwrap();
+    field.default = None;
+    field.ty.optional = true;
+    let ty = field.ty.clone();
+    let TypeDef::Row { fields } = &mut p.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(3), ty);
+    p
+}
+
 #[test]
 fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
-    for (restore, keep) in [("undo", true), ("undo", false), ("recovery", true)] {
+    for (restore, keep, latest) in [
+        ("undo", true, with_note("second")),
+        ("undo", false, with_note("second")),
+        ("recovery", true, with_note("second")),
+        ("undo", true, with_optional_note()),
+        ("undo", false, with_optional_note()),
+        ("recovery", true, with_optional_note()),
+    ] {
         let f = Fixture::new(restore);
         let mut s = populated_with(&f, |n| {
             let mut change = edit(n);
@@ -944,9 +966,14 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
             change
         });
         install(&mut s, 2, &with_note("first"), "note");
-        install(&mut s, 3, &with_note("second"), "revision");
+        install(&mut s, 3, &latest, "revision");
         drop(s);
         let mut s = f.open();
+        // A branch from before the note reads its rows from the log.
+        let at = s.store().read(|snapshot| {
+            commonfabric_core_store::log::rebuild_at_batch(snapshot, 0, 5, &[REL])
+        });
+        assert!(!at.unwrap()[&REL][&[10; 32]].fields.contains_key(&3));
         if restore == "undo" {
             s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
                 .unwrap();

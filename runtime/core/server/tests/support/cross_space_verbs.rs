@@ -331,7 +331,7 @@ impl Spaces {
         let row = client::session_key(self.view.1, RelationId(relation), partition);
         let public = commonfabric_core_kernel::LabelDictionary::new().public();
         let value = Datum::new(value, public);
-        event.session_values.insert((row, FieldId(field)), value);
+        (event.session_values.fields).insert((row, FieldId(field)), value);
         let bytes = commonfabric_core_abi::Core::encode_event(&event).unwrap();
         match ClientMessage::decode(&bytes).unwrap() {
             ClientMessage::Event(event) => event,
@@ -473,7 +473,7 @@ async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outc
 
 /// Reads a view once. A call or a rule can hold the space for a moment, and the
 /// server then says when to ask again.
-async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
+pub(super) async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -> Vec<u8> {
     match answered(socket, instance, view).await {
         ServerMessage::First(first) => first.rows,
         other => panic!("{other:?}"),

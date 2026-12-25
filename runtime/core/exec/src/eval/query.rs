@@ -5,7 +5,7 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{ExecutionOrigin, Limit, Positions, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
@@ -202,6 +202,7 @@ pub(super) fn evaluate(
         omitted_fuel: 0,
         row_bytes: 0,
         unavailable: Vec::new(),
+        positions: Default::default(),
     };
     let result = read.query(query, arguments);
     // VIEW-8 includes the first refusal and its observation. Check headroom
@@ -235,10 +236,7 @@ pub(super) fn evaluate(
         read.out_of_fuel();
     }
     read.counts.fuel_used += budget - read.fuel.remaining();
-    if let Some(outcome) = &mut read.counts.unavailable {
-        read.observation = cfc::join(read.labels, &read.observation, &outcome.label)?;
-        outcome.label = read.observation.clone();
-    }
+    read.label_failure()?;
     read.counts.query_fault_label = result.is_err().then(|| read.observation.clone());
     read.counts.limited = matches!(result, Err(Refusal::Limit));
     let (mut rows, cursors) = result?;
@@ -316,6 +314,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         };
         let (params, _) = read.parameters(id, query, arguments).ok()?;
         read.window_prefix(id, &params)
@@ -354,6 +353,8 @@ struct Read<'a, 'b> {
     omitted_fuel: u64,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
+    /// The lists that the functions of this evaluation search for a row.
+    positions: Positions,
 }
 
 /// The state of a read before a shortcut that may be abandoned.
@@ -374,6 +375,15 @@ struct Unavailable {
 }
 
 impl Read<'_, '_> {
+    /// A failure depends on everything that was read before it.
+    fn label_failure(&mut self) -> Result<(), Refusal> {
+        if let Some(outcome) = &mut self.counts.unavailable {
+            self.observation = cfc::join(self.labels, &self.observation, &outcome.label)?;
+            outcome.label = self.observation.clone();
+        }
+        Ok(())
+    }
+
     fn charge(&mut self, amount: usize) -> Result<(), Refusal> {
         self.fuel
             .charge(amount as u64)
@@ -2634,6 +2644,7 @@ impl Read<'_, '_> {
         mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
+        inputs.positions = Some(self.positions.clone());
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {
@@ -3466,6 +3477,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         }
     }
 
@@ -3487,9 +3499,12 @@ impl Evaluator<'_> {
         let Some(output) = self.delivered_slot(query, slot, caller)? else {
             return Ok(None);
         };
+        let output = counters.delivered(output)?;
         let params = self.window_parameters(query, window, caller, labels, true)?;
         let mut read = self.window_read(output, labels, fuel, counters);
-        let (_, count) = read.window_bounds(window, &params, None)?;
+        let bounds = read.window_bounds(window, &params, None);
+        read.label_failure()?;
+        let (_, count) = bounds?;
         if output.rows.len() > count {
             return Err(Refusal::Refused);
         }
@@ -3529,8 +3544,11 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         let params = self.window_parameters(query, window, caller, labels, false)?;
+        counters.unavailable = None;
         let mut read = self.window_read(output, labels, fuel, counters);
-        let mut rows = read.window(&output.rows, window, &params, None)?;
+        let rows = read.window(&output.rows, window, &params, None);
+        read.label_failure()?;
+        let mut rows = rows?;
         // Which rows are inside the window depends on all of them.
         for row in &mut rows {
             row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;

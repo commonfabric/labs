@@ -915,12 +915,15 @@ impl Live {
             Source::Event(_) => return None,
         };
         // The page sends the session's fields with its event.
-        let session = Core::session_inputs(&event.session_values, &public, &Default::default())?;
-        if let Some((_, value)) = session
-            .iter()
+        let tab = Core::tab_values(&event.session_values, &public, &Default::default())?;
+        if let Some((_, value)) = (tab.fields.iter())
             .find(|((key, field), _)| key.relation == column.relation && *field == column.field)
         {
             return Some(value.instances());
+        }
+        if let Some(rows) = tab.lists.get(&column.relation) {
+            let named = rows.iter().filter_map(|row| row.fields.get(&column.field));
+            return Some(named.flat_map(Datum::instances).collect());
         }
         let rows = state.world.rows.iter();
         let rows = rows.filter(|(key, _)| key.relation == column.relation);
@@ -1135,17 +1138,12 @@ impl Live {
     }
 
     /// The plan with the names of its lock, or `None` if the space no longer has
-    /// its source or this build refuses the plan.
+    /// the lock or this build refuses the plan.
     pub(in crate::directory) fn program(
         &self,
         hash: PlanHash,
     ) -> HostResult<Option<super::super::compose::Program>> {
-        let Some(files) = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.source_bundle(hash))?
-            .and_then(|bundle| bundle.files)
-        else {
+        let Some(lock) = self.core.plan_lock(hash)? else {
             return Ok(None);
         };
         let assets = match self.application.assets(self.core.store(), hash) {
@@ -1158,9 +1156,7 @@ impl Live {
             assets => assets?,
         };
         Ok(super::super::compose::Program::installed(
-            assets,
-            hash,
-            &files.lock,
+            assets, hash, &lock,
         ))
     }
 

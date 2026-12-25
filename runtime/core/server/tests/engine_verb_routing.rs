@@ -719,7 +719,7 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     refresh.target = Some(client::Target::Refresh);
     let relation = lock.relations.active["entry#Topics/PerSession"];
     let partition = u32::from_le_bytes(installed::id(1)[..4].try_into().unwrap()).max(1);
-    refresh.session_values.insert(
+    refresh.session_values.fields.insert(
         (
             client::session_key(browser.instance, RelationId(relation), partition),
             FieldId(lock.fields[&relation].active["draft"]),
@@ -2792,7 +2792,7 @@ impl Shelves {
         let instance = event.instance.as_slice().try_into().unwrap();
         let row = client::session_key(instance, RelationId(relation), partition);
         let value = Datum::new(value, LabelDictionary::new().public());
-        event.session_values.insert((row, field), value);
+        event.session_values.fields.insert((row, field), value);
     }
 
     /// Who made each call that the shelf ran, from the rows that the shelf owns.
@@ -3240,7 +3240,7 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
                 let row = client::session_key(instance, RelationId(relation), partition);
                 let draft = Value::Text("my reason".into());
                 let draft = Datum::new(draft, LabelDictionary::new().public());
-                event.session_values.insert((row, field), draft);
+                event.session_values.fields.insert((row, field), draft);
             }
             let outcome = settle(&mut page, &event).await;
             let class = match outcome {
@@ -3295,4 +3295,50 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
     ];
     expected.sort_by_key(|vote| format!("{vote:?}"));
     assert_eq!(votes, expected);
+}
+
+/// A call from outside a page has no tab, so nobody states its lists (CLIENT-53).
+/// The handler runs on the declared default.
+#[tokio::test]
+async fn a_call_without_a_page_finds_no_list_of_a_tab() {
+    let board = [
+        (
+            "title: Default",
+            "lines: PerSession<Default<{ text: string }[], []>>;\n  title: Default",
+        ),
+        (
+            r#"const file = handler<void, Pick<Board, "title">>((_, s) => {
+  s.title = "Filed";"#,
+            r#"const file = handler<void, Pick<Board, "title" | "lines">>((_, s) => {
+  s.title = `Filed ${s.lines.length}`;"#,
+        ),
+    ];
+    let engine = board.iter().fold(BOARD.to_string(), |source, (old, new)| {
+        assert!(source.contains(old));
+        source.replacen(old, new, 1)
+    });
+    let directory = engine
+        .replacen("handler, pattern,", "generateText, handler, pattern,", 1)
+        .replacen(
+            "<span>{s.title}",
+            r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b><span>{s.title}"#,
+            1,
+        );
+    for source in [engine, directory] {
+        let (dir, hash, lock, _) = seed_source(&source, false);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        let mut caller = board_caller(addr).await;
+        let mut event = socket::browser_event(&caller, 7, hash, &[1; 32]);
+        event.handler = HandlerId(lock.exports.active["verb:entry#Topics.file"]);
+        event.arguments.clear();
+        let outcome = settle(&mut caller, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        drop(caller);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let stored = stored(dir.path(), &lock, "title");
+        let title = commonfabric_core_ir::plan::Text::from("Filed 0");
+        let title = commonfabric_core_store::schema::Value::Text(title.index_key().to_vec());
+        assert_eq!(stored, [title]);
+    }
 }

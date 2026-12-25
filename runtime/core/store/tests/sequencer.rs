@@ -838,7 +838,10 @@ fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Re
     };
     let mut overlays = [
         put(row(1, 0, 1)),
-        changed(2, &|row| drop(row.fields.remove(&1))),
+        changed(2, &|row| {
+            row.fields.remove(&1);
+            row.field_labels.remove(&1);
+        }),
         changed(3, &|row| drop(row.fields.insert(1, Value::Bytes(vec![1])))),
         changed(4, &|row| drop(row.fields.insert(99, Value::Int(1)))),
         changed(5, &|row| {
