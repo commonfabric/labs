@@ -6454,6 +6454,8 @@ mod older_indexes;
 mod page_limits;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
+#[path = "support/root_references.rs"]
+mod root_references;
 #[path = "support/part_requirements.rs"]
 mod part_requirements;
 #[path = "support/plan_loads.rs"]

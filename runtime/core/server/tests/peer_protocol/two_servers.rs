@@ -24,6 +24,8 @@ use commonfabric_core_server::{
 use commonfabric_core_store::events::PrincipalId;
 use tokio::net::TcpListener;
 
+mod home_measurement;
+
 /// The texts a view shows before the expected one if it has no glitch.
 const NOTHING: [&str; 0] = [];
 

@@ -21,6 +21,9 @@ use rusqlite::{
 
 use super::{Result, probe};
 
+/// Evidence only: the rows that all connections of this process have read.
+pub static ROWS_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Work independently observed on a binding connection since it was opened
 /// or its counters were taken.
 #[derive(Clone, Copy, Debug, Default)]
@@ -351,6 +354,7 @@ impl Database {
             let mut rows = statement.query(params)?;
             while let Some(row) = rows.next()? {
                 self.update(|work| work.rows_read += 1);
+                ROWS_READ.fetch_add(1, Ordering::Relaxed);
                 if !visit(row)? {
                     break;
                 }
