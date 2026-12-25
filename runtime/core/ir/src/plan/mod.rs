@@ -1156,7 +1156,7 @@ impl Wire for InterfaceDef {
             self.commands.write(writer)?;
         }
         if self.never_relax {
-            writer.tag(0xef)?;
+            writer.tag(0xee)?;
         }
         Ok(())
     }
@@ -1313,7 +1313,7 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
-        if reader.peek_tag() == Some(0xef) {
+        if reader.peek_tag() == Some(0xee) {
             reader.tag()?;
             interface.never_relax = true;
         }
