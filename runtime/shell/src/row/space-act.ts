@@ -22,6 +22,7 @@ import {
   type ResultValue,
   spaceArguments,
   spaceVerbs,
+  type StructuralType,
 } from "@commonfabric/client/protocol";
 
 import { RowUnavailable } from "../../../client/src/driver/mod.ts";
@@ -198,11 +199,36 @@ async function callback(connect: Connect, proposal: Room | Change) {
   ) {
     throw new Error("A result verb for everyone must accept a string subject.");
   }
+  const optional = (name: string) =>
+    verb.event.kind === "record"
+      ? verb.event.fields.find((f) => f.name === name && f.optional)
+      : undefined;
+  const isScalar = (type: StructuralType | undefined, name: string) =>
+    type?.kind === "scalar" && type.name === name;
+  // A run can finish long after the view that proposed it has changed, so the
+  // verb can ask for the text that this run gave the new root.
+  const inputs = proposal.act === "create" ? optional("bindings") : undefined;
+  const entry = inputs?.type.kind === "array" &&
+      inputs.type.element.kind === "record"
+    ? inputs.type.element.fields
+    : undefined;
+  const inputId = entry?.find((f) =>
+    f.name === "id" && isScalar(f.type, "number")
+  );
+  const inputValue = entry?.find((f) =>
+    f.name === "value" && isScalar(f.type, "string")
+  );
   return async (event: string, root?: string) => {
     const w = new FrameWriter("payload");
     const text = (s: string, principal = false) => {
       w.u8(principal ? 23 : 4);
       w.text(s);
+    };
+    const fieldsInOrder = (fields: [number, () => void][]) => {
+      for (const [id, write] of fields.toSorted(([a], [b]) => a - b)) {
+        w.u32(id);
+        write();
+      }
     };
     const member = (g: Grant) => {
       w.u32(2);
@@ -214,10 +240,9 @@ async function callback(connect: Connect, proposal: Room | Change) {
     if (root && subjects) {
       // Resolve on the callback session so the server knows the destination
       // was delivered to this person before admitting the reference.
-      const target = verb.event.kind === "record"
-        ? verb.event.fields.find((f) =>
-          f.name === "target" && f.optional && f.type.kind === "instance"
-        )
+      const reference = optional("target");
+      const target = reference?.type.kind === "instance"
+        ? reference
         : undefined;
       const room = target && await resolveSettled(driver, root);
       if (
@@ -227,7 +252,40 @@ async function callback(connect: Connect, proposal: Room | Change) {
       ) {
         throw new Error("Room unavailable");
       }
-      w.u32(target ? 3 : 2);
+      const extras: [number, () => void][] = [];
+      if (target && room?.kind === "found") {
+        const { space, entity } = room;
+        extras.push([target.id, () => {
+          w.u8(29);
+          w.bytes(Uint8Array.fromHex(space));
+          w.bytes(Uint8Array.fromHex(entity));
+        }]);
+      }
+      if (
+        proposal.act === "create" && inputs && inputId && inputValue &&
+        entry?.length === 2
+      ) {
+        const texts = proposal.bindings.flatMap(({ id, value }) =>
+          typeof value === "string" ? [{ id, value }] : []
+        );
+        extras.push([inputs.id, () => {
+          w.u8(8);
+          w.u32(texts.length);
+          for (const { id, value } of texts) {
+            const fields: [number, () => void][] = [
+              [inputId.id, () => {
+                w.u8(3);
+                w.f64(id);
+              }],
+              [inputValue.id, () => text(value)],
+            ];
+            w.u8(9);
+            w.u32(fields.length);
+            fieldsInOrder(fields);
+          }
+        }]);
+      }
+      w.u32(2 + extras.length);
       w.u32(0);
       text(root);
       w.u32(1);
@@ -237,12 +295,7 @@ async function callback(connect: Connect, proposal: Room | Change) {
         w.u8(9);
         member(g);
       }
-      if (target && room?.kind === "found") {
-        w.u32(target.id);
-        w.u8(29);
-        w.bytes(Uint8Array.fromHex(room.space));
-        w.bytes(Uint8Array.fromHex(room.entity));
-      }
+      fieldsInOrder(extras);
     } else if (change) member(change);
     else w.u32(0);
     committed(

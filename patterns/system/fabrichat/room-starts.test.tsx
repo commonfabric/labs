@@ -70,3 +70,62 @@ export const interleaved =
       }]),
     ];
   });
+
+/** The shell can finish a creation long after its proposal was discarded. */
+export const resumed =
+  test("gives a resumed creation the title of its own proposal", (t) => {
+    const ada = t.owner("Ada");
+    const bea = t.writer("Bea");
+    const contact = Delivery({
+      proposals: [{
+        session: 0,
+        title: "Bea",
+        direct: true,
+        recipient: bea,
+      }],
+    });
+    const manager = Delivery({});
+    return [
+      ada.sends(manager.propose, { title: "Garden" }),
+      ada.sends(
+        manager.propose,
+        ({ read }) => ({
+          title: "Direct chat",
+          recipient: read(contact.recipient),
+        }),
+      ),
+      ada.sends(manager.propose, { title: "Kitchen" }),
+      ada.sends(
+        manager.created,
+        {
+          root: "cf://localhost/garden/~root",
+          subjects: [],
+          bindings: [{ id: 1, value: "Garden" }],
+        },
+      ),
+      ada.sees(manager.rooms, [{ title: "Garden", direct: false }]),
+      ada.sees(manager.proposed, "Kitchen"),
+      ada.sends(
+        manager.created,
+        ({ read }) => ({
+          root: "cf://localhost/direct/~root",
+          subjects: [{ role: "writer", subject: read(contact.recipient) }],
+          bindings: [{ id: 1, value: "Direct chat" }],
+        }),
+      ),
+      ada.sends(
+        manager.created,
+        {
+          root: "cf://localhost/kitchen/~root",
+          subjects: [],
+          bindings: [{ id: 1, value: "Kitchen" }],
+        },
+      ),
+      ada.sees(manager.rooms, [
+        { title: "Garden", direct: false },
+        { title: "Direct chat", direct: true },
+        { title: "Kitchen", direct: false },
+      ]),
+      ada.sees(manager.proposed, undefined),
+    ];
+  });

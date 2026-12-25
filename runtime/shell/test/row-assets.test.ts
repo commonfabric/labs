@@ -947,9 +947,10 @@ for (const restart of [false, true]) {
               file,
               `
         import { handler, myRole, pattern, UI, type Default, type Principal, type PatternState } from "@commonfabric/pattern-language";
-        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, ""> }
-        const created = handler<{root:string;subjects:{role:string;subject:Principal}[]}, List>((event, state) => {
+        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, "">; given: Default<string, ""> }
+        const created = handler<{root:string;subjects:{role:string;subject:Principal}[];bindings?:{id:number;value:string}[]}, List>((event, state) => {
           state.address = event.root;
+          state.given = (event.bindings ?? []).map((b) => b.id + "=" + b.value).join();
         });
         export default pattern((s: PatternState<List>) => ({
           created: created(s),
@@ -957,7 +958,7 @@ for (const restart of [false, true]) {
             <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${
                 input("title")
               },value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
-            <span>{myRole()}</span><strong>{s.address}</strong>
+            <span>{myRole()}</span><strong>{s.address}</strong><em>{s.given}</em>
           </div>
         }));
       `,
@@ -1024,6 +1025,9 @@ for (const restart of [false, true]) {
             const result = page.locator("strong").filter({ hasText: "cf://" });
             await result.waitFor({ timeout: 10000 });
             const room = await result.innerText();
+            await page.getByText(`${input("title")}=Design club`, {
+              exact: true,
+            }).waitFor();
             expect(preflights).toBe(0);
             expect(room).not.toBe(source);
             if (restart) {
