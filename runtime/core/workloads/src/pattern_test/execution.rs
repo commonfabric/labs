@@ -1940,6 +1940,43 @@ impl Runner<'_> {
             }
             None => None,
         };
+        // An event keeps the optional references that it does not write, also
+        // where the row is gone and the event read them as absent (DATA-15).
+        let written: std::collections::BTreeSet<_> = changes
+            .iter()
+            .filter_map(|entry| match &entry.change {
+                Change::Set(key, field, _) => Some((key, *field)),
+                _ => None,
+            })
+            .collect();
+        let mut kept = Map::new();
+        for key in &touched {
+            let def = &plan.relations[&key.relation];
+            let fields = def.fields.iter().filter(|(id, field)| {
+                client::has_optional_reference(&plan, &field.ty) && !written.contains(&(key, **id))
+            });
+            let fields: Vec<_> = fields.map(|(&id, _)| id).collect();
+            if def.scope == Scope::PerSession || fields.is_empty() {
+                continue;
+            }
+            let rel = RelationKey {
+                lineage: plan.header.lineage,
+                relation: key.relation,
+            };
+            let stored = self.store.read(|s| s.get(rel, key.id.as_bytes()));
+            let Some(stored) = stored.map_err(debug)? else {
+                continue;
+            };
+            let values: Map<_, _> = fields
+                .into_iter()
+                .filter_map(|id| {
+                    let label = stored.field_labels.get(&id.0).copied();
+                    let label = label.unwrap_or(stored.labels.derived);
+                    Some((id, (stored.fields.get(&id.0)?.clone(), label)))
+                })
+                .collect();
+            kept.insert(key.clone(), values);
+        }
         let mut class = |v: &TimedLabel| -> Result<u32> {
             let label = self.labels.resolve(v).map_err(debug)?;
             if let Some(id) = classes.find_class(label) {
@@ -1992,8 +2029,13 @@ impl Runner<'_> {
             };
             let order = snap.world.row_order.get(&key).cloned();
             if def.scope != Scope::PerSession {
+                let kept = kept.remove(&key).unwrap_or_default();
                 let mut fields = Map::new();
                 for (&k, v) in &row.fields {
+                    if let Some((value, _)) = kept.get(&k) {
+                        fields.insert(k.0, value.clone());
+                        continue;
+                    }
                     let v = initial_text.get(&(key.clone(), k)).unwrap_or(v);
                     if matches!(*v.value, Value::Undefined) {
                         continue;
@@ -2005,7 +2047,11 @@ impl Runner<'_> {
                 }
                 let mut field_labels = Map::new();
                 for (&k, v) in &row.fields {
-                    field_labels.insert(k.0, class(&v.label)?);
+                    let label = match kept.get(&k) {
+                        Some((_, label)) => *label,
+                        None => class(&v.label)?,
+                    };
+                    field_labels.insert(k.0, label);
                 }
                 let labels = binding::RowLabels {
                     declared: public,

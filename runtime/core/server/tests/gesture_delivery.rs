@@ -887,9 +887,10 @@ async fn everyone_sees_the_defaults_of_a_page_with_user_state() {
         assert_eq!(app.view(i).one("span").text, expected);
     }
     // Only the person who pressed the button has a row.
-    let owners = app
-        .stored_owners(&plan, &format!("{}/PerUser", plan.root))
+    let rows = app
+        .stored_rows(&plan, &format!("{}/PerUser", plan.root))
         .await;
+    let owners = rows.iter().map(|row| row.owner).collect::<Vec<_>>();
     assert_eq!(owners, [installed::id(4)]);
 }
 
@@ -1816,16 +1817,25 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     }
     assert_eq!(texts(&app, 1), ["1", "Boats", "Harbor", "Harbor", "Harbor"]);
     assert_eq!(texts(&app, 2), ["1", "Boats", "Harbor", "Harbor", "none"]);
+    let report = async |app: &mut Harness, caption: &str| {
+        let outcome = app.fire(1, click("Report")).await.outcome;
+        let committed = matches!(outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{caption}: {outcome:?}");
+        for viewer in 0..3 {
+            assert_eq!(app.view(viewer).one("i").text, caption, "{viewer}");
+        }
+    };
+    report(&mut app, "Harbor").await;
 
     let removed = app.fire(0, click("Remove")).await;
     assert!(matches!(removed.outcome, Some(Outcome::Committed { .. })));
     for viewer in 0..3 {
-        assert_eq!(texts(&app, viewer), ["0", "Boats", "", "none", "none"]);
+        assert_eq!(texts(&app, viewer), ["0", "Harbor", "", "none", "none"]);
         assert_eq!(app.view(viewer).one("span").text, "none");
     }
     // The field of the tab is absent for a handler as well.
-    app.fire(1, click("Report")).await;
     let caption = "Nothing is open";
+    report(&mut app, caption).await;
     // The page goes on working in each window.
     for (viewer, stops) in [(0, "1"), (1, "2"), (2, "3")] {
         app.fire(viewer, click("Add")).await;
@@ -1835,11 +1845,25 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     }
     app.reload(1).await;
     assert_eq!(texts(&app, 1), ["3", caption, "", "none", "none"]);
-    let app = app.restart(compiled, &signers).await;
+    let app = app.restart(compiled.clone(), &signers).await;
     for viewer in 0..3 {
         assert_eq!(texts(&app, viewer), ["3", caption, "", "none", "none"]);
     }
-    app.shutdown().await;
+    // The new caption left both references of the photo as they were.
+    let photos = format!("{}.photos", compiled.root);
+    let rows = app.stored_rows(&compiled, &photos).await;
+    let [photo] = rows.as_slice() else {
+        panic!("{rows:?}")
+    };
+    let references = photo.fields.values().filter_map(|value| match value {
+        commonfabric_core_store::schema::Value::Ref(id) => Some(id),
+        _ => None,
+    });
+    let references = references.collect::<Vec<_>>();
+    assert!(
+        matches!(references[..], [stop, also] if stop == also),
+        "{photo:?}"
+    );
 }
 
 /// Photos name a stop and an earlier photo. `READS` is what the page asks.

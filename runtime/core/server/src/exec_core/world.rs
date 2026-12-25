@@ -2032,7 +2032,7 @@ export const Links = pattern((s: PatternState<State>) => ({
     }
 
     #[test]
-    fn deleting_a_referenced_row_refuses_the_same_reads_as_cold_hydration() -> HostResult<()> {
+    fn a_removed_row_is_gone_for_a_kept_projection_and_for_a_new_one() -> HostResult<()> {
         let mut source = fixture::fixture();
         let links = RelationId(1);
         let mut relation = source.relations[&fixture::REL].clone();
@@ -2048,6 +2048,10 @@ export const Links = pattern((s: PatternState<State>) => ({
         let policy = BrowserPolicy {
             position: labels.position(),
             ..Default::default()
+        };
+        let removed = RowKey {
+            relation: fixture::REL,
+            id: Id::from_bytes(fixture::confirmed(1, 1).row.id),
         };
         let mut cache = Worlds::default();
         for batch in [1, 2] {
@@ -2088,16 +2092,14 @@ export const Links = pattern((s: PatternState<State>) => ({
                         image.sequenced(),
                         None,
                     )
-                    .map(|p| p.world.rows.len())
+                    .map(|p| {
+                        let world = &p.world;
+                        (world.rows.len(), world.tombstones.contains_key(&removed))
+                    })
             };
-            let cold = read(&mut Worlds::default());
-            if batch == 1 {
-                assert_eq!(cold?, 2);
-                assert_eq!(read(&mut cache)?, 2);
-            } else {
-                assert!(cold.is_err());
-                assert!(read(&mut cache).is_err());
-            }
+            let expected = if batch == 1 { (2, false) } else { (1, true) };
+            assert_eq!(read(&mut Worlds::default())?, expected);
+            assert_eq!(read(&mut cache)?, expected);
         }
         Ok(())
     }
@@ -2152,11 +2154,17 @@ export const Links = pattern((s: PatternState<State>) => ({
                 principal.into(),
                 vec![],
             );
+            result.unwrap();
             if partition != 0 {
-                assert!(result.is_err());
+                // The rows stay. The one that they refer to is gone for them.
+                let target = RowKey {
+                    relation: fixture::REL,
+                    id: Id::from_bytes(id(512)),
+                };
+                assert_eq!(projection.world.rows.len(), 512);
+                assert!(projection.world.tombstones.contains_key(&target));
                 continue;
             }
-            result.unwrap();
             let all = super::rows(image.sequenced(), &plan, principal, [fixture::REL]).unwrap();
             let expected = client::materialize(
                 &policy,
