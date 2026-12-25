@@ -407,8 +407,20 @@ const record = new URL(
 const report = ["case\tfile\tline\tcolumn\tUnresolved type", ...unresolved, ""]
   .join("\n");
 if (Deno.args.includes("--record")) Deno.writeTextFileSync(record, report);
-else if (report !== Deno.readTextFileSync(record)) {
-  throw new Error("Review the changed Unresolved type list with --record");
+else {
+  const recorded = Deno.readTextFileSync(record);
+  if (report !== recorded) {
+    const [then, now] = [recorded, report].map((text) =>
+      new Set(text.split("\n"))
+    );
+    throw new Error(
+      [
+        "Review the changed Unresolved type list with --record",
+        ...[...then.difference(now)].map((line) => `- ${line}`),
+        ...[...now.difference(then)].map((line) => `+ ${line}`),
+      ].join("\n"),
+    );
+  }
 }
 console.log({
   unresolved: unresolved.length,

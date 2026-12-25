@@ -42,21 +42,3 @@ Available Unavailable UnavailableReason unavailable isUnavailable isReady isPend
 Available Unavailable UnavailableReason unavailable isUnavailable isReady isPending isSyncing isRefused hasError isObsolete	view	fixture.tsx	6	PLAN-61	unsupported authoring call
 toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	handler	fixture.tsx	7	PLAN-14	Unsupported value type `Function`.
 toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan	view	fixture.tsx	7	PLAN-14	Unsupported value type `Function`.
-branch program 1	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 1	view	fixture.tsx	4	PLAN-61	expected a union
-branch program 2	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 2	view	fixture.tsx	4	PLAN-61	expected a union
-branch program 3	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 3	view	fixture.tsx	4	PLAN-61	expected a union
-branch program 4	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 4	view	fixture.tsx	4	PLAN-61	expected a union
-branch program 5	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 5	view	fixture.tsx	4	PLAN-61	expected a union
-branch program 6	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 6	view	fixture.tsx	4	PLAN-61	expected a union
-branch program 7	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 7	view	fixture.tsx	4	PLAN-61	expected a union
-branch program 8	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 8	view	fixture.tsx	4	PLAN-61	expected a union
-branch program 9	handler	fixture.tsx	4	PLAN-61	expected a union
-branch program 9	view	fixture.tsx	4	PLAN-61	expected a union

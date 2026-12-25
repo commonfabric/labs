@@ -732,7 +732,7 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "a call without the last arguments": admitted(
     `type Note = { text: string; at?: number };
     function pad(text: string, width = 3, fill?: string): string { return text + (fill ?? "-").repeat(width); }
-    const cut = (text: string, end: number = text.length, last: string | null = "!") => text.slice(0, end) + (last ?? "?");
+    const cut = (text: string, end: number = text.length, last: string | null = "!") => text.slice(0, end) + (last === null ? "?" : last);
     function note(text: string, { at = 7 }: Note = { text: "", at: 8 }, kind: "a" | "b" = "a"): string { return text + String(at) + kind; }
     function first(list: string[], other = list[0] ?? "none", twice = other + other): string { return twice; }
     export function probe() {
@@ -768,7 +768,7 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   "an argument without the optional fields": admitted(
     `type Item = { name?: string; size: number; tags?: string[] };
     type Shape = { kind: "dot"; label?: string } | { kind: "line"; from: Item; to?: Item };
-    function describe({ name, size }: Item) { return (name ?? "none") + size; }
+    function describe({ name, size }: Item) { return (name ?? "none") + String(size); }
     function both(first: Item, second: Item | null, last?: Item) {
       return describe(first) + (second ? describe(second) : "-") + (last?.name ?? "+");
     }
