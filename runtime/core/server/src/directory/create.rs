@@ -3136,7 +3136,8 @@ impl Shared {
         mut turn: Turn,
         peer: &super::Peer,
     ) -> Option<serde_json::Value> {
-        turn.slot.wake(self, turn.id).ok()?;
+        let id = turn.id;
+        self.wake_as(&mut turn.slot, id, peer, None).ok()?;
         let live = turn.slot.live.as_ref()?;
         if !peer.read_access(live)?.can_read() || !peer.verified.unrestricted() {
             return None;

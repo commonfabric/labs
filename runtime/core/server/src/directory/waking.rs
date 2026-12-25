@@ -119,10 +119,13 @@ impl Shared {
         }
         // A database that lost its last changes of membership can lack a role.
         // Opening the space takes them from the journal.
-        let known: usize =
-            db.query_row("SELECT count(*) FROM authority_log", [], |row| row.get(0))?;
+        let known: u64 = db.query_row(
+            "SELECT coalesce(max(position),0) FROM authority_log",
+            [],
+            |row| row.get(0),
+        )?;
         let journal = layout::locate(&root.join("restore"), id)?;
-        Ok(restore::authority_changes(&journal)? <= known)
+        Ok(restore::authority_position(&journal)? <= known)
     }
 }
 
@@ -136,7 +139,7 @@ mod tests {
         source::SourceMessage,
         space::{Review, invitation_arguments},
     };
-    use commonfabric_core_exec::space_instance::{SpaceVerb, SpaceVerbId};
+    use commonfabric_core_exec::space_instance::{Invite, SpaceVerb, SpaceVerbId};
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::{
         binding::Store,
@@ -148,6 +151,7 @@ mod tests {
     use super::super::{
         DeliveryQueue, Directory, Peer, SpaceId,
         fence::tests::Fixture,
+        files::Location,
         routing::{
             Admission,
             tests::{AuthorityCase, connect_as},
@@ -159,7 +163,8 @@ mod tests {
         http::socket::Request,
         lifecycle::{Deployment, Lease},
         protocol::{
-            ClientMessage, Describe, EventMessage, ReadOptions, SubscribeMessage, ViewWindow,
+            ClientMessage, Describe, EventMessage, Outcome, ReadOptions, ServerMessage,
+            SubscribeMessage, ViewWindow,
         },
     };
 
@@ -231,6 +236,15 @@ mod tests {
         Request::View(ClientMessage::Event(message), Default::default())
     }
 
+    /// The parameters of the view that lists the releases of a pattern.
+    fn lineage() -> Vec<u8> {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.push(5);
+        bytes.extend(32u32.to_le_bytes());
+        bytes.extend([4; 32]);
+        bytes
+    }
+
     /// The requests that a person can send to a space without knowing more than
     /// its identifiers.
     fn requests(space: SpaceId, instance: SpaceId) -> Vec<(&'static str, Request)> {
@@ -263,7 +277,7 @@ mod tests {
                 }),
             ),
             ("subscribe", subscribe(space, &instance, 1, vec![])),
-            ("releases", subscribe(space, &instance, 16, vec![0; 41])),
+            ("releases", subscribe(space, &instance, 16, lineage())),
             ("preview", subscribe(space, &[], 5, unknown())),
             ("bad preview", subscribe(space, &[], 5, vec![1; 3])),
             ("event", event(space, instance, 1, vec![])),
@@ -336,7 +350,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn looking_up_an_outcome_or_a_file_opens_no_space_without_access() -> HostResult<()> {
+    async fn no_other_way_to_read_opens_a_space_without_access() -> HostResult<()> {
         let space = Fixture::new()?;
         let (directory, id) = (&space.directory, space.id);
         let (_lease, outsider, _output) = session(AuthorityCase::Direct, 5)?;
@@ -366,6 +380,25 @@ mod tests {
         let turn = shared.turn(id).await?;
         let uploaded = shared.upload(turn, &outsider, "text/plain".into(), b"text");
         assert!(matches!(uploaded, Ok(None)));
+        assert!(!is_open(directory, id).await?);
+
+        let at = Location {
+            instance: space.instance,
+            view: 1,
+            row: [1; 32],
+            column: 1,
+            path: vec![],
+        };
+        let file = shared.read_file(&pool, id, outsider.clone(), at).await;
+        assert!(file.is_none());
+        assert!(!is_open(directory, id).await?);
+
+        let mut turn = shared.turn(id).await?;
+        let read = shared.read_source(&mut turn, &outsider, &[], |_| ())?;
+        assert!(read.is_none() && turn.slot.live.is_none());
+
+        // The address that a page asks for first.
+        assert!(shared.bootstrap(turn, &outsider).is_none());
         assert!(!is_open(directory, id).await?);
         Ok(())
     }
@@ -450,6 +483,66 @@ mod tests {
         assert_eq!(refused()?, ["releases", "address of releases"]);
         db.execute("UPDATE publications SET members_only=0", [])?;
         assert_eq!(refused()?, [""; 0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_guest_uses_an_invitation_to_a_parked_space() -> HostResult<()> {
+        let mut space = Fixture::new()?;
+        let mut guest = session(AuthorityCase::Direct, 5)?;
+        let invite = space
+            .event(
+                5,
+                SpaceVerb::Invite(Invite {
+                    id: INVITATION,
+                    role: Role::Reader,
+                    addressee: Some(guest.1.session.principal),
+                    secret: None,
+                    max_uses: 1,
+                    expires_at_ms: crate::lifecycle::now() as i64 + 3_600_000,
+                    note: "",
+                    space_name: None,
+                    inviter_name: None,
+                }),
+            )
+            .await?;
+        let sent = space.send(&invite).await?;
+        assert!(matches!(sent, Outcome::Committed { .. }), "{sent:?}");
+        let (directory, id, instance) = (&space.directory, space.id, space.instance);
+        let arguments = || invitation_arguments(SpaceVerb::Redeem(INVITATION, None)).unwrap();
+
+        // The server keeps the queue of a space that parks within a second of
+        // its last event. Admission then reads the invitation before the wake.
+        let shared = &directory.shared;
+        for queued in [true, false] {
+            assert!(shared.ingress.lock().unwrap().contains_key(&id));
+            assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
+            if queued {
+                let queue = crate::directory::routing::Ingress::new(instance, &shared.policy);
+                shared.ingress.lock().unwrap().insert(id, queue);
+            } else {
+                shared.ingress.lock().unwrap().remove(&id);
+            }
+            let mut preview = subscribe(id, &[], 5, arguments());
+            let admission = shared.admit(&guest.1, &mut preview, true).unwrap();
+            let turn = shared.turn(id).await?;
+            shared.dispatch(
+                Some(turn),
+                admission,
+                &guest.1,
+                preview,
+                Default::default(),
+                Default::default(),
+            )?;
+            let reply = ServerMessage::decode(&guest.2.try_recv()?.0)?;
+            assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+        }
+
+        assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
+        let redeem = event(id, instance, SpaceVerbId::Redeem as u32, arguments());
+        answer(directory, &mut guest, id, redeem).await?;
+        let reply = answer(directory, &mut guest, id, describe(id, instance)).await?;
+        assert!(commonfabric_core_abi::describe::Described::decode(&reply).is_some());
         Ok(())
     }
 

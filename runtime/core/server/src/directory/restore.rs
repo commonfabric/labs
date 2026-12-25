@@ -442,16 +442,21 @@ fn append_bound(path: &Path, bound: u64) -> HostResult<()> {
     Ok(())
 }
 
-/// How many changes of membership and invitations the journal at `path` holds.
-pub(super) fn authority_changes(path: &Path) -> HostResult<usize> {
-    let checkpoint = checkpoint_state(path)?.authority.len();
+/// The position of the last change of membership or invitations that the
+/// journal at `path` holds, or 0.
+pub(super) fn authority_position(path: &Path) -> HostResult<u64> {
+    let state = checkpoint_state(path)?;
+    let checkpoint = state.authority.last().map_or(0, |last| last.position);
     // The entries can be one commit ahead of the checkpoint.
     let entries = path.with_extension("entries");
     if !entries.try_exists()? {
         return Ok(checkpoint);
     }
-    let entries: usize =
-        reader(&entries)?.query_row("SELECT count(*) FROM history", [], |row| row.get(0))?;
+    let entries: u64 = reader(&entries)?.query_row(
+        "SELECT coalesce(max(position),0) FROM history",
+        [],
+        |row| row.get(0),
+    )?;
     Ok(checkpoint.max(entries))
 }
 

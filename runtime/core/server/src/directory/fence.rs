@@ -149,8 +149,8 @@ pub(super) mod tests {
         pub(in crate::directory) directory: Directory,
         pub(in crate::directory) id: SpaceId,
         pub(in crate::directory) instance: SpaceId,
-        pub(in crate::directory) peer: Arc<Peer>,
-        pub(in crate::directory) output: DeliveryQueue,
+        peer: Arc<Peer>,
+        output: DeliveryQueue,
         _lease: Lease,
         root: tempfile::TempDir,
     }
@@ -207,6 +207,15 @@ pub(super) mod tests {
         pub(in crate::directory) async fn grant(&self, event: u8) -> HostResult<EventMessage> {
             let member = SigningKey::from_seed(&[event; 32]).did().digest();
             let verb = SpaceVerb::Grant(Subject::Principal(PrincipalId(member)), Role::Reader);
+            self.event(event, verb).await
+        }
+
+        /// The owner's signed event with the identifier `event` that runs `verb`.
+        pub(in crate::directory) async fn event(
+            &self,
+            event: u8,
+            verb: SpaceVerb<'_>,
+        ) -> HostResult<EventMessage> {
             let time = crate::lifecycle::now();
             let shared = &self.directory.shared;
             let mut turn = shared.turn(self.id).await?;
@@ -250,7 +259,8 @@ pub(super) mod tests {
                 client_event_id: vec![event; 32],
                 plan: None,
                 created_at_ms: time as f64,
-                arguments: verb.arguments(),
+                arguments: commonfabric_core_abi::space::invitation_arguments(verb)
+                    .unwrap_or_else(|| verb.arguments()),
                 evidence: Some(evidence),
                 session_values: vec![],
                 owning_row: None,
