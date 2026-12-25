@@ -412,6 +412,7 @@ export class Requests extends Part {
         idempotent: true,
       },
     };
+    if (Deno.env.get("CHECK_WITHOUT_SERVICES")) delete config.services;
     await Deno.writeTextFile(path, JSON.stringify(config));
     await Deno.writeTextFile(
       `${folder.deployment}/service.json`,
