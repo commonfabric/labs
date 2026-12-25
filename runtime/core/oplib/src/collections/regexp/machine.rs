@@ -1,8 +1,16 @@
 //! A prioritized NFA. Transitions cannot read captures, so all starts share
 //! acceptance and branch decisions for each instruction and input position.
+//!
+//! The decisions at one position make a row, and the rows are found from the
+//! end of the input to its start. If no atom matches more than one character, a
+//! row follows from the row after the character, from the atoms that match the
+//! character, and from the assertions that hold there. Positions that agree in
+//! these three have the same row, so a long text needs few of them.
+
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use super::{
-    Fault, Fuel, Result,
+    Fuel, Result,
     parser::{Assertion, Atom, ClassPart, Flags, Kind, Node, SetOp, code_point},
 };
 
@@ -170,7 +178,7 @@ impl Program {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Decision {
     Unseen,
     Refused,
@@ -183,6 +191,30 @@ impl Decision {
     fn accepts(self) -> bool {
         matches!(self, Self::First | Self::Second | Self::Consume(_))
     }
+
+    fn code(self) -> u64 {
+        match self {
+            Self::Unseen => 0,
+            Self::Refused => 1,
+            Self::First => 2,
+            Self::Second => 3,
+            Self::Consume(width) => 4 + u64::from(width),
+        }
+    }
+}
+
+/// The fuel for each position of the input, whose row was computed before or not.
+const POSITION_COST: u64 = 4;
+
+/// Numbers of rows and of kinds of characters.
+type Numbers = BTreeMap<u64, u32>;
+
+/// The hash of Fowler, Noll and Vo. Two lists can have one hash, so the caller
+/// compares them, and keeps both if they differ.
+fn hash(values: impl Iterator<Item = u64>) -> u64 {
+    values.fold(0xcbf2_9ce4_8422_2325, |hash, value| {
+        (hash ^ value).wrapping_mul(0x100_0000_01b3)
+    })
 }
 
 pub(super) struct Match {
@@ -195,7 +227,13 @@ pub(super) struct Machine<'a> {
     flags: &'a Flags,
     input: &'a [u16],
     program: Program,
+    /// The different rows, one after the other.
     decisions: Vec<Decision>,
+    /// The number of the row at each position.
+    rows: Vec<u32>,
+    /// The atoms that match the character of the row that is computed, while
+    /// `share_rows` computes one.
+    matching: Option<Vec<bool>>,
     entry: usize,
     capture_count: usize,
 }
@@ -208,40 +246,145 @@ impl<'a> Machine<'a> {
         capture_count: usize,
         fuel: &mut Fuel,
     ) -> Result<Self> {
-        if input.len() > 4096 {
-            return Err(Fault::Range.into());
-        }
-        let mut program = Program(vec![Inst::Match]);
-        let entry = program.link(node, 0);
-        let width = program.0.len();
-        let states = width * (input.len() + 1);
-        let class_checks: usize = program
-            .0
-            .iter()
-            .map(|inst| match inst {
-                Inst::Atom(Atom::Class { parts, .. }, _) => parts.iter().map(ClassPart::cost).sum(),
-                _ => 0,
-            })
-            .sum();
-        fuel.charge((4 * width + class_checks) as u64 * (input.len() + 1) as u64)?;
-        let mut machine = Self {
-            flags,
-            input,
-            program,
-            decisions: vec![Decision::Unseen; states],
-            entry,
-            capture_count,
-        };
-        for index in (0..=input.len()).rev() {
-            for pc in 0..width {
-                machine.decide(pc, index);
-            }
+        let mut machine = Self::undecided(node, flags, input, capture_count);
+        let classes = machine.program.0.iter().filter_map(|inst| match inst {
+            Inst::Atom(Atom::Class { parts, .. }, _) => Some(parts),
+            _ => None,
+        });
+        let class_checks: usize = classes.clone().flatten().map(ClassPart::cost).sum();
+        if !classes.flatten().any(ClassPart::contains_strings) {
+            machine.share_rows(class_checks as u64, fuel)?;
+        } else {
+            let row = (4 * machine.program.0.len() + class_checks) as u64;
+            fuel.charge(row * (input.len() + 1) as u64)?;
+            machine.add_rows();
         }
         Ok(machine)
     }
 
+    fn undecided(node: Node, flags: &'a Flags, input: &'a [u16], capture_count: usize) -> Self {
+        let mut program = Program(vec![Inst::Match]);
+        let entry = program.link(node, 0);
+        Self {
+            flags,
+            input,
+            program,
+            decisions: Vec::new(),
+            rows: vec![0; input.len() + 1],
+            matching: None,
+            entry,
+            capture_count,
+        }
+    }
+
+    /// Computes a row for each position.
+    fn add_rows(&mut self) {
+        for index in (0..=self.input.len()).rev() {
+            self.add_row(index);
+        }
+    }
+
+    /// Finds the row of each position from the later ones, and computes a row
+    /// only where no earlier step had the same three causes.
+    fn share_rows(&mut self, class_checks: u64, fuel: &mut Fuel) -> Result<()> {
+        let width = self.program.0.len();
+        let assertions = [Assertion::Start, Assertion::End, Assertion::Word(true)];
+        let asserts = self
+            .program
+            .0
+            .iter()
+            .any(|inst| matches!(inst, Inst::Assert(..)));
+        // Characters that the same atoms match are of one kind.
+        let mut kinds: Vec<Vec<bool>> = vec![vec![false; width]];
+        let mut characters = Numbers::new();
+        let (mut known_kinds, mut known_rows) = (Numbers::new(), Numbers::new());
+        let mut steps = Numbers::new();
+        for index in (0..=self.input.len()).rev() {
+            fuel.charge(POSITION_COST)?;
+            let (kind, units) = match self.point(index) {
+                None => (0, 0),
+                Some((character, units)) => {
+                    let kind = match characters.entry(character.into()) {
+                        Entry::Occupied(known) => *known.get(),
+                        Entry::Vacant(unknown) => {
+                            fuel.charge(width as u64 + class_checks)?;
+                            let atoms = self.atoms(index, character, units);
+                            let new = kinds.len() as u32;
+                            let hash = hash(atoms.iter().map(|&atom| atom.into()));
+                            let mut kind = *known_kinds.entry(hash).or_insert(new);
+                            if kind == new || kinds[kind as usize] != atoms {
+                                kinds.push(atoms);
+                                kind = new;
+                            }
+                            *unknown.insert(kind)
+                        }
+                    };
+                    (kind, units)
+                }
+            };
+            let mut holds = units as u64;
+            if asserts {
+                for assertion in &assertions {
+                    holds = holds * 2 + u64::from(self.assert(assertion, index));
+                }
+            }
+            let after = match units {
+                0 => 0,
+                units => self.rows[index + units],
+            };
+            // A text has at most 2^20 units, so it has fewer than 2^24 kinds.
+            let step = u64::from(after) << 32 | u64::from(kind) << 8 | holds;
+            let step = match steps.entry(step) {
+                Entry::Occupied(known) => {
+                    self.rows[index] = *known.get();
+                    continue;
+                }
+                Entry::Vacant(unknown) => unknown,
+            };
+            fuel.charge(4 * width as u64)?;
+            self.matching = Some(std::mem::take(&mut kinds[kind as usize]));
+            self.add_row(index);
+            kinds[kind as usize] = self.matching.take().unwrap_or_default();
+            let start = self.decisions.len() - width;
+            let new = self.rows[index];
+            let hash = hash(
+                self.decisions[start..]
+                    .iter()
+                    .map(|decision| decision.code()),
+            );
+            let row = *known_rows.entry(hash).or_insert(new);
+            let place = row as usize * width;
+            if row != new && self.decisions[place..place + width] == self.decisions[start..] {
+                self.decisions.truncate(start);
+                self.rows[index] = row;
+            }
+            step.insert(self.rows[index]);
+        }
+        Ok(())
+    }
+
+    /// Which instructions are atoms that match the character at `index`.
+    fn atoms(&self, index: usize, character: u32, width: usize) -> Vec<bool> {
+        let matches = |inst: &Inst| match inst {
+            Inst::Atom(atom, _) => self.atom(atom, index, character, width).longest().is_some(),
+            _ => false,
+        };
+        self.program.0.iter().map(matches).collect()
+    }
+
+    /// Computes the row at `index`, whose later positions have theirs.
+    fn add_row(&mut self, index: usize) {
+        let width = self.program.0.len();
+        let start = self.decisions.len();
+        self.rows[index] = (start / width) as u32;
+        self.decisions.resize(start + width, Decision::Unseen);
+        for pc in 0..width {
+            self.decide(pc, index);
+        }
+    }
+
     fn offset(&self, pc: usize, index: usize) -> usize {
-        index * self.program.0.len() + pc
+        self.rows[index] as usize * self.program.0.len() + pc
     }
 
     fn decide(&mut self, pc: usize, index: usize) -> Decision {
@@ -255,7 +398,11 @@ impl<'a> Machine<'a> {
             Inst::Atom(atom, next) => {
                 let mut choice = Decision::Refused;
                 if let Some((character, width)) = self.point(index) {
-                    let mut lengths = self.atom(atom, index, character, width);
+                    let mut lengths = match &self.matching {
+                        Some(matching) if matching[pc] => Lengths::one(width),
+                        Some(_) => Lengths::default(),
+                        None => self.atom(atom, index, character, width),
+                    };
                     while let Some(length) = lengths.longest() {
                         if self.decisions[self.offset(*next, index + length)].accepts() {
                             choice = Decision::Consume(length as u8);
@@ -493,6 +640,100 @@ fn line(character: u32) -> bool {
 
 fn word_character(point: u32) -> bool {
     matches!(point, 48..=57 | 65..=90 | 97..=122 | 95)
+}
+
+/// The next number of a fixed series, below `limit`.
+#[cfg(test)]
+fn random(state: &mut u32, limit: u32) -> u32 {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    (*state >> 8) % limit
+}
+
+/// Writes an expression over a few letters, with every part that can end a
+/// shared row: assertions, classes, repetitions, and characters of two units.
+#[cfg(test)]
+fn expression(state: &mut u32, depth: u32, sets: bool) -> String {
+    const ATOMS: [&str; 14] = [
+        "a",
+        "b",
+        "B",
+        "\u{1D11E}",
+        ".",
+        "\\w",
+        "\\s",
+        "\\W",
+        "[ab]",
+        "[^a]",
+        "[b-c ]",
+        "^",
+        "$",
+        "\\b",
+    ];
+    // The flag `v` has classes that name whole texts and yet match only single
+    // characters.
+    const SETS: [&str; 3] = [r"[\w--\q{ab}]", r"[\q{ab|c}&&\w]", r"[[a-c]--[b]]"];
+    const REPEATS: [&str; 7] = ["*", "+", "?", "*?", "+?", "{2}", "{1,3}"];
+    let kind = if depth == 0 { 0 } else { random(state, 6) };
+    if kind == 0 {
+        if sets && random(state, 3) == 0 {
+            return SETS[random(state, SETS.len() as u32) as usize].into();
+        }
+        return ATOMS[random(state, ATOMS.len() as u32) as usize].into();
+    }
+    let first = expression(state, depth - 1, sets);
+    match kind {
+        1 => format!("({first})"),
+        2 => format!("(?:{first}|{})", expression(state, depth - 1, sets)),
+        3 => {
+            let repeat = REPEATS[random(state, REPEATS.len() as u32) as usize];
+            // An empty body cannot repeat, so a letter stands before it.
+            format!("(?:c{first}|a){repeat}")
+        }
+        _ => first + &expression(state, depth - 1, sets),
+    }
+}
+
+#[test]
+fn positions_that_share_a_row_have_the_decisions_of_their_own() {
+    const LETTERS: [&str; 9] = ["a", "a", "b", "B", "c", " ", "\n", "\u{1D11E}", "é"];
+    let mut state = 7;
+    let mut shared = 0;
+    for round in 0..4_000 {
+        let flags = ["", "i", "m", "s", "u", "iu", "imsu", "v", "iv"][round % 9];
+        let source = expression(&mut state, 4, flags.contains('v'));
+        let source: Vec<_> = source.encode_utf16().collect();
+        let flags: Vec<_> = flags.encode_utf16().collect();
+        let Ok((node, flags, names)) = super::parse(&source, &flags) else {
+            continue;
+        };
+        let mut text = String::new();
+        for _ in 0..random(&mut state, 60) {
+            text += LETTERS[random(&mut state, LETTERS.len() as u32) as usize];
+        }
+        let mut input: Vec<_> = text.encode_utf16().collect();
+        match round % 5 {
+            0 => input.push(0xd834),
+            1 => input.insert(0, 0xdd1e),
+            _ => {}
+        }
+        let mut own = Machine::undecided(node.clone(), &flags, &input, names.len());
+        own.add_rows();
+        let fuel = &mut Fuel::new(1 << 24);
+        let machine = Machine::new(node, &flags, &input, names.len(), fuel).unwrap();
+        let width = machine.program.0.len();
+        for index in 0..=input.len() {
+            for pc in 0..width {
+                assert!(
+                    machine.decisions[machine.offset(pc, index)]
+                        == own.decisions[own.offset(pc, index)],
+                    "{} {text:?} at {index}, instruction {pc}",
+                    String::from_utf16_lossy(&source)
+                );
+            }
+        }
+        shared += usize::from(machine.decisions.len() < own.decisions.len());
+    }
+    assert!(shared > 1_000, "{shared}");
 }
 
 #[test]
