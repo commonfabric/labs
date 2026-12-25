@@ -910,6 +910,9 @@ impl super::application::Subscription {
 
 impl Demand {
     fn suppress_unchanged(&mut self, live: &Live, peer: &Peer, sub: u32) -> bool {
+        if self.application.is_none() {
+            return self.unchanged;
+        }
         let Some(read) = self.application.as_mut().filter(|read| read.unchanged) else {
             return false;
         };
@@ -5008,6 +5011,44 @@ impl Shared {
                 }
                 return Ok(());
             }
+            Request::View(ClientMessage::Event(m), _)
+                if m.instance == live.instance && super::requests::is_verb(m.handler) =>
+            {
+                let mut result = if branch.is_some() {
+                    crate::queue::rejected(crate::protocol::ReasonClass::Invalid)
+                } else {
+                    match super::requests::settle(live, peer, m) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            slot.fence(&*error);
+                            return Err(error);
+                        }
+                    }
+                };
+                let committed = matches!(
+                    &result,
+                    crate::protocol::Outcome::Receipt(receipt)
+                        if matches!(receipt.disposition, crate::protocol::Disposition::Committed { .. })
+                );
+                if committed && let Err(refusal) = self.finish_administrative(slot, peer, permit)? {
+                    return peer.refuse_permit(&request, refusal);
+                }
+                let live = slot.live.as_mut().expect("live directory entry");
+                // The sender may not be allowed to know that it committed.
+                if let crate::protocol::Outcome::Receipt(receipt) = &mut result {
+                    live.space_observation(peer, m.handler, receipt)?;
+                }
+                return live.publish(
+                    peer,
+                    Some(EventOutcome {
+                        client_event_id: m.client_event_id.clone(),
+                        kind: result,
+                    }),
+                    committed,
+                    branch,
+                    Publication::Requests,
+                );
+            }
             Request::View(ClientMessage::Event(m), _) if m.instance == live.instance => {
                 if (21..=27).contains(&m.handler) {
                     if peer.verified.write_bound().is_some() {
@@ -5522,6 +5563,8 @@ impl Shared {
 
 pub(super) enum Publication {
     Releases,
+    /// A person or their harness changed something about a request.
+    Requests,
     Home(BTreeSet<SpaceId>),
     Merge,
     /// The time in seconds. No row, right or plan changed.
@@ -5877,6 +5920,7 @@ impl Live {
                         (None, Publication::Releases) if !matches!(demand.view, 15 | 16) => {
                             return true;
                         }
+                        (None, Publication::Requests) if demand.view != 18 => return true,
                         (None, Publication::Private)
                             if demand.view < 6
                                 || peer.access(self) != Some(Role::Owner)
@@ -5918,7 +5962,10 @@ impl Live {
                     };
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
-                        if outcome.is_none() && demand.suppress_unchanged(self, &peer, sub) {
+                        // Of a request, not even the sender may know them.
+                        if (outcome.is_none() || demand.view == 18)
+                            && demand.suppress_unchanged(self, &peer, sub)
+                        {
                             return true;
                         }
                         let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())

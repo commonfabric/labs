@@ -4257,6 +4257,140 @@ fn removes(delta: &[u8]) -> bool {
         .any(|e| matches!(e, Edit::Remove(_)))
 }
 
+// VIEW-79 and CONN-5. Only who may read what a list depends on learns that the
+// list failed. For everyone else the page ends, whether the list fails or not,
+// and so it does for a page that cannot show a reason.
+#[tokio::test]
+async fn a_failed_list_tells_nothing_to_who_may_not_read_its_filter() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {type Confidential, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+type State = {note:string; secret:Confidential<string, Owner>; items:{title:string}[]};
+const differs = (secret:string, title:string): boolean => {
+    if (secret === "bad") throw new Error("bad");
+    return secret !== title;
+};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<div><i>{s.note}</i><ul>{s.items.filter(i=>differs(s.secret, i.title)).map(i=><li>{i.title}</li>)}</ul></div>,
+}));
+"#
+    .replace("OWNER", socket::key(1).did().as_ref());
+    let lock = pattern(&mut owner, space, &source, 1).await;
+    commit(
+        &mut owner,
+        space,
+        2,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let mut refusals = vec![];
+    for (n, secret) in [(3, "good"), (4, "bad")] {
+        let inputs = [
+            ("note", text("here")),
+            ("secret", text(secret)),
+            ("items", items(&lock, "Tea")),
+        ];
+        let page = instance(&mut owner, space, &lock, n, &inputs).await;
+        let ServerMessage::First(first) = open(&server, 1, page, &lock).await else {
+            panic!("the owner may see the page")
+        };
+        let edits = decode_projection(&first.rows, false).unwrap();
+        let reasons: Vec<_> = edits
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Reason(reason) => *reason,
+                _ => None,
+            })
+            .collect();
+        if secret == "bad" {
+            assert_eq!(reasons, [UnavailableReason::Error]);
+        } else {
+            assert_eq!(reasons, []);
+        }
+        let reply = open(&server, 3, page, &lock).await;
+        assert!(!matches!(reply, ServerMessage::First(_)), "{reply:?}");
+        refusals.push(format!("{reply:?}"));
+
+        let url = format!("ws://{}/ws", server.addr);
+        let base = vec!["base".into()];
+        let (mut older, _) =
+            socket::open_with_features(url, 1, socket::browser(), None, base).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        let reply = open_view(&mut older, subscription(page.0, page.1, view)).await;
+        assert_eq!(
+            matches!(reply, ServerMessage::First(_)),
+            secret == "good",
+            "{reply:?}"
+        );
+    }
+    assert_eq!(refusals[0], refusals[1]);
+    server.stop().await;
+}
+
+// CONN-5. Tabs of one person share what the server computes. A tab that cannot
+// show the reason of a list never receives it, whichever tab is served first.
+#[tokio::test]
+async fn a_tab_that_cannot_show_a_reason_receives_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+type State = {items:{title:string}[]; least:Default<number,0>};
+const priced = (n:number):number => { if (n<0) throw new Error("negative"); return n; };
+const lower = handler<void,Pick<State,"least">>((_,s)=>{s.least=-1;});
+export const Page = pattern((s:PatternState<State>)=>({
+    lower:lower(s),
+    [UI]:<ul>{s.items.filter(i=>i.title.length>priced(s.least)).map(i=><li>{i.title}</li>)}</ul>,
+}));
+"#;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let inputs = [("items", items(&lock, "Tea"))];
+    let page = instance(&mut owner, space, &lock, 2, &inputs).await;
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut tabs = vec![];
+    for features in [&["base", "list-reason"][..], &["base"]].repeat(2) {
+        let url = format!("ws://{}/ws", server.addr);
+        let understands = features.iter().map(|name| name.to_string()).collect();
+        let (mut tab, _) =
+            socket::open_with_features(url, 1, socket::browser(), None, understands).await;
+        let reply = open_view(&mut tab, subscription(page.0, page.1, view)).await;
+        shows(reply, "Tea");
+        tabs.push((tab, features.len() == 1));
+    }
+    let argument = serde_json::json!({});
+    let target = (space, page.1);
+    let reply = call_verb(&server, dir.path(), target, "lower", argument, [9; 32]).await;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    for (tab, older) in &mut tabs {
+        if !*older {
+            until(tab, |frame, ended| {
+                assert_eq!(ended, 0);
+                !frame.deltas.is_empty()
+            })
+            .await;
+            continue;
+        }
+        // Its session ends, and the view is refused when its client returns.
+        loop {
+            let bytes = receive(tab).await;
+            if let Some(Control::Closing { .. }) = Control::decode(&bytes) {
+                break;
+            }
+            let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+            assert!(frame.deltas.is_empty(), "{frame:?}");
+        }
+    }
+    server.stop().await;
+}
+
 // XSPACE-51. A revoked reader loses what it already sees, whatever the shape
 // of the view and however many spaces lie between.
 #[tokio::test]
@@ -6210,10 +6344,75 @@ export const Page = pattern((s:PatternState<State>)=>{
     server.stop().await;
 }
 
-// VIEW-80. A list that a missing value filters is part of what
-// `isUnavailable` replaces, so the rest of the page stays.
+// VIEW-79 and VIEW-84. A rule and a handler do not take a list that failed for
+// one without rows.
 #[tokio::test]
-async fn a_page_stays_when_it_guards_a_list_that_a_dropped_export_filters() {
+async fn nothing_runs_on_a_list_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = r#"
+import {handler,once,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {items:{title:string}[]; saved:Default<{note:string}[],[]>; least:Default<number,0>; stamp:Default<number,0>};
+const priced = (n:number):number => { if (n===0) throw new Error("zero"); return n; };
+const raise = handler<void,Pick<State,"least">>((_,s)=>{s.least=5;});
+const touch = handler<void,Pick<State,"stamp">>((_,s)=>{s.stamp+=1;});
+const count = handler<void,State>((_,s)=>{s.stamp=s.items.filter(i=>i.title.length>priced(s.least)).length;});
+const save = handler<{note:string},Pick<State,"saved">>(({note},s)=>{s.saved.push({note});});
+export const Page = pattern((s:PatternState<State>)=>{
+    const send = save(s);
+    const one = once(send, s.stamp===1 ? {note:"one"} : undefined);
+    return {raise:raise(s), touch:touch(s), count:count(s), send, one:one.pending,
+        empty:once(send, s.items.filter(i=>i.title.length>priced(s.least)).length===0 ? {note:"empty"} : undefined).pending,
+        [UI]:<ul>{s.saved.map(row=><li>{row.note}</li>)}</ul>};
+});
+"#;
+    let lock = pattern(&mut owner, space, source, 1).await;
+    let page = instance(
+        &mut owner,
+        space,
+        &lock,
+        2,
+        &[("items", items(&lock, "Tea"))],
+    )
+    .await;
+    let mut event = 10;
+    let mut call = async |verb| {
+        event += 1;
+        let argument = serde_json::json!({});
+        call_verb(
+            &server,
+            dir.path(),
+            (space, page.1),
+            verb,
+            argument,
+            [event; 32],
+        )
+        .await
+    };
+    let reply = call("count").await;
+    assert_ne!(reply["status"], "committed", "{reply}");
+    // The first note shows that the rules have run.
+    assert_eq!(call("touch").await["status"], "committed");
+    drop(watch(&server, 1, page, &lock, "one").await);
+    let ServerMessage::First(first) = open(&server, 1, page, &lock).await else {
+        panic!("no page")
+    };
+    let table = [first.rows, first.dictionaries.identifiers].concat();
+    assert!(!contains_value(&table, text("empty")));
+    // The same list without rows starts the rule.
+    assert_eq!(call("raise").await["status"], "committed");
+    drop(watch(&server, 1, page, &lock, "empty").await);
+    server.stop().await;
+}
+
+// VIEW-79 and VIEW-80. A list that a missing value filters has a reason and no
+// rows. Where it is part of what `isUnavailable` replaces, it is not there.
+#[tokio::test]
+async fn a_page_stays_when_a_dropped_export_filters_a_list() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+
     let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
     let topic = r#"
 import {pattern,type PatternState} from "@commonfabric/pattern-language";
@@ -6235,7 +6434,7 @@ export const Page = pattern((s:PatternState<State>)=>{
     let list = "<ul>{s.items.filter(i=>i.title===heading).map(i=><li>{i.title}</li>)}</ul>";
     let source = source.replace(
         "LIST",
-        &format!("{{isUnavailable(heading) ? null : {list}}}"),
+        &format!("{{isUnavailable(heading) ? null : {list}}}{list}"),
     );
     let mut pages = vec![];
     for (n, space) in [(3, near), (5, far)] {
@@ -6257,6 +6456,16 @@ export const Page = pattern((s:PatternState<State>)=>{
         let ServerMessage::First(first) = open(&server, 1, *page, lock).await else {
             panic!("no page")
         };
+        let reasons: Vec<_> = decode_projection(&first.rows, false)
+            .unwrap()
+            .into_values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Reason(reason) => reason,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, [UnavailableReason::Error]);
         let table = [first.rows, first.dictionaries.identifiers].concat();
         assert!(contains_value(&table, text("here")));
         assert!(!contains_value(&table, text("Tea")));
@@ -10186,5 +10395,93 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    server.stop().await;
+}
+
+// VIEW-80. A list whose rows come from a missing value has no rows, and the rest of the
+// page stays.
+#[tokio::test]
+async fn a_page_beside_a_topic_stays_when_the_topic_drops_its_list() {
+    drops_a_list("near").await;
+}
+
+#[tokio::test]
+async fn a_page_of_another_space_stays_when_a_topic_drops_its_list() {
+    drops_a_list("far").await;
+}
+
+async fn drops_a_list(place: &str) {
+    use super::part_lookups::{Tab, call, paints};
+    use commonfabric_core_protocol::argument::Argument;
+
+    let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let topic = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = {title:string;items:{title:string}[]};
+export const Page = pattern((s:PatternState<State>)=>({
+    heading:s.title, items:s.items.map(item=>({title:item.title}))
+}));
+"#;
+    let topics = pattern(&mut owner, near, topic, 1).await;
+    let inputs = [("title", text("Tea")), ("items", items(&topics, "cup"))];
+    let app = instance(&mut owner, near, &topics, 2, &inputs).await;
+    // The upgrade is refused while an instance of the same space has the topic as an
+    // input, so the page there stores it. A part shows its list.
+    let stored = r#"
+import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Topic = {heading:string;items:{title:string}[]};
+type State = {topic?:InstanceRef<Topic>};
+const keep = handler<{topic:InstanceRef<Topic>},State>(({topic},s)=>{s.topic=topic;});
+const List = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
+    [UI]: <ul>{s.topic.items.map(item=><li>{item.title}</li>)}</ul>
+}));
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), [UI]: <div>
+        <i>{s.topic===undefined ? "none" : s.topic.heading}</i>
+        <b>{s.topic===undefined ? "none" : isUnavailable(s.topic.items) ? "gone" : "list"}</b>
+        {s.topic===undefined ? null : <List topic={s.topic}/>}
+    </div>
+}));
+"#;
+    let input = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Topic = {heading:string;items:{title:string}[]};
+export const Page = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
+    [UI]: <div><i>{s.topic.heading}</i><b>{isUnavailable(s.topic.items) ? "gone" : "list"}</b>
+        <ul>{s.topic.items.map(item=><li>{item.title}</li>)}</ul></div>
+}));
+"#;
+    let stored = pattern(&mut owner, near, stored, 3).await;
+    let beside = instance(&mut owner, near, &stored, 4, &[]).await;
+    let topic_argument = vec![("topic", Argument::Handle(app.1))];
+    call(&mut owner, beside, "keep", 5, topic_argument).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&near.0),
+        hex::encode(app.1)
+    );
+    let input = pattern(&mut owner, far, input, 6).await;
+    let elsewhere = instance(&mut owner, far, &input, 7, &[("topic", text(&address))]).await;
+
+    let (page, lock) = match place {
+        "near" => (beside, stored),
+        _ => (elsewhere, input),
+    };
+    let (mut tab, first) = Tab::open(&server, place, page, &lock).await;
+    assert!(paints(&first, "Tea") && paints(&first, "cup"));
+    let without = topic.replace(", items:s.items.map(item=>({title:item.title}))", "");
+    let updated = upgrade(&mut owner, near, &without, &topics, 20, 1).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    // The save can end the open page in its own space. The client then opens it again.
+    if place == "far" {
+        tab.follow(place, vec!["gone"]).await;
+    }
+    let (_, again) = Tab::open(&server, place, page, &lock).await;
+    let shown = ["Tea", "gone", "cup"].map(|text| paints(&again, text));
+    assert_eq!(shown, [true, true, false]);
     server.stop().await;
 }

@@ -1466,6 +1466,11 @@ impl Subscription {
             }
             image
         };
+        if browser && !peer.verified.list_reason && views::has_reason(&image) {
+            let cause = commonfabric_core_exec::Refusal::Refused;
+            *failure = Some((ReadFailure { cause, bound: None }, false));
+            return None;
+        }
         // Preserve the field identity across link release. A withheld
         // destination cannot authorize a raw reference for prediction.
         let mut links = BTreeMap::new();
@@ -2366,7 +2371,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             let packed = views::pack(&eval, &display, view, &output, &mut labels).unwrap();
             let delivered =
                 views::restore(&plan, &[((view, 0), packed)].into(), &mut labels).unwrap();
-            let row = &delivered[&(query, 0)].rows[0];
+            let row = &delivered[&(query, 0)].as_ref().unwrap().rows[0];
             let field = row.fields().unwrap().values().next().unwrap();
             let Data::Some(inner) = &*field.value else {
                 panic!("missing {name}")

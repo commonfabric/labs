@@ -37,6 +37,10 @@ pub(crate) fn write(
                     out.byte(3)?;
                     label(out, v)?;
                 }
+                Edit::Reason(reason) => {
+                    out.byte(5)?;
+                    super::optional_reason(out, *reason)?;
+                }
                 Edit::Remove(id) => {
                     out.byte(0)?;
                     out.bytes(id.as_bytes())?;

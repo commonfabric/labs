@@ -539,6 +539,7 @@ enum Change {
     ListMove { list: ListRef, key: Key, before: Option<Key> },
     ListRemove { list: ListRef, key: Key },
     Rekey { list: ListRef, from: Key, to: Key },
+    ListReason { list: ListRef, reason: Option<UnavailableReason> },
     Refused { event: ClientEventId, reason: Reason },
 }
 ```
@@ -546,7 +547,9 @@ enum Change {
 - **CLIENT-33.** `ListMove` moves the existing element. `Rekey` changes the
   key of an existing element. Neither removes an element and creates another,
   so focus, selection, scroll position, and text being composed stay with the
-  item.
+  item. `ListReason` says why a list has no rows (VIEW-79), and without a
+  reason that it can be computed again. The host shows a text for a failed
+  list and nothing for one that is pending or syncing.
 
 ### Lists and windows
 
@@ -2006,6 +2009,9 @@ run in a native application in place of a browser.
   first entry exceeds its budget, or when the JavaScript loaded before the
   first screen exceeds either ceiling. It warns when the WebAssembly build
   exceeds its limit in CLIENT-12, or their combined gzip size the total.
+  The check launches the page twice, each time in a new browser process and
+  profile. The time of the second launch has to meet the budget, and that of
+  the first is only reported.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
