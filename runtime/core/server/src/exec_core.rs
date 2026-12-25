@@ -79,7 +79,7 @@ pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
 mod provider;
-pub(crate) use provider::{Handles, Provider, wished_handles};
+pub(crate) use provider::{Handles, Provider, readable_field, wished_handles};
 mod text;
 pub(crate) use text::Checked;
 pub(crate) use text::PublishedText;
@@ -955,7 +955,7 @@ fn row_classes(row: &image::Row) -> impl Iterator<Item = u32> + '_ {
         .filter(|&id| id != 0)
 }
 
-fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
+pub(crate) fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
     if id == 0 {
         return Ok(Label::default());
     }
