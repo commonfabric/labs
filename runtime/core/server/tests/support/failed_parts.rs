@@ -33,17 +33,19 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 /// A page with a part that needs more than its limit until somebody writes the
-/// text. It also shows each part that another program adds.
+/// text. It also shows each part that another program adds. The server draws the
+/// parts, because the page can show instances.
 const OPEN_PAGE: &str = r#"
-import {handler,pattern,UI,type Default,type JSX,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+import {handler,pattern,UI,type Default,type InstanceRef,type JSX,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
 type Kind = PatternRef<{text:string;secret:string},{[UI]:JSX.Element}>;
-type State = {text:Default<string,"empty">; kinds:Default<{kind:Kind}[],[]>};
+type State = {text:Default<string,"empty">; kinds:Default<{kind:Kind}[],[]>; cards:Default<{card:InstanceRef<{title:string}>}[],[]>};
 const write = handler<{text:string},Pick<State,"text">>(({text},s)=>{s.text=text;});
 const add = handler<{kind:Kind},Pick<State,"kinds">>(({kind},s)=>{s.kinds.push({kind});});
 const Long = pattern((s:PatternState<{text:string}>)=>({[UI]:<p>{`length ${"x".repeat(s.text==="empty" ? 20000000 : 4).length}`}</p>}));
 export const Page = pattern((s:PatternState<State>)=>({
     write:write(s), add:add(s),
-    [UI]:<main><b>{`page ${s.text}`}</b><Long text={s.text}/>{s.kinds.map(row=><row.kind text={s.text} secret={s.text}/>)}</main>
+    [UI]:<main><b>{`page ${s.text}`}</b><Long text={s.text}/>{s.kinds.map(row=><row.kind text={s.text} secret={s.text}/>)}
+        {s.cards.map(entry=><section>{entry.card}</section>)}</main>
 }));
 "#;
 
