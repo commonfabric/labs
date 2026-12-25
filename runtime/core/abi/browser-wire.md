@@ -276,6 +276,10 @@ transport carries unchanged.
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
+  Behind the floors, a policy record can carry a list of 32-byte row identities
+  in ascending order, marked by the reserved u32 0xFFFFFFFB. Optional references
+  in the values of the page name these rows, and this reader does not find them
+  (DATA-15).
   When a policy carries child slots or member bindings, their tables follow the
   policy records in subscription order. If any child has a durable event target,
   one more table per policy follows in the same order. Each entry pairs a

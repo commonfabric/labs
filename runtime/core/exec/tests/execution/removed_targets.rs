@@ -492,7 +492,7 @@ interface Stop {{ name: string }}
 interface Photo {{ caption: string; also?: Stop; spare?: Stop }}
 interface State {{ stops: Default<Stop[], []>; photos: Default<Photo[], []>; chosen: Stop; open?: Stop }}
 export const Photos = pattern((s: PatternState<State>) => ({{
-  found: searchText(s.photos.filter((p) => {filter}), "boats", {{ fields: (p) => [p.caption] }}).map((p) => ({{ caption: p.caption }})),
+  found: searchText(s.photos.filter((p) => {filter}), "boats", {{ fields: (p) => [p.caption] }}).map((hit) => hit.score),
 }}));"#
         ));
         let plan = decode_executable(&compiled.plan_bytes).unwrap();

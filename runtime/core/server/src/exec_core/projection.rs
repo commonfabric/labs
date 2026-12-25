@@ -1519,6 +1519,7 @@ impl ExecSpaceCore {
         let shown = peer.recipient.policy(sub).ok_or("Missing current policy")?;
         policy.mounts = shown.mounts.clone();
         policy.undrawn = shown.undrawn.clone();
+        policy.removed = shown.removed.clone();
         host.bind_slots(&mut policy, current, &current.applied, &rows)?;
         let release = Release {
             plan: &verified,

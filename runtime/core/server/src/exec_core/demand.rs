@@ -897,6 +897,53 @@ impl Demand {
         }
         Ok(result)
     }
+
+    /// The rows that optional references in `rows` and in the values of the
+    /// tab name and that this reader does not find. Only the browser evaluates
+    /// some views, and it lacks a row for other reasons too.
+    pub fn removed<'a>(
+        &self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        reader: &Reader,
+        rows: impl IntoIterator<Item = &'a ConfirmedRow>,
+    ) -> HostResult<Vec<Id>> {
+        if self.targets.is_empty() {
+            return Ok(vec![]);
+        }
+        let optional = |relation: RelationId, field: FieldId| {
+            let ty = &plan.relations[&relation].fields[&field].ty;
+            client::optional_field_targets(plan, ty).next().is_some()
+        };
+        let mut named = BTreeSet::new();
+        for row in rows {
+            for (&field, value) in &row.row.fields {
+                if optional(row.relation, FieldId(field)) {
+                    collect(value, &mut named);
+                }
+            }
+        }
+        for (field, (_, value)) in &self.controls {
+            if optional(field.relation, field.field) {
+                named.extend(value.references.keys());
+            }
+        }
+        let mut removed = vec![];
+        for id in named {
+            let mut found = false;
+            for &relation in self.targets.iter().chain(&self.relations) {
+                let source = root
+                    .relation(key(plan, relation))
+                    .ok_or("Missing support relation")?;
+                let row = source.slot(&id).and_then(|slot| source.row(slot));
+                found |= row.is_some_and(|row| reader.visible(plan, relation, &row));
+            }
+            if !found {
+                removed.push(Id::from_bytes(id));
+            }
+        }
+        Ok(removed)
+    }
 }
 
 /// Resolves transitive query dependencies from verified input summaries.

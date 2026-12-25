@@ -1931,6 +1931,12 @@ impl BrowserBindings {
             self.reader(actor.principal, policy.instance),
             &rows,
         )?;
+        policy.removed = demand.removed(
+            image.sequenced(),
+            plan,
+            &self.reader(actor.principal, policy.instance),
+            rows.iter().chain(&support),
+        )?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         self.roots
@@ -2199,20 +2205,26 @@ impl BrowserBindings {
                             _ => {}
                         }
                     }
-                    if !demand.targets.is_empty()
-                        && changed.iter().any(|(k, _)| {
-                            k.lineage == plan.header.lineage
-                                && (demand.relations.contains(&k.relation)
-                                    || demand.targets.contains(&k.relation))
-                        })
-                    {
+                    let moved = changed.iter().any(|(k, _)| {
+                        k.lineage == plan.header.lineage
+                            && (demand.relations.contains(&k.relation)
+                                || demand.targets.contains(&k.relation))
+                    });
+                    // An event can bring a value of the tab and change no row.
+                    let moved = moved || !demand.controls.is_empty();
+                    if !demand.targets.is_empty() && !moved {
+                        let shown = peer.recipient.policy(sub).ok_or("Missing policy")?;
+                        policy.removed.clone_from(&shown.removed);
+                    } else if !demand.targets.is_empty() {
                         let rows = world::rows(
                             root,
                             plan,
                             viewer.clone(),
                             demand.relations.iter().copied(),
                         )?;
-                        let support = demand.support(root, plan, viewer, &rows)?;
+                        let support = demand.support(root, plan, viewer.clone(), &rows)?;
+                        let named = rows.iter().chain(&support);
+                        policy.removed = demand.removed(root, plan, &viewer, named)?;
                         let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                         for old in peer
                             .recipient
@@ -2361,7 +2373,9 @@ impl BrowserBindings {
                 }
                 let policy_changed = role_changed
                     || peer.recipient.policy(sub).is_none_or(|prior| {
-                        prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
+                        prior.mounts != policy.mounts
+                            || prior.undrawn != policy.undrawn
+                            || prior.removed != policy.removed
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;

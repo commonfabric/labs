@@ -715,6 +715,13 @@ impl Release<'_> {
             &classes,
             MissingTarget::Unknown,
         )?;
+        image::settle_removed(
+            &mut world,
+            policy,
+            plan,
+            viewer.clearance(),
+            &mut dictionary,
+        )?;
         // Session rows are synthesized from plan literals. Only defaults read
         // by this projection can reach a sink. Every transmitted row, including
         // support for a nested view, still needs a complete clearance check.

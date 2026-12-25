@@ -801,36 +801,82 @@ pub fn settle_rows(
     let MissingTarget::Gone { loaded, reader } = targets.missing else {
         return Ok(());
     };
+    let held = |key: &RowKey| targets.held.contains_key(key.id.as_bytes());
+    let loaded = |relation| loaded(relation).then_some(true).ok_or(Refusal::Refused);
     for key in unsettled {
-        let definition = &plan.relations[&key.relation];
-        let row = world.rows.get(&key).ok_or(Refusal::Refused)?;
-        let mut references = References {
-            plan,
-            world,
-            scope: definition.scope,
-            held: &|key| targets.held.contains_key(key.id.as_bytes()),
-            loaded: &|relation| loaded(relation).then_some(true).ok_or(Refusal::Refused),
-            reader,
-            shared: true,
-            labels,
-            gone: Gone::default(),
-        };
-        // Most references lead to a row that the reader may know of.
-        let mut missing = false;
-        for value in row.fields.values() {
-            missing |= references.any_missing(value)?;
-        }
-        if !missing {
-            continue;
-        }
-        let mut row = row.clone();
-        for (id, value) in row.fields.iter_mut() {
-            references.settle(&definition.fields[id].ty, value)?;
-        }
-        let gone = references.gone;
-        bury(world, plan, policy, &gone);
-        world.rows.insert(key, row);
+        settle_row(world, policy, plan, key, (&held, &loaded), reader, labels)?;
     }
+    Ok(())
+}
+
+/// Applies DATA-15 to an image of a browser, which cannot tell by itself which
+/// rows are gone. `policy` names those that a value of the page refers to.
+pub(super) fn settle_removed(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    reader: &commonfabric_core_kernel::Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    if policy.removed.is_empty() {
+        return Ok(());
+    }
+    let held = |key: &RowKey| policy.removed.binary_search(&key.id).is_err();
+    let rows: Vec<_> = world.rows.keys().cloned().collect();
+    for key in rows {
+        settle_row(
+            world,
+            policy,
+            plan,
+            key,
+            (&held, &|_| Ok(true)),
+            reader,
+            labels,
+        )?;
+    }
+    Ok(())
+}
+
+type Held<'a> = &'a dyn Fn(&RowKey) -> bool;
+type Loaded<'a> = &'a dyn Fn(RelationId) -> Result<bool, Refusal>;
+
+fn settle_row(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    key: RowKey,
+    (held, loaded): (Held, Loaded),
+    reader: &commonfabric_core_kernel::Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let definition = &plan.relations[&key.relation];
+    let row = world.rows.get(&key).ok_or(Refusal::Refused)?;
+    let mut references = References {
+        plan,
+        world,
+        scope: definition.scope,
+        held,
+        loaded,
+        reader,
+        shared: definition.scope != Scope::PerSession,
+        labels,
+        gone: Gone::default(),
+    };
+    // Most references lead to a row that the reader may know of.
+    let mut missing = false;
+    for value in row.fields.values() {
+        missing |= references.any_missing(value)?;
+    }
+    if !missing {
+        return Ok(());
+    }
+    let mut row = row.clone();
+    for (id, value) in row.fields.iter_mut() {
+        references.settle(&definition.fields[id].ty, value)?;
+    }
+    let gone = references.gone;
+    bury(world, plan, policy, &gone);
+    world.rows.insert(key, row);
     Ok(())
 }
 
@@ -1303,9 +1349,9 @@ struct References<'a> {
     /// The scope of the row that has the value.
     scope: Scope,
     /// Whether a row exists that `world` can lack.
-    held: &'a dyn Fn(&RowKey) -> bool,
+    held: Held<'a>,
     /// Whether the image has every row of a relation that the reader can have.
-    loaded: &'a dyn Fn(RelationId) -> Result<bool, Refusal>,
+    loaded: Loaded<'a>,
     reader: &'a commonfabric_core_kernel::Clearance,
     /// Whether others can read the value too. The label of the reference says
     /// who can.

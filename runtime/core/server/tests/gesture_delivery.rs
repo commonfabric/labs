@@ -2164,7 +2164,7 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
 }
 
 /// The page reads nothing of the list whose row is removed, and only tests
-/// whether single values refer to one.
+/// whether single values refer to one. The browser evaluates such views.
 #[tokio::test]
 async fn a_page_follows_whether_a_single_value_still_refers_to_a_row() {
     let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, type PerUser, UI } from "@commonfabric/pattern-language";
@@ -2174,6 +2174,7 @@ type State = {
   shared?: Stop;
   own?: PerUser<Stop>;
   open?: PerSession<Stop>;
+  asked: Default<number, 0>;
 };
 const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
 const choose = handler<void, State>((_, s) => {
@@ -2182,6 +2183,9 @@ const choose = handler<void, State>((_, s) => {
   s.own = stop;
   s.open = stop;
 });
+const next = handler<void, State>((_, s) => { s.shared = s.stops.at(1); });
+const pick = handler<void, State>((_, s) => { s.open = s.shared; });
+const ask = handler<void, State>((_, s) => { s.asked += s.open === undefined ? 1 : 10; });
 const remove = handler<void, State>((_, s) => {
   const stop = s.stops.at(0);
   if (stop !== undefined) s.stops.remove(stop);
@@ -2189,22 +2193,61 @@ const remove = handler<void, State>((_, s) => {
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <button onClick={add(s)}>Add</button>
   <button onClick={choose(s)}>Choose</button>
+  <button onClick={next(s)}>Next</button>
+  <button onClick={pick(s)}>Pick</button>
+  <button onClick={ask(s)}>Ask</button>
   <button onClick={remove(s)}>Remove</button>
   <b>{s.shared === undefined ? "none" : "chosen"}</b>
   <i>{s.own === undefined ? "none" : "chosen"}</i>
   <em>{s.open === undefined ? "none" : "chosen"}</em>
+  <span>{s.asked}</span>
 </main> }));"#;
-    let mut app = Harness::install(compile(source), &[1, 2]).await;
-    app.fire(0, click("Add")).await;
-    for viewer in 0..2 {
-        app.fire(viewer, click("Choose")).await;
+    let (none, chosen) = ("none", "chosen");
+    let texts = |app: &Harness, viewer: usize| {
+        let view = app.view(viewer);
+        assert!(!view.refused, "{viewer}");
+        ["b", "i", "em"].map(|tag| view.one(tag).text.clone())
+    };
+    let compiled = compile(source);
+    let signers = [1, 2];
+    let mut app = Harness::install(compiled.clone(), &signers).await;
+    for (viewer, button, shown) in [
+        (0, "Add", [none; 3]),
+        (0, "Choose", [chosen; 3]),
+        (1, "Choose", [chosen; 3]),
+        (0, "Remove", [none; 3]),
+        (0, "Add", [none; 3]),
+        (0, "Add", [none; 3]),
+        (0, "Choose", [chosen; 3]),
+    ] {
+        let done = app.fire(viewer, click(button)).await;
+        let committed = matches!(done.outcome, Some(Outcome::Committed { .. }));
+        assert!(committed, "{button}, {viewer}");
+        assert_eq!(texts(&app, viewer), shown, "{button}, {viewer}");
     }
-    for shown in ["chosen", "none"] {
-        for viewer in 0..2 {
-            let texts = ["b", "i", "em"].map(|tag| app.view(viewer).one(tag).text.clone());
-            assert_eq!(texts, [shown; 3], "{viewer}");
-        }
-        app.fire(0, click("Remove")).await;
+    // The other page got all of it without an event of its own.
+    assert_eq!(texts(&app, 1), [chosen, none, none]);
+
+    // The tab copies a reference, and nothing is sent.
+    let picked = app.fire(1, click("Pick")).await;
+    assert!(picked.submission.event.is_none());
+    assert_eq!(texts(&app, 1), [chosen, none, chosen]);
+    // The server learns of the reference in the tab with the next event that
+    // reads it. Until then the tab goes on showing it.
+    app.fire(0, click("Next")).await;
+    app.fire(0, click("Remove")).await;
+    assert_eq!(texts(&app, 0), [chosen, none, none]);
+    assert_eq!(texts(&app, 1), [chosen, none, chosen]);
+    app.fire(1, click("Ask")).await;
+    assert_eq!(app.view(1).one("span").text, "1");
+    assert_eq!(texts(&app, 1), [chosen, none, none]);
+
+    // Pages that open after the removal show the same.
+    app.fire(0, click("Remove")).await;
+    assert_eq!(texts(&app, 1), [none; 3]);
+    let app = app.restart(compiled, &signers).await;
+    for viewer in 0..2 {
+        assert_eq!(texts(&app, viewer), [none; 3], "{viewer}");
     }
     app.shutdown().await;
 }

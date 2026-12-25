@@ -191,9 +191,12 @@ A _reference_ is a value that names something. There are seven kinds:
   it removed. An event keeps the stored value and label of each field that it
   does not write, whether or not it could read the field.
 
-  A browser does not know which rows are gone. A handler whose result is
-  final there (CLIENT-52) still finds the reference in a `PerSession`
-  field.
+  A browser cannot tell by itself which rows are gone. For the views that it
+  evaluates, the server names the rows that optional references in the values
+  of the page lead to and that this reader does not find. The server learns of
+  a reference in a `PerSession` field with an event that carries the field.
+  Until then, the tab and a handler whose result is final there (CLIENT-52)
+  still find that reference.
 
   Nothing in a reference says which collection held a row that is gone, so
   a missing row can also be one that this reader may not know of. The field
