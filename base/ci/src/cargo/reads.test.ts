@@ -50,6 +50,15 @@ describe("sourceReads()", () => {
             read(format!("{}/../../recipes/sour/{name}", root()));
           }
         `,
+        // Tests of two crates are built from a file outside both.
+        "core/shop/tests/shares.rs": '#[path = "../../shared.rs"] mod shared;',
+        "core/oven/tests/shares.rs": '#[path = "../../shared.rs"] mod shared;',
+        "core/shared.rs": `
+          fn opens() {
+            read("shop/src/menu.txt");
+            build(["build", "--bin", "bakery-oven"]);
+          }
+        `,
         "core/prices.json": "{}",
         "recipes/rye.txt": "",
         "recipes/sweet/bun.txt": "",
@@ -62,7 +71,15 @@ describe("sourceReads()", () => {
         targets: await cargoTargets(root, "core"),
       };
       const reads = Object.fromEntries(sourceReads(options));
+      const shared = {
+        paths: ["core/shop/src/menu.txt"],
+        packages: ["bakery-oven"],
+      };
+      const shares = { paths: ["core/shared.rs"], packages: [] };
       expect(reads).toEqual({
+        "core/shared.rs": shared,
+        "core/oven/tests/shares.rs": shares,
+        "core/shop/tests/shares.rs": shares,
         "core/shop/src/lib.rs": { paths: ["core/prices.json"], packages: [] },
         "core/shop/tests/opens.rs": {
           paths: ["recipes/rye.txt", "recipes/sweet/", "recipes/sour/"],
@@ -84,6 +101,9 @@ describe("sourceReads()", () => {
         await Deno.remove(path.join(root, file), { recursive: true });
       }
       expect(Object.fromEntries(sourceReads(options))).toEqual({
+        "core/shared.rs": shared,
+        "core/oven/tests/shares.rs": shares,
+        "core/shop/tests/shares.rs": shares,
         "core/shop/tests/opens.rs": { paths: [], packages: ["bakery-oven"] },
       });
       expect(

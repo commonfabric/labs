@@ -92,7 +92,7 @@ describe("cargoSuite()", () => {
       `${cargo} test --locked --no-fail-fast -p other --bin other --features other/tooling)`,
     ]);
     expect(suite.byHand!([WHOLE])).toEqual([
-      "prepare fixtures",
+      "CARGO_PROFILE_DEV_DEBUG=0 prepare fixtures",
       `${cargo} build --locked --workspace --bin helper)`,
       `${cargo} test --locked --no-fail-fast --workspace --test figures)`,
     ]);

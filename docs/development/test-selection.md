@@ -635,8 +635,8 @@ It works in three steps.
    literal of its sources names, such as one it includes or a fixture that a
    test opens. Every crate that depends on it, or that builds a program of it by
    name, is one step further out. A file that only test programs are written in
-   reaches those programs alone, and the workspace's manifest, lockfile and
-   toolchain reach every crate. Three things are not found: a file whose path a
+   reaches those programs alone, and the workspace's manifest, lockfile,
+   toolchain and Cargo configuration reach every crate. Three things are not found: a file whose path a
    Rust source puts together from smaller parts, other than a directory and what
    is below it; what a TypeScript file that a Rust test runs or compiles imports
    in its turn; and what the shell, browser and Deno tests that start `cf` or a
@@ -670,8 +670,9 @@ budget is charged, so that a failure the machine causes is not reported as the
 change's. A dry run names such units, under what is missing, among those left
 out. Every unit left out is named, and the last line of the output says how many
 units and tests neither the pull request nor the run covers: how many the time
-limit left out, and how many the run sets apart on this machine. Under those set
-apart stand the commands that run the Rust test programs among them.
+limit left out, and how many the run sets apart on this machine. It does not
+count what a stopped run did not get to, which a warning of its own reports.
+Under those set apart stand the commands that run the Rust test programs among them.
 
 Each batch is judged by `judgeBatch` in `base/ci/src/ci-lane.ts`, as a pull
 request's lane judges it, with the tests a flake rate excuses on the default

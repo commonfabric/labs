@@ -29,6 +29,7 @@ describe("crateReach()", () => {
   // other, as crates do that use one another in their tests. `oven/timer` lies
   // inside `oven`, and nothing uses it.
 
+  const asked: string[] = [];
   const reach = crateReach({
     workspace: "core",
     crates: [
@@ -42,6 +43,7 @@ describe("crateReach()", () => {
       { package: "shop", directory: "core/shop", dependsOn: ["core/oven"] },
       { package: "till", directory: "core/till", dependsOn: [] },
       { package: "van", directory: "core/van", dependsOn: [] },
+      { package: "pump", directory: "core/pump", dependsOn: [] },
     ],
     targets: [
       target("oven", "lib", ["core/oven/src/lib.rs", "core/oven/src/heat.rs"]),
@@ -51,11 +53,17 @@ describe("crateReach()", () => {
         "core/oven/src/heat.rs",
       ]),
       target("van", "test", ["core/van/tests/drives.rs", "core/road.rs"]),
+      target("van", "lib", ["core/van/src/lib.rs", "core/wheel.rs"]),
     ],
     // The till reads its coins and builds the timer. A test of the van reads a
-    // map and builds the till. No test is built from the oven's example.
-    reads: () =>
-      new Map([
+    // map and builds the till. No test is built from the oven's example. Two
+    // files outside every crate read a sign and a tire, for the test of the van
+    // and for its library, which also builds the pump.
+    reads: (changed) => {
+      asked.push([...changed].join());
+      return new Map([
+        ["core/road.rs", { paths: ["signs/stop.txt"], packages: [] }],
+        ["core/wheel.rs", { paths: ["tires/"], packages: ["pump"] }],
         ["core/till/src/lib.rs", {
           paths: ["money/coins/"],
           packages: ["timer"],
@@ -68,7 +76,8 @@ describe("crateReach()", () => {
           paths: ["core/flour/map.json", "core/road.rs"],
           packages: ["till"],
         }],
-      ]),
+      ]);
+    },
   });
   const steps = (...changed: string[]) =>
     Object.fromEntries(reach(new Set(changed)).crates);
@@ -133,12 +142,37 @@ describe("crateReach()", () => {
     expect(steps("core/till/src/lib.rs")).toEqual({ till: 1 });
   });
 
+  it("returns what is built from a file outside every crate for what it reads or starts", () => {
+    const drives = "core/van/tests/drives.rs";
+    expect([steps("signs/stop.txt"), units("signs/stop.txt")])
+      .toEqual([{}, { [drives]: 1 }]);
+    expect([steps("tires/winter.txt"), units("tires/winter.txt")])
+      .toEqual([{ van: 1 }, {}]);
+    expect(steps("core/pump/src/main.rs")).toEqual({ pump: 1, van: 2 });
+  });
+
+  it("asks once what the sources read for a change", () => {
+    const changed = new Set(["money/coins/one.json"]);
+    asked.length = 0;
+    expect(reach(changed)).toEqual(reach(changed));
+    expect(asked).toEqual(["money/coins/one.json"]);
+  });
+
   it("returns no target for one of its own modules", () => {
     expect(units("core/road.rs")).toEqual({});
   });
 
   it("returns every crate for a file that decides how the workspace is built", () => {
-    const all = { flour: 1, oven: 1, timer: 1, shop: 1, till: 1, van: 1 };
+    const all = {
+      flour: 1,
+      oven: 1,
+      timer: 1,
+      shop: 1,
+      till: 1,
+      van: 1,
+      pump: 1,
+    };
+    asked.length = 0;
     for (
       const file of [
         "Cargo.toml",
@@ -149,6 +183,13 @@ describe("crateReach()", () => {
     ) {
       expect([file, steps(`core/${file}`)]).toEqual([file, all]);
     }
+    // The sources can then be in any state.
+    expect(asked).toEqual([]);
     expect(steps("core/README.md")).toEqual({});
+
+    const alone = { package: "flour", directory: "flour", dependsOn: [] };
+    const atRoot = crateReach({ workspace: ".", crates: [alone], targets: [] });
+    expect(Object.fromEntries(atRoot(new Set(["Cargo.lock"])).crates))
+      .toEqual({ flour: 1 });
   });
 });

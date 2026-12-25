@@ -36,7 +36,9 @@ const PATH = /^[\w@.+\/-]*[\w@.+-]\.\w+$|^[\w@.+\/-]*\/[\w@.+\/-]*$/;
 
 /**
  * What each Rust file of the workspace's crates names outside its crate, by
- * the file's repository-relative path. A file that names nothing is absent.
+ * the file's repository-relative path. A file that names nothing is absent. A
+ * file outside every crate that a target is built from counts as one of that
+ * target's crate.
  *
  * A literal names a path if something is there, or was there before `changed`
  * deleted it, from the file's directory, the crate's, the workspace's or the
@@ -88,7 +90,8 @@ export function sourceReads(
   const reads = new Map<string, SourceReads>();
 
   const read = (file: string, crate: CargoCrate) => {
-    const paths = new Set<string>();
+    const before = reads.get(file);
+    const paths = new Set(before?.paths);
     const built = new Set<string>();
     const literals = new Set<string>();
     let last: string | undefined;
@@ -139,7 +142,10 @@ export function sourceReads(
     }
     built.delete(crate.package);
     if (paths.size + built.size > 0) {
-      reads.set(file, { paths: [...paths], packages: [...built] });
+      reads.set(file, {
+        paths: [...paths],
+        packages: [...built.union(new Set(before?.packages))],
+      });
     }
   };
 
@@ -155,6 +161,14 @@ export function sourceReads(
       } else if (entry.isFile && at.endsWith(".rs")) read(at, crate);
     }
   };
-  for (const crate of crates) walk(crate.directory, crate);
+  for (const crate of crates) {
+    walk(crate.directory, crate);
+    const own = targets.filter((target) => target.package === crate.package);
+    for (const file of new Set(own.flatMap(({ sources }) => sources))) {
+      if (![...directories].some((at) => file.startsWith(`${at}/`))) {
+        read(file, crate);
+      }
+    }
+  }
   return reads;
 }

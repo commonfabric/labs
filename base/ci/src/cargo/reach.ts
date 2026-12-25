@@ -3,6 +3,7 @@
  * Rust tests that can find a fault in it.
  */
 
+import * as path from "@std/path/posix";
 import { reachedByChange } from "../test-topology/suite.ts";
 import type { SourceReads } from "./reads.ts";
 import type { CargoCrate, CargoTarget } from "./targets.ts";
@@ -69,7 +70,7 @@ const WORKSPACE_FILES = [
 export function crateReach(options: CrateReachOptions): CrateReach {
   const { crates, targets } = options;
   const workspaceFiles = WORKSPACE_FILES.map((file) =>
-    `${options.workspace}/${file}`
+    path.join(options.workspace, file)
   );
   const shared = new Set<string>();
   const ownToTests = new Set<string>();
@@ -83,15 +84,13 @@ export function crateReach(options: CrateReachOptions): CrateReach {
   );
   const crateHolding = (file: string) =>
     deepestFirst.find(({ directory }) => file.startsWith(`${directory}/`));
-  const directoryOf = new Map(
-    crates.map((crate) => [crate.package, crate.directory]),
-  );
+  const byPackage = new Map(crates.map((crate) => [crate.package, crate]));
 
   /** What targets and crates read, and the programs that targets start. */
   interface Reader {
-    crate: CargoCrate;
+    crates: readonly CargoCrate[];
 
-    /** The targets that alone read `paths`, or none where the crate does. */
+    /** The targets that alone read `paths`, or none where the crates do. */
     units: readonly string[];
     paths: readonly string[];
     packages: readonly string[];
@@ -108,12 +107,15 @@ export function crateReach(options: CrateReachOptions): CrateReach {
     }
     const readers: Reader[] = [];
     for (const [file, { paths, packages }] of options.reads?.(changed) ?? []) {
-      const crate = crateHolding(file);
-      if (crate === undefined) continue;
       const holding = targets.filter(({ sources }) => sources.includes(file));
+      const crate = crateHolding(file);
+      // A file outside every crate belongs to the crates built from it.
+      const readBy = crate !== undefined ? [crate] : [
+        ...new Set(holding.map((target) => byPackage.get(target.package)!)),
+      ];
       // No test is built from an example or a benchmark.
       if (
-        holding.length === 0 &&
+        crate !== undefined && holding.length === 0 &&
         /^(examples|benches)\//.test(file.slice(crate.directory.length + 1))
       ) {
         continue;
@@ -122,10 +124,14 @@ export function crateReach(options: CrateReachOptions): CrateReach {
         ? []
         : holding.map(({ unit }) => unit);
       if (units.length === 0) {
-        for (const name of packages) use(directoryOf.get(name)!, crate);
+        for (const name of packages) {
+          for (const crate of readBy) {
+            use(byPackage.get(name)!.directory, crate);
+          }
+        }
       }
       readers.push({
-        crate,
+        crates: readBy,
         units,
         // A module of the same targets is one of their sources, whose change
         // touches them without this.
@@ -141,14 +147,14 @@ export function crateReach(options: CrateReachOptions): CrateReach {
   let last: ReturnType<typeof readersFor> | undefined;
 
   return (changed) => {
-    if (last?.changed !== changed) last = readersFor(changed);
-    const { users, readers } = last;
     if (reachedByChange(workspaceFiles, changed)) {
       return {
         crates: new Map(crates.map((crate) => [crate.package, 1])),
         units: new Map(),
       };
     }
+    if (last?.changed !== changed) last = readersFor(changed);
+    const { users, readers } = last;
     const steps = new Map<string, number>();
     const alone = new Set<string>();
     const pending: CargoCrate[] = [];
@@ -167,7 +173,9 @@ export function crateReach(options: CrateReachOptions): CrateReach {
     const units = new Map<string, number>();
     for (const reader of readers) {
       if (!reachedByChange(reader.paths, changed)) continue;
-      if (reader.units.length === 0) reach(reader.crate, 1);
+      if (reader.units.length === 0) {
+        for (const crate of reader.crates) reach(crate, 1);
+      }
       for (const unit of reader.units) units.set(unit, 1);
     }
     // The list grows while it is read, nearest crates first.

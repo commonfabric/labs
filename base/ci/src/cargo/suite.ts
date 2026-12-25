@@ -260,7 +260,9 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       const tests = kinds.get("test") ?? [];
       const libraries = kinds.get("lib") ?? [];
       return [
-        ...needed(options.prepares).map(({ command }) => command.join(" ")),
+        ...needed(options.prepares).map(({ command }) =>
+          `${env}${command.join(" ")}`
+        ),
         ...needed(options.builds).map(({ bins }) =>
           cargo(
             "build",
