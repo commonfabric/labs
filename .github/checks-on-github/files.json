@@ -1,10 +1,9 @@
 {
-    "pull": 11450,
+    "pull": 11210,
     "groups": [
         {
-            "name": "browser files with the module of row-assets",
-            "before": "git log -1 --oneline; deno task row-assets 2>&1 | tee row-assets.log; grep \"wasm-opt dedup\" row-assets.log; ls -l runtime/core/target/browser; echo CF_TEST_BROWSER_WASM=$PWD/runtime/core/target/browser/commonfabric_core_wasm.wasm >> $GITHUB_ENV; mv row-assets.log $RUNNER_TEMP/",
-            "files": "runtime/client/integration/trusted.browser.test.ts,runtime/client/integration/parity-browser.test.ts,runtime/client/integration/rust-compiled.browser.test.ts,runtime/client/integration/continuation.browser.test.ts,runtime/shell/test/row-shell-browser.test.ts,runtime/shell/test/row-shell-live.test.ts,patterns/apps/topics/ui.test.ts"
+            "name": "review press",
+            "files": "runtime/client/integration/review-press.browser.test.ts"
         }
     ]
 }
