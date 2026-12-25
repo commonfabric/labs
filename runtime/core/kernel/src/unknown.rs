@@ -124,7 +124,8 @@ mod tests {
         };
         let joined = label("a").join(&label("b"));
         for part in ["a", "b"] {
-            let clause = &label(part).confidentiality()[0];
+            let own = label(part);
+            let clause = &own.confidentiality()[0];
             assert!(joined.confidentiality().contains(clause));
         }
         assert_eq!(joined.confidentiality().len(), 2);
