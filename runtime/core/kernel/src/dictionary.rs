@@ -179,7 +179,7 @@ pub struct LabelDictionary {
     // of the label work inside a row expression.
     first_joins: PairTable,
     joins: DictionaryMap<(LabelId, LabelId), LabelId>,
-    // Results of `observe` for a value with integrity, by value and observation.
+    // Results of `observe`, by value and observation.
     observed: PairTable,
     writes: DictionaryMap<(LabelId, LabelId), bool>,
     // The sink alternates viewer and display checks over the same fields.
@@ -389,6 +389,7 @@ impl LabelDictionary {
     /// Adds the confidentiality of an observation to an unchanged value. Evidence
     /// of a transformation releases what the operation read. It cannot release
     /// an observation, so a value loses it under one that has a module policy.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn observe(
         &mut self,
         value: &TimedLabel,
@@ -400,11 +401,20 @@ impl LabelDictionary {
         if let Some(index) = place.and_then(|place| self.observed.get(place)) {
             return Ok(self.first_class(index));
         }
+        self.observe_anew(value, observation, place)
+    }
+
+    /// Computes an observation, and remembers it if it has a place.
+    #[cold]
+    #[inline(never)]
+    fn observe_anew(
+        &mut self,
+        value: &TimedLabel,
+        observation: &TimedLabel,
+        place: Option<usize>,
+    ) -> Result<TimedLabel, KernelFault> {
         let observed = self.restrict(value, observation, true)?;
-        // The joins remember the result for a value without integrity.
-        if let Some(place) = place
-            && !self.resolve(value)?.integrity().is_empty()
-        {
+        if let Some(place) = place {
             self.observed.insert(place, observed.class_id.index);
         }
         Ok(observed)
@@ -481,21 +491,33 @@ impl LabelDictionary {
     }
 
     /// Joins confidentiality and integrity, including for two equal handles.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn join_ids(
         &mut self,
         left: &TimedLabel,
         right: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
-        if left.resolved.is_some() || right.resolved.is_some() {
-            return self.intern(self.resolve(left)?.join(self.resolve(right)?));
-        }
         let place = self
             .first_pair(left, right)
             .and_then(|(a, b)| PairTable::place(a, b));
+        if let Some(index) = place.and_then(|place| self.first_joins.get(place)) {
+            return Ok(self.first_class(index));
+        }
+        self.join_other(left, right, place)
+    }
+
+    /// Joins two labels whose result has no place, or none yet.
+    #[inline(never)]
+    fn join_other(
+        &mut self,
+        left: &TimedLabel,
+        right: &TimedLabel,
+        place: Option<usize>,
+    ) -> Result<TimedLabel, KernelFault> {
+        if left.resolved.is_some() || right.resolved.is_some() {
+            return self.intern(self.resolve(left)?.join(self.resolve(right)?));
+        }
         if let Some(place) = place {
-            if let Some(index) = self.first_joins.get(place) {
-                return Ok(self.first_class(index));
-            }
             let joined = self.intern(self.resolve(left)?.join(self.resolve(right)?))?;
             self.first_joins.insert(place, joined.class_id.index);
             return Ok(joined);
