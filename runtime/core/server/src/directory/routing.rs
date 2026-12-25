@@ -13109,12 +13109,19 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         Ok(())
     }
 
-    /// Old history does not add to the work of a press.
+    /// Old history does not add to the work of a press on a page.
     #[tokio::test]
     async fn a_press_beside_old_history_writes_only_its_own_change() -> HostResult<()> {
+        use commonfabric_core_abi::Core;
+        use commonfabric_core_exec::{
+            Datum, Value,
+            client::{Event, Target, session_key, views::REFRESH},
+        };
+        use commonfabric_core_ir::plan::{FieldId, HandlerId, PlanHash, RelationId};
         const DAY_MS: i64 = 24 * 60 * 60 * 1000;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_a, owner, _output) = connect(&host);
+        let (_a, mut owner, mut output) = connect(&host);
+        Arc::get_mut(&mut owner).unwrap().engine = true;
         let dir = tempfile::tempdir()?;
         let policy = super::super::CreationPolicy {
             default: Some(1),
@@ -13123,43 +13130,105 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         let directory = super::super::Directory::open(dir.path(), policy)?;
         let shared = &directory.shared;
         let code = r#"
-import {pattern,handler,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
 interface State {total:Default<number,0>; open:PerSession<Default<boolean,false>>}
 const look=handler<void,Pick<State,"open">>((_,s)=>{s.open=!s.open;});
 const add=handler<void,Pick<State,"total">>((_,s)=>{s.total=s.total+1;});
-export const Tally=pattern((s:PatternState<State>)=>({look:look(s),add:add(s),total:s.total,open:s.open}));"#;
+export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
+  <button onClick={look(s)}>Look</button>
+  <button onClick={add(s)}>Add</button>
+  {s.open ? <p>{s.total}</p> : null}
+</main>}));"#;
         let space = RuleSpace::install(&directory, &owner, code, |_| {}).await?;
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;
-        // The first event of a person can add what later ones find.
-        space.submit(shared, &mut turn, 1, &owner, "add")?;
-        let application = &mut turn.slot.live.as_mut().unwrap().application;
-        application.trim_time = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
+        let serve = |turn: &mut Turn, message| {
+            shared.serve(
+                &mut turn.slot,
+                &owner,
+                Request::View(message, Default::default()),
+                Options::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )
+        };
+        let page = SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: space.id.to_vec(),
+            instance: space.instance.to_vec(),
+            view: space.lock.views.active["entry#Tally.[UI]"],
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![0; 4],
+        };
+        serve(&mut turn, ClientMessage::Subscribe(page))?;
+        let first = ServerMessage::decode(&output.try_recv()?.0)?;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
 
+        // The browser handles a press on "Look" itself, and tells the server the
+        // new value of the session.
+        let relation = space.lock.relations.active["entry#Tally/PerSession"];
+        let open = FieldId(space.lock.fields[&relation].active["open"]);
+        let actor = owner.session.principal.0;
+        let partition = u32::from_le_bytes(actor[..4].try_into()?).max(1);
+        let session = session_key(space.instance, RelationId(relation), partition);
+        let press = |n: u8, look: bool| {
+            let public = commonfabric_core_kernel::LabelDictionary::new().public();
+            let value = Datum::new(Value::Bool(n % 4 == 2), public);
+            let event = Event {
+                subscription: 1,
+                id: vec![n; 32],
+                space: space.id.to_vec(),
+                instance: space.instance.to_vec(),
+                plan: PlanHash(space.hash),
+                handler: if look {
+                    REFRESH
+                } else {
+                    HandlerId(space.lock.handlers.active["entry#add"])
+                },
+                target: look.then_some(Target::Refresh),
+                causes: Default::default(),
+                session_values: look
+                    .then(|| ((session.clone(), open), value))
+                    .into_iter()
+                    .collect(),
+                created_at: crate::lifecycle::now() as f64,
+                owning_row: None,
+                arguments: Default::default(),
+                dependencies: vec![],
+            };
+            ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
+        };
         let mut work = vec![];
-        for (n, name) in [(2, "look"), (3, "add"), (4, "look"), (5, "add")] {
-            let message = space.call(n, name, None);
-            turn.slot.update(|live| {
-                assert!(live.application.has_old_history());
-                live.core.store().take_work();
-                let effects = live.application.effects.clone();
-                let (live, outcome, _) =
-                    live.application_event(&owner, &message, &shared.policy, &effects, None)?;
-                let failed = match &outcome {
-                    None | Some(Outcome::Refused { .. } | Outcome::Rejected { .. }) => true,
-                    Some(Outcome::Receipt(receipt)) => {
-                        matches!(receipt.disposition, call::Disposition::Refused { .. })
-                    }
-                    Some(_) => false,
-                };
-                assert!(!failed, "{name}: {outcome:?}");
-                let done = live.core.store().take_work();
-                work.push((name, done.transactions, done.syncs));
-                Ok(live)
-            })?;
+        // The first press of a person can add what later ones find.
+        for n in 1..=5 {
+            let look = n % 2 == 0;
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.trim_time = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
+            assert!(live.application.has_old_history());
+            live.core.store().take_work();
+            serve(&mut turn, press(n, look))?;
+            let done = turn.slot.live.as_ref().unwrap().core.store().take_work();
+            let (frame, _) = FrameMessage::decode_batch(&output.try_recv()?.0)?;
+            let [outcome] = frame.outcomes.as_slice() else {
+                panic!("{n}: {frame:?}")
+            };
+            assert!(
+                matches!(outcome.kind, Outcome::Committed { .. }),
+                "{n}: {outcome:?}"
+            );
+            work.push((look, done.transactions, done.syncs));
         }
-        let expected = [("look", 0, 0), ("add", 1, 1)];
-        assert_eq!(work, [expected, expected].concat());
+        let expected = [(true, 0, 0), (false, 1, 1)];
+        assert_eq!(work[1..], [expected, expected].concat());
         Ok(())
     }
 
@@ -16337,7 +16406,26 @@ export const Pages=pattern((s:PatternState<State>)=>{
             name: &str,
             argument: Option<commonfabric_core_protocol::argument::Argument>,
         ) -> HostResult<Option<crate::protocol::ReasonClass>> {
-            let message = self.call(n, name, argument);
+            let mut verbs = self.plan.interface.verbs.iter();
+            let (verb, _) = verbs
+                .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
+                .unwrap();
+            let message = crate::protocol::EventMessage {
+                space: self.id.to_vec(),
+                instance: self.instance.to_vec(),
+                handler: verb.0,
+                client_event_id: vec![n; 32],
+                plan: Some(self.hash),
+                created_at_ms: self.created as f64,
+                arguments: commonfabric_core_protocol::argument::encode_arguments(
+                    &argument.map(|value| (0, value)).into_iter().collect(),
+                )
+                .unwrap(),
+                evidence: None,
+                session_values: vec![0; 4],
+                owning_row: None,
+                dependencies: vec![],
+            };
             let mut refusal = None;
             turn.slot.update(|live| {
                 let effects = live.application.effects.clone();
@@ -16358,35 +16446,6 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 Ok(live)
             })?;
             Ok(refusal)
-        }
-
-        /// Event `n`, which calls the verb `name` with a value for its first field.
-        fn call(
-            &self,
-            n: u8,
-            name: &str,
-            argument: Option<commonfabric_core_protocol::argument::Argument>,
-        ) -> crate::protocol::EventMessage {
-            let mut verbs = self.plan.interface.verbs.iter();
-            let (verb, _) = verbs
-                .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
-                .unwrap();
-            crate::protocol::EventMessage {
-                space: self.id.to_vec(),
-                instance: self.instance.to_vec(),
-                handler: verb.0,
-                client_event_id: vec![n; 32],
-                plan: Some(self.hash),
-                created_at_ms: self.created as f64,
-                arguments: commonfabric_core_protocol::argument::encode_arguments(
-                    &argument.map(|value| (0, value)).into_iter().collect(),
-                )
-                .unwrap(),
-                evidence: None,
-                session_values: vec![0; 4],
-                owning_row: None,
-                dependencies: vec![],
-            }
         }
 
         /// Adds copies of a row of `relation` under the identifiers in
