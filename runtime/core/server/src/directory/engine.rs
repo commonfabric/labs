@@ -925,6 +925,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         reads.remote.touched.extend(&images);
         let observed = worker.observed.replace(previous);
         attempt.swap(worker);
+        let homes = worker.wished.take();
         if held {
             reads.reserved.insert(target.space, turn);
         }
@@ -933,7 +934,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             spaces: sources,
             wished,
         } = entry.or_default();
-        wished.extend(worker.wished.take());
+        wished.extend(homes);
         sources.extend(observed.keys().copied());
         sources.extend(attempt.all());
         sources.extend(&attempt.busy);
