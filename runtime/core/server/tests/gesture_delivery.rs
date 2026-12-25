@@ -457,6 +457,44 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     app.shutdown().await;
 }
 
+/// The part and a part of it call verbs that take nothing or one text.
+#[tokio::test]
+async fn a_button_in_a_part_calls_a_verb_without_a_record() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI, type Verb } from "@commonfabric/pattern-language";
+type State = { pages: Default<number, 0>; name: Default<string, "nobody"> };
+type Verbs = { page: Verb<void>; call: Verb<string> };
+const page = handler<void, State>((_, s) => { s.pages = s.pages + 1; });
+const call = handler<string, State>((name, s) => { s.name = name; });
+const Inner = pattern((s: PatternState<Verbs>) => ({ [UI]: <div>
+  <button onClick={() => s.page()}>Inner page</button>
+  <button onClick={() => s.call("Bea")}>Bea</button>
+</div> }));
+const Outer = pattern((s: PatternState<Verbs>) => ({ [UI]: <div>
+  <button onClick={s.page}>Page</button>
+  <button onClick={() => s.call("Ada")}>Ada</button>
+  <Inner page={s.page} call={s.call} />
+</div> }));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Outer page={page(s)} call={call(s)} /><p>{s.pages}</p><p>{s.name}</p></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    for (button, shown) in [
+        ("Page", ["1", "nobody"]),
+        ("Inner page", ["2", "nobody"]),
+        ("Ada", ["2", "Ada"]),
+        ("Bea", ["2", "Bea"]),
+    ] {
+        let outcome = app.fire(0, click(button)).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{button}: {outcome:?}"
+        );
+        assert_eq!(texts(app.view(0), "p"), shown, "{button}");
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_child_reads_the_rows_that_a_stored_list_names() {
     let source = r#"

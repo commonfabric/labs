@@ -167,16 +167,8 @@ impl<'a> Lower<'a, '_> {
         let receiver = FieldId(fields.len() as u32);
         let mut arguments = Map::new();
         if let Some(c) = call {
-            for (field, value) in self.event_expressions(f, interface, verb, c)? {
-                let want = self.read_type(&fields[&field]);
-                let argument = match self.sent(f, value, &fields[&field])? {
-                    Some(sent) => sent,
-                    None => EventArgument::Column {
-                        field: p.column(self.expected(f, value, want)?),
-                    },
-                };
-                arguments.insert(field, argument);
-            }
+            let names = self.event_names[&(interface, verb)].clone();
+            arguments = self.verb_arguments(f, p, &names, &fields, &c.arguments)?;
         } else {
             for (i, n) in self.event_names[&(interface, verb)].iter().enumerate() {
                 arguments.insert(
@@ -401,6 +393,29 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// What a control sends to a verb for the arguments of its call.
+    fn verb_arguments(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        names: &[String],
+        fields: &Map<FieldId, FieldType>,
+        arguments: &'a [Argument<'a>],
+    ) -> Result<Map<FieldId, EventArgument>> {
+        let mut sent = Map::new();
+        for (field, value) in self.event_expressions(f, names, arguments)? {
+            let want = self.read_type(&fields[&field]);
+            let argument = match self.sent(f, value, &fields[&field])? {
+                Some(payload) => payload,
+                None => EventArgument::Column {
+                    field: p.column(self.expected(f, value, want)?),
+                },
+            };
+            sent.insert(field, argument);
+        }
+        Ok(sent)
+    }
+
     /// The argument that holds a value which the event arrow takes from its event.
     fn sent(
         &self,
@@ -531,7 +546,20 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    /// Binds one event of a control. A failure that has no place of its own
+    /// names the expression that handles the event.
     fn event(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+        event: &Text,
+    ) -> Result<EventBinding> {
+        self.event_binding(f, p, e, event)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
+    }
+
+    fn event_binding(
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
@@ -581,44 +609,20 @@ impl<'a> Lower<'a, '_> {
                 else {
                     return Err(f.fail("expected an event row"));
                 };
-                let mut arguments = Map::new();
-                let call = invocation.ok_or_else(|| f.fail("supply the verb arguments"))?;
-                let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+                let Ty::Verb(event) = self.graph.checked(&f.file, callee.span())?.clone() else {
                     return Err(f.fail("expected a verb"));
                 };
-                let names = event
-                    .fields()
-                    .ok_or_else(|| f.fail("expected a record event"))?
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let [Argument::ObjectExpression(record)] = call.arguments.as_slice() else {
-                    return Err(f.fail("pass a record event"));
+                let (_, names) = self.verb_row(&event)?;
+                let given = match invocation {
+                    Some(call) => call.arguments.as_slice(),
+                    None if names.is_empty() => &[],
+                    None => {
+                        return Err(f.fail(
+                            "call the verb with its event in an arrow function, such as () => s.save({ text })",
+                        ));
+                    }
                 };
-                for prop in &record.properties {
-                    let ObjectPropertyKind::ObjectProperty(prop) = prop else {
-                        return Err(f.fail("name each event field"));
-                    };
-                    let key = prop
-                        .key
-                        .static_name()
-                        .ok_or_else(|| f.fail("expected a named event argument"))?;
-                    let id = FieldId(
-                        names
-                            .iter()
-                            .position(|n| n == &key)
-                            .ok_or_else(|| f.fail("unknown event field"))?
-                            as u32,
-                    );
-                    let want = self.read_type(&fields[&id]);
-                    let argument = match self.sent(f, &prop.value, &fields[&id])? {
-                        Some(sent) => sent,
-                        None => EventArgument::Column {
-                            field: p.column(self.expected(f, &prop.value, want)?),
-                        },
-                    };
-                    arguments.insert(id, argument);
-                }
+                let arguments = self.verb_arguments(f, p, &names, &fields, given)?;
                 self.unpredicted(f, e.span());
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {

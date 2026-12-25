@@ -1,0 +1,1 @@
+A button in a part can call a verb without data or with one value.

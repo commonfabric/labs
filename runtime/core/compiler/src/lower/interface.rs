@@ -508,24 +508,24 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("expected an event row"));
         };
         let mut args = Map::new();
-        for (field, value) in self.event_expressions(f, interface, verb, c)? {
+        let names = &self.event_names[&(interface, verb)];
+        for (field, value) in self.event_expressions(f, names, &c.arguments)? {
             let want = self.read_type(&fields[&field]);
             args.insert(field, self.expected(f, value, want)?);
         }
         Ok(args)
     }
 
-    /// The expression that a call of an instance's verb writes for each field.
+    /// The expression that a call of a verb writes for each field of its event.
+    /// `names` are those that `verb_row` returns.
     pub(super) fn event_expressions(
         &self,
         f: &Frame,
-        interface: InterfaceId,
-        verb: VerbId,
-        c: &'a CallExpression<'a>,
+        names: &[String],
+        arguments: &'a [Argument<'a>],
     ) -> Result<Vec<(FieldId, &'a Expression<'a>)>> {
-        let names = &self.event_names[&(interface, verb)];
         let mut args = vec![];
-        match c.arguments.as_slice() {
+        match arguments {
             [] if names.is_empty() => {}
             [Argument::ObjectExpression(o)] => {
                 for prop in &o.properties {
