@@ -802,11 +802,17 @@ impl BrowserBindings {
         policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
             let admits = self.roots.admits(actor, labels, policy.time);
-            if !directory.readable(admits, labels, policy.time) {
+            if !directory.readable(&subject(actor.principal), admits, labels, policy.time) {
                 return Ok(None);
             }
-            self.roots
-                .check_shapes(actor, labels, directory.reference_labels().map(Some))?;
+            self.roots.check_shapes(
+                actor,
+                labels,
+                directory
+                    .reference_labels(actor.principal)
+                    .iter()
+                    .map(Option::as_ref),
+            )?;
         }
         if let Some(directory) = &state.selection.directory
             && !directory.roles.is_empty()

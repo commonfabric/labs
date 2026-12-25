@@ -83,14 +83,14 @@ export const authors =
     const board = Topics({});
     return [
       ada.fills(field("Display name", board), "Alex"),
-      ada.fills(field("Title", board), "Draft"),
       tab.sees(field("Display name", board).value, "Guest"),
-      tab.sees(field("Title", board).value, ""),
       ben.sees(field("Display name", board).value, "Guest"),
-      ben.sees(field("Title", board).value, ""),
       ada.sends(board.file, {
         rows: [{ author: "Alex", title: "Alpha", body: "", continuation: [] }],
       }),
+      ada.fills(field("Title", board), "Draft"),
+      tab.sees(field("Title", board).value, ""),
+      ben.sees(field("Title", board).value, ""),
       wait({ seconds: 2 }),
       ben.sends(board.file, {
         rows: [{ author: "Alex", title: "Beta", body: "", continuation: [] }],

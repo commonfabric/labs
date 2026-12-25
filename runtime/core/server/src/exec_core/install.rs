@@ -122,10 +122,11 @@ impl DirectoryInputs {
             .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
     }
 
-    pub fn reference_labels(&self) -> impl Iterator<Item = &FactoredLabel> {
-        self.references
-            .iter()
-            .flat_map(|refs| refs.values().map(|r| &r.label))
+    /// The labels of the linked values for one reader.
+    pub fn reference_labels(&self, reader: PrincipalId) -> Vec<Option<FactoredLabel>> {
+        let reader = subject(reader);
+        let references = self.references.iter().flat_map(|refs| refs.values());
+        references.map(|r| r.label(&reader)).collect()
     }
 
     pub fn available(&self) -> bool {
@@ -145,9 +146,11 @@ impl DirectoryInputs {
             .then_some(&self.roles)
     }
 
-    /// Whether a reader, whose labels `admits` holds, may have every input.
+    /// Whether `reader`, whose session has the labels that `admits` holds, may have
+    /// every input.
     pub fn readable(
         &self,
+        reader: &str,
         admits: impl Fn(&FactoredLabel) -> bool,
         labels: &LabelStore,
         time: u64,
@@ -158,7 +161,7 @@ impl DirectoryInputs {
         bindings.iter().all(|(id, b)| match &b.source {
             Source::Reference(_) => references
                 .get(id)
-                .is_some_and(|r| r.readable(&admits, time)),
+                .is_some_and(|r| r.readable(reader, &admits, time)),
             _ => inputs::readable(b, labels, &admits).is_some(),
         })
     }
@@ -253,6 +256,7 @@ impl DirectoryInputs {
     pub fn apply_references(
         &self,
         plan: &ExecutablePlan,
+        reader: PrincipalId,
         world: &mut commonfabric_core_exec::World,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> HostResult<()> {
@@ -260,7 +264,7 @@ impl DirectoryInputs {
             .references
             .as_ref()
             .ok_or("Instance input unavailable")?;
-        inputs::apply_references(plan, references, world, labels)
+        inputs::apply_references(plan, references, &subject(reader), world, labels)
             .ok_or("Invalid reference input")?;
         Ok(())
     }
