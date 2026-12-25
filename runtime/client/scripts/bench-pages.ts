@@ -139,11 +139,13 @@ export function sumWork(lines: string[]): Work {
 /**
  * Waits until the page and the server have been quiet for a while. A busy
  * machine makes longer pauses in the middle of the work, so the wait is twice the
- * longest pause so far, within limits.
+ * longest pause so far, within limits. A page that never rests, such as one with a
+ * clock, is taken as it is after some time.
  */
 async function quiet(page: Page, answered = false) {
-  await page.waitForFunction(
-    ({ leastMs, mostMs, answered }) => {
+  const from = await page.evaluate(() => performance.now());
+  const settled = await page.waitForFunction(
+    ({ leastMs, mostMs, enoughMs, from, answered }) => {
       const { changes, messages } = document.pageBench;
       if (answered) {
         const sent = messages.find((m) => m.sent);
@@ -160,11 +162,19 @@ async function quiet(page: Page, answered = false) {
         last = at;
       }
       const quietMs = Math.min(mostMs, Math.max(leastMs, 2 * longest));
-      return performance.now() - last > quietMs;
+      const now = performance.now();
+      return now - last > quietMs
+        ? "quiet"
+        : now - from > enoughMs
+        ? "changing"
+        : undefined;
     },
-    { leastMs: 700, mostMs: 4000, answered },
+    { leastMs: 700, mostMs: 4000, enoughMs: 15_000, from, answered },
     { polling: 50 },
   );
+  if (await settled.jsonValue() === "changing") {
+    console.error("The page keeps changing, so its counts can vary");
+  }
 }
 
 const observed = (page: Page): Promise<Observed> =>
@@ -197,9 +207,8 @@ async function fill(page: Page, name: string, text: string) {
 async function open(page: Page, url: string): Promise<Load> {
   await page.goto("about:blank");
   await page.goto(url);
-  await page.waitForFunction(() =>
-    document.pageBench.changes.some((c) => c.characters > 0)
-  );
+  // The shell can show a notice before the pattern's first view has arrived.
+  await page.waitForFunction(() => document.querySelector("main *"));
   await quiet(page);
   return summarizeLoad(await observed(page));
 }
