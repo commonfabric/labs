@@ -269,14 +269,16 @@ async fn a_page_with_two_wished_lists_saves_its_own_fields() {
     tab.follow("space", vec!["ours Grey"]).await;
 }
 
-/// Offers a list whose texts only the first person may read.
+/// Offers a list whose texts only their writer may read.
 const PRIVATE: &str = r#"
-import {pattern,handler,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
-type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"PERSON"}];
+import {pattern,handler,type PatternState,type Default,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
 interface Tag {text:Confidential<string,Mine>;size:number}
 type State = {tags:Default<Tag[],[]>};
 const add = handler<{text:string;size:number},State>(({text,size},s)=>{s.tags.push({text,size});});
-export const Root = pattern((s:PatternState<State>)=>({add:add(s),records:s.tags}));
+export const Root = pattern((s:PatternState<State>)=>({
+    add:add(s),records:s.tags.map(tag=>({text:tag.text,size:tag.size}))
+}));
 "#;
 
 /// Shows the sizes that a list of the space has, or also its texts.
@@ -293,8 +295,7 @@ async fn a_page_shows_no_field_of_a_list_that_its_viewer_may_not_read() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;
     let mut owner = server.connect(1).await;
-    let source = PRIVATE.replace("PERSON", &did(&id(1)));
-    let modules = [("main.tsx", source.as_str())];
+    let modules = [("main.tsx", PRIVATE)];
     let (frame, _, space) =
         install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
     let reader = SpaceVerb::Grant(person(2), Role::Reader);
