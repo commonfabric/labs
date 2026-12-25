@@ -6308,6 +6308,8 @@ mod prediction_rows;
 mod refused_plans;
 #[path = "support/removed_instances.rs"]
 mod removed_instances;
+#[path = "support/removed_patterns.rs"]
+mod removed_patterns;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
 #[path = "support/undone_rows.rs"]

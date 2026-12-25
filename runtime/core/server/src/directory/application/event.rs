@@ -27,7 +27,7 @@ use commonfabric_core_exec::{
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
-    space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
+    space_instance::{AdminError, PrincipalId, Role, SpaceInstance, following},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::outbox::Outbox;
@@ -4491,6 +4491,7 @@ impl Live {
             id,
             actor,
             hash,
+            || self.core.plan_lock(hash),
         )
     }
 
@@ -4505,6 +4506,7 @@ impl Live {
             &self.application.plans,
             id,
             hash,
+            || self.core.plan_lock(hash),
         )
     }
 
@@ -4525,9 +4527,10 @@ fn delayed(
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
+    lock: impl FnOnce() -> binding::Result<Option<Vec<u8>>>,
 ) -> HostResult<Delayed> {
     match reads_instance(reader, id, actor)? {
-        true => installed_plan(reader, store, plans, id, hash),
+        true => installed_plan(reader, store, plans, id, hash, lock),
         false => Ok(Delayed::Gone),
     }
 }
@@ -4547,19 +4550,21 @@ fn reads_instance(
         && crate::describe::clearance(actor, &classes).allows(shape))
 }
 
-/// The plan of an instance, where it still is the one that `hash` names.
+/// The plan of an instance, where it still is the one that `hash` names. `lock`
+/// finds the lock of that plan.
 fn installed_plan(
     reader: &mut binding::Reader,
     store: &Store,
     plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     hash: PlanHash,
+    lock: impl FnOnce() -> binding::Result<Option<Vec<u8>>>,
 ) -> HostResult<Delayed> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
         return Ok(Delayed::Gone);
     };
     let bytes = reader
-        .read(|s| s.plan_bytes(hash))?
+        .read(|s| following::executable_bytes(s, hash))?
         .ok_or("Missing application plan")?;
     let Some(plan) = plans.plan(store, hash, &bytes)? else {
         plans.refusal(hash).ok_or("Invalid application plan")?;
@@ -4568,16 +4573,12 @@ fn installed_plan(
     if plan.header.lineage != row.lineage {
         return Err("Invalid application plan".into());
     }
-    let lock = reader
-        .read(|s| s.source_bundle(hash))?
-        .and_then(|b| b.files)
-        .map(|f| f.lock);
     Ok(Delayed::Ready(Box::new(InstancePlan {
         existence: Default::default(),
         plan,
         ui: None,
         hash,
-        lock,
+        lock: lock()?,
         branch: None,
     })))
 }
@@ -5523,6 +5524,7 @@ impl super::Worker {
             id,
             actor,
             hash,
+            || following::plan_lock(store, hash),
         )
         .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
         {
