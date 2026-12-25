@@ -313,7 +313,9 @@ fn project_windows(
 ) -> Option<bool> {
     if is_directory(installed)
         || !installed.plan.interface.reviewed_writers.is_empty()
-        || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
+        || (installed.branch.is_some()
+            && !(installed.plan.sub_plans.is_empty()
+                && installed.plan.interface.requires.is_empty()))
         || installed.plan.templates.values().any(|template| {
             template
                 .holes

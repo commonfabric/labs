@@ -231,8 +231,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             let selected = |id: &InputId| open.contains(id);
             wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
         }
-        // A branch has no projections of other instances.
-        if handles.is_empty() || self.windows.branch.is_some() {
+        if handles.is_empty() {
             return Some(());
         }
         let mut frame = Frame::directory(
@@ -251,7 +250,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             labels,
             &mut self.windows.dependencies,
             // A part can show the page that it is on.
-            &Trail::outside(),
+            &Trail::outside().on(self.windows.branch),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);

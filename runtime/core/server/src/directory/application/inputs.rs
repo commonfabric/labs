@@ -872,6 +872,34 @@ pub(crate) fn reference(
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
     live: impl Fn(Id) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Reference>> {
+    reference_to(
+        snapshot,
+        labels,
+        binding,
+        |_, source| plan(source.plan),
+        live,
+        |key, id| snapshot.get(key, id),
+    )
+}
+
+/// As [`reference`], with the rows that `row` returns. `plan` returns the plan
+/// that the instance with the field runs where the reader is.
+pub(super) fn reference_to(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    binding: &Binding,
+    plan: impl Fn(
+        &commonfabric_core_store::binding::Snapshot<'_>,
+        &Instance,
+    ) -> commonfabric_core_store::binding::Result<Option<Declared>>,
+    live: impl Fn(Id) -> bool,
+    row: impl Fn(
+        RelationKey,
+        &[u8; 32],
+    ) -> commonfabric_core_store::binding::Result<
+        Option<commonfabric_core_store::binding::Row>,
+    >,
+) -> commonfabric_core_store::binding::Result<Option<Reference>> {
     use commonfabric_core_store::labels::LabelPosition;
     let Source::Reference(edge) = &binding.source else {
         return Ok(None);
@@ -887,7 +915,7 @@ pub(crate) fn reference(
         lineage: src.lineage,
         relation: RelationId(edge.relation),
     };
-    let Some(stored) = snapshot.get(key, &edge.row)? else {
+    let Some(stored) = row(key, &edge.row)? else {
         return Ok(None);
     };
     if stored.owner != edge.instance
@@ -902,7 +930,7 @@ pub(crate) fn reference(
         relation: key.relation,
         field: FieldId(edge.field),
     };
-    let Some(plan) = plan(src.plan)? else {
+    let Some(plan) = plan(snapshot, &src)? else {
         return Ok(None);
     };
     if plan.interface.field_scopes.contains_key(&column) {
@@ -1139,6 +1167,7 @@ impl Live {
         peer: &Peer,
         person: &crate::resolve::PathReader,
         mut id: [u8; 32],
+        branch: Option<u64>,
         name: &ExportName,
     ) -> Result<Passed<([u8; 32], InstancePlan)>> {
         let failure = |error: Box<dyn std::error::Error + Send + Sync>| {
@@ -1151,7 +1180,7 @@ impl Live {
         let mut path = crate::resolve::ExportPath::new(person);
         let mut hidden = None;
         let owner = loop {
-            let Some(owner) = self.instance_plan(peer, id, None) else {
+            let Some(owner) = self.instance_plan(peer, id, branch) else {
                 break None;
             };
             if owner.plan.interface.delegate.is_none() {
@@ -1239,7 +1268,7 @@ fn validate_target(
         // wherever the input leads. Each read checks the declaring plan again.
         let declaring =
             |name: &ExportName, member: MinimumInterface| -> Result<Option<InstancePlan>> {
-                let passed = live.member_owner(peer, &person, instance, name)?;
+                let passed = live.member_owner(peer, &person, instance, None, name)?;
                 if let Some((_, owner)) = passed.owner {
                     return Ok(Some(owner));
                 }

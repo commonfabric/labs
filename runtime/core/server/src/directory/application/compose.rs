@@ -1184,7 +1184,7 @@ impl Live {
             }
             // A missing entry refuses only the calls to this query.
             let passed = self
-                .member_owner(peer, &person, instance, &required.name)
+                .member_owner(peer, &person, instance, trail.branch, &required.name)
                 .ok()?;
             let Some((owner, installed)) = passed.owner else {
                 continue;
@@ -1201,7 +1201,7 @@ impl Live {
         }
         for (&field, required) in &contract.outputs {
             let passed = self
-                .member_owner(peer, &person, instance, &required.name)
+                .member_owner(peer, &person, instance, trail.branch, &required.name)
                 .ok()?;
             let Some((owner, installed)) = passed.owner else {
                 let slot = (site.handle, site.interface, Some(field));
@@ -1272,7 +1272,9 @@ impl Live {
             current: "[UI]".into(),
             former: Default::default(),
         };
-        let passed = self.member_owner(peer, &person, instance, &name).ok()?;
+        let passed = self
+            .member_owner(peer, &person, instance, trail.branch, &name)
+            .ok()?;
         let view = passed
             .owner
             .filter(|(owner, p)| *owner == instance || p.existence == Default::default())
@@ -1425,7 +1427,8 @@ impl Live {
         } else {
             labels.public()
         };
-        let target = live.instance_plan(peer, *id.as_bytes(), None)?;
+        let branch = trail.branch.filter(|_| external.is_none());
+        let target = live.instance_plan(peer, *id.as_bytes(), branch)?;
         // The handle may not tell of a protected instance. The label of its
         // existence is this space's, and another space does not take it over.
         if target.existence != Default::default() {
@@ -1720,6 +1723,8 @@ pub(crate) struct Trail {
     levels: Vec<[u8; 32]>,
     /// Whether it came here from another space.
     crossed: bool,
+    /// The branch of this space that the page is on.
+    branch: Option<u64>,
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
 }
 
@@ -1730,6 +1735,7 @@ impl Trail {
         Self {
             levels: vec![],
             crossed: false,
+            branch: None,
             indirect: Default::default(),
         }
     }
@@ -1738,6 +1744,7 @@ impl Trail {
         Self {
             levels: vec![root],
             crossed: false,
+            branch: None,
             indirect: Default::default(),
         }
     }
@@ -1747,7 +1754,17 @@ impl Trail {
         Self {
             levels: vec![instance],
             crossed: false,
+            branch: None,
             indirect: self.indirect.clone(),
+        }
+    }
+
+    /// Reads the other instances of this space on `branch`. Another space has no
+    /// such branch, so [`Trail::leave`] reads its present state.
+    pub fn on(&self, branch: Option<u64>) -> Self {
+        Self {
+            branch,
+            ..self.clone()
         }
     }
 
@@ -2026,12 +2043,13 @@ impl Live {
         current: &mut Projection,
         trail: &Trail,
     ) -> Option<()> {
-        if installed.branch.is_some()
-            || installed.plan.interface.requires.is_empty()
+        if installed.plan.interface.requires.is_empty()
             || installed.ui.as_ref().is_some_and(Ui::configured)
         {
             return Some(());
         }
+        let branch = installed.branch.as_ref().map(|(view, _)| view.branch_id);
+        let trail = &trail.on(branch);
         let mut targets = BTreeMap::new();
         for key in &current.handles {
             let Some(row) = current.world.rows.get(key) else {
@@ -2154,7 +2172,7 @@ impl Live {
                 }
                 continue;
             }
-            let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
+            let Some(target) = self.instance_plan(peer, *id.as_bytes(), branch) else {
                 for (_, _, interface) in edges {
                     let reason = UnavailableReason::Refused;
                     let public = current.labels.public();
@@ -2242,7 +2260,7 @@ impl Live {
                             continue;
                         }
                         let passed = self
-                            .member_owner(peer, &person, *id.as_bytes(), &required.name)
+                            .member_owner(peer, &person, *id.as_bytes(), branch, &required.name)
                             .ok()?;
                         if let Some((owner, installed)) = passed.owner {
                             groups
@@ -2257,7 +2275,7 @@ impl Live {
                     }
                     for (&export, required) in &contract.outputs {
                         let passed = self
-                            .member_owner(peer, &person, *id.as_bytes(), &required.name)
+                            .member_owner(peer, &person, *id.as_bytes(), branch, &required.name)
                             .ok()?;
                         let Some((owner, installed)) = passed.owner else {
                             let slot = (id, interface, Some(export));
@@ -2284,7 +2302,7 @@ impl Live {
                         former: Default::default(),
                     };
                     let passed = self
-                        .member_owner(peer, &person, *id.as_bytes(), &view)
+                        .member_owner(peer, &person, *id.as_bytes(), branch, &view)
                         .ok()?;
                     let available = passed.owner.map(|(owner, installed)| {
                         current.dependencies.insert(owner);

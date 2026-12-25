@@ -111,6 +111,19 @@ impl Image {
         self.versions.iter().find(|v| v.lineage == lineage.0)
     }
 
+    /// The plan that the branch has for a lineage, and its bytes if the space
+    /// still holds them.
+    pub fn executable(
+        &self,
+        live: &Live,
+        lineage: LineageId,
+    ) -> Option<(PlanHash, Option<Vec<u8>>)> {
+        let version = self.version(lineage)?;
+        let hash = PlanHash(version.hash);
+        let stored = || live.core.executable_bytes(hash).ok().flatten();
+        Some((hash, version.executable.clone().or_else(stored)))
+    }
+
     pub fn load(live: &Live, branch: BranchView) -> Result<Self, AdminError> {
         let (bytes, events) = live
             .core

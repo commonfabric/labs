@@ -72,8 +72,9 @@ value goes to the server, where a reader gets "not found".
 referenced instances for the queue; `project_with`, `compose_projection` and
 `project_handle` do for the directory, and `attach_root` (`application/root.rs`)
 does for a called handler, though not for an agent or a branch.
-`compose_handles` composes nothing in a rehearsal branch or for a front page. A
-stored reference that cannot be read is marked unavailable. One in the argument
+`compose_handles` composes nothing for a front page. On a rehearsal branch it
+composes the page, and an event there reads no other instance. A stored
+reference that cannot be read is marked unavailable. One in the argument
 of an event still refuses the event.
 
 **The front page.** `cf instantiate --root` stores a descriptor (`Installation`

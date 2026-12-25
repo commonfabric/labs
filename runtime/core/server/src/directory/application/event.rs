@@ -3421,6 +3421,7 @@ impl Execution<'_> {
                     peer,
                     &live.path_reader(peer, None),
                     *id.as_bytes(),
+                    None,
                     &contract_verb.name,
                 )
                 .map_err(|_| ReasonClass::Unavailable)?;

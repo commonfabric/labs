@@ -751,6 +751,10 @@ impl Live {
             &mut LabelDictionary::new(),
             named,
         )?;
+        // An event on a branch reads no other instance.
+        if installed.branch.is_some() && capture.is_none() {
+            return Some(current);
+        }
         self.compose_projection(peer, installed, skip, current, &Trail::new(instance))
     }
 }
@@ -795,12 +799,10 @@ impl Offer {
         let (hash, bytes) = match branch {
             None => (root.plan, reader.read(|s| s.plan_bytes(root.plan)).ok()?),
             Some((_, image)) => {
-                let Some(version) = image.version(root.lineage) else {
+                let Some(current) = image.executable(live, root.lineage) else {
                     return Some(Self::Other);
                 };
-                let hash = PlanHash(version.hash);
-                let stored = || core.executable_bytes(hash).ok().flatten();
-                (hash, version.executable.clone().or_else(stored))
+                current
             }
         };
         let plans = &live.application.plans;
@@ -1423,14 +1425,41 @@ impl Execution<'_> {
             if let Source::Reference(edge) = &binding.source {
                 let live = self.live?;
                 let peer = peer?;
-                if installed.branch.is_some()
-                    || peer.session.acts_for
-                    || !peer.verified.unrestricted()
-                {
+                if peer.session.acts_for || !peer.verified.unrestricted() {
                     return None;
                 }
-                let reference = reader
-                    .read(|snapshot| {
+                let reference = if let Some((view, image)) = &installed.branch {
+                    // The branch has its own rows, plans and instances.
+                    let core = &live.core;
+                    let branch = commonfabric_core_store::history::Branch::open(
+                        core.store(),
+                        actor,
+                        view.branch_id,
+                    )
+                    .ok()?;
+                    let plan = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+                                source: &commonfabric_core_store::instances::Instance| {
+                        let linked = snapshot.binding_endpoint(source.id)?;
+                        let (hash, bytes) = if linked.is_some_and(|(_, linked)| linked) {
+                            (source.plan, snapshot.plan_bytes(source.plan)?)
+                        } else if let Some(current) = image.executable(live, source.lineage) {
+                            current
+                        } else {
+                            return Ok(None);
+                        };
+                        let plans = &self.application.plans;
+                        Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
+                    };
+                    let row = |key, id: &[u8; 32]| {
+                        let row = branch.member_source(core.store(), actor, &clearance, key, id);
+                        Ok(row.ok().flatten())
+                    };
+                    let held = |id| image.holds(live, view, id);
+                    core.store().reader().ok()?.read(|snapshot| {
+                        inputs::reference_to(snapshot, &mut store, binding, plan, held, row)
+                    })
+                } else {
+                    reader.read(|snapshot| {
                         let plan = |hash| {
                             let bytes = snapshot.plan_bytes(hash)?;
                             let plans = &self.application.plans;
@@ -1440,7 +1469,8 @@ impl Execution<'_> {
                             live.core.live_instance(id)
                         })
                     })
-                    .ok()??;
+                }
+                .ok()??;
                 // The session reads with its own access or with that of the
                 // person it reads for (IDENT-24), as it reads a row.
                 let readable = |clearance: &commonfabric_core_kernel::Clearance| {

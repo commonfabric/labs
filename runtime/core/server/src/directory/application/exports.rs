@@ -344,7 +344,7 @@ impl SourceRead<'_> {
             let name_of = export_name(name);
             let passed = self
                 .live
-                .member_owner(self.peer, &person, instance, &name_of);
+                .member_owner(self.peer, &person, instance, None, &name_of);
             let Ok(passed) = passed else {
                 missing.insert(name.clone(), Missing::Unavailable);
                 continue;

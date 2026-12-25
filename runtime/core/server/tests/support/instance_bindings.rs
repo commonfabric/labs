@@ -2097,8 +2097,7 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
 enum Wished {
     Absent,
     Shared,
-    /// The page shows neither the title nor that there is none, because a
-    /// branch does not read the root.
+    /// The page shows neither the title nor that there is none.
     Unavailable,
 }
 
@@ -2172,7 +2171,7 @@ impl Wishing {
 
 /// Makes a branch at the last batch, which the history of the space lists. A
 /// reported position can be lower, because not every batch advances it.
-async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
+pub(super) async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
     let history = ids(&rows(owner, space, 10, None).await);
     let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
     let batch = (1..).take_while(listed).last().unwrap();
@@ -2223,7 +2222,7 @@ async fn an_optional_wish_that_the_root_lacks_is_absent_on_a_branch() {
         let (_, saved) = save_message(&mut owner, update, edit).await;
         assert_eq!(saved.revision, Some(2));
         let (main, forked) = if upgrade_branch {
-            (Absent, Unavailable)
+            (Absent, Shared)
         } else {
             (Shared, Absent)
         };
@@ -2242,7 +2241,7 @@ async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
         let server = Server::start(dir.path(), 99).await;
         let (mut owner, mut w) = wishing(&server, CARD).await;
         assert_eq!(w.on_main(&server).await, Shared);
-        assert_eq!(w.on_branch(&server).await, Unavailable);
+        assert_eq!(w.on_branch(&server).await, Shared);
 
         let remove = event(w.space, 15, SpaceVerbId::Remove, one(w.root), None);
         let scope = remove_on_branch.then_some(w.branch);
@@ -2253,17 +2252,13 @@ async fn a_removed_root_leaves_an_optional_wish_absent_only_where_it_is_gone() {
         let (main, forked) = if remove_on_branch {
             (Shared, Absent)
         } else {
-            (Absent, Unavailable)
+            (Absent, Shared)
         };
         assert_eq!(w.on_main(&server).await, main);
         assert_eq!(w.on_branch(&server).await, forked);
         // A new branch has what the main line has, also after a restart.
         w.branch = fork_now(&mut owner, w.space, 16).await;
-        let latest = if remove_on_branch {
-            Unavailable
-        } else {
-            Absent
-        };
+        let latest = if remove_on_branch { Shared } else { Absent };
         assert_eq!(w.on_branch(&server).await, latest);
         server.stop().await;
         let server = Server::start(dir.path(), 99).await;
@@ -3958,7 +3953,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>,title:string
 }
 
 /// A server with an owner and three spaces, all readable by viewer 2.
-async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
+pub(super) async fn three_spaces() -> (tempfile::TempDir, Server, Socket, [Space; 3]) {
     let dir = tempfile::tempdir().unwrap();
     let policy = serde_json::json!({
         "creators": {(did(&id(1))): 3},
