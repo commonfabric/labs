@@ -17,6 +17,7 @@ use commonfabric_core_abi::{
     resolve::ResolvedMessage,
     space::{CreateResult, Created, reviewed_verb},
 };
+use commonfabric_core_exec::roles::SpaceMembers;
 use commonfabric_core_exec::space_instance::{BranchView, Role, SPACE_VERBS, Session, SpaceVerbId};
 use futures_util::future::BoxFuture;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -371,22 +372,24 @@ impl Peer {
         SpaceAccess::new(self.direct_read(live), self.reader(live).is_some())
     }
 
-    /// The same, where `role` knows the roles in `space` and the space is not
+    /// The same, where `members` holds the roles in `space` and the space is not
     /// open. The caller has checked that the session is active.
     pub(super) fn access_by(
         &self,
         space: &SpaceId,
-        role: impl Fn(PrincipalId) -> Option<Role>,
+        members: &impl SpaceMembers,
     ) -> Option<SpaceAccess> {
-        let person = self.verified.reader(space).and_then(&role);
-        let reads = person.is_some_and(Role::can_read) && self.verified.admits_read_roles(&role);
-        SpaceAccess::new(self.own_role(role), reads)
+        let person = self.verified.reader(space);
+        let role = person.and_then(|person| members.role_of(person));
+        let reads = role.is_some_and(Role::can_read) && self.verified.admits_read_space(members);
+        SpaceAccess::new(self.own_role(members), reads)
     }
 
     /// The role of [`Self::direct_read`] in a space that is not open.
-    pub(super) fn own_role(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> Option<Role> {
-        let own = role(self.session.principal)?.min(self.verified.cap());
-        self.verified.admits_roles(role).then_some(own)
+    pub(super) fn own_role(&self, members: &impl SpaceMembers) -> Option<Role> {
+        let role = members.role_of(self.session.principal)?;
+        let admits = self.verified.admits_space(members);
+        admits.then_some(role.min(self.verified.cap()))
     }
 
     /// How a page with this clearance reads another space, whose readers have the
@@ -6692,7 +6695,7 @@ pub(super) mod tests {
         protocol::{Outcome, SubscribeMessage, ViewWindow},
     };
     use commonfabric_core_abi::session::{ClientKind, Open};
-    use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
+    use commonfabric_core_exec::space_instance::{Genesis, PublishedRoles, SpaceInstance};
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::{binding::Store, members::Subject};
 
@@ -13194,10 +13197,19 @@ export default pattern((s: PatternState<State>)=>({
             for (bound, access) in bounds {
                 let (_lease, peer, _) = connect_as(host, AuthorityCase::Bound(bound), 5);
                 let open = peer.space_access(live);
-                let kept = peer.access_by(&live.core.space_id(), |person| live.core.role(person));
+                let roles = PublishedRoles::load(live.core.store().members()).unwrap();
+                let kept = peer.access_by(&live.core.space_id(), &roles);
                 let found = [open, kept].map(|found| found.map(SpaceAccess::role));
                 assert_eq!(found, [access; 2], "{bound:?}");
             }
+            // An entry for one principal is none for everyone, whatever its identifier is.
+            let (_lease, peer, _) = connect_as(host, AuthorityCase::Bound(&[]), 5);
+            let mut roles = PublishedRoles::load(live.core.store().members()).unwrap();
+            let nobody = Subject::Principal(PrincipalId([0; 32]));
+            roles.update(nobody, Some(Role::Reader));
+            assert_eq!(peer.own_role(&roles), None);
+            roles.update(Subject::Everyone, Some(Role::Reader));
+            assert_eq!(peer.own_role(&roles), Some(Role::Reader));
             Ok(())
         })
     }

@@ -15,6 +15,7 @@ use crate::{
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
+use commonfabric_core_exec::roles::SpaceRoles;
 use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{
     EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
@@ -1685,10 +1686,9 @@ impl Live {
             for client in engine.clients.values() {
                 if let Some(peer) = client.peer.upgrade() {
                     let own = self.core.role(peer.session.principal);
+                    let members = SpaceRoles::new(self.core.store().members());
                     if !own.is_some_and(Role::can_read)
-                        && peer
-                            .access_by(&engine.id, |person| self.core.role(person))
-                            .is_none()
+                        && peer.access_by(&engine.id, &members).is_none()
                     {
                         peer.update_presence(engine.id, |reads| *reads = Default::default());
                         peer.closed.cancel();

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
-use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
+use commonfabric_core_exec::roles::{Role, SpaceMembers, SpaceRoles, role};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
@@ -856,42 +856,27 @@ impl Verified {
     /// Whether the stated bound admits what the space governs: data written
     /// with no label, which has no class for [`Self::admits_label`] to test
     /// (D38, IDENT-17). Every release from a space makes both tests.
-    pub(crate) fn admits_space(&self, members: &SpaceRoles) -> bool {
-        self.admits_roles(|id| role(id, members))
-    }
-
-    /// The same for a space that need not be open, whose roles `role` knows.
-    pub(crate) fn admits_roles(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> bool {
-        Self::bound_admits_space(&self.authority.scope, self.access_principal(), role)
+    pub(crate) fn admits_space(&self, members: &impl SpaceMembers) -> bool {
+        Self::bound_admits_space(&self.authority.scope, self.access_principal(), members)
     }
 
     /// The same test under the bound of a read delegation.
-    pub(crate) fn admits_read_space(&self, members: &SpaceRoles) -> bool {
-        self.admits_read_roles(|id| role(id, members))
-    }
-
-    /// The same for a space that need not be open, whose roles `role` knows.
-    pub(crate) fn admits_read_roles(&self, role: impl Fn(PrincipalId) -> Option<Role>) -> bool {
+    pub(crate) fn admits_read_space(&self, members: &impl SpaceMembers) -> bool {
         self.read.as_ref().is_some_and(|(_, r)| {
             let person = PrincipalId(r.reads_for_principal.digest());
-            Self::bound_admits_space(&r.scope, person, role)
+            Self::bound_admits_space(&r.scope, person, members)
         })
     }
 
     // The space's label is one clause: its readers, and the viewer, who can be
     // a `sender` shown its own outcomes (SHARE-15). It flows to the bound when
     // everyone reads the space, or when the bound names one of those principals.
-    fn bound_admits_space(
-        scope: &Scope,
-        viewer: PrincipalId,
-        role: impl Fn(PrincipalId) -> Option<Role>,
-    ) -> bool {
+    fn bound_admits_space(scope: &Scope, viewer: PrincipalId, members: &impl SpaceMembers) -> bool {
         scope.reads.as_ref().is_none_or(|bound| {
-            // No key has this principal, so only an entry for everyone gives it a role.
-            role(PrincipalId([0; 32])).is_some_and(Role::can_read)
+            members.everyone_reads()
                 || bound.iter().any(|id| {
                     let id = PrincipalId(id.digest());
-                    id == viewer || role(id).is_some_and(Role::can_read)
+                    id == viewer || members.role_of(id).is_some_and(Role::can_read)
                 })
         })
     }

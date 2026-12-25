@@ -1029,10 +1029,9 @@ impl Live {
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
-                let role = |person| head.roles.role(person);
-                let own = peer.own_role(role);
+                let own = peer.own_role(&head.roles);
                 let access = if peer.shares(&source.audience, host.session.clearance()) {
-                    peer.access_by(&address.space, role)
+                    peer.access_by(&address.space, &head.roles)
                 } else {
                     SpaceAccess::new(own, false)
                 };
