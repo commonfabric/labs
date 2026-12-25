@@ -824,8 +824,8 @@ fn handle_fits(
             return expected.scope == Scope::PerSpace
                 && actual.scope == expected.scope
                 && expected.kind == actual.kind
-                // The child does not see a field that only the list has, and a
-                // row that it adds must not need a value there (LIFE-15).
+                // The child does not see a field that only the list has. A
+                // required one needs a default (LIFE-12).
                 && actual.fields.iter().all(|(field, column)| {
                     expected.fields.contains_key(field)
                         || column.ty.optional
