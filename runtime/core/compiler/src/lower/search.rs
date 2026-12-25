@@ -787,9 +787,10 @@ impl<'a> Lower<'a, '_> {
             return Err(self.plan_error(
                 &f.file,
                 span,
-                "`hasIntegrity` does not test the rows that this value refers to. Test each row, \
-                 as in `rows.map((row) => hasIntegrity<Claim>(row))`, and a row that can be \
-                 missing after a test that it is there",
+                "`hasIntegrity` does not support a value that holds rows yet. Test each row \
+                 itself: `hasIntegrity<Claim>(row)` for a row in a field, \
+                 `rows.filter((row) => hasIntegrity<Claim>(row))` for a list, and \
+                 `row !== undefined && hasIntegrity<Claim>(row)` for a row that can be missing",
             ));
         }
         let boolean = self.ty(TypeDef::Bool);

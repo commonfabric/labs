@@ -90,3 +90,53 @@ async fn a_test_of_a_private_value_is_not_written_to_a_public_field() {
     let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
     assert!(paints(&shown, "no verdict"));
 }
+
+/// The board has the lines of everybody. `listWithSkip` leaves out the rows that
+/// a viewer may not read, and not those that `hasIntegrity` tells apart.
+const BOARD: &str = r#"
+import {pattern,handler,hasIntegrity,listWithSkip,UI,type PatternState,type AllowListingSkip,type AuthoredByCurrentUser,type WriteAuthorizedBy,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Author = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
+interface Line {text:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof add>>}
+type State = {lines:AllowListingSkip<Line[]>};
+const add = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s),
+    [UI]:<main>
+        {s.lines.filter(line=>hasIntegrity<Author>(line)).map(line=><p>{`mine ${line.text}`}</p>)}
+        {s.lines.filter(line=>!hasIntegrity<Author>(line.text)).map(line=><p>{`other ${line.text}`}</p>)}
+        {listWithSkip(s.lines).map(line=><p>{hasIntegrity<Author>(line.text) ? `yes ${line.text}` : `no ${line.text}`}</p>)}
+    </main>
+}));
+export default Page;
+"#;
+
+#[tokio::test]
+async fn each_viewer_finds_the_rows_that_they_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = PlanLock::new(hex::encode([100; 32])).unwrap();
+    let lock = save_with(&mut owner, space, BOARD, 1, lock).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 3, grant).await;
+    let mut other = server.connect(2).await;
+    call(&mut owner, app, "add", 4, texts(&[("text", "first")])).await;
+    call(&mut other, app, "add", 5, texts(&[("text", "second")])).await;
+    for (viewer, own, foreign) in [(1, "first", "second"), (2, "second", "first")] {
+        let url = format!("ws://{}/ws", server.addr);
+        let socket = socket::authenticate_url(url, viewer).await;
+        let (_, shown) = Tab::show(socket, "Page", app, &lock).await;
+        for (text, shows) in [
+            (format!("mine {own}"), true),
+            (format!("other {foreign}"), true),
+            (format!("yes {own}"), true),
+            (format!("no {foreign}"), true),
+            (format!("mine {foreign}"), false),
+            (format!("other {own}"), false),
+            (format!("yes {foreign}"), false),
+        ] {
+            assert_eq!(paints(&shown, &text), shows, "{viewer}: {text}");
+        }
+    }
+}
