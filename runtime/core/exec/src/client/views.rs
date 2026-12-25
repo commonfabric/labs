@@ -997,7 +997,7 @@ pub(super) fn restore_delta(
     labels: &mut LabelDictionary,
     previous: Option<(&Image, &Delivered, &Changes)>,
 ) -> Result<Delivered, Refusal> {
-    let mut outputs = PlanTable::new();
+    let mut outputs = Delivered::new();
     let mut sources = PlanTable::new();
     if let Some((before, _, _)) = previous {
         for &(id, window) in before.keys() {
@@ -1038,7 +1038,10 @@ pub(super) fn restore_delta(
                 label: existence,
                 reason: reason.into(),
             };
-            outputs.insert(key, Err(failure));
+            // Rows of another view of this query stay, as they do below.
+            if !matches!(outputs.get(&key), Some(Ok(shown)) if !shown.rows.is_empty()) {
+                outputs.insert(key, Err(failure));
+            }
             continue;
         }
         let mut output = QueryOutput {

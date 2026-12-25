@@ -670,6 +670,21 @@ describe("browserCoreCodec.decodeChanges", () => {
       }]);
     }
   });
+
+  it("refuses a list reason that it does not know", () => {
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(1);
+    write.u8(14);
+    write.u8(0);
+    write.u32(7);
+    write.u32(2);
+    write.u8(1);
+    write.u8(5);
+    expect(() => abi.browserCoreCodec.decodeChanges(write.finish())).toThrow(
+      "Invalid list reason",
+    );
+  });
 });
 
 describe("browserCoreCodec.encodeGesture", () => {

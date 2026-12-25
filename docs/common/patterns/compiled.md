@@ -58,12 +58,13 @@ row's value is missing. An object keeps its other properties when one of them
 failed, and an array that holds a failed element, such as `orders.map(price)`,
 is unavailable as a whole. A list whose filter, order or number of rows cannot
 be computed shows "This list is not available." in its place, and nothing while
-it waits for a value that still loads. The rest of the view stays. A list without
-rows shows nothing, so a reader can tell the two apart. Use `isUnavailable` with
-the value that the filter needs to show your own text. A statement that only
-checks something, such as `check(state.total)`, makes the whole view unavailable.
-Inside the function of a row, such a statement makes only that row's values
-unavailable.
+it waits for a value that still loads. The rest of the view stays. If the failure
+depends on a value that the person may not see, the whole view is unavailable. A
+list without rows shows nothing, so a reader can tell the two apart. Use
+`isUnavailable` with the value that the filter needs to show your own text. A
+statement that only checks something, such as `check(state.total)`, makes the
+whole view unavailable. Inside the function of a row, such a statement makes only
+that row's values unavailable.
 
 A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on

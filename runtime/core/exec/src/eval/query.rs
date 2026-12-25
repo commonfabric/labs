@@ -3477,7 +3477,9 @@ impl Evaluator<'_> {
         let output = counters.delivered(output)?;
         let params = self.window_parameters(query, window, caller, labels, true)?;
         let mut read = self.window_read(output, labels, fuel, counters);
-        let (_, count) = read.window_bounds(window, &params, None)?;
+        let bounds = read.window_bounds(window, &params, None);
+        read.label_failure()?;
+        let (_, count) = bounds?;
         if output.rows.len() > count {
             return Err(Refusal::Refused);
         }

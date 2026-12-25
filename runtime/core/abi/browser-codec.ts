@@ -311,6 +311,9 @@ function change(read: FrameReader): Change {
     case 14: {
       const list = listRef(read);
       const reason = optional(read, () => read.u8());
+      if (reason !== undefined && reason > 4) {
+        throw new TypeError("Invalid list reason");
+      }
       return {
         kind: "ListReason",
         list,

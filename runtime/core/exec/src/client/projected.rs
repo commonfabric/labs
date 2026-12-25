@@ -306,6 +306,8 @@ fn hidden_region(
                         .delivered_slot(query, 0, args)?
                         .and_then(|output| output.as_ref().ok());
                     let mut derived = None;
+                    // Only a failure of this list may leave it out below.
+                    counters.unavailable = None;
                     let output = match eval
                         .delivered_window(query, window, args, labels, BUDGET, counters)
                     {
