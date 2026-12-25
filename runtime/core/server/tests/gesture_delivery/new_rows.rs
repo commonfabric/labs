@@ -307,17 +307,17 @@ async fn a_tab_keeps_a_new_row_that_holds_the_time() {
     }
 }
 
-/// Another person closes the list before the press arrives, and the page learns
-/// it only with the stored answer. The server's row then has another text than
-/// the one that the page showed, and it is still the only row of the press.
+/// Another person closes the list before the press arrives. The page runs the
+/// press again when it learns this, and creates other rows than before. It then
+/// holds none of them, also where the press created only one row each time.
 #[tokio::test]
-async fn a_tab_compares_its_runs_and_the_places_of_the_server() {
+async fn a_tab_holds_no_new_row_after_two_different_runs() {
     let one = r#"s.lines.push({ text: s.open ? "mine" : "late" });"#;
     let two = r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({ text });"#;
     let arms =
         r#"if (s.open) s.lines.push({ text: "mine" }); else s.lines.push({ text: "late" });"#;
     let mut wrong = vec![];
-    for (add, expected) in [(one, "late chosen picked"), (two, "mine"), (arms, "late")] {
+    for (add, expected) in [(one, "late"), (two, "mine"), (arms, "late")] {
         let mut app = Harness::install(choices(&format!("{add} {HOLD}")), &[1, 2]).await;
         let added = app.submit(1, click("Add"));
         app.fire(0, click("Close")).await;
