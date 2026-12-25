@@ -212,6 +212,7 @@ function refuseSessions(page: Page) {
     counts.refused++;
     return true;
   };
+  let live: WebSocketRoute | undefined;
   const refusal = Buffer.from(encodeControl({
     kind: "refused",
     reason: "unavailable",
@@ -224,6 +225,7 @@ function refuseSessions(page: Page) {
       route.close();
       return;
     }
+    live = route;
     const server = route.connectToServer();
     route.onMessage((message) => {
       const bytes = new Uint8Array(message as Buffer);
@@ -248,6 +250,12 @@ function refuseSessions(page: Page) {
     },
     alternate() {
       alternating = true;
+    },
+    /** Ends the sessions of the newest connection that was not refused. */
+    end() {
+      live!.send(Buffer.from(
+        encodeControl({ kind: "closing", reason: "authority" }),
+      ));
     },
   });
 }
@@ -593,8 +601,11 @@ describe("directory instances", { ignore: unavailable }, () => {
         await draft.waitFor();
         page.on("dialog", (dialog) => dialog.accept("Work"));
         await page.getByRole("button", { name: "My Spaces" }).click();
-        refuse.alternate();
+        refuse.next(Infinity);
         await page.getByRole("button", { name: "New persona profile" }).click();
+        // The person sees why nothing else happens.
+        await page.getByText("The server is busy. Trying again…").waitFor();
+        refuse.alternate();
         await page.getByLabel("Identity key file").setInputFiles(key);
         const loaded = page.waitForEvent("load");
         await page.getByRole("button", { name: "Confirm" }).click();
@@ -603,6 +614,41 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(refuse.refused).toBeGreaterThanOrEqual(4);
         // The persona has one Home and one profile.
         expect(refuse.created).toBe(2);
+      },
+      false,
+      [],
+      5,
+    );
+  });
+  it("stops waiting to create a persona when the page's session ends (T-CONN-5)", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page) => {
+        const draft = page.locator("cf-input input");
+        await draft.waitFor();
+        const refuse = refuseSessions(page);
+        await refuse.ready;
+        await page.clock.install();
+        await page.reload();
+        await draft.waitFor();
+        page.on("dialog", (dialog) => dialog.accept("Work"));
+        await page.getByRole("button", { name: "My Spaces" }).click();
+        refuse.next(Infinity);
+        await page.getByRole("button", { name: "New persona profile" }).click();
+        await page.getByText("The server is busy. Trying again…").waitFor();
+        // Each attempt reads the server's address first.
+        const address = "/.well-known/cf-server";
+        const attempt = page.waitForRequest((r) => r.url().includes(address));
+        await page.clock.runFor(20_000);
+        await attempt;
+        refuse.end();
+        await page.getByText("Session ended (authority).").waitFor();
+        let attempts = 0;
+        page.on("request", (request) => {
+          if (request.url().includes(address)) attempts++;
+        });
+        await page.clock.runFor(60_000);
+        expect(attempts).toBe(0);
       },
       false,
       [],

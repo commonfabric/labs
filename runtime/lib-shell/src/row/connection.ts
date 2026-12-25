@@ -35,7 +35,6 @@ import {
   signGenesis,
   spaceDigest,
 } from "./device-identity.ts";
-import { whenAvailable } from "./backoff.ts";
 import { type Deployment, deviceChannel } from "./reload.ts";
 import {
   describeSettled,
@@ -673,12 +672,15 @@ export async function registerProfile(
  * Mints an `IDENT-11` persona principal controlled by `device.rootPrincipal`,
  * sets up its Home and default-public Profile space, issues an `IDENT-24`
  * `reads-for` delegation from the person's root key, and discards the persona key.
+ * `opened` opens each session, and decides whether to wait for a server that is
+ * unavailable.
  */
 export async function mintPersona(
   deployment: Deployment,
   device: DeviceIdentity,
   prompt: RootPrompt,
   label: string,
+  opened: <T>(open: () => Promise<T>) => Promise<T>,
 ) {
   const personaKey = new SigningKey();
   const principal = personaKey.did;
@@ -689,11 +691,11 @@ export async function mintPersona(
     notBefore: BigInt(Date.now()),
   }));
   // Create the persona's Home space with the persona key before discarding it.
-  await whenAvailable(() =>
+  await opened(() =>
     registerHome({ ...deployment, channels: undefined }, personaKey)
   );
   // Record the control statement in the persona's Home space while the key exists.
-  const { setupDriver, profileRoot } = await whenAvailable(async () => {
+  const { setupDriver, profileRoot } = await opened(async () => {
     const { socket, profileRoot } = await directorySocket(
       deployment.base.href,
       deployment.identity,
@@ -739,7 +741,7 @@ export async function mintPersona(
     const profileSpaceHex = genesis.space;
     const profileDid = didFromDigest(Uint8Array.fromHex(profileSpaceHex));
     const noopEnd = () => Promise.resolve();
-    const homeConn = await whenAvailable(() =>
+    const homeConn = await opened(() =>
       connectDevice(deployment, personaDevice, principal, noopEnd)
     );
     try {
@@ -751,7 +753,7 @@ export async function mintPersona(
       if (created.kind !== "created" || created.result.kind !== "created") {
         throw new Error("Persona profile creation refused");
       }
-      const profileConn = await whenAvailable(() =>
+      const profileConn = await opened(() =>
         connectDevice(deployment, personaDevice, profileDid, noopEnd)
       );
       try {

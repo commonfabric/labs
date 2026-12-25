@@ -288,6 +288,10 @@ async function browserRuntime(
     end,
     requestedPersona ? undefined : firstView,
   );
+  const wanted = () => !stopped && !ending;
+  /** Opens a session for a person who waits for it. */
+  const opened = <T>(open: () => Promise<T>) =>
+    openWithNotice(server, open, wanted);
   /**
    * Opens a session. The first one waits for an unavailable server. Later,
    * `reconnect()` waits, with the page as it is.
@@ -298,9 +302,7 @@ async function browserRuntime(
     address?: string,
   ): Promise<DeviceConnection> => {
     const connect = () => connectDevice(server, as, did, end, address);
-    return primary
-      ? connect()
-      : openWithNotice(server, connect, () => !stopped && !ending);
+    return primary ? connect() : opened(connect);
   };
   let initial = enrolled;
   const connectRoot = (did: string, address?: string) => {
@@ -574,7 +576,7 @@ async function browserRuntime(
   ) {
     const conn = target === device
       ? await connect(target.principal)
-      : await whenAvailable(() => connectRoot(target.principal));
+      : await whenAvailable(() => connectRoot(target.principal), wanted);
     const owned = target !== device;
     try {
       const { driver } = conn;
@@ -757,7 +759,10 @@ async function browserRuntime(
               if (!(await recording).ready) return [];
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
-                : await whenAvailable(() => connectRoot(rootDevice.principal));
+                : await whenAvailable(
+                  () => connectRoot(rootDevice.principal),
+                  wanted,
+                );
               const owned = rootDevice !== device;
               try {
                 const rootHome = await directoryFor(
@@ -797,10 +802,11 @@ async function browserRuntime(
                 rootDevice,
                 promptRoot,
                 label,
+                opened,
               );
               const conn = rootDevice === device
                 ? await connect(rootDevice.principal)
-                : await whenAvailable(() => connectRoot(rootDevice.principal));
+                : await opened(() => connectRoot(rootDevice.principal));
               const owned = rootDevice !== device;
               try {
                 const rootHome = await directoryFor(

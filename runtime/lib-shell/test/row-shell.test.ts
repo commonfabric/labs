@@ -67,6 +67,7 @@ import {
   ServerUnavailable,
   signGenesis,
   type UnconfirmedAction,
+  whenAvailable,
 } from "../src/row/mod.ts";
 
 const origin = new URL("https://server.invalid/");
@@ -910,6 +911,7 @@ describe("Compiled-row shell", () => {
         { rootPrincipal } as DeviceIdentity,
         () => Promise.reject(new Error("Not asked")),
         "Work",
+        whenAvailable,
       ).finally(() => waiting = false);
       const refused = expect(minted).rejects.toThrow("authentication");
       while (waiting) {
