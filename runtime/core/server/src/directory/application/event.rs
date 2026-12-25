@@ -3379,8 +3379,7 @@ impl Execution<'_> {
         // original invocation receipt. Mixed or recursive sends fail closed.
         let origin = (instance, installed);
         let mut forwarded = None;
-        // The review covers only the verb that the person confirmed.
-        let (instance, installed, required, policy, configured, covered) = if let [entry] =
+        let (instance, installed, required, policy, configured) = if let [entry] =
             run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
@@ -3555,11 +3554,9 @@ impl Execution<'_> {
                 required.max(role),
                 recipient.policy,
                 configured,
-                false,
             )
         } else {
-            let covered = claim.is_some();
-            (instance, installed, required, policy, configured, covered)
+            (instance, installed, required, policy, configured)
         };
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
@@ -3631,51 +3628,20 @@ impl Execution<'_> {
             })?;
         }
         let staged_labels = std::cell::RefCell::new(Vec::new());
-        let class_for = |label: &commonfabric_core_kernel::TimedLabel,
-                         ceiling: Option<PolicyId>| {
-            use commonfabric_core_kernel::IntegrityAtom;
-
+        let class = |label: &commonfabric_core_kernel::TimedLabel| {
             let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // The space has not stored this label before, for example because the
-            // value comes from another space. Stage the executor's exact label
-            // with the row and the consumed gesture. A certificate of a policy
-            // needs the review, also where the label has an author, and one of an
-            // enforcer needs the author. Neither holds for a certificate that the
-            // field adds to each of its values, where a firing or a call brought
-            // the certificate as evidence of its argument, or where the value also
-            // has evidence of its ingestion.
-            let condition = |kind| {
-                let policy = ceiling.and_then(|id| plan.policies.get(&id));
-                policy.and_then(|policy| policy.condition(kind))
-            };
-            let reviewed = covered && condition(atom_kind::UI_ACTION).is_some();
-            let added = condition(atom_kind::ADD_INTEGRITY)
-                .and_then(|add| add.parameters.first()?.certifications())
-                .unwrap_or_default();
-            let brought = shape.integrity().iter().filter(|atom| {
-                !matches!(
-                    atom,
-                    IntegrityAtom::PolicyCertified { policy_id, enforcer: None }
-                        if added.contains(policy_id)
-                )
-            });
-            let has = |evidence: fn(&IntegrityAtom) -> bool| brought.clone().any(evidence);
-            let certified = has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { .. }));
-            let admitted = !certified
-                || matches!(input, Input::Demand(..) | Input::Call(_))
-                || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
-                || match has(|atom| {
-                    matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
-                }) {
-                    true => reviewed,
-                    false => has(IntegrityAtom::is_of_one_value),
-                };
-            if installed.branch.is_some() || !admitted {
+            // Branches record rows without installing staged classes.
+            if installed.branch.is_some() {
                 return Err(ReasonClass::Policy);
             }
+            // The space has not stored this label before, for example because the
+            // value comes from another space. Stage it with the row and the
+            // consumed gesture. A client states no label: this one comes from
+            // stored labels, the event's evidence and the settings of a service.
+            // The executor has checked what a written field requires.
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
                 staged.push(shape.clone());
@@ -3683,7 +3649,6 @@ impl Execution<'_> {
             });
             classes.next_class(index).map_err(|_| ReasonClass::Policy)
         };
-        let class = |label: &commonfabric_core_kernel::TimedLabel| class_for(label, None);
         let mut ordinals = BTreeMap::<EffectId, u64>::new();
         let mut requests = Vec::new();
         let mut changed = std::collections::BTreeSet::new();
@@ -3704,7 +3669,7 @@ impl Execution<'_> {
                     }
                     // The instance can keep a label that the space has not
                     // stored yet, as a row can.
-                    let class = |label: &_| class_for(label, None).ok();
+                    let class = |label: &_| class(label).ok();
                     let child = if entry.bound_verbs.is_empty() {
                         super::compose::child(
                             live, installed, instance, entry, &world, &labels, class,
@@ -4081,7 +4046,7 @@ impl Execution<'_> {
                     if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
                             value: client::encode_field(plan, def.ty.ty, v)?,
-                            label: class_for(&v.label, def.write_ceiling)?,
+                            label: class(&v.label)?,
                         };
                         // Everyone reads the default, so a new row that has it
                         // needs no value of its creator.
@@ -4120,10 +4085,7 @@ impl Execution<'_> {
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
-                stored.field_labels.insert(
-                    field.0,
-                    class_for(&v.label, def.fields[&field].write_ceiling)?,
-                );
+                stored.field_labels.insert(field.0, class(&v.label)?);
                 if let Some(original) = originals.remove(&(k.clone(), field)) {
                     stored.fields.insert(field.0, original);
                     continue;
