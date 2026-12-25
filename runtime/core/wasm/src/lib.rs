@@ -65,7 +65,7 @@ mod browser {
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn trial_steps() -> u64 {
-        commonfabric_core_exec::client::TRIAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+        commonfabric_core_abi::trial_steps()
     }
 
     /// Installs a plan from the input slot.

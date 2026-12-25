@@ -203,6 +203,11 @@ pub fn decode_projection(
     commonfabric_core_protocol::payload::decode_projection_as(bytes, delta)
 }
 
+/// For the trial only.
+pub fn trial_steps() -> u64 {
+    commonfabric_core_exec::client::TRIAL_STEPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use commonfabric_core_ir::plan::{self as ir, ProfileHash};

@@ -39,7 +39,7 @@ export const Entry = pattern((s: PatternState<State>) => {
           <div>
             <button
               type="button"
-              aria-label={{`Toggle ${item.title}`}}
+              aria-label={`Toggle ${item.title}`}
               onClick={() => press({ item })}
             >
               {item.done ? "Done" : "Open"}
