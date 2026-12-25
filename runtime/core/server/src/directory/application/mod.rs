@@ -129,9 +129,12 @@ pub(super) struct Worker {
     pub held: RefCell<Vec<super::SpaceId>>,
     /// The images the current read has consulted.
     pub remote: RefCell<super::remote::Pass>,
-    /// The edges the current read did not complete, because of `held` or
-    /// because the provider failed. Its result cannot answer another read.
-    pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The edges that led the current read back into `held`, and the ones it did
+    /// not complete. Its result cannot answer another read.
+    pub cuts: RefCell<compose::Cuts>,
+    /// The instances here that other spaces have read for the current read of
+    /// this one.
+    read_back: RefCell<std::collections::BTreeSet<[u8; 32]>>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -415,6 +418,7 @@ impl Worker {
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),
+            read_back: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,

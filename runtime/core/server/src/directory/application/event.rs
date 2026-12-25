@@ -2847,7 +2847,7 @@ impl Execution<'_> {
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
                         .filter(|_| {
-                            target.is_some()
+                            target.is_some_and(|target| target.space != live.core.space_id())
                                 || !edges.contains(&(id, interface))
                                 || labels.is_public(&audience)
                         })

@@ -386,14 +386,17 @@ impl Live {
         use commonfabric_core_address::{Address, Entity};
         dependencies.insert(id);
         let remote;
-        let (live, id) = if let Some(target) = self
+        let external = self
             .reader
             .borrow_mut()
             .read(|s| s.external_instance(Id::from_bytes(id)))
-            .ok()?
-        {
-            if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
+            .ok()?;
+        let (live, id) = if let Some(target) = external {
+            if !peer.verified.covers(&target.space) {
                 return None;
+            }
+            if target.space == self.core.space_id() {
+                return self.link_address(peer, *target.instance.as_bytes(), dependencies);
             }
             dependencies.insert(target.space);
             let directory = self.application.directory.upgrade()?;

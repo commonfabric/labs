@@ -830,7 +830,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .or_default()
             .insert(target.space);
         reads.remote.begin(&peer, display);
-        let Some(trail) = trail.leave(*target.instance.as_bytes()) else {
+        let Some(trail) = trail.leave(self.space, None, target) else {
             return Ok(Err(UnavailableReason::Error));
         };
         if directory.elsewhere(target.space) {

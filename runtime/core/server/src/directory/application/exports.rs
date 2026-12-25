@@ -132,7 +132,7 @@ struct ReadingState {
     held: Vec<SpaceId>,
     observed: BTreeMap<SpaceId, Observation>,
     attempt: Attempt,
-    cuts: BTreeSet<SpaceId>,
+    cuts: super::compose::Cuts,
     sources: BTreeMap<SpaceId, Turn>,
     remote: Pass,
 }

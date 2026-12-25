@@ -212,26 +212,39 @@ pub(in crate::directory) struct Observation {
     pub basis: commonfabric_core_store::log::RemoteBasisEntry,
 }
 
+/// The spaces on the path of a read that an edge led back to.
+#[derive(Debug, Default)]
+pub(in crate::directory) struct Cuts {
+    /// The edge was not followed, or its provider failed.
+    pub ended: std::collections::BTreeSet<Space>,
+    /// The edge was followed. The space can have rows that it has not published.
+    pub returned: std::collections::BTreeSet<Space>,
+}
+
 impl Worker {
-    /// XSPACE-59. An edge back into a space on the current path is unavailable
-    /// at once. Its turn is held by a caller of this read, so waiting for it
-    /// would never end. [`Trail`] limits how long the path is.
+    /// Whether an edge into `space` can wait for the turn of that space. If the
+    /// space is on the current path, a caller of this read holds the turn. An
+    /// edge back is then read from what the caller has open
+    /// ([`Trail::waiting`]), or it ends (XSPACE-59).
     fn follows(&self, space: Space) -> bool {
         let follows = !self.held.borrow().contains(&space);
         if !follows {
-            self.cuts.borrow_mut().insert(space);
+            self.cuts.borrow_mut().ended.insert(space);
         }
         follows
     }
 
-    /// Takes over the edges a provider's read could not follow. An edge back
-    /// into `space`, this worker's own, is cut on every path that reads the
-    /// provider from here. Returns whether another cut depends on the path,
-    /// so that the result cannot answer a different one.
-    fn absorb_cuts(&self, space: Space, mut cuts: std::collections::BTreeSet<Space>) -> bool {
-        cuts.remove(&space);
-        let depends = !cuts.is_empty();
-        self.cuts.borrow_mut().append(&mut cuts);
+    /// Takes over the edges that led a provider's read back. Returns whether the
+    /// result depends on the path or on unpublished rows, so that it cannot
+    /// answer another read. An edge back into `space`, this worker's own, that
+    /// was not followed ends on every path that reads the provider from here.
+    fn absorb_cuts(&self, space: Space, mut cuts: Cuts) -> bool {
+        cuts.ended.remove(&space);
+        let depends = !cuts.ended.is_empty() || !cuts.returned.is_empty();
+        cuts.returned.remove(&space);
+        let mut own = self.cuts.borrow_mut();
+        own.ended.append(&mut cuts.ended);
+        own.returned.append(&mut cuts.returned);
         depends
     }
 
@@ -393,8 +406,9 @@ impl PreparedExports {
         Some(())
     }
 
-    /// A prepared value that read a space on the current path, or that has more
-    /// levels than fit below `trail`, would answer an edge that a cold read
+    /// A prepared value has the published rows of the spaces that it read, and a
+    /// cold read has the unpublished ones of a space on the current path. One with
+    /// more levels than fit below `trail` would answer an edge that a cold read
     /// cuts. Both must give the same result.
     fn crosses(&self, worker: &Worker, trail: &Trail) -> bool {
         let held = worker.held.borrow();
@@ -843,18 +857,44 @@ impl Live {
         (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
-        if let Some(address) = external {
+        let own = self.core.space_id();
+        // Another space can pass on a reference that leads here.
+        let instance = match external {
+            Some(address) if address.space == own => {
+                dependencies.insert(*address.instance.as_bytes());
+                address.instance
+            }
+            _ => edge.0,
+        };
+        if let Some(address) = external.filter(|address| address.space != own) {
             let (handle, interface, known) = edge;
-            if !peer.verified.covers(&address.space) || address.space == self.core.space_id() {
+            if !peer.verified.covers(&address.space) {
                 return None;
             }
             let worker = &self.application;
-            if !worker.follows(address.space) {
+            let waiting = trail.waiting(address.space);
+            if waiting.is_none() && !worker.follows(address.space) {
                 return ended();
             }
-            let Some(trail) = &trail.leave(*address.instance.as_bytes()) else {
+            if let Some(live) = waiting {
+                worker.cuts.borrow_mut().returned.insert(address.space);
+                let mut read = live.application.read_back.borrow_mut();
+                read.insert(*address.instance.as_bytes());
+            }
+            let Some(trail) = &trail.leave(own, Some(self), address) else {
                 return ended();
             };
+            if let Some(live) = waiting {
+                return self.project_provider(
+                    peer,
+                    host,
+                    reader,
+                    (handle, interface, known),
+                    (address.instance, Some((live, address))),
+                    (labels, dependencies),
+                    trail,
+                );
+            }
             worker
                 .remote_dependencies
                 .borrow_mut()
@@ -982,32 +1022,38 @@ impl Live {
                 host,
                 reader,
                 (handle, interface, known),
-                Some((live, address)),
-                (labels, dependencies),
+                (address.instance, Some((live, address))),
+                (labels, &mut *dependencies),
                 trail,
             );
+            // The provider can have read other instances of this space.
+            dependencies.append(&mut worker.read_back.take());
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
             self.observe(address.space)?;
             result
         } else {
-            let instance = *edge.0.as_bytes();
-            let Some(trail) = trail.enter(instance) else {
+            let Some(trail) = trail.enter(*instance.as_bytes()) else {
                 // The reason tells that the instance exists, as a value would.
-                if let Some(target) = self.instance_plan(peer, instance, None) {
+                if let Some(target) = self.instance_plan(peer, *instance.as_bytes(), None) {
                     *edge.2 = labels.intern(target.existence.clone()).ok()?;
                 }
                 return ended();
             };
             let context = (labels, dependencies);
-            self.project_provider(peer, host, reader, edge, None, context, &trail)
+            self.project_provider(peer, host, reader, edge, (instance, None), context, &trail)
         }
     }
 
-    /// The spaces a read crosses before it leaves this server.
+    /// The spaces a read crosses before it leaves this server, each once.
     fn remote_path(&self) -> Vec<Space> {
-        let mut path = self.application.held.borrow().clone();
-        path.push(self.core.space_id());
+        let mut path = Vec::new();
+        let held = self.application.held.borrow();
+        for space in held.iter().copied().chain([self.core.space_id()]) {
+            if !path.contains(&space) {
+                path.push(space);
+            }
+        }
         path
     }
 
@@ -1138,7 +1184,7 @@ impl Live {
                 .filter(|space| *space == own || held.contains(space))
                 .peekable();
             if cycles.peek().is_some() {
-                cuts.extend(cycles);
+                cuts.ended.extend(cycles);
                 return ended();
             }
         }
@@ -1409,15 +1455,20 @@ impl Live {
         host: &mut Frame,
         reader: &commonfabric_core_exec::VerifiedPlan,
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
-        remote: Option<(&Live, commonfabric_core_store::instances::ExternalInstance)>,
+        (id, remote): (
+            Id,
+            Option<(&Live, commonfabric_core_store::instances::ExternalInstance)>,
+        ),
         (labels, dependencies): (&mut LabelDictionary, &mut std::collections::BTreeSet<Space>),
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let (live, id, external) = match remote {
-            Some((live, address)) => (live, address.instance, Some(address)),
-            None => (self, handle, None),
+        let (live, external) = match remote {
+            Some((live, address)) => (live, Some(address)),
+            None => (self, None),
         };
+        // The space of the instance waits for this read.
+        let back = external.is_some_and(|a| self.application.held.borrow().contains(&a.space));
         let role = peer.access(live)?;
         if !role.can_read() {
             if external.is_some() && peer.verified.live(now()).is_ok() {
@@ -1645,7 +1696,15 @@ impl Live {
         // Values that cannot be reused still record what they read, so that a
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;
-        if (cacheable || prepared)
+        if !cacheable {
+            exports.fields.clear();
+        }
+        if back {
+            let read = &live.application.read_back;
+            read.borrow_mut().append(&mut nested.dependencies);
+        }
+        if !back
+            && (cacheable || prepared)
             && let Some(address) = external
             && let Some(head) = self
                 .application
@@ -1725,10 +1784,20 @@ const MAX_INDIRECT: usize = 16_384;
 /// ([`EVALUATION_STACK_BYTES`](crate::launch::EVALUATION_STACK_BYTES)). XSPACE-59
 /// ends a trail at [`MAX_DERIVATION_HOPS`] levels below its page. A level counts
 /// the same whether an instance is drawn or read, here or in another space.
+///
+/// A reference to an instance on the trail closes a cycle, also where the trail
+/// has left the space of that instance and comes back.
 #[derive(Clone)]
-pub(crate) struct Trail {
-    /// The levels since the last start, for the instances that close a cycle.
+pub(crate) struct Trail<'a> {
+    /// The levels since the last start.
     levels: Vec<[u8; 32]>,
+    /// The instances above them, each with its space.
+    passed: Vec<(Space, [u8; 32])>,
+    /// The space of `levels`, if the trail came from another one.
+    here: Option<Space>,
+    /// The spaces that wait for this read. A read back into one of them uses
+    /// what it has open, with the rows of its running event.
+    waiting: Vec<&'a Live>,
     /// The levels of the windows and spaces around these.
     above: usize,
     /// Whether it came here from another space.
@@ -1746,12 +1815,15 @@ struct Used {
     levels: std::cell::Cell<usize>,
 }
 
-impl Trail {
+impl<'a> Trail<'a> {
     /// Starts outside every instance. The first one entered is read as on its
     /// own page.
     pub fn outside() -> Self {
         Self {
             levels: vec![],
+            passed: vec![],
+            here: None,
+            waiting: vec![],
             above: 0,
             crossed: false,
             used: Default::default(),
@@ -1762,9 +1834,10 @@ impl Trail {
     pub fn apart(&self) -> Self {
         Self {
             levels: vec![],
+            passed: vec![],
             above: self.total(),
             crossed: false,
-            used: self.used.clone(),
+            ..self.clone()
         }
     }
 
@@ -1789,8 +1862,7 @@ impl Trail {
         Self {
             levels: vec![instance],
             above: self.above + self.depth(),
-            crossed: false,
-            used: self.used.clone(),
+            ..self.apart()
         }
     }
 
@@ -1838,22 +1910,51 @@ impl Trail {
     /// Goes from an instance to one that it refers to or looks up. Returns `None`
     /// where that closes a cycle, or goes too deep.
     pub fn enter(&self, instance: [u8; 32]) -> Option<Self> {
-        if self.levels.contains(&instance) {
+        let passed = |here| self.passed.contains(&(here, instance));
+        if self.levels.contains(&instance) || self.here.is_some_and(passed) {
             return None;
         }
         self.count()?;
         self.below(instance)
     }
 
-    /// Goes to an instance of another space, where the same identifier names
-    /// another instance. [`Worker::follows`] ends a cycle of spaces.
-    pub fn leave(&self, instance: [u8; 32]) -> Option<Self> {
+    /// Goes from `space` to an instance of another space. `live` is what
+    /// `space` has open, if a read can come back to it. Returns `None` as
+    /// [`Self::enter`] does.
+    pub fn leave<'b>(
+        &self,
+        space: Space,
+        live: Option<&'b Live>,
+        target: commonfabric_core_store::instances::ExternalInstance,
+    ) -> Option<Trail<'b>>
+    where
+        'a: 'b,
+    {
+        let mut next: Trail<'b> = self.clone();
+        next.passed
+            .extend(self.levels.iter().map(|&id| (space, id)));
+        let instance = *target.instance.as_bytes();
+        if next.passed.contains(&(target.space, instance)) {
+            return None;
+        }
         self.count()?;
-        self.fits().then(|| Self {
-            levels: vec![instance],
-            crossed: true,
-            ..self.apart()
-        })
+        if !self.fits() {
+            return None;
+        }
+        next.above = self.total();
+        next.levels = vec![instance];
+        next.here = Some(target.space);
+        next.crossed = true;
+        if self.waiting(space).is_none() {
+            next.waiting.extend(live);
+        }
+        Some(next)
+    }
+
+    /// What `space` has open, if it waits for this read.
+    fn waiting(&self, space: Space) -> Option<&'a Live> {
+        let mut waiting = self.waiting.iter().copied();
+        waiting.find(|live| live.core.space_id() == space)
     }
 
     fn count(&self) -> Option<()> {
@@ -1924,6 +2025,23 @@ impl Execution<'_> {
     }
 }
 
+/// Goes on to the instance `id` of a space that no trail in these tests is in.
+#[cfg(test)]
+fn away<'a>(trail: &Trail<'a>, id: u8) -> Option<Trail<'a>> {
+    let space = trail.here.unwrap_or([100; 32]);
+    go(trail, space, ([space[0] + 1; 32], [id; 32]))
+}
+
+/// Goes from `space` to an instance of another one.
+#[cfg(test)]
+fn go<'a>(trail: &Trail<'a>, space: Space, to: (Space, [u8; 32])) -> Option<Trail<'a>> {
+    let target = commonfabric_core_store::instances::ExternalInstance {
+        space: to.0,
+        instance: Id::from_bytes(to.1),
+    };
+    trail.leave(space, None, target)
+}
+
 #[test]
 fn a_trail_ends_at_a_cycle_at_its_levels_and_at_its_count() {
     let trail = Trail::new([0; 32]);
@@ -1940,7 +2058,7 @@ fn a_trail_ends_at_a_cycle_at_its_levels_and_at_its_count() {
     assert!(!deep.holds(1));
     assert!(deep.enter([99; 32]).is_none());
     assert!(deep.application().is_none());
-    assert!(deep.leave([99; 32]).is_none());
+    assert!(away(&deep, 99).is_none());
 
     // Instances that the page itself refers to are not counted.
     trail.used.indirect.set(MAX_INDIRECT - 1);
@@ -1957,19 +2075,37 @@ fn a_trail_starts_outside_and_counts_on_in_another_space() {
     assert!(page.enter([0; 32]).is_none());
 
     // The other space starts its own levels, and can use the same identifiers.
-    let away = page.enter([1; 32]).unwrap().leave([2; 32]).unwrap();
-    assert_eq!(away.depth(), 0);
-    assert!(away.enter([2; 32]).is_none());
-    away.used.indirect.set(MAX_INDIRECT - 1);
-    assert!(!away.full());
-    assert!(away.enter([1; 32]).is_some());
-    assert!(away.full());
-    assert!(away.enter([1; 32]).is_none());
-    assert!(away.leave([3; 32]).is_none());
+    let other = away(&page.enter([1; 32]).unwrap(), 2).unwrap();
+    assert_eq!(other.depth(), 0);
+    assert!(other.enter([2; 32]).is_none());
+    other.used.indirect.set(MAX_INDIRECT - 1);
+    assert!(!other.full());
+    assert!(other.enter([1; 32]).is_some());
+    assert!(other.full());
+    assert!(other.enter([1; 32]).is_none());
+    assert!(away(&other, 3).is_none());
 
     // A part of the page starts outside again, with the same count.
-    let part = away.apart().enter([0; 32]).unwrap();
+    let part = other.apart().enter([0; 32]).unwrap();
     assert!(part.enter([1; 32]).unwrap().enter([2; 32]).is_none());
+}
+
+#[test]
+fn a_trail_ends_at_an_instance_that_it_passed_in_another_space() {
+    let (here, there) = ([1; 32], [2; 32]);
+    let page = Trail::new([10; 32]).enter([11; 32]).unwrap();
+    let card = go(&page, here, (there, [10; 32])).unwrap();
+    for passed in [10, 11] {
+        assert!(go(&card, there, (here, [passed; 32])).is_none());
+    }
+    let back = go(&card, there, (here, [12; 32])).unwrap();
+    assert_eq!(back.total(), 4);
+    for passed in [10, 11, 12] {
+        assert!(back.enter([passed; 32]).is_none());
+    }
+    assert!(back.enter([13; 32]).is_some());
+    assert!(go(&back, here, (there, [10; 32])).is_none());
+    assert!(go(&back, here, (there, [12; 32])).is_some());
 }
 
 #[test]
@@ -1978,14 +2114,14 @@ fn a_trail_counts_a_window_and_a_space_as_any_other_level() {
     assert_eq!(read.total(), 2);
     assert_eq!(read.restart([1; 32]).total(), 2);
     assert_eq!(read.application().unwrap().total(), 3);
-    assert_eq!(read.leave([0; 32]).unwrap().total(), 3);
+    assert_eq!(away(&read, 0).unwrap().total(), 3);
     assert_eq!(read.apart().enter([0; 32]).unwrap().total(), 3);
     assert_eq!(Trail::under(2, [0; 32]).total(), 3);
 
-    let steps: [fn(&Trail, u8) -> Option<Trail>; 4] = [
+    let steps: [for<'a, 'b> fn(&'b Trail<'a>, u8) -> Option<Trail<'a>>; 4] = [
         |trail, id| trail.enter([id; 32]),
         |trail, id| Some(trail.enter([id; 32])?.restart([id; 32])),
-        |trail, id| trail.leave([id; 32]),
+        away,
         |trail, _| trail.application(),
     ];
     for step in steps {
@@ -2000,7 +2136,9 @@ fn a_trail_counts_a_window_and_a_space_as_any_other_level() {
 #[test]
 fn a_read_reports_the_levels_that_it_opened() {
     let page = Trail::new([0; 32]);
-    let open = |trail: &Trail, id| trail.leave([id; 32]).unwrap();
+    fn open<'a>(trail: &Trail<'a>, id: u8) -> Trail<'a> {
+        away(trail, id).unwrap()
+    }
     let ((), below) = page.levels_of(|| {
         let ((), below) = open(&page, 1).levels_of(|| {});
         assert_eq!(below, 0);
@@ -2135,7 +2273,11 @@ impl Live {
                 }
                 crate::exec_core::diagnostics::provider(&*error);
                 if let Some(address) = external {
-                    self.application.cuts.borrow_mut().insert(address.space);
+                    self.application
+                        .cuts
+                        .borrow_mut()
+                        .ended
+                        .insert(address.space);
                 }
             }
             None => {}
@@ -5429,7 +5571,7 @@ export default Page;
         client.set_busy_retry(Some(BusyRetry::default()));
         let reply = client.replay([63; 32]).await?;
         assert_eq!(reply["status"], "committed", "{reply}");
-        // XSPACE-59. An edge back into a space of the path is cut, with the
+        // XSPACE-59. An edge back into a space that has nothing open here is cut, with the
         // shelf's exports prepared or not. This view stays open when it is.
         let guarded = exchange(&mut socket, subscribe("available", false, 3)).await;
         assert_eq!(titles(guarded), ["Empty", "Empty"]);
@@ -5447,7 +5589,7 @@ export default Page;
                 live.application.held.replace(path.clone());
                 live = live.refresh_home([shelf].into(), &shared.policy)?;
                 let cuts = live.application.cuts.take();
-                assert_eq!(Vec::from_iter(cuts), cut, "{path:?} {warm}");
+                assert_eq!(Vec::from_iter(cuts.ended), cut, "{path:?} {warm}");
                 assert!(live.application.observed.get_mut().contains_key(&shelf));
                 shared.finish_sources(&mut live)?;
             }
