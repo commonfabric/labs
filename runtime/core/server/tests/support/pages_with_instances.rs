@@ -251,3 +251,91 @@ async fn a_main_page_follows_what_an_instance_reads_in_another_space() {
     page.shows("renamed").await;
     world.server.stop().await;
 }
+
+/// Presses a button while many pages are open that each show ten notes. Ten
+/// more notes keep their lines in the same table. It is not a check: it prints
+/// the time of a press in a note that no page shows, and in one that all show.
+#[tokio::test]
+#[ignore = "a measurement and not a check"]
+async fn profile_pages_with_instances() {
+    const COUNTED: &str = r#"
+import {pattern,handler,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {lines:Default<{text:string}[],[]>;marks:Default<number,0>};
+const fill = handler<void,State>((_,s)=>{for(let n=0;n<100;n+=1) s.lines.push({text:`line ${n}`});});
+const mark = handler<void,State>((_,s)=>{s.marks += 1;});
+export const Page = pattern((s:PatternState<State>)=>({
+    fill:fill(s), mark:mark(s), shown:`${s.lines.length} lines, ${s.marks} marks`
+}));
+"#;
+    let setting =
+        |name: &str, default: u32| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let rows = setting("PROFILE_ROWS", 10_000);
+    let count = setting("PROFILE_PAGES", 50);
+    let added = setting("PROFILE_ADDED", 0) == 1;
+    let mut world = World::new().await;
+    let space = world.space;
+    for member in 3..=50 {
+        let grant = SpaceVerb::Grant(person(member), Role::Reader);
+        commit(&mut world.owner, space, 100 + member, grant).await;
+    }
+    let mut lock = world.lock.clone();
+    if added {
+        let n = world.next();
+        lock = pattern(&mut world.owner, space, ROOT, n).await;
+        let n = world.next();
+        world.root = instance(&mut world.owner, space, &lock, n, &[]).await;
+    }
+    let n = world.next();
+    let counted = pattern(&mut world.owner, space, COUNTED, n).await;
+    let mut notes = Vec::new();
+    for n in 0..20 {
+        let event = world.next();
+        let note = instance(&mut world.owner, space, &counted, event, &[]).await;
+        if n < 10 {
+            world.show(note).await;
+        }
+        notes.push(note);
+    }
+    let mut events = 0_u32;
+    let mut press = async |owner: &mut Socket, verb: &EventMessage| {
+        events += 1;
+        let mut event = verb.clone();
+        event.client_event_id = vec![77; 32];
+        event.client_event_id[..4].copy_from_slice(&events.to_le_bytes());
+        let reply = instance_bindings::invoke_when_free(owner, event).await;
+        assert_eq!(result(&reply), &Value::Unit);
+    };
+    for &note in &notes {
+        let fill = unit_event(&mut world.owner, note, "fill", 9).await;
+        for _ in 0..rows / 2000 {
+            press(&mut world.owner, &fill).await;
+        }
+    }
+    let kind = if added { "added" } else { "main" };
+    let mut pages = Vec::new();
+    for n in 0..count {
+        let person = 1 + (n % 50) as u8;
+        let mut page = Page::open(&world.server, person, world.root, &lock);
+        page.shows(&format!("{} lines, 0 marks", rows / 2000 * 100))
+            .await;
+        pages.push(page);
+    }
+    for (place, note) in [("beside", notes[15]), ("shown", notes[5])] {
+        let mark = unit_event(&mut world.owner, note, "mark", 9).await;
+        let began = std::time::Instant::now();
+        let mut presses = 0;
+        while began.elapsed().as_secs() < 10 {
+            press(&mut world.owner, &mark).await;
+            presses += 1;
+            if place == "shown" {
+                for page in &mut pages {
+                    let text = format!("{} lines, {presses} marks", rows / 2000 * 100);
+                    page.shows(&text).await;
+                }
+            }
+        }
+        let each = began.elapsed().as_secs_f64() * 1000.0 / f64::from(presses);
+        println!("RESULT {kind} page, press {place}: {rows} rows, {count} pages, {each:.1} ms");
+    }
+    world.server.stop().await;
+}
