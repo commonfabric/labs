@@ -568,6 +568,7 @@ impl<'a> Lower<'a, '_> {
             .lock
             .site_id(&path)
             .map_err(|_| f.fail("missing application site"))?;
+        let child = app.target.rsplit(['#', '/']).next().unwrap_or(&app.target);
         let mut bindings = Map::new();
         for (name, arg) in args {
             let input = InputId(
@@ -638,11 +639,18 @@ impl<'a> Lower<'a, '_> {
             // The view reads the projected value. A handler also needs the
             // original field reference, including when forwarding a binding.
             if app.handler_fields.contains(&name) && !matches!(field.ty, Ty::Instance(_)) {
-                let ArgumentValue::Expression(e) = arg else {
-                    return Err(f.fail("pass a field for child handler state"));
+                let (at, source) = match arg {
+                    ArgumentValue::Expression(e) => (e.span(), self.binding(f, e)),
+                    _ => (span, None),
                 };
-                let Some(Binding::Field(source)) = self.binding(f, e) else {
-                    return Err(f.fail("pass a field for child handler state"));
+                let Some(Binding::Field(source)) = source else {
+                    return Err(self.plan_error(
+                        &f.file,
+                        at,
+                        format!(
+                            "The state of a handler in `{child}` has `{name}`, so pass a stored field of this page. To pass another value, leave `{name}` out of the state and send it with the event, as in `onClick={{() => press(s)({{ {name}: s.{name} }})}}`.",
+                        ),
+                    ));
                 };
                 let writable = self.state[&source]
                     .writable
@@ -651,6 +659,25 @@ impl<'a> Lower<'a, '_> {
                     InputId(self.lock.exports.active[&format!("state:{}.{}", app.target, name)]);
                 self.providers.forward(state, &self.state[&source])?;
                 bindings.insert(state, Capture::Input { input: writable });
+            }
+            // The child makes a reference of this input. The page stores no row of
+            // the type, so it has nothing to refer to.
+            if let Ty::Row(key, _) = &field.ty.present()
+                && !self.row_types.contains_key(key)
+                && schema::refers_to_row(field)
+            {
+                let at = match arg {
+                    ArgumentValue::Expression(e) => e.span(),
+                    _ => span,
+                };
+                let row = self.graph.interface_name(key);
+                return Err(self.plan_error(
+                    &f.file,
+                    at,
+                    format!(
+                        "`{child}` takes a stored row as `{name}`, because its type is the interface `{row}`. To pass an object, declare the type as `type {row} = {{ … }}`.",
+                    ),
+                ));
             }
             let ty = self.scalar(&field.ty)?;
             let value = match arg {

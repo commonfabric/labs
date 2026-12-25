@@ -271,6 +271,12 @@ fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
 
+/// Whether an input of an interface type refers to a stored row. A wish and a
+/// presence value hold the record itself.
+pub(super) fn refers_to_row(f: &Field) -> bool {
+    wish(f).is_none() && !attribute_present(f)
+}
+
 // An optional writable input still binds its backing column. Only the
 // column can be absent. Its value is not another writable reference.
 fn writable_input(ty: &Ty) -> Option<&Ty> {
@@ -478,7 +484,7 @@ pub(super) fn inventory(
     // identity. References to them share a single durable type.
     let standalone = state
         .values()
-        .filter(|field| wish(field).is_none() && !attribute_present(field))
+        .filter(|field| refers_to_row(field))
         .filter_map(|field| {
             let ty = match &field.ty {
                 Ty::Optional(t) => t.as_ref(),
