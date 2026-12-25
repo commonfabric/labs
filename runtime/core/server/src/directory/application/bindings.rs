@@ -1332,6 +1332,7 @@ impl Subscription {
             let (caller, display) = policy.session(session, 0, labels).ok()?;
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
+            let calls = Default::default();
             let mut eval = Evaluator::new(
                 verified,
                 world,
@@ -1341,6 +1342,7 @@ impl Subscription {
                 &authority,
             );
             eval.prepared_search = prepared.as_ref();
+            eval.repeated_calls = Some(&calls);
             let assets_for_members;
             let members = if browser && inputs::member_input(plan).is_some() {
                 assets_for_members = windows.assets(live, installed.hash)?;

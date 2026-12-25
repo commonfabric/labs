@@ -31,6 +31,8 @@ mod withheld;
 mod world;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use machine::Projection;
+#[cfg(not(target_arch = "wasm32"))]
+pub use machine::{CallCounts, RepeatedCalls};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct DisplayReads {

@@ -579,6 +579,7 @@ impl Live {
             .ok()?;
         let bindings = Default::default();
         let authority = Default::default();
+        let calls = Default::default();
         let mut eval = Evaluator::new(
             &verified,
             &projection.world,
@@ -587,6 +588,7 @@ impl Live {
             &bindings,
             &authority,
         );
+        eval.repeated_calls = Some(&calls);
         let members = bindings::collection(
             &projection.classes,
             &selected,
