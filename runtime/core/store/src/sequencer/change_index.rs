@@ -22,7 +22,6 @@ use super::{RowId, SpacePositions, commit::load_schema};
 const ENTRIES_PER_STEP: u64 = 256;
 
 /// An inclusive window of full keys in the index's declared order.
-#[derive(Clone, Copy, Debug)]
 pub struct ChangeWindow<'a> {
     pub index: Index,
     pub partition: u32,
@@ -33,7 +32,8 @@ pub struct ChangeWindow<'a> {
     pub after: u64,
 }
 
-/// A row's departure from or write into an indexed position.
+/// A row's departure from or write into an indexed position. A row that moves
+/// inside a window gives both from the index, and only the write from the log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IndexedChange {
     pub id: RowId,
@@ -53,6 +53,8 @@ pub fn read_changes(
 
 /// Seeks a parked window. An empty lower or upper bound denotes the open
 /// end of this lineage's index, including arrivals beyond a short page.
+/// Without bounds, a few missed batches are read from the batch log instead
+/// (VIEW-58).
 pub fn read_change_range(
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
@@ -65,7 +67,8 @@ type Resume = (Vec<u8>, u64, RowId);
 
 impl Snapshot<'_> {
     /// Continue after the last physical key, even when long-value
-    /// disambiguation excluded every entry in this page.
+    /// disambiguation excluded every entry in this page. A page from the batch
+    /// log holds every change, and none follows.
     pub fn change_page(
         &self,
         relation: RelationKey,
@@ -135,7 +138,8 @@ fn read_range(
         && window.lower.is_empty()
         && window.upper.is_empty()
         && resume.is_none()
-        && let Some(changes) = read_log(snapshot, relation, &window)?
+        && let Some(changes) =
+            read_log(snapshot, relation, &window, lower.seek(), &upper_exclusive)?
     {
         return Ok(changes);
     }
@@ -203,6 +207,8 @@ fn read_log(
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
     window: &ChangeWindow<'_>,
+    lower: &[u8],
+    upper: &[u8],
 ) -> Result<Option<Vec<IndexedChange>>> {
     let db = snapshot.db();
     let head = match window.partition {
@@ -220,16 +226,19 @@ fn read_log(
     if positions == 0 {
         return Ok(Some(Vec::new()));
     }
-    let more_work = |steps: u64| {
+    let worth = |steps: u64| {
         db.query(
             "SELECT 1 FROM change_index
              WHERE relation = ? AND idx = ? AND part = ? AND vis = ?
+               AND key > ? AND key < ?
              LIMIT 1 OFFSET ?",
             params![
                 relation.relation.0,
                 encode_index(window.index) as i64,
                 window.partition,
                 window.visibility,
+                lower,
+                upper,
                 sql_position(steps.saturating_mul(ENTRIES_PER_STEP))?,
             ],
             |_| Ok(()),
@@ -237,15 +246,12 @@ fn read_log(
         .map(|found| !found.is_empty())
     };
     // Every position is a batch of its own, so a short range ends here.
-    if positions > recent::BATCHES || !more_work(positions)? {
+    if positions > recent::BATCHES || !worth(positions)? {
         return Ok(None);
     }
-    match recent::missed_batches(snapshot, window)? {
-        Some(missed) if missed.steps <= positions || more_work(missed.steps)? => {
-            recent::recent_changes(snapshot, relation, window, missed).map(Some)
-        }
-        _ => Ok(None),
-    }
+    recent::missed_batches(snapshot, window, positions, worth)?
+        .map(|batches| recent::recent_changes(snapshot, relation, window, batches))
+        .transpose()
 }
 
 impl Snapshot<'_> {

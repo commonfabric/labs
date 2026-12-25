@@ -19,15 +19,10 @@ use super::{
 
 /// The most batches that a reader takes from the log.
 pub(crate) const BATCHES: u64 = 64;
-/// Decoding this many bytes of a batch, with a look at each row that they
-/// name, costs about as much as reading the header of one.
-const BYTES_PER_STEP: u64 = 4096;
 
-/// The batches after a position, and what reading them costs.
-pub(crate) struct Missed {
-    batches: RangeInclusive<u64>,
-    pub(crate) steps: u64,
-}
+/// Reading the header of a batch costs about as much as this many bytes of its
+/// record. They name about ten new rows, and the reader looks up each of them.
+const BYTES_PER_STEP: u64 = 1024;
 
 fn position(header: &Header, partition: u32) -> Option<u64> {
     match partition {
@@ -37,11 +32,14 @@ fn position(header: &Header, partition: u32) -> Option<u64> {
 }
 
 /// Finds the batches after `window.after` by their headers. Returns `None` if
-/// they are too many, or if the log no longer holds them all.
+/// they are too many, if the log no longer holds them all, or if reading them
+/// takes more steps than `allowed` and `worth` denies a larger number.
 pub(crate) fn missed_batches(
     snapshot: &Snapshot<'_>,
     window: &ChangeWindow<'_>,
-) -> Result<Option<Missed>> {
+    mut allowed: u64,
+    worth: impl Fn(u64) -> Result<bool>,
+) -> Result<Option<RangeInclusive<u64>>> {
     let db = snapshot.db();
     let (floor, head) = (meta(db, "history_floor")?, head_batch(db)?);
     let (mut first, mut steps) = (head + 1, 0);
@@ -49,18 +47,22 @@ pub(crate) fn missed_batches(
         let (header, bytes) = read_sized_header(db, first - 1)?;
         // Batches of other partitions leave the position as it is.
         if position(&header, window.partition).is_some_and(|at| at <= window.after) {
-            let batches = first..=head;
-            return Ok(Some(Missed { batches, steps }));
+            return Ok(Some(first..=head));
         }
         if head + 1 - first == BATCHES {
             return Ok(None);
         }
         first -= 1;
         steps += 1 + bytes / BYTES_PER_STEP;
+        if steps > allowed {
+            // Grows quickly, because each question costs what it asks for.
+            allowed = steps * 4;
+            if !worth(allowed)? {
+                return Ok(None);
+            }
+        }
     }
-    // Nothing comes before the first batch of a space.
-    let batches = first..=head;
-    Ok((floor <= 1).then_some(Missed { batches, steps }))
+    Ok(None)
 }
 
 /// Returns the changes of these batches in a window without key bounds. A row
@@ -69,7 +71,7 @@ pub(crate) fn recent_changes(
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
     window: &ChangeWindow<'_>,
-    missed: Missed,
+    batches: RangeInclusive<u64>,
 ) -> Result<Vec<IndexedChange>> {
     let db = snapshot.db();
     let current = format!(
@@ -81,12 +83,12 @@ pub(crate) fn recent_changes(
     // Whether each row is in the window after the batch that the scan is at.
     let mut inside = BTreeMap::new();
     let mut changes = Vec::new();
-    let mut expected = *missed.batches.end();
+    let mut expected = *batches.end();
     db.scan(
         "SELECT batch, record FROM batch_log WHERE batch BETWEEN ? AND ? ORDER BY batch DESC",
         params![
-            sql_position(*missed.batches.start())?,
-            sql_position(*missed.batches.end())?,
+            sql_position(*batches.start())?,
+            sql_position(*batches.end())?,
         ],
         |stored| {
             let batch = stored.get::<_, u64>(0)?;
@@ -130,7 +132,7 @@ pub(crate) fn recent_changes(
             Ok(true)
         },
     )?;
-    if expected + 1 != *missed.batches.start() {
+    if expected + 1 != *batches.start() {
         return Err(Error::Format("Batch log has a gap in retained history"));
     }
     Ok(changes)

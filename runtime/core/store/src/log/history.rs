@@ -1,6 +1,9 @@
 //! Captures durable prior values and applies them in reverse batch order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::BufReader,
+};
 
 use crate::{
     binding::{
@@ -311,7 +314,9 @@ pub(super) fn read_sized_header(db: &Database, batch: u64) -> Result<(Header, u6
             sql_position(batch)?,
             true,
         )?;
-        let header = super::codec::decode_header(&mut record)?;
+        // A header has an entry for every partition. Without the buffer, each
+        // number of it would be a read of its own.
+        let header = super::codec::decode_header(&mut BufReader::new(&mut record))?;
         let size = record.len() as u64;
         record.close()?;
         Ok((header, size))

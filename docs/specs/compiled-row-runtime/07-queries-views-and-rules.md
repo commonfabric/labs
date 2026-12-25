@@ -622,9 +622,10 @@ the positions it was computed at, and writes do not touch it.
   those older than its position. A range without key bounds grows with every
   change that the store retains. Where it holds many more entries than the
   view missed batches, the engine reads those batches from the batch log
-  instead, at most 64 of them. It tests each row of the relation that they
-  name, as it was before and after the batch, against the range's partition
-  and label class. The rows found are the same. For large keys
+  instead, at most 64 of them. A large batch counts as several. It tests each
+  row of the relation that they name, as it was before and after the batch,
+  against the range's partition and label class. The rows found are the
+  same. For large keys
   (STORE-76), a seek includes the shared prefix at each range boundary and
   compares the full values from `blobs` within that prefix. Changes outside
   the seek in the same relation are skipped.
@@ -1015,11 +1016,12 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   value. 10,000 rows with other key values are written to the same
   relation, and 50 rows with its key. Reading the view reads a number of
   rows proportional to 50. With no relevant change it reads none.
-  In a range of 40,000 rows without key bounds, random gaps of up to 12
+  In a range of 20,000 rows without key bounds, random gaps of up to 12
   batches give the rows that the change index holds, also where a row
   enters, leaves, moves, or changes its class or partition. The work is less
-  than a quarter of a read of the range. The same holds for 64 batches, for
-  one batch of 1,000 rows, and after a trim of the log.
+  than half of a read of the range. The rows are also the same for 64
+  batches, and where the view reads the index: for 65 batches, for one batch
+  of 2,000 rows, and after a trim of the log.
 - **T-VIEW-8. A new viewer.** A second viewer of a served class subscribes,
   as another principal on another session. No relation is scanned and no
   state is built. A commit that changes the view then evaluates it once

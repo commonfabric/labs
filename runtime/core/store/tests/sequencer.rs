@@ -2699,16 +2699,22 @@ fn a_short_gap_gives_the_changes_of_the_index_without_reading_its_range() {
         for (partition, first) in PARTITIONS {
             for number in first + start..first + start + 1_000 {
                 present.insert(number);
-                overlay.upserts.push(written(number, partition, number, 8));
+                let class = 8 + (number % 2) as u32;
+                overlay
+                    .upserts
+                    .push(written(number, partition, number, class));
             }
         }
         submit(overlay);
     }
-    // One missed batch with many rows.
+    // A range has 20,000 entries. The last batch names 2,000 rows, so the index
+    // is less work for it.
     let mut reader = submit(accepted());
     let [space, person] = positions(&mut reader);
-    compare(&mut reader, 0, 8, space - 1);
-    compare(&mut reader, 7, 8, person - 1);
+    for (partition, after) in [(0, space - 1), (7, person - 1)] {
+        let (log, index) = compare(&mut reader, partition, 8, after);
+        assert!(log >= index, "a large batch: {log} of {index} steps");
+    }
 
     for round in 0..60 {
         let before = positions(&mut reader);
@@ -2737,12 +2743,13 @@ fn a_short_gap_gives_the_changes_of_the_index_without_reading_its_range() {
         }
         let missed = positions(&mut reader);
         for (at, (partition, _)) in PARTITIONS.into_iter().enumerate() {
-            let (log, index) = compare(&mut reader, partition, 8, before[at]);
-            compare(&mut reader, partition, 9, before[at]);
-            if missed[at] != before[at] {
-                assert!(log * 4 < index, "round {round}: {log} of {index} steps");
-            } else {
-                assert!(log * 1_000 < index, "round {round}: {log} of {index} steps");
+            for class in [8, 9] {
+                let (log, index) = compare(&mut reader, partition, class, before[at]);
+                if missed[at] != before[at] {
+                    assert!(log * 2 < index, "round {round}: {log} of {index} steps");
+                } else {
+                    assert!(log * 1_000 < index, "round {round}: {log} of {index} steps");
+                }
             }
         }
     }
@@ -2758,7 +2765,7 @@ fn a_short_gap_gives_the_changes_of_the_index_without_reading_its_range() {
         reader = of_person(key);
     }
     let (log, index) = compare(&mut reader, 7, 8, person);
-    assert!(log * 4 < index, "64 batches: {log} of {index} steps");
+    assert!(log * 2 < index, "64 batches: {log} of {index} steps");
     let (log, index) = compare(&mut reader, 7, 8, person - 1);
     assert!(log >= index, "65 batches: {log} of {index} steps");
     // 64 batches of the person came after the last one of the space.
@@ -2773,7 +2780,7 @@ fn a_short_gap_gives_the_changes_of_the_index_without_reading_its_range() {
     let mut reader = store.reader().unwrap();
     let [_, person] = positions(&mut reader);
     let (log, index) = compare(&mut reader, 7, 8, person - 1);
-    assert!(log * 4 < index, "one batch: {log} of {index} steps");
+    assert!(log * 2 < index, "one batch: {log} of {index} steps");
     let (log, index) = compare(&mut reader, 7, 8, person - 2);
     assert!(log >= index, "trimmed: {log} of {index} steps");
 }
