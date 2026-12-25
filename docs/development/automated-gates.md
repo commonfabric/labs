@@ -38,16 +38,18 @@ compilers refuses, and an earlier plan that the verifier now refuses. `code`
 stands for a difference that the comparison did not look into. The task fails
 where it cannot compare. It also fails where a plan differs, the changed
 compiler refuses a pattern or the lock of its earlier plan, or its verifier
-refuses an earlier plan, and the change adds no line to the list in
-`runtime/core/compiler/src/version.rs`. It fails as well where a line that the
-base has is missing, changed or moved.
+refuses an earlier plan, and the change adds no file to
+`runtime/core/compiler/plan-changes/`. The `README.md` in that folder says what
+to write. The task fails as well where a file that the base has is missing or
+changed, and where the closed list of `src/version.rs` beside it is not the one
+of the base.
 
-The new line has to name these effects at its end where an unchanged pattern
-shows them: `confidentiality relaxed`, `integrity relaxed`, `writers`,
+The line in the new file has to name these effects at its end where an unchanged
+pattern shows them: `confidentiality relaxed`, `integrity relaxed`, `writers`,
 `identifier retired`, `refused`, and `only on one side`. The last one stands for
 a plan that only one of the compilers makes, so its labels and writers were
 compared with nothing. An example is
-`"A list keeps its order. [refused, writers]"`. Naming an effect is enough. It
+`A list keeps its order. [refused, writers]`. Naming an effect is enough. It
 records that the effect is intended, and nobody has to approve it. The task
 prints the patterns and the line to use. Where a label of stored data becomes
 looser, it also advises to wait with the merge, because a handler can be refused
