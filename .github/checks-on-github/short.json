@@ -5,7 +5,7 @@
         ],
         "commit": "ef90d14ed2a6d958c5aa162fdad46d04fbdd3970",
         "kinds": [
-            "browser"
+            "rust 2/2"
         ],
         "previous": [
             "430e8f536f"
