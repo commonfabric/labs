@@ -1074,7 +1074,7 @@ impl Execution<'_> {
                 })
             })
             .transpose()
-            .ok()?;
+            .ok().or_else(|| { eprintln!("NONE mod.rs:1077"); None })?;
         // Only the independent load oracle and historical replay read a full
         // relation from the snapshot. Live reads share the sequenced root. With
         // an `owner`, only that instance's rows are decoded.
@@ -1233,14 +1233,14 @@ impl Execution<'_> {
                         &relations,
                     )
                 })
-                .ok()?;
+                .ok().or_else(|| { eprintln!("NONE mod.rs:1236"); None })?;
             for (key, rows) in &mut base {
                 rows.retain(|_, row| owns(key.relation, row.owner));
             }
             let core = self.core?;
             let branch =
                 commonfabric_core_store::history::Branch::open(core.store(), actor, view.branch_id)
-                    .ok()?;
+                    .ok().or_else(|| { eprintln!("NONE mod.rs:1243"); None })?;
             if installed.ui.is_some() {
                 context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
                     collect(k, r.into())
@@ -1271,15 +1271,15 @@ impl Execution<'_> {
                 keys.retain(|(key, _)| !context::contextual(plan, key.relation));
             }
             let clearance = crate::describe::clearance_at(actor, &store, time);
-            let mut reader = branch.reader(core.store(), actor, &clearance).ok()?;
+            let mut reader = branch.reader(core.store(), actor, &clearance).ok().or_else(|| { eprintln!("NONE mod.rs:1274"); None })?;
             for (key, id) in keys {
-                if let Some(row) = reader.get(key, &id).ok()? {
+                if let Some(row) = reader.get(key, &id).ok().or_else(|| { eprintln!("NONE mod.rs:1276"); None })? {
                     collect(key, row.clone().into());
                 }
             }
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
-                .ok()?;
+                .ok().or_else(|| { eprintln!("NONE mod.rs:1282"); None })?;
             if configured && inputs::member_input(plan).is_some() {
                 member_branch = Some(branch);
             }
@@ -1307,7 +1307,7 @@ impl Execution<'_> {
                             snapshot.has_indexes(key, &plan.relations[&relation])
                         }))
                     })
-                    .ok()?;
+                    .ok().or_else(|| { eprintln!("NONE mod.rs:1310"); None })?;
                 // A lineage-wide index cannot page past a sibling's rows.
                 if !other_owners.is_empty() {
                     return None;
@@ -1317,7 +1317,7 @@ impl Execution<'_> {
                     installed.lock.as_deref(),
                     named,
                     ui.and_then(|u| u.inputs.as_deref()),
-                )?;
+                ).or_else(|| { eprintln!("NONE mod.rs:1320"); None })?;
                 // A grant for another space can acquire a Home fallback
                 // after loading. Keep the row labels for that clearance check.
                 if (!load.seeks.is_empty() || load.search.is_some())
@@ -1512,7 +1512,7 @@ impl Execution<'_> {
                     }
                     Ok(bindings)
                 })
-                .ok()?;
+                .ok().or_else(|| { eprintln!("NONE mod.rs:1515"); None })?;
             (
                 bindings,
                 Positions {
@@ -1569,7 +1569,7 @@ impl Execution<'_> {
                 let class = store
                     .dictionary()
                     .resolve(store.label(row.row.labels.existence)?)
-                    .ok()?;
+                    .ok().or_else(|| { eprintln!("NONE mod.rs:1572"); None })?;
                 if !plan.relations[&row.relation].allow_skip
                     || clearance.allows(class)
                     || delegated.is_some_and(|p| {
@@ -1636,7 +1636,7 @@ impl Execution<'_> {
                 let id = Id::from_bytes(instance);
                 reader
                     .read(|s| inputs::Present::stored(s, plan, lock, id, &bindings, &lenders))
-                    .ok()?
+                    .ok().or_else(|| { eprintln!("NONE mod.rs:1639"); None })?
             };
             inputs::roles_with_references(plan, &bindings, &present, &references, Some(&store))
         } else {
@@ -1650,14 +1650,14 @@ impl Execution<'_> {
             for definition in plan.policies.values() {
                 // The step that binds the policies refuses one without readers.
                 if let Ok(shape) = crate::exec_core::audience(definition, &principal, &roles) {
-                    store.stage_class(&shape.try_into().ok()?).ok()?;
+                    store.stage_class(&shape.try_into().ok().or_else(|| { eprintln!("NONE mod.rs:1653"); None })?).ok().or_else(|| { eprintln!("NONE mod.rs:1653"); None })?;
                 }
             }
         }
         if uses_roles {
-            inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
+            inputs::bind_roster(plan, &roles, &mut policy, &store, actor).or_else(|| { eprintln!("NONE mod.rs:1658"); None })?;
         } else if let Some(ui) = ui {
-            ui.bind(plan, &mut policy, &store, actor)?;
+            ui.bind(plan, &mut policy, &store, actor).or_else(|| { eprintln!("NONE mod.rs:1660"); None })?;
         } else if inputs::uses_principal(plan)
             || plan.policies.values().any(|p| {
                 p.authorized_writers.is_some()
@@ -1671,7 +1671,7 @@ impl Execution<'_> {
                 edits: Default::default(),
                 returned: Default::default(),
             }
-            .bind(plan, &mut policy, &store, actor)?;
+            .bind(plan, &mut policy, &store, actor).or_else(|| { eprintln!("NONE mod.rs:1674"); None })?;
         }
         if !configured || (!bindings.is_empty() && policy.inputs.is_empty()) {
             bind_resolved_inputs(
@@ -1682,7 +1682,7 @@ impl Execution<'_> {
                 &references,
                 &mut rows,
                 &labels.public(),
-            )?;
+            ).or_else(|| { eprintln!("NONE mod.rs:1685"); None })?;
         }
         if configured {
             let held = |key: RelationKey, id: &[u8; 32]| {
@@ -1712,7 +1712,7 @@ impl Execution<'_> {
                 &store,
                 held,
             )
-            .ok()?;
+            .ok().or_else(|| { eprintln!("NONE mod.rs:1715"); None })?;
             rows.extend(missing);
         }
         let external_fields = references
@@ -1742,7 +1742,7 @@ impl Execution<'_> {
                     .read(|s| {
                         viewer.projection_admitted(s, key, &instance, &plan.relations[&relation])
                     })
-                    .ok()?
+                    .ok().or_else(|| { eprintln!("NONE mod.rs:1745"); None })?
                 {
                     return None;
                 }

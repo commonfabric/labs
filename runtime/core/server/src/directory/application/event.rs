@@ -1885,7 +1885,7 @@ impl Live {
             .ok_or(ReasonClass::Invalid)?;
         let mut edges = Default::default();
         let mut external = BTreeMap::new();
-        let ty = p.plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?;
+        let ty = p.plan.handlers.get(&handler).ok_or_else(|| { eprintln!("NONE event.rs:1888"); ReasonClass::NotFound })?;
         super::inputs::instance_arguments(
             &p.plan,
             ty.argument_row_type,
@@ -1944,7 +1944,7 @@ impl Live {
     ) -> Result<([u8; 32], InstancePlan, HandlerId, Role), ReasonClass> {
         let nothing = ReasonClass::NotFound;
         let instance = m.instance.as_slice().try_into().map_err(|_| nothing)?;
-        let installed = self.instance_plan(peer, instance, branch).ok_or(nothing)?;
+        let installed = self.instance_plan(peer, instance, branch).ok_or_else(|| { eprintln!("NONE event.rs:1947"); nothing })?;
         let bound = HandlerId(m.handler);
         if peer.engine
             && !peer.verified.calls_export(m)
@@ -2385,7 +2385,7 @@ fn verb_access(
                 .get(id)
                 .is_some_and(|def| def.exported_verb == Some(verb))
         })
-        .ok_or(ReasonClass::NotFound)?;
+        .ok_or_else(|| { eprintln!("NONE event.rs:2388"); ReasonClass::NotFound })?;
     if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
         // Only a session that can read learns which verbs there are (DATA-61).
         let members = SpaceRoles::new(members);
@@ -2513,7 +2513,7 @@ impl Execution<'_> {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
                     .session_handler(handler)
-                    .ok_or(ReasonClass::NotFound)?;
+                    .ok_or_else(|| { eprintln!("NONE event.rs:2516"); ReasonClass::NotFound })?;
                 if m.plan.is_some_and(|hash| hash != installed.hash.0) {
                     return declined(Disposition::PlanChanged);
                 }
@@ -2521,17 +2521,17 @@ impl Execution<'_> {
             }
             Input::Issue(peer, _, _, _, _) => (
                 peer,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("NONE event.rs:2524"); ReasonClass::NotFound })?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Response(_) | Input::Member(..) | Input::Demand(..) | Input::Notice(..) => (
                 None,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("NONE event.rs:2529"); ReasonClass::NotFound })?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
                 call.session.or(unlimited.as_deref()),
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
+                plan.handlers.get(&handler).ok_or_else(|| { eprintln!("NONE event.rs:2534"); ReasonClass::NotFound })?,
                 verb_role(plan, handler),
             ),
         };
@@ -2598,7 +2598,7 @@ impl Execution<'_> {
                 self.project_with(actor, peer, instance, installed, false, labels, named)
             }
         }
-        .ok_or(ReasonClass::NotFound)?;
+        .ok_or_else(|| { eprintln!("NONE event.rs:2601"); ReasonClass::NotFound })?;
         if let Some(rows) = prefix {
             if !projection.seeks.is_empty()
                 || !projection.borrowed.is_empty()
@@ -2936,7 +2936,7 @@ impl Execution<'_> {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
-                    .ok_or(ReasonClass::NotFound)?;
+                    .ok_or_else(|| { eprintln!("NONE event.rs:2939"); ReasonClass::NotFound })?;
                 let mut host = crate::exec_core::composition::Frame::directory(
                     installed.hash,
                     commonfabric_core_ir::identity::Id::from_bytes(instance),
@@ -3186,7 +3186,7 @@ impl Execution<'_> {
                 })
                 || !client::tab_lists::may_name(&evaluator, &values.lists, &mut labels)
             {
-                return Err(ReasonClass::NotFound);
+                { eprintln!("NONE event.rs:3189"); } return Err(ReasonClass::NotFound);
             }
             evaluator.session_inputs = Some(&values.fields);
             evaluator.allocations = Some(&allocations);
@@ -3264,7 +3264,7 @@ impl Execution<'_> {
                     .rows
                     .into_iter()
                     .find(|row| row.id == key)
-                    .ok_or(ReasonClass::NotFound)?
+                    .ok_or_else(|| { eprintln!("NONE event.rs:3267"); ReasonClass::NotFound })?
                     .record
             }
             Input::Demand(reader, activation) => {
@@ -3585,7 +3585,7 @@ impl Execution<'_> {
                 refused.0.commit_decision.record_observation(observation);
                 return Ok(refused);
             }
-            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
+            let (id, owner) = passed.owner.ok_or_else(|| { eprintln!("NONE event.rs:3588"); ReasonClass::NotFound })?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3630,7 +3630,7 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::Policy)?;
             let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
-                .ok_or(ReasonClass::NotFound)?;
+                .ok_or_else(|| { eprintln!("NONE event.rs:3633"); ReasonClass::NotFound })?;
             let (_, role) = live.verb_access(peer, verb.0, &forwarded.plan)?;
             if peer.access(live).is_none_or(|r| r < role)
                 || !live.core.admits_verb(actor, Some(role))
@@ -4135,7 +4135,7 @@ impl Execution<'_> {
                 (r.owner != owner && !(configured && def.scope == Scope::PerSpace))
                     || r.partition != partition
             }) {
-                return Err(ReasonClass::NotFound);
+                { eprintln!("NONE event.rs:4138"); } return Err(ReasonClass::NotFound);
             }
             let Some(row) = world.rows.get(&k) else {
                 if previous.is_some() {
@@ -5728,11 +5728,11 @@ impl super::Worker {
                 .get(&handler)
                 .is_some_and(|h| h.bound)
             {
-                return Err(ReasonClass::NotFound.into());
+                { eprintln!("NONE event.rs:5731"); } return Err(ReasonClass::NotFound.into());
             }
             installed.ui = Some(
                 Ui::load(store, &installed.plan, installed.hash, instance)
-                    .ok_or(ReasonClass::NotFound)?,
+                    .ok_or_else(|| { eprintln!("NONE event.rs:5735"); ReasonClass::NotFound })?,
             );
             (handler, Role::Owner)
         } else {
