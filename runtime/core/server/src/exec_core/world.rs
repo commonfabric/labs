@@ -152,7 +152,9 @@ pub(super) struct Projection {
     pub(super) inspected: BTreeMap<RelationId, usize>,
     references: BTreeMap<[u8; 32], RelationId>,
     /// The decoded rows of a load whose references `settle` still checks.
-    unsettled: Vec<RowKey>,
+    unsettled: client::Unsettled,
+    /// The label classes of the existence of all rows decoded so far.
+    existence: BTreeSet<u32>,
     /// Whether a decoded row refers to another one.
     refers: bool,
     // A session edit can retain its whole class set even when other
@@ -1394,6 +1396,7 @@ impl Projection {
         incremental: bool,
     ) -> HostResult<()> {
         for row in &changed {
+            self.existence.insert(row.row.labels.existence);
             if incremental && plan.relations[&row.relation].scope != Scope::PerSpace {
                 self.local_classes
                     .insert(row.row.id, row_classes(&row.row).collect());
@@ -1439,8 +1442,9 @@ impl Projection {
                 &self.dictionary.public(),
                 targets,
             ))?;
-            self.refers |= !unsettled.is_empty();
-            self.unsettled.extend(unsettled);
+            self.refers |= !unsettled.unheld.is_empty() || !unsettled.held.is_empty();
+            self.unsettled.unheld.extend(unsettled.unheld);
+            self.unsettled.held.extend(unsettled.held);
         }
         Ok(())
     }
@@ -1454,7 +1458,8 @@ impl Projection {
         policy: &BrowserPolicy,
         reader: PrincipalId,
     ) -> HostResult<()> {
-        if self.unsettled.is_empty() {
+        let mut unsettled = std::mem::take(&mut self.unsettled);
+        if unsettled.unheld.is_empty() && unsettled.held.is_empty() {
             return Ok(());
         }
         let reader = BrowserSession {
@@ -1462,6 +1467,16 @@ impl Projection {
             id: vec![],
         };
         let (reader, _) = checked(policy.session(&reader, 0, &self.dictionary))?;
+        // A reader who may know of every row finds each target that exists.
+        let mut classes = self.existence.iter().filter(|&&class| class != 0);
+        let finds_all = classes.all(|class| {
+            self.classes.get(class).is_some_and(|label| {
+                self.dictionary.can_access_id(reader.clearance(), label) == Ok(true)
+            })
+        });
+        if finds_all {
+            unsettled.held.clear();
+        }
         let targets = client::Targets {
             held: &self.references,
             missing: client::MissingTarget::Gone {
@@ -1473,7 +1488,7 @@ impl Projection {
             &mut self.world,
             policy,
             plan,
-            std::mem::take(&mut self.unsettled),
+            unsettled.unheld.into_iter().chain(unsettled.held),
             &mut self.dictionary,
             targets,
         ))?;
