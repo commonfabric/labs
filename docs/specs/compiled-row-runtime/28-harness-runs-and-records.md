@@ -150,7 +150,10 @@ agent's work
   event's _label_ is the label of the prompt part or of the model view it holds,
   and an event that holds neither has none of its own and is tested by the
   conversation's label. A caller that follows may state a ceiling of its own,
-  and an event whose label is above it is sent with its content withheld. An
+  and an event whose label is above it is sent with its content withheld. The
+  outcome of a tool call is also withheld where the conversation's label is
+  above the ceiling, because the event names the tool and the input that the
+  model chose from the conversation. An
   event of a decision says what was decided and not what it was decided on
   (AGENT-34). A terminal report as a caller is sent it names each resource of
   TOOL-6 by its kind, how long it is kept, and how it is removed, and not how it
@@ -267,10 +270,14 @@ and this section is built on its proposal.
      turn with it. The same holds for one request where a second harness claims
      it after the lease of the first one has ended: the turn of the second one
      holds the command too, and a part of its prompt says that an earlier run
-     may have acted. A part whose label names another person
-     or an outside source, or holds another person's evidence, is quoted
-     material, and every other part is context. The schema of the result is
-     the pattern's text. It is a part of the prompt with the request's
+     may have acted. A part whose label names another person or an outside
+     source, or holds another person's evidence, is quoted material, and every
+     other part is context. The labels that a request states for its parts count
+     only in the server's own request pattern, where the connector wrote them
+     (EFFECT-62). In a queue of another pattern, every part of such a request,
+     its schema and the names of its inputs are quoted material with the label
+     that the engine gives the field, and none is a command. The schema of the
+     result is the pattern's text. It is a part of the prompt with the request's
      response label, and none of its words are in a message with the
      instructions' authority (AGENT-15).
   3. It renews the claim's lease while the run is in flight. Each renewal
@@ -452,10 +459,13 @@ and this section is built on its proposal.
   shown. A credential shorter than 16 bytes is a placeholder and is not looked
   for in a response. `config init` writes the first configuration and the first
   profile of a home that has neither. The gateway's address and the model's name
-  are its arguments (AGENT-6). The profile's ceiling is public, its limits are
+  are its arguments (AGENT-6). The profile's ceiling and the gateway's
+  label name the person of the Fabric entry, or are public without one. The
+  profile's limits are
   stated, and it has no mount, no network and no provider other than a Fabric
   entry the caller names. The command writes no secret, changes no file that
-  exists, and prints the commands that lead to a first run.
+  exists, and prints the commands that lead to a first run. `config person`
+  names that person in both labels of files that exist.
 
 ### The console
 
