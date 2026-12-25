@@ -31,9 +31,15 @@ export interface Verdict {
 /**
  * The kinds of log lines that say nothing about the checked server. A rule is
  * tried for each person who could run it, and the server logs each person it
- * passes over. The check waits for the call that the rule makes.
+ * passes over. The check waits for the call that the rule makes. The check
+ * configures its web service in two fields, and a server names the one that it
+ * does not read.
  */
-const EXPECTED_LINES = [/^Rule did not run for /];
+const EXPECTED_LINES = [
+  /^Rule did not run for /,
+  /^The field "sinks" of the configuration has no effect\./,
+  /^This release does not read the field "services" of the configuration\./,
+];
 
 /** Replaces what differs between two runs in a line of a log. */
 export function normalized(line: string): string {
