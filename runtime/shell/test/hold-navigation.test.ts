@@ -24,6 +24,9 @@ class FakePage extends EventTarget {
   /** Whether the editors leave the text to the next page. */
   handsOver = false;
 
+  /** Whether the server has yet to get the text, so that an editor asks. */
+  editorAsks = true;
+
   /** Whether another part of the page asks the person to stay. */
   eventsWait = false;
 
@@ -67,7 +70,8 @@ class FakePage extends EventTarget {
     if (!this.navigation.dispatchEvent(event)) return;
     // The page registers its questions after the shell has started.
     const ask = (event: Event) => {
-      if (this.eventsWait || !this.handsOver) event.preventDefault();
+      const editor = this.editorAsks && !this.handsOver;
+      if (this.eventsWait || editor) event.preventDefault();
     };
     this.addEventListener("beforeunload", ask);
     const asked = this.close();
@@ -146,6 +150,18 @@ describe("holdNavigation", () => {
     page.room = false;
     page.go(origin + "/members");
     expect(page.left.map((l) => l.asked)).toEqual([false, true, true]);
+    page.stop();
+  });
+
+  it("asks for a text on its way that the tab has no room for", () => {
+    const page = new FakePage();
+    page.waits = false;
+    page.editorAsks = false;
+    page.go(origin + "/members");
+    page.room = false;
+    page.go(origin + "/members");
+    expect(page.left.map((l) => l.asked)).toEqual([false, true]);
+    expect(page.close()).toBe(true);
     page.stop();
   });
 

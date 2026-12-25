@@ -55,8 +55,9 @@ export function showUnsaved(notice: HTMLElement) {
   dialog.showModal();
 }
 
-/** Whether a dialog of `showUnsaved` is open. */
-export const unsavedShown = () => !!document.querySelector("[data-unsaved]");
+/** Whether a dialog of `showUnsaved` is open. A view draws inside the body. */
+export const unsavedShown = () =>
+  !!document.querySelector("html > dialog[data-unsaved][open]");
 
 /** Shell services constructed only for ordinary, authenticated navigation. */
 export interface Runtime {

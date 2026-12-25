@@ -51,15 +51,17 @@ export function unsavedTexts(
   const owner = [identity, principal].join(".");
 
   function read(): Entries {
-    let entries: Entries;
+    let entries: Entries | undefined;
     try {
       entries = JSON.parse(storage!.getItem(item) ?? "{}");
     } catch {
-      return {};
+      // Something else has written the item, and it holds no text.
     }
     const oldest = now() - keptMs;
     return Object.fromEntries(
-      Object.entries(entries).filter(([, e]) => e.text.typedAtMs > oldest),
+      Object.entries(entries ?? {}).filter(([, entry]) =>
+        entry?.text?.typedAtMs > oldest
+      ),
     );
   }
 

@@ -95,14 +95,16 @@ export function holdNavigation(text: TypedText, page: Page = globalThis) {
   }
 
   /**
-   * Asks the person to stay if the text would end with the tab, also when no
-   * editor is there to ask. For a kept text neither this nor an editor asks.
-   * The rest of the page can still ask, because it has its own reasons.
+   * Asks the person to stay if a text would end with the page: one that only
+   * the tab has, or one for which the tab has no room. An editor alone would not
+   * ask for each of them. For a kept text neither this nor an editor asks. The
+   * rest of the page can still ask, because it has its own reasons.
    */
   function unload(event: Event) {
     if (!kept) {
-      if (text.unsent()) event.preventDefault();
-      text.keep(false);
+      // Asked first, because the tab then also has the texts of this page.
+      const unsent = text.unsent();
+      if (!text.keep(false) || unsent) event.preventDefault();
     }
     kept = false;
   }

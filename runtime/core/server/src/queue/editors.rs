@@ -83,7 +83,9 @@ struct Subscription<S> {
     /// The event of an edit whose outcome the client did not learn.
     resume: Option<Vec<u8>>,
     /// The event of `resume` after the first read has not found it. Another
-    /// session of the person can still commit it.
+    /// session of the person can still commit it. That writes the row of the
+    /// text, so the stream is read again then. After a refusal the client asks
+    /// for the text anew.
     awaited: Option<Vec<u8>>,
     acks: BTreeMap<u64, Vec<u8>>,
     joined: bool,

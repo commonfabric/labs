@@ -108,6 +108,18 @@ describe("unsavedTexts", () => {
     expect(storage.items.size).toBe(0);
   });
 
+  it("starts without texts when something else wrote the item", () => {
+    for (const written of ["null", "5", "[null]", '{"one":{}}', "{"]) {
+      const storage = tab();
+      storage.setItem("cf.row.unsaved.1", written);
+      const texts = textsOf("ada", storage);
+      expect(texts.waiting).toBe(false);
+      expect(texts.keep("one", text("garden"))).toBe(true);
+      texts.keep("one");
+      expect(storage.items.size).toBe(0);
+    }
+  });
+
   it("says when the tab has no room, and keeps what it has", () => {
     const storage = tab();
     const texts = textsOf("ada", storage);
