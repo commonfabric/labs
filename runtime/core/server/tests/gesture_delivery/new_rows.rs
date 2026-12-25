@@ -168,7 +168,10 @@ async fn a_choice_names_no_other_row_after_a_lost_connection() {
             app.settle(added).await;
             app.fire(1, click("Strike")).await;
             let shown = texts(app.view(1), "p");
-            if shown.iter().any(|line| line == "other:struck") {
+            // Without a difference between the two runs the press must count.
+            let mine = shown.iter().any(|line| line == "mine:struck");
+            let other = shown.iter().any(|line| line == "other:struck");
+            if other || list == List::Kept && !mine {
                 wrong.push(format!("{list:?} {add}: {shown:?}"));
             }
             app.shutdown().await;
