@@ -55,8 +55,7 @@
   {
     "pulls": [
       11186,
-      11223,
-      11222
+      11223
     ],
     "kinds": [
       "previous deployment",
