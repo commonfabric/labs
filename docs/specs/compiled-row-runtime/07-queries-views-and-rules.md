@@ -827,13 +827,17 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   (IDENT-16). The same holds for what the answer to a request makes due, where
   an event of such a session made the request or a rule made it because of that
   event. A session that covers only some spaces, roles, verbs or reads counts as
-  one with an `acts-for` link here. The linked device of a person does not,
-  because it may do as much as they do (IDENT-10). The server stores the limits
-  of the session, and which delegations it had, but no key and no signature.
-  They hold for a retry, after the session has ended, and after a restart, until
-  an `acts-for` link of its chain has expired or was revoked. The person's own
-  access is checked when the firing runs. A server that cannot read the stored
-  limits sends nothing for that session.
+  one with an `acts-for` link here. The events of a branch are an exception: the
+  branch records the delegate of an event and no other limits, so what a merge
+  of them makes due has the limits of a delegate only. The linked device of a
+  person does not, because it may do as much as they do (IDENT-10). The server
+  stores the limits of the session, and which delegations it had, but no key and
+  no signature. They hold for a retry, after the session has ended, and after a
+  restart, until an `acts-for` link of its chain has expired or was revoked.
+  While the server cannot tell whether one was revoked, the firing waits, and
+  the events that run as the creator do not. The person's own access is checked
+  when the firing runs. A server that cannot read the stored limits sends
+  nothing for that session.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an

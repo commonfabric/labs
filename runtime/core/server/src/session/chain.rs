@@ -253,23 +253,31 @@ impl SessionLimits {
         name
     }
 
-    /// Whether a delegation to somebody else has ended or was revoked. None if
-    /// nobody can say. What a device of the person began goes on without the
-    /// device.
-    fn withdrawn(&self, policy: Option<&Policy>, time: u64) -> Option<bool> {
-        let mut known = true;
-        for link in self.stored.links.iter().filter(|link| link.acts_for) {
+    /// The delegations to somebody else. What a device of the person began goes on
+    /// without the device.
+    fn delegations(&self) -> impl Iterator<Item = &StoredLink> {
+        self.stored.links.iter().filter(|link| link.acts_for)
+    }
+
+    fn expired(&self, time: u64) -> bool {
+        self.delegations()
+            .any(|link| link.expires.is_some_and(|end| time >= end))
+    }
+
+    /// Whether a delegation was revoked. None if nobody can say.
+    fn revoked(&self, policy: Option<&Policy>) -> Option<bool> {
+        let mut revoked = Some(false);
+        for link in self.delegations() {
             let [issuer, delegate] =
                 [link.issuer, link.delegate].map(|id| MlDsa65Did::from_digest(id.0));
-            let revoked = |p: &Policy| p.revocations.revoked(&issuer, link.id, &delegate);
-            match policy.and_then(revoked) {
-                _ if link.expires.is_some_and(|end| time >= end) => return Some(true),
+            let ask = |p: &Policy| p.revocations.revoked(&issuer, link.id, &delegate);
+            match policy.and_then(ask) {
                 Some(true) => return Some(true),
                 Some(false) => (),
-                None => known = false,
+                None => revoked = None,
             }
         }
-        known.then_some(false)
+        revoked
     }
 }
 
@@ -278,6 +286,9 @@ impl SessionLimits {
 pub struct Verified {
     /// Computed once. None where the session may do all that its person may.
     limits: Arc<std::sync::OnceLock<Option<Arc<SessionLimits>>>>,
+    /// The answer of [`SessionLimits::revoked`] where only the limits are left. An
+    /// evaluation has a session of its own and asks once, so all its checks agree.
+    limits_revoked: Arc<std::sync::OnceLock<Option<bool>>>,
     pub(crate) invocation: Arc<std::sync::Mutex<Option<super::interaction::Evidence>>>,
     pub(crate) renders: Arc<std::sync::Mutex<super::interaction::Renders>>,
     pub(crate) live_edits: bool,
@@ -399,6 +410,7 @@ pub(crate) fn direct(
         verify_chain(&[], &signer, None, time, |_| false).map_err(|_| Refused::Authentication)?;
     Ok(Verified {
         limits: Default::default(),
+        limits_revoked: Default::default(),
         invocation: Default::default(),
         renders: Default::default(),
         live_edits: false,
@@ -613,6 +625,7 @@ pub(crate) fn verify_delegated(
         .transpose()?;
     Ok(Verified {
         limits: Default::default(),
+        limits_revoked: Default::default(),
         invocation: Default::default(),
         renders: Default::default(),
         live_edits: false,
@@ -864,7 +877,10 @@ impl Verified {
 
     /// The delegate of the last link, also where only the limits are left.
     pub(crate) fn last_delegate(&self) -> Option<PrincipalId> {
-        Some(self.limits()?.stored.links.last()?.delegate)
+        match self.links.last() {
+            Some(link) => Some(PrincipalId(link.delegate.digest())),
+            None => Some(self.limits()?.stored.links.last()?.delegate),
+        }
     }
 
     pub(crate) fn publish(&self, record: &Revocation) -> HostResult<()> {
@@ -997,12 +1013,16 @@ impl Verified {
         self.kept_withdrawn(time).is_none()
     }
 
-    /// As [`SessionLimits::withdrawn`], where only the limits are left. A session
-    /// itself has the links.
+    /// Whether a delegation has ended or was revoked, where only the limits are
+    /// left. None if nobody can say. A session itself has the links.
     fn kept_withdrawn(&self, time: u64) -> Option<bool> {
         match self.limits.get() {
             Some(Some(limits)) if self.links.is_empty() => {
-                limits.withdrawn(self.policy.as_ref(), time)
+                if limits.expired(time) {
+                    return Some(true);
+                }
+                let revoked = || limits.revoked(self.policy.as_ref());
+                *self.limits_revoked.get_or_init(revoked)
             }
             _ => Some(false),
         }
