@@ -1536,7 +1536,13 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
     };
     let mut claim = policy(&[], IntegrityExpr::None);
     claim.represented_principal = Some(current(atom_kind::REPRESENTS_PRINCIPAL));
-    let claimed = labeled(FIELD, claim);
+    let mut claimed = labeled(FIELD, claim);
+    claimed.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 7 },
+    });
+    let slot = claimed.relations.get_mut(&R).unwrap().fields.get_mut(&F);
+    slot.unwrap().default = Some(ConstantId(0));
     let mut own = policy(&[], IntegrityExpr::None);
     own.confidentiality.clauses.insert(PolicyClause {
         alternatives: [current(atom_kind::USER)].into(),
@@ -1603,7 +1609,7 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
     let rows = |space: &UpgradeSpace<'_>| {
         [0, 1, 2].map(|n| {
             let row = space.row(R, id(n)).unwrap().unwrap();
-            (row.labels, row.field_labels)
+            (row.fields, row.labels, row.field_labels)
         })
     };
 
@@ -1625,13 +1631,24 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
     // The next fixture has the same directory.
     drop(fixture);
 
+    // The first row gets its value from the default of the plan.
+    let fixture = Fixture::new();
+    let mut store = populate(&fixture, &claimed);
+    store
+        .write(|w| {
+            let mut row = w.get(KEY, &id(0))?.unwrap();
+            row.fields.remove(&F.0);
+            row.field_labels.remove(&F.0);
+            w.upsert(KEY, &row)
+        })
+        .unwrap();
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let before = rows(&space);
+
     // The evidence is for the value that was stored, not for a computed one.
     let mut negate = plan();
     constant(&mut negate, vec![INT], INT, FunctionKind::Pure, param(0));
     negate.functions[0].body.instructions[0].operation = Operation::IntNegate { value: ValueId(0) };
-    let fixture = Fixture::new();
-    let mut store = populate(&fixture, &claimed);
-    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
     let mut input = check(&claimed, &next_claimed, &l, &l);
     let field = FieldUse {
         relation: R,
@@ -1643,6 +1660,16 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
         matches!(refusal, Error::Integrity { target: FIELD, .. }),
         "{refusal:?}"
     );
+
+    // The copy stores the default, which does not take over the evidence of its row.
+    let next = check(&claimed, &next_claimed, &l, &l);
+    finish(&mut space, next, event(1)).unwrap();
+    assert_eq!(rows(&space), before);
+    let row = space.row(R, id(0)).unwrap().unwrap();
+    assert_eq!(row.fields[&F.0], Stored::Int(7));
+    let [row, field] = [row.labels.derived, row.field_labels[&F.0]]
+        .map(|class| space.label(class).unwrap().integrity().len());
+    assert_eq!((row, field), (1, 0));
 }
 
 /// LIFE-7: whoever may know of a row that a migration made may also know of

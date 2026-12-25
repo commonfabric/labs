@@ -178,7 +178,9 @@ impl Classes {
     /// nothing to a stored row. It can name the current principal, and nobody
     /// is that in a migration. `copied` says that no function computed a value
     /// of the row. Its evidence is then the one it was stored with, and a rule
-    /// that `current` has needs no other. A default has no evidence (LIFE-6).
+    /// that `current` has needs no other. A default has no evidence (LIFE-6). One
+    /// that `current` gives the row already is copied, and one that only `plan`
+    /// gives it is checked.
     pub fn apply(
         &mut self,
         current: &ExecutablePlan,
