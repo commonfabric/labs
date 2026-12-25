@@ -3,7 +3,6 @@
 use super::*;
 use crate::{
     InstalledPlan, Reference, World, cfc,
-    client::projected::UNAVAILABLE,
     eval::{EvalCounters, Evaluator, QueryBindings},
     runtime::Limit,
     subs::{Subscription, compose},
@@ -100,6 +99,13 @@ struct Child {
     key: ChildKey,
     root: Option<Rc<Mounted>>,
     minimum: Option<Datum>,
+}
+
+/// The text in the place of an instance that a page cannot draw. It is the same
+/// for every cause (CLIENT-41).
+pub(crate) fn unavailable(labels: &LabelDictionary) -> Datum {
+    let text = Value::Text("This item is not available.".into());
+    Datum::new(text, labels.public())
 }
 
 /// Whether an instance lies in a region that has changed its arm. Region
@@ -469,7 +475,7 @@ impl Frame<'_> {
             Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput)
                 if matches!(slot, Slot::Member(..)) =>
             {
-                let text = Datum::new(Value::Text(UNAVAILABLE.into()), self.labels.public());
+                let text = unavailable(self.labels);
                 let same = old.and_then(|old| old.minimum.as_ref());
                 if same != Some(&text) {
                     self.clear(&address, old);

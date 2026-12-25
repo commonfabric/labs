@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 use super::*;
 use crate::{
     cfc,
-    render::{ChildKey, Command, Parent, SlotRef, replaced},
+    render::{ChildKey, Command, Parent, SlotRef, replaced, unavailable},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -342,9 +342,6 @@ fn hidden_region(
     }
     Ok(false)
 }
-
-/// Shown where a member cannot be drawn.
-pub(crate) const UNAVAILABLE: &str = "This item is not available.";
 
 #[derive(Clone)]
 struct Entry {
@@ -811,7 +808,7 @@ impl Windows {
             if !old_texts.contains(&slot) || !self.retained(&slot, subscriptions, id, &regions) {
                 output.push(Command::Minimum {
                     parent: slot.clone(),
-                    text: Some(Datum::new(Value::Text(UNAVAILABLE.into()), labels.public())),
+                    text: Some(unavailable(labels)),
                 });
             }
             self.texts.push(slot);

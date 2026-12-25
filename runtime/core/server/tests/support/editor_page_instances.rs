@@ -2,7 +2,7 @@
 
 use super::{
     instance_bindings::{address, instance, pattern, protect},
-    part_lookups::{Tab, call, paints},
+    part_lookups::{Tab, call, paints, times},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -297,4 +297,61 @@ async fn an_instance_leaves_the_rest_of_a_page_that_the_browser_composes() {
         .filter(|(.., texts)| *texts != ["Ann", "own", "the rest"])
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// The text says neither whether the instance still exists nor why the person does
+// not see it (CLIENT-41).
+#[tokio::test]
+async fn an_undrawn_instance_looks_alike_for_every_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 1, grant).await;
+    let source = pattern(&mut owner, space, CARD, 2).await;
+    let mut cards = vec![];
+    for n in [3, 4] {
+        let title = [("title", Value::text(&"Ann".into()))];
+        cards.push(instance(&mut owner, space, &source, n, &title).await);
+    }
+    let mut pages = vec![];
+    for (n, editor) in [(10, "<cf-code-editor $value={s.body}/>"), (20, "")] {
+        let page = COMPOSED.replace("EDITOR", editor);
+        let page = page.replace("PLACE", "{s.must}{s.card}{s.rows.map((row)=>row.card)}");
+        let lock = pattern(&mut owner, space, &page, n).await;
+        let mut apps = vec![];
+        for (n, card) in [n + 1, n + 3].into_iter().zip(&cards) {
+            let must = [("must", Value::Ref(card.1))];
+            let app = instance(&mut owner, space, &lock, n, &must).await;
+            let card = vec![("card", Argument::Handle(card.1))];
+            call(&mut owner, app, "take", n + 1, card).await;
+            apps.push(app);
+        }
+        pages.push((lock, apps));
+    }
+    let [refused, removed] = cards[..] else {
+        panic!("two cards")
+    };
+    let remove = event(space, 30, SpaceVerbId::Remove, one(removed.1), None);
+    assert_eq!(result(&invoke(&mut owner, remove).await), &Value::Unit);
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), refused);
+
+    let server = Server::start(dir.path(), 99).await;
+    for (page, (lock, apps)) in ["an editor", "no editor"].into_iter().zip(&pages) {
+        let mut painted = vec![];
+        for app in apps {
+            let url = format!("ws://{}/ws", server.addr);
+            let socket = socket::authenticate_url(url, 2).await;
+            let (tab, first) = Tab::show(socket, page, *app, lock).await;
+            assert_eq!(times(&first, UNDRAWN), 3, "{page}");
+            assert!(paints(&first, "the rest"), "{page}");
+            painted.push((first, tab.first.len()));
+        }
+        assert_eq!(painted[0], painted[1], "{page}");
+    }
+    server.stop().await;
 }
