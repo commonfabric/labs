@@ -170,8 +170,9 @@ interface Actor extends Principal {
 
   /**
    * Activates a visible control through its binding. With `at`, a pointer
-   * presses at that place in the control, from 0 to 1 across and down. Without
-   * it, the press has no place, as one with the keyboard.
+   * presses at that place in the control, from 0 to 1 across and down. The
+   * control is then a native element, as a component sends no place. Without
+   * `at`, the press has no place, as one with the keyboard.
    */
   presses(
     target: Selector,

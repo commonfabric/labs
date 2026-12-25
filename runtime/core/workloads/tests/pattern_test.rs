@@ -1508,6 +1508,16 @@ export const reviewed = test("a reviewed button", t => {
 });"#;
     let report = list_test(main, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // A component sends no place, so the step does not pass without one.
+    let native = r#"<button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={keep(s)}>Keep</button>"#;
+    let component = r#"<cf-button data-ui-action="Keep" discloses={[s.log]}
+          onClick={keep(s)}>Keep</cf-button>"#;
+    assert!(main.contains(native));
+    let report = list_test(&main.replace(native, component), tests);
+    let message = "`at` needs a native element";
+    assert!(report.to_string().contains(message), "{report}");
 }
 
 #[test]
