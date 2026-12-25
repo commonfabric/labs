@@ -535,7 +535,12 @@ relies on are taken outside the code they measure:
 - **SERVER-46.** A backup of a space is taken at a durable position through
   SQLite's backup interface or a file-system snapshot. Restoring one raises
   the space's `generation`. Sessions, mirrors, and cached label translations
-  that hold a position of an earlier generation are told to start again.
+  that hold a position of an earlier generation are told to start again. A
+  backup is deleted when it is older than the retention time for backups,
+  which the deployment states. What a person removed is gone from every copy
+  of the server after the history window (STORE-64) and this time together.
+  If an open branch keeps the history that holds it, both times begin when the
+  branch ends.
 - **SERVER-47.** A restored file can be older than what the space did after
   the backup: effects that left, grants and revocations, claims that were
   consumed, and identifiers that were handed out. A restored space stays
