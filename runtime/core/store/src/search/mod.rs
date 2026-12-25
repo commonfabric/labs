@@ -1,5 +1,6 @@
 //! Transactional, part-qualified full-text indexes and viewer-scoped ranking.
 
+pub mod build;
 mod fts5;
 mod index;
 mod query;

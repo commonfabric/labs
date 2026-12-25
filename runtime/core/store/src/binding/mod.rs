@@ -458,10 +458,10 @@ impl TextPass {
 }
 
 #[derive(Default)]
-struct TextMerges {
+pub(crate) struct TextMerges {
     scheduled: bool,
     foreground: TextWork,
-    pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
+    pub(crate) pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
     next: u32,
 }
 
@@ -613,7 +613,11 @@ pub struct Store {
     /// plan. The hash of a plan fixes both.
     lineages: Arc<Mutex<BTreeMap<PlanHash, (LineageId, bool)>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
-    text_merges: TextMerges,
+    pub(crate) text_merges: TextMerges,
+    pub(crate) text_builds: crate::search::build::Builds,
+    pub(crate) next_text_build: u32,
+    /// A maintenance turn takes a merge or a step of a build by turns.
+    build_text_next: bool,
     wal_budget_rollbacks: u64,
     unlogged: u64,
     // Weak leases distinguish live staging work from crash leftovers.
@@ -733,6 +737,9 @@ impl Store {
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
+            text_builds: Default::default(),
+            next_text_build: 0,
+            build_text_next: false,
             wal_budget_rollbacks: 0,
             unlogged: next_unlogged(),
             reference_publisher: None,
@@ -1421,7 +1428,7 @@ impl Store {
         pass.work = TextWork::Drain;
         // Each cleanup chunk yields to other sites. Use the rest of
         // the park or retention budget once they have all had a turn.
-        while pass.remaining > 0 && self.text_maintenance_pending() {
+        while pass.remaining > 0 && !self.text_merges.pending.is_empty() {
             self.run_text_pass(&mut pass)?;
         }
         Ok(())
@@ -1435,7 +1442,15 @@ impl Store {
 
     /// Whether a writer turn can advance index maintenance.
     pub fn text_maintenance_pending(&self) -> bool {
-        !self.text_merges.pending.is_empty()
+        !self.text_merges.pending.is_empty() || !self.text_builds.is_empty()
+    }
+
+    /// Whether the next maintenance turn belongs to an index that is being
+    /// built, and not to a merge.
+    pub fn text_build_turn(&mut self) -> bool {
+        self.build_text_next = !self.text_builds.is_empty()
+            && (!self.build_text_next || self.text_merges.pending.is_empty());
+        self.build_text_next
     }
 
     /// Yields the writer to queued requests after each maintenance attempt.
@@ -1488,7 +1503,7 @@ impl Store {
     ) -> Result<T> {
         // A host with a maintenance queue yields ordinary merges to it.
         // Standalone importers supply their own progress between batches.
-        if self.text_maintenance_pending() {
+        if !self.text_merges.pending.is_empty() {
             let mut pass = TextPass {
                 work: std::mem::take(&mut self.text_merges.foreground),
                 ..TextPass::new(false)
@@ -1500,6 +1515,7 @@ impl Store {
         }
         let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
+        let text_builds = self.text_builds.clone();
         let mut publication = None;
         let unlogged = Cell::new(false);
         let result = self.transact_bounded(frames, |db, catalog| {
@@ -1509,6 +1525,9 @@ impl Store {
                 installed: OnceCell::new(),
                 text_appends: RefCell::default(),
                 text_merges: RefCell::default(),
+                text_builds,
+                text_visits: RefCell::default(),
+                text_restarts: RefCell::default(),
                 text_work: Cell::default(),
                 text_resets: RefCell::default(),
                 committing_batch: Cell::new(None),
@@ -1535,6 +1554,7 @@ impl Store {
                 writer.installed.into_inner(),
                 writer.text_merges.into_inner(),
                 writer.text_resets.into_inner(),
+                writer.text_restarts.into_inner(),
                 writer.text_work.get(),
             ))
         });
@@ -1548,7 +1568,8 @@ impl Store {
         if let Err(Error::MissingContribution(key)) = &result {
             self.rebuild_aggregate(*key)?;
         }
-        let (value, installed, merges, resets, work) = result?;
+        let (value, installed, merges, resets, restarts, work) = result?;
+        self.restart_text_builds(restarts);
         if !self.text_merges.scheduled && !matches!(work, TextWork::Pressure) {
             self.text_merges.foreground = work;
         }
@@ -1948,6 +1969,9 @@ impl Store {
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),
+                text_builds: Default::default(),
+                next_text_build: 0,
+                build_text_next: false,
                 wal_budget_rollbacks: 0,
                 unlogged: next_unlogged(),
                 reference_publisher: None,
@@ -2112,6 +2136,11 @@ pub struct Writer<'a> {
     text_resets: RefCell<BTreeMap<u32, Option<crate::search::Index>>>,
     text_work: Cell<TextWork>,
     text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
+    pub(crate) text_builds: crate::search::build::Builds,
+    /// The builds that this transaction gave its changes, and those that have
+    /// to start again because it did not.
+    pub(crate) text_visits: RefCell<BTreeSet<u32>>,
+    pub(crate) text_restarts: RefCell<BTreeSet<u32>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) committing_batch: Cell<Option<u64>>,
     /// Relations whose rows changed during an administrative write.
@@ -2764,6 +2793,11 @@ impl Writer<'_> {
         lineage: LineageId,
         mut stale: impl FnMut(&[u8]) -> Result<bool>,
     ) -> Result<()> {
+        for (site, id) in self.text_builds_of(lineage.0) {
+            if stale(&site)? {
+                self.restart_text_build(id);
+            }
+        }
         let sites: Vec<(Vec<u8>, u32)> = self.write_op(|db| {
             if db
                 .query(
@@ -2878,36 +2912,48 @@ impl Writer<'_> {
 
     /// Numbers a bounded batch of the rows that follow `after` in the order of
     /// their identifiers, and returns the last of them. A row keeps a number
-    /// that it has. `space` leaves out the rows of a person or a session.
+    /// that it has. The others take the numbers that a build in turns reserved,
+    /// if there are any. A directory's index leaves out the rows of a person or
+    /// a session.
     pub fn number_text_rows(
         &self,
         relation: RelationKey,
         after: &[u8],
-        space: bool,
+        index: crate::search::Index,
+        rows: usize,
     ) -> Result<Option<Vec<u8>>> {
-        let table = self.catalog.schema(relation)?.table(relation);
-        let own = if space { "AND part = 0" } else { "" };
+        let table = self.text_rows_table(relation)?;
+        let own = if index.id < crate::search::DIRECTORY_BASE {
+            ""
+        } else {
+            "AND part = 0"
+        };
+        let mut numbers = self.reserved_text_numbers(relation)?;
         self.write_op(|db| {
-            let last = db.query(
-                &format!(
-                    "SELECT max(id) FROM (
-                        SELECT id FROM {table} WHERE id > ? ORDER BY id LIMIT 4096)"
-                ),
-                [after],
-                |r| r.get::<_, Option<Vec<u8>>>(0),
+            let ids = db.query(
+                &format!("SELECT id FROM {table} WHERE id > ? {own} ORDER BY id LIMIT ?"),
+                params![after, rows],
+                |r| r.get::<_, Vec<u8>>(0),
             )?;
-            let Some(last) = last.into_iter().flatten().next() else {
-                return Ok(None);
-            };
-            db.execute(
-                &format!(
-                    "INSERT OR IGNORE INTO search_rows(relation,id)
-                     SELECT ?, id FROM {table} WHERE id > ? AND id <= ? {own} ORDER BY id"
-                ),
-                params![relation.relation.0, after, last],
-            )?;
-            Ok(Some(last))
+            for id in &ids {
+                let next = numbers.as_ref().filter(|n| !n.is_empty()).map(|n| n.start);
+                let numbered = db.execute(
+                    "INSERT OR IGNORE INTO search_rows(n,relation,id) SELECT ?1,?2,?3
+                     WHERE NOT EXISTS (SELECT 1 FROM search_rows WHERE relation=?2 AND id=?3)",
+                    params![next, relation.relation.0, id],
+                )?;
+                if let Some(numbers) = numbers.as_mut().filter(|_| numbered == 1) {
+                    numbers.start = (numbers.start + 1).min(numbers.end);
+                }
+            }
+            self.keep_text_numbers(db, relation, numbers, ids.is_empty())?;
+            Ok(ids.into_iter().next_back())
         })
+    }
+
+    /// The table of a relation whose rows an index numbers.
+    pub(crate) fn text_rows_table(&self, relation: RelationKey) -> Result<String> {
+        Ok(self.catalog.schema(relation)?.table(relation))
     }
 
     pub fn publish_text_site(&self, index: crate::search::Index, definition: &[u8]) -> Result<()> {
@@ -2950,6 +2996,50 @@ impl Snapshot<'_> {
     /// Reports a reset whose last cleanup transaction has yet to commit.
     pub fn text_site_reset_pending(&self, id: u32) -> Result<bool> {
         self.unpublished_for(id, Unpublish::Reset)
+    }
+
+    /// Whether the storage of an index is being erased, or `None` if it has none.
+    pub fn text_site_reset(&self, id: u32) -> Result<Option<bool>> {
+        if !has_search_formats(self.db)? {
+            return Ok(None);
+        }
+        let ready = self
+            .db
+            .query("SELECT ready FROM search_formats WHERE idx=?", [id], |r| {
+                r.get::<_, i32>(0)
+            })?;
+        Ok(ready.first().map(|&ready| ready == Unpublish::Reset as i32))
+    }
+
+    /// The directory indexes of a lineage that wait for a build, or are in one.
+    /// Their searches have no answer from an index yet.
+    pub fn building_text_sites(
+        &self,
+        lineage: &[u8; 32],
+    ) -> Result<std::collections::BTreeMap<Vec<u8>, u32>> {
+        if !self.has_directory_text_sites()? {
+            return Ok(Default::default());
+        }
+        let sites = self.db.query(
+            "SELECT definition,idx FROM directory_text_sites JOIN search_formats USING(idx)
+             WHERE ready=0 AND substr(definition,1,32)=?",
+            [lineage],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(sites.into_iter().collect())
+    }
+
+    /// Whether the text indexes of the store number more rows than `most`.
+    pub fn text_numbers_exceed(&self, most: usize) -> Result<bool> {
+        let sql = "SELECT 1 FROM search_rows LIMIT 1 OFFSET ?";
+        Ok(has_search_formats(self.db)? && !self.db.query(sql, [most], |_| Ok(()))?.is_empty())
+    }
+
+    /// Whether a relation holds more rows than `most`.
+    pub fn relation_exceeds(&self, relation: RelationKey, most: usize) -> Result<bool> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let sql = format!("SELECT 1 FROM {table} LIMIT 1 OFFSET ?");
+        Ok(!self.db.query(&sql, [most], |_| Ok(()))?.is_empty())
     }
 
     fn unpublished_for(&self, id: u32, reason: Unpublish) -> Result<bool> {

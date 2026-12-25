@@ -108,6 +108,12 @@ impl Store {
             w.start_text_reset(index)
         })?;
         self.purge_retired_text(index)?;
+        self.finish_text_reset(id)
+    }
+
+    /// Forgets an index whose storage a reset has erased.
+    pub(super) fn finish_text_reset(&mut self, id: u32) -> Result<()> {
+        let index = Index { id, fields: 1 };
         self.write(|w| {
             w.write_op(|db| {
                 db.execute("DELETE FROM search_formats WHERE idx=? AND ready=-2", [id])?;
@@ -378,7 +384,7 @@ impl Writer<'_> {
                 db.execute(
                     "DELETE FROM search_rows WHERE relation=? AND id=? AND NOT EXISTS (
                         SELECT 1 FROM search_members m WHERE m.n=search_rows.n AND
-                        (m.idx<0 OR EXISTS(SELECT 1 FROM search_formats f WHERE f.idx=m.idx AND f.ready=1)))",
+                        (m.idx<0 OR EXISTS(SELECT 1 FROM search_formats f WHERE f.idx=m.idx AND f.ready>=0)))",
                     params![key.relation,key.id],
                 )?;
             }
@@ -683,7 +689,7 @@ impl Index {
             db.prepare_cached(
                 "DELETE FROM search_rows WHERE n = ?1
                  AND NOT EXISTS (SELECT 1 FROM search_members m WHERE n = ?1
-                    AND (idx < 0 OR EXISTS(SELECT 1 FROM search_formats f WHERE f.idx=m.idx AND ready=1)))",
+                    AND (idx < 0 OR EXISTS(SELECT 1 FROM search_formats f WHERE f.idx=m.idx AND ready>=0)))",
             )?
             .execute([number])?;
         }

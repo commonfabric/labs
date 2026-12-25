@@ -239,19 +239,21 @@ impl Snapshot<'_> {
     }
 
     /// Reads a bounded batch of the rows whose entry numbers (SEARCH-46) follow
-    /// `after`, in the order of the numbers, with the last number that it looked
+    /// `after` up to `end`, in the order of the numbers, with the last number that it looked
     /// at. Returns `None` if no number follows. An index appends entries in this
     /// order, while the identifiers of its rows are in no order of their own.
     pub fn text_backfill(
         &self,
         relation: RelationKey,
         after: i64,
+        end: i64,
+        limit: usize,
     ) -> Result<Option<(i64, Vec<Row>)>> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
         let numbers = self.db.query(
-            "SELECT n, relation, id FROM search_rows WHERE n > ? ORDER BY n LIMIT 1024",
-            [after],
+            "SELECT n, relation, id FROM search_rows WHERE n > ? AND n <= ? ORDER BY n LIMIT ?",
+            params![after, end, limit],
             |raw| {
                 Ok((
                     raw.get::<_, i64>(0)?,
@@ -2193,15 +2195,23 @@ mod tests {
             combined: None,
         };
         db.take_work();
-        let (through, page) = snapshot.text_backfill(relation, 0)?.expect("a batch");
+        let (through, page) = snapshot
+            .text_backfill(relation, 0, i64::MAX, 1024)?
+            .expect("a batch");
         assert_eq!((through, page.len()), (95, 8));
         assert_eq!(page[0].id, [12; 32]);
         // The 24 numbers, and no row that follows the bound.
         assert_eq!(db.take_work().rows_read, 24 + 8);
-        let (through, rest) = snapshot.text_backfill(relation, through)?.expect("a batch");
+        let (through, rest) = snapshot
+            .text_backfill(relation, through, i64::MAX, 1024)?
+            .expect("a batch");
         assert_eq!((through, rest.len()), (99, 4));
         assert_eq!(rest[0].id, [4; 32]);
-        assert!(snapshot.text_backfill(relation, through)?.is_none());
+        assert!(
+            snapshot
+                .text_backfill(relation, through, i64::MAX, 1024)?
+                .is_none()
+        );
         Ok(())
     }
 

@@ -214,6 +214,7 @@ impl PreparedBatch {
         }
         if let Some(derive) = derive {
             derive.write_indexes(writer)?;
+            writer.check_text_builds(report.changed.iter().map(|&(key, _)| key));
         } else {
             // No hook wrote the postings of the changed rows.
             unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;

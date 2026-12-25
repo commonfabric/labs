@@ -10,10 +10,14 @@ use commonfabric_core_exec::{
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Writer},
-    search::{DIRECTORY_BASE, Document, Layout, RowKey},
+    search::{DIRECTORY_BASE, Document, Layout, RowKey, build::Coverage},
     sequencer::{BatchView, DeriveHook, DerivedBatch, DerivedRows},
 };
 use std::{borrow::Cow, sync::Arc};
+
+/// An index over at most this many rows is built before the first commit. That
+/// takes about as long as a commit.
+const AT_ONCE: usize = 1000;
 
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
@@ -85,7 +89,7 @@ impl ExecSpaceCore {
     }
 
     /// Installs missing sites before admitting a directory write. A new
-    /// site over populated storage is published only after its final batch.
+    /// site over a large list is built between the commits that follow.
     pub(crate) fn directory_text(
         store: &mut Store,
         plan: Option<&ExecutablePlan>,
@@ -149,6 +153,8 @@ impl ExecSpaceCore {
             } else if let Some(ordinal) = store.read(|s| s.retired_directory_text_site(&bytes))? {
                 site.index.id = ordinal;
                 site.scan_only = true;
+            } else if Self::takes_turns(store, relation, &mut site, &bytes)? {
+                store.build_text_index(site.index, &bytes, relation);
             } else {
                 // A single document can exceed the WAL budget. Reads scan
                 // until all batches and the publication have committed.
@@ -164,15 +170,70 @@ impl ExecSpaceCore {
             batch.sites.entry(lineage).or_default().insert(id, site);
         }
         batch.retire = published.into_values().collect();
-        // Retirement can span several WAL batches. Finish before a read or
-        // event uses the new plan, even when the new plan has no searches.
+        // Retirement can span several WAL batches. The maintenance turns
+        // erase what a large index leaves.
         let unfinished = store.read(|s| s.unfinished_directory_text_sites(&lineage.0))?;
+        let large = store.read(|s| s.text_numbers_exceed(AT_ONCE))?;
         for &id in batch.retire.iter().chain(&unfinished) {
-            if !installed.contains(&id) {
+            if installed.contains(&id) {
+                continue;
+            }
+            store.stop_text_build(id)?;
+            if large {
+                store.reset_text_site(id)?;
+            } else {
                 store.clear_text_site(id)?;
             }
         }
         Ok(batch)
+    }
+
+    /// Whether the index of this search is built in turns: its list is large,
+    /// or an earlier build left storage that takes long to erase.
+    fn takes_turns(
+        store: &mut Store,
+        relation: RelationKey,
+        site: &mut Site,
+        definition: &[u8],
+    ) -> binding::Result<bool> {
+        if let Some(build) = store.text_builds().find(|b| *b.definition == *definition) {
+            site.index = build.index;
+            return Ok(true);
+        }
+        site.index.id = store.write(|w| w.directory_text_ordinal(definition))?;
+        store.read(|s| {
+            Ok(s.relation_exceeds(relation, AT_ONCE)?
+                || s.text_site_reset(site.index.id)?.is_some() && s.text_numbers_exceed(AT_ONCE)?)
+        })
+    }
+
+    /// Takes a step of an index that is being built, and returns whether that
+    /// was the last one.
+    pub(crate) fn advance_text_build(
+        store: &mut Store,
+        checked: &mut Checked,
+    ) -> binding::Result<bool> {
+        let Some(build) = store.next_text_build() else {
+            return Ok(false);
+        };
+        let hash = build
+            .definition
+            .get(32..)
+            .and_then(|site| site.first_chunk())
+            .map(|&hash| PlanHash(hash))
+            .ok_or(Error::Format("Invalid text index definition"))?;
+        let checked = checked.plan(store, hash)?;
+        let plan = checked.verified().executable();
+        let site = plan
+            .queries
+            .iter()
+            .find(|&(&id, _)| {
+                *Layout::Directory.definition(plan.header.lineage, hash, id) == *build.definition
+            })
+            .and_then(|(_, query)| Site::new(plan, query, build.index.id))
+            .ok_or(Error::Format("Missing text search"))?
+            .with_plan(Some(&checked));
+        store.advance_text_build(build, |w, row| add(w, &site, row))
     }
 }
 
@@ -238,17 +299,20 @@ fn fill(
     site: &Site,
     definition: &[u8],
 ) -> binding::Result<()> {
-    let directory = site.index.id >= DIRECTORY_BASE;
     let mut numbered = Vec::new();
-    while let Some(last) = store.write(|w| w.number_text_rows(relation, &numbered, directory))? {
+    while let Some(last) =
+        store.write(|w| w.number_text_rows(relation, &numbered, site.index, 4096))?
+    {
         numbered = last;
     }
     let mut reader = store.reader()?;
     let mut batches = Batches::default();
     let mut through = 0;
-    while let Some((last, rows)) = reader.read(|s| s.text_backfill(relation, through))? {
+    while let Some((last, rows)) =
+        reader.read(|s| s.text_backfill(relation, through, i64::MAX, 1024))?
+    {
         through = last;
-        batches.write(store, &rows, |w, row| change(w, site, None, Some(row)))?;
+        batches.write(store, &rows, |w, row| add(w, site, row))?;
     }
     store.write(|w| w.publish_text_site(site.index, definition))
 }
@@ -443,15 +507,16 @@ impl Batches {
     }
 }
 
+/// Writes the change of a row that a commit makes.
 fn change(
     writer: &Writer,
     site: &Site,
     old: Option<&Row>,
     new: Option<&Row>,
 ) -> binding::Result<()> {
-    let owned = |r: &&Row| site.index.id < DIRECTORY_BASE || r.partition == 0;
-    let old = old.filter(owned);
-    let new = new.filter(owned);
+    writer.visit_text_site(site.index);
+    let old = old.filter(|row| owned(site, row));
+    let new = new.filter(|row| owned(site, row));
     let Some(row) = old.or(new) else {
         return Ok(());
     };
@@ -468,9 +533,48 @@ fn change(
         relation: site.relation.0,
         id: row.id.to_vec(),
     };
+    // A row that stays has its number, or waits for the build to number it.
+    let renumber = || match (old, new) {
+        (Some(_), Some(_)) => Ok(()),
+        _ => writer.change_text_number(&key, new.is_some()),
+    };
     if writer.text_site_retired(site.index.id)? {
-        return writer.change_text_number(&key, new.is_some());
+        return renumber();
     }
+    if writer.text_coverage(site.index, &key, old.is_none())? == Coverage::Build {
+        return if new.is_none() { renumber() } else { Ok(()) };
+    }
+    write_entries(writer, site, &key, old, new)?;
+    // A removal from an index that is being built leaves the number.
+    if new.is_none() { renumber() } else { Ok(()) }
+}
+
+fn owned(site: &Site, row: &Row) -> bool {
+    site.index.id < DIRECTORY_BASE || row.partition == 0
+}
+
+/// Writes the entries of a row that a build reads.
+fn add(writer: &Writer, site: &Site, row: &Row) -> binding::Result<()> {
+    if !owned(site, row) {
+        return Ok(());
+    }
+    if writer.text_site_retired(site.index.id)? {
+        return Err(Error::TextIndexRetired);
+    }
+    let key = RowKey {
+        relation: site.relation.0,
+        id: row.id.to_vec(),
+    };
+    write_entries(writer, site, &key, None, Some(row))
+}
+
+fn write_entries(
+    writer: &Writer,
+    site: &Site,
+    key: &RowKey,
+    old: Option<&Row>,
+    new: Option<&Row>,
+) -> binding::Result<()> {
     let project = |row: &Row| {
         let owner: &[u8] = if site.index.id >= DIRECTORY_BASE {
             &row.owner
@@ -490,8 +594,8 @@ fn change(
     let after = new.map(project).transpose()?;
     let old = old.zip(before.as_ref());
     let new = new.zip(after.as_ref());
-    let old = old.map(|old| document(&key, old)).transpose()?;
-    let new = new.map(|new| document(&key, new)).transpose()?;
+    let old = old.map(|old| document(key, old)).transpose()?;
+    let new = new.map(|new| document(key, new)).transpose()?;
     writer.change_text_index(site.index, old.as_ref(), new.as_ref())
 }
 
@@ -547,6 +651,7 @@ pub(super) fn root_writes(
             continue;
         }
         store.read(|snapshot| {
+            let building = snapshot.building_text_sites(&lineage.0)?;
             for id in queries {
                 let root = Layout::Root.definition(lineage, *hash, id);
                 if let Some(ordinal) = snapshot.text_site(&root)? {
@@ -557,7 +662,14 @@ pub(super) fn root_writes(
                         known.insert(id, site.with_plan(Some(&asset.installed)));
                     }
                 }
-                if let Some(site) = ExecSpaceCore::directory_site(snapshot, plan, *hash, id)? {
+                let definition = Layout::Directory.definition(lineage, *hash, id);
+                let mut site = ExecSpaceCore::directory_site(snapshot, plan, *hash, id)?;
+                if site.is_none()
+                    && let Some(&ordinal) = building.get(&definition)
+                {
+                    site = Site::new(plan, &plan.queries[&id], ordinal);
+                }
+                if let Some(site) = site {
                     let site = site.with_plan(Some(&asset.installed));
                     directory.entry(lineage).or_default().insert(id, site);
                 }
@@ -568,14 +680,15 @@ pub(super) fn root_writes(
     Ok(Prepare(vec![roots, directory], Vec::new()))
 }
 
-/// Finds a lineage's published sites over `relations`, whichever executable
+/// Finds a lineage's published and unfinished sites over `relations`, whichever executable
 /// and layout each one serves.
 fn published_sites(
     snapshot: &binding::Snapshot,
     lineage: LineageId,
     relations: &BTreeSet<RelationId>,
 ) -> binding::Result<Vec<Sites>> {
-    let published = snapshot.published_text_sites(&lineage.0)?;
+    let mut published = snapshot.published_text_sites(&lineage.0)?;
+    published.extend(snapshot.building_text_sites(&lineage.0)?);
     let hashes: BTreeSet<_> = published
         .keys()
         .filter_map(|definition| definition.get(32..)?.first_chunk())
