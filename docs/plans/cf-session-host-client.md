@@ -174,11 +174,24 @@ specification pull request comes first.
 
 ## Stage 5: move CFS
 
-- [ ] Add offline commands to `cf` for the two that `cfs-row-client` has. One
-      verifies a server description. The other verifies published releases and
-      returns each verified statement with its delegation. The rule that accepts
-      only CFS's device scope moves to the caller.
-- [ ] Move the CFS Labs pin to a commit that has stages 1 to 4.
+- [x] Add offline commands to `cf` for the two that `cfs-row-client` has:
+      `cf verify description` and `cf verify releases`. The second returns each
+      verified statement with its delegations. The rule that accepts only CFS's
+      device scope moves to the caller.
+- [x] Name the plan of every window in `plan_hash`. The daemon refuses a window
+      of a plan that it did not expect.
+- [x] Continue a follow when its pattern is updated. The server ends it with the
+      same answer as a view that may no longer be read, so the session asks once
+      more.
+- [x] Interrupt a follow, and keep it, when a window cannot be decoded or the
+      server is busy.
+- [x] Follow more views than the 64 subscriptions that a server allows one
+      session. `cfs-row-client` opens a connection for each follow. `cf session`
+      opens further sessions on its one connection.
+- [x] Limit the requests of a session that wait for an answer. A server ends a
+      session whose mailbox of 32 messages is full, and requests run
+      concurrently.
+- [ ] Move the CFS Labs pin to a commit that has the changes above.
 - [ ] Change `row_client.py` to start `cf session --recover --relay-review` and
       use its line format. Its public methods keep their signatures.
 - [ ] Run the CFS tests in `tests/row_client/` against it. They cut connections,
@@ -209,12 +222,8 @@ The key file check and stage 1 are independent of each other. Stage 2 needs
 stage 1. Stages 3 and 4 need stage 2 and both edit `session.rs`, so do them one
 after the other. Stage 5 needs all of them.
 
-## Questions for the CFS maintainers
-
-1. Should the move wait until `row-runtime` merges into CFS `main`? Stages 1 to 4
-   do not depend on the answer.
-2. Is blob transfer needed? `row_client.py` describes it as not yet available. This
-   plan leaves it out.
+The move lands on the `row-runtime` branch of CFS. Blob transfer is left out,
+since `row_client.py` does not offer it to the daemon.
 
 ## Completion
 

@@ -14,6 +14,12 @@ use std::sync::{
     Mutex,
     atomic::{AtomicU32, Ordering},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// How many requests of one session may wait for their first reply. A server
+/// ends a session whose mailbox is full, and that holds 32 messages. The rest
+/// is left for messages without a reply, such as renewals and unsubscribes.
+pub(super) const MAX_UNANSWERED: usize = 16;
 
 /// The kind of a message that opens a view.
 const SUBSCRIBE: u8 = 0;
@@ -37,10 +43,20 @@ impl Key {
 
 type Packet = Result<Bytes>;
 
-#[derive(Default)]
 pub(super) struct Routes {
     next: AtomicU32,
     state: Mutex<State>,
+    unanswered: Arc<Semaphore>,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self {
+            next: AtomicU32::default(),
+            state: Mutex::default(),
+            unanswered: Arc::new(Semaphore::new(MAX_UNANSWERED)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -58,6 +74,7 @@ impl Routes {
         }
         state.closed = true;
         state.failure = failure.cloned();
+        self.unanswered.close();
         for (_, tx) in std::mem::take(&mut state.pending) {
             if let Some(f) = failure {
                 let _ = tx.try_send(Err(f.clone().into()));
@@ -157,6 +174,8 @@ pub(crate) struct Inbox {
     /// that the deployment does not evaluate a view for nobody.
     unsubscribe: Option<(mpsc::Sender<Command>, Command, tokio::runtime::Handle)>,
     follow: bool,
+    /// Held until the first reply.
+    unanswered: Option<OwnedSemaphorePermit>,
 }
 
 impl Inbox {
@@ -165,6 +184,7 @@ impl Inbox {
         if !self.follow {
             self.unsubscribe = None;
         }
+        self.unanswered = None;
         packet.ok_or_else(|| {
             if self.routes.state.lock().unwrap().closed {
                 crate::ClientError::Unreachable("Session ended".into())
@@ -246,6 +266,8 @@ impl Client {
     ) -> Result<Inbox> {
         let opens_view = bytes.get(5) == Some(&SUBSCRIBE);
         let command = self.command(bytes)?;
+        // This fails once the session has closed, which is reported below.
+        let unanswered = self.routes.unanswered.clone().acquire_owned().await.ok();
         let permit = self.commands.reserve().await.map_err(|_| disconnected())?;
         let unsubscribe = match key {
             Key::Request(sub_id) if opens_view => Some((
@@ -274,6 +296,7 @@ impl Client {
             rx,
             unsubscribe,
             follow,
+            unanswered,
         })
     }
 
