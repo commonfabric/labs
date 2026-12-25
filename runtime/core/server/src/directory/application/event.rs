@@ -4225,7 +4225,15 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
-            super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
+            super::label_absent(def, &mut stored, |field| {
+                // The value of one person or session is not in the shared row.
+                let scope = plan.interface.field_scopes.get(&FieldUse {
+                    relation: k.relation,
+                    field,
+                });
+                let own = def.scope == Scope::PerSpace && scope.is_some_and(|s| *s != def.scope);
+                elsewhere.contains(&field.0) || own
+            });
             let layout = match tables.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
