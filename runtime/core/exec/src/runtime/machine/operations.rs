@@ -887,10 +887,14 @@ impl Machine<'_, '_, '_> {
                 // A row can lack the field, and a view then goes on without it.
                 let unavailable = match unavailable {
                     None => match self.read_field(key, *field, &link) {
-                        Ok(value) => {
-                            self.use_label(&value.label)?;
-                            value.withheld().then_some(UnavailableReason::Refused)
+                        // Only the reader may read this answer. The read has
+                        // observed everything else.
+                        Ok(value) if value.withheld() => {
+                            self.operand(&value.label)?;
+                            self.branch_on()?;
+                            Some(UnavailableReason::Refused)
                         }
+                        Ok(_) => None,
                         Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
                         Err(failure) => return Err(failure),
                     },

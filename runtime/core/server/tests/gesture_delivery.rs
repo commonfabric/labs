@@ -590,9 +590,10 @@ export default pattern((s: PatternState<State>) => ({
                 assert_eq!(view.one("span").text, "Pear", "{takes}");
                 assert_eq!(view.one("em").text, "Dear Pear", "{takes}");
                 assert_eq!(texts(view, "b"), [size], "{takes}");
-                for tag in ["h3", "h5"] {
-                    assert_eq!(view.one(tag).text, format!("Pear: {shown}"), "{takes}");
-                }
+                assert_eq!(view.one("h3").text, format!("Pear: {shown}"), "{takes}");
+                // The record that the page makes is withheld as a whole (VIEW-80).
+                let name = if viewer == 0 { "Pear" } else { withheld };
+                assert_eq!(view.one("h5").text, format!("{name}: {shown}"), "{takes}");
                 assert_eq!(view.one("h4").text, format!("Note: {shown}"), "{takes}");
                 for tag in ["p", "code", "i"] {
                     let place = view.one(tag);
