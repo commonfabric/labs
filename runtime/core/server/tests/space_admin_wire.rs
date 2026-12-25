@@ -6283,6 +6283,8 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     );
 }
 
+#[path = "support/created_upgrades.rs"]
+mod created_upgrades;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 

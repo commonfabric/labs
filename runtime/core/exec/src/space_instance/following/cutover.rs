@@ -298,8 +298,8 @@ impl SpaceInstance {
     }
 
     /// The lock that names the parts of an instance's version. An instance that
-    /// stays on an earlier version of its pattern lacks the names that a later
-    /// save added, and has some that it retired.
+    /// stays on an earlier version of its pattern (LIFE-15) has names that the
+    /// lineage's lock retired, and lacks those that a later save added.
     pub fn instance_lock(
         &self,
         lineage: LineageId,
@@ -470,8 +470,11 @@ impl SpaceInstance {
             (None, None) => [0; 32],
             (Some(saved), Some(previous))
                 if saved.plan_hash == previous.hash()
-                    && crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
-                        .is_none() =>
+                    && crate::upgrade::broken_binding(
+                        &self.store,
+                        &crate::upgrade::Moves::installed(previous, offer.plan),
+                    )?
+                    .is_none() =>
             {
                 saved.plan_hash.0
             }

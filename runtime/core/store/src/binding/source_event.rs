@@ -12,8 +12,8 @@ use commonfabric_core_ir::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Error, ReleaseMigration, Result, Snapshot, SourceBundleRecord, SourceFiles, SourcePlan,
-    from_bytes, release::MigrationImage, source, to_bytes,
+    CreatedInstall, Error, PlanHash, ReleaseMigration, Result, Snapshot, SourceBundleRecord,
+    SourceFiles, SourcePlan, Writer, from_bytes, release::MigrationImage, source, to_bytes,
 };
 use crate::{
     events::AdmittedEvent,
@@ -41,25 +41,64 @@ struct Installation {
     /// The tables that earlier commits filled for this save. See `encode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     migration: Option<Vec<MigrationImage>>,
+    /// The created patterns that this save upgrades. A record without this
+    /// field left each created instance on the plan that it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<Vec<CreatedImage>>,
+}
+
+/// One created pattern in the record of a save.
+#[derive(Serialize, Deserialize)]
+struct CreatedImage {
+    /// Its position among the plans of the save.
+    plan: u32,
+    /// The plans that its instances leave.
+    from: Vec<[u8; 32]>,
+    migration: Option<Vec<MigrationImage>>,
+}
+
+/// A created pattern that a save upgrades (LIFE-15). It has instances of an
+/// earlier version, or the space holds its tables in another layout.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CreatedUpgrade {
+    /// The position of the new version among the plans of the save.
+    pub plan: usize,
+    /// The plans that its instances leave.
+    pub from: Vec<PlanHash>,
 }
 
 impl Installation {
-    /// The fields are positional. With a migration, an absent provenance
-    /// keeps its place.
+    /// The fields are positional. An absent field before a present one keeps
+    /// its place.
     fn encode(&self) -> Result<Vec<u8>> {
-        if self.migration.is_none() {
+        if self.migration.is_none() && self.created.is_none() {
             return to_bytes(self);
         }
+        let bound = self
+            .ingress_bound
+            .as_ref()
+            .map(|bound| serde_bytes::Bytes::new(bound));
+        let bundle = serde_bytes::Bytes::new(&self.bundle);
+        let Some(created) = &self.created else {
+            return to_bytes(&(
+                &self.compiler_version,
+                bundle,
+                &self.plans,
+                &self.receipt,
+                bound,
+                &self.provenance,
+                &self.migration,
+            ));
+        };
         to_bytes(&(
             &self.compiler_version,
-            serde_bytes::Bytes::new(&self.bundle),
+            bundle,
             &self.plans,
             &self.receipt,
-            self.ingress_bound
-                .as_ref()
-                .map(|bound| serde_bytes::Bytes::new(bound)),
+            bound,
             &self.provenance,
             &self.migration,
+            created,
         ))
     }
 
@@ -159,6 +198,7 @@ pub struct SourceInstall<'a> {
     event: QueuedEvent,
     plans: &'a [SourcePlan<'a>],
     checked: source::CheckedBundle<'a>,
+    created: Vec<CreatedUpgrade>,
 }
 
 impl<'a> SourceInstall<'a> {
@@ -204,6 +244,7 @@ impl<'a> SourceInstall<'a> {
             ingress_bound: Some([0; 8]),
             provenance: None,
             migration: None,
+            created: None,
             compiler_version: record.compiler_version.clone(),
             bundle: bundle.encode()?,
             plans: plans
@@ -233,7 +274,15 @@ impl<'a> SourceInstall<'a> {
             event,
             plans,
             checked: record.validate(plans, Some(files))?,
+            created: Vec::new(),
         })
+    }
+
+    /// Upgrades created patterns in the same commit. The caller has compared
+    /// each one with the plans that its instances leave.
+    pub fn with_created(mut self, created: Vec<CreatedUpgrade>) -> Self {
+        self.created = created;
+        self
     }
 
     pub fn with_signer(mut self, signer: Option<Box<crate::signers::SignedBy>>) -> Self {
@@ -258,6 +307,35 @@ enum Stage<'a> {
     Live(&'a ReleaseMigration),
     Replayed(Vec<MigrationImage>),
 }
+
+impl<'a> Stage<'a> {
+    /// Rebuilds the migration of a replayed save from its record.
+    fn take(self, writer: &Writer<'_>, plan: &ExecutablePlan) -> Result<Published<'a>> {
+        Ok(match self {
+            Self::Live(migration) => Published::Live(migration),
+            Self::Replayed(image) => {
+                Published::Replayed(ReleaseMigration::from_image(writer, plan, image)?)
+            }
+        })
+    }
+}
+
+enum Published<'a> {
+    Live(&'a ReleaseMigration),
+    Replayed(ReleaseMigration),
+}
+
+impl Published<'_> {
+    fn get(&self) -> &ReleaseMigration {
+        match self {
+            Self::Live(migration) => migration,
+            Self::Replayed(migration) => migration,
+        }
+    }
+}
+
+/// The filled tables of the installed pattern, then of each created one.
+type Stages<'a> = Vec<Option<Stage<'a>>>;
 
 impl Sequencer<'_> {
     /// Replays a save at the preceding durable position using only its log
@@ -313,8 +391,18 @@ impl Sequencer<'_> {
                 debug: d.debug.as_deref(),
             })
             .collect::<Vec<_>>();
+        let mut stages = vec![saved.migration.map(Stage::Replayed)];
+        let mut created = Vec::new();
+        for next in saved.created.unwrap_or_default() {
+            stages.push(next.migration.map(Stage::Replayed));
+            created.push(CreatedUpgrade {
+                plan: next.plan as usize,
+                from: next.from.into_iter().map(PlanHash).collect(),
+            });
+        }
         self.commit_source(
             SourceInstall {
+                created,
                 receipt: saved.receipt,
                 signer,
                 signature: event.signature.clone(),
@@ -335,7 +423,7 @@ impl Sequencer<'_> {
             None,
             bound,
             saved.provenance,
-            saved.migration.map(Stage::Replayed),
+            stages,
         )
     }
 
@@ -371,26 +459,53 @@ impl Sequencer<'_> {
             .ok_or(Error::Format("Missing save root"))?
             .plan;
         let lineage = root.header.lineage;
-        let stage = self.store_mut().stage_source(root)?;
+        let mut changing = vec![root];
+        for next in &install.created {
+            let item = install.plans.get(next.plan);
+            changing.push(item.ok_or(Error::Format("Unknown created pattern"))?.plan);
+        }
+        let stages = self.store_mut().stage_source(&changing)?;
         let bound = crate::events::reserved_bound(self.store())?.max(install.event.ingress);
         let evidence = install.event.evidence.as_mut().expect("save payload");
         let mut saved: Installation = from_bytes(evidence)?;
         saved.ingress_bound = Some(bound.to_le_bytes());
         saved.provenance = provenance;
-        saved.migration = stage
-            .as_ref()
-            .map(|stage| self.store().read(|snapshot| stage.image(snapshot.db())))
-            .transpose()?;
+        let mut images = stages
+            .iter()
+            .map(|stage| {
+                stage
+                    .as_ref()
+                    .map(|stage| self.store().read(|snapshot| stage.image(snapshot.db())))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter();
+        saved.migration = images.next().flatten();
+        saved.created = (!install.created.is_empty()).then(|| {
+            install
+                .created
+                .iter()
+                .zip(images)
+                .map(|(next, migration)| CreatedImage {
+                    plan: next.plan as u32,
+                    from: next.from.iter().map(|hash| hash.0).collect(),
+                    migration,
+                })
+                .collect()
+        });
         *evidence = saved.encode()?;
-        let staged = stage.is_some();
+        let staged = stages.iter().any(Option::is_some);
         let report = self.commit_source(
             install,
             image,
             bound,
             saved.provenance,
-            stage.as_ref().map(Stage::Live),
+            stages
+                .iter()
+                .map(|stage| stage.as_ref().map(Stage::Live))
+                .collect(),
         )?;
-        drop(stage);
+        drop(stages);
         if staged {
             // The installation is durable, so a failure here must not report
             // it as failed. The next save of the lineage deletes the rest.
@@ -407,7 +522,7 @@ impl Sequencer<'_> {
         image: Option<&mut MemoryImage>,
         bound: u64,
         provenance: Option<Provenance>,
-        stage: Option<Stage<'_>>,
+        stages: Stages<'_>,
     ) -> Result<BatchReport> {
         let SourceInstall {
             receipt,
@@ -416,10 +531,14 @@ impl Sequencer<'_> {
             event,
             plans,
             checked,
+            created,
         } = install;
         let (root, imports) = plans
             .split_last()
             .ok_or(Error::Format("Missing save root"))?;
+        if created.iter().any(|next| next.plan >= imports.len()) {
+            return Err(Error::Format("Unknown created pattern"));
+        }
         let ingress = event.ingress;
         let mut options = BatchOptions {
             signatures: signature.into_iter().map(|s| (ingress, s)).collect(),
@@ -440,20 +559,32 @@ impl Sequencer<'_> {
                 if let Some(row) = receipt {
                     row.append(writer)?;
                 }
-                let replayed;
-                let migration = match stage {
-                    None => None,
-                    Some(Stage::Live(migration)) => Some(migration),
-                    Some(Stage::Replayed(image)) => {
-                        replayed = ReleaseMigration::from_image(writer, root.plan, image)?;
-                        Some(&replayed)
-                    }
+                let plans = std::iter::once(root.plan)
+                    .chain(created.iter().map(|next| imports[next.plan].plan));
+                let published = stages
+                    .into_iter()
+                    .zip(plans)
+                    .map(|(stage, plan)| stage.map(|s| s.take(writer, plan)).transpose())
+                    .collect::<Result<Vec<_>>>()?;
+                let migration = |index: usize| {
+                    let stage = published.get(index)?.as_ref()?;
+                    Some(stage.get())
                 };
+                let created = created
+                    .iter()
+                    .enumerate()
+                    .map(|(index, next)| CreatedInstall {
+                        plan: imports[next.plan].plan,
+                        from: &next.from,
+                        migration: migration(index + 1),
+                    })
+                    .collect::<Vec<_>>();
                 writer.install(
                     imports,
                     std::slice::from_ref(root),
                     Some(&checked),
-                    migration,
+                    migration(0),
+                    &created,
                     true,
                     None,
                 )
@@ -485,5 +616,42 @@ fn source_evidence_accepts_both_legacy_record_lengths() -> Result<()> {
         assert!(saved.ingress_bound.is_none());
         assert!(saved.receipt.is_none());
     }
+    Ok(())
+}
+
+/// An earlier server knows seven fields. It must refuse a record that also
+/// lists created patterns, because without them it would replay another state.
+#[test]
+fn a_decoder_without_created_patterns_refuses_their_record() -> Result<()> {
+    type Earlier = (
+        String,
+        serde_bytes::ByteBuf,
+        Vec<Declaration>,
+        Option<crate::kept::SaveReceipt>,
+        Option<serde_bytes::ByteBuf>,
+        Option<Provenance>,
+        Option<Vec<MigrationImage>>,
+    );
+    let mut saved = Installation {
+        compiler_version: "compiler".into(),
+        bundle: b"bundle".to_vec(),
+        plans: vec![],
+        receipt: None,
+        ingress_bound: Some([1; 8]),
+        provenance: None,
+        migration: Some(vec![]),
+        created: None,
+    };
+    from_bytes::<Earlier>(&saved.encode()?)?;
+    saved.created = Some(vec![CreatedImage {
+        plan: 0,
+        from: vec![[2; 32]],
+        migration: None,
+    }]);
+    let evidence = saved.encode()?;
+    assert!(from_bytes::<Earlier>(&evidence).is_err());
+    let read: Installation = from_bytes(&evidence)?;
+    assert!(read.canonical(&evidence)?);
+    assert_eq!(read.created.unwrap()[0].from, [[2; 32]]);
     Ok(())
 }

@@ -78,6 +78,8 @@ pub enum Error {
     /// This build cannot decode a plan that declares the rows of the lineage.
     Undecoded(LineageId),
     WriteDenied(Location),
+    /// The row does not fit the fields that a later version gave its table.
+    LayoutChanged(Location),
     Floors(Vec<FloorFailure>),
     RecoveryRefused(RecoveryRefusalReport),
     StaleBranch,

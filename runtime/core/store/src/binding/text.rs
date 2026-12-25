@@ -654,7 +654,7 @@ mod tests {
             let record = bundle();
             let source = record.validate(&plans, None).unwrap();
             store
-                .write(|w| w.install(&[], &plans, Some(&source), Some(&stage), true, None))
+                .write(|w| w.install(&[], &plans, Some(&source), Some(&stage), &[], true, None))
                 .unwrap();
             assert!(published(&store, idx, &next, 3));
         }

@@ -239,9 +239,10 @@ impl Snapshot<'_> {
             if through >= batch
                 && let Some(field) = schema.fields.get(&id)
             {
-                // A later save can have made the field optional.
+                // A later version can give the field another type. The default
+                // says nothing about that one.
                 if !field.accepts(&value) {
-                    return Err(Error::Format("Invalid column introduction"));
+                    continue;
                 }
                 added.insert(id, value);
             }

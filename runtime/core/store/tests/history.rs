@@ -842,6 +842,65 @@ fn undo_row_lifetimes() {
     }
 }
 
+/// A table without rows takes another type for a field. The rows that it lost
+/// have the old one, so neither an undo nor a recovery brings them back.
+#[test]
+fn a_deleted_row_does_not_return_to_a_field_with_another_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    let mut written = row(1, 1);
+    written.fields.insert(2, Value::Int(2));
+    submit(&mut s, 1, writes(vec![written], &[]));
+    submit(&mut s, 2, writes(vec![], &[1]));
+    let mut p = plan();
+    let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+    fields.get_mut(&FieldId(2)).unwrap().ty.ty = TypeId(1);
+    let mut row_type = BTreeMap::new();
+    row_type.extend(fields.iter().map(|(&id, field)| (id, field.ty.clone())));
+    p.types[2] = TypeDef::Row { fields: row_type };
+    s.install_plan(&p).unwrap();
+    for restored in [
+        undo(&mut s, 2, input(3)).map(|_| ()),
+        recover(&mut s, 1, input(4)).map(|_| ()),
+    ] {
+        assert!(
+            matches!(&restored, Err(Error::LayoutChanged(at)) if *at == location(1, None)),
+            "{restored:?}"
+        );
+    }
+    assert!(get(&s, 1).is_none());
+}
+
+/// The store keeps the default of an added column for the rows from before. It
+/// does not apply to a field that has another type now.
+#[test]
+fn a_recovery_ignores_the_default_of_a_field_with_another_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 1)], &[]));
+    submit(&mut s, 2, writes(vec![], &[1]));
+    let mut p = plan();
+    p.constants.push(plan::Constant::Value {
+        ty: TypeId(0),
+        value: plan::Literal::Int { value: 42 },
+    });
+    for (ty, default) in [(TypeId(0), Some(plan::ConstantId(0))), (TypeId(1), None)] {
+        let fields = &mut p.relations.get_mut(&R.relation).unwrap().fields;
+        let mut added = fields[&FieldId(2)].clone();
+        added.ty.ty = ty;
+        added.ty.optional = false;
+        added.default = default;
+        fields.insert(FieldId(4), added);
+        s.install_plan(&p).unwrap();
+    }
+    recover(&mut s, 2, input(3)).unwrap();
+    let restored = undo(&mut s, 2, input(4));
+    assert!(
+        matches!(&restored, Err(Error::LayoutChanged(at)) if *at == location(1, None)),
+        "{restored:?}"
+    );
+}
+
 fn sender(mut overlay: EventOverlay, limits: SenderLimits) -> EventOverlay {
     overlay.sender_limits = Some(limits);
     overlay

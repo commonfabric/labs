@@ -311,7 +311,7 @@ impl Tab {
     async fn open(older: &Older, view: &str) -> Self {
         let url = format!("ws://{}/ws", older.server.addr);
         let mut socket = socket::authenticate_url(url, 1).await;
-        let view = older.lock.views.active[&format!("entry#Card.{view}")];
+        let view = older.view(view);
         let request = subscription(older.card.0, older.card.1, view);
         let ServerMessage::First(first) = open_view(&mut socket, request).await else {
             panic!("The view is refused")
@@ -341,7 +341,7 @@ impl Tab {
 /// Two rows of a view of the card, after the one that `cursor` names.
 async fn window(older: &Older, view: &str, cursor: Vec<u8>) -> FirstMessage {
     let mut tab = older.server.connect(1).await;
-    let view = older.lock.views.active[&format!("entry#Card.{view}")];
+    let view = older.view(view);
     let request = subscription(older.card.0, older.card.1, view);
     let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
         unreachable!()

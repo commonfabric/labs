@@ -31,7 +31,7 @@ pub use parked::{ParkedRead, is_unused};
 mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
-pub use release::{LayoutChange, ReleaseMigration};
+pub use release::ReleaseMigration;
 pub mod groups;
 mod retention;
 mod rows;
@@ -59,8 +59,9 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    CodecError, ExecutablePlan, FieldId, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef,
-    RelationId, decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
+    CodecError, ExecutablePlan, FieldId, LineageId, PlanHash, PlanTable, PolicyDef, PolicyId,
+    RelationDef, RelationId, SubPlanTarget, SubPlanUse, SubPlanUseId, decode_hashed_executable,
+    encode_executable, executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -86,7 +87,7 @@ pub(crate) use rows::{
 };
 pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, Window};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
-pub use source_event::SourceInstall;
+pub use source_event::{CreatedUpgrade, SourceInstall};
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
@@ -566,12 +567,25 @@ fn visit_retained_plans(db: &Database, mut visit: impl FnMut(PlanHash, Retained)
     })
 }
 
+/// The plans that a plan names by their hash.
+pub fn linked_plans(
+    sub_plans: &PlanTable<SubPlanUseId, SubPlanUse>,
+) -> impl Iterator<Item = PlanHash> + '_ {
+    sub_plans.values().filter_map(|sub| match sub.target {
+        SubPlanTarget::Plan { hash } => Some(hash),
+        SubPlanTarget::Reference { .. } => None,
+    })
+}
+
 /// The declarations history reads need from one retained executable.
 pub struct PlanDeclarations {
     pub lineage: LineageId,
     pub relations: BTreeMap<RelationId, RelationDef>,
     pub(crate) hash: PlanHash,
     pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
+    /// The plans that this one names, such as those of the patterns that it
+    /// creates.
+    pub(crate) links: Vec<PlanHash>,
 }
 
 /// The declarations of the retained plans that this build can decode.
@@ -1100,6 +1114,7 @@ impl Store {
                 lineage: plan.header.lineage,
                 relations: plan.relations,
                 policies: plan.policies,
+                links: linked_plans(&plan.sub_plans).collect(),
             }),
             Err(plan) => retained.undecoded.push(plan.lineage),
         })?;
@@ -1256,7 +1271,7 @@ impl Store {
                     return Err(Error::Format("Cannot save a followed lineage"));
                 }
             }
-            writer.install(&[], plans, source.as_ref(), None, false, visibility)
+            writer.install(&[], plans, source.as_ref(), None, &[], false, visibility)
         })
     }
 
@@ -2128,6 +2143,14 @@ pub struct Writer<'a> {
     pub(crate) enqueued_internal: RefCell<BTreeSet<u64>>,
 }
 
+/// A created pattern that a save upgrades together with the installed one.
+struct CreatedInstall<'a> {
+    plan: &'a ExecutablePlan,
+    /// The plans that its instances leave.
+    from: &'a [PlanHash],
+    migration: Option<&'a ReleaseMigration>,
+}
+
 type Visibility<'a> = dyn FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId> + 'a;
 
 impl Writer<'_> {
@@ -2202,19 +2225,104 @@ impl Writer<'_> {
             &[SourcePlan::plain(plan)],
             None,
             migration,
+            &[],
             false,
             None,
         )?;
-        self.advance_instances(plan, executable_hash(plan)?)
+        self.advance_instances(plan, executable_hash(plan)?, &[])
+    }
+
+    /// Changes the stored tables to the layout of a plan. The class dictionary
+    /// and a new index are published by the same transaction, including on
+    /// source-event replay.
+    fn install_layout(
+        &self,
+        db: &Database,
+        catalog: &mut Catalog,
+        plan: &ExecutablePlan,
+        retirement: bool,
+        mut visibility: Option<&mut Visibility<'_>>,
+    ) -> Result<PlanHash> {
+        let invalid = |_| Error::Format("Invalid index visibility label");
+        let labels = OnceCell::new();
+        let mut tx = None;
+        catalog.install(db, plan, retirement, &mut |key, index, row| {
+            if let Some(custom) = visibility.as_mut() {
+                return custom(key, index, row);
+            }
+            let def = &plan.relations[&key.relation];
+            let public = commonfabric_core_kernel::FactoredLabel::default();
+            if row
+                .index_label(def, index, |id| (id == 0).then_some(&public))
+                .is_some()
+            {
+                return Ok(0);
+            }
+            let base = labels.get_or_init(|| crate::labels::LabelStore::load_db(&db.read_only()));
+            let base = base
+                .as_ref()
+                .map_err(|_| Error::Format("Cannot load label dictionary"))?;
+            let shape = row
+                .index_label(def, index, |id| base.class_shape(id))
+                .ok_or(Error::Format("Unknown index label class"))?;
+            if let Some(id) = base.find_class(&shape) {
+                return Ok(id);
+            }
+            if tx.is_none() {
+                tx = Some(base.batch_writer(self).map_err(invalid)?);
+            }
+            tx.as_mut()
+                .unwrap()
+                .intern_class_shape(&shape)
+                .map_err(invalid)
+        })
+    }
+
+    /// Gives the created patterns of a save their new tables. The instances of
+    /// both patterns share one set of tables, so a list that one passes to the
+    /// other must keep the layout that the installed pattern needs.
+    fn upgrade_created<'a>(
+        &self,
+        db: &Database,
+        catalog: &mut Catalog,
+        root: &ExecutablePlan,
+        created: &[CreatedInstall<'a>],
+    ) -> Result<Vec<crate::instances::Successor<'a>>> {
+        let installed = catalog.schemas.clone();
+        let mut successors = Vec::new();
+        for next in created {
+            if let Some(stage) = next.migration {
+                stage.publish(db, catalog, next.plan)?;
+            }
+            let hash = self.install_layout(db, catalog, next.plan, true, None)?;
+            successors.extend(next.from.iter().map(|&from| crate::instances::Successor {
+                from,
+                plan: next.plan,
+                hash,
+            }));
+        }
+        for &relation in root.relations.keys() {
+            let key = RelationKey {
+                lineage: root.header.lineage,
+                relation,
+            };
+            if catalog.schemas.get(&key) != installed.get(&key) {
+                return Err(Error::Format("Incompatible child layout"));
+            }
+        }
+        Ok(successors)
     }
 
     /// Stages one complete schema change for publication after sync.
+    // The callers name the parts of one save, and each is optional.
+    #[allow(clippy::too_many_arguments)]
     fn install(
         &self,
         imports: &[SourcePlan<'_>],
         plans: &[SourcePlan<'_>],
         source: Option<&source::CheckedBundle<'_>>,
         migration: Option<&ReleaseMigration>,
+        created: &[CreatedInstall<'_>],
         retirement: bool,
         mut visibility: Option<&mut Visibility<'_>>,
     ) -> Result<()> {
@@ -2223,8 +2331,9 @@ impl Writer<'_> {
             if let Some(stage) = migration {
                 stage.publish(db, &mut catalog, plans[0].plan)?;
             }
-            // An import supplies code to the root instance. It has no separate
-            // durable layout and does not supersede another declaration.
+            // An import supplies code to the root instance. It has a durable
+            // layout only where the root creates instances of it, and it does
+            // not supersede another declaration.
             if let Some(source) = source {
                 source::prepare_history(db)?;
                 for item in imports {
@@ -2233,48 +2342,20 @@ impl Writer<'_> {
                 }
             }
             for item in plans {
-                // The class dictionary and the new index are published by the
-                // same transaction, including on source-event replay.
-                let invalid = |_| Error::Format("Invalid index visibility label");
-                let labels = OnceCell::new();
-                let mut tx = None;
-                let hash = catalog.install(db, item.plan, retirement, &mut |key, index, row| {
-                    if let Some(custom) = visibility.as_mut() {
-                        return custom(key, index, row);
-                    }
-                    let def = &item.plan.relations[&key.relation];
-                    let public = commonfabric_core_kernel::FactoredLabel::default();
-                    if row
-                        .index_label(def, index, |id| (id == 0).then_some(&public))
-                        .is_some()
-                    {
-                        return Ok(0);
-                    }
-                    let base =
-                        labels.get_or_init(|| crate::labels::LabelStore::load_db(&db.read_only()));
-                    let base = base
-                        .as_ref()
-                        .map_err(|_| Error::Format("Cannot load label dictionary"))?;
-                    let shape = row
-                        .index_label(def, index, |id| base.class_shape(id))
-                        .ok_or(Error::Format("Unknown index label class"))?;
-                    if let Some(id) = base.find_class(&shape) {
-                        return Ok(id);
-                    }
-                    if tx.is_none() {
-                        tx = Some(base.batch_writer(self).map_err(invalid)?);
-                    }
-                    tx.as_mut()
-                        .unwrap()
-                        .intern_class_shape(&shape)
-                        .map_err(invalid)
-                })?;
+                let hash = self.install_layout(
+                    db,
+                    &mut catalog,
+                    item.plan,
+                    retirement,
+                    visibility.as_deref_mut(),
+                )?;
                 let lineage = item.plan.header.lineage;
                 // A save copies the values of the rows that it moves.
                 let copies = source.is_some();
                 self.adopt_text(active_plan(db, lineage)?, item.plan, hash, &catalog, copies)?;
                 if source.is_some() {
-                    self.advance_instances(item.plan, hash)?;
+                    let successors = self.upgrade_created(db, &mut catalog, item.plan, created)?;
+                    self.advance_instances(item.plan, hash, &successors)?;
                 }
                 // Recovery checks the live declarations even when historical
                 // versions remain addressable by their executable hash.
@@ -2672,7 +2753,13 @@ fn migrate(
 ) -> Result<()> {
     let previous = catalog.schema(key)?;
     let table = &schema.table(key);
-    check_retained_fields(previous, schema, retirement)?;
+    // An empty table has no value to keep.
+    let empty = db
+        .query(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |_| Ok(()))?
+        .is_empty();
+    if !empty {
+        check_retained_fields(previous, schema, retirement)?;
+    }
     if columns::add(db, key, plan, previous, schema)? {
         return Ok(());
     }

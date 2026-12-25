@@ -855,3 +855,127 @@ fn a_public_field_that_becomes_private_takes_the_policy_name_of_an_earlier_outpu
         "{changes:?}"
     );
 }
+
+/// A page that creates notes. A note has a private field, a list and handlers.
+const BOARD: &str = r#"
+import {handler,pattern,type Confidential,type Default,type InstanceRef,type JSX,type PatternState,type Verb,UI} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"did:example:owner"}];
+interface Shown {
+    title:string; secret:Confidential<string,Owner>; hide:Verb<void>; add:Verb<void>;
+    texts:{text:string}[]; [UI]:JSX.Element;
+}
+interface Bare {}
+type Line = {text:string; rank:Default<number,0>};
+type NoteInput = {title:Default<string,"Note">; secret:Confidential<Default<string,"unset">,Owner>; lines:Default<Line[],[]>};
+const hide = handler<void,Pick<NoteInput,"secret">>((_,s)=>{ s.secret = "hidden"; });
+const add = handler<void,Pick<NoteInput,"lines">>((_,s)=>{ s.lines.push({text:"added line", rank:9}); });
+export const Note = pattern<NoteInput,Shown>((s:PatternState<NoteInput>)=>({
+    title:s.title, secret:s.secret, hide:hide(s), add:add(s),
+    texts:s.lines.map(line=>({text:line.text})),
+    [UI]: <article><h1>{s.title}</h1>{s.lines.map(line=><p>{line.text}</p>)}</article>
+}));
+type Board = {notes:Default<{name:string; piece:InstanceRef<Bare>}[],[]>};
+const make = handler<void,Board>((_,s)=>{
+    const name = s.notes.length === 0 ? "first" : "second";
+    const piece:InstanceRef<Bare> = Note({title:name, lines:[{text:`${name} line`, rank:7}]});
+    s.notes.push({name, piece});
+});
+export const Page = pattern((s:PatternState<Board>)=>({
+    make:make(s), [UI]: <main>{s.notes.map(n=><p>{n.name}</p>)}</main>
+}));
+"#;
+
+/// The versions of the created pattern in two bundles, compared as a save does.
+fn upgrade_created(edited: &str) -> Result<Vec<SchemaChange>, UpgradeRejection> {
+    let note = |source: &str, mode, lock: Option<&PlanLock>| {
+        let response = compile(source, mode, lock);
+        let CompileResponse::Analyzed {
+            executable: Some(output),
+            ..
+        } = response
+        else {
+            panic!("{response:?}");
+        };
+        let link = output
+            .links
+            .iter()
+            .find(|link| link.root.ends_with("#Note"));
+        let plan = decode_executable(&link.unwrap().plan_bytes).unwrap();
+        (output.updated_lock, plan)
+    };
+    let (before, old) = note(BOARD, LockMode::Init, None);
+    let (after, new) = note(edited, LockMode::Update, Some(&before));
+    let (old, new) = (verify_plan(&old).unwrap(), verify_plan(&new).unwrap());
+    let locks = LockUpgradeInput {
+        current: &before.upgrade_snapshot().unwrap(),
+        candidate: &after.upgrade_snapshot().unwrap(),
+    };
+    let mut input = UpgradeCheckInput::new(&old, &new, locks);
+    input.created = true;
+    verify_upgrade(&input).map(|plan| plan.changes)
+}
+
+/// The page refers to its notes through an interface. A note's `[UI]` for the
+/// page has the number of that interface, which the lock keeps with the exports.
+#[test]
+fn a_created_pattern_is_compared_with_its_own_earlier_version() {
+    assert_eq!(upgrade_created(BOARD), Ok(vec![]));
+    let edit = |parts: &[(&str, &str)]| {
+        parts.iter().fold(BOARD.to_owned(), |source, (from, to)| {
+            assert_eq!(source.matches(from).count(), 1, "{from}");
+            source.replace(from, to)
+        })
+    };
+    let toned = edit(&[
+        (
+            "type Line = {",
+            r#"type Line = {tone:Default<string,"calm">; "#,
+        ),
+        ("({text:line.text})", "({text:line.text+line.tone})"),
+    ]);
+    let changes = upgrade_created(&toned).unwrap();
+    let added = |c: &SchemaChange| {
+        matches!(
+            c.change,
+            Change::AddedField {
+                default: Some(_),
+                ..
+            }
+        )
+    };
+    assert!(changes.len() == 1 && added(&changes[0]), "{changes:?}");
+    let retyped = edit(&[
+        ("rank:Default<number,0>", r#"rank:Default<string,"low">"#),
+        ("rank:9", r#"rank:"nine""#),
+        ("rank:7", r#"rank:"seven""#),
+    ]);
+    let refused = upgrade_created(&retyped);
+    assert!(
+        matches!(
+            refused,
+            Err(UpgradeRejection::IncompatibleTypeWithoutMigration(_))
+        ),
+        "{refused:?}"
+    );
+    let owned = edit(&[
+        ("type NoteInput = {", "type NoteInput = {maker:string; "),
+        ("Note({title:name,", "Note({maker:name, title:name,"),
+    ]);
+    let refused = upgrade_created(&owned);
+    assert!(
+        matches!(refused, Err(UpgradeRejection::MissingInput(_))),
+        "{refused:?}"
+    );
+    let public = edit(&[
+        (
+            r#"secret:Confidential<Default<string,"unset">,Owner>"#,
+            r#"secret:Default<string,"unset">"#,
+        ),
+        ("secret:Confidential<string,Owner>", "secret:string"),
+    ]);
+    let refused = upgrade_created(&public);
+    assert!(
+        matches!(refused, Err(UpgradeRejection::LoosenedConfidentiality(_))),
+        "{refused:?}"
+    );
+}

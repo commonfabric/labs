@@ -229,6 +229,14 @@ impl Snapshot<'_> {
             .transpose()
     }
 
+    /// Whether a row from the history still has the form of its table. A table
+    /// can change the type of a field while it is empty.
+    pub(crate) fn accepts_row(&self, relation: RelationKey, row: &Row) -> Result<bool> {
+        let schema = self.catalog.schema(relation)?;
+        let mut fields = std::borrow::Cow::Borrowed(&row.fields);
+        Ok(schema.normalize_values(&mut fields).is_ok())
+    }
+
     /// Checks whether a new text site can start with no postings.
     pub fn relation_is_empty(&self, relation: RelationKey) -> Result<bool> {
         let table = self.catalog.schema(relation)?.table(relation);

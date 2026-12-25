@@ -1116,7 +1116,7 @@ pub(crate) mod tests {
             Between::Writes => {}
             Between::Interrupted => store.write(|w| w.unpublish_text_site(index)).unwrap(),
             Between::OtherPlan => store
-                .write(|w| w.advance_instances(&plan, successor))
+                .write(|w| w.advance_instances(&plan, successor, &[]))
                 .unwrap(),
         }
         let new = replacement.map(|text| row(1, text));
@@ -1169,7 +1169,9 @@ pub(crate) mod tests {
             assert!(!bytes.windows(token.len()).any(|s| s == token.as_bytes()));
         }
         if between == Between::OtherPlan {
-            store.write(|w| w.advance_instances(&plan, hash)).unwrap();
+            store
+                .write(|w| w.advance_instances(&plan, hash, &[]))
+                .unwrap();
         }
         let rebuilt = ensure(&mut store, hash);
         assert_eq!(rebuilt.sites[&plan.header.lineage][&QUERY].index, index);

@@ -208,18 +208,30 @@ from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `policy`, and none
 of its changes are saved.
 
-The first instance of a pattern gives the space the tables for all its later
-instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The instances that
-exist keep their version of the pattern and go on working. A row that one of
-them adds has the default of each field that its version lacks. What a person
-enters there for a field that you removed is not kept. Creation is also
-refused when its view starts to need another index, for example for the first
-five rows of a list in another order. The server's log names the pattern or the
-list whose fields or indexes changed. Creation works again when you save the
-earlier version. A new list is no problem, because it gets a table of its own.
-Another index for a list that the installed pattern shares with it is no problem
-either, because saving the installed pattern adds the index.
+When you save a new version of a pattern, the instances that it has created take
+the new version of their own pattern in the same step. A new field gets its
+default in all of them. The save is refused when existing instances cannot take
+the new version, for example because a field has another type, because a new field
+has no default, or because a policy admits more readers. The message names the
+created pattern and what is wrong. No migration reaches a created pattern. Undo
+the change, or give the pattern another name. When the compiler then asks whether
+the new pattern continues the old one, retire the old names. The existing
+instances keep their last version and their data, and the new pattern begins
+without instances. The same happens to the instances of a pattern that you remove
+from the source.
+
+An instance that keeps an earlier version goes on working. If you passed it a
+list and later add a field there, a row that the instance adds has the default of
+that field. A save that takes away or changes a field which the instance needs in
+that list is refused.
+
+A created pattern without instances can change in any way.
+
+A space that follows the releases of a pattern does not yet move created
+instances when it installs a release. They keep their version until someone saves
+the pattern in that space. If a release added a field to the created pattern or
+changed the type of one, an event that creates an instance is refused there with
+`unavailable`.
 
 ```tsx
 // Shown as a compiled pattern.

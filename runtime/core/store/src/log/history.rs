@@ -163,18 +163,15 @@ pub(crate) fn trim_one(
         )?;
     }
     let next = floor + 1;
-    if !db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE name='retired_instances'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
-        db.execute(
-            "DELETE FROM retired_instances WHERE removed_batch <= ?",
-            [next],
-        )?;
+    for (table, batch) in [
+        ("retired_instances", "removed_batch"),
+        ("moved_instances", "moved_batch"),
+    ] {
+        let present = "SELECT 1 FROM sqlite_schema WHERE name=?";
+        if !db.query(present, [table], |_| Ok(()))?.is_empty() {
+            let delete = format!("DELETE FROM {table} WHERE {batch} <= ?");
+            db.execute(&delete, [next])?;
+        }
     }
     db.execute(
         "INSERT INTO meta VALUES ('history_floor', ?)

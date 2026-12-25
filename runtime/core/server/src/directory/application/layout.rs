@@ -1,6 +1,6 @@
 //! Rows of a table that a later plan laid out than the one the instance runs.
 //! All instances of a lineage share its tables, and a save gives them the
-//! fields and the indexes of the installed plan. An instance that stays on an
+//! fields and the indexes of the installed version. An instance that stays on an
 //! earlier plan reads and writes these rows with its own fields.
 
 use crate::{
@@ -12,7 +12,7 @@ use commonfabric_core_exec::{client::ConfirmedRow, upgrade::missing_defaults};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
-    binding::{Error, Reader, Result, Row, Snapshot},
+    binding::{Error, Reader, Result, Row, Snapshot, linked_plans},
     labels::LabelStore,
     schema::{Index, RelationKey, Value},
 };
@@ -21,8 +21,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-/// The installed plan, if its table for `relation` does not have the fields
-/// and the indexes that `def` declares.
+/// The installed version of the plan that laid out the table of `relation`, if
+/// the table does not have the fields and the indexes that `def` declares. It
+/// is the installed plan, or that of a pattern which the installed one creates.
 pub(super) fn installed_plan(
     plans: &SpacePlans,
     snapshot: &Snapshot<'_>,
@@ -32,16 +33,35 @@ pub(super) fn installed_plan(
     if snapshot.follows(relation, def) {
         return Ok(None);
     }
-    let Some(hash) = snapshot.active_plan(relation.lineage)? else {
+    let Some(root) = snapshot.active_plan(relation.lineage)? else {
         return Ok(None);
     };
-    let Some(bytes) = snapshot.plan_bytes(hash)? else {
-        return Ok(None);
-    };
-    Ok(plans
-        .declared_in_snapshot(hash, &bytes)
-        .filter(|plan| plan.relations.contains_key(&relation.relation))
-        .map(|plan| (hash, plan)))
+    let mut hashes = vec![root];
+    let mut next = 0;
+    while let Some(&hash) = hashes.get(next) {
+        next += 1;
+        let Some(bytes) = snapshot.plan_bytes(hash)? else {
+            continue;
+        };
+        let Some(plan) = plans.declared_in_snapshot(hash, &bytes) else {
+            continue;
+        };
+        if plan.header.lineage != relation.lineage {
+            continue;
+        }
+        // Instances can keep a table from following the pattern that the
+        // installed one creates (LIFE-15).
+        let table = plan.relations.get(&relation.relation);
+        if table.is_some_and(|table| hash == root || snapshot.follows(relation, table)) {
+            return Ok(Some((hash, plan)));
+        }
+        for link in linked_plans(&plan.sub_plans) {
+            if !hashes.contains(&link) {
+                hashes.push(link);
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// How a table stores the rows that an event writes.

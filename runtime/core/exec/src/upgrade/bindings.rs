@@ -3,8 +3,49 @@
 use super::*;
 use crate::space_instance::{PrivatePlan, SpaceInstance};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
+use commonfabric_core_store::instances::{Leaves, Moving, RetainedBinding, VerbSource};
 use commonfabric_core_verify::{PlanSchema, StoredPlan};
+
+/// One pattern before and after an upgrade.
+#[derive(Clone, Copy)]
+pub(crate) struct Versions<'a> {
+    pub old: &'a PlanSchema<'a>,
+    pub new: &'a VerifiedPlan<'a>,
+}
+
+/// The patterns whose instances one upgrade moves. Those that another pattern
+/// creates are listed by the plan that their instances leave.
+pub(crate) struct Moves<'a> {
+    pub installed: Versions<'a>,
+    pub created: BTreeMap<PlanHash, Versions<'a>>,
+}
+
+impl<'a> Moves<'a> {
+    /// An upgrade that moves no created instance.
+    pub fn installed(old: &'a PlanSchema<'a>, new: &'a VerifiedPlan<'a>) -> Self {
+        Self {
+            installed: Versions { old, new },
+            created: BTreeMap::new(),
+        }
+    }
+
+    fn versions(&self, leaves: Leaves) -> Option<Versions<'a>> {
+        match leaves {
+            Leaves::Installed => Some(self.installed),
+            Leaves::Created(from) => self.created.get(&from).copied(),
+        }
+    }
+}
+
+/// A binding that the versions after an upgrade do not accept.
+pub(crate) struct Broken {
+    pub reason: UpgradeRejection,
+    /// The plans that the created instances at its two ends leave.
+    pub created: Vec<PlanHash>,
+    /// The plan and the input of a created instance that takes the binding and
+    /// does not move. It is absent if this server cannot read that plan.
+    pub stays: Option<(PlanHash, InputId)>,
+}
 
 /// A verb that a pattern calls under other argument names than the plan of the
 /// provider has.
@@ -16,25 +57,33 @@ pub struct UnmatchedCall {
 }
 
 /// Finds the calls that end as `plan-changed` after an update that
-/// [`broken_binding`] accepts (XSPACE-37).
+/// [`broken_binding`] accepts (XSPACE-37). A pattern and the instances that it
+/// creates take their new versions together, so calls between them match.
 pub fn unmatched_calls(
     store: &Store,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<BTreeSet<UnmatchedCall>> {
     let mut calls = BTreeSet::new();
-    let version = |instance: Instance| (instance.plan, None);
-    check_bindings(store, View::Home, old, new, version, &mut calls)?;
+    check_home(store, &Moves::installed(old, new), &mut calls)?;
+    calls.retain(|call| call.caller != call.provider);
     Ok(calls)
 }
 
-pub(crate) fn broken_binding(
+pub(crate) fn broken_binding(store: &Store, moves: &Moves<'_>) -> binding::Result<Option<Broken>> {
+    check_home(store, moves, &mut BTreeSet::new())
+}
+
+fn check_home(
     store: &Store,
-    old: &PlanSchema<'_>,
-    new: &VerifiedPlan<'_>,
-) -> binding::Result<Option<UpgradeRejection>> {
+    moves: &Moves<'_>,
+    calls: &mut BTreeSet<UnmatchedCall>,
+) -> binding::Result<Option<Broken>> {
+    let lineage = moves.installed.old.header.lineage;
+    let created = moves.created.keys().copied().collect();
+    let moving = store.read(|s| s.moving_instances(lineage, &created))?;
     let version = |instance: Instance| (instance.plan, None);
-    check_bindings(store, View::Home, old, new, version, &mut BTreeSet::new())
+    check_bindings(store, View::Home { moving: &moving }, moves, version, calls)
 }
 
 pub(super) fn require_generation_bindings(
@@ -45,10 +94,13 @@ pub(super) fn require_generation_bindings(
 ) -> Result<()> {
     // The provider and consumer can live in distinct generation stores.
     let lineage = input.current.header.lineage;
-    let mut moving = home.read(|s| s.moving_instances(lineage))?;
+    // A release moves no created instance.
+    let created = BTreeSet::new();
+    let mut moving = home.read(|s| s.moving_instances(lineage, &created))?;
     for store in stores {
-        moving.extend(store.read(|s| s.moving_instances(lineage))?);
+        moving.extend(store.read(|s| s.moving_instances(lineage, &created))?);
     }
+    let moves = Moves::installed(input.current, input.candidate);
     let check = |snapshot: Option<&binding::Snapshot<'_>>| {
         check_bindings(
             home,
@@ -57,8 +109,7 @@ pub(super) fn require_generation_bindings(
                 stores,
                 moving: &moving,
             },
-            input.current,
-            input.candidate,
+            &moves,
             // The stored hashes authenticate the edge in its physical store.
             // Publication changes the schema selected for an unpinned peer.
             |instance| {
@@ -73,12 +124,12 @@ pub(super) fn require_generation_bindings(
             &mut BTreeSet::new(),
         )
     };
-    if let Some(reason) = check(None)? {
-        return Err(Error::Rejected(reason));
+    if let Some(broken) = check(None)? {
+        return Err(Error::Rejected(broken.reason));
     }
     for store in stores {
-        if let Some(reason) = store.read(|snapshot| check(Some(snapshot)))? {
-            return Err(Error::Rejected(reason));
+        if let Some(broken) = store.read(|snapshot| check(Some(snapshot)))? {
+            return Err(Error::Rejected(broken.reason));
         }
     }
     Ok(())
@@ -112,25 +163,27 @@ pub(crate) fn broken_branch_binding<'a>(
     new: &VerifiedPlan<'_>,
     version: impl Fn(LineageId) -> Option<(PlanHash, Option<PrivatePlan<'a>>)>,
 ) -> binding::Result<Option<UpgradeRejection>> {
-    check_bindings(
+    let broken = check_bindings(
         space.store(),
         View::Branch {
             space,
             base,
             removed,
         },
-        old,
-        new,
+        &Moves::installed(old, new),
         |instance| version(instance.lineage).unwrap_or((instance.plan, None)),
         &mut BTreeSet::new(),
-    )
+    )?;
+    Ok(broken.map(|broken| broken.reason))
 }
 
 enum View<'a> {
-    Home,
+    Home {
+        moving: &'a Moving,
+    },
     Cutover {
         snapshot: Option<&'a binding::Snapshot<'a>>,
-        moving: &'a BTreeSet<Id>,
+        moving: &'a Moving,
         stores: &'a [&'a Store],
     },
     Branch {
@@ -171,18 +224,33 @@ impl View<'_> {
 fn check_bindings<'a>(
     store: &Store,
     view: View<'_>,
-    old: &PlanSchema<'_>,
-    new: &VerifiedPlan<'_>,
+    moves: &Moves<'_>,
     version: impl Fn(Instance) -> (PlanHash, Option<PrivatePlan<'a>>),
     calls: &mut BTreeSet<UnmatchedCall>,
-) -> binding::Result<Option<UpgradeRejection>> {
+) -> binding::Result<Option<Broken>> {
     let mut plans = BTreeMap::new();
     let mut delegates = BTreeMap::new();
-    let mut consumer = old.header.lineage;
+    let lineage = moves.installed.old.header.lineage;
+    let mut consumer = lineage;
+    let mut created = Vec::new();
+    let mut stays = None;
     let fits = store.read(|home| {
         let accepts = |edge: RetainedBinding| {
             consumer = edge.child.lineage;
-            let external = edge.consumer_moves && !edge.provider_moves
+            stays = (edge.child_linked && edge.consumer_moves.is_none())
+                .then_some((edge.child.plan, edge.input));
+            created = [edge.consumer_moves, edge.provider_moves]
+                .into_iter()
+                .flatten()
+                .filter_map(|leaves| match leaves {
+                    Leaves::Installed => None,
+                    Leaves::Created(from) => Some(from),
+                })
+                .collect();
+            let consumes = edge.consumer_moves.and_then(|leaves| moves.versions(leaves));
+            let provides = edge.provider_moves.and_then(|leaves| moves.versions(leaves));
+            let external = provides.is_none()
+                && consumes.is_some()
                 && matches!(edge.binding.source,Source::Instance(_))
                 && view.find(home, |s| s.external_instance(edge.provider))?.is_some();
             if let View::Branch {
@@ -205,21 +273,21 @@ fn check_bindings<'a>(
                     }
                 }
             }
-            if edge.consumer_moves && !input_fits(old, new, &edge) {
+            if consumes.is_some_and(|v| !input_fits(v.old, v.new, &edge)) {
                 return Ok(false);
             }
             // The remote plan is checked at use. Do not look up its address
             // digest as a local endpoint or permit a stronger minimum.
-            if external {
+            if let Some(Versions { old, new }) = consumes.filter(|_| external) {
                 return Ok(edge.child.plan == old.hash() && handle_identity_fits(old,&edge)
                     && edge.binding.fields.is_empty() && !edge.binding.allow_skip
                     && new.accepts_export(new.inputs[&edge.input].ty,old,old.inputs[&edge.input].ty)
                     && retained_queries(old, new, edge.input));
             }
             let handle = matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_));
-            let peer = if edge.consumer_moves && edge.provider_moves {
+            let peer = if consumes.is_some() && provides.is_some() {
                 None
-            } else if edge.consumer_moves
+            } else if consumes.is_some()
                 && (handle || matches!(edge.binding.source, Source::Reference(_)))
             {
                 let Some((provider, linked)) = view.find(home, |s| {
@@ -252,10 +320,11 @@ fn check_bindings<'a>(
             if handle {
                 let hash = edge.child.plan;
                 let stored;
-                let schema = if hash == old.hash() {
-                    old
+                let schema = if let Some(v) = consumes.filter(|v| v.old.hash() == hash) {
+                    v.old
                 } else {
                     if !load_plan(store, home, &view, hash, None, &mut plans)? {
+                        stays = None;
                         return Ok(false);
                     }
                     stored = plans[&hash].schema();
@@ -273,12 +342,16 @@ fn check_bindings<'a>(
                 installed = plans[&hash].schema();
                 &installed
             } else {
-                new
+                // Without a peer, the end that does not move is not compared.
+                moves.installed.new
             };
-            let reader: &PlanSchema<'_> = if edge.consumer_moves { new } else { other };
-            let provider: &PlanSchema<'_> = if edge.provider_moves { new } else { other };
+            let reader: &PlanSchema<'_> = consumes.map_or(other, |v| v.new);
+            let provider: &PlanSchema<'_> = provides.map_or(other, |v| v.new);
             if handle {
-                let bound: &PlanSchema<'_> = if edge.provider_moves { old } else { provider };
+                let bound: &PlanSchema<'_> = match provides {
+                    Some(v) => v.old,
+                    None => provider,
+                };
                 if !edge.binding.fields.is_empty() || edge.binding.allow_skip {
                     return Ok(false);
                 }
@@ -313,27 +386,50 @@ fn check_bindings<'a>(
                             break;
                         };
                         ends = false;
+                        owner = next;
+                        if linked && let Some(&v) = moves.created.get(&installed.plan) {
+                            chain.push(Link::Moves(v));
+                            delegate = v.new.interface.delegate;
+                            continue;
+                        }
                         let (hash, private) = if linked { (installed.plan, None) } else { version(installed) };
                         if !load_plan(store, home, &view, hash, private, &mut delegates)? {
                             return Ok(false);
                         }
-                        chain.push(hash);
+                        chain.push(Link::Stays(hash));
                         delegate = delegates[&hash].schema().interface.delegate;
-                        owner = next;
                     }
                 }
-                let inherited = chain.iter().map(|h| delegates[h].schema()).collect::<Vec<_>>();
+                let stays = chain
+                    .iter()
+                    .map(|link| match link {
+                        Link::Moves(_) => None,
+                        Link::Stays(hash) => Some(delegates[hash].schema()),
+                    })
+                    .collect::<Vec<_>>();
+                let inherited = chain
+                    .iter()
+                    .zip(&stays)
+                    .filter_map(|(link, stays)| match (link, stays) {
+                        (Link::Moves(v), _) => {
+                            let new: &PlanSchema<'_> = v.new;
+                            Some((v.old, new))
+                        }
+                        (_, Some(plan)) => Some((plan, plan)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
                 return Ok(handle_fits(
                     reader, provider, bound, &edge, &inherited, ends, calls,
                 ));
             }
-            if edge.consumer_moves
+            if consumes.is_some()
                 && let Source::Reference(link) = &edge.binding.source
                 && !reference_fits(reader, provider, &edge, link)
             {
                 return Ok(false);
             }
-            Ok(provider_fits(old, new, &edge))
+            Ok(provides.is_none_or(|v| provider_fits(v.old, v.new, &edge)))
         };
         match view {
             View::Cutover {
@@ -346,7 +442,7 @@ fn check_bindings<'a>(
                 base,
                 removed,
             } => home.branch_bindings_fit(
-                old.header.lineage,
+                lineage,
                 base,
                 |id, input| {
                     (space.instance_at(id, base) && !removed.contains(id.as_bytes()))
@@ -355,16 +451,23 @@ fn check_bindings<'a>(
                 },
                 accepts,
             ),
-            View::Home => home.retained_bindings_fit(old.header.lineage, accepts),
+            View::Home { moving } => home.generation_bindings_fit(moving, accepts),
         }
     })?;
-    Ok((!fits).then_some(UpgradeRejection::ConsumerContractBroken(consumer)))
+    Ok((!fits).then_some(Broken {
+        reason: UpgradeRejection::ConsumerContractBroken(consumer),
+        created,
+        stays,
+    }))
+}
+
+/// One instance in the chain that supplies an inherited member.
+enum Link<'a> {
+    Stays(PlanHash),
+    Moves(Versions<'a>),
 }
 
 fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBinding) -> bool {
-    if !edge.provider_moves {
-        return true;
-    }
     match &edge.binding.source {
         Source::Reference(link) => {
             let id = RelationId(link.relation);
@@ -605,9 +708,35 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
                 && crate::space_instance::compatible(new, b, binding)
                 && old.accepts_export(a.ty, new, b.ty)
         }
-        Source::Instance(_) | Source::Verb(_) => old.accepts_export(a.ty, new, b.ty),
+        Source::Instance(_) | Source::Verb(_) => {
+            // `handle_fits` compares the columns of a list that a pattern
+            // passes to one that it creates. Both can get a new column.
+            let lists = passed_list(old, a.ty).zip(passed_list(new, b.ty));
+            match lists.filter(|_| edge.child_linked) {
+                Some((before, after)) => before == after,
+                None => old.accepts_export(a.ty, new, b.ty),
+            }
+        }
         Source::Value(_) => true,
     }
+}
+
+/// The relation of an input that takes a list of another instance.
+pub(crate) fn passed_list(plan: &ExecutablePlan, ty: TypeId) -> Option<RelationId> {
+    let ty = match plan.types[ty.0 as usize] {
+        TypeDef::Optional { value } => value,
+        _ => ty,
+    };
+    let TypeDef::Reference {
+        kind: RefKind::Collection { row_type },
+    } = plan.types[ty.0 as usize]
+    else {
+        return None;
+    };
+    let mut relations = plan.relations.iter();
+    relations
+        .find(|(_, r)| r.row_type == row_type)
+        .map(|(&id, _)| id)
 }
 
 fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
@@ -636,7 +765,8 @@ fn handle_fits(
     provider: &PlanSchema<'_>,
     bound: &PlanSchema<'_>,
     edge: &RetainedBinding,
-    inherited: &[PlanSchema<'_>],
+    // The plan of each instance in the chain before and after the upgrade.
+    inherited: &[(&PlanSchema<'_>, &PlanSchema<'_>)],
     ends: bool,
     calls: &mut BTreeSet<UnmatchedCall>,
 ) -> bool {
@@ -727,13 +857,13 @@ fn handle_fits(
     let mut remaining = minimum.clone();
     let mut current = provider;
     let mut prior = bound;
-    for next in inherited {
+    for &(old, new) in inherited {
         let local = take_declared(&mut remaining, prior, current);
         if !minimum_fits(reader, current, prior, id, &local, calls) {
             return false;
         }
-        prior = next;
-        current = next;
+        prior = old;
+        current = new;
     }
     if !ends {
         return minimum_fits(reader, current, prior, id, &remaining, calls);
