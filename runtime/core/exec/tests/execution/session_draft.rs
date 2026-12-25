@@ -463,6 +463,155 @@ fn a_save_that_only_the_server_can_run_carries_the_typed_draft() {
     assert_eq!(sent(&mut core, 4.), [Value::Text("Milk".into()).into()]);
 }
 
+/// The page lacks the text that `save` and `keep` add to, so both go to the
+/// server, which holds no row of a list of the tab. The event states each row in
+/// the order of the list, with the fields that its handler reads (CLIENT-53).
+#[test]
+fn an_event_states_the_rows_of_the_list_that_its_handler_reads() {
+    use commonfabric_core_exec::{
+        Reference,
+        client::tab_lists::{TabLists, has_row, valid_lists},
+    };
+
+    let source = r#"
+    import {
+      type Default, handler, pattern, type PatternState, type PerSession, UI,
+    } from "@commonfabric/pattern-language";
+    interface Line { text: string; done: Default<boolean, false> }
+    type Tab = { lines: PerSession<Default<Line[], []>>; chosen?: PerSession<Line> };
+    type List = Tab & { saved: Default<string, ""> };
+    const write = handler<void, Tab>((_, s) => {
+        s.lines.push({ text: "abc".slice(s.lines.length, s.lines.length + 1) });
+    });
+    const choose = handler<void, Tab>((_, s) => { s.chosen = s.lines.at(1); });
+    const save = handler<void, List>((_, s) => { s.saved += s.lines.at(-1)?.text ?? ""; });
+    const keep = handler<void, List>((_, s) => { s.saved += s.chosen?.text ?? ""; });
+    export const ListView = pattern((s: PatternState<List>) => ({ [UI]: <div>
+        <button onClick={write(s)}>Write</button><button onClick={choose(s)}>Choose</button>
+        <button onClick={save(s)}>Save</button><button onClick={keep(s)}>Keep</button>
+    </div> }));
+    "#;
+    let (mut first, compiled) = draft(source, |_| {});
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let policy = first.policy.clone();
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let mounted = core.tick(1.).unwrap();
+    let mut instances = mounted.changes.iter().filter_map(|change| match change {
+        Change::Mount { instance, .. } => Some(*instance),
+        _ => None,
+    });
+    let instance = instances.next().unwrap();
+    let mut time = 1.;
+    let mut press = |binding| {
+        time += 1.;
+        let gesture = Gesture {
+            binding,
+            ..click(instance)
+        };
+        core.submit(gesture, time).unwrap().event
+    };
+    let texts = |lists: &TabLists| {
+        let rows = lists.values().flatten();
+        let values = rows.map(|row| {
+            // The handler does not read whether the line is done.
+            assert_eq!(row.fields.len(), 1);
+            row.fields.values().next().unwrap().value.clone()
+        });
+        values.collect::<Vec<_>>()
+    };
+    let written = |texts: &[&str]| -> Vec<_> {
+        let values = texts.iter().map(|text| Value::Text((*text).into()).into());
+        values.collect()
+    };
+
+    // A list without rows is stated too, so that the server knows it is empty.
+    let event = press(2).unwrap();
+    assert_eq!(event.session_values.lists.len(), 1);
+    assert_eq!(texts(&event.session_values.lists), []);
+
+    for _ in 0..3 {
+        assert!(press(0).is_none());
+    }
+    let event = press(2).unwrap();
+    let lists = event.session_values.lists;
+    assert_eq!(texts(&lists), written(&["a", "b", "c"]));
+    assert!(event.causes.is_empty());
+
+    // The tab's own field names a row, whose list goes with the event.
+    assert!(press(1).is_none());
+    let event = press(3).unwrap();
+    assert_eq!(
+        texts(&event.session_values.lists),
+        written(&["a", "b", "c"])
+    );
+    let own = event.session_values.fields.into_values();
+    let named: Vec<_> = own
+        .filter_map(|value| match &*value.value {
+            Value::Reference(Reference::Row(row)) => Some(row.id),
+            _ => None,
+        })
+        .collect();
+    let (&relation, rows) = lists.first_key_value().unwrap();
+    assert_eq!(named, [rows[1].id]);
+    assert!(has_row(&lists, rows[1].id.as_bytes()));
+    assert!(!has_row(&lists, &[7; 32]));
+
+    // The server takes the lists that a page can have, and no others.
+    let handler = &plan.handlers[&event.handler];
+    assert!(valid_lists(&plan, handler, &policy, &lists));
+    let changed = |change: &dyn Fn(&mut TabLists)| {
+        let mut lists = lists.clone();
+        change(&mut lists);
+        valid_lists(&plan, handler, &policy, &lists)
+    };
+    let labels = LabelDictionary::new();
+    let truth = Datum::new(Value::Bool(true), labels.public());
+    let read = *rows[0].fields.keys().next().unwrap();
+    let mut others = plan.relations[&relation].fields.keys();
+    let unread = *others.find(|field| **field != read).unwrap();
+    let stored = plan.relations.iter();
+    let mut stored = stored.filter(|(_, def)| def.scope != Scope::PerSession);
+    let stored = *stored.next().unwrap().0;
+    let list = |lists: &mut TabLists| lists.remove(&relation).unwrap();
+    for (what, taken) in [
+        (
+            "fewer rows",
+            changed(&|lists| drop(lists.get_mut(&relation).unwrap().pop())),
+        ),
+        (
+            "a row twice",
+            !changed(&|lists| {
+                let rows = lists.get_mut(&relation).unwrap();
+                rows.push(rows[0].clone());
+            }),
+        ),
+        (
+            "a value of another type",
+            !changed(&|lists| {
+                let rows = lists.get_mut(&relation).unwrap();
+                rows[0].fields.insert(read, truth.clone());
+            }),
+        ),
+        (
+            "a field that the handler does not read",
+            !changed(&|lists| {
+                let rows = lists.get_mut(&relation).unwrap();
+                rows[0].fields.insert(unread, truth.clone());
+            }),
+        ),
+        (
+            "rows of the space",
+            !changed(&|lists| {
+                let rows = list(lists);
+                lists.insert(stored, rows);
+            }),
+        ),
+    ] {
+        assert!(taken, "{what}");
+    }
+}
+
 /// CLIENT-54: the page lacks the stored text that the button reads, so the value
 /// of the draft comes with the outcome. Text that the person typed after the
 /// press stays, whether they typed it before that outcome, or before the rows
