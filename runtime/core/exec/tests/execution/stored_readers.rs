@@ -15,7 +15,7 @@ const SOURCE: &str = r#"import {handler, pattern, type AnyOf, type Confidential,
   type Default, type PatternState, type PerUser, type Text} from "@commonfabric/pattern-language";
 type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}];
 type Pair = readonly [AnyOf<readonly [Own[0],
-  {type: "https://commonfabric.org/cfc/atom/User"; subject: "alice"}]>];
+  {type: "https://commonfabric.org/cfc/atom/User"; subject: "bob"}]>];
 type Team = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "team"}];
 interface Entry { size: number; done: Default<boolean, false>; hint?: Confidential<number, Own> }
 type State = {
@@ -284,7 +284,6 @@ fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
         let stored = run_with_rows(body, Label::default(), Some(row.clone()));
         stored.map(|stored| stored.fields)
     };
-    // Bob added the row, and Alice may read it as the second reader.
     let body = "for (const item of s.pair) { item.size = value; item.hint = value; }";
     let fields = write(body, &both).unwrap();
     assert_eq!(fields["size"], both.confidentiality);
@@ -301,12 +300,21 @@ fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
         let fields = write(body, &row).unwrap();
         assert_eq!(fields["size"], only(ACTOR));
     }
-    // If such a list is also for somebody else, nobody knows who added the row.
-    // The value stays as open as the row, and a field limits its own readers.
-    let body = "for (const item of s.pair) { item.size = value; item.hint = value; }";
+    // If the list is also for Bob, he reads the value, and nobody else does,
+    // although everybody may know the row.
+    let body = "for (const item of s.pair) { item.size = value; }";
     let fields = write(body, &Label::default()).unwrap();
-    assert_eq!(fields["size"], everyone());
-    assert_eq!(fields["hint"], only(ACTOR));
+    assert_eq!(fields["size"], both.confidentiality);
+    let label = Label {
+        confidentiality: fields["size"].clone(),
+        ..Default::default()
+    };
+    for (name, reads) in [(ACTOR, true), ("bob", true), ("carol", false)] {
+        let facts = [Atom::User(name.into())];
+        let person = commonfabric_core_kernel::make_principal(0, &facts);
+        let allowed = commonfabric_core_kernel::can_access(&person, &label);
+        assert_eq!(allowed, reads, "{name}");
+    }
     // Whoever may not know the row cannot write into it.
     assert_eq!(write(body, &user("bob")), None);
 

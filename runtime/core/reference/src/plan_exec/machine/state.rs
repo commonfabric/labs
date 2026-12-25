@@ -821,8 +821,7 @@ impl Machine<'_, '_, '_> {
     /// other writes. A `row` that is there already keeps the readers that it
     /// got when it was added, unless it is from before its place kept readers.
     /// Its label then does not hold what the collection declares, whoever is
-    /// taken as the person who added it. The value belongs to its writer if the
-    /// collection is for one person alone, and is as open as the row otherwise.
+    /// taken as the person who added it.
     fn keep_readers(
         &mut self,
         relation: RelationId,
@@ -835,9 +834,6 @@ impl Machine<'_, '_, '_> {
         }
         let mut owned = None;
         if let Some(row) = row.filter(|_| self.plan.keeps_readers(relation, None)) {
-            if !self.plan.keeps_only_the_writer(relation) {
-                owned = field;
-            }
             let clauses = self.labels.resolve(row)?.confidentiality().to_vec();
             let names = clauses.iter().flatten().filter_map(|atom| match atom {
                 Atom::User(name) | Atom::Service(name) | Atom::DisplayableToUser(name) => {
