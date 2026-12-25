@@ -1541,6 +1541,9 @@ impl Read<'_, '_> {
                         ArraySource::Capture(parent, value) => (*parent, value, false),
                     };
                     self.known(array)?;
+                    if array.failed() {
+                        return Err(Refusal::Refused);
+                    }
                     let declaration = &self.evaluator.plan.inputs[input];
                     if !self.meets_integrity(declaration.requires_integrity, array)? {
                         return Err(Refusal::Refused);
