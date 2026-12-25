@@ -644,6 +644,8 @@ parameters and their types; its row mode; and the labels its fields may
 carry. What identifies a row is the source that it comes from, or the
 operator that computes its key and the type of that key. How the key is
 computed is not part of the contract, and neither is the order of the rows.
+An element of a computed list is a value. A consumer that keeps one keeps a
+copy and no reference, so another key breaks nothing that it stored.
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
