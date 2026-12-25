@@ -1204,9 +1204,9 @@ export default pattern((s: PatternState<State>) => {
 
 - Adding a review sends one request. Rows with equal prompts share one
   request and its answer if the same people can read them.
-- Editing the text sends a new request. The third argument of `once` lets the
-  new answer replace the stored topic. Without it, only the first answer is
-  stored. An answer to the old text that arrives later is not stored.
+- Editing the text sends a new request. The `key` of `once` lets the new
+  answer replace the stored topic. Without it, only the first answer is stored.
+  An answer to the old text that arrives later is not stored.
 - A failed request is sent again only when the text changes, when the time in
   `freshness_interval_ms` has passed if you set it, or after the server has
   removed the stored answer. Store `answer.error` in the same way to show it.
