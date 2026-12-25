@@ -2606,7 +2606,7 @@ impl Execution<'_> {
             mut borrowed,
             mut labels,
             positions,
-            mut classes,
+            classes,
             mut contextual,
             ..
         } = projection;

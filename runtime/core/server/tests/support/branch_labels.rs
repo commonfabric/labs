@@ -60,8 +60,14 @@ async fn an_event_on_a_branch_stores_a_value_whose_label_is_new() {
     request.arguments = encode_arguments(&[(fields[0].id, note)].into()).unwrap();
     let request = ClientMessage::Event(request).encode_scoped(Some(branch));
     let reply = exchange(&mut owner, request.unwrap()).await;
+    // A receipt can hide the outcome, so the rows below tell whether it was
+    // stored. A refusal is not hidden.
     let reply = FrameMessage::decode_batch(&reply).unwrap().0;
-    assert_eq!(result(&reply), &Value::Unit);
+    let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+        panic!("{reply:?}")
+    };
+    let refused = matches!(receipt.disposition, Disposition::Refused { .. });
+    assert!(!refused, "{receipt:?}");
 
     for restart in [false, true] {
         if restart {
