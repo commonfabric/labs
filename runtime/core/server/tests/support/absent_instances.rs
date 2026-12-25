@@ -266,3 +266,40 @@ async fn the_first_page_with_a_lookup_finds_a_main_page_that_nobody_reads() {
     follow_the_main_page(&mut owner, main, tabs).await;
     server.stop().await;
 }
+
+/// Only for a trial: when a space that closed at this moment opens again.
+#[tokio::test]
+async fn trial_a_space_that_closed_opens_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 20, grant).await;
+    let lock = pattern(&mut owner, space, LOOKS_UP, 21).await;
+    let app = instance(&mut owner, space, &lock, 22, &[]).await;
+    let tabs = pages_that_look_up(&server, app, &lock).await;
+    let main = name_a_main_page(&mut owner, space).await;
+    let from = Instant::now();
+    for attempt in 0..5 {
+        let url = format!("ws://{}/ws", server.addr);
+        let shown = tokio::time::timeout(Duration::from_secs(15), async {
+            let socket = socket::authenticate_url(url, 1).await;
+            Tab::show(socket, "again", app, &lock).await.1
+        })
+        .await;
+        let own = shown.as_ref().map(|shown| paints(shown, "own secret-1"));
+        eprintln!("TRIAL page {attempt} after {:?}: {own:?}", from.elapsed());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let mut writer = server.connect(1).await;
+    let written = tokio::time::timeout(
+        Duration::from_secs(15),
+        send_text(&mut writer, main, "write", "text-1", 40),
+    )
+    .await;
+    eprintln!("TRIAL write after {:?}: {written:?}", from.elapsed());
+    drop(tabs);
+    server.stop().await;
+    panic!("TRIAL finished");
+}
