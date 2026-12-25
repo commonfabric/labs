@@ -393,16 +393,21 @@ async fn a_refusal_on_a_branch_does_not_tell_what_the_handler_read() {
         .replace("/*verbs*/", &verbs)
         .replace("/*exports*/", "writes:writes(s), skips:skips(s), ");
     let version = save_on(&mut desk, &root, source, branch).await;
+    let mut answers = Vec::new();
     for name in ["writes", "skips"] {
         let event = verb_of(&mut desk, &root, &version, name).await;
         for _ in 0..2 {
-            let reply = answered(&mut desk, &event, branch).await;
-            assert!(
-                matches!(&reply.replies[0].kind, Outcome::Receipt(receipt)
-                    if receipt.disposition == Disposition::Undisclosed),
-                "{name}: {reply:?}"
-            );
+            let mut reply = answered(&mut desk, &event, branch).await;
+            let Outcome::Receipt(mut answer) = reply.replies.remove(0).kind else {
+                panic!("{name}: {reply:?}")
+            };
+            assert_eq!(answer.event.take(), Some(event.client_event_id.clone()));
+            assert_eq!(answer.disposition, Disposition::Undisclosed, "{name}");
+            answers.push((answer, reply.outcomes.remove(0).kind));
         }
+    }
+    for answer in &answers[1..] {
+        assert_eq!(*answer, answers[0]);
     }
     desk.server.stop().await;
 }
