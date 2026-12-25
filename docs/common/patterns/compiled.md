@@ -321,7 +321,8 @@ You can add a field to that `interface` later if the field is optional or has a
 default, unless the `interface` refers to itself. An instance that the save moves
 to the new version sees the field. An instance that stays on an earlier version
 does not. While such an instance shares the list, a save is refused if it removes
-a field that the earlier version has, or changes the field's type or scope.
+a field that the earlier version has or changes the field's type or scope, and
+also if the scope of the list changes.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
