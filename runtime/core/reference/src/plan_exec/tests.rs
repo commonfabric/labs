@@ -1939,6 +1939,15 @@ fn the_label_of_a_replaced_value_does_not_decide_a_write() {
     let write = handler(&mut plan, body.finish(ret(1)), &[]);
     let inputs = vec![fixture.link(), fixture.public(Value::Int(17))];
 
+    let mut secret = fixture.world.clone();
+    let previous = secret
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD);
+    previous.unwrap().label = fixture.secret.clone();
+
     let mut views = Vec::new();
     for previous in [fixture.secret.clone(), certified] {
         let mut world = fixture.world.clone();
@@ -1957,6 +1966,13 @@ fn the_label_of_a_replaced_value_does_not_decide_a_write() {
     }
     assert_eq!(views[0], views[1]);
     assert_ne!(views[0].outcome, Visible::Refused);
+
+    // An edit of a collaborative text tells something of the text before it.
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.get_mut(&FIELD).unwrap().storage = StorageClass::CollaborativeText;
+    let run = fixture.run_in(&plan, write, inputs, 128, &secret, false);
+    assert!(run.result.is_ok());
+    assert_eq!(fixture.view(&run).outcome, Visible::Refused);
 }
 
 /// Creates a witness and the clearance that requires it.
