@@ -1015,6 +1015,54 @@ fn a_deleted_row_with_a_retired_column_is_not_restored() {
     assert!(row.is_none());
 }
 
+/// Each stored column has a label. The log has lost the value of a retired
+/// column that an event did not change, and still has its label.
+#[test]
+fn an_edit_from_before_a_column_was_retired_is_undone() {
+    for recovery in [false, true] {
+        let f = Fixture::new("retired-label");
+        let mut s = f.create();
+        grant(&mut s, WRITER, Role::Writer);
+        install(&mut s, 1, &with_note("first"), "note");
+        s.instantiate(session(OWNER), LINEAGE, &BTreeMap::new(), false, 100)
+            .unwrap();
+        let mut store = s.into_store().unwrap();
+        submit(&mut store, |n| {
+            let mut change = edit(n);
+            let row = &mut change.upserts[0].1;
+            row.fields.insert(3, Value::text(&Text::from("kept")));
+            row.field_labels = [(F.0, 0), (3, 0)].into();
+            change
+        });
+        let mut s = SpaceInstance::open(store, false).unwrap();
+        save_with_lock(
+            &mut s,
+            session(OWNER),
+            request(&[2; 16], SaveCondition::None),
+            &plan(),
+            "retired",
+            &lock_with_fields(LINEAGE, Some("amount"), None),
+            || true,
+        )
+        .unwrap();
+        if recovery {
+            let digest = recovery_digest(4);
+            let proof = signed(review(&mut s, OWNER, SpaceVerbId::Recover, digest), OWNER);
+            s.recover(&Crypto, session(OWNER), 4, Some(&proof), 110)
+                .unwrap();
+        } else {
+            let report = s
+                .undo(session(WRITER), WRITER, &[20; 16], 120, None)
+                .unwrap();
+            assert_eq!(report.skipped, []);
+            let fields: Vec<_> = report.restored.iter().map(|at| at.field).collect();
+            assert_eq!(fields, [Some(F.0)]);
+        }
+        let row = s.store().read(|r| r.get(REL, &[10; 32])).unwrap().unwrap();
+        assert_eq!(row.fields, [(F.0, Value::Int(10))].into());
+    }
+}
+
 #[test]
 fn a_default_needing_blob_storage_requires_migration_only_for_populated_rows() {
     let f = Fixture::new("blob-default");

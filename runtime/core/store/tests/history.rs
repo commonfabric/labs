@@ -470,6 +470,59 @@ fn an_undo_accepts_the_column_of_another_version() {
     recover(&mut store, 1, input(7)).unwrap();
 }
 
+/// A later version can remove an index or add one. The entry of a restored row
+/// for an added index has the label of the value that the index orders by.
+#[test]
+fn a_restored_row_has_the_indexes_of_the_installed_version() {
+    let mut indexed = plan();
+    let relation = indexed.relations.get_mut(&R.relation).unwrap();
+    let keys = vec![plan::OrderKey {
+        column: plan::OrderColumn::Field { field: FieldId(1) },
+        direction: plan::Direction::Ascending,
+    }];
+    let index = plan::IndexDef::Ordered { keys };
+    relation.indexes.insert(plan::SearchIndexId(1), index);
+    let private = vec![vec![Atom::User("writer".into())]];
+    for (added, recovery) in [(true, true), (true, false), (false, true), (false, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = setup(&dir.path().join("space"));
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    confidentiality: private.clone(),
+                    integrity: vec![],
+                })
+            })
+            .unwrap();
+        let mut written = row(1, 1);
+        written.field_labels.insert(1, class);
+        if !added {
+            store.install_plan(&indexed).unwrap();
+            written.visibility.insert(Index::Declared(1), class);
+        }
+        submit(&mut store, 1, writes(vec![written.clone()], &[]));
+        submit(&mut store, 2, writes(vec![], &[1]));
+        let later = if added { indexed.clone() } else { plan() };
+        store.install_plan(&later).unwrap();
+
+        if recovery {
+            recover(&mut store, 1, input(3)).unwrap();
+        } else {
+            undo(&mut store, 2, input(3)).unwrap();
+        }
+        let restored = get(&store, 1).unwrap();
+        assert_eq!(restored.fields, written.fields);
+        let entry = restored.visibility.get(&Index::Declared(1));
+        assert_eq!(entry.is_some(), added);
+        if let Some(&entry) = entry {
+            let labels = LabelStore::open(&store).unwrap();
+            let label = labels.class_shape(entry).unwrap();
+            assert_eq!(label.confidentiality(), private);
+        }
+    }
+}
+
 /// The first own row of a person can be on a branch. The main line then has no
 /// partition for this person.
 #[test]

@@ -572,6 +572,11 @@ impl Policy {
                 }
             }
         }
+        if let Action::Restore(_, later) = action {
+            // The version that wrote the row can have had other indexes. The
+            // loop below computes the class of each entry.
+            row.visibility = later.indexes().map(|index| (index, 0)).collect();
+        }
         let first = self.labels.next_class(0)?;
         let public = FactoredLabel::default();
         for index in row.visibility.keys().copied().collect::<Vec<_>>() {

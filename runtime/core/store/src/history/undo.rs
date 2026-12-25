@@ -188,9 +188,13 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
             let mut selected = BTreeSet::new();
             let mut candidates = changed(before, after);
             candidates.extend(written.unwrap());
-            // LIFE-18. A prior header lacks the labels of later columns.
-            // That absence does not mean the original event wrote them.
-            for field in candidates.into_iter().filter(|&id| !later.contains(id)) {
+            // LIFE-18. A prior header lacks the labels of later columns, and
+            // the live row those of retired ones. That absence does not mean
+            // the original event wrote them.
+            candidates.retain(|&id| {
+                !later.contains(id) && (later.is_stored(id) || before.fields.contains_key(&id))
+            });
+            for field in candidates {
                 let conflict = edit
                     .row
                     .into_iter()
