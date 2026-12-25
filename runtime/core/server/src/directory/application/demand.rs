@@ -641,14 +641,22 @@ impl Live {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed)?;
         let queued = entry.queue(call.installed.hash.0, vec![], None, time, seed);
-        let prepared = self.execution().run(
-            super::event::Input::Demand(reader, &call),
+        let instance = target.instance;
+        let prepared = self.evaluate(
             &call.installed,
-            target.instance,
-            HandlerId(target.handler),
-            &queued,
-            &self.application.effects,
-        );
+            instance,
+            super::event::over_budget,
+            |live| {
+                live.execution().run(
+                    super::event::Input::Demand(reader, &call),
+                    &call.installed,
+                    instance,
+                    HandlerId(target.handler),
+                    &queued,
+                    &live.application.effects,
+                )
+            },
+        )?;
         let mut store = self.core.into_store()?;
         let mut changed = false;
         let complete = !call.waits.get() && !matches!(prepared, Err(ReasonClass::Budget));

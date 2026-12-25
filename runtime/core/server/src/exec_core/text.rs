@@ -10,7 +10,10 @@ use commonfabric_core_exec::{
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Writer},
-    search::{DIRECTORY_BASE, Document, Layout, RowKey, build::Coverage},
+    search::{
+        DIRECTORY_BASE, Document, Layout, RowKey,
+        build::{Coverage, Numbered},
+    },
     sequencer::{BatchView, DeriveHook, DerivedBatch, DerivedRows},
 };
 use std::{borrow::Cow, sync::Arc};
@@ -21,7 +24,7 @@ const AT_ONCE: usize = 1000;
 
 /// A search reads a list of at most this many rows while its index is built.
 /// A longer list has no answer until then.
-const READ_WITHOUT: usize = 10_000;
+pub(crate) const READ_WITHOUT: usize = 10_000;
 
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
@@ -92,28 +95,95 @@ impl ExecSpaceCore {
         Ok(Some(site))
     }
 
-    /// The searches of `plan` that wait for an index in the directory's
-    /// layout, over a list too long to read at every search.
-    pub(crate) fn unindexed(
+    /// The searches of `plan` whose index is being built, by the list that
+    /// they search. Over a list of more than [`READ_WITHOUT`] rows, they wait.
+    pub(crate) fn searches_in_build(
+        store: &Store,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+    ) -> BTreeMap<RelationId, Vec<QueryId>> {
+        let mut searches = BTreeMap::<_, Vec<_>>::new();
+        for build in store.text_builds() {
+            let query = plan.queries.keys().find(|&&id| {
+                *Layout::Directory.definition(plan.header.lineage, hash, id) == *build.definition
+            });
+            if let Some(&id) = query {
+                searches
+                    .entry(build.relation.relation)
+                    .or_default()
+                    .push(id);
+            }
+        }
+        searches
+    }
+
+    /// Whether a search of `plan` over a long list of this instance has no
+    /// index, and none is being built. Such a search reads all rows.
+    pub(crate) fn lacks_text_index(
         snapshot: &binding::Snapshot,
         plan: &ExecutablePlan,
         hash: PlanHash,
-    ) -> binding::Result<BTreeSet<QueryId>> {
-        let lineage = plan.header.lineage;
-        let building = snapshot.building_text_sites(&lineage.0)?;
-        let mut waiting = BTreeSet::new();
-        if building.is_empty() {
-            return Ok(waiting);
-        }
+        instance: &[u8; 32],
+    ) -> binding::Result<bool> {
+        let relations = snapshot.relations();
         for (&id, query) in &plan.queries {
-            if building.contains_key(&Layout::Directory.definition(lineage, hash, id))
-                && let Some(site) = Site::new(plan, query, 0)
-                && snapshot.relation_exceeds(key(plan, site.relation), READ_WITHOUT)?
+            if let Some(site) = Site::new(plan, query, 0)
+                && relations.contains(&key(plan, site.relation))
+                && Self::directory_site(snapshot, plan, hash, id)?.is_none()
+                && snapshot.list_exceeds(key(plan, site.relation), instance, READ_WITHOUT)?
             {
-                waiting.insert(id);
+                return Ok(true);
             }
         }
-        Ok(waiting)
+        Ok(false)
+    }
+
+    /// Whether a page of this pattern can show the result of a search.
+    pub(crate) fn searches(plan: &ExecutablePlan) -> bool {
+        !plan.sub_plans.is_empty()
+            || plan
+                .queries
+                .values()
+                .any(|query| Site::new(plan, query, 0).is_some())
+    }
+
+    /// Builds the missing indexes of a stored plan now. The space serves
+    /// nothing else until they are ready.
+    pub(crate) fn finish_text_builds(
+        store: &mut Store,
+        hash: PlanHash,
+        checked: &mut Checked,
+    ) -> binding::Result<()> {
+        let plan = checked.plan(store, hash)?;
+        Self::ensure_directory_text(store, plan.verified().executable(), hash, checked)?;
+        Self::run_text_builds(store, hash, checked)
+    }
+
+    /// Takes the turns of a plan's builds one after the other until they end.
+    fn run_text_builds(
+        store: &mut Store,
+        hash: PlanHash,
+        checked: &mut Checked,
+    ) -> binding::Result<()> {
+        while store.text_builds().any(|build| build.serves(hash)) {
+            if store.text_build_turn() {
+                Self::advance_text_build(store, checked)?;
+            } else {
+                store.maintain_text_indexes()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts to build the missing indexes of a stored plan.
+    pub(crate) fn start_text_builds(
+        store: &mut Store,
+        hash: PlanHash,
+        checked: &mut Checked,
+    ) -> binding::Result<()> {
+        let plan = checked.plan(store, hash)?;
+        Self::ensure_directory_text(store, plan.verified().executable(), hash, checked)?;
+        Ok(())
     }
 
     /// Installs missing sites before admitting a directory write. A new
@@ -150,6 +220,12 @@ impl ExecSpaceCore {
         checked: &mut Checked,
     ) -> binding::Result<DirectoryText> {
         let lineage = plan.header.lineage;
+        // Only one version of a pattern has its indexes, so two versions that
+        // are both in use could stop each other's builds for ever. The second
+        // one finishes its own at once.
+        let contested = store
+            .text_builds()
+            .any(|build| build.relation.lineage == lineage && !build.serves(hash));
         let mut batch = DirectoryText::default();
         let sites = plan
             .queries
@@ -212,6 +288,10 @@ impl ExecSpaceCore {
             } else {
                 store.clear_text_site(id)?;
             }
+        }
+        if contested && store.text_builds().any(|build| build.serves(hash)) {
+            Self::run_text_builds(store, hash, checked)?;
+            return Self::ensure_directory_text(store, plan, hash, checked);
         }
         Ok(batch)
     }
@@ -331,11 +411,11 @@ fn fill(
     loop {
         // Identifiers are in no order, so between the numbers of a long list
         // nearly each of them can change a page of its own.
-        match store.write(|w| w.number_text_rows(relation, &numbered, site.index, rows)) {
+        match store.write(|w| w.number_text_rows(relation, &numbered, None, site.index, rows)) {
             Err(Error::WalBudgetExceeded) if rows > 1 => rows /= 2,
             last => match last? {
-                Some(last) => numbered = last,
-                None => break,
+                Numbered::Through(last) => numbered = last,
+                Numbered::Done | Numbered::Short => break,
             },
         }
     }
@@ -2217,7 +2297,7 @@ pub(crate) mod tests {
                 let (site, rows) = begin(&mut store);
                 store
                     .write(|w| {
-                        w.number_text_rows(relation, &[], site.index, numbers)?;
+                        w.number_text_rows(relation, &[], None, site.index, numbers)?;
                         rows[..added].iter().try_for_each(|row| add(w, &site, row))
                     })
                     .unwrap();
@@ -2350,6 +2430,118 @@ pub(crate) mod tests {
             let definition = Layout::Directory.definition(plan.header.lineage, hash, QUERY);
             build_directory_site(&mut store, relation, &mut site, &definition).unwrap();
             assert!(contents(&path) == built, "{case}");
+        }
+    }
+
+    /// Two versions of a pattern in use would stop each other's builds.
+    #[test]
+    fn a_second_version_finishes_its_index_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let first = executable_hash(&plan).unwrap();
+        let mut store = unindexed(&dir.path().join("db"), &plan, 1500);
+        let checked = &mut Checked::default();
+        let installed = checked.plan(&mut store, first).unwrap();
+        let second = PlanHash([7; 32]);
+        checked.0.insert(second, installed);
+        let mut ensure = |store: &mut Store, hash| {
+            ExecSpaceCore::ensure_directory_text(store, &plan, hash, checked).unwrap()
+        };
+        ensure(&mut store, first);
+        let waits = ExecSpaceCore::searches_in_build(&store, &plan, first);
+        assert_eq!(waits, [(REL, vec![QUERY])].into());
+
+        for hash in [second, first] {
+            let sites = ensure(&mut store, hash);
+            assert!(store.text_builds().next().is_none());
+            let site = &sites.sites[&plan.header.lineage][&QUERY];
+            let ready = store
+                .read(|s| ExecSpaceCore::directory_site(s, &plan, hash, QUERY))
+                .unwrap();
+            assert_eq!(
+                ready.map(|s| (s.index.id, s.scan_only)),
+                Some((site.index.id, false))
+            );
+            // The other version's commit starts its build again.
+            let other = if hash == second { first } else { second };
+            ensure(&mut store, other);
+            assert!(ExecSpaceCore::searches_in_build(&store, &plan, hash).is_empty());
+            assert!(store.text_builds().all(|build| build.serves(other)));
+        }
+    }
+
+    /// A server of an earlier version can add rows while a build is stopped.
+    /// The numbers that the build reserved are then too few.
+    #[test]
+    fn a_build_numbers_rows_that_were_added_while_it_was_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let checked = &mut Checked::default();
+        let mut store = unindexed(&path, &plan, 1500);
+        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, checked).unwrap();
+        let count = |sql: &str| {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+        };
+        while count("SELECT count(*) FROM search_rows") == 0 {
+            assert!(!turn(&mut store, checked));
+        }
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        let indexes = store.indexes(relation).unwrap();
+        for start in (1500..3000).step_by(500) {
+            store
+                .write(|w| {
+                    (start..start + 500).try_for_each(|n| w.upsert(relation, &arrived(n, &indexes)))
+                })
+                .unwrap();
+        }
+        let checked = &mut Checked::default();
+        let sites = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, checked).unwrap();
+        while !turn(&mut store, checked) {}
+        assert!(store.text_builds().next().is_none());
+        let site = &sites.sites[&plan.header.lineage][&QUERY];
+        let built = store
+            .read(|s| s.text_site(&Layout::Directory.definition(plan.header.lineage, hash, QUERY)));
+        assert_eq!(built.unwrap(), Some(site.index.id));
+        let expected: BTreeSet<Vec<u8>> = (0..3000)
+            .filter(|&n| shared(n))
+            .map(|n| arrived(n, &indexes).id.to_vec())
+            .collect();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut members = db
+            .prepare("SELECT id FROM search_members JOIN search_rows USING(n)")
+            .unwrap();
+        let members = members.query_map([], |r| r.get::<_, Vec<u8>>(0)).unwrap();
+        let members: BTreeSet<Vec<u8>> = members.collect::<Result<_, _>>().unwrap();
+        assert!(
+            members == expected,
+            "{} of {}",
+            members.len(),
+            expected.len()
+        );
+
+        // A row whose entries are missing could not be changed.
+        for n in (0..3000).filter(|&n| shared(n)).step_by(7) {
+            let before = arrived(n, &indexes);
+            let before = store
+                .read(|s| s.get(relation, &before.id))
+                .unwrap()
+                .unwrap();
+            let mut after = before.clone();
+            after
+                .fields
+                .insert(KEY.0, Stored::text(&Text::from("beta changed")));
+            store
+                .write(|w| {
+                    w.upsert(relation, &after)?;
+                    change(w, site, Some(&before), Some(&after))
+                })
+                .unwrap();
         }
     }
 

@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use commonfabric_core_ir::plan::PlanHash;
 use rusqlite::params;
 
 use super::{Index, RowKey};
@@ -43,6 +44,17 @@ enum Phase {
     Fill { through: i64, end: i64 },
 }
 
+/// How far the rows of a list have their numbers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Numbered {
+    /// All rows up to this identifier.
+    Through(Vec<u8>),
+    Done,
+    /// The list has more rows than numbers were reserved. A commit without the
+    /// index's hook can add rows, and so can a server of an earlier version.
+    Short,
+}
+
 /// Who writes the entries of a row that a commit changes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Coverage {
@@ -58,6 +70,11 @@ impl Build {
     /// How long a transaction may hold the space. The size of the next one
     /// follows from the time of the last one.
     const HOLD: Duration = Duration::from_millis(20);
+
+    /// Whether the index is for the searches of this plan.
+    pub fn serves(&self, plan: PlanHash) -> bool {
+        self.definition.get(32..64) == Some(&plan.0[..])
+    }
 
     fn covers(&self, number: Option<i64>) -> Coverage {
         let (through, end) = match self.phase {
@@ -156,9 +173,16 @@ impl Store {
     /// is cleared like that of a retired index.
     pub fn stop_text_build(&mut self, id: u32) -> Result<()> {
         if Arc::make_mut(&mut self.text_builds).remove(&id).is_some() {
+            self.text_build_ended = true;
             self.write(|w| w.start_text_reset(Index { id, fields: 1 }))?;
         }
         Ok(())
+    }
+
+    /// Whether a build has ended, or was stopped, since the last call. The
+    /// searches that waited for it have another answer now.
+    pub fn take_ended_text_build(&mut self) -> bool {
+        std::mem::take(&mut self.text_build_ended)
     }
 
     /// The build whose turn it is.
@@ -181,16 +205,21 @@ impl Store {
         let step = match &build.phase {
             Phase::Clear => self.clear_text_build(&build).map(Some),
             Phase::Number { after, end } => self.write(|w| {
-                let after = w.number_text_rows(build.relation, after, build.index, build.rows)?;
-                Ok(Some(match after {
-                    Some(after) => Phase::Number { after, end: *end },
+                let (relation, end) = (build.relation, *end);
+                let numbered =
+                    w.number_text_rows(relation, after, Some(end), build.index, build.rows)?;
+                Ok(Some(match numbered {
+                    Numbered::Through(after) => Phase::Number { after, end },
                     // The numbers of all relations are one sequence.
-                    None => Phase::Fill {
+                    Numbered::Done => Phase::Fill {
                         through: w
-                            .write_op(|db| number_range(db, build.relation))?
-                            .map_or(*end, |(first, _)| first - 1),
-                        end: *end,
+                            .write_op(|db| number_range(db, relation))?
+                            .map_or(end, |(first, _)| first - 1),
+                        end,
                     },
+                    // The commits so far count on `end`, so the build starts
+                    // again with a block for all rows.
+                    Numbered::Short => Phase::Clear,
                 }))
             }),
             &Phase::Fill { through, end } => {
@@ -213,6 +242,7 @@ impl Store {
             }
             Ok(None) => {
                 builds.remove(&id);
+                self.text_build_ended = true;
                 Ok(true)
             }
             Err(Error::WalBudgetExceeded) if build.rows > 1 => {
@@ -223,6 +253,7 @@ impl Store {
             // reads the rows for good, as it does after a retirement.
             Err(Error::WalBudgetExceeded | Error::TextIndexRetired) => {
                 builds.remove(&id);
+                self.text_build_ended = true;
                 self.write(|w| w.unpublish_text_site(build.index))?;
                 Ok(true)
             }

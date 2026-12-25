@@ -221,6 +221,7 @@ fn answered(store: &Store, request: &Request) -> HostResult<bool> {
 }
 
 /// The single row covered by a verified harness reservation.
+#[derive(Clone)]
 pub(crate) struct RequestWrite {
     pub row: RowKey,
     response: Label,

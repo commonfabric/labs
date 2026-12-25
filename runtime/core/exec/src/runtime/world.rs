@@ -831,6 +831,15 @@ impl RowKey {
 }
 
 impl World {
+    /// Whether this snapshot has more rows of a relation than `most`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn exceeds(&self, relation: RelationId, most: usize) -> bool {
+        let rows = self.rows.range(RowKey::start(relation)..);
+        rows.take_while(|(key, _)| key.relation == relation)
+            .nth(most)
+            .is_some()
+    }
+
     /// The label of what a read of a stored field observes, or `None` if the
     /// snapshot does not hold the field.
     #[cfg(not(target_arch = "wasm32"))]

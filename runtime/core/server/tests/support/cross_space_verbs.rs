@@ -1631,6 +1631,60 @@ async fn a_called_verb_can_create_an_instance() {
     spaces.stop().await;
 }
 
+/// SEARCH-17. Nobody can send a call from another space again. It runs once,
+/// with the whole index.
+#[tokio::test]
+async fn a_called_verb_gets_the_index_of_its_search() {
+    let board = BOARD
+        .replace("{pattern,", "{pattern,searchText,")
+        .replace(
+            "type State = {",
+            "type Item = {body:string}; type State = {items:Default<Item[],[]>;",
+        )
+        .replace(
+            "s.n=s.n+by;",
+            r#"s.n=s.n+searchText(s.items,"needle",{fields:r=>[r.body]}).length;"#,
+        )
+        .replace(
+            "const reset =",
+            r#"const fill = handler<{},State>((_,s)=>{
+                for (let i=0;i<500;i++) s.items.push({body:"other"});
+            });
+            const mark = handler<{},State>((_,s)=>{ s.items.push({body:"needle"}); });
+            const reset ="#,
+        )
+        .replace("add:add(s),", "add:add(s),fill:fill(s),mark:mark(s),");
+    let mut spaces = Spaces::with(&board, VIEW).await;
+    for _ in 0..21 {
+        let filled = spaces.direct("fill", vec![]).await;
+        assert_eq!(refused(&filled), None, "{filled:?}");
+    }
+    let marked = spaces.direct("mark", vec![]).await;
+    assert_eq!(refused(&marked), None, "{marked:?}");
+    spaces
+        .restart(|spaces| {
+            let sites: Vec<u32> = {
+                let db = spaces.database(spaces.board);
+                let mut sites = db.prepare("SELECT idx FROM text_sites").unwrap();
+                let sites = sites.query_map([], |r| r.get(0)).unwrap();
+                sites.collect::<Result<_, _>>().unwrap()
+            };
+            assert!(!sites.is_empty());
+            let file = spaces.file(spaces.board);
+            let mut store = commonfabric_core_store::binding::Store::open(file).unwrap();
+            for site in sites {
+                store.clear_text_site(site).unwrap();
+            }
+        })
+        .await;
+    for n in [1.0, 2.0] {
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), None, "{called:?}");
+        spaces.count(n).await;
+    }
+    spaces.stop().await;
+}
+
 /// The person who calls has not acted in the called space before, so that space
 /// has not stored a label that names them.
 #[tokio::test]

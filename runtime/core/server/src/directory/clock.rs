@@ -67,6 +67,13 @@ impl Shared {
             self.finish_sources(&mut live)?;
             Ok(live)
         });
+        // A page in another space does not wait for an index. Its search can
+        // have passed a limit without one. A commit that is not published yet
+        // refreshes such a page itself.
+        let refreshed = refreshed.and_then(|()| match self.unpublished_cut(turn.id) {
+            Some(_) => Ok(()),
+            None => self.invalidate_from(turn.id, None),
+        });
         if let Err(error) = refreshed {
             crate::auth::log_error("Cannot refresh the searches of a space", error);
         }

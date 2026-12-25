@@ -615,6 +615,8 @@ pub struct Store {
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     pub(crate) text_builds: crate::search::build::Builds,
+    /// Whether a build has ended since the host last asked.
+    pub(crate) text_build_ended: bool,
     pub(crate) next_text_build: u32,
     /// A maintenance turn takes a merge or a step of a build by turns.
     build_text_next: bool,
@@ -738,6 +740,7 @@ impl Store {
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
             text_builds: Default::default(),
+            text_build_ended: false,
             next_text_build: 0,
             build_text_next: false,
             wal_budget_rollbacks: 0,
@@ -857,6 +860,7 @@ impl Store {
             release_jobs: Default::default(),
             text_merges,
             text_builds: Default::default(),
+            text_build_ended: false,
             next_text_build: 0,
             build_text_next: false,
             wal_budget_rollbacks: 0,
@@ -1952,6 +1956,7 @@ impl Store {
         if let Some(mut store) = self.idle_projections.borrow_mut().pop() {
             store.catalog.clone_from(&self.catalog);
             store.retry_limits.clone_from(&self.retry_limits);
+            store.text_builds = self.text_builds.clone();
             return Ok(ProjectionReader {
                 owner: std::marker::PhantomData,
                 store,
@@ -1977,7 +1982,8 @@ impl Store {
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),
-                text_builds: Default::default(),
+                text_builds: self.text_builds.clone(),
+                text_build_ended: false,
                 next_text_build: 0,
                 build_text_next: false,
                 wal_budget_rollbacks: 0,
@@ -3011,16 +3017,19 @@ impl Writer<'_> {
     }
 
     /// Numbers those of the next `rows` rows after `after`, in the order of
-    /// their identifiers, that have no number, and returns the last of them.
-    /// They take the numbers that a build in turns reserved, if there are any.
-    /// A directory's index leaves out the rows of a person or a session.
+    /// their identifiers, that have no number. They take the numbers that a
+    /// build in turns reserved, if there are any. A build in turns allows no
+    /// number above `end`. A directory's index leaves out the rows of a person
+    /// or a session.
     pub fn number_text_rows(
         &self,
         relation: RelationKey,
         after: &[u8],
+        end: Option<i64>,
         index: crate::search::Index,
         rows: usize,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<crate::search::build::Numbered> {
+        use crate::search::build::Numbered;
         let table = self.text_rows_table(relation)?;
         let own = if index.id < crate::search::DIRECTORY_BASE {
             ""
@@ -3035,18 +3044,33 @@ impl Writer<'_> {
                 |r| r.get::<_, Vec<u8>>(0),
             )?;
             for id in &ids {
+                let known = db.query(
+                    "SELECT 1 FROM search_rows WHERE relation=? AND id=?",
+                    params![relation.relation.0, id],
+                    |_| Ok(()),
+                )?;
+                if !known.is_empty() {
+                    continue;
+                }
                 let next = numbers.as_ref().filter(|n| !n.is_empty()).map(|n| n.start);
-                let numbered = db.execute(
-                    "INSERT OR IGNORE INTO search_rows(n,relation,id) SELECT ?1,?2,?3
-                     WHERE NOT EXISTS (SELECT 1 FROM search_rows WHERE relation=?2 AND id=?3)",
+                if end.is_some_and(|end| next.is_none_or(|next| next > end)) {
+                    // A block that is left was reserved for another build.
+                    self.keep_text_numbers(db, relation, numbers, next.is_none())?;
+                    return Ok(Numbered::Short);
+                }
+                db.execute(
+                    "INSERT INTO search_rows(n,relation,id) VALUES (?,?,?)",
                     params![next, relation.relation.0, id],
                 )?;
-                if let Some(numbers) = numbers.as_mut().filter(|_| numbered == 1) {
+                if let Some(numbers) = &mut numbers {
                     numbers.start = (numbers.start + 1).min(numbers.end);
                 }
             }
             self.keep_text_numbers(db, relation, numbers, ids.is_empty())?;
-            Ok(ids.into_iter().next_back())
+            Ok(ids
+                .into_iter()
+                .next_back()
+                .map_or(Numbered::Done, Numbered::Through))
         })
     }
 
@@ -3139,6 +3163,22 @@ impl Snapshot<'_> {
         let table = self.catalog.schema(relation)?.table(relation);
         let sql = format!("SELECT 1 FROM {table} LIMIT 1 OFFSET ?");
         Ok(!self.db.query(&sql, [most], |_| Ok(()))?.is_empty())
+    }
+
+    /// Whether an instance has more rows in a relation than `most`, without
+    /// those of a person or a session.
+    pub fn list_exceeds(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        most: usize,
+    ) -> Result<bool> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let sql = format!("SELECT 1 FROM {table} WHERE owner = ? AND part = 0 LIMIT 1 OFFSET ?");
+        Ok(!self
+            .db
+            .query(&sql, params![owner, most], |_| Ok(()))?
+            .is_empty())
     }
 
     fn unpublished_for(&self, id: u32, reason: Unpublish) -> Result<bool> {

@@ -268,9 +268,12 @@ CREATE TABLE search_stats (
   result, because SEARCH-46 scores every match there. A search over more rows
   is unavailable with the reason syncing (VIEW-79), and only the expressions
   that read it wait. The end of the build evaluates them again without a
-  commit. An event whose handler searches such a list is answered `busy` and
-  stores nothing. A rule that does so runs again after the build. An upgrade
-  keeps the index of each call site that
+  commit. A person's event whose handler searches such a list is answered
+  `busy` and stores nothing. An event that nobody can send again, such as that
+  of a rule, a call from another space or a connector's response, finishes the
+  build first and is then evaluated once more. The space does nothing else
+  meanwhile. A page in another space does not wait and reads the rows. An
+  upgrade keeps the index of each call site that
   searches the same stored fields of the same relation in the same order,
   and fills no index for it, because an index's entries depend on nothing
   else in the plan. A weight, an option of the search, and the site's place
@@ -584,6 +587,8 @@ export default pattern((state: PatternState<Input>) => {
   collection, so a row that is added during the build has a higher number
   than all of them. A change to a row that has no number yet gives it none.
   A build that is interrupted keeps the reserved numbers for its next start.
+  If rows were added in between, so that the numbers do not suffice, it
+  reserves new ones for all rows without a number.
   Where a build ends without them, as one does that holds the space
   throughout, the rows that had no number get higher ones than the rows that
   were added since.

@@ -5554,6 +5554,8 @@ pub(super) enum Publication {
     Space,
     Departed(SpaceId, Vec<(u32, u32)>),
     Private,
+    /// The build of a text index ended. No row, right or plan changed.
+    Searches,
     Rebind(SpaceId),
     Removed(SpaceId),
     Application(SpaceId, Option<SpaceId>, DeliveryOrigin),
@@ -5650,7 +5652,7 @@ impl Live {
     /// Shows the open pages the searches whose index was built.
     pub(super) fn refresh_searches(self) -> HostResult<Self> {
         let mut live = self.refresh_sessions(|_, _, _| true)?;
-        live.release(None, true, None, Publication::Private)?;
+        live.release(None, true, None, Publication::Searches)?;
         Ok(live)
     }
 
@@ -5885,6 +5887,11 @@ impl Live {
                             if demand.branch == branch && read.dependencies.contains(instance) => {}
                         // A compatible provider upgrade keeps the reader's
                         // plan hash, but can change every projected value.
+                        (Some(read), Publication::Searches)
+                            if read.current(self, &peer, demand.branch).is_some_and(|p| {
+                                !read.dependencies.is_empty()
+                                    || crate::exec_core::ExecSpaceCore::searches(&p.plan)
+                            }) => {}
                         (Some(read), Publication::Space | Publication::Private)
                             if !read.dependencies.is_empty()
                                 && read.current(self, &peer, demand.branch).is_some() => {}
@@ -5903,9 +5910,12 @@ impl Live {
                             ended.push((sub, demand.request));
                             return false;
                         }
-                        (None, Publication::Application(..) | Publication::Session(..)) => {
-                            return true;
-                        }
+                        (
+                            None,
+                            Publication::Application(..)
+                            | Publication::Session(..)
+                            | Publication::Searches,
+                        ) => return true,
                         (None, Publication::Releases) if !matches!(demand.view, 15 | 16) => {
                             return true;
                         }

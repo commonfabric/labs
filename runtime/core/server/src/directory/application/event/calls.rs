@@ -1379,22 +1379,24 @@ impl Live {
         getrandom::fill(&mut seed)?;
         let queued = entry.queue(row.plan.0, vec![], None, time, seed);
         let notice = request.as_ref().map(|request| *request.row.id.as_bytes());
-        let mut execution = self.execution();
-        execution.request = request;
-        let prepared = execution.run(
-            Input::Call(&Received {
-                session,
-                key: &delivery.key,
-                session_key: &call.session_key,
-                argument: &argument,
-                labels: &labels,
-            }),
-            &installed,
-            call.instance,
-            handler,
-            &queued,
-            &registry,
-        );
+        let prepared = self.evaluate(&installed, call.instance, over_budget, |live| {
+            let mut execution = live.execution();
+            execution.request = request.clone();
+            execution.run(
+                Input::Call(&Received {
+                    session,
+                    key: &delivery.key,
+                    session_key: &call.session_key,
+                    argument: &argument,
+                    labels: &labels,
+                }),
+                &installed,
+                call.instance,
+                handler,
+                &queued,
+                &registry,
+            )
+        })?;
         // A busy space or conflicting cuts need a fresh evaluation.
         let busy = self.application.busy_sources.borrow().first().copied();
         if let Some(space) = busy {

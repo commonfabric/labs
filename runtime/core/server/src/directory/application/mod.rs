@@ -35,7 +35,7 @@ use crate::{
     HostResult,
     auth::did,
     connectors::OutboxDispatcher,
-    exec_core::{ExecSpaceCore, Receipts},
+    exec_core::{ExecSpaceCore, READ_WITHOUT, Receipts},
     lifecycle::now,
     plans::verified::{PlanAsset, SpacePlans},
     protocol::Positions,
@@ -63,7 +63,7 @@ pub(super) use event::{RuleRetry, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 pub(super) use subscription::Subscription;
@@ -149,9 +149,14 @@ pub(super) struct Worker {
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
-    /// Whether an index was built whose searches the open pages wait for.
+    /// Whether the build of an index ended for which the open pages can wait.
     pub(super) index_ready: bool,
-    /// Whether the last evaluation came to a search that waits for its index.
+    /// The plans of which an event needs an index that nobody builds yet.
+    wanted_indexes: RefCell<std::collections::BTreeSet<PlanHash>>,
+    /// The plans of which the current evaluation can come to such a search.
+    waiting_plans: RefCell<std::collections::BTreeSet<PlanHash>>,
+    /// Whether the current evaluation came to a search that waits for its
+    /// index.
     pub(super) index_waits: Arc<std::sync::atomic::AtomicBool>,
     pub(super) calls: event::calls::Calls,
     pub(super) refresh_demand: std::collections::BTreeSet<(super::SpaceId, u32)>,
@@ -338,7 +343,9 @@ impl Worker {
     }
 
     pub(super) fn needs_maintenance(&self) -> bool {
-        self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
+        self.journal.as_ref().is_some_and(|j| j.needs_maintenance())
+            || self.low_ingress()
+            || !self.wanted_indexes.borrow().is_empty()
     }
 
     fn low_ingress(&self) -> bool {
@@ -353,12 +360,16 @@ impl Worker {
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<Option<super::restore::Passive>> {
         let store = core.text_store()?;
+        let checked = &mut self.sequencing.checked;
+        for hash in std::mem::take(self.wanted_indexes.get_mut()) {
+            ExecSpaceCore::start_text_builds(store, hash, checked)?;
+        }
         if store.text_build_turn() {
-            let checked = &mut self.sequencing.checked;
-            self.index_ready |= ExecSpaceCore::advance_text_build(store, checked)?;
+            ExecSpaceCore::advance_text_build(store, checked)?;
         } else {
             store.maintain_text_indexes()?;
         }
+        self.index_ready |= store.take_ended_text_build();
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
@@ -441,6 +452,8 @@ impl Worker {
             pending: false,
             calls: Default::default(),
             index_ready: false,
+            wanted_indexes: Default::default(),
+            waiting_plans: Default::default(),
             index_waits: Default::default(),
             refresh_demand: Default::default(),
             held_demand: Default::default(),
@@ -654,11 +667,68 @@ impl Live {
         self.prepare_actor(actor, instance, &plan, settings)
     }
 
-    /// Whether the event came to a search that waits for its index. The person
-    /// can send it again.
+    /// Whether the event came to a search that waits for its index.
     pub(super) fn awaits_index(&self) -> bool {
-        let waits = &self.application.index_waits;
-        waits.load(std::sync::atomic::Ordering::Relaxed)
+        self.application.index_waits.load(Ordering::Relaxed)
+    }
+
+    /// Whether the event can succeed once an index is there: it waits for one,
+    /// or it read a long list without one and passed a limit. A server that
+    /// stops leaves an index unfinished, and nothing else may ask for it.
+    pub(super) fn needs_index(
+        &self,
+        installed: &InstancePlan,
+        instance: [u8; 32],
+        passed_limit: bool,
+    ) -> bool {
+        self.awaits_index()
+            || passed_limit
+                && installed.branch.is_none()
+                && self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| {
+                        let plan = &installed.plan;
+                        ExecSpaceCore::lacks_text_index(s, plan, installed.hash, &instance)
+                    })
+                    .unwrap_or(false)
+    }
+
+    /// Has the maintenance of the space build the indexes of this plan.
+    pub(super) fn want_index(&self, installed: &InstancePlan) {
+        let mut wanted = self.application.wanted_indexes.borrow_mut();
+        wanted.insert(installed.hash);
+    }
+
+    /// Forgets which searches the last evaluation came to.
+    fn begin_evaluation(&self) {
+        self.application.index_waits.store(false, Ordering::Relaxed);
+        self.application.waiting_plans.borrow_mut().clear();
+    }
+
+    /// Evaluates an event that nobody can send again. If it needs an index
+    /// that is not ready, the space finishes the index and evaluates the event
+    /// once more. An evaluation stores nothing, so the first one leaves nothing
+    /// behind.
+    pub(super) fn evaluate<T>(
+        &mut self,
+        installed: &InstancePlan,
+        instance: [u8; 32],
+        passed_limit: impl Fn(&T) -> bool,
+        run: impl Fn(&Self) -> T,
+    ) -> HostResult<T> {
+        let first = run(self);
+        if !self.needs_index(installed, instance, passed_limit(&first)) {
+            return Ok(first);
+        }
+        let mut plans = self.application.waiting_plans.take();
+        plans.insert(installed.hash);
+        let store = self.core.text_store()?;
+        let checked = &mut self.application.sequencing.checked;
+        for hash in plans {
+            ExecSpaceCore::finish_text_builds(store, hash, checked)?;
+        }
+        Ok(run(self))
     }
 
     /// Internal events also need the principal-dependent policy classes
@@ -1117,6 +1187,13 @@ impl Execution<'_> {
         let mut pending_windows = Vec::new();
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
+        // A reader in another space would not learn when the index is ready.
+        let building = match self.core {
+            Some(core) if self.application.held.borrow().is_empty() => {
+                ExecSpaceCore::searches_in_build(core.store(), plan, installed.hash)
+            }
+            _ => Default::default(),
+        };
         let mut unindexed = std::collections::BTreeSet::new();
         let mut loaded = None;
 
@@ -1263,7 +1340,6 @@ impl Execution<'_> {
                     } else {
                         snapshot.bindings(id)?
                     };
-                    unindexed = ExecSpaceCore::unindexed(snapshot, plan, installed.hash)?;
                     let relations = snapshot.relations();
                     for (&relation, def) in &plan.relations {
                         if def.scope == Scope::PerSession {
@@ -1296,6 +1372,15 @@ impl Execution<'_> {
                         if let Some(id) = collection {
                             dependencies.insert(id);
                             borrowed.insert(relation);
+                        }
+                        if let Some(searches) = building.get(&relation)
+                            && snapshot.list_exceeds(
+                                key,
+                                &collection.unwrap_or(instance),
+                                READ_WITHOUT,
+                            )?
+                        {
+                            unindexed.extend(searches);
                         }
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
@@ -1994,11 +2079,13 @@ impl Execution<'_> {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
-            let waits = &self.application.index_waits;
-            waits.store(false, std::sync::atomic::Ordering::Relaxed);
+            if !unindexed.is_empty() {
+                let mut waiting = self.application.waiting_plans.borrow_mut();
+                waiting.insert(installed.hash);
+            }
             world.unindexed = commonfabric_core_exec::Unindexed {
                 queries: unindexed,
-                read: waits.clone(),
+                read: self.application.index_waits.clone(),
             };
             for (relation, id) in grouped_labels {
                 let value = labels

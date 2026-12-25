@@ -578,12 +578,13 @@ async fn read(s: &mut Socket, target: Space, view: u32) -> ServerMessage {
     ServerMessage::decode(&exchange(s, bytes).await).unwrap()
 }
 fn assert_value(rows: &[u8], value: Value) {
+    assert!(holds_value(rows, value), "{rows:?}");
+}
+
+fn holds_value(rows: &[u8], value: Value) -> bool {
     // Skip the single-field argument count and ID to match the typed value.
     let encoded = arguments(&[(1, value)].into()).unwrap();
-    assert!(
-        rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]),
-        "{rows:?}"
-    );
+    rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
 }
 async fn lookup_address(s: &mut Socket, address: String) -> Resolved {
     let request = Resolve {
@@ -896,6 +897,91 @@ export const List=pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// A list of 10,501 rows, one of them with the word that the tests search.
+async fn large_list(owner: &mut Socket) -> (Space, Vec<u8>) {
+    let (_, app, desc, lock) = list_source(owner, 10, LARGE.into()).await;
+    for n in 0..21 {
+        receipt(&invoke(owner, call(app, &desc, 20 + n, "fill")).await);
+    }
+    receipt(&invoke(owner, call(app, &desc, 50, "add")).await);
+    (app, lock)
+}
+
+/// SEARCH-17. Nobody can send the event of a rule again. The rule runs once,
+/// with the whole index, whether its handler or its condition searches.
+#[tokio::test]
+async fn t_search_5_a_rule_that_searches_gets_its_index() {
+    const HITS: &str = r#"searchText(s.items,"needle",{fields:r=>[r.body]})"#;
+    let handler = LARGE
+        .replace("{pattern,handler,", "{pattern,handler,once,")
+        .replace(
+            "const look=",
+            &format!(
+                "const tell=handler<{{hits:number}},State>((_,s)=>{{
+                    s.found.push({{hits:{HITS}.length}});
+                }});
+                const look="
+            ),
+        )
+        .replace(
+            "look=handler<{},State>((_,s)=>{});",
+            "look=handler<{},State>((_,s)=>{ s.asked.push({n:1}); });",
+        )
+        .replace(
+            "interface State {",
+            "interface State {asked:Default<{n:number}[],[]>;",
+        )
+        .replace(
+            "=>({\n    add:",
+            "=>{\n const told=tell(s); return {\n    add:",
+        )
+        .replace("\n}));", "\n};});");
+    let condition = handler
+        .replace(&format!("hits:{HITS}.length"), "hits:1")
+        .replace(
+            "count:s.items.length",
+            &format!(
+                "told, asked:{HITS}.slice(0,10)
+                    .map(hit=>({{title:hit.row.title,pending:once(told,{{hits:1}}).pending}})),
+                count:s.items.length"
+            ),
+        );
+    let handler = handler.replace(
+        "count:s.items.length",
+        "told, asked:s.asked.map(a=>({pending:once(told,{hits:a.n}).pending})),
+        count:s.items.length",
+    );
+    for (name, source) in [("handler", handler), ("condition", condition)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Deployment::launch(dir.path(), false);
+        let mut owner = server.connect(1).await;
+        let (app, lock) = large_list(&mut owner).await;
+        let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
+        let desc = describe(&mut owner, app).await;
+        assert_eq!(desc.plan_hash.0, hash);
+        receipt(&invoke(&mut owner, call(app, &desc, 60, "look")).await);
+        // No other event follows. A rule that failed would stay failed.
+        let ran = async {
+            loop {
+                let found = read(&mut owner, app, export(&desc, "found")).await;
+                if let ServerMessage::First(found) = &found
+                    && holds_value(&found.rows, Value::number(1.0))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        };
+        assert!(timeout(LIMIT, ran).await.is_ok(), "{name}");
+        receipt(&invoke(&mut owner, call(app, &desc, 61, "fill")).await);
+        let ServerMessage::First(found) = read(&mut owner, app, export(&desc, "found")).await
+        else {
+            panic!("{name}")
+        };
+        assert_value(&found.rows, Value::number(1.0));
+    }
+}
+
 /// SEARCH-17. A large list gets the index of a new search between the commits.
 /// Until it is there, a page is open without the search's rows, and an event
 /// whose handler searches is tried again.
@@ -904,12 +990,7 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
     let dir = tempfile::tempdir().unwrap();
     let server = Deployment::launch(dir.path(), false);
     let mut owner = server.connect(1).await;
-    let (_, app, desc, lock) = list_source(&mut owner, 10, LARGE.into()).await;
-    for n in 0..21 {
-        receipt(&invoke(&mut owner, call(app, &desc, 20 + n, "fill")).await);
-    }
-    receipt(&invoke(&mut owner, call(app, &desc, 50, "add")).await);
-
+    let (app, lock) = large_list(&mut owner).await;
     let source = LARGE
         .replace(
             "look=handler<{},State>((_,s)=>{});",
@@ -947,16 +1028,6 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
         SettledState::NotRecorded { .. } | SettledState::NotRecordedWithRestore { .. }
     ));
     receipt(&invoke(&mut owner, call(app, &desc, 61, "add")).await);
-    let mut wait = retry_after_ms;
-    let answer = loop {
-        tokio::time::sleep(std::time::Duration::from_millis(wait.into())).await;
-        let answer = invoke(&mut owner, look.clone()).await;
-        match answer.outcomes[0].kind {
-            Outcome::Busy { retry_after_ms } => wait = retry_after_ms,
-            _ => break answer,
-        }
-    };
-    receipt(&answer);
 
     // Nobody has to change anything for the pages to show the result.
     for viewer in [&mut page, &mut hits] {
@@ -971,6 +1042,16 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
         };
         timeout(LIMIT, shown).await.unwrap();
     }
+    let mut wait = retry_after_ms;
+    let answer = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(wait.into())).await;
+        let answer = invoke(&mut owner, look.clone()).await;
+        match answer.outcomes[0].kind {
+            Outcome::Busy { retry_after_ms } => wait = retry_after_ms,
+            _ => break answer,
+        }
+    };
+    receipt(&answer);
     let found = read(&mut owner, app, export(&desc, "found")).await;
     let ServerMessage::First(found) = found else {
         panic!("{found:?}")

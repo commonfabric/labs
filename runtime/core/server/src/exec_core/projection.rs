@@ -636,9 +636,11 @@ impl Read<'_> {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let hash = demand.subscription.plan;
-        world.unindexed.queries = self
-            .store
-            .read_accounted(|snapshot| ExecSpaceCore::unindexed(snapshot, plan, hash))?;
+        world.unindexed.queries = ExecSpaceCore::searches_in_build(self.store, plan, hash)
+            .into_iter()
+            .filter(|&(relation, _)| world.exceeds(relation, READ_WITHOUT))
+            .flat_map(|(_, searches)| searches)
+            .collect();
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {

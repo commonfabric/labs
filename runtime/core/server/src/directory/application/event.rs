@@ -355,7 +355,12 @@ impl Live {
         })
         .map_err(|_| ReasonClass::Unavailable)?;
         // A source in use can withhold a value, or make the handler fail.
-        if !self.application.busy_sources.borrow().is_empty() || self.awaits_index() {
+        if !self.application.busy_sources.borrow().is_empty() {
+            return Err(ReasonClass::Unavailable);
+        }
+        let passed_limit = over_budget(&prepared);
+        if self.needs_index(&installed, instance, passed_limit) {
+            self.want_index(&installed);
             return Err(ReasonClass::Unavailable);
         }
         let (overlay, requests, effects) = prepared?;
@@ -1240,12 +1245,17 @@ impl Live {
                         .then_some(writes)
                         .ok_or(ReasonClass::Budget)
                 });
+                let passed_limit = over_budget(&prepared);
+                let needs_index = self.needs_index(&installed, instance, passed_limit);
+                if needs_index {
+                    self.want_index(&installed);
+                }
                 // A busy source or conflicting source cuts require a fresh
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
                     _ if !self.application.busy_sources.borrow().is_empty()
                         || self.application.awaits_image()
-                        || self.awaits_index() =>
+                        || needs_index =>
                     {
                         Err(ReasonClass::Unavailable)
                     }
@@ -1818,7 +1828,7 @@ impl Live {
         };
         if class == ReasonClass::Unavailable
             && !worker.awaits_image()
-            && (self.awaits_index() || return_soon())
+            && (!worker.wanted_indexes.borrow().is_empty() || return_soon())
         {
             Outcome::Busy {
                 retry_after_ms: peer.limits.retry_after_ms,
@@ -2339,6 +2349,11 @@ fn verb_access(
     Some((handler, required))
 }
 
+/// Whether an evaluation passed a limit. With an index it can stay below.
+pub(super) fn over_budget<T>(prepared: &Result<T, ReasonClass>) -> bool {
+    matches!(prepared, Err(ReasonClass::Budget))
+}
+
 impl Execution<'_> {
     pub(super) fn run(
         &self,
@@ -2406,6 +2421,11 @@ impl Execution<'_> {
         full: bool,
         prefix: Option<&Prefix>,
     ) -> Result<Prepared, ReasonClass> {
+        if prefix.is_none()
+            && let Some(live) = self.live
+        {
+            live.begin_evaluation();
+        }
         let plan = &installed.plan;
         let assets;
         let checked;
@@ -4677,14 +4697,16 @@ impl Live {
                 let prepared = if reviewed {
                     Err(ReasonClass::Evidence)
                 } else {
-                    self.execution().run(
-                        Input::Member(rule_id, key),
-                        &installed,
-                        target.instance,
-                        rule.handler,
-                        &queued,
-                        &self.application.effects,
-                    )
+                    self.evaluate(&installed, target.instance, over_budget, |live| {
+                        live.execution().run(
+                            Input::Member(rule_id, key),
+                            &installed,
+                            target.instance,
+                            rule.handler,
+                            &queued,
+                            &live.application.effects,
+                        )
+                    })?
                 };
                 let prepared = prepared.unwrap_or_else(|reason| {
                     // Nobody is shown this refusal, so the log has it. The
@@ -4966,14 +4988,19 @@ impl Live {
                 Some(installed) if reply.target.owning_row.is_some() => {
                     reply.finish_agent(&self, installed, lost)
                 }
-                Some(installed) => self.execution().run(
-                    Input::Response(&reply.result),
-                    installed,
-                    reply.target.instance,
-                    HandlerId(reply.target.handler),
-                    &reply.queued,
-                    registry,
-                ),
+                Some(installed) => {
+                    let instance = reply.target.instance;
+                    self.evaluate(installed, instance, over_budget, |live| {
+                        live.execution().run(
+                            Input::Response(&reply.result),
+                            installed,
+                            instance,
+                            HandlerId(reply.target.handler),
+                            &reply.queued,
+                            registry,
+                        )
+                    })?
+                }
                 None => Err(ReasonClass::Policy),
             }
             .unwrap_or_else(|class| {

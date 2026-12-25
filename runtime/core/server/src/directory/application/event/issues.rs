@@ -53,9 +53,6 @@ fn comparable(
     Ok((events, sent.failed.clone()))
 }
 
-/// When a rule tries again whose search waits for its index.
-const INDEX_RETRY_MS: u64 = 1000;
-
 struct LocalScan {
     batch: u64,
     retained: Option<DeferredScan>,
@@ -819,20 +816,28 @@ impl Live {
                 });
                 let time = now() / 1000;
                 let before = self.application.busy_sources.take();
-                let rows = binding::Reader::with_snapshot(&self.reader, time, || {
-                    let place = (instance, installed);
-                    let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
-                    let rows = evaluate(false);
-                    if crate::exec_core::cursor::check_loads() {
-                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
-                            let (projected, sent) = rows.as_ref()?;
-                            Some(comparable(plan, id, sent, &projected.labels))
-                        });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
-                    }
-                    rows
-                })?;
+                let rows = self.evaluate(
+                    installed,
+                    instance,
+                    |rows| matches!(rows, Ok(Some((_, Err(Failure::Bound(..)))))),
+                    |live| {
+                        live.begin_evaluation();
+                        binding::Reader::with_snapshot(&live.reader, time, || {
+                            let place = (instance, installed);
+                            let evaluate =
+                                |whole| live.rule_events(&verified, peer, actor, place, id, whole);
+                            let rows = evaluate(false);
+                            if crate::exec_core::cursor::check_loads() {
+                                let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                                    let (projected, sent) = rows.as_ref()?;
+                                    Some(comparable(plan, id, sent, &projected.labels))
+                                });
+                                assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                            }
+                            rows
+                        })
+                    },
+                )??;
                 let busy = self.application.busy_sources.replace(before);
                 if let Some(remote) = &mut remote
                     && self.waits(remote, &busy)
@@ -859,18 +864,7 @@ impl Live {
                     failed: rows,
                 } = match sent {
                     Ok(sent) => sent,
-                    Err(Failure::Waiting) => {
-                        // An index that is ready changes no row, so nothing
-                        // else starts the rule again.
-                        if self.awaits_index() {
-                            if let Some(scan) = local.as_mut() {
-                                scan.failed.insert(id.0);
-                            }
-                            let again = now() + INDEX_RETRY_MS;
-                            retry = retry.into_iter().chain([again]).min();
-                        }
-                        continue;
-                    }
+                    Err(Failure::Waiting) => continue,
                     Err(failure) => {
                         failed(&mut self, &failure);
                         // The rows that the query reads decide what it costs.
@@ -1073,16 +1067,24 @@ impl Live {
                         } else if depth > HOP_LIMIT {
                             Err(ReasonClass::Budget)
                         } else {
-                            let execution = self.execution();
-                            let prepared = execution.run(
-                                Input::Issue(peer, id, marker, &arg, &projected.labels),
+                            let (prepared, used) = self.evaluate(
                                 installed,
                                 instance,
-                                rule.handler,
-                                &queued,
-                                &self.application.effects,
-                            );
-                            observed = execution.used.refusal(&shape, user.clone())?;
+                                |(prepared, _)| over_budget(prepared),
+                                |live| {
+                                    let execution = live.execution();
+                                    let prepared = execution.run(
+                                        Input::Issue(peer, id, marker, &arg, &projected.labels),
+                                        installed,
+                                        instance,
+                                        rule.handler,
+                                        &queued,
+                                        &live.application.effects,
+                                    );
+                                    (prepared, execution.used.refusal(&shape, user.clone()))
+                                },
+                            )?;
+                            observed = used?;
                             prepared
                         };
                         let busy = self.application.busy_sources.replace(before);
@@ -1454,14 +1456,16 @@ impl Live {
             return Ok(self);
         };
         let queued = entry.queue(root.plan.0, vec![], None, time, retry);
-        let prepared = self.execution().run(
-            Input::Notice(&values),
-            &installed,
-            target.instance,
-            handler,
-            &queued,
-            &self.application.effects,
-        );
+        let prepared = self.evaluate(&installed, target.instance, over_budget, |live| {
+            live.execution().run(
+                Input::Notice(&values),
+                &installed,
+                target.instance,
+                handler,
+                &queued,
+                &live.application.effects,
+            )
+        })?;
         let prepared = match prepared {
             Ok(value) if value.0.commit_decision.applied() => value,
             _ => {
