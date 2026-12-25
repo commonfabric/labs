@@ -1453,7 +1453,7 @@ impl Live {
         {
             issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
         }
-        issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
+        issues |= self.stage_other_issues(&queued, person, &effects, &mut overlay)?;
         let report;
         (self, report, _) = self.commit_alone(
             Some(&installed.plan),

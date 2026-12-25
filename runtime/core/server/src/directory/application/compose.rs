@@ -2977,6 +2977,9 @@ pub(super) struct Effects {
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
+    /// The instances whose lists the event changed for an instance that
+    /// borrows them.
+    pub lenders: Vec<Lender>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
@@ -2988,6 +2991,13 @@ pub(super) struct Effects {
     /// did not load, by the owner of its rows.
     pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
+}
+
+/// An instance that lends a list, with its plan.
+pub(super) struct Lender {
+    pub id: [u8; 32],
+    pub plan: std::sync::Arc<crate::plans::verified::PlanAsset>,
+    pub hash: PlanHash,
 }
 
 /// A checked creation staged for the parent invocation's transaction.
@@ -3018,6 +3028,7 @@ impl Effects {
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child
+            && (self.lenders.iter().map(|l| l.id)).eq(other.lenders.iter().map(|l| l.id))
             && self.edits == other.edits
             && self.patterns == other.patterns
             && self.flags == other.flags
@@ -3030,6 +3041,19 @@ impl Effects {
         let child = self.child.as_ref()?;
         let id = *child.instance.id.as_bytes();
         Some((id, (&child.plan, child.instance.plan)))
+    }
+
+    /// The instance that this event creates and those whose lists it changed for
+    /// a borrower, with their plans. One can lend several lists.
+    pub(super) fn others(&self) -> impl Iterator<Item = ([u8; 32], (&ExecutablePlan, PlanHash))> {
+        let lenders = (self.lenders.iter().enumerate())
+            .filter(|(at, lender)| {
+                self.lenders[..*at]
+                    .iter()
+                    .all(|other| other.id != lender.id)
+            })
+            .map(|(_, lender)| (lender.id, (&**lender.plan, lender.hash)));
+        self.created().into_iter().chain(lenders)
     }
 
     /// The values that [`Self::commit`] stores outside the row overlay.

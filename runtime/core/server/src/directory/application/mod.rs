@@ -1170,6 +1170,8 @@ impl Execution<'_> {
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
+            // A change of such a list is refused on a branch.
+            borrowed = inputs::lent(plan, &bindings);
             if configured && inputs::member_input(plan).is_some() {
                 member_branch = Some(branch);
             }

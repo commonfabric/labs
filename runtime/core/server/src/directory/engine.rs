@@ -1049,13 +1049,15 @@ pub(super) fn invocation(
     }
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
-    // stages requests, calls the instances that stored references name and
-    // evaluates `once` and `agent` calls.
+    // stages requests, calls the instances that stored references name,
+    // changes the lists of other instances and evaluates `once` and `agent`
+    // calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
                 || !h.effects.effects.is_empty()
                 || calls_references(&installed.plan, h)
+                || borrows(live, instance, &installed.plan)
                 || installed
                     .plan
                     .rules
@@ -1084,6 +1086,13 @@ pub(super) fn invocation(
         || installed.plan.interface.opened_handlers.contains(&handler)
         || live.calls_elsewhere(peer, event, instance, &installed))
     .then_some(Invocation::Action)
+}
+
+/// Whether another instance lends a list to this one.
+fn borrows(live: &Live, instance: [u8; 32], plan: &ExecutablePlan) -> bool {
+    let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
+    let bindings = live.reader.borrow_mut().read(|s| s.bindings(id));
+    bindings.is_ok_and(|bindings| !super::application::inputs::lent(plan, &bindings).is_empty())
 }
 
 /// Whether a handler calls an instance through an interface that none of the

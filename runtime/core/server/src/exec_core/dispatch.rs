@@ -276,13 +276,12 @@ impl Edits {
             let before = overlay.get(k, &id)?;
             let state = &host.installations[&instance];
             let owner = if let Some(directory) = &state.selection.directory {
-                // The rows of a list that another instance lent stay its rows.
-                match directory.borrowed.get(&r) {
-                    Some(lender) => *lender,
-                    None => {
-                        crate::directory::application::owner(instance, actor.principal.0, *scope)
-                    }
+                // The directory writer runs the handlers of an instance that
+                // borrows a list.
+                if directory.borrowed.contains_key(&r) {
+                    return Err("Borrowed collection is read-only".into());
                 }
+                crate::directory::application::owner(instance, actor.principal.0, *scope)
             } else if *scope == Scope::PerSpace {
                 instance
             } else {

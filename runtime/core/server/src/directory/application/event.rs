@@ -49,7 +49,7 @@ use commonfabric_core_store::{
 use std::{borrow::Cow, collections::BTreeMap};
 
 use super::{
-    compose::{Effects, Trail, unavailable_instance},
+    compose::{Effects, Lender, Trail, unavailable_instance},
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -1468,7 +1468,7 @@ impl Live {
                                 self.stage_issues(&queued, person, *target, plan, &mut overlay.0)?;
                         }
                         staged_issues |=
-                            self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
+                            self.stage_other_issues(&queued, person, &overlay.2, &mut overlay.0)?;
                         let (mut store, resume) = self.core.pause_rows()?;
                         if overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()
@@ -2392,36 +2392,43 @@ fn verb_access(
 }
 
 impl Execution<'_> {
-    /// The plan of the instance `id`, which lends the list `relation` to an
-    /// instance of `installed`. That instance changes the list with the policies
-    /// of its own plan, so both plans have to protect the list in the same way.
-    /// If both have one plan, [`super::inputs::collection_owner`] has compared
-    /// their roles.
+    /// Finds the instance `id`, which lends the list `relation` to `borrower`.
+    /// The borrower changes the list with the policies of its own plan and in
+    /// the name of its own creator, so both must protect the list in the same
+    /// way. If both have one plan, [`super::inputs::collection_owner`] has
+    /// compared their roles.
     fn lender(
         &self,
         id: [u8; 32],
-        installed: &InstancePlan,
+        (borrower, installed): ([u8; 32], &InstancePlan),
         relation: RelationId,
-    ) -> Result<std::sync::Arc<crate::plans::verified::PlanAsset>, ReasonClass> {
-        let store = self.core.ok_or(ReasonClass::Unavailable)?.store();
+    ) -> Result<Lender, ReasonClass> {
+        let core = self.core.ok_or(ReasonClass::Unavailable)?;
+        let store = core.store();
         let found = self.reader.borrow_mut().read(|s| {
             let Some(row) = s.instance(Id::from_bytes(id))? else {
                 return Ok(None);
             };
-            Ok(following::executable_bytes(s, row.plan)?.map(|bytes| (row.plan, bytes)))
+            let bindings = s.bindings(row.id)?;
+            Ok(following::executable_bytes(s, row.plan)?.map(|bytes| (row.plan, bytes, bindings)))
         });
-        let (hash, bytes) = found
+        let (hash, bytes, bindings) = found
             .map_err(|_| ReasonClass::Unavailable)?
             .ok_or(ReasonClass::NotFound)?;
-        let lender = (self.application.plans.plan(store, hash, &bytes))
+        let plan = (self.application.plans.plan(store, hash, &bytes))
             .map_err(|_| ReasonClass::Unavailable)?
             .ok_or(ReasonClass::Unavailable)?;
+        let creator = |instance| core.instance_creator(Id::from_bytes(instance));
         if hash != installed.hash
-            && !super::inputs::protects_alike(&installed.plan, &lender, relation)
+            && !super::inputs::protects_alike(&installed.plan, &plan, relation)
+            || super::inputs::owned(&installed.plan, relation) && creator(id) != creator(borrower)
+            // It has the list from a third instance, whose rows neither of
+            // these two reads here.
+            || super::inputs::lent(&plan, &bindings).contains_key(&relation)
         {
             return Err(ReasonClass::Unsupported(Unsupported::Linked));
         }
-        Ok(lender)
+        Ok(Lender { id, plan, hash })
     }
 
     pub(super) fn run(
@@ -4121,7 +4128,11 @@ impl Execution<'_> {
             if let Some(id) = lender
                 && !lenders.contains_key(&k.relation)
             {
-                lenders.insert(k.relation, self.lender(id, installed, k.relation)?);
+                if installed.branch.is_some() {
+                    return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                }
+                let borrower = (instance, installed);
+                lenders.insert(k.relation, self.lender(id, borrower, k.relation)?);
             }
             let relation = relation_key(k.relation);
             let def = &plan.relations[&k.relation];
@@ -4414,7 +4425,7 @@ impl Execution<'_> {
         let owners = overlay.deletes.iter().map(|(_, id)| *id).collect();
         let mut plans: Vec<&ExecutablePlan> = vec![plan];
         // Only the plan of the lender has the rules for the rows of its list.
-        plans.extend(lenders.values().map(|lender| &***lender));
+        plans.extend(lenders.values().map(|lender| &**lender.plan));
         let mut markers = std::collections::BTreeSet::new();
         for plan in plans {
             markers.extend(commonfabric_core_exec::firing::owned_markers(
@@ -4496,6 +4507,7 @@ impl Execution<'_> {
             effects.destination = Some((instance, plan));
         }
         effects.staged_labels = staged_labels.into_inner();
+        effects.lenders = lenders.into_values().collect();
         Ok((overlay, requests, effects))
     }
 }
@@ -5181,6 +5193,12 @@ impl Live {
                     &mut prepared.0,
                 )?;
             }
+            staged |= self.stage_other_issues(
+                &reply.queued,
+                (person, None),
+                &prepared.2,
+                &mut prepared.0,
+            )?;
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()
                 && let Some(queue) = registry.harness_queue(&reply.request.sink_id)

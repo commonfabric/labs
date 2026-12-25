@@ -363,7 +363,7 @@ result on every target
     write out a list for one of its collections, as in `Bakery({ name, reviews:
     [{ text }] })`. These are the first rows of the new instance, and they belong
     to it (DATA-32). Passing the handler's own collection by name lets the new
-    instance read it (LANG-59).
+    instance read and change it (LANG-59).
     _Done when_ the rows, the instance and the event are one commit, a refused
     event leaves none of them behind, the rows have the labels and the owner
     that a `push` in the same handler gives, a private value refuses the

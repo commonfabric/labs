@@ -169,20 +169,22 @@ impl Live {
         self.stage_issue_scan(source, person, instance, plan, overlay)
     }
 
-    /// Scans the state that a creation writes. The event of a `once` in the
-    /// new instance follows the commit that first gives it a value, and that
-    /// can be the creating commit (LANG-136).
-    pub(super) fn stage_created_issues(
+    /// Scans the state of the instance that an event creates, and of those whose
+    /// lists it changes for a borrower. The event of a `once` in a new instance
+    /// follows the commit that first gives it a value, and that can be the
+    /// creating commit (LANG-136).
+    pub(super) fn stage_other_issues(
         &mut self,
         source: &QueuedEvent,
         person: Person<'_>,
         effects: &Effects,
         overlay: &mut EventOverlay,
     ) -> HostResult<bool> {
-        let Some((instance, plan)) = effects.created() else {
-            return Ok(false);
-        };
-        self.stage_issue_scan(source, person, instance, plan, overlay)
+        let mut staged = false;
+        for (instance, plan) in effects.others() {
+            staged |= self.stage_issue_scan(source, person, instance, plan, overlay)?;
+        }
+        Ok(staged)
     }
 
     fn stage_issue_scan(

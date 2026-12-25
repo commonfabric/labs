@@ -2409,6 +2409,141 @@ export const Topics = pattern((s: PatternState<Board>) => {
     assert_eq!(stored(dir.path(), &lock, "seen"), [number(3)]);
 }
 
+// LANG-59. A person can create an instance on a page of someone else, and is
+// then its creator. The list of the page can be one that only the creator of
+// the page may change. An instance that got the list from an instance which has
+// it on loan does not change it either.
+#[tokio::test]
+async fn a_lent_collection_keeps_the_limits_of_its_owner() {
+    use commonfabric_core_store::schema::Value;
+    const SOURCE: &str = r#"
+import {
+  type Cfc, type CurrentPrincipal, type Default, handler, type InstanceRef, pattern, type PatternState, UI,
+} from "@commonfabric/pattern-language";
+type Owned<T> = Cfc<T, { ownerPrincipal: CurrentPrincipal }>;
+interface Shown { total: number }
+interface Entry { text: string }
+type Pieces = Default<{ name: string; piece: InstanceRef<Shown> }[], []>;
+type Lent = { title: Default<string, "">; entries: ENTRIES };
+const write = handler<void, Pick<Lent, "entries">>((_, s) => { s.entries.push({ text: "child" }); });
+export const Leaf = pattern((s: PatternState<Lent>) => ({
+  write: write(s), total: s.entries.length, [UI]: <p>{s.title}</p>,
+}));
+type Shared = Lent & { leaves: Default<{ leaf: InstanceRef<Shown> }[], []> };
+const append = handler<void, Pick<Shared, "entries">>((_, s) => { s.entries.push({ text: "child" }); });
+const pass = handler<void, Pick<Shared, "entries" | "leaves">>((_, s) => {
+  const leaf: InstanceRef<Shown> = Leaf({ title: "Leaf", entries: s.entries });
+  s.leaves.push({ leaf });
+});
+export const Note = pattern((s: PatternState<Shared>) => ({
+  append: append(s), pass: pass(s), total: s.entries.length, [UI]: <p>{s.title}</p>,
+}));
+type Board = { shared: ENTRIES; topics: Pieces };
+const one = handler<void, Board>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "one", entries: s.shared });
+  s.topics.push({ name: "one", piece });
+});
+const two = handler<void, Board>((_, s) => {
+  const piece: InstanceRef<Shown> = Note({ title: "two", entries: s.shared });
+  s.topics.push({ name: "two", piece });
+});
+export const Topics = pattern((s: PatternState<Board>) => ({
+  [UI]: <div>
+    <button onClick={one(s)}>One</button><button onClick={two(s)}>Two</button>
+    {s.topics.map((topic) => <p>{topic.name}</p>)}
+  </div>,
+}));
+"#;
+    let committed = None;
+    let linked = Some(ReasonClass::Unsupported(Unsupported::Linked));
+    let policy = Some(ReasonClass::Policy);
+    for (entries, others, stranger) in [
+        ("Entry[]", committed.clone(), committed.clone()),
+        ("Owned<Entry[]>", linked.clone(), policy),
+    ] {
+        let source = SOURCE.replace("ENTRIES", entries);
+        let (dir, hash, lock) = seed_pattern(&source);
+        let (addr, stop, task) = installed::serve(dir.path()).await;
+        save(addr, &lock, 1, &source).await;
+        let view = lock.views.active["entry#Topics.[UI]"];
+        for (person, handler) in [(1, "one"), (2, "two")] {
+            let (mut page, _) = socket::connect_view(addr, 7, hash, person, false, view).await;
+            let outcome = settle(&mut page, &click(&page, hash, &lock, handler, person)).await;
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let created = |column: &str| {
+            let (columns, rows) = stored_rows(dir.path(), &lock, column);
+            let instance = |row: &commonfabric_core_store::binding::Row| {
+                let Value::Ref(instance) = row.fields[&columns[column]] else {
+                    panic!("{row:?}")
+                };
+                let name = columns.get("name").and_then(|name| row.fields.get(name));
+                (name.cloned(), instance)
+            };
+            rows.iter().map(instance).collect::<Vec<_>>()
+        };
+        let pieces = created("piece");
+        let note = |name: &str| {
+            let name = Some(Value::Text(name.into()));
+            (pieces.iter()).find(|(of, _)| *of == name).unwrap().1
+        };
+        let compiled = compile_board(&source);
+        // Each group of calls has a server of its own, so that the test can
+        // read the store in between.
+        for (group, calls) in [
+            vec![
+                (1, "Note", note("one"), "append", committed.clone()),
+                (2, "Note", note("one"), "append", stranger),
+                (2, "Note", note("two"), "append", others),
+                (1, "Note", note("one"), "pass", committed.clone()),
+            ],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let calls = if group == 0 {
+                calls
+            } else {
+                vec![(1, "Leaf", created("leaf")[0].1, "write", linked.clone())]
+            };
+            let (addr, stop, task) = installed::serve(dir.path()).await;
+            for (at, (person, entry, instance, verb, refusal)) in calls.into_iter().enumerate() {
+                let space = installed::id(7).to_vec();
+                let verb = lock.exports.active[&format!("verb:entry#{entry}.{verb}")];
+                let plan = (compiled.links.iter())
+                    .find(|link| {
+                        let (plan, _) = decode_hashed_executable(&link.plan_bytes).unwrap();
+                        plan.interface.verbs.contains_key(&VerbId(verb))
+                    })
+                    .unwrap();
+                let list = lock.views.active[&format!("entry#{entry}.total")];
+                let (page, _) = socket::open_engine(format!("ws://{addr}/ws"), person).await;
+                let (mut page, _) =
+                    socket::subscription(page, space, instance.to_vec(), false, list).await;
+                let id = 10 * (group as u8 + 1) + at as u8;
+                let mut event =
+                    socket::browser_event(&page, 7, PlanHash(plan.plan_hash), &[id; 32]);
+                event.handler = HandlerId(verb);
+                event.arguments.clear();
+                let outcome = settle(&mut page, &event).await;
+                let class = match &outcome {
+                    Outcome::Refused { reason } | Outcome::Rejected { reason } => {
+                        Some(reason.class())
+                    }
+                    Outcome::Committed { .. } => None,
+                    other => panic!("{entries} {group} {at}: {other:?}"),
+                };
+                assert_eq!(class, refusal, "{entries} {group} {at}");
+            }
+            stop.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_button_starts_an_event_that_a_pattern_sends_once() {
     let source = NOTES

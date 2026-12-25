@@ -631,13 +631,8 @@ fn parameters(plan: &ExecutablePlan) -> impl Iterator<Item = &AtomParameter> {
 fn policy_parameters<'a>(
     policies: impl Iterator<Item = &'a PolicyDef>,
 ) -> impl Iterator<Item = &'a AtomParameter> {
-    clause_parameters(policies.flat_map(|d| &d.confidentiality.clauses))
-}
-
-fn clause_parameters<'a>(
-    clauses: impl Iterator<Item = &'a PolicyClause>,
-) -> impl Iterator<Item = &'a AtomParameter> {
-    clauses
+    policies
+        .flat_map(|d| &d.confidentiality.clauses)
         .flat_map(|c| &c.alternatives)
         .flat_map(|a| &a.parameters)
 }
@@ -702,31 +697,20 @@ pub(crate) fn policies<'a>(
 
 /// Whether an instance of `plan` protects a list as the instance of `lender`
 /// does that it belongs to. Both plans need equal policies for the list and for
-/// each field that the first one knows. Two instances can give a role to other
-/// people, so a policy with a role is not equal.
+/// each of its fields. Two instances can give a role to other people, so a
+/// policy with a role is not equal.
 pub(super) fn protects_alike(
     plan: &ExecutablePlan,
     lender: &ExecutablePlan,
     relation: RelationId,
 ) -> bool {
-    let same = |(own, lent): (Option<PolicyId>, Option<PolicyId>)| {
-        let (own, lent) = match (own, lent) {
-            (None, None) => return true,
-            (Some(own), Some(lent)) => (plan.policies.get(&own), lender.policies.get(&lent)),
-            _ => return false,
-        };
-        let writers = own.and_then(|policy| policy.authorized_writers.as_ref());
-        let of_writers = writers.into_iter().flat_map(|policy| &policy.clauses);
-        own.is_some()
-            && own == lent
-            && policy_parameters(own.into_iter())
-                .chain(clause_parameters(of_writers))
-                .all(|parameter| {
-                    !matches!(
-                        parameter,
-                        AtomParameter::Input { .. } | AtomParameter::Policy { .. }
-                    )
-                })
+    let same = |(own, lent): (Option<PolicyId>, Option<PolicyId>)| match (own, lent) {
+        (None, None) => true,
+        (Some(own), Some(lent)) => {
+            let own = plan.policies.get(&own);
+            own.is_some_and(|own| !names_plan(own)) && own == lender.policies.get(&lent)
+        }
+        _ => false,
     };
     let (Some(own), Some(lent)) = (
         plan.relations.get(&relation),
@@ -734,25 +718,109 @@ pub(super) fn protects_alike(
     ) else {
         return false;
     };
-    let list = |of: &RelationDef| {
-        let of = &of.policies;
-        [
-            of.existence,
-            of.declared_floor,
-            of.write_ceiling,
-            of.authorship,
-            of.represented_principal,
-            of.authorized_writers,
-        ]
+    let scopes = |plan: &ExecutablePlan| {
+        let scopes = plan.interface.field_scopes.iter();
+        scopes
+            .filter(|(field, _)| field.relation == relation)
+            .map(|(field, scope)| (field.field, *scope))
+            .collect::<BTreeMap<_, _>>()
     };
-    let field = |of: &FieldDef| [of.floor, of.write_ceiling, of.ty.requires_integrity];
+    let field = |of: Option<&FieldDef>| {
+        of.map_or([None; 3], |of| {
+            [of.floor, of.write_ceiling, of.ty.requires_integrity]
+        })
+    };
     own.scope == lent.scope
         && own.allow_skip == lent.allow_skip
-        && list(own).into_iter().zip(list(lent)).all(same)
-        && own.fields.iter().all(|(id, own)| {
-            (lent.fields.get(id))
-                .is_some_and(|lent| field(own).into_iter().zip(field(lent)).all(same))
+        && scopes(plan) == scopes(lender)
+        && list_policies(own)
+            .into_iter()
+            .zip(list_policies(lent))
+            .all(same)
+        && (own.fields.keys().chain(lent.fields.keys())).all(|id| {
+            let (own, lent) = (field(own.fields.get(id)), field(lent.fields.get(id)));
+            own.into_iter().zip(lent).all(same)
         })
+}
+
+fn list_policies(list: &RelationDef) -> [Option<PolicyId>; 6] {
+    let of = &list.policies;
+    [
+        of.existence,
+        of.declared_floor,
+        of.write_ceiling,
+        of.authorship,
+        of.represented_principal,
+        of.authorized_writers,
+    ]
+}
+
+/// Whether a policy names an input or another policy of its plan. Another plan
+/// can use the same number for something else.
+fn names_plan(policy: &PolicyDef) -> bool {
+    fn parameter(of: &AtomParameter) -> bool {
+        match of {
+            AtomParameter::Input { .. } | AtomParameter::Policy { .. } => true,
+            AtomParameter::Tuple { values } => values.iter().any(parameter),
+            _ => false,
+        }
+    }
+    fn atom(of: &PolicyAtom) -> bool {
+        let evidence = of.evidence.values().flat_map(|e| e.bindings.values());
+        (of.parameters.iter())
+            .chain(of.guards.values())
+            .chain(evidence)
+            .any(parameter)
+    }
+    fn integrity(of: &IntegrityExpr) -> bool {
+        match of {
+            IntegrityExpr::None => false,
+            IntegrityExpr::Atom { atom: of } => atom(of),
+            IntegrityExpr::All { terms } | IntegrityExpr::Any { terms } => {
+                terms.iter().any(integrity)
+            }
+        }
+    }
+    let clauses = std::iter::once(&policy.confidentiality)
+        .chain(&policy.authorized_writers)
+        .flat_map(|of| &of.clauses);
+    clauses.flat_map(|clause| &clause.alternatives).any(atom)
+        || policy.authorship.iter().any(atom)
+        || policy.represented_principal.iter().any(atom)
+        || integrity(&policy.integrity)
+}
+
+/// Whether only the person who created the instance may change something in the
+/// list.
+pub(super) fn owned(plan: &ExecutablePlan, relation: RelationId) -> bool {
+    let Some(list) = plan.relations.get(&relation) else {
+        return false;
+    };
+    let fields = (list.fields.values()).flat_map(|field| [field.floor, field.write_ceiling]);
+    (list_policies(list).into_iter().chain(fields).flatten())
+        .filter_map(|id| plan.policies.get(&id))
+        .any(|policy| policy.condition(atom_kind::OWNER_PRINCIPAL).is_some())
+}
+
+/// The lists that other instances lend to an instance with these bindings.
+pub(crate) fn lent(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+) -> BTreeMap<RelationId, [u8; 32]> {
+    let mut lists = BTreeMap::new();
+    for (input, slot) in &plan.inputs {
+        if let TypeDef::Reference {
+            kind: RefKind::Collection { row_type },
+        } = plan.types[slot.ty.0 as usize]
+            && let Some(Source::Instance(edge)) = bindings.get(input).map(|b| &b.source)
+        {
+            let mut relations = plan.relations.iter();
+            if let Some((&relation, _)) = relations.find(|(_, def)| def.row_type == row_type) {
+                lists.insert(relation, edge.instance);
+            }
+        }
+    }
+    lists
 }
 
 /// The rules that a plan declares about the readers of a stored field: its
