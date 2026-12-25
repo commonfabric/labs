@@ -357,7 +357,7 @@ impl World {
     pub fn lacks_member(&self) -> bool {
         let mut members = self.member_unavailable.values();
         let mut queries = self.member_queries.values().flat_map(PlanTable::values);
-        members.any(|status| !matches!(*status.value, Value::Bool(false)))
+        members.any(|status| !matches!(*status.value, crate::Value::Bool(false)))
             || queries.any(Result::is_err)
     }
 }
