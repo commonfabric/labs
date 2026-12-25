@@ -423,6 +423,23 @@ pub(crate) fn lost(
         )
 }
 
+/// Whether a value with this label has the integrity that its field requires of
+/// a read (LABEL-92). A view goes on without a value that has not.
+pub(crate) fn has_evidence(
+    world: &World,
+    ty: &ir::FieldType,
+    stored: &TimedLabel,
+    labels: &LabelDictionary,
+) -> Result<bool, Refusal> {
+    let Some(policy) = ty.requires_integrity else {
+        return Ok(true);
+    };
+    let floor = world.integrity.get(&policy).ok_or(Refusal::Refused)?;
+    labels
+        .satisfies_integrity_id(floor, stored)
+        .map_err(|_| Refusal::Refused)
+}
+
 /// Applies field policy to an encoded value without decoding its payload.
 pub(crate) fn project_label(
     world: &World,
@@ -431,11 +448,7 @@ pub(crate) fn project_label(
     declared: &TimedLabel,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if let Some(floor) = ty.requires_integrity
-        && !labels
-            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
-            .map_err(|_| Refusal::Refused)?
-    {
+    if !has_evidence(world, ty, stored, labels)? {
         return Err(Cause::Integrity.refused());
     }
     declare(labels, stored, declared)

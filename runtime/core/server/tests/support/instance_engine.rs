@@ -342,19 +342,18 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
     let mut sockets = vec![];
     for (i, &instance) in instances.iter().enumerate() {
         let (tab, reply) = subscribe(instance, 1).await?;
-        if source == PRIVATE && i == 1 {
-            assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
-        } else {
-            let ServerMessage::First(first) = reply else {
-                panic!("{reply:?}")
-            };
-            if source == ROSTER {
-                assert!(contains(&first.rows, "administrator"));
-            }
-            assert!(contains(&first.rows, ["first-title", "second-title"][i]));
-            assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
-            assert!(!contains(&first.rows, "restricted"));
+        let ServerMessage::First(first) = reply else {
+            panic!("{reply:?}")
+        };
+        if source == ROSTER {
+            assert!(contains(&first.rows, "administrator"));
         }
+        // The viewer has no role in the second page, which opens without its title.
+        let withheld = source == PRIVATE && i == 1;
+        let own = contains(&first.rows, ["first-title", "second-title"][i]);
+        assert_eq!(own, !withheld);
+        assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
+        assert!(!contains(&first.rows, "restricted"));
         sockets.push(tab);
     }
     let plan = {

@@ -5,7 +5,7 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, Limit, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{ExecutionOrigin, Limit, Positions, QueryCursor, QueryInputs, QueryOrder};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
@@ -202,6 +202,7 @@ pub(super) fn evaluate(
         omitted_fuel: 0,
         row_bytes: 0,
         unavailable: Vec::new(),
+        positions: Default::default(),
     };
     let result = read.query(query, arguments);
     // VIEW-8 includes the first refusal and its observation. Check headroom
@@ -316,6 +317,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         };
         let (params, _) = read.parameters(id, query, arguments).ok()?;
         read.window_prefix(id, &params)
@@ -354,6 +356,8 @@ struct Read<'a, 'b> {
     omitted_fuel: u64,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
+    /// The lists that the functions of this evaluation search for a row.
+    positions: Positions,
 }
 
 /// The state of a read before a shortcut that may be abandoned.
@@ -2299,16 +2303,26 @@ impl Read<'_, '_> {
                 relation: key.relation,
                 field: *field,
             };
-            let lost = self.evaluator.isolated && cfc::lost(self.evaluator.plan(), place, stored);
-            let value = if lost {
-                let slot = (key.relation, *field);
-                let label = self.evaluator.world.field_labels.get(&slot);
-                let mut label = label.ok_or(Refusal::Refused)?.clone();
-                if let Some(absence) = stored {
-                    let joined = self.labels.join_ids(&label, &absence.label);
+            let slot = (key.relation, *field);
+            let declared = self.evaluator.world.field_labels.get(&slot);
+            let mut label = declared.ok_or(Refusal::Refused)?.clone();
+            // A view goes on without a value that is lost or lacks its evidence.
+            let missing = if !self.evaluator.isolated {
+                None
+            } else if cfc::lost(self.evaluator.plan(), place, stored) {
+                Some(UnavailableReason::Error)
+            } else {
+                let evidence = stored.map_or(&label, |value| &value.label);
+                let world = self.evaluator.world;
+                (!cfc::has_evidence(world, &column.ty, evidence, self.labels)?)
+                    .then_some(UnavailableReason::Refused)
+            };
+            let value = if let Some(reason) = missing {
+                if let Some(stored) = stored {
+                    let joined = self.labels.join_ids(&label, &stored.label);
                     label = joined.map_err(|_| Refusal::Refused)?;
                 }
-                Datum::new(Value::Reason(UnavailableReason::Error), label)
+                Datum::new(Value::Reason(reason), label)
             } else {
                 cfc::project_field(
                     self.evaluator.world,
@@ -2330,7 +2344,7 @@ impl Read<'_, '_> {
                 fields.insert(field.0, withheld);
                 continue;
             }
-            if lost {
+            if missing.is_some() {
                 fields.insert(field.0, value);
                 continue;
             }
@@ -2440,13 +2454,22 @@ impl Read<'_, '_> {
 
     fn parameter(&mut self, id: ParameterId, params: &Params<'_>) -> Result<Datum, Refusal> {
         let (declaration, value) = params.get(&id).ok_or(Refusal::InvalidInput)?;
-        let failed = self.goes_on_without(declaration, value);
-        if self.evaluator.world.reasons.contains_key(&id)
-            || !failed && !self.meets_integrity(self.parameter_integrity(declaration)?, value)?
-        {
+        if self.evaluator.world.reasons.contains_key(&id) {
             return Err(Refusal::Refused);
         }
-        Ok(value.clone())
+        if self.goes_on_without(declaration, value) {
+            return Ok(value.clone());
+        }
+        let requirement = self.parameter_integrity(declaration)?;
+        // A view goes on without an input that lacks its evidence (LABEL-92).
+        if self.evaluator.isolated {
+            return self.guarded_integrity(requirement, value.clone());
+        }
+        if self.meets_integrity(requirement, value)? {
+            Ok(value.clone())
+        } else {
+            Err(Refusal::Refused)
+        }
     }
 
     /// Whether a view goes on without this argument. A parent passes a value that
@@ -2667,6 +2690,7 @@ impl Read<'_, '_> {
         mut inputs: QueryInputs,
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
+        inputs.positions = Some(self.positions.clone());
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {
@@ -3530,6 +3554,7 @@ impl Evaluator<'_> {
             omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
+            positions: Default::default(),
         }
     }
 

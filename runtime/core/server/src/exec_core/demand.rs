@@ -614,7 +614,7 @@ impl Demand {
             || project_children
             || directory
             || columns::private(plan)
-            || columns::private_inputs(plan, policy)
+            || columns::checked_inputs(plan, policy)
             || checked_destinations(plan)
             || !plan.interface.text_contracts.is_empty();
         if projected_only {

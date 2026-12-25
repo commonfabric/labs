@@ -838,13 +838,21 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let mut value = crate::cfc::project_field(
-            evaluator.world,
-            (key.relation, field),
-            ty,
-            target.fields.get(&field),
-            labels,
-        )?;
+        let slot = (key.relation, field);
+        let stored = target.fields.get(&field);
+        let declared = evaluator.world.field_labels.get(&slot);
+        let evidence = match stored {
+            Some(value) => &value.label,
+            None => declared.ok_or(Refusal::Refused)?,
+        };
+        let mut value = if crate::cfc::has_evidence(evaluator.world, ty, evidence, labels)? {
+            crate::cfc::project_field(evaluator.world, slot, ty, stored, labels)?
+        } else {
+            let declared = declared.ok_or(Refusal::Refused)?;
+            let label = labels.join_ids(evidence, declared);
+            let label = label.map_err(|_| Refusal::Refused)?;
+            Datum::new(Value::Reason(UnavailableReason::Refused), label)
+        };
         for c in clearances {
             if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
                 // The row's other fields stay (VIEW-83).

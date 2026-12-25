@@ -518,8 +518,8 @@ export default pattern((s: PatternState<State>) => ({
 }
 
 /// Only the owner of a price and of the note may read them. The page, the row, its
-/// heading and the children stay for everyone else. The browser draws the first child, and the server the
-/// second one, because it takes a handler.
+/// heading and the children stay for everyone else. The browser draws the first
+/// child, and the server the second one, because it takes a handler.
 #[tokio::test]
 async fn a_withheld_field_leaves_the_rest_of_its_row_and_of_its_child() {
     let owner = socket::key(1).did().to_string();
@@ -684,6 +684,67 @@ export default pattern((s: PatternState<State>) => ({
         assert!(!app.receives(2, "ninety").await);
         app.shutdown().await;
     }
+}
+
+/// Two people write a row each, and a row's text requires its viewer as author. The
+/// other person's text is withheld alone (LABEL-92), as a list item and in a child.
+/// So is a stored field that nobody vouches for.
+#[tokio::test]
+async fn a_text_without_its_evidence_leaves_the_rest_of_its_row() {
+    let source = r#"
+import {
+  type AuthoredByCurrentUser, type CurrentPrincipal, type Default, handler, isRefused,
+  pattern, type PatternState, type PerSpace, type RequiresIntegrity, UI,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Author = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }];
+type Own = RequiresIntegrity<AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof add>>, Author>;
+interface Item { name: string; text: Own }
+interface State {
+  items: PerSpace<Default<Item[], []>>;
+  note: PerSpace<RequiresIntegrity<Default<string, "loose">, Author>>;
+}
+const add = handler<{ name: string }, Pick<State, "items">>(({ name }, s) => {
+  s.items.push({ name, text: `my ${name}` });
+});
+const Card = pattern((s: PatternState<{ item: Item }>) => ({
+  [UI]: <b>{s.item.name}: {s.item.text}</b>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={() => add(s)({ name: "Pear" })}>Pear</button>
+    <button onClick={() => add(s)({ name: "Plum" })}>Plum</button>
+    <h2>{s.items.length} fruits</h2>
+    <h4>Note: {s.note}</h4>
+    <ul>{s.items.map((item) => <li>
+      <span>{item.name}</span><i title={item.text}>{item.text}</i>
+      {isRefused(item.text) && <strong>By somebody else</strong>}
+      <Card item={item} />
+    </li>)}</ul>
+  </main>,
+}));"#;
+    let mut app = Harness::everyone_writes(compile(source), &[1, 2]).await;
+    for (writer, name) in [(0, "Pear"), (1, "Plum")] {
+        let result = app.fire(writer, click(name)).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    }
+    for viewer in [0, 1] {
+        app.reload(viewer).await;
+        let withheld = "Not shown to you";
+        let shown = |n: usize, own: &'static str| if n == viewer { own } else { withheld };
+        let (pear, plum) = (shown(0, "my Pear"), shown(1, "my Plum"));
+        let view = app.view(viewer);
+        assert_eq!(view.one("h2").text, "2 fruits");
+        assert_eq!(view.one("h4").text, format!("Note: {withheld}"));
+        assert_eq!(texts(view, "span"), ["Pear", "Plum"]);
+        assert_eq!(texts(view, "i"), [pear, plum]);
+        let cards = [format!("Pear: {pear}"), format!("Plum: {plum}")];
+        assert_eq!(texts(view, "b"), cards);
+        let titled = view.all("i").map(|i| i.attributes.contains_key("title"));
+        assert_eq!(titled.collect::<Vec<_>>(), [viewer == 0, viewer == 1]);
+        assert_eq!(view.all("strong").count(), 1);
+    }
+    app.shutdown().await;
 }
 
 /// A person edits a row that holds a price that only its owner may read. The
@@ -3670,6 +3731,100 @@ async fn t_effect_9_one_commit_requests_an_answer_for_each_of_fifty_rows() {
 #[tokio::test]
 async fn rows_over_the_rate_are_asked_for_when_the_next_interval_starts() {
     assert_eq!(answers_for_a_viewer(100).await, [64, 36, 1]);
+}
+
+/// Both pages are computed before either request is sent. The request that is
+/// sent second counts the first one.
+#[tokio::test]
+async fn the_requests_of_all_viewers_count_toward_the_rate() {
+    use commonfabric_core_abi::Core;
+    use commonfabric_core_ir::plan::{HandlerId, PlanHash};
+    use commonfabric_core_server::protocol::ServerMessage;
+    use commonfabric_core_store::{binding::Store, schema::Value};
+    use futures_util::SinkExt;
+    use std::collections::BTreeSet;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let source = r#"
+import {generateText,handler,pattern,UI,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {people: Default<number, 0>; ready: Default<boolean, false>; name: PerUser<Default<string, "">>};
+const step = handler<void, State>((_, s) => {
+  if (s.name === "") {
+    s.people = s.people + 1;
+    s.name = `person ${s.people}`;
+  } else {
+    s.ready = true;
+  }
+});
+export default pattern((s: PatternState<State>) => {
+  const reply = generateText({prompt: s.ready ? s.name : "", maxRequests: 1});
+  return {
+    step: step(s),
+    [UI]: <div>
+      <button onClick={step(s)}>Step</button>
+      <p>{reply.pending ? "pending" : reply.error ?? reply.result ?? "idle"}</p>
+    </div>
+  };
+});
+"#;
+    let compiled = compile(source);
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), source, &compiled);
+    installed::writer(dir.path(), 7, 2);
+    let models = json!({"model":{"default":"small","allowed":["small"]}});
+    let server = serve_requests(dir.path(), &compiled, "model", models).await;
+    let prompts = Default::default();
+    let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
+    let hash = PlanHash(compiled.plan_hash);
+    let lock = &compiled.updated_lock;
+    let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let mut browsers = vec![];
+    for signer in [1, 2] {
+        let address = server.ready.address;
+        let (browser, _) = socket::connect_view(address, 7, hash, signer, false, ui).await;
+        browsers.push(browser);
+    }
+    // Each person takes a name, and then the first one lets both pages ask.
+    for (click, person) in [(1, 0), (2, 1), (3, 0)] {
+        let browser = &mut browsers[person];
+        let mut event = socket::browser_event(browser, 7, hash, &[click; 32]);
+        event.handler = HandlerId(lock.handlers.active["entry#step"]);
+        event.arguments.clear();
+        let event = Message::Binary(Core::encode_event(&event).unwrap().into());
+        browser.send(event).await.unwrap();
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                panic!("Expected an update")
+            };
+            if !frame.outcomes.is_empty() {
+                break;
+            }
+        }
+    }
+    for (browser, answer) in browsers.iter_mut().zip(["<person 1>", "<person 2>"]) {
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(browser).await else {
+                panic!("Expected an update")
+            };
+            if frame.deltas.iter().any(|d| has_text(&d.delta, answer)) {
+                break;
+            }
+        }
+    }
+    drop(browsers);
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+    service.abort();
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut rows = store.reader().unwrap();
+    let requests = rows
+        .read(|s| s.scan_relation(server.site.relation))
+        .unwrap();
+    let seconds = requests.iter().map(|row| match row.fields[&6] {
+        Value::Int(start) => start / 1000,
+        _ => panic!("missing start"),
+    });
+    assert_eq!(seconds.collect::<BTreeSet<_>>().len(), 2);
 }
 
 /// Shows an answer for each of `count` rows, then adds one row. Nothing but
