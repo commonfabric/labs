@@ -5,7 +5,7 @@ name: Measure the browser start
 on:
   push:
     branches: [claude/measure-browser-start]
-    paths: [.github/browser-start/once.ts]
+    paths: [.github/browser-start/once.ts, .github/workflows/measure-browser-start.yml]
 
 permissions:
   contents: read
@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
-      fail-fast: false
+      fail-fast: true
       # The organization's runners are shared with every pull request.
       max-parallel: 6
       matrix:
@@ -38,12 +38,12 @@ jobs:
       - name: 📥 Check out the scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: scripts
+          path: browser-start-files
           sparse-checkout: .github/browser-start
           persist-credentials: false
       - name: 📥 Move the scripts out of the tree
         run: |
-          mv scripts "$RUNNER_TEMP/scripts"
+          mv browser-start-files "$RUNNER_TEMP/scripts"
           cp "$RUNNER_TEMP/scripts/.github/browser-start/once.ts" runtime/client/integration/once.ts
           grep -m1 "model name" /proc/cpuinfo
           nproc
