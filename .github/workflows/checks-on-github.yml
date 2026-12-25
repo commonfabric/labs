@@ -39,12 +39,16 @@ jobs:
         run: |
           main=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
           echo "main=$main" >> "$GITHUB_OUTPUT"
-          jobs=$(jq -c '[.[] | . + {
-              kind: (.kinds // ["previous deployment", "tests"])[],
+          jobs=$(jq -c '[.[] | (.kinds // ["previous deployment", "tests"]) as $kinds
+            | . + {
+              kind: $kinds[],
               previous: (.previous | join(" ")),
-              extra: ((.extra // []) | join(" ")),
               suites: ((.suites // []) | join(" + "))
-            }]' .github/checks-on-github/entries.json)
+            }
+            # A job of its own runs the checks of the pull request, if it has one.
+            | .extra = if ($kinds | index("own checks")) and .kind != "own checks"
+              then "" else ((.extra // []) | join(" ")) end
+            ]' .github/checks-on-github/entries.json)
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   check:
