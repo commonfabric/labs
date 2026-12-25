@@ -33,6 +33,7 @@ import {
   type RowClientHostOptions,
   type RowTransport,
   type RowTransportListener,
+  type SignedGesture,
   type SubmitResult,
   type SubscribeMessage,
   type UnsubscribeTarget,
@@ -313,7 +314,7 @@ function fixture(
     const group = { kind: "Constant", value: 0 } as const;
     const button = element("button", [], [
       ["data-pending-group", group],
-      ["data-pending-text", { kind: "Constant", value: 1 }],
+      ["data-pending-text", { kind: "Hole", hole: 1 }],
     ], [["click", binding()]]);
     const output = element("span", [{ kind: "Hole", hole: 0 }], [
       ["data-pending-output", group],
@@ -323,8 +324,8 @@ function fixture(
       definition: template({
         kind: "Fragment",
         children: [button, output],
-      }, [{ kind: "Text" }]),
-      constants: new Map([[0, "choice"], [1, "pending"]]),
+      }, [{ kind: "Text" }, { kind: "Attribute" }]),
+      constants: new Map([[0, "choice"]]),
     };
   }
   if (editor) {
@@ -352,12 +353,13 @@ function fixture(
     };
   }
   if (options?.confirmReview) {
-    const definition = structuredClone(rootTemplate);
+    const { definition } = structuredClone(templates[0]!);
     if (definition.root.kind !== "Fragment") throw new Error();
     const button = definition.root.children[0]!;
     if (button.kind !== "Element") throw new Error();
     Object.assign(button, {
       attributes: new Map([
+        ...button.attributes,
         ["data-ui-pattern", { kind: "Constant", value: 0 }],
         ["data-ui-event-integrity", { kind: "Constant", value: 0 }],
         ["data-ui-action", { kind: "Constant", value: 1 }],
@@ -385,7 +387,7 @@ function fixture(
   const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
-  let onTick = (): void => {};
+  let onTick = (): void | Promise<void> => {};
 
   function reply(batch: RenderBatch | SubmitResult): Bytes {
     batches.set(++nextBatch, batch);
@@ -480,12 +482,14 @@ function fixture(
     },
     tick(now) {
       times.push({ entry: "tick", now });
-      onTick();
-      const bytes = reply({ templates, changes, deadlineMs });
-      deadlineMs = undefined;
-      changes = [];
-      templates = [];
-      return bytes;
+      const paint = () => {
+        const bytes = reply({ templates, changes, deadlineMs });
+        deadlineMs = undefined;
+        changes = [];
+        templates = [];
+        return bytes;
+      };
+      return onTick()?.then(paint) ?? paint();
     },
     unsubscribe(target) {
       targets.push(target);
@@ -550,6 +554,7 @@ function fixture(
   function show(): void {
     open();
     changes = [mountScreen, setHole(1, 0, "confirmed")];
+    if (pendingDisplay && !editor) changes.push(setHole(1, 1, "pending"));
     transport.receive(first(transport.subscriptions()[0]!));
     scheduler.paint();
   }
@@ -631,7 +636,7 @@ function fixture(
     onSessionUnsubscribe(handler: () => CoreReply) {
       onSessionUnsubscribe = handler;
     },
-    onTick(handler: () => void) {
+    onTick(handler: typeof onTick) {
       onTick = handler;
     },
     /** Lets the next tick name the time of the one after it. */
@@ -679,6 +684,126 @@ describe("host", () => {
       expect(f.text()).toBe("confirmed");
       await f.host.close();
     });
+
+    it("marks a press on the server's drawing, and then shows what it sends", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      const busy = () =>
+        f.root.elements("button")[0]!.getAttribute("aria-busy");
+      const worker = Promise.withResolvers<void>();
+      f.onTick(() => worker.promise);
+      f.submit({ event: event("choice"), changes: [] });
+      f.scheduler.advance(150);
+      expect(busy()).toBe("true");
+      expect(f.text()).toBe("confirmed");
+      // The letters that the person typed before the press.
+      f.stage([setHole(1, 1, "typed")]);
+      worker.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.submissions).toHaveLength(1);
+      expect(busy()).toBe(null);
+      expect(f.text()).toBe("typed");
+      f.committedReply.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      f.scheduler.advance(150);
+      expect(busy()).toBe(null);
+      expect(f.text()).toBe("typed");
+      expect(f.transport.events()).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps the sign of a press on the server's drawing whose text is not shown", async () => {
+      const settle = () => new Promise<void>((done) => setTimeout(done));
+      const pressed = (...ids: string[]) => {
+        const f = fixture(undefined, { pendingDisplay: true });
+        f.open();
+        f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+        const worker = Promise.withResolvers<void>();
+        f.onTick(() => worker.promise);
+        for (const id of ids) f.submit({ event: event(id), changes: [] });
+        f.scheduler.advance(150);
+        const [button] = f.root.elements("button");
+        return {
+          ...f,
+          busy: () => button!.getAttribute("aria-busy"),
+          async start() {
+            worker.resolve();
+            f.committedReply.resolve();
+            await settle();
+          },
+        };
+      };
+      // Two presses overlap on one output, which then shows confirmed values.
+      const twice = pressed("one", "two");
+      await twice.start();
+      expect(twice.transport.events()).toHaveLength(2);
+      expect(twice.text()).toBe("confirmed");
+      expect(twice.busy()).toBe("true");
+      twice.transport.receive(frame(2n, [committed("one"), committed("two")]));
+      twice.scheduler.paint();
+      expect(twice.busy()).toBe(null);
+      await twice.host.close();
+
+      const cut = pressed("one");
+      cut.transport.setConnected(false);
+      await cut.start();
+      expect(cut.submissions).toHaveLength(1);
+      expect(cut.text()).toBe("confirmed");
+      expect(cut.busy()).toBe("true");
+      await cut.host.close();
+    });
+
+    for (const changes of [false, true]) {
+      const name = changes
+        ? "does not show a text that changed after the person confirmed another"
+        : "shows the text that a person confirmed, and no sign";
+      it(name, async () => {
+        const opened = Promise.withResolvers<void>();
+        const confirmation = Promise.withResolvers<SignedGesture>();
+        const f = fixture(undefined, {
+          pendingDisplay: true,
+          confirmReview: () => {
+            opened.resolve();
+            return confirmation.promise;
+          },
+        });
+        f.show();
+        f.root.elements("button")[0]!.dispatch(new Event("focusin"));
+        f.transport.listener!.receive(encodeSpaceMessage({
+          kind: "nonce",
+          requestId: 2,
+          seq: 2n,
+          nonce: oldHash,
+          expiresAtMs: 60000n,
+        }));
+        f.submit({ event: event("press"), changes: [] });
+        await opened.promise;
+        if (changes) {
+          f.stage([setHole(1, 1, "later")]);
+          f.transport.receive(frame(3n));
+          f.scheduler.paint();
+        }
+        confirmation.resolve({
+          payload: "approval",
+          key: new Uint8Array(1952),
+          signature: new Uint8Array(3309),
+        });
+        await new Promise<void>((done) => setTimeout(done));
+        const text = changes ? "confirmed" : "pending";
+        expect(f.submissions).toEqual(["commit"]);
+        expect(f.text()).toBe(text);
+        f.committedReply.resolve();
+        await new Promise<void>((done) => setTimeout(done));
+        expect(f.transport.events()).toHaveLength(1);
+        expect(f.text()).toBe(text);
+        f.scheduler.advance(150);
+        expect(f.root.elements("button")[0]!.getAttribute("aria-busy"))
+          .toBe(changes ? "true" : null);
+        await f.host.close();
+      });
+    }
 
     it("clears a retiring view before the worker replies", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
