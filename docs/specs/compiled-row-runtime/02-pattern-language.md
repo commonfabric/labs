@@ -1041,7 +1041,7 @@ ends.
   from a home holds is unavailable in another space, unless the home's root
   holds that reference itself. An instance that refers to others refuses
   an event if an earlier event of the same batch changed that instance
-  and the offer comes from it or from a root that it is.
+  and the read of the offer went through it.
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home
