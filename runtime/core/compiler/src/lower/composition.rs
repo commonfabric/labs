@@ -242,13 +242,10 @@ fn state_field<'a>(
 fn lists_of_optional_instances<'a>(
     graph: &mut Graph<'a, '_>,
     state: &Fields,
-    parameter: Option<(&str, &BindingPattern<'a>)>,
+    parameter: (&str, &BindingPattern<'a>),
     (file, source): (&str, &'a Expression<'a>),
 ) -> Result<Vec<String>> {
     let mut found = vec![];
-    let Some(parameter) = parameter else {
-        return Ok(found);
-    };
     let mut pending = vec![(file.to_owned(), source)];
     while let Some((file, e)) = pending.pop() {
         // A name can stand for a list more than once, also in itself.
@@ -537,13 +534,14 @@ pub(super) fn declarations<'a>(
                         }
                     }
                 }
-                let parameter = body.params.items.first();
-                let parameter = parameter.map(|p| (body_file.as_str(), &p.pattern));
-                for (module, source) in &listed {
-                    let source = (module.as_str(), *source);
-                    for name in lists_of_optional_instances(graph, &state, parameter, source)? {
-                        if named.insert(name.clone()) {
-                            decl.exports.push(format!("member:{root}.{name}"));
+                if let Some(parameter) = body.params.items.first() {
+                    let parameter = (body_file.as_str(), &parameter.pattern);
+                    for (module, source) in &listed {
+                        let source = (module.as_str(), *source);
+                        for name in lists_of_optional_instances(graph, &state, parameter, source)? {
+                            if named.insert(name.clone()) {
+                                decl.exports.push(format!("member:{root}.{name}"));
+                            }
                         }
                     }
                 }

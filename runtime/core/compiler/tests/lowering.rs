@@ -13670,15 +13670,14 @@ fn the_message_about_a_list_of_an_instance_names_what_compiles() {
         request(&format!(
             r#"import {{type Default, type InstanceRef, pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
 type Topic = InstanceRef<{{ count: number; items: {{ title: string }}[]; tags: string[]; pair?: {{ title: string }}[] }}>;
-type State = {{ mine?: Topic; must: Topic; reqs: Default<{{ topic: Topic }}[], []>; own: Default<{{ title: string }}[], []> }};
+type State = {{ mine?: Topic; must: Topic; reqs: Default<{{ topic: Topic; near?: Topic }}[], []>; own: Default<{{ title: string }}[], []> }};
 {items}
-export default pattern((s: PatternState<State>) => {{ const near = s.mine; return {{ [UI]: <div>{{{shown}}}</div> }}; }});"#
+export default pattern((s: PatternState<State>) => {{ const near = s.mine; const {{ mine }} = s; return {{ [UI]: <div>{{{shown}}}</div> }}; }});"#
         ))
     };
     // The list of an instance that can be absent.
     let item = ".map((x) => <li>{x.title}</li>)";
-    let mut wrong = vec![];
-    for shown in [
+    let listed = [
         "s.mine !== undefined && <ul>{s.mine.itemsITEM}</ul>",
         "s.mine && s.mine.itemsITEM",
         "s.mine?.itemsITEM",
@@ -13693,34 +13692,58 @@ export default pattern((s: PatternState<State>) => {{ const near = s.mine; retur
         "(s.mine?.items ?? []).toSorted((a, b) => (a.title < b.title ? -1 : 1)).slice(0, 3)ITEM",
         "[...(s.mine?.items ?? []), ...s.must.items]ITEM",
         "(near?.items ?? [])ITEM",
+        "(mine?.items ?? [])ITEM",
+        "<>{(s.mine?.items ?? [])ITEM}{(mine?.items ?? [])ITEM}</>",
         "(s.mine?.pair ?? [])ITEM",
         "(s.must.pair ?? [])ITEM",
         "(s.must.items ?? [])ITEM",
         "(s.mine?.tags ?? []).map((x) => <li>{x}</li>)",
-    ] {
-        let source = source("", &shown.replace("ITEM", item));
-        let compiled = parity(&source);
-        if matches!(compiled, CompileResponse::Rejected(_)) {
-            wrong.push(format!("{shown}: {compiled:?}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-    // The list of an instance in a row, and the way that the message names.
-    let shown = "s.reqs.map((row) => <div>{row.topic.items.map((x) => <li>{x.title}</li>)}</div>)";
-    let message = refused(&source("", shown), "PLAN-61").message;
-    let named = "list `items` of the instance `row.topic` in this place";
-    assert!(message.contains(named), "{message}");
-    let mut advice = message.split('`').skip(5).step_by(2);
-    let (Some(part), Some(items)) = (advice.next(), advice.next()) else {
-        panic!("{message}")
-    };
-    let items = items.replace('…', "(x) => <li>{x.title}</li>");
-    let written = format!("s.reqs.map((row) => <div>{part}</div>)");
-    let compiled = parity(&source(&items, &written));
+    ];
+    let rejected = listed.map(|shown| {
+        let compiled = parity(&source("", &shown.replace("ITEM", item)));
+        matches!(compiled, CompileResponse::Rejected(_)).then_some((shown, compiled))
+    });
+    let rejected: Vec<_> = rejected.into_iter().flatten().collect();
+    assert!(rejected.is_empty(), "{rejected:#?}");
+    // Elsewhere such a list needs a list of its own.
+    let titles = "JSON.stringify(LIST.map((x) => x.title))";
+    let near = titles.replace("LIST", "s.mine?.items");
+    let message = refused(&source("", &near), "Type error").message;
     assert!(
-        !matches!(compiled, CompileResponse::Rejected(_)),
-        "{message}: {compiled:?}"
+        message.contains("`(s.topic?.items ?? []).map(…)`"),
+        "{message}"
     );
+    // The list of an instance in a row, and the way that the message names.
+    for (shown, instance, list) in [
+        ("row.topic.itemsITEM", "row.topic", "items"),
+        ("(row.topic.pair ?? [])ITEM", "row.topic", "pair"),
+        ("row.near && row.near.itemsITEM", "row.near", "items"),
+        ("(row.near?.items ?? [])ITEM", "row.near", "items"),
+        (
+            "(row.near === undefined ? [] : row.near.items)ITEM",
+            "row.near",
+            "items",
+        ),
+    ] {
+        let in_row = |shown: &str| format!("s.reqs.map((row) => <div>{{{shown}}}</div>)");
+        let shown = in_row(&shown.replace("ITEM", item));
+        let message = refused(&source("", &shown), "PLAN-61").message;
+        let named = format!("list `{list}` of the instance `{instance}` in this place");
+        assert!(message.contains(&named), "{shown}: {message}");
+        // What the message says to write compiles.
+        let advice: Vec<_> = message.split('`').skip(5).step_by(2).collect();
+        let guard = if instance == "row.near" {
+            advice[2]
+        } else {
+            ""
+        };
+        let items = advice[1].replace('…', "(x) => <li>{x.title}</li>");
+        let compiled = parity(&source(&items, &in_row(&format!("{guard}{}", advice[0]))));
+        assert!(
+            !matches!(compiled, CompileResponse::Rejected(_)),
+            "{message}: {compiled:?}"
+        );
+    }
     // Here the message would lose what the author wrote.
     for shown in [
         "(s.mine?.items ?? s.own).map((x) => <li>{x.title}</li>)",

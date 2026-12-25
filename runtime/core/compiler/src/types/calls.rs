@@ -629,11 +629,8 @@ impl<'a> Checker<'a, '_> {
         let callee = self.chain(m)?;
         let known = matches!(&callee, T::Optional(method)
         if matches!(&**method, T::Method(owner, _)
-            if match **owner {
-                T::Array(..) => lists,
-                T::Headers(_) | T::Match(_) => !lists,
-                _ => false,
-            }));
+            if lists && matches!(**owner, T::Array(..))
+                || !lists && matches!(**owner, T::Headers(_) | T::Match(_))));
         if !known {
             return Ok(None);
         }
