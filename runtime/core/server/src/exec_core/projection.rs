@@ -1227,7 +1227,11 @@ impl Read<'_> {
         // This viewer's requests must not enter a reusable projection.
         world.requests = None;
         world.rows.extend(saved);
-        if mode == ProjectionMode::Live && result.is_ok() {
+        if !world.unindexed.queries.is_empty() {
+            // An index that becomes ready changes no row, so nothing that was
+            // computed while a search waits may be kept.
+            demand.cache.park();
+        } else if mode == ProjectionMode::Live && result.is_ok() {
             demand.read = self.basis(plan, demand, &projection.classes)?;
         }
         result
