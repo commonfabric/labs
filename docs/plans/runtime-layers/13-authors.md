@@ -135,7 +135,8 @@ An ordinary pattern needs only these declarations:
    become its parts. A place that does not work yet is listed with its plan, and
    the test fails once it works. +420 −150.
 7. **The documents.** `docs/common/patterns/compiled.md` gets the four
-   declarations and loses the advice to label values where they enter.
+   declarations and loses the advice to label values where they enter. The
+   bakery example loses the labels on its event.
    `pattern-tests.md`, `skills/pattern-dev`, `skills/pattern-schema` and
    `pattern-critique-guide.md` point to the notes of `cf test`. `docs/why.md:42`
    says "does not get the data out", not "does not compile". +90 −120. After 3,

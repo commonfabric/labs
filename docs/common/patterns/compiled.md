@@ -1470,9 +1470,11 @@ interface State {
   reviews: AllowListingSkip<Confidential<Default<Review[], []>, Readers>>;
 }
 
-const add = handler<{ text: string }, State>(({ text }, s) => {
-  s.reviews.push({ text });
-});
+const add = handler<{ text: Confidential<string, Readers> }, State>(
+  ({ text }, s) => {
+    s.reviews.push({ text });
+  },
+);
 
 export default pattern((s: PatternState<State>) => ({
   add: add(s),
@@ -1489,11 +1491,15 @@ adds a form and a total for the baker. Its test checks the page of two
 customers and of the baker.
 
 - **Declare the readers on the collection.** `CurrentPrincipal` stands for the
-  person who adds the row, so each review is for its author and the baker. The
-  fields of the event need no label. A role in the declaration is stored with
-  the people who have it when the row is added, so a new baker does not see
-  earlier reviews. A draft of the text is another field and needs a declaration
-  of its own. Check the page of a second member in the test.
+  person who adds the row, so each review is for its author and the baker. A
+  role in the declaration is stored with the people who have it when the row is
+  added, so a new baker does not see earlier reviews. A draft of the text is
+  another field and needs a declaration of its own. Check the page of a second
+  member in the test.
+- **Keep the label on the event's field for earlier servers.** The declaration
+  on the collection is enough on a server of this release. On an earlier one
+  only the label of the text itself keeps a review private, so a pattern that
+  can run there needs both, as in the example.
 - **Each row keeps its label.** The list as a whole has the labels of the rows
   it shows, and of no others. A reader is not told that rows are missing, so
   choose a heading such as "Your reviews" over "All reviews".
