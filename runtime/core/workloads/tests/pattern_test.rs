@@ -1257,6 +1257,54 @@ export const posts = test("posts", t => {
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
 
+/// The page shows the items that a private field selects, so what it shows of an
+/// item is private too. The press of a button in it is the person's own event.
+#[test]
+fn a_button_in_a_private_list_leaves_the_fields_that_it_sets_usable() {
+    let main = r##"import {type CurrentPrincipal, type Confidential, type Default, handler, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]>;
+type Item = { n: number; note: string };
+type State = {
+  items: Default<Item[], []>;
+  shown: PerSession<Private<Default<number, 9>>>;
+  chosen: PerSession<Private<Default<number, 0>>>;
+  draft: PerSession<Private<Default<string, "">>>;
+};
+const add = handler<{ n: number }, State>(({ n }, s) => { s.items.push({ n, note: "" }); });
+const choose = handler<{ n: number }, State>(({ n }, s) => { s.chosen = n; s.draft = ""; });
+const post = handler<{ n: number; note: string }, State>(({ n, note }, s) => {
+  for (const item of s.items) if (item.n === n) item.note = note;
+  s.draft = "";
+});
+export const App = pattern((s: PatternState<State>) => {
+  const open = choose(s);
+  return {
+    add: add(s),
+    post: post(s),
+    notes: s.items.map((item) => item.note),
+    [UI]: <ul>
+      {s.items.filter((item) => item.n < s.shown).map((item) => (
+        <li><button onClick={() => open({ n: item.n })}>Open</button></li>
+      ))}
+    </ul>,
+  };
+});"##;
+    let tests = r##"import {button, test} from "@commonfabric/pattern-language/test";
+import {App} from "./main.tsx";
+export const comments = test("comments", t => {
+  const ada = t.owner("Ada"), ben = t.writer("Ben");
+  const app = App({});
+  return [
+    ada.sends(app.add, { n: 1 }),
+    ada.presses(button("Open")),
+    ada.sends(app.post, { n: 1, note: "plum" }),
+    ben.sees(app.notes, ["plum"]),
+  ];
+});"##;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
 fn compile_list(source: &str, tests: &str) -> commonfabric_core_ir::pattern_test::TestPlan {
     compile_test_bundle(&CompileRequest {
         entry: "main.test.tsx".into(),

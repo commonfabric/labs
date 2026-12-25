@@ -937,16 +937,16 @@ impl Runner<'_> {
                             _ => None,
                         }
                         .ok_or_else(|| format!("missing field {}", text(name)))?;
-                        value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                        value::datum(&plan, fields[&id].ty, v, &supplier)?
                     }
                     _ => return Err("unresolved event argument".into()),
                 };
                 args.insert(id.0, datum);
             }
-            // The server reads the arguments of a reviewed action from the view
-            // again, so they keep their labels.
+            // For a reviewed action, the server reads the columns and constants
+            // from the view again, so they keep their labels.
             let arguments = if review.is_some() {
-                Datum::new(Value::Record(args), tree.public.clone())
+                Datum::new(Value::Record(args), supplier.clone())
             } else {
                 value::supplied(args, &supplier)
             };

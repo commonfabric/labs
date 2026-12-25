@@ -30,10 +30,9 @@ fn relabel(datum: &mut Datum, label: &TimedLabel) {
 /// The arguments of an event that a page sends. The server gives all of them
 /// the label of what the person of the page supplies, also those that the page
 /// showed under another label.
-pub(super) fn supplied(fields: PlanTable<u32, Datum>, label: &TimedLabel) -> Datum {
-    let mut arguments = Datum::new(Value::Record(fields), label.clone());
-    relabel(&mut arguments, label);
-    arguments
+pub(super) fn supplied(mut fields: PlanTable<u32, Datum>, label: &TimedLabel) -> Datum {
+    fields.values_mut().for_each(|field| relabel(field, label));
+    Datum::new(Value::Record(fields), label.clone())
 }
 
 pub(super) fn evaluate(
