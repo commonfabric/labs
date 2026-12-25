@@ -89,8 +89,8 @@ refuses an entry of any other kind, because the entry of a tool endpoint holds a
 secret. The issuer of the entry's first delegation link is the person the agent
 acts for. The command names them in the profile's `ceiling` and in the gateway's
 `service` label. The agent then works with what that person can read, and
-**sends it to the gateway's model provider**. A label in the data that excludes
-the provider still holds.
+**what it reads goes to the gateway's model provider**. A label in the data that
+excludes the provider still holds.
 
 A session under a public ceiling is shown nothing of a space that not everyone
 can read, and the provider refuses to open there. `cf-harness config person`

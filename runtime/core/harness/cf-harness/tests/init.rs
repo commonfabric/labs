@@ -101,9 +101,16 @@ fn key(n: u8) -> SigningKey {
     SigningKey::from_seed(&[n; 32])
 }
 
-/// The label of what person 1 may read.
-fn readable() -> Value {
-    json!({ "confidentiality": [[{ "User": key(1).did().as_str() }]], "integrity": [] })
+/// The label of what each of `people` may read.
+fn readable(people: &[u8]) -> Value {
+    use commonfabric_core_kernel::{Atom, Label};
+    let clauses = people
+        .iter()
+        .map(|&n| vec![Atom::User(key(n).did().to_string())]);
+    json!(harness_records::Label(Label {
+        confidentiality: clauses.collect(),
+        ..Default::default()
+    }))
 }
 
 /// A gateway that answers one request with "Hello.".
@@ -447,8 +454,8 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
         let file: Value = serde_json::from_str(&user.file("configuration.json")).unwrap();
         file["gateways"]["main"]["service"].clone()
     };
-    assert_eq!(json!(profile.ceiling), readable());
-    assert_eq!(service(), readable());
+    assert_eq!(json!(profile.ceiling), readable(&[1]));
+    assert_eq!(service(), readable(&[1]));
     assert_eq!(
         serde_json::to_value(profile.enforcement).unwrap(),
         "enforce-strict"
@@ -463,11 +470,12 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
     // Files with public labels are brought up to date by a command.
     let set = |name: &str, pointer: &str| {
         let mut json: Value = serde_json::from_str(&user.file(name)).unwrap();
-        *json.pointer_mut(pointer).unwrap() = json!({ "confidentiality": [], "integrity": [] });
+        *json.pointer_mut(pointer).unwrap() = readable(&[]);
         std::fs::write(user.home().join(name), json.to_string()).unwrap();
         json
     };
     let earlier = set("configuration.json", "/gateways/main/service");
+    let public = user.file("configuration.json");
     set("profiles.json", "/profiles/main/ceiling");
     let said = user.done(&["config", "person"]);
     assert!(
@@ -475,11 +483,19 @@ fn run_21_the_starter_profile_is_bounded_and_names_the_person_of_a_fabric_entry(
         "{said}"
     );
     assert_eq!(user.profile("main"), profile);
-    assert_eq!(service(), readable());
+    assert_eq!(service(), readable(&[1]));
     let mut now: Value = serde_json::from_str(&user.file("configuration.json")).unwrap();
     now["gateways"]["main"]["service"] = earlier["gateways"]["main"]["service"].clone();
     assert_eq!(now, earlier);
     user.done(&["config", "check"]);
+    assert!(user.done(&["config", "person"]).contains("already name"));
+
+    // A gateway that serves another person keeps them and admits this one.
+    let mut shared: Value = serde_json::from_str(&public).unwrap();
+    shared["gateways"]["main"]["service"] = readable(&[3]);
+    std::fs::write(user.home().join("configuration.json"), shared.to_string()).unwrap();
+    user.done(&["config", "person"]);
+    assert_eq!(service(), readable(&[3, 1]));
     assert!(user.done(&["config", "person"]).contains("already name"));
     for arguments in [
         &["config", "person", "--profile", "other"][..],

@@ -939,7 +939,10 @@ impl Worker {
             .profile
             .as_ref()
             .ok_or("Your agent did not run. It does not offer the profile that this asks for.")?;
-        if !can_write(&self.governed.0, &self.ceiling.0) {
+        // The profile's own ceiling, because the settings do not change what
+        // the request declares.
+        let own = &self.service.profile(name).ok_or("Missing profile")?.ceiling;
+        if !can_write(&self.governed.0, &own.0) {
             return Err(PRIVATE_QUEUE.into());
         }
         let Some(task) = &row.task else {
@@ -1043,7 +1046,8 @@ impl Worker {
             ProfileChoice::Inline(profile) => profile.prompt_confidentiality.clone(),
         };
         let Ok(inputs) = self.inputs(row) else {
-            return self.record(row, String::new(), None).await;
+            let reason = "Your agent did not run. It cannot use an input that this names.";
+            return self.record(row, reason.into(), None).await;
         };
         let caller = if inputs.is_empty() {
             None
@@ -1634,7 +1638,7 @@ pub(crate) fn serve(
                     "cf-harness: the profile `{name}` admits only what everyone can read, so a \
                      request in a space that not everyone can read ends without a run. This \
                      command names {} in the profile's `ceiling` and the gateway's `service` \
-                     label, which sends what they can read to the model provider:\n  cf-harness \
+                     label, so what they can read may go to the model provider:\n  cf-harness \
                      config person --profile {name}",
                     identity.1
                 );
