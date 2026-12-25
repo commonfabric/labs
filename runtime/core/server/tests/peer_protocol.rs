@@ -1013,7 +1013,7 @@ export const"#,
     assert!(clauses(&first) > clauses(&public));
 
     // For someone who may not read the input, the wrapper has no such export.
-    grant(&mut owner, &framed, READER, 30).await;
+    grant(&mut owner, &framed, READER, Role::Reader, 30).await;
     let mut other = host.open(READER, framed.space()).await;
     other.watch(1, &framed, ["absent", "heading", "name"]).await;
     let theirs = other.image().await;
