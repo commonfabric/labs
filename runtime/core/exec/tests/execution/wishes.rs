@@ -770,6 +770,12 @@ fn a_list_callback_tests_an_offer_that_cannot_be_read() {
             none(),
             row("Hello"),
         ),
+        // The first stage reads the offer that only the second one tests.
+        (
+            r#"<ul>{s.saved.map((row) => ({ text: s.offer })).filter((row) => !isUnavailable(s.offer)).map((row) => <li>{row.text}</li>)}</ul>"#,
+            none(),
+            row("Hello"),
+        ),
     ] {
         let mut expected = vec![without; 4];
         expected.push(with);

@@ -24,8 +24,8 @@ struct Pipeline {
     ready: Set<InputId>,
     wishes: Set<String>,
     guards: Vec<GuardedInput>,
-    /// The inputs whose availability an earlier stage tests. Rows reach a later stage
-    /// although such an input has no value, so that stage gets the reason as well.
+    /// The inputs whose availability a stage tests. Rows reach the other stages
+    /// although such an input has no value, so these get the reason as well.
     tested: Set<InputId>,
 }
 
@@ -69,6 +69,51 @@ impl Pipeline {
             self.parameters.push(p.clone());
         }
         QueryArgument::Parameter { id: p.id }
+    }
+
+    /// Adds inputs whose availability a new stage tests, and gives the reason of
+    /// a missing one to the stages before it.
+    fn test_inputs(&mut self, inputs: impl Iterator<Item = InputId>) {
+        let known = self.tested.len();
+        self.tested.extend(inputs);
+        if self.tested.len() == known {
+            return;
+        }
+        for node in &mut self.nodes {
+            let Operator::Project {
+                function,
+                arguments,
+                ..
+            } = &mut node.operator
+            else {
+                continue;
+            };
+            let shared = QueryArgument::shared_function(arguments);
+            for argument in arguments {
+                let QueryArgument::Parameter { id } = *argument else {
+                    continue;
+                };
+                let tested = self.parameters.iter().any(|p| {
+                    p.id == id
+                        && matches!(p.source, ParameterSource::Input { input }
+                            if self.tested.contains(&input))
+                });
+                if !tested {
+                    continue;
+                }
+                let consumers = shared.into_iter().chain([*function]);
+                self.guards.extend(consumers.map(|consumer| GuardedInput {
+                    parameter: id,
+                    path: vec![],
+                    consumer,
+                }));
+                *argument = QueryArgument::GuardedParameter {
+                    id,
+                    path: vec![],
+                    available: false,
+                };
+            }
+        }
     }
 }
 
@@ -672,7 +717,7 @@ impl<'a> Lower<'a, '_> {
                 ParameterSource::Input { input } => Some(input),
                 _ => None,
             });
-        pipe.tested.extend(tested);
+        pipe.test_inputs(tested);
         for param in params.iter().filter(is_live) {
             let wrapper = is_wrapper(param);
             let mut guarded = guards.contains(&ValueId(param.id.0));

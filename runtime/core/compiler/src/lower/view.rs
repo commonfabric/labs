@@ -2974,7 +2974,22 @@ impl<'a> Lower<'a, '_> {
                     true
                 }
             });
-            self.wishes_guarded(&base, &collections, &parameters, &guard_slots, &live)?;
+            // A stage of a list that asks whether a wish has a value handles its refusal.
+            let mut unguarded = collections.clone();
+            for guard in &guards {
+                let tests = |p: &&Parameter| {
+                    let ty = &self.plan.types[p.ty.0 as usize];
+                    p.id == guard.parameter && matches!(ty, TypeDef::Available { .. })
+                };
+                if let Some(Parameter {
+                    source: ParameterSource::Input { input },
+                    ..
+                }) = parameters.iter().find(tests)
+                {
+                    unguarded.remove(input);
+                }
+            }
+            self.wishes_guarded(&base, &unguarded, &parameters, &guard_slots, &live)?;
             let prefix = bound.len();
             let scans = self.scan_collections(
                 query,

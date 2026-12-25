@@ -408,15 +408,26 @@ impl QueryCheck<'_, '_> {
     }
 
     // A guard list alone cannot account for refusal. The output, or a stage of a
-    // list, must actually pass the availability argument to the named consumer.
+    // list that the output reads, must actually pass the availability argument to
+    // the named consumer.
     fn guarded_wish(&self, input: InputId) -> Check<bool> {
-        for (index, node) in self.query.nodes.iter().enumerate() {
-            let output = index == self.query.output.node.0 as usize;
-            if (output || matches!(node.operator, Operator::Project { .. }))
+        let output = self.query.output.node.0 as usize;
+        let mut read = vec![false; self.query.nodes.len()];
+        for (index, node) in self.query.nodes.iter().enumerate().rev() {
+            if index != output && !read[index] {
+                continue;
+            }
+            if (index == output || matches!(node.operator, Operator::Project { .. }))
                 && self.guards_wish(node, input)?
             {
                 return Ok(true);
             }
+            self.schema.charge_scan(node.operator.entries() + 1)?;
+            node.operator.visit_inputs(|edge| {
+                if let Some(read) = read.get_mut(edge.node.0 as usize) {
+                    *read = true;
+                }
+            });
         }
         Ok(false)
     }
