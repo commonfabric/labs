@@ -1009,7 +1009,8 @@ struct Checker<'a, 'b> {
     left_side: Option<(Span, &'a str)>,
     /// The spread arguments of calls, by the position of the list.
     spreads: Set<(String, u32)>,
-    /// The reads of the first row of a group that always has one, by position.
+    /// The reads of the first row of a group that has one (only the group of
+    /// `NaN` may have none), by position.
     first_rows: Set<(String, u32)>,
     depth: usize,
     bodies: Vec<Span>,
