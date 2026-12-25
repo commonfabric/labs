@@ -1,0 +1,47 @@
+# Builds the programs of two measurements: the short catch-up of a view, and a
+# save beside a view that nobody waits for. Nothing deploys them. The branch is
+# deleted after the measurement.
+name: Measurement build of views (not a release)
+
+on:
+  push:
+    branches: [claude/measure-views]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - name: Check out the branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 300
+
+      - name: Build the three programs, one after the other
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp measure/catchup.rs "$RUNNER_TEMP/catchup.rs"
+          for side in before:ad7e6d978ed7b2b9cc9161b9824670c01fda4090 after:690ad12d8811cbac57523aacf443eb5513d03912; do
+            git checkout --detach "${side#*:}"
+            (cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --bin cf)
+            cp runtime/core/target/release/cf "$RUNNER_TEMP/out/cf-${side%%:*}"
+          done
+          git checkout --detach 45b5ae79088a286afd763bfd566a56612daead2d
+          mkdir -p runtime/core/store/examples
+          cp "$RUNNER_TEMP/catchup.rs" runtime/core/store/examples/catchup.rs
+          (cd runtime/core && cargo build --locked --release -p commonfabric-core-store --features commonfabric-core-store/server --example catchup)
+          cp runtime/core/target/release/examples/catchup "$RUNNER_TEMP/out/"
+
+      - name: Keep the programs for a day
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: measurement-only-views
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          if-no-files-found: error
