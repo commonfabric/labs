@@ -238,7 +238,7 @@ source with the plan.
   to its relation, or replace a limit on readers by a limit on writers.
 
   The second comparison applies only where the server could install that
-  result as a runtime update (LIFE-90, LIFE-91). The installed plan must be
+  result as a runtime update (LIFE-90). The installed plan must be
   known to come from the stored bundle, and the compiler's version must be
   higher than the one that the plan's source record names (PLAN-96). An
   older compiler, as after a rollback, would undo what the newer one
@@ -248,6 +248,16 @@ source with the plan.
   newer compiler made the installed plan, and where that plan is not known
   to come from the stored bundle. The server takes the bundle from its own
   record and never from the client.
+
+  Where a statement of LIFE-91 holds, the server also compiles the stored
+  bundle again if no label differs. A save is refused if its plan keeps
+  anything that this result loosens, in the pattern itself or in one that it
+  embeds. The refusal names the change and says whether the source or an owner
+  made the statement. So a source that states the stricter form itself is
+  accepted. Changes are compared by their place. If the compiler and the source
+  both let another handler write one field, the save is refused. In the cases
+  above where the stored bundle gives no second plan, nobody can tell which
+  changes the compiler made. Then only the labels of stored rows are judged.
 
   This holds for the saves that owners send. A server installs the patterns
   it ships, and the releases of a follow, against the plan the space runs
@@ -286,9 +296,13 @@ source with the plan.
   What counts is the statement that applied when the update began. A new
   plan cannot remove it, and only an owner ends one that an owner made.
   Because all instances of a lineage in a space run one plan (LIFE-15),
-  the statement on one instance holds back all of them. Where the core no
-  longer runs the plan they hold, they stop until an owner decides. The
-  statement is off by default, and no surface offers it unasked.
+  the statement on one instance holds back all of them. It stays when that
+  instance is removed, because whoever made an instance can remove it. It ends
+  when an owner withdraws it through any instance, or forgets the lineage. A
+  statement in the source of a pattern also covers the patterns that it embeds,
+  and one in the source of an embedded pattern covers that pattern. Where the
+  core no longer runs the plan they hold, the instances stop until an owner
+  decides. The statement is off by default, and no surface offers it unasked.
 - **LIFE-92.** A build that replaces a form of plan, or an operation's
   meaning, also runs the old one, and compiles the plans that use it again
   in background turns, in parked spaces too. A later build drops the old
@@ -1166,10 +1180,13 @@ an outcome, a retry key, and a place in the batch log
 - **T-LIFE-31. An update that may not loosen.** An owner states about one of
   two instances of a lineage that no runtime update loosens it. A save whose
   label only a newer compiler made looser is then refused, also after a
-  restart. It is admitted before the statement, after an owner withdraws it,
-  and after that instance is removed. A stricter label is admitted throughout.
-  A statement in the source has the same effect. A member who is no owner can
-  neither make nor withdraw the statement.
+  restart and after a writer has removed the instance that the writer made. It
+  is admitted before the statement and after an owner withdraws it. The same
+  holds for the label of a view, and for a label of an embedded pattern. A
+  source that states the stricter label itself is admitted throughout. A
+  statement in the source has the same effect, and the next source cannot drop
+  it together with the label. A member who is no owner can neither make nor
+  withdraw the statement.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

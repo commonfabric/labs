@@ -1193,7 +1193,11 @@ fn save_over(
             compiler_version: "v1",
             lock: &names,
             previous_lock: previous,
-            recompiled: recompiled.as_ref().map(|(bundle, plan)| (*bundle, plan)),
+            recompiled: recompiled.as_ref().map(|(bundle, plan)| Recompiled {
+                bundle: *bundle,
+                plan,
+                imports: &[],
+            }),
             consumers: &[],
             diagnostics: vec![],
         })
@@ -1263,68 +1267,98 @@ fn a_save_accepts_a_label_that_only_the_compiler_loosened() {
 
 /// T-LIFE-31. An owner states about one instance that no runtime update loosens its
 /// pattern. The statement holds for the lineage, because all its instances run one
-/// plan, and until an owner withdraws it or removes the instance.
+/// plan, and until an owner withdraws it.
 #[test]
-fn a_save_is_judged_by_the_installed_plan_where_no_runtime_update_may_loosen() {
+fn a_save_keeps_what_an_owner_states_that_no_runtime_update_may_loosen() {
     let f = Fixture::new("never-relax");
     let mut s = f.create();
     let owner = session(OWNER);
+    let writer = session(WRITER);
     grant(&mut s, WRITER, Role::Writer);
     let (strict, loose) = (read_by(&["a"]), read_by(&["a", "b"]));
     let first = request(&[1; 16], SaveCondition::Absent);
     let SaveResult::Saved(saved, _) = save_over(&mut s, first, &strict, None).unwrap() else {
         panic!()
     };
-    let basis = Some((saved.bundle_id.unwrap(), &loose));
-    let accepted = |s: &mut SpaceInstance| {
+    let bundle = saved.bundle_id.unwrap();
+    let refusal = |s: &mut SpaceInstance, next: &ExecutablePlan, again: &ExecutablePlan| {
         let check = SaveRequest {
             check: true,
             ..request(&[2; 16], SaveCondition::Revision(1))
         };
-        let SaveResult::Checked(result) = save_over(s, check, &loose, basis).unwrap() else {
+        let result = save_over(s, check, next, Some((bundle, again))).unwrap();
+        let SaveResult::Checked(result) = result else {
             panic!()
         };
-        match result.refusal {
-            None => true,
-            Some(SaveRefusal::Upgrade(UpgradeRejection::LoosenedConfidentiality(_))) => false,
-            Some(other) => panic!("{other:?}"),
-        }
+        result.refusal
     };
-    let instance = |s: &mut SpaceInstance| {
-        let created = s.instantiate(owner, LINEAGE, &BTreeMap::new(), false, 100);
+    let held = |s: &mut SpaceInstance| match refusal(s, &loose, &loose) {
+        None => false,
+        Some(SaveRefusal::HeldBack {
+            difference,
+            by_owner: true,
+        }) => {
+            assert_eq!(difference.kind.name(), "confidentiality relaxed");
+            true
+        }
+        Some(other) => panic!("{other:?}"),
+    };
+    let listed = |s: &SpaceInstance| {
+        let all = s.lineages(OWNER).unwrap().into_iter();
+        all.map(|v| v.never_relax).collect::<Vec<_>>()
+    };
+    let instance = |s: &mut SpaceInstance, by| {
+        let created = s.instantiate(by, LINEAGE, &BTreeMap::new(), false, 100);
         created.unwrap().instance_id
     };
-    let (stated, _other) = (instance(&mut s), instance(&mut s));
-    assert!(accepted(&mut s));
+    let (stated, other) = (instance(&mut s, writer), instance(&mut s, owner));
+    assert!(!held(&mut s));
+    assert_eq!(listed(&s), [false]);
 
-    policy(s.set_runtime_updates(session(WRITER), stated, true, 100));
-    assert!(accepted(&mut s));
+    policy(s.set_runtime_updates(writer, stated, true, 100));
+    assert!(!held(&mut s));
     s.set_runtime_updates(owner, stated, true, 100).unwrap();
-    assert!(!accepted(&mut s));
-    assert!(s.holds_back(&strict, &loose));
-    assert!(
-        !s.holds_back(&loose, &strict),
-        "a stricter update waits for nobody"
-    );
-    drop(s);
+    assert!(held(&mut s));
+    assert_eq!(listed(&s), [true]);
+    policy(s.set_runtime_updates(writer, stated, false, 100));
 
-    let mut s = f.open();
-    assert!(!accepted(&mut s), "after the server opens the space again");
-    s.set_runtime_updates(owner, stated, false, 100).unwrap();
-    assert!(accepted(&mut s));
-    s.set_runtime_updates(owner, stated, true, 100).unwrap();
-    s.remove(owner, stated, 100).unwrap();
-    assert!(accepted(&mut s));
-    let gone = s.set_runtime_updates(owner, stated, true, 100);
+    // The source can take back what the compiler loosened. What the source loosens
+    // itself is refused as such.
+    assert_eq!(refusal(&mut s, &strict, &loose), None);
+    assert!(matches!(
+        refusal(&mut s, &loose, &strict),
+        Some(SaveRefusal::Upgrade(
+            UpgradeRejection::LoosenedConfidentiality(_)
+        ))
+    ));
+
+    // Whoever made an instance can remove it, and ends no statement of an owner.
+    s.remove(writer, stated, 100).unwrap();
+    assert!(held(&mut s));
+    let gone = s.set_runtime_updates(owner, stated, false, 100);
     assert!(matches!(
         gone,
         Err(AdminError::Refused(ReasonClass::NotFound))
     ));
+    drop(s);
 
-    // The pattern's own source says the same for every instance.
-    let mut own = strict.clone();
-    own.interface.never_relax = true;
-    assert!(s.holds_back(&own, &loose));
+    let mut s = f.open();
+    assert!(held(&mut s), "after the server opens the space again");
+    s.set_runtime_updates(owner, other, false, 100).unwrap();
+    assert!(!held(&mut s));
+    assert_eq!(listed(&s), [false]);
+
+    // The statement ends with the lineage, and it is about this lineage alone.
+    s.set_runtime_updates(owner, other, true, 100).unwrap();
+    let mut unrelated = strict.clone();
+    unrelated.header.lineage = LineageId([7; 32]);
+    assert!(s.never_relaxes(&strict).unwrap());
+    assert!(!s.never_relaxes(&unrelated).unwrap());
+    unrelated.interface.never_relax = true;
+    assert!(s.never_relaxes(&unrelated).unwrap());
+    s.remove(owner, other, 100).unwrap();
+    s.forget(owner, LINEAGE, 100).unwrap();
+    assert!(!s.never_relaxes(&strict).unwrap());
 }
 
 #[test]

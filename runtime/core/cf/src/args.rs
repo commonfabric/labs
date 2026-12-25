@@ -594,7 +594,7 @@ pub enum Command {
     },
     /// Remove an instance
     Remove { space: String, instance: String },
-    /// State whether the server may loosen an instance's pattern by itself
+    /// State whether an update of the runtime may loosen an instance's pattern
     RuntimeUpdates {
         space: String,
         instance: String,

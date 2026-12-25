@@ -416,6 +416,7 @@ impl<'a> Checker<'a, '_> {
             _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
         }
     }
+
     /// Reads the options of a pattern. Their values are part of the plan, so
     /// they are written out where the pattern is declared.
     fn pattern_options(&mut self, options: &'a Expression<'a>, pattern: Span) -> Result<()> {

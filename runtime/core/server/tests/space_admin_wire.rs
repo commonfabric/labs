@@ -6776,11 +6776,17 @@ impl Notes {
         version: &str,
         edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
     ) -> Self {
+        let compiler = |name: &str| other_compiler::select(name, version, edit);
+        Self::install_source(lineage, NOTES, compiler).await
+    }
+
+    /// Installs what the compiler that `select` chooses makes of `source`.
+    async fn install_source(lineage: u8, source: &str, select: impl FnOnce(&str)) -> Self {
         use commonfabric_core_compiler::PlanLock;
         let mut notes = Self::start(lineage).await;
         let (target, name) = (notes.target, notes.lock.lineage.clone());
-        other_compiler::select(&name, version, edit);
-        let (saved, _) = notes.save(NOTES, options(1, Condition::First)).await;
+        select(&name);
+        let (saved, _) = notes.save(source, options(1, Condition::First)).await;
         other_compiler::clear(&name);
         let SaveResult::Accepted { lock, .. } = saved else {
             panic!("{saved:?}")
@@ -6888,6 +6894,17 @@ fn stricter(plan: &mut ExecutablePlan) {
     assert_ne!(changed, 0);
 }
 
+/// The same for each view that states its readers. The fields keep theirs.
+fn stricter_views(plan: &mut ExecutablePlan) {
+    let relations = plan.relations.values();
+    let stored = relations.flat_map(|relation| relation.fields.values());
+    let stored: Vec<_> = stored
+        .filter_map(|field| Some((field.floor?, plan.policies[&field.floor?].clone())))
+        .collect();
+    stricter(plan);
+    plan.policies.extend(stored);
+}
+
 /// The older compiler dropped the declaration, so everybody could read each field.
 fn looser(plan: &mut ExecutablePlan) {
     let reader = did(&id(3));
@@ -6981,38 +6998,87 @@ async fn a_save_by_an_older_compiler_keeps_the_labels_of_a_newer_one() {
     notes.server.stop().await;
 }
 
-/// T-LIFE-31. The compiler alone loosened the label, and an owner states that this
-/// needs an owner's decision.
+/// A pattern that `Notes` can embed.
+const CARD: &str = r#"
+type Shown = { shown: Confidential<string, Members> };
+const Card = pattern<{ text: Confidential<string, Members> }, Shown>((s) => ({
+    shown: s.text, [UI]: <b>{s.text}</b>,
+}));
+"#;
+
+/// T-LIFE-31. Only the compiler loosened something: a label of stored rows, that of a
+/// view, or one of an embedded pattern. An owner states that this waits for an owner.
 #[tokio::test]
 async fn a_save_does_not_loosen_what_an_owner_keeps_from_runtime_updates() {
-    let mut notes = Notes::install(95, stricter).await;
-    let edited = format!("{NOTES}// edited\n");
-    let setting = |never_relax: bool, n| {
-        let instance = Value::Bytes(notes.app.1.to_vec());
-        let args = arguments(&[(1, instance), (2, Value::Bool(never_relax))].into()).unwrap();
-        event(notes.target, n, SpaceVerbId::RuntimeUpdates, args, None)
-    };
-    let (state, withdraw) = (setting(true, 5), setting(false, 6));
+    let embedded = NOTES
+        .replace("handler, pattern,", "handler, pattern, UI,")
+        .replace("export const Notes", &format!("{CARD}export const Notes"))
+        .replace(
+            "flip: flip(s),",
+            "flip: flip(s), [UI]: <main><Card text={s.note} /></main>,",
+        );
+    let row = |name: &str| other_compiler::select(name, "0.0.0", stricter);
+    let view = |name: &str| other_compiler::select(name, "0.0.0", stricter_views);
+    let card = |name: &str| other_compiler::select_linked(name, "0.0.0", stricter);
+    let cases: [(u8, &str, &dyn Fn(&str)); 3] = [
+        (95, NOTES, &row),
+        (96, NOTES, &view),
+        (97, &embedded, &card),
+    ];
+    for (lineage, source, older) in cases {
+        let mut notes = Notes::install_source(lineage, source, older).await;
+        let edited = format!("{source}// edited\n");
+        let setting = |never_relax: bool, n| {
+            let instance = Value::Bytes(notes.app.1.to_vec());
+            let args = arguments(&[(1, instance), (2, Value::Bool(never_relax))].into()).unwrap();
+            event(notes.target, n, SpaceVerbId::RuntimeUpdates, args, None)
+        };
+        let (state, withdraw) = (setting(true, 5), setting(false, 6));
 
-    let mut reader = notes.server.connect(3).await;
-    let reply = invoke(&mut reader, state.clone()).await;
-    let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
-    assert_eq!(refusal, Some(ReasonClass::NotFound), "{reply:?}");
+        let mut reader = notes.server.connect(3).await;
+        let reply = invoke(&mut reader, state.clone()).await;
+        let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
+        assert_eq!(refusal, Some(ReasonClass::NotFound), "{reply:?}");
 
-    assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
-    let message = notes.update(&edited).await.unwrap_err();
-    assert!(
-        message.starts_with("LoosenedConfidentiality(")
-            && message.contains("an owner states that none may"),
-        "{message}"
-    );
+        assert_eq!(result(&invoke(&mut notes.owner, state).await), &Value::Unit);
+        let message = notes.update(&edited).await.unwrap_err();
+        assert!(
+            message.starts_with("The compiler and not the source changed this: confidentiality")
+                && message.contains("An owner states"),
+            "{lineage}: {message}"
+        );
 
-    assert_eq!(
-        result(&invoke(&mut notes.owner, withdraw).await),
-        &Value::Unit
-    );
-    let changes = notes.update(&edited).await.unwrap();
-    assert!(changes.iter().all(|c| c.ends_with("(runtime update)")));
+        let reply = invoke(&mut notes.owner, withdraw).await;
+        assert_eq!(result(&reply), &Value::Unit);
+        let changes = notes.update(&edited).await.unwrap();
+        assert!(
+            changes.iter().all(|c| c.ends_with("(runtime update)")),
+            "{lineage}: {changes:?}"
+        );
+        notes.server.stop().await;
+    }
+}
+
+/// T-LIFE-31. The source states it. A next version cannot drop the statement and take
+/// what the compiler loosened. It can state the stricter label itself.
+#[tokio::test]
+async fn a_save_does_not_loosen_what_the_source_keeps_from_runtime_updates() {
+    let stated = NOTES.replace("}));", "}), { runtimeUpdates: \"never-relax\" });");
+    assert_ne!(stated, NOTES);
+    let older = |name: &str| other_compiler::select(name, "0.0.0", stricter);
+    let mut notes = Notes::install_source(98, &stated, older).await;
+    for next in [format!("{stated}// edited\n"), NOTES.into()] {
+        let message = notes.update(&next).await.unwrap_err();
+        assert!(
+            message.starts_with("The compiler and not the source changed this: confidentiality")
+                && message.contains("The pattern's source states"),
+            "{message}"
+        );
+    }
+    let both = r#"readonly [User<"OWNER">, User<"READER">]"#;
+    let strict = stated.replace(both, r#"readonly [User<"OWNER">]"#);
+    assert_ne!(strict, stated);
+    notes.update(&strict).await.unwrap();
     notes.server.stop().await;
 }
 

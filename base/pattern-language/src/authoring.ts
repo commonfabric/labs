@@ -438,10 +438,10 @@ type PatternOutput<Output> = Output extends unknown ?
 /** Statements about a pattern as a whole. */
 export interface PatternOptions {
   /**
-   * States that a runtime update never loosens a label, a writer list, a
-   * required gesture or an integrity floor of this pattern. An update that would
-   * is held back until an owner admits it. The pattern stops if the server can no
-   * longer run its installed plan before that.
+   * States that an update of the runtime never loosens a label, a writer list, a
+   * required gesture or an integrity floor of this pattern, or of a pattern that
+   * it embeds. A save is refused if it keeps something that only a newer compiler
+   * loosened. It is accepted if the source states the stricter form itself.
    */
   readonly runtimeUpdates: "never-relax";
 }

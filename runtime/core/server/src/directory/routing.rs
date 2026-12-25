@@ -5525,11 +5525,15 @@ impl Live {
         };
         // Only a plan of another compiler is worth decoding here.
         let current = commonfabric_core_compiler::VERSION.to_string();
-        let plan = if source.compiler_version == current {
-            None
+        let (plan, never_relax) = if source.compiler_version == current {
+            (None, false)
         } else {
-            match self.core.plan(plan) {
-                Ok(plan) => Some(plan),
+            let read = self.core.plan(plan).and_then(|plan| {
+                let never_relax = self.core.never_relaxes(&plan)?;
+                Ok((Some(plan), never_relax))
+            });
+            match read {
+                Ok(read) => read,
                 // The save itself answers that the plan is unavailable (LIFE-98).
                 Err(commonfabric_core_store::binding::Error::Plan(_)) => return Ok(None),
                 Err(error) => return Err(error.into()),
@@ -5539,6 +5543,7 @@ impl Live {
             lineage,
             plan,
             source,
+            never_relax,
         }))
     }
 

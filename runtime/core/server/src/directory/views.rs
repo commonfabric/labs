@@ -30,7 +30,7 @@ pub(super) const LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v
 
 pub(super) fn plan() -> PlanHash {
     PlanHash(content_hash(
-        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply",
+        b"cf-space/v1:me,space,members,changes,invitation,invitations,redemptions,lineages,instances,history,branches,names,row,delegations,publications,releases,follows;grant,revoke,leave,delete,invite,recover,withdraw,redeem,instantiate,bind,remove,forget,branch,merge,discard,undo,name,unname,record-delegation,revoke-delegation,publish,retract,deprecate,hand-over,follow,unfollow,apply,runtime-updates",
     ))
 }
 
@@ -126,6 +126,7 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("lockHash?", "bytes"),
             ("subplans?", "bytes"),
             ("reachDifference?", "text"),
+            ("neverRelax?", "bool"),
         ],
         9 => &[
             ("instance", "bytes"),
@@ -1456,6 +1457,11 @@ impl Demand {
                     ];
                     if let Ok(candidate) = live.core.release_candidate(actor, v.lineage) {
                         fields.extend(candidate.fields());
+                    }
+                    if v.never_relax {
+                        // The columns of a release candidate can be absent.
+                        fields.resize(9, None);
+                        fields.push(Some(Value::Bool(true)));
                     }
                     add(v.lineage.0, fields);
                 }

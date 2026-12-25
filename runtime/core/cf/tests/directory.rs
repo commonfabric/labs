@@ -1283,9 +1283,10 @@ fn signed_directory_lifecycle() {
     ]);
     assert_eq!(edited["revision"], 2);
     assert_eq!(edited["plan_hash"], hash);
-    for setting in ["never-relax", "allow"] {
+    for (setting, listed) in [("never-relax", json!(true)), ("allow", Value::Null)] {
         let reply = s.ok(&["runtime-updates", space, app, setting]);
         assert_eq!(reply["status"], "committed", "{reply}");
+        assert_eq!(field(&s.ok(&["lineages", space]), "10"), listed);
     }
     s.ok(&["remove", space, app]);
     s.ok(&["forget", space, lineage]);

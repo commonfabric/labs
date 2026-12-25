@@ -1,8 +1,9 @@
 //! Lists every difference between two plans of one lineage, by kind.
 //!
 //! `verify_upgrade` decides whether a space can install a plan and stops at
-//! the first refusal. This comparison decides nothing. It shows what a change
-//! of the compiler does to a plan whose source stayed the same.
+//! the first refusal. This comparison shows what a change of the compiler does
+//! to a plan whose source stayed the same. It refuses nothing itself. A host uses
+//! `loosened` where a source or an owner forbids such a change to loosen anything.
 //!
 //! A compiler is free to number types, constants, functions, parameters, holes,
 //! query nodes and the columns of a projection differently, so what refers to
@@ -96,7 +97,7 @@ impl Kind {
         )
     }
 
-    /// Whether it makes a plan less strict, as LIFE-91 means it. A change of
+    /// Whether it can make a plan less strict, as LIFE-91 means it. A change of
     /// writers counts unless it only removes some.
     pub fn loosens(self) -> bool {
         matches!(
@@ -214,6 +215,72 @@ pub fn differences(old: &ExecutablePlan, new: &ExecutablePlan) -> BTreeSet<Diffe
         pair.note(Kind::Code, "plan", None);
     }
     pair.found
+}
+
+/// A plan with the plans that it links, directly or through another one.
+#[derive(Clone, Copy)]
+pub struct Linked<'p> {
+    pub root: &'p ExecutablePlan,
+    pub plans: &'p BTreeMap<PlanHash, ExecutablePlan>,
+}
+
+/// Lists what `new` can loosen although `old` forbids it (LIFE-91). `stated` says
+/// that an owner forbids it for the whole pattern. A plan that states it in its
+/// source forbids it for itself and for each plan that it links.
+///
+/// Each difference comes with the hash of the earlier plan that it is in, or
+/// without one for the root. So the results for two later plans can be compared.
+pub fn loosened(
+    old: Linked<'_>,
+    new: Linked<'_>,
+    stated: bool,
+) -> BTreeSet<(Option<PlanHash>, Difference)> {
+    let mut found = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![(None, old.root, new.root, stated)];
+    while let Some((plan, before, after, stated)) = pending.pop() {
+        let stated = stated || before.interface.never_relax;
+        if stated {
+            let all = differences(before, after).into_iter();
+            found.extend(all.filter(|d| d.kind.loosens()).map(|d| (plan, d)));
+        }
+        for (id, uses) in zip(&before.sub_plans, &after.sub_plans) {
+            // What a new use can write is a difference of the plan that has it.
+            let (Some(x), Some(y)) = uses else { continue };
+            // The hash of a plan covers the plans that it links.
+            if x.target == y.target {
+                continue;
+            }
+            let next = match (&x.target, &y.target) {
+                (SubPlanTarget::Plan { hash: x }, SubPlanTarget::Plan { hash: y }) => {
+                    let plans = old.plans.get(x).zip(new.plans.get(y));
+                    plans.map(|plans| (*x, *y, plans))
+                }
+                _ => None,
+            };
+            match next {
+                Some((x, y, (before, after))) => {
+                    if seen.insert((x, y, stated)) {
+                        pending.push((Some(x), before, after, stated));
+                    }
+                }
+                None if stated => {
+                    found.insert((plan, unpaired(Some(id.0))));
+                }
+                None => {}
+            }
+        }
+    }
+    found
+}
+
+/// A linked plan without a counterpart in the other compile.
+pub fn unpaired(at: Option<u32>) -> Difference {
+    Difference {
+        kind: Kind::Unpaired,
+        part: "linked plan",
+        at,
+    }
 }
 
 struct Pair<'a> {
@@ -335,6 +402,24 @@ impl<'a> Pair<'a> {
             Kind::Writers
         };
         self.note(kind, part, Some(at));
+    }
+
+    // Notes each entry that differs. An entry that is gone writes nothing more,
+    // and `within` says whether a new one writes only what the old one does.
+    fn writing<K: Clone + Ord, V: PartialEq>(
+        &mut self,
+        part: &'static str,
+        at: impl Fn(&K) -> u32,
+        old: &BTreeMap<K, V>,
+        new: &BTreeMap<K, V>,
+        within: impl Fn(&V, &V) -> bool,
+    ) {
+        for (key, (old, new)) in zip(old, new) {
+            if old != new {
+                let narrower = new.is_none_or(|new| old.is_some_and(|old| within(new, old)));
+                self.writers(part, at(&key), narrower);
+            }
+        }
     }
 
     fn policies(
@@ -625,7 +710,9 @@ impl<'a> Pair<'a> {
             } = a;
             // Only the person that the owner column names can change a statement.
             self.same(Kind::Writers, "statement", at, kind, &b.kind);
-            self.same(Kind::Writers, "owner", at, owner_column, &b.owner_column);
+            if *owner_column != b.owner_column {
+                self.writers("owner", at, owner_column.is_none());
+            }
             self.scope(Kind::Stored, at, Some(*scope), Some(b.scope));
             self.same(Kind::Stored, "source", at, source, &b.source);
             let RelationPolicies {
@@ -896,9 +983,12 @@ impl<'a> Pair<'a> {
             }
         }
         let (old, new) = (&self.old.rules, &self.new.rules);
-        for (at, a, b) in self.both(Kind::Writers, "rule", |id| id.0, old, new) {
-            self.same(Kind::Writers, "rule", at, a.handler, b.handler);
-        }
+        let run = |plan: &ExecutablePlan| -> BTreeMap<RuleId, HandlerId> {
+            let rules = plan.rules.iter();
+            rules.map(|(&id, rule)| (id, rule.handler)).collect()
+        };
+        let (x, y) = (run(self.old), run(self.new));
+        self.writing("rule", |id| id.0, &x, &y, |_, _| false);
         for (at, a, b) in self.both(Kind::Sends, "rule", |id| id.0, old, new) {
             let RuleDef {
                 query,
@@ -1096,7 +1186,7 @@ impl<'a> Pair<'a> {
         };
         let (x, y) = (given(self.old), given(self.new));
         let part = "embedded pattern";
-        self.each(Kind::Writers, part, |(id, _)| id.0, &x, &y);
+        self.writing(part, |(id, _)| id.0, &x, &y, |_, _| false);
     }
 
     // A view's label is a floor that the core joins to what the view reads.
@@ -1278,16 +1368,27 @@ impl<'a> Pair<'a> {
             table.map(|(&at, holes)| (at, inputs(holes))).collect()
         }
         let (x, y) = (editors(text_editors.iter()), editors(b.text_editors.iter()));
-        self.each(Kind::Writers, "editor", |id| id.0, &x, &y);
+        self.writing("editor", |id| id.0, &x, &y, BTreeSet::is_subset);
         let (x, y) = (&region_editors, &b.region_editors);
         let (x, y) = (editors(x.iter()), editors(y.iter()));
-        self.each(Kind::Writers, "editor", |id| id.0, &x, &y);
-        let (x, y) = (member_setters.iter(), b.member_setters.iter());
-        for (at, x, y) in self.both(Kind::Writers, "setter", |id| id.0, x, y) {
-            for (_, x, y) in self.both(Kind::Writers, "setter", |_| at, x.iter(), y.iter()) {
-                let MemberSetter { field, verb } = x;
-                self.same(Kind::Writers, "setter", at, *field, y.field);
-                self.contract_verb("setter", at, verb, &y.verb);
+        self.writing("editor", |id| id.0, &x, &y, BTreeSet::is_subset);
+        type Setters = PlanMap<InterfaceId, PlanMap<VerbId, MemberSetter>>;
+        let set = |all: &Setters| {
+            let mut fields = BTreeMap::new();
+            for (&id, setters) in all.iter() {
+                fields.extend(setters.iter().map(|(&verb, s)| ((id, verb), s.field)));
+            }
+            fields
+        };
+        let (x, y) = (set(member_setters), set(&b.member_setters));
+        self.writing("setter", |(id, _)| id.0, &x, &y, |_, _| false);
+        for (id, pair) in zip(member_setters.iter(), b.member_setters.iter()) {
+            let (Some(x), Some(y)) = pair else { continue };
+            for pair in zip(x.iter(), y.iter()).into_values() {
+                if let (Some(x), Some(y)) = pair {
+                    let MemberSetter { field: _, verb } = x;
+                    self.contract_verb("setter", id.0, verb, &y.verb);
+                }
             }
         }
     }
@@ -1397,7 +1498,9 @@ impl<'a> Pair<'a> {
                 self.note(Kind::IntegrityTightened, "required text", Some(at));
             }
             self.same(Kind::Sends, "page event", at, &x.events, &y.events);
-            self.same(Kind::Writers, "page event", at, &x.fields, &y.fields);
+            if x.fields != y.fields {
+                self.writers("page event", at, y.fields.is_subset(&x.fields));
+            }
             if !x.reviewed.is_subset(&y.reviewed) {
                 self.note(Kind::IntegrityRelaxed, "reviewed event", Some(at));
             }
