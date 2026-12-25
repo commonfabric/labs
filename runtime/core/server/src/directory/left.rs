@@ -23,6 +23,17 @@ struct State {
     /// session has left.
     #[cfg(test)]
     running: Option<std::sync::mpsc::Sender<()>>,
+    /// Stops a test's read once.
+    #[cfg(test)]
+    pause: Option<std::sync::Mutex<Option<Pause>>>,
+}
+
+#[cfg(test)]
+struct Pause {
+    /// How many more times the read asks before it stops.
+    questions: usize,
+    reached: std::sync::mpsc::Sender<()>,
+    go_on: std::sync::mpsc::Receiver<()>,
 }
 
 impl Left {
@@ -44,6 +55,18 @@ impl Left {
             let _ = running.send(());
             while !self.0.left.load(Ordering::Relaxed) {
                 std::thread::yield_now();
+            }
+        }
+        #[cfg(test)]
+        if let Some(pause) = &self.0.pause {
+            let mut pause = pause.lock().unwrap();
+            if let Some(Pause { questions: 0, .. }) = &*pause {
+                let now = pause.take().unwrap();
+                let _ = now.reached.send(());
+                // The test drops its end when the read can go on.
+                let _ = now.go_on.recv();
+            } else if let Some(later) = &mut *pause {
+                later.questions -= 1;
             }
         }
         self.0.left.load(Ordering::Relaxed)
@@ -72,6 +95,25 @@ impl Left {
     pub(crate) fn held(running: std::sync::mpsc::Sender<()>) -> Self {
         Self(Arc::new(State {
             running: Some(running),
+            ..Default::default()
+        }))
+    }
+
+    /// Tells `reached` when the read asks for the time after `questions`, and
+    /// keeps the read there until the sender of `go_on` drops.
+    #[cfg(test)]
+    pub(crate) fn paused(
+        questions: usize,
+        reached: std::sync::mpsc::Sender<()>,
+        go_on: std::sync::mpsc::Receiver<()>,
+    ) -> Self {
+        let pause = Pause {
+            questions,
+            reached,
+            go_on,
+        };
+        Self(Arc::new(State {
+            pause: Some(std::sync::Mutex::new(Some(pause))),
             ..Default::default()
         }))
     }

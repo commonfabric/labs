@@ -753,3 +753,6 @@ fn same(copy: &Found, space: &Found, time: u64) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;
