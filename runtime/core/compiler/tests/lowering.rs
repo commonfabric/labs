@@ -250,6 +250,8 @@ interface State {{ {fields}; title: PerSession<Default<string, "">>; all: PerSes
 type Typed={{ detail: {{ value: string }} }};
 const set=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; }});
 const both=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.all = false; }});
+const pair=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.last = event.detail.value; }});
+const wider=handler<Typed, State>((event, s) => {{ s.query = event.detail.value; s.team = event.detail.value; }});
 const reset=handler<void, State>((_, s) => {{ s.query = ""; s.all = false; }});
 const name=handler<Typed, State>((event, s) => {{ s.title = event.detail.value; s.all = false; }});
 export default pattern((s: PatternState<State>) => {{ {body} return {{ [UI]: <div>

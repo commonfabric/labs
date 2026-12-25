@@ -5196,6 +5196,132 @@ export default"#;
     }
 }
 
+/// An edit can write other fields that have the readers of the text. The
+/// control keeps the text, and nobody else learns that a person typed one.
+#[tokio::test]
+async fn a_control_shows_its_private_text_while_its_handler_edits_other_private_fields() {
+    let wide = r#"const wide = handler<{ detail: { value: string } }, Pick<State, "draft" | "last" | "edits">>(
+  ({ detail }, s) => { s.last = s.draft; s.draft = detail.value; s.edits = (s.edits ?? 0) + 1; }
+);
+export default"#;
+    for scope in ["PerSession", "PerUser"] {
+        let fields = "last: SCOPE<Confidential<string, Mine> | undefined>;
+  edits: SCOPE<Confidential<number, Mine> | undefined>;
+  turns: Default<number, 0>;";
+        let source = PRIVATE_DRAFT
+            .replace("turns: Default<number, 0>;", fields)
+            .replace("SCOPE", scope)
+            .replace("export default", wide)
+            .replace("oncf-input={edit(s)}", "oncf-input={wide(s)}")
+            .replace("VALUE", "s.draft")
+            .replace("ANSWER", "<b>{s.last}</b><i>{s.edits}</i>");
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let other = format!("{:?}", app.view(1));
+        for (text, last, edits) in [("Milk", "", "1"), ("Milk and tea", "Milk", "2")] {
+            app.fire(0, edit(text)).await;
+            for _ in 0..2 {
+                assert_eq!(app.view(0).one("cf-input").value, text, "{scope}");
+                assert_eq!(app.view(0).one("b").text, last, "{scope}");
+                assert_eq!(app.view(0).one("i").text, edits, "{scope}");
+                app.reconnect(0).await;
+            }
+        }
+        app.fire(0, click("Clear")).await;
+        assert_eq!(app.view(0).one("cf-input").value, "", "{scope}");
+        app.reload(1).await;
+        assert_eq!(format!("{:?}", app.view(1)), other, "{scope}");
+        assert!(!app.received(1, "Milk"), "{scope}");
+        app.shutdown().await;
+    }
+}
+
+/// An edit that reaches further than the text leaves its control blank, because
+/// the event carries the text without its label.
+#[tokio::test]
+async fn a_control_hides_its_private_text_while_its_handler_reaches_other_readers() {
+    let cases = [
+        (
+            "an open field",
+            "\"draft\" | \"title\"",
+            "s.title = \"Edited\";",
+        ),
+        (
+            "an open field of the person",
+            "\"draft\" | \"seen\"",
+            "s.seen = true;",
+        ),
+        (
+            "the other scope",
+            "\"draft\" | \"elsewhere\"",
+            "s.elsewhere = detail.value;",
+        ),
+        (
+            "a new row",
+            "\"draft\" | \"log\"",
+            "s.log.push({ text: \"Edited\" });",
+        ),
+        (
+            "a message",
+            "\"draft\" | \"other\"",
+            "s.other?.note({ text: \"Edited\" });",
+        ),
+    ];
+    for (scope, other_scope) in [("PerSession", "PerUser"), ("PerUser", "PerSession")] {
+        for (case, fields, action) in cases {
+            let form = format!("{scope} {case}");
+            let declared = format!(
+                "turns: Default<number, 0>;
+  seen: {scope}<Default<boolean, false>>;
+  elsewhere: {other_scope}<Confidential<string, Mine> | undefined>;
+  log: Default<Line[], []>;
+  other?: InstanceRef<Notebook>;"
+            );
+            let wide = format!(
+                r#"const wide = handler<{{ detail: {{ value: string }} }}, Pick<State, {fields}>>(
+  ({{ detail }}, s) => {{ s.draft = detail.value; {action} }}
+);
+export default"#
+            );
+            let source = PRIVATE_DRAFT
+                .replace(
+                    "import { type",
+                    "import { type InstanceRef, type Verb, type",
+                )
+                .replace(
+                    "import { type InstanceRef",
+                    &format!("import {{ type {other_scope}, type InstanceRef"),
+                )
+                .replace(
+                    "interface State {",
+                    "interface Line { text: string }
+interface Notebook { note: Verb<{ text: string }> }
+interface State {",
+                )
+                .replace("turns: Default<number, 0>;", &declared)
+                .replace("SCOPE", scope)
+                .replace("export default", &wide)
+                .replace(
+                    "oncf-input={edit(s)}",
+                    "oncf-input={s.turns % 2 ? wide(s) : edit(s)}",
+                )
+                .replace("VALUE", "s.draft")
+                .replace("ANSWER", "");
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            app.fire(0, edit("Milk")).await;
+            for expected in ["", "Milk"] {
+                app.fire(0, click("Next")).await;
+                assert_eq!(app.view(0).one("cf-input").value, expected, "{form}");
+                app.reconnect(0).await;
+                assert_eq!(app.view(0).one("cf-input").value, expected, "{form}");
+            }
+            assert_eq!(app.view(1).one("cf-input").value, "", "{form}");
+            assert!(!app.received(1, "Milk"), "{form}");
+            assert!(!app.commands_hold(1, "Milk"), "{form}");
+            app.shutdown().await;
+        }
+    }
+}
+
 /// The renderer hands its commands to the control. They hold the text only
 /// while the handler in use edits the field, and nobody else receives it.
 #[tokio::test]

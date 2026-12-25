@@ -5987,15 +5987,20 @@ fn installation_intersects_text_editor_slots_by_hole_identity() {
     let checked = installed.verified();
     for id in 0..5 {
         assert_eq!(
-            checked.text_editor(TEMPLATE, HoleId(id)).map(|slot| (
-                slot.input,
-                slot.row_type,
-                slot.field
+            checked
+                .text_editors(TEMPLATE, HoleId(id))
+                .map(|editors| (editors.fields.clone(), editors.written.clone())),
+            (id < 2).then_some((
+                vec![TextEditor {
+                    input,
+                    row_type: ROW,
+                    field: FIELD
+                }],
+                vec![input]
             )),
-            (id < 2).then_some((input, ROW, FIELD)),
             "hole {id}"
         );
-        assert_eq!(checked.text_editor(TemplateId(u32::MAX), HoleId(id)), None);
+        assert_eq!(checked.text_editors(TemplateId(u32::MAX), HoleId(id)), None);
     }
 }
 
@@ -6057,9 +6062,9 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
     };
     let editor = |plan: &ExecutablePlan| {
         let checked = verify_plan(plan).unwrap();
-        checked.text_editor(TEMPLATE, hole)
+        checked.text_editors(TEMPLATE, hole).cloned()
     };
-    assert_eq!(editor(&plan).unwrap().input, InputId(1));
+    assert_eq!(editor(&plan).unwrap().written, [InputId(1)]);
     let mut wrong = plan.clone();
     wrong.types[detail.0 as usize] = TypeDef::Record {
         fields: [(0, field(INT))].into(),

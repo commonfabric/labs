@@ -3,7 +3,42 @@
 use super::*;
 use commonfabric_core_kernel::LabelDictionary;
 
+/// Whether the value is the stored text of a field that an edit of the control
+/// writes, and the edit writes nothing outside of that field's row.
 pub(crate) fn bound_text(
+    editors: &commonfabric_core_verify::TextEditors,
+    evaluator: &crate::eval::Evaluator,
+    datum: &Datum,
+    labels: &mut LabelDictionary,
+) -> bool {
+    let inputs = &evaluator.world.inputs;
+    editors.fields.iter().any(|editor| {
+        let Some((row, _)) = inputs.get(&editor.input) else {
+            return false;
+        };
+        // A page can lack an input of the person's row that it does not show.
+        // The server has them all when it packs the text (`knows_writes`).
+        let scope = evaluator.plan().relations.get(&row.relation);
+        let personal = scope.is_some_and(|def| def.scope == Scope::PerUser);
+        let mut written = editors.written.iter().map(|input| inputs.get(input));
+        written.all(|slot| slot.map_or(personal, |(key, _)| key == row))
+            && field_text(*editor, evaluator, datum, labels)
+    })
+}
+
+/// Whether every input that an edit of the control writes is known here.
+pub(crate) fn knows_writes(
+    editors: &commonfabric_core_verify::TextEditors,
+    evaluator: &crate::eval::Evaluator,
+) -> bool {
+    let inputs = &evaluator.world.inputs;
+    editors
+        .written
+        .iter()
+        .all(|input| inputs.contains_key(input))
+}
+
+fn field_text(
     editor: commonfabric_core_verify::TextEditor,
     evaluator: &crate::eval::Evaluator,
     datum: &Datum,
@@ -91,10 +126,10 @@ impl Target {
         let plan = evaluator.plan();
         let def = &plan.templates[&template];
         let hole = &def.holes[&id];
-        let editor = plan.text_editor(template, id);
+        let editors = plan.text_editors(template, id);
         let sink = if self.style {
             &SinkClass::Style
-        } else if editor.is_some_and(|e| bound_text(e, evaluator, datum, labels)) {
+        } else if editors.is_some_and(|e| bound_text(e, evaluator, datum, labels)) {
             &SinkClass::Text
         } else {
             &hole.sink
@@ -136,7 +171,7 @@ impl Target {
         )?;
         if !allowed {
             cfc::Cause::SinkCheck {
-                sink: if editor.is_some() {
+                sink: if editors.is_some() {
                     cfc::SinkKind::Editor
                 } else {
                     sink.into()

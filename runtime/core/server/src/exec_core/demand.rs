@@ -23,7 +23,7 @@ pub(super) struct Demand {
     pub projected_editors: BTreeMap<InputId, ProjectedEditor>,
     pub display_views: BTreeSet<ViewId>,
     pub session_inputs: BTreeSet<[u8; 32]>,
-    pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
+    pub session_editors: BTreeMap<ViewId, BTreeSet<(FieldId, FieldUse)>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
     pub prediction: BTreeSet<RelationId>,
@@ -350,7 +350,7 @@ impl Demand {
         let mut member_interfaces = BTreeSet::new();
         let mut projected_editors = BTreeMap::new();
         let mut display_views = BTreeSet::new();
-        let mut session_editors = BTreeMap::<ViewId, BTreeMap<FieldId, FieldUse>>::new();
+        let mut session_editors = BTreeMap::<ViewId, BTreeSet<(FieldId, FieldUse)>>::new();
         let mut text_properties = BTreeMap::<ViewId, BTreeMap<FieldId, SinkClass>>::new();
         let verified = assets
             .root(subscription.plan)
@@ -394,28 +394,30 @@ impl Demand {
                         .copies
                         .insert((template.view, hole.field));
                 }
-                if let Some(editor) = verified.text_editor(id, hole_id) {
-                    if let Some(field) = policy.inputs.get(&editor.input)
-                        && field.field == editor.field
-                    {
-                        match plan.relations[&field.relation].scope {
-                            Scope::PerUser => {
-                                projected_editors
-                                    .entry(editor.input)
-                                    .or_insert_with(|| ProjectedEditor {
-                                        field: field.clone(),
-                                        copies: BTreeSet::new(),
-                                    })
-                                    .copies
-                                    .insert((template.view, hole.field));
+                if let Some(editors) = verified.text_editors(id, hole_id) {
+                    for editor in &editors.fields {
+                        if let Some(field) = policy.inputs.get(&editor.input)
+                            && field.field == editor.field
+                        {
+                            match plan.relations[&field.relation].scope {
+                                Scope::PerUser => {
+                                    projected_editors
+                                        .entry(editor.input)
+                                        .or_insert_with(|| ProjectedEditor {
+                                            field: field.clone(),
+                                            copies: BTreeSet::new(),
+                                        })
+                                        .copies
+                                        .insert((template.view, hole.field));
+                                }
+                                Scope::PerSession => {
+                                    session_editors
+                                        .entry(template.view)
+                                        .or_default()
+                                        .insert((hole.field, field.clone()));
+                                }
+                                Scope::PerSpace => {}
                             }
-                            Scope::PerSession => {
-                                session_editors
-                                    .entry(template.view)
-                                    .or_default()
-                                    .insert(hole.field, field.clone());
-                            }
-                            Scope::PerSpace => {}
                         }
                     }
                     continue;

@@ -1514,12 +1514,14 @@ impl Subscription {
                             .map(move |(&key, hole)| (id, key, hole))
                     })
                 {
-                    if let Some(editor) = verified.text_editor(template_id, hole_id)
-                        && let Some(field) = policy.inputs.get(&editor.input)
-                        && field.field == editor.field
-                        && let Some((control, Some(default))) = saved.get(field)
-                    {
-                        crate::exec_core::restore_editor(output, hole.field, control, default);
+                    let editors = verified.text_editors(template_id, hole_id);
+                    for editor in editors.into_iter().flat_map(|editors| &editors.fields) {
+                        if let Some(field) = policy.inputs.get(&editor.input)
+                            && field.field == editor.field
+                            && let Some((control, Some(default))) = saved.get(field)
+                        {
+                            crate::exec_core::restore_editor(output, hole.field, control, default);
+                        }
                     }
                 }
             }

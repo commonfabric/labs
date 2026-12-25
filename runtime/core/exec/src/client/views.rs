@@ -593,12 +593,15 @@ fn pack_output(
                     .unwrap_or_default()
                     .text_control(plan, hole)
             {
-                restricted
-                    .entry(hole.field)
-                    .or_default()
-                    .push((template_id, *key));
-                if plan.text_editor(template_id, *key).is_some() {
-                    edited.insert(hole.field);
+                let holes = restricted.entry(hole.field).or_default();
+                match plan.text_editors(template_id, *key) {
+                    Some(editors) => {
+                        edited.insert(hole.field);
+                        if render::knows_writes(editors, evaluator) {
+                            holes.push((template_id, *key));
+                        }
+                    }
+                    None => holes.push((template_id, *key)),
                 }
             }
         }
@@ -1775,8 +1778,8 @@ pub(super) fn guarded_editor(
                 plan.views[&t.view].query == view.query
                     && t.holes.iter().any(|(&id, hole)| {
                         hole.field.0 == copy.field
-                            && plan.text_editor(template_id, id).is_some_and(|editor| {
-                                render::bound_text(editor, evaluator, &value, labels)
+                            && plan.text_editors(template_id, id).is_some_and(|editors| {
+                                render::bound_text(editors, evaluator, &value, labels)
                             })
                     })
             }) {

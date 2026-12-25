@@ -45,7 +45,7 @@ commonfabric_core_oplib::select_build! {
 mod body;
 mod derivations;
 mod editors;
-pub use editors::TextEditor;
+pub use editors::{TextEditor, TextEditors};
 mod effects;
 mod facts;
 mod flows;
@@ -500,8 +500,9 @@ impl<'a> VerifiedPlan<'a> {
             .map(|regex| regex.search.as_ref())
     }
 
-    /// Returns the common writable text slot for a hole in this plan.
-    pub fn text_editor(&self, template: TemplateId, hole: HoleId) -> Option<TextEditor> {
+    /// Returns what an edit of the control with this text hole writes, if the
+    /// control may show its text to a person who may read it.
+    pub fn text_editors(&self, template: TemplateId, hole: HoleId) -> Option<&TextEditors> {
         self.checks.get().editors.get((template, hole))
     }
 

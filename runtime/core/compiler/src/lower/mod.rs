@@ -172,9 +172,10 @@ fn blank_control(
 ) -> Option<Error> {
     let mut shown = Map::<Error, bool>::new();
     for (template, hole, text) in controls {
-        let edited = plan
-            .text_editor(template, hole)
-            .is_some_and(|editor| (editor.row_type, editor.field) == (text.row_type, text.field));
+        let edited = plan.text_editors(template, hole).is_some_and(|editors| {
+            let mut fields = editors.fields.iter();
+            fields.any(|field| (field.row_type, field.field) == (text.row_type, text.field))
+        });
         *shown.entry(text.error).or_default() |= edited && text.personal;
     }
     shown
