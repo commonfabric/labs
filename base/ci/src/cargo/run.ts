@@ -850,8 +850,11 @@ class Batch {
       }
       if (objects.size === 0) continue;
       for (const { executable, serves, kept } of build.started) {
-        if (!units.some((unit) => serves.has(unit))) continue;
-        if (kept !== undefined) objects.add(kept);
+        // A batch that measures anything kept every program.
+        if (kept === undefined || !units.some((unit) => serves.has(unit))) {
+          continue;
+        }
+        objects.add(kept);
         if (await replaced(executable, kept)) objects.add(executable);
       }
       const written: string[] = [];
@@ -904,12 +907,8 @@ function rustupToolchain(sysroot: string): Record<string, string> {
  * Whether `executable` is there and is another file than `kept`. A test that
  * was stopped while Cargo built can leave none.
  */
-async function replaced(
-  executable: string,
-  kept: string | undefined,
-): Promise<boolean> {
+async function replaced(executable: string, kept: string): Promise<boolean> {
   if (!await exists(executable, { isFile: true })) return false;
-  if (kept === undefined) return true;
   const [now, before] = await Promise.all([
     Deno.stat(executable),
     Deno.stat(kept),

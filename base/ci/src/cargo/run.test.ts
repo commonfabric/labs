@@ -51,6 +51,9 @@ interface Machine {
   /** What Cargo prints as linked paths, where not the usual ones. */
   linked?: unknown[];
 
+  /** What Cargo prints as linked paths in the plan's `cargo build` steps. */
+  stepLinked?: string[];
+
   /** A line the build prints among its messages that is not one. */
   stray?: string;
 
@@ -207,9 +210,8 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
         }),
       );
     }
-    return ended(
-      0,
-      JSON.stringify({
+    const lines = [
+      {
         reason: "compiler-artifact",
         executable: programOf(machine, "helper"),
         manifest_path: `${machine.root}/core/tools/Cargo.toml`,
@@ -219,8 +221,13 @@ function cargo(machine: Machine, args: readonly string[]): DriverProcess {
           name: "helper",
         },
         profile: { test: false },
-      }),
-    );
+      },
+      {
+        reason: "build-script-executed",
+        linked_paths: machine.stepLinked ?? [],
+      },
+    ];
+    return ended(0, lines.map((line) => JSON.stringify(line)).join("\n"));
   }
   // The driver selects the whole workspace: every package the machine holds.
   const packages = args.includes("--workspace")
@@ -869,6 +876,20 @@ describe("run", () => {
         `${ours()}:/Users/me/lib:/usr/local/lib:/usr/lib`,
       );
       expect((await search("freebsd", {})).LD_LIBRARY_PATH).toBe(ours());
+    });
+
+    it("searches the libraries that a build step's program was linked with", async () => {
+      const machine = await machineWith({ tests: { [LIB]: ["adds"] } });
+      const library = path.join(machine.work, "target/debug/build/tools/out");
+      machine.stepLinked = [`native=${library}`];
+      machine.os = "linux";
+      const { deps, started } = scripted(machine);
+      const plan = await planFile(machine, {
+        builds: [{ bins: ["helper"], units: [LIB] }],
+      });
+      expect(await main([plan], deps)).toBe(0);
+      const { env } = started.find(({ args }) => args.includes("--exact"))!;
+      expect(env.LD_LIBRARY_PATH!.split(":")).toContain(library);
     });
 
     it("stops the tests it is running when a signal arrives, and records none of them", async () => {

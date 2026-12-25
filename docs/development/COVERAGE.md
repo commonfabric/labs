@@ -245,8 +245,10 @@ repository gates and the binary build collect no coverage.
 A Rust test that runs `cargo build` or `cargo run` can replace a program in the
 target directory that other tests of the lane start, because Cargo resolves
 features for each command. In a batch that measures coverage, the driver gives
-every test the setting that instruments the workspace's crates, and it keeps
-each program as the batch built it, so the report covers the program from before
-and the one from after. Such a build takes time in the lane, so a test that
-needs a plan compiles it in its own process, as `compile()` in
+every test the setting that instruments the workspace's crates, except in a build
+for wasm, and it keeps each program as the batch built it. The report covers that
+program and the one that is in its place when the tests end. If tests build one
+program in several ways, what ran only in a build between those two counts as
+unrun. Such a build takes time in the lane, so a test that needs a plan compiles
+it in its own process, as `compile()` in
 `runtime/core/exec/tests/support/compiler.rs` does.
