@@ -408,12 +408,14 @@ states what a committed outcome and a refusal carry:
   connection, because the server can have been restarted to repair what the
   event waited for. On a new connection the client sends the events and opens
   the views that were `busy` at once. Once an event has had no outcome for ten
-  seconds, the shell names the space that it waits for, and says whether the
-  server cannot open that space now (SERVER-65) or is busy, and how many events
-  wait. A person can discard the oldest one there. The client then removes that
-  event and its dependents as after a refusal, and sends the others. The server
-  can have committed a discarded event before the discard, and the page then
-  shows its result.
+  seconds, the shell names its space, or the person's home while the server
+  cannot open that (SERVER-65). It says how many events wait, and whether the
+  server cannot open the named space now. If it can, the text says that the
+  space is busy or waits for another space, because a `busy` does not name the
+  space that an event waits for. A person can discard the oldest one there. The
+  client then removes that event and its dependents as after a refusal, and
+  sends the others. The server can have committed a discarded event before the
+  discard, and the page then shows its result.
 - **CLIENT-136.** The shell sends a gesture's events at most 16 ahead of what
   the server has read. The server reads the messages of a session in the
   order they were sent, so a reply to an event shows that it has read every

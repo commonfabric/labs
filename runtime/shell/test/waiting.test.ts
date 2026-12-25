@@ -193,7 +193,7 @@ describe("showWaiting()", () => {
     expect(page.body.lines).toEqual([
       "“a” cannot be opened now. 1 change is not saved yet.",
       "Discard this change",
-      "“b” is busy. 2 changes are not saved yet.",
+      "“b” is busy or waits for another space. 2 changes are not saved yet.",
       "Discard the oldest change",
     ]);
     // Changes that come quickly after another cause no new questions.
