@@ -65,12 +65,6 @@ impl Site {
         self
     }
 
-    /// Whether removing a row can change what the search finds without a write
-    /// to a row that it searches. Such a search always scans.
-    pub fn follows_removals(&self) -> bool {
-        matches!(&self.texts, Texts::Functions(functions) if functions.removable)
-    }
-
     /// The columns that are searched as they are stored.
     pub fn columns(&self) -> &[FieldId] {
         match &self.texts {
@@ -83,8 +77,7 @@ impl Site {
     /// cannot inspect other rows or change which hits belong to the page.
     pub fn windowed(plan: &ExecutablePlan, query: &QueryDef) -> Option<Self> {
         Self::new(plan, query, 0).filter(|site| {
-            !site.scan_only
-                && crate::eval::indexed::plain_columns(plan, &plan.relations[&site.relation])
+            crate::eval::indexed::plain_columns(plan, &plan.relations[&site.relation])
                 && matches!(
                     plan.relations[&site.relation].source,
                     RelationSource::Stored
@@ -125,7 +118,7 @@ impl Site {
             (spec, target, ranked) = (search.spec.clone(), search.target, true);
             texts = Texts::Functions(Arc::new(Functions::new(plan, search)?));
         }
-        let mut site = Self {
+        Some(Self {
             relation,
             index: fts::Index { id, fields },
             scan_only: false,
@@ -135,9 +128,8 @@ impl Site {
             target: target.clone(),
             ranked,
             owners: BTreeSet::new(),
-        };
-        site.scan_only = site.follows_removals();
-        Some(site).filter(|site| site.index.fields != 0)
+        })
+        .filter(|site| site.index.fields != 0)
     }
 }
 
@@ -339,7 +331,8 @@ impl Read<'_, '_> {
                 hits,
             }))
         };
-        if site.scan_only {
+        let outdated = functions.is_some_and(|f| f.outdated(self.evaluator.world));
+        if site.scan_only || outdated {
             return scan(self);
         }
         if let Some(page) = &page

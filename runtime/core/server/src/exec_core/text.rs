@@ -52,11 +52,10 @@ pub(super) fn ready_sites<'a>(
     for (&id, site) in sites {
         let published =
             snapshot.text_site(&Layout::Root.definition(lineage, hash, id))? == Some(site.index.id);
-        let scan_only = !published || site.follows_removals();
         if !published && !snapshot.text_site_retired(site.index.id)? {
             ready.to_mut().remove(&id);
-        } else if site.scan_only != scan_only {
-            ready.to_mut().get_mut(&id).unwrap().scan_only = scan_only;
+        } else if site.scan_only == published {
+            ready.to_mut().get_mut(&id).unwrap().scan_only = !published;
         }
     }
     Ok(ready)

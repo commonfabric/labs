@@ -472,31 +472,3 @@ fn an_image_without_the_list_of_the_row_has_to_be_loaded_again() {
     let world = world.unwrap();
     assert_eq!(links.row("notes", "alice", &world).unwrap(), [text("note")]);
 }
-
-/// Removing a row writes none of the rows that refer to it, so an index entry
-/// that was computed from an optional reference would be out of date.
-#[test]
-fn a_search_that_reads_an_optional_reference_scans() {
-    use commonfabric_core_exec::eval::postings::Site;
-    for (filter, scans) in [
-        (r#"p.caption !== """#, Some(false)),
-        ("p.also !== undefined", Some(true)),
-        // The compiler makes no index for a comparison of references.
-        ("p.also === s.chosen", None),
-        ("p.also === s.open", None),
-    ] {
-        let compiled = compile_pattern(&format!(
-            r#"import {{type Default, pattern, type PatternState, searchText}} from "@commonfabric/pattern-language";
-interface Stop {{ name: string }}
-interface Photo {{ caption: string; also?: Stop; spare?: Stop }}
-interface State {{ stops: Default<Stop[], []>; photos: Default<Photo[], []>; chosen: Stop; open?: Stop }}
-export const Photos = pattern((s: PatternState<State>) => ({{
-  found: searchText(s.photos.filter((p) => {filter}), "boats", {{ fields: (p) => [p.caption] }}).map((hit) => hit.score),
-}}));"#
-        ));
-        let plan = decode_executable(&compiled.plan_bytes).unwrap();
-        let mut queries = plan.queries.values();
-        let site = queries.find_map(|query| Site::new(&plan, query, 0));
-        assert_eq!(site.map(|site| site.scan_only), scans, "{filter}");
-    }
-}

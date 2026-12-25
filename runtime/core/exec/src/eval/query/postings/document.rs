@@ -27,10 +27,9 @@ pub(super) struct Functions {
     /// Each comparison of a filter: the row's side and the parameter.
     pub parts: Vec<(FunctionId, QueryArgument)>,
     pub project: Option<FunctionId>,
-    /// Whether a function reads an optional reference. The reference is absent
-    /// once its target is removed (DATA-15), and that writes no row here, so
-    /// the documents can be out of date.
-    pub removable: bool,
+    /// The relations whose rows the optional references that the functions
+    /// read can name.
+    targets: BTreeSet<RelationId>,
     /// Every column that decides the document of a row.
     reads: PlanKeys<FieldId>,
 }
@@ -97,7 +96,7 @@ impl Functions {
             return None;
         }
         let mut reads = PlanKeys::new();
-        let mut removable = false;
+        let mut targets = BTreeSet::new();
         let functions = [key]
             .into_iter()
             .chain(filter)
@@ -117,8 +116,8 @@ impl Functions {
             }
             let fields = plan.row_fields(function, relation, |_| true)?;
             let columns = &plan.relations[&relation].fields;
-            let mut types = fields.iter().map(|id| &columns[id].ty);
-            removable |= types.any(|ty| !client::optional_references(plan, ty).is_empty());
+            let types = fields.iter().map(|id| &columns[id].ty);
+            targets.extend(types.flat_map(|ty| client::optional_field_targets(plan, ty)));
             reads.extend(fields);
         }
         Some(Self {
@@ -126,8 +125,18 @@ impl Functions {
             filter,
             parts: parts.into_iter().map(|(f, p)| (f, p.clone())).collect(),
             project,
-            removable,
+            targets,
             reads,
+        })
+    }
+
+    /// Whether a reference that the functions read can name a row that this
+    /// reader does not find. It reads as absent then (DATA-15), and the
+    /// documents still have it, since removing its target writes no row here.
+    pub fn outdated(&self, world: &World) -> bool {
+        self.targets.iter().any(|&relation| {
+            let mut gone = world.tombstones.range(RowKey::start(relation)..);
+            gone.next().is_some_and(|(key, _)| key.relation == relation)
         })
     }
 

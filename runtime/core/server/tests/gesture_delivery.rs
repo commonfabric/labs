@@ -2313,8 +2313,8 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
     app.shutdown().await;
 }
 
-/// A search without an index is refused when more rows pass its filter than an
-/// array holds. This one scans, and has no such limit.
+/// The index of the search does not know that the row is gone, so the search
+/// reads the list, which has more rows than an array can hold.
 #[tokio::test]
 async fn a_search_for_rows_with_a_reference_reads_a_long_list() {
     let source = r#"import { type Default, handler, pattern, type PatternState, searchText, UI } from "@commonfabric/pattern-language";
