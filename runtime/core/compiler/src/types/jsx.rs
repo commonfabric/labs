@@ -13,38 +13,9 @@ impl<'a> Checker<'a, '_> {
                     let Some(x) = e.expression.as_expression() else {
                         continue;
                     };
-                    let value = self.expr(x, None)?.present();
-                    let mut inner = &value;
-                    while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
-                        inner = item;
-                    }
-                    if *inner == T::Opaque {
-                        return Err(self.error(x.span(), UNKNOWN));
-                    }
-                    if let T::Temporal(kind) = inner {
-                        return Err(self.error(x.span(), &kind.text()));
-                    }
-                    if let Some(message) = unshown(&value, inner, x) {
-                        return Err(self.error(x.span(), message));
-                    }
-                    if matches!(inner, T::Principal) {
-                        return Err(self.error(x.span(), "use cf-principal to display a principal"));
-                    }
-                    let gap = match &value {
-                        T::Array(item, _) if item.present().printable() => match &**item {
-                            item if item.admits_null() => Some(("null", "x === null ? \"\" : x")),
-                            T::Optional(_) => Some(("undefined", "x ?? \"\"")),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some((gap, shown)) = gap {
-                        let message = format!(
-                            "A view cannot show a list that holds `{gap}`. Write what to show \
-                             for `{gap}`, as in xs.map((x) => {shown})"
-                        );
-                        return Err(self.error(x.span(), &message));
-                    }
+                    self.place = Some(x.span());
+                    let value = self.expr(x, None)?;
+                    self.showable(x, &value)?;
                 }
                 JSXChild::Spread(x) => {
                     return Err(self.bad(x.span, "use an array expression as a child"));
@@ -53,6 +24,64 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+
+    /// Refuses a value for which a page would show nothing, and says what to
+    /// write instead.
+    pub(super) fn showable(&mut self, x: &'a Expression<'a>, value: &Ty) -> Result<()> {
+        let value = value.present();
+        let mut inner = &value;
+        let mut gap = None;
+        while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
+            if let T::Array(..) = inner {
+                gap = gap.or(match &**item {
+                    item if item.admits_null() => Some("null"),
+                    T::Optional(_) => Some("undefined"),
+                    _ => None,
+                });
+            }
+            inner = item;
+        }
+        if *inner == T::Opaque {
+            return Err(self.error(x.span(), UNKNOWN));
+        }
+        if let T::Temporal(kind) = inner {
+            return Err(self.error(x.span(), &kind.text()));
+        }
+        let inside = x.get_inner_expression();
+        let mapped = matches!(inside, Expression::CallExpression(call)
+            if call.callee.as_member_expression().and_then(|m| m.static_property_name())
+                == Some("map"));
+        if let T::Array(item, _) = &value
+            && item.shows_instance()
+            && mapped
+        {
+            let span = inside.span();
+            let place = (self.file.clone(), span.start, span.end);
+            self.facts.shown.insert(place);
+            return Ok(());
+        }
+        if let Some(message) = unshown(&value, inner) {
+            return Err(self.error(x.span(), message));
+        }
+        if matches!(inner, T::Principal) {
+            return Err(self.error(x.span(), "use cf-principal to display a principal"));
+        }
+        if let Some(gap) = gap
+            && inner.printable()
+        {
+            let shown = match gap {
+                "null" => "x === null ? \"\" : x",
+                _ => "x ?? \"\"",
+            };
+            let message = format!(
+                "A view cannot show a list that holds `{gap}`. Write what to show for \
+                 `{gap}`, as in xs.map((x) => {shown})"
+            );
+            return Err(self.error(x.span(), &message));
+        }
+        Ok(())
+    }
+
     /// Records static application targets by symbol, including namespace exports.
     pub(super) fn application(
         &mut self,
@@ -753,18 +782,12 @@ impl<'a> Checker<'a, '_> {
         Ok(T::View)
     }
 }
+
 /// Says what to write instead of a child for which a page would show nothing.
 /// `item` is what `value` holds if it is a list.
-fn unshown(value: &Ty, item: &Ty, child: &Expression) -> Option<&'static str> {
+fn unshown(value: &Ty, item: &Ty) -> Option<&'static str> {
     let listed = matches!(value, Ty::Array(..));
-    let mapped = matches!(child.get_inner_expression(), Expression::CallExpression(call)
-        if call.callee.as_member_expression().and_then(|m| m.static_property_name())
-            == Some("map"));
     match item {
-        Ty::Union(cases) if cases.iter().any(|case| matches!(case, Ty::Array(..))) => Some(
-            "A page cannot show a value that is a list or something else. Use `null` for \
-             nothing, as in `{open ? tags : null}`",
-        ),
         Ty::Row(..) | Ty::Ref(_) | Ty::Record(_) | Ty::Union(_) if !item.printable() => {
             Some(if listed {
                 "A page cannot show a record. Write what to show of each one, as in \
@@ -773,7 +796,7 @@ fn unshown(value: &Ty, item: &Ty, child: &Expression) -> Option<&'static str> {
                 "A page cannot show a record. Write the field to show, as in `{item.title}`"
             })
         }
-        Ty::Instance(_) if listed && !mapped => {
+        Ty::Instance(_) if listed => {
             Some("Write where each instance goes, as in `boards.map((board) => <li>{board}</li>)`")
         }
         Ty::Map(..) | Ty::Set(_) => Some(

@@ -1195,36 +1195,33 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
         ids: [TemplateId; 2],
     ) -> Result<TemplateNode> {
-        // The instance before `??` or `||` is the test and stands in one arm.
-        let mut instance = None;
-        let mut absence = false;
-        let (test, branches) = match e {
+        // The value before `??` or `||` is the test and stands in one arm.
+        let (test, absence, branches) = match e {
             Expression::ConditionalExpression(c) => {
-                (&c.test, [Some(&c.alternate), Some(&c.consequent)])
+                (&c.test, false, [Some(&c.alternate), Some(&c.consequent)])
             }
-            Expression::LogicalExpression(l) if l.operator.as_str() == "&&" => {
-                (&l.left, [None, Some(&l.right)])
-            }
-            Expression::LogicalExpression(l)
-                if self.graph.checked(&f.file, l.left.span())?.shows_instance() =>
-            {
-                instance = Some(&l.left);
-                absence = l.operator.as_str() == "??";
-                (&l.left, [Some(&l.right), None])
-            }
+            Expression::LogicalExpression(l) => match l.operator.as_str() {
+                "&&" => (&l.left, false, [None, Some(&l.right)]),
+                operator => (&l.left, operator == "??", [Some(&l.right), Some(&l.left)]),
+            },
             _ => return Err(f.fail("expected a conditional JSX child")),
         };
         let start = p.values.len();
         let region = self.branch_template(f, p, (test, absence), ids, |this, inner, arm, i| {
-            if i == 1
-                && let Some(instance) = instance
-            {
-                let value = this.expr(inner, instance)?;
-                return this.mount(inner, arm, value);
+            let Some(child) = branches[i] else {
+                return this.template_root(inner, arm, None);
+            };
+            let place = child.get_inner_expression().span();
+            let ty = this.graph.checked(&inner.file, place)?.clone();
+            if matches!(ty, Ty::Null | Ty::Undefined) {
+                this.template_root(inner, arm, None)
+            } else if std::ptr::eq(child, test) {
+                // It starts where the whole expression starts, which names the
+                // region.
+                this.shown_value(inner, arm, child, &ty)
+            } else {
+                this.shown(inner, arm, child)
             }
-            let child = branches[i]
-                .filter(|e| !matches!(e.without_parentheses(), Expression::NullLiteral(_)));
-            this.template_root(inner, arm, child)
         })?;
         if branches[0].is_none()
             && p.values.len() == start + 1
@@ -1467,50 +1464,70 @@ impl<'a> Lower<'a, '_> {
                 }
                 JSXChild::ExpressionContainer(c) => {
                     if let Some(e) = c.expression.as_expression() {
-                        let inner = e.get_inner_expression();
-                        let site = (f.file.clone(), inner.span().start);
-                        if self.drawing
-                            && !self.regions.contains_key(&site)
-                            && !self.lists.contains_key(&site)
-                            && !matches!(
-                                inner,
-                                Expression::JSXElement(_) | Expression::JSXFragment(_)
-                            )
-                        {
-                            return Err(self.only_shapes(f, inner.span()));
-                        }
-                        if let Expression::StaticMemberExpression(m) = inner
-                            && let Some(output) = self.slot_output(f, p, m)?
-                        {
-                            nodes.push(output);
-                            continue;
-                        }
-                        let shown = self.graph.checked(&f.file, inner.span())?.clone();
-                        if shown.placed()
-                            || self.regions.contains_key(&site)
-                            || self.lists.contains_key(&site)
-                        {
-                            nodes.push(self.template_root(f, p, Some(inner))?);
-                            continue;
-                        }
-                        let mut v = self.expr(f, e)?;
-                        if self.admits_null(v.ty) {
-                            v = self.absent_if_null(f, v)?;
-                        }
-                        if let Ty::Array(item, _) = shown.present() {
-                            v = self
-                                .map_optional(f, v, |this, f, v| this.run_together(f, v, &item))?;
-                        }
-                        p.nodes += 1;
-                        nodes.push(TemplateNode::Hole {
-                            hole: p.hole(v, SinkClass::Text),
-                        });
+                        nodes.push(self.shown(f, p, e)?);
                     }
                 }
                 _ => return Err(f.fail("unsupported JSX child")),
             }
         }
         Ok(nodes)
+    }
+
+    /// Shows an expression in the place of a child.
+    fn shown(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+    ) -> Result<TemplateNode> {
+        let inner = e.get_inner_expression();
+        let ty = self.graph.checked(&f.file, inner.span())?.clone();
+        let site = (f.file.clone(), inner.span().start);
+        let list = self.lists.contains_key(&site) && ty.placed_list();
+        if self.drawing
+            && !self.regions.contains_key(&site)
+            && !list
+            && !matches!(
+                inner,
+                Expression::JSXElement(_) | Expression::JSXFragment(_)
+            )
+        {
+            return Err(self.only_shapes(f, inner.span()));
+        }
+        if let Expression::StaticMemberExpression(m) = inner
+            && let Some(output) = self.slot_output(f, p, m)?
+        {
+            return Ok(output);
+        }
+        if ty.placed() || self.regions.contains_key(&site) || list {
+            return self.template_root(f, p, Some(inner));
+        }
+        self.shown_value(f, p, e, &ty)
+    }
+
+    /// Shows an instance or a text. Nothing stands in the place of a value that
+    /// is absent or `null`.
+    fn shown_value(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+        ty: &Ty,
+    ) -> Result<TemplateNode> {
+        let mut v = self.expr(f, e)?;
+        if ty.shows_instance() {
+            return self.mount(f, p, v);
+        }
+        if self.admits_null(v.ty) {
+            v = self.absent_if_null(f, v)?;
+        }
+        if let Ty::Array(item, _) = ty.present() {
+            v = self.map_optional(f, v, |this, f, v| this.run_together(f, v, &item))?;
+        }
+        p.nodes += 1;
+        Ok(TemplateNode::Hole {
+            hole: p.hole(v, SinkClass::Text),
+        })
     }
 
     /// Shows an instance. Nothing stands in the place of one that is absent or

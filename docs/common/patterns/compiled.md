@@ -472,14 +472,17 @@ export const Board = pattern((state: PatternState<State>) => ({
 A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
 nothing while it holds no instance. To show something else instead, write
 `{state.card ?? <p>No card yet</p>}`. As everywhere in a pattern, `??` replaces
-only an absent value. `||` replaces `null` too. The two sides of a condition can
-be an instance and an element, as in
-`{state.open ? state.card : <p>Closed</p>}`, or instances of two patterns.
+only an absent value. `||` replaces `null` too.
+
+The two sides of a condition in braces can show different kinds of values. One
+can be an element and the other an instance, a text or a `map`, as in
+`{state.open ? state.card : <p>Closed</p>}`. `{state.open && state.title}` shows
+nothing while `state.open` is false.
 
 A list of texts or numbers in braces shows them one after the other, with
-nothing between them. A row, a record, a `Map`, a `Set` or a list of instances
-cannot stand in braces. Write the field to show, or a `map` that says what to
-show of each entry.
+nothing between them. A row, a record, a `Map` or a `Set` cannot stand in
+braces, nor can a list of instances that is no `map`. Write the field to show,
+or a `map` that says what to show of each entry.
 
 The instance can use any pattern that exports the declared fields and a
 `[UI]`. Its controls work as on its own page, except for shared editors and

@@ -3259,11 +3259,11 @@ fn a_page_shows_a_child_or_the_compiler_says_what_to_write() {
 import {{pattern,UI,type Default,type InstanceRef,type PatternState}} from '@commonfabric/pattern-language';
 type Notes = InstanceRef<{{ count: number }}>;
 type Tasks = InstanceRef<{{ open: number }}>;
-type Row = {{ name: string; notes?: Notes }};
+type Row = {{ name: string; nick?: string; notes?: Notes; sure: Notes; words: Default<string[], []> }};
 type State = {{
   notes: Notes; tasks: Tasks; maybe?: Notes; empty: Notes | null;
   rows: Default<Row[], []>; show: Default<boolean, false>; tags: Default<string[], []>;
-  marks?: (string | number)[]; gaps: (string | undefined)[]; bytes: Uint8Array;
+  marks?: (string | number)[]; bytes: Uint8Array; title: Default<string, "">;
 }};
 export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</main> }}));"#
         ))
@@ -3290,6 +3290,43 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         ("s.marks", 0, 0),
         ("s.show ? s.tags : null", 0, 0),
         ("s.rows.map((row) => row.name)", 0, 0),
+        ("s.rows.map((row) => row.words)", 0, 0),
+        // Each arm shows its own kind of value.
+        ("s.show && s.title", 0, 1),
+        ("s.show && s.tags", 0, 1),
+        ("s.show && s.tags.length", 0, 1),
+        ("s.title && s.title", 0, 0),
+        ("s.show ? s.title : <b>none</b>", 0, 1),
+        ("s.show ? s.tags : s.title", 0, 1),
+        ("s.show ? <b>open</b> : undefined", 0, 1),
+        ("s.title || <b>none</b>", 0, 1),
+        ("s.rows.at(0)?.nick ?? <b>none</b>", 0, 1),
+        ("s.maybe ?? \"none\"", 1, 1),
+        ("s.show ? (s.title ? s.title : <b>none</b>) : null", 0, 2),
+        (
+            "s.show ? s.rows.map((row) => <li>{row.name}</li>) : null",
+            0,
+            1,
+        ),
+        (
+            "s.show ? s.rows.map((row) => row.notes) : <b>none</b>",
+            1,
+            1,
+        ),
+        ("s.show && s.rows.map((row) => row.sure)", 1, 1),
+        ("s.rows.map((row) => row.notes ?? <b>none</b>)", 1, 1),
+        ("s.rows.map((row) => s.show && row.sure)", 1, 1),
+        ("s.show && s.maybe ? s.maybe : <b>none</b>", 1, 1),
+        // Only a `map` that stands as a child makes places.
+        ("s.rows.map((row) => row.notes).length", 0, 0),
+        ("s.rows.map((row) => row.sure).length", 0, 0),
+        ("s.rows.map((row) => row.notes).at(0)?.count", 0, 0),
+        (
+            "s.rows.map((row) => row.notes).some((n) => n !== undefined) ? \"yes\" : \"no\"",
+            0,
+            0,
+        ),
+        ("(s.maybe && s.notes)?.count", 0, 0),
     ] {
         let (_, plan) = accepted(&source(shown));
         let (mut places, mut conditions) = (0, 0);
@@ -3314,11 +3351,44 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
             "Write where each instance goes",
         ),
         ("new Set(s.tags)", "a `Map` or a `Set`"),
-        ("s.show && s.tags", "`{open ? tags : null}`"),
-        ("s.gaps", "xs.map((x) => x ?? \"\")"),
+        (
+            "s.show && s.rows",
+            "items.map((item) => <li>{item.title}</li>)",
+        ),
+        (
+            "s.show ? s.title : s.bytes",
+            "Write a text, a number or an element",
+        ),
+        ("s.rows.map((row) => row.nick)", "xs.map((x) => x ?? \"\")"),
+        (
+            "s.rows.map((row) => [row.name, row.nick])",
+            "xs.map((x) => x ?? \"\")",
+        ),
+        (
+            "(s.show && s.maybe) || <b>none</b>",
+            "Put the whole condition before `?`",
+        ),
         ("s.bytes", "Write a text, a number or an element"),
     ] {
         refused_with(&source(shown), message, shown);
+    }
+}
+
+/// A choice between instances keeps its type where no page shows it.
+#[test]
+fn a_choice_between_instances_is_a_value_outside_of_a_page() {
+    for body in [
+        "const card = s.show ? s.maybe : s.empty; return { shown: card?.count ?? 0 };",
+        "const card: Notes | null | undefined = s.show ? s.maybe : s.empty; return { shown: card?.count ?? 0 };",
+        "const card = s.maybe && s.empty; return { shown: card?.count ?? 0 };",
+    ] {
+        accepted(&request(&format!(
+            r#"
+import {{pattern,type Default,type InstanceRef,type PatternState}} from '@commonfabric/pattern-language';
+type Notes = InstanceRef<{{ count: number }}>;
+type State = {{ maybe?: Notes; empty: Notes | null; show: Default<boolean, false> }};
+export default pattern((s: PatternState<State>) => {{ {body} }});"#
+        )));
     }
 }
 

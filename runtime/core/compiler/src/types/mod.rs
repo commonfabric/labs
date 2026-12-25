@@ -315,6 +315,10 @@ impl Ty {
     pub(crate) fn nullable_view(&self) -> bool {
         matches!(self, Self::Nullable(t) if **t == Self::View)
     }
+    /// Whether this is a list of elements or of instances.
+    pub(crate) fn placed_list(&self) -> bool {
+        matches!(self.present(), Self::Array(item, _) if item.placed() || item.nullable_view())
+    }
     pub(crate) fn printable(&self) -> bool {
         match self {
             Self::Union(items) => items.iter().all(Self::printable),
@@ -805,6 +809,9 @@ pub(crate) struct Facts<'a> {
     pub dates: Map<(String, u32, u32), DateUse<'a>>,
     pub public_boundary: bool,
     pub regions: Map<(String, u32), usize>,
+    /// Calls of `map` that a page shows and that give instances which can be
+    /// absent.
+    pub shown: Set<(String, u32, u32)>,
     pub applications: Map<(String, u32), Key>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
     pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
@@ -989,6 +996,9 @@ struct Checker<'a, 'b> {
     session_reads: usize,
     session_bindings: Set<Key>,
     session_guard: bool,
+    /// The expression that stands as a child of an element, just before it is
+    /// checked. A page can show another kind of value in each arm of it.
+    place: Option<Span>,
     /// The spread arguments of calls, by the position of the list.
     spreads: Set<(String, u32)>,
     /// The reads of the first row of a group that always has one, by position.
@@ -1037,6 +1047,7 @@ pub(crate) fn check<'a>(
         session_reads: 0,
         session_bindings: Set::new(),
         session_guard: false,
+        place: None,
         spreads: Set::new(),
         first_rows: Set::new(),
         depth: 0,
@@ -1442,13 +1453,65 @@ impl<'a> Checker<'a, '_> {
         if a.wide() == b.wide() && !matches!(a, T::Literal(_)) {
             return Ok(a.wide());
         }
-        // Each side takes the place of the other on a page.
-        if a.placed() && b.placed() && a.present() != b.present() {
-            return Ok(T::View);
-        }
-        if [&a, &b].iter().all(|t| t.placed() || t.nullable_view()) {
-            return Ok(T::Nullable(T::View.into()));
-        }
+        // One side can be absent, and the other `null`.
+        let (value, optional) = (
+            a.present(),
+            a != a.without_absence() || b != b.without_absence(),
+        );
+        let common = (value == b.present()).then(|| {
+            let value = match a.admits_null() || b.admits_null() {
+                true => T::Nullable(value.into()),
+                false => value,
+            };
+            if optional { value.optional() } else { value }
+        });
         self.union(vec![a, b], s)
+            .or_else(|error| common.ok_or(error))
+    }
+
+    /// Whether a value of one of these types is never one of the other type.
+    fn differ(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
+        let (a, b) = (a.present().wide(), b.present().wide());
+        let text = |ty: &Ty| *ty == T::String || ty.string_enum();
+        Ok(!(text(&a) && text(&b)) && !self.assignable(&a, &b)? && !self.assignable(&b, &a)?)
+    }
+
+    /// The type of an expression that gives one of two values. They need no
+    /// common type if a page shows one of them in the place of the other.
+    fn choice(
+        &mut self,
+        child: bool,
+        [(first, a), (second, b)]: [(&'a Expression<'a>, Ty); 2],
+        declared: Option<&Ty>,
+        s: Span,
+    ) -> Result<Ty> {
+        if !(child && (a.placed_list() || b.placed_list())) {
+            match (self.join(a.clone(), b.clone(), s), declared) {
+                // Two records can differ in a field that the declared type
+                // allows both to have, such as one that can be `null`.
+                (Err(_), Some(declared))
+                    if self.assignable(&a, declared)? && self.assignable(&b, declared)? =>
+                {
+                    return Ok(declared.clone());
+                }
+                (Err(_), _) if a.placed() && b.placed() => return Ok(T::View),
+                (Err(_), _) if [&a, &b].iter().all(|t| t.placed() || t.nullable_view()) => {
+                    return Ok(T::Nullable(T::View.into()));
+                }
+                (Err(error), _) if !child => return Err(error),
+                (Err(_), _) => {}
+                (Ok(ty), _) => {
+                    let partial = child && ty != T::View && ty.present() == T::View;
+                    return Ok(if partial && !ty.nullable_view() {
+                        T::View
+                    } else {
+                        ty
+                    });
+                }
+            }
+        }
+        self.showable(first, &a)?;
+        self.showable(second, &b)?;
+        Ok(T::View)
     }
 }

@@ -1,6 +1,6 @@
 // PATTERN TIER: fixture — scaffolding that pins a bug or drives the
 // runtime. Do not copy from this file. Tiers: patterns/README.md
-/** Shows lists of texts and numbers as children of an element. */
+/** Shows lists, and conditions with two kinds of values, inside elements. */
 
 import {
   type Default,
@@ -13,6 +13,9 @@ type State = {
   tags: Default<string[], []>;
   more?: (string | number)[];
   rows: Default<{ name: string }[], []>;
+  open: Default<boolean, false>;
+  title: Default<string, "">;
+  note?: string;
 };
 
 export default pattern((s: PatternState<State>) => ({
@@ -22,6 +25,15 @@ export default pattern((s: PatternState<State>) => ({
       <h2>{s.more}</h2>
       <h3>{s.rows.map((row) => `${row.name};`)}</h3>
       <h4>{s.tags.map((tag) => [tag, "!"])}</h4>
+      <h5>
+        {s.open && s.title}
+        {s.open ? s.tags : <b>closed</b>}
+      </h5>
+      <h6>
+        {s.title || <b>no title</b>}
+        {s.note ?? <i>no note</i>}
+        {s.open ? s.rows.map((row) => <u>{row.name}</u>) : null}
+      </h6>
     </main>
   ),
 }));

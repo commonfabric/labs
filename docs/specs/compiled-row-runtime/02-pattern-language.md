@@ -768,13 +768,14 @@ ends.
   the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. A conditional child may pair an inline JSX
-  view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. A child whose value is
-  `null` or absent shows no text. A list of texts, numbers, or booleans shows
-  them one after the other. Any other value that is no view and no text, such as
-  a row, a record, a `Map`, or bytes, is refused as a child, because a page
-  would show nothing for it. No field, input,
+  a child of an element. The two sides of a conditional child, and of `??` and
+  `||` in a child, can be of different kinds, such as an element and a text. The
+  child shows the side that is chosen, and `&&` shows its right side or nothing.
+  For `null` a child shows nothing and binds no event handlers. A child whose
+  value is `null` or absent shows no text. A list of texts, numbers, or booleans
+  shows them one after the other. Any other value that is no view and no text,
+  such as a row, a record, a `Map`, or bytes, is refused as a child, because a
+  page would show nothing for it. No field, input,
   event, or output has a view type, and `[UI]` is a key of an object
   literal and of no written type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
