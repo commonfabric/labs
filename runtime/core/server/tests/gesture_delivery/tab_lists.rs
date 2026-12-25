@@ -490,7 +490,11 @@ const act =",
             let answer = settled.answer.unwrap();
             let deltas = answer.deltas.into_iter().map(|delta| delta.delta);
             let deltas: Vec<Vec<u8>> = deltas.collect();
-            answers.push((settled.outcome, answer.dictionaries, deltas));
+            // The table has a count, the number of the page, two revisions and the
+            // time in seconds, which can pass between two presses.
+            let mut dictionaries = answer.dictionaries;
+            dictionaries.identifiers[24..32].fill(0);
+            answers.push((settled.outcome, dictionaries, deltas));
         }
         // Every press raises the revisions of the rows that it writes. The one
         // after the removal changes no other byte.
