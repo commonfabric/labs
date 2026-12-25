@@ -30,8 +30,9 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-/// Two persons may read the list. The space has no class for its readers before
-/// somebody opens the page.
+/// Two persons may read the list. The handler reads it before it stores a text,
+/// so the text gets the label of these readers. The space has no class for that
+/// label and the mark before somebody types an address.
 const PRIVATE: &str = r#"
 import {handler,pattern,UI,type AnyOf,type Confidential,type Default,type PatternState} from "@commonfabric/pattern-language";
 type User<S> = {type:"https://commonfabric.org/cfc/atom/User"; subject:S};
@@ -39,7 +40,7 @@ type Reader = readonly [AnyOf<readonly [User<"FIRST">,User<"SECOND">]>];
 type State = {kept: Confidential<Default<{url:string}[],[]>, Reader>};
 const keep = handler<{value:string},State>((e,s)=>{
     const url = e.value.trim();
-    if (url !== "") s.kept.push({url});
+    if (url !== "" && s.kept.length < 10) s.kept.push({url});
 });
 export const Page = pattern((s:PatternState<State>)=>({
     keep: keep(s),
@@ -235,7 +236,6 @@ async fn t_label_42_an_address_typed_on_a_branch_opens_if_the_space_has_its_clas
         let created = instantiate_page(&server, PRIVATE).await;
         let open = Open::new(&server, &created, "entry#Page.[UI]").await;
         let space = created.2;
-        // Opening the page adds the class of the list itself.
         let (mut first, _) = open.show(1).await;
         let mut owner = server.connect(1).await;
         let before = "https://example.org/before";
