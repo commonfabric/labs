@@ -3,7 +3,7 @@
 use super::{
     instance_bindings::{address, instance, pattern, root_instance, save_with},
     part_lookups::{Tab, call, times},
-    part_requirements::{ADDED, adder, lineage, page, text},
+    part_requirements::{adder, lineage, text},
     *,
 };
 use commonfabric_core_ir::plan::Number;
@@ -29,6 +29,19 @@ export const Page = pattern((s:PatternState<State>)=>({
         <h1>{s.title}</h1><Named name="beside"/><Stored/><Writer count={s.count}/><Around/>
         {s.rows.map(row=><li><Named name={row.text}/><Stored/></li>)}INSTANCES
     </main>
+}));
+"#;
+
+/// A page that shows each part that another program adds.
+const OPEN_PAGE: &str = r#"
+import {handler,pattern,UI,type Default,type JSX,type PatternRef,type PatternState} from "@commonfabric/pattern-language";
+type Kind = PatternRef<{text:string;secret:string},{[UI]:JSX.Element}>;
+type State = {text:Default<string,"empty">; kinds:Default<{kind:Kind}[],[]>};
+const write = handler<{text:string},Pick<State,"text">>(({text},s)=>{s.text=text;});
+const add = handler<{kind:Kind},Pick<State,"kinds">>(({kind},s)=>{s.kinds.push({kind});});
+export const Page = pattern((s:PatternState<State>)=>({
+    write:write(s), add:add(s),
+    [UI]:<main><b>{`page ${s.text}`}</b>{s.kinds.map(row=><row.kind text={s.text} secret={s.text}/>)}</main>
 }));
 "#;
 
@@ -111,8 +124,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 async fn an_older_browser_gets_an_empty_place_for_a_part_that_cannot_be_drawn() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let source = page("", ADDED);
-    let modules = [("main.tsx", source.as_str())];
+    let modules = [("main.tsx", OPEN_PAGE)];
     let (mut owner, lock, space) = save_first(&server, 1, 1, "main.tsx", &modules, true).await;
     // The part needs more than its limit until somebody writes the text.
     let content = r#"{`length ${"x".repeat(s.text==="empty" ? 20000000 : 4).length}`}"#;

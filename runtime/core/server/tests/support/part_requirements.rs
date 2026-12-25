@@ -21,7 +21,7 @@ type Subject = readonly [{kind:"represents-principal";subject:CurrentPrincipal}]
 "#;
 
 /// The page of `parts`, which also shows each part that another program adds.
-pub(super) fn page(parts: &str, added: &str) -> String {
+fn page(parts: &str, added: &str) -> String {
     format!(
         r#"{SHARED}
 const Mine = pattern((s:PatternState<{{text:RequiresIntegrity<string,Author>}}>)=>({{[UI]:<p>{{`mine ${{s.text}}`}}</p>}}));
@@ -42,7 +42,7 @@ export default Page;"#
     )
 }
 
-pub(super) const ADDED: &str = "{s.kinds.map(row=><row.kind text={s.text} secret={s.secret}/>)}";
+const ADDED: &str = "{s.kinds.map(row=><row.kind text={s.text} secret={s.secret}/>)}";
 
 /// A program that adds its part to the page.
 pub(super) fn adder(input: &str, content: &str) -> String {
