@@ -3,13 +3,17 @@
 
 use super::stock::{
     Deployment, address, call, connect, installed, instantiate, make_home, request_queue::*,
-    scoped, serve_work,
+    scoped, serve_work, writes_openly,
 };
 use commonfabric_core_client::{Address, Client, Entity, Read, at};
 use commonfabric_core_identity::{Covered, Scope};
 use commonfabric_core_ir::plan::ExecutablePlan;
 use commonfabric_core_server::directory::{CreationPolicy, system::HOME_ROOT};
-use commonfabric_core_store::{binding::Store, outbox::OutboxResponse};
+use commonfabric_core_store::{
+    binding::Store,
+    members::{Role, Subject},
+    outbox::OutboxResponse,
+};
 use serde_json::{Value as Json, json};
 use tokio::time::{Duration, sleep};
 
@@ -41,11 +45,23 @@ struct Asked {
 }
 
 impl Asked {
+    /// Everybody can read the space, so a harness that reads only public values
+    /// finds the request.
     async fn new(source: &str) -> Self {
+        Self::in_space(source, true).await
+    }
+
+    async fn in_space(source: &str, everyone: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("public")).unwrap();
         let (plan, lineage) = install_work(root, source);
+        if everyone {
+            let mut store = Store::open(installed::path(root, 10)).unwrap();
+            store
+                .set_member(Subject::Everyone, Some(Role::Reader))
+                .unwrap();
+        }
         let queue = install_queue(root);
         home(root);
         installed::create(root, 4, &key(4), &HOME_ROOT.plan);
@@ -271,7 +287,7 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
         ..Scope::ALL
     };
     let (dir, addr) = (asked.dir.path(), asked.serving.addr);
-    let mut reader = scoped(dir, addr, 5, 1, &[1], scope).await;
+    let mut reader = scoped(dir, addr, 5, 1, Some(&[1]), scope).await;
     let claimed = asked.send(&mut reader, "claim-request", json!({})).await;
     assert_eq!(claimed, "not-found");
     assert_eq!(asked.seen(&reader).await.unwrap()["state"], "waiting");
@@ -326,7 +342,7 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
         ..Scope::ALL
     };
     let (dir, addr) = (asked.dir.path(), asked.serving.addr);
-    let mut herself = scoped(dir, addr, 1, 1, &[], only_public).await;
+    let mut herself = scoped(dir, addr, 1, 1, Some(&[]), only_public).await;
     hides_the_run(asked.seen(&herself).await.unwrap());
     let removed = asked.send(&mut herself, "remove-request", json!({})).await;
     assert_eq!(removed, "policy");
@@ -359,6 +375,45 @@ async fn t_effect_26_a_session_sees_and_does_only_what_its_delegation_covers() {
     let seen = asked.seen(&owner).await.unwrap();
     assert_eq!(seen["result"], "\"for me\"", "{seen}");
     drop((owner, run, public, other));
+    stop(asked.serving).await;
+}
+
+/// Not everybody can read this space. A harness then reads for the person and
+/// writes through a session with a public bound, which is told nothing about
+/// the request (IDENT-17).
+#[tokio::test]
+async fn t_ident_8_a_public_session_answers_a_request_that_it_cannot_see() {
+    let mut asked = Asked::in_space(SHOP, false).await;
+    let view = at(
+        &asked.requests,
+        Entity::SpaceInstance,
+        vec!["requests".into()],
+    )
+    .unwrap();
+    let public = asked.worker(2, 1, &[]).await;
+    let hidden = public.read_named(&view, Read::default()).await;
+    assert!(hidden.is_err(), "{hidden:?}");
+    drop(public);
+
+    // The reading session looks up what the writing one is not told.
+    let (dir, addr) = (asked.dir.path(), asked.serving.addr);
+    let mut worker = writes_openly(dir, addr, 2, 1).await;
+    let claimed = asked.send(&mut worker, "claim-request", json!({})).await;
+    assert_eq!(claimed, "committed");
+    let seen = asked.seen(&worker).await.unwrap();
+    assert_eq!(seen["state"], "claimed", "{seen}");
+
+    // The sink takes 4,096 bytes, which the writing session may not know.
+    let long = json!({"result": "a".repeat(4097)});
+    let settled = asked.send(&mut worker, "settle-request", long).await;
+    assert_eq!(settled, "not-found");
+    let result = r#"{"answer":"done"}"#;
+    let settled = json!({"result": result});
+    let settled = asked.send(&mut worker, "settle-request", settled).await;
+    assert_eq!(settled, "committed");
+    let seen = asked.seen(&worker).await.unwrap();
+    assert_eq!(seen["result"], result, "{seen}");
+    drop(worker);
     stop(asked.serving).await;
 }
 
