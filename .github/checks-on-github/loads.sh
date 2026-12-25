@@ -10,7 +10,7 @@ shift
 ON_MAIN="$(mktemp -d)"
 export ON_MAIN GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 tests() {
-  "$here/suites.sh" "$main" CF_CHECK_LOADS=1 exec_core + \
+  "$here/suites.sh" "$main" CF_CHECK_LOADS=1 server_lib + \
     CF_CHECK_LOADS=1 gesture_delivery space_admin_wire
 }
 

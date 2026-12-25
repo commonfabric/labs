@@ -6,7 +6,7 @@
 #   libraries     the tests of all libraries
 #   NAME          the integration tests with this name
 #   CRATE/tests   all tests of this crate, in a group of its own
-#   exec_core     the library tests of the server's rows, in a group of its own
+#   server_lib    all library tests of the server, in a group of its own
 #   NAME=VALUE    a variable for the tests of this group
 #   +             the start of another group, which runs after this one
 #
@@ -29,20 +29,31 @@ results() {
   echo '```'
 }
 
+# Prints each test in whose output a projection differs from a new one. The
+# tests in KNOWN_PANICS are left out.
+wrong_projections() {
+  awk '/^ +Running /{ name = "a test that the output does not name" }
+    /^---- .* stdout ----$/{ name = $2 }
+    /Incremental projection disagrees with fresh hydration/{ print name }' "$1" |
+    sort -u | grep -vxF -f <(tr ' ' '\n' <<< "${KNOWN_PANICS:--}")
+}
+
 # Runs the group with the items "$@".
 group() {
-  local item code failed programs variables=() options=() from=() filter=()
+  local item code failed programs variables=() options=() from=() arguments=() panics
   for item in "$@"; do
     case $item in
+      # The output of a test that passes shows the panics of its threads.
+      CF_CHECK_LOADS=1) variables+=("$item") arguments=(-- --show-output) ;;
       *=*) variables+=("$item") ;;
       libraries) from=(--workspace) options+=(--lib) ;;
-      exec_core) from=(-p commonfabric-core-server) options+=(--lib) filter=(exec_core) ;;
+      server_lib) from=(-p commonfabric-core-server) options+=(--lib) ;;
       */tests) from=(-p "commonfabric-core-${item%/tests}") ;;
       *) from=(--workspace) options+=(--test "$item") ;;
     esac
   done
   (cd runtime/core &&
-    env "${variables[@]}" cargo test --locked --no-fail-fast "${from[@]}" "${options[@]}" "${filter[@]}") 2>&1 |
+    env "${variables[@]}" cargo test --locked --no-fail-fast "${from[@]}" "${options[@]}" "${arguments[@]}") 2>&1 |
     tee "$work/tests.txt"
   code=${PIPESTATUS[0]}
   {
@@ -52,6 +63,11 @@ group() {
     echo
     results "$work/tests.txt"
   } | report
+  mapfile -t panics < <(wrong_projections "$work/tests.txt")
+  if [ "${#panics[@]}" != 0 ]; then
+    result=1
+    printf 'A projection was wrong in: %s\n' "${panics[@]}" | report
+  fi
   [ "$code" = 0 ] && return
   result=1
 
