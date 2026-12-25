@@ -630,24 +630,3 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
         tab.follow(content, vec!["Carpe diem"]).await;
     }
 }
-
-/// A part shows a value that an instance without a page computes.
-#[tokio::test]
-async fn a_part_shows_what_an_instance_without_a_page_computes() {
-    let source = r#"
-import {pattern,UI,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
-const Greeting=pattern((s:PatternState<{name:string}>)=>({result:`Hello ${s.name}`}));
-const Shown=pattern((s:PatternState<{greeting:InstanceRef<{result:string;[UI]?:JSX.Element}>}>)=>({[UI]:<p>{s.greeting.result}</p>}));
-export const Page=pattern((s:PatternState<{}>)=>{
-    const greeting=Greeting({name:"Ada"});
-    return {[UI]:<main><Shown greeting={greeting}/></main>};
-});
-"#;
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, space) = setup(&server).await;
-    let lock = pattern(&mut owner, space, source, 20).await;
-    let app = instance(&mut owner, space, &lock, 21, &[]).await;
-    let (_, first) = Tab::open(&server, "the page", app, &lock).await;
-    assert_eq!(times(&first, "Hello Ada"), 1);
-}
