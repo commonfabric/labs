@@ -137,6 +137,17 @@ async function update(compiler: string, patterns: string): Promise<Result[]> {
 }
 
 async function main() {
+  // Only for this branch, which is never merged.
+  for (const older of ["08fa7a23e2", "267d2f1d37", "27b4320b35", "d77ddedb0c", "14ad211e19"]) {
+    const sha = (await git("rev-parse", older)).trim();
+    await withBaseTree(sha, async (tree) => {
+      const before = await baseCompiler(sha, tree);
+      const found = await update(before, join(tree, SYSTEM));
+      for (const { pattern, outcome, reason } of found) {
+        console.log(`MATRIX ${older} ${pattern} ${outcome} ${reason ?? ""}`);
+      }
+    }).catch((error) => console.log(`MATRIX ${older} failed: ${error} ${error.cause ?? ""}`));
+  }
   const named = Deno.args[0] ?? await defaultBase(git);
   const base = (await git("merge-base", named, "HEAD")).trim();
   const name = base.slice(0, 10);
