@@ -15,10 +15,11 @@ use crate::{
     queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
+use commonfabric_core_exec::issues;
 use commonfabric_core_exec::space_instance::{PrincipalId, Role, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{
-    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
-    UnavailableReason, VerbId,
+    EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RelationDef,
+    RulePrincipal, Scope, TypeDef, UnavailableReason, VerbId,
 };
 use commonfabric_core_store::{
     binding::Store,
@@ -1039,13 +1040,14 @@ pub(super) fn invocation(
     }
     let handler = HandlerId(event.handler);
     // The queue writes rows. The directory writer also creates instances,
-    // stages requests, calls the instances that stored references name and
-    // evaluates `once` and `agent` calls.
+    // stages requests, calls the instances that stored references name, reads
+    // the ones that a tab keeps and evaluates `once` and `agent` calls.
     let directory_only = installed.plan.handlers.get(&handler).is_some_and(|h| {
         h.bound
             && (!h.effects.creates_instances.is_empty()
                 || !h.effects.effects.is_empty()
                 || calls_references(&installed.plan, h)
+                || reads_kept(&installed.plan, h)
                 || installed
                     .plan
                     .rules
@@ -1092,6 +1094,38 @@ fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
             .values()
             .any(|input| plan.types[input.ty.0 as usize] == members)
     })
+}
+
+/// Whether a handler can read an instance that a field of the tab names. The
+/// queue has only the instances that the inputs of the plan name.
+fn reads_kept(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
+    let of_tab = |def: &&RelationDef| def.scope == Scope::PerSession;
+    let mut pending: Vec<_> = (plan.relations.values().filter(of_tab))
+        .flat_map(|def| def.fields.values().map(|field| field.ty.ty))
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match &plan.types[ty.0 as usize] {
+            TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } => {
+                if issues::reads_instance(plan, handler.function, *interface) {
+                    return true;
+                }
+            }
+            TypeDef::Optional { value }
+            | TypeDef::Array { element: value }
+            | TypeDef::Set { element: value }
+            | TypeDef::Map { value, .. } => pending.push(*value),
+            TypeDef::Record { fields } => pending.extend(fields.values().map(|field| field.ty)),
+            TypeDef::Union { cases } => pending.extend(cases.values()),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// CALL-8. Returns the installed plan where a browser event formed under an

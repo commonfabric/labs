@@ -2917,19 +2917,15 @@ async fn a_button_calls_an_instance_and_changes_what_its_page_holds() {
 }
 
 /// A board whose buttons read the shelf that the tab keeps, or only look whether
-/// it keeps one. The directory serves the page because it shows an answer.
-fn labeled_shelves() -> String {
+/// it keeps one. The engine of the space serves the first page, and the
+/// directory the second one, because it shows an answer.
+fn labeled_shelves() -> [String; 2] {
     let mut source = SHELVES.to_owned();
     for (from, to) in [
         ("note: Verb<void> }", "note: Verb<void>; label: string }"),
         (
             "  note: note(s),\n",
             "  note: note(s),\n  label: s.notes.length === 0 ? \"Empty\" : \"Used\",\n",
-        ),
-        ("  handler, pattern,", "  generateText, handler, pattern,"),
-        (
-            "<i>{s.presses}</i>",
-            "<i>{s.presses}</i><b>{generateText({ prompt: \"\" }).result ?? \"idle\"}</b>",
         ),
         (r#"Pick<Board, "open">"#, r#"Pick<Board, "open" | "marks">"#),
         (
@@ -2959,7 +2955,14 @@ const tellFirst ="#,
         assert_eq!(source.matches(from).count(), 1, "{from}");
         source = source.replace(from, to);
     }
-    source
+    let answers = source
+        .replace("  handler, pattern,", "  generateText, handler, pattern,")
+        .replace(
+            "<i>{s.presses}</i>",
+            r#"<i>{s.presses}</i><b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#,
+        );
+    assert_ne!(answers, source);
+    [source, answers]
 }
 
 /// Presses `handler` on a page that keeps the instance `open`.
@@ -2982,23 +2985,26 @@ async fn press_with_open(
 /// of the page names that instance or not.
 #[tokio::test]
 async fn a_button_reads_the_instance_that_its_page_holds() {
-    let shelves = Shelves::new(&labeled_shelves()).await;
-    let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
-    let mut page = shelves.page(addr, 1).await;
-    let named = press_with_open(&shelves, &mut page, ("entry#tellOpen", 1), 1, shelves.shelf).await;
-    let forget = shelves.press(&page, "entry#forget", 2);
-    let forgotten = settle(&mut page, &forget).await;
-    let unnamed =
-        press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 1, shelves.shelf).await;
-    drop(page);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-    for outcome in [&named, &forgotten, &unnamed] {
-        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    for source in labeled_shelves() {
+        let shelves = Shelves::new(&source).await;
+        let (addr, stop, task) = installed::serve(shelves.dir.path()).await;
+        let mut page = shelves.page(addr, 1).await;
+        let named =
+            press_with_open(&shelves, &mut page, ("entry#tellOpen", 1), 1, shelves.shelf).await;
+        let forget = shelves.press(&page, "entry#forget", 2);
+        let forgotten = settle(&mut page, &forget).await;
+        let unnamed =
+            press_with_open(&shelves, &mut page, ("entry#tellOpen", 3), 1, shelves.shelf).await;
+        drop(page);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        for outcome in [&named, &forgotten, &unnamed] {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+        let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
+        let text = commonfabric_core_store::schema::Value::text(&"Empty".into());
+        assert_eq!(marks, [text.clone(), text]);
     }
-    let marks = stored(shelves.dir.path(), &shelves.lock, "mark");
-    let text = commonfabric_core_store::schema::Value::text(&"Empty".into());
-    assert_eq!(marks, [text.clone(), text]);
 }
 
 /// Only a read of the instance is refused, with the same answer whether the
@@ -3015,8 +3021,11 @@ async fn a_button_does_not_read_an_instance_that_is_closed_to_the_person() {
     };
     use commonfabric_core_store::labels::LabelStore;
 
-    for removed in [false, true] {
-        let shelves = Shelves::new(&labeled_shelves()).await;
+    let cases = labeled_shelves()
+        .into_iter()
+        .flat_map(|source| [(source.clone(), false), (source, true)]);
+    for (source, removed) in cases {
+        let shelves = Shelves::new(&source).await;
         let mut store = Store::open(installed::path(shelves.dir.path(), 7)).unwrap();
         let reserved = space_instance(&store).unwrap();
         if !removed {
