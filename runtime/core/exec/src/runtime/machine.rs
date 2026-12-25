@@ -261,7 +261,7 @@ impl InputFuel {
             Value::Text(text) | Value::Principal(text) => {
                 // The event encoding counts UTF-16 units, even for an
                 // unpaired surrogate. Only payload bytes earn credit.
-                2 * text.length(&mut Fuel::new(u64::MAX)).unwrap_or_default() as u64
+                2 * text.units() as u64
             }
             _ => {
                 for child in value.children() {
@@ -299,10 +299,7 @@ impl InputFuel {
     /// for each UTF-16 code unit.
     fn reading(value: &Value) -> u64 {
         let (bytes, units) = match value {
-            Value::Text(text) => (
-                text.index_key().len(),
-                text.length(&mut Fuel::new(u64::MAX)).unwrap_or_default(),
-            ),
+            Value::Text(text) => (text.index_key().len(), text.units()),
             Value::Opaque(item) => (
                 item.0.len(),
                 std::str::from_utf8(&item.0).map_or(0, |text| text.encode_utf16().count()),

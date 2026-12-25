@@ -2864,10 +2864,11 @@ impl Execution<'_> {
                 for &(id, interface) in edges.union(&wishes).chain(&kept) {
                     // The handler can still pass on an instance of the tab that it
                     // cannot read, or call it. Only a read of its fields is
-                    // refused then.
+                    // refused then, and the receipt names no position of it.
                     let before = kept.contains(&(id, interface)).then(|| {
                         let missing = self.application.remote.borrow().missing.clone();
-                        (host.world.clone(), missing)
+                        let observed = self.application.observed.borrow().clone();
+                        (host.world.clone(), observed, missing)
                     });
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
@@ -2876,19 +2877,19 @@ impl Execution<'_> {
                         && let Some(directory) = self.application.directory.upgrade()
                         && directory.elsewhere(target.space)
                     {
-                        let edge = (id, interface);
-                        let projected = live.project_argument(
-                            &directory,
-                            peer,
-                            &mut host,
-                            &verified,
-                            edge,
-                            target,
-                            &mut labels,
-                        );
-                        match (projected, before) {
-                            (Err(ReasonClass::Policy), Some((world, _))) => host.world = world,
-                            (projected, _) => projected?,
+                        // A handler cannot read the fields of an instance on
+                        // another server.
+                        if before.is_none() {
+                            let edge = (id, interface);
+                            live.project_argument(
+                                &directory,
+                                peer,
+                                &mut host,
+                                &verified,
+                                edge,
+                                target,
+                                &mut labels,
+                            )?;
                         }
                         continue;
                     }
@@ -2914,8 +2915,9 @@ impl Execution<'_> {
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
-                        if let Some((world, missing)) = before {
+                        if let Some((world, observed, missing)) = before {
                             host.world = world;
+                            self.application.observed.replace(observed);
                             self.application.remote.borrow_mut().missing = missing;
                             continue;
                         }
