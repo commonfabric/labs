@@ -8,7 +8,8 @@ use commonfabric_core_kernel::IntegrityAtom;
 /// The lists that the callbacks search, besides the one that they show.
 const LISTS: &str = "
     const head = s.items.slice(0, 3);
-    const twice = s.items.concat(s.items);";
+    const twice = s.items.concat(s.items);
+    const gaps = s.items.map(item => item.n > 1 ? item : undefined);";
 
 /// What each row of `s.items` shows.
 const ROWS: &[&str] = &[
@@ -29,6 +30,15 @@ const ROWS: &[&str] = &[
     "twice.findIndex(item => item === r)",
     "place(s.items, r)",
     "r.n > 2 ? s.items.indexOf(r) : -1",
+];
+
+/// Searches of a list whose first two elements are absent. Each compares every
+/// element.
+const GAPS: &[&str] = &[
+    "gaps.indexOf(r)",
+    "gaps.lastIndexOf(r)",
+    "gaps.findIndex(item => item === r)",
+    "gaps.includes(r) ? 1 : 0",
 ];
 
 fn numbered(row: &str) -> List {
@@ -111,7 +121,7 @@ fn a_position_and_its_label_match_a_search_of_the_whole_list() {
         ];
         labels.map(|label| app.labels.intern(label).unwrap())
     };
-    for row in ROWS {
+    for row in ROWS.iter().chain(GAPS) {
         for items in [0, 1, 6] {
             println!("{row}: {items}");
             let mut list = numbered(row);
