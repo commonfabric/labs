@@ -75,12 +75,22 @@ function excerpt(value: string) {
     : letters.join("");
 }
 
+/** Says who may do what a role is needed for. */
+const holders = {
+  sender: "Only members of this space can do this.",
+  reader: "Only people who can read this space can do this.",
+  writer: "Only people who can edit this space can do this.",
+  owner: "Only an owner of this space can do this.",
+};
+
+/** Says why a session cannot do something, whoever its person is. */
+const sessions = {
+  ended: "You were signed out. Sign in to continue.",
+  scope: "The access that this session was given does not cover this action.",
+};
+
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
-  if (reason.class === "handler" && reason.detail) return reason.detail;
-  if (reason.class === "policy") {
-    return "This action is not allowed by the space’s policy.";
-  }
   if (reason === changedReview) {
     return "The page changed while you pressed. Look again and press once more.";
   }
@@ -91,10 +101,45 @@ export function refusalMessage(reason: Reason): string {
       ? `Nothing happened, because ${part} is hidden or hard to read. Your press would confirm it.`
       : `Nothing happened, because ${part} was out of view. Look at it and press once more.`;
   }
-  if (reason.class === "evidence") {
-    return "The page changed before this action arrived. Check the page and try again.";
+  switch (reason.class) {
+    case "handler":
+      return reason.detail || "The pattern refused this action.";
+    case "policy":
+      return "This action is not allowed by the space’s policy.";
+    case "role":
+      return reason.case
+        ? holders[reason.case]
+        : "Your role in this space does not allow this.";
+    case "session":
+      return reason.case
+        ? sessions[reason.case]
+        : "This session cannot do this.";
+    case "unsupported":
+      return "This action is not supported yet.";
+    case "not-found":
+      return "What this action needs does not exist, or you cannot open it.";
+    case "invalid":
+      return "This action does not accept what the page sent.";
+    case "expired":
+      return "This action arrived too late. Try it again.";
+    case "dependency":
+      return "An earlier action did not succeed, so this one was not done.";
+    case "guard":
+      return "Something changed at the same time. Look again and try once " +
+        "more.";
+    case "evidence":
+    case "stale-render":
+      return "The page changed before this action arrived. Check the page and " +
+        "try again.";
+    case "budget":
+      return reason.detail
+        ? `This action reached the limit “${reason.detail.limit}” ` +
+          `(${reason.detail.value}).`
+        : "This action reached a limit of the server.";
+    case "unavailable":
+      return "Something that this action needs cannot be reached now. Try it " +
+        "again later.";
   }
-  return "The action could not be completed (" + reason.class + ").";
 }
 
 /** Requests for the embedding application. Only it may navigate or open a tab. */

@@ -429,7 +429,7 @@ async function withPatterns(
                   expect(JSON.parse(new TextDecoder().decode(result.stdout)))
                     .toMatchObject({
                       status: "rejected",
-                      class: "policy",
+                      class: "role",
                     });
                 },
               };
@@ -3078,6 +3078,8 @@ it("refuses a reviewed press if a value that it sends has changed", () =>
       await alert.waitFor();
       expect(await sent.innerText()).toBe("");
 
+      // The message has just moved the button.
+      await settle(page);
       await send.click();
       await settled(page);
       expect(await sent.innerText()).toBe("2 Tea");
