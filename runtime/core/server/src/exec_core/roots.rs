@@ -749,7 +749,7 @@ impl Snapshot {
             partition: partition(actor),
             ..Default::default()
         };
-        let lock = core.lineage_lock(root.lineage)?;
+        let lock = core.instance_lock(root.lineage, root.plan)?;
         let relations = plan
             .relations
             .iter()
@@ -1307,6 +1307,10 @@ impl BrowserBindings {
             .iter()
             .filter(|row| self.assets.root(row.plan).is_some())
             .collect::<Vec<_>>();
+        // A space that wakes usually holds all of this already.
+        if rows.is_empty() && store.roots_installed(owner, &instances)? {
+            return Ok(());
+        }
         store.write(|w| {
             let new = w.initialize_root(owner)?;
             for instance in &instances {

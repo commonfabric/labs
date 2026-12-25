@@ -24,10 +24,10 @@ use crate::{
 use commonfabric_core_exec::{
     Datum, Value,
     client::{self, BrowserSession},
-    eval::{Evaluator, EventOrigin},
+    eval::{Evaluator, EventOrigin, event_fields},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
-    space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
+    space_instance::{AdminError, PrincipalId, Role, SpaceInstance, following},
 };
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_store::outbox::Outbox;
@@ -76,7 +76,7 @@ pub(super) enum Input<'a> {
         &'a Datum,
         &'a commonfabric_core_kernel::LabelDictionary,
     ),
-    Notice(&'a BTreeMap<u32, String>),
+    Notice(&'a BTreeMap<u32, Value>),
     Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a super::demand::Reader<'a>, &'a super::demand::Activation),
     Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
@@ -2598,7 +2598,7 @@ impl Execution<'_> {
         let Projection {
             seeks,
             configured,
-            origins,
+            mut origins,
             policy,
             session,
             mut world,
@@ -3100,20 +3100,25 @@ impl Execution<'_> {
         // A demand firing can send the requests of many rows in one commit.
         let mut batch = vec![];
         let argument = match input {
-            Input::Notice(fields) => Datum::new(
-                Value::Record(
-                    fields
-                        .iter()
-                        .map(|(&slot, text)| {
-                            (
-                                slot,
-                                Datum::new(Value::Text(text.as_str().into()), labels.public()),
-                            )
-                        })
-                        .collect(),
-                ),
-                labels.public(),
-            ),
+            // A notice names a request in another space, for its requester only.
+            Input::Notice(fields) => {
+                let [owner, ..] = crate::exec_core::principal_labels(actor);
+                let owner = labels.intern(owner).map_err(|_| ReasonClass::Policy)?;
+                let fields = fields.iter();
+                let values = fields.map(|(&slot, value)| {
+                    let value = Datum::new(value.clone(), owner.clone());
+                    (slot, value)
+                });
+                let argument = Datum::new(Value::Record(values.collect()), owner.clone());
+                // That the handler ran shows that its requester asked for
+                // something in another space, even if it reads no argument. What
+                // decided a write has to fit the field (CFC §8.12.5). A field
+                // without declared readers also refuses the values, until change
+                // 2.5 of `docs/plans/runtime-layers/` keeps a value's label.
+                trigger = owner;
+                evaluator.trigger = Some(&trigger);
+                argument
+            }
             Input::Issue(peer, id, _, arg, source) => {
                 let rule = &plan.rules[&id];
                 fuel = rule.budget.fuel;
@@ -3187,6 +3192,8 @@ impl Execution<'_> {
                         return Err(ReasonClass::Invalid);
                     };
                     fields.extend(template.captures);
+                    let ty = definition.argument_row_type;
+                    event_fields(plan, ty, &mut argument, &mut labels)?;
                 }
                 client::event_relations(plan, definition.argument_row_type, &argument)
                     .ok_or(ReasonClass::Invalid)?;
@@ -3522,8 +3529,26 @@ impl Execution<'_> {
             if !receiver.fits {
                 return declined(Disposition::PlanChanged);
             }
+            origins = recipient.origins;
+            let number = |site, hash, bindings: &BTreeMap<InputId, Datum>, labels: &_| {
+                let brought = super::pattern::Origin {
+                    lineage: installed.plan.header.lineage,
+                    hash,
+                    bindings: bindings.clone(),
+                    site,
+                    supplier: Id::from_bytes(instance),
+                    digest: None,
+                };
+                origins.add(&forwarded.plan.sub_plans, brought, labels)
+            };
             let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, &routed, &mut labels)
+                .receive(
+                    &origin.declaration(),
+                    &destination,
+                    &routed,
+                    &mut labels,
+                    number,
+                )
                 .map_err(|_| ReasonClass::Policy)?;
             if forwarded
                 .plan
@@ -3942,6 +3967,7 @@ impl Execution<'_> {
                     && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let singletons: std::collections::BTreeSet<_> =
             policy.inputs.values().map(|f| f.relation).collect();
+        let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -4024,10 +4050,31 @@ impl Execution<'_> {
                 .row_order
                 .get(&k)
                 .map(|(i, _)| i.to_be_bytes().to_vec());
+            // The store takes a row without a required value only if it has a
+            // label for it. The value then comes from a wish or from a field of
+            // another instance, or it came from there when the row was written.
+            let elsewhere: std::collections::BTreeSet<u32> = def
+                .fields
+                .keys()
+                .filter(|_| singletons.contains(&k.relation))
+                .filter(|field| {
+                    let column = FieldUse {
+                        relation: k.relation,
+                        field: **field,
+                    };
+                    external_fields.contains(&column)
+                        || wished.contains(&column)
+                        || !stored.fields.contains_key(&field.0)
+                            && stored.field_labels.contains_key(&field.0)
+                })
+                .map(|field| field.0)
+                .collect();
             // An instance on an earlier plan leaves the fields as they are
             // that only a later plan has.
             let unknown = |id: &u32| !def.fields.contains_key(&FieldId(*id));
-            stored.fields.retain(|id, _| unknown(id));
+            let fields = std::mem::take(&mut stored.fields).into_iter();
+            let mut before: BTreeMap<_, _>;
+            (stored.fields, before) = fields.partition(|(id, _)| unknown(id));
             stored.field_labels.retain(|id, _| unknown(id));
             stored.labels.existence = class(&row.existence)?;
             for (&field, v) in &row.fields {
@@ -4113,33 +4160,36 @@ impl Execution<'_> {
                     stored.fields.insert(field.0, original);
                     continue;
                 }
-                if matches!(
-                    *v.value,
-                    Value::Reference(commonfabric_core_exec::Reference::Pattern { .. })
-                ) {
-                    if origin.0 == instance {
-                        let Value::Reference(commonfabric_core_exec::Reference::Pattern {
-                            use_id,
-                            ..
-                        }) = &*v.value
-                        else {
-                            return Err(ReasonClass::Invalid);
-                        };
-                        let source = origins.get(use_id).ok_or(ReasonClass::Policy)?;
-                        if !world.configured.values().any(|item| item.value == v.value) {
-                            return Err(ReasonClass::Policy);
-                        }
-                        stored.fields.insert(
-                            field.0,
-                            commonfabric_core_store::schema::Value::Ref(source.digest),
-                        );
+                if let Value::Reference(commonfabric_core_exec::Reference::Pattern {
+                    use_id,
+                    bindings,
+                }) = &*v.value
+                {
+                    let written = run.changes.iter().any(|entry| {
+                        matches!(&entry.change, Change::Set(row, f, _) if *row == k && *f == field)
+                    });
+                    // An event that writes another field of the row keeps the
+                    // reference, whether or not its pattern can be used.
+                    if !written && let Some(reference) = before.remove(&field.0) {
+                        stored.fields.insert(field.0, reference);
                         continue;
+                    }
+                    let reference = origins.get(*use_id).ok_or(ReasonClass::Policy)?;
+                    if let Some(digest) = reference.digest
+                        && reference.bindings == *bindings
+                    {
+                        let digest = commonfabric_core_store::schema::Value::Ref(digest);
+                        stored.fields.insert(field.0, digest);
+                        continue;
+                    }
+                    if origin.0 == instance || reference.lineage != origin.1.plan.header.lineage {
+                        return Err(ReasonClass::Policy);
                     }
                     let config = super::pattern::Configuration::new(
                         self.live.ok_or(ReasonClass::Policy)?,
                         peer.ok_or(ReasonClass::Policy)?,
                         origin.1,
-                        origin.0,
+                        (origin.0, reference.site),
                         v,
                         &labels,
                         &classes,
@@ -4157,6 +4207,7 @@ impl Execution<'_> {
             if session_only {
                 continue;
             }
+            super::label_absent(def, &mut stored, |field| elsewhere.contains(&field.0));
             let layout = match tables.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
@@ -4476,6 +4527,7 @@ impl Live {
             id,
             actor,
             hash,
+            || self.core.plan_lock(hash),
         )
     }
 
@@ -4490,6 +4542,7 @@ impl Live {
             &self.application.plans,
             id,
             hash,
+            || self.core.plan_lock(hash),
         )
     }
 
@@ -4510,9 +4563,10 @@ fn delayed(
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
+    lock: impl FnOnce() -> binding::Result<Option<Vec<u8>>>,
 ) -> HostResult<Delayed> {
     match reads_instance(reader, id, actor)? {
-        true => installed_plan(reader, store, plans, id, hash),
+        true => installed_plan(reader, store, plans, id, hash, lock),
         false => Ok(Delayed::Gone),
     }
 }
@@ -4532,19 +4586,21 @@ fn reads_instance(
         && crate::describe::clearance(actor, &classes).allows(shape))
 }
 
-/// The plan of an instance, where it still is the one that `hash` names.
+/// The plan of an instance, where it still is the one that `hash` names. `lock`
+/// finds the lock of that plan.
 fn installed_plan(
     reader: &mut binding::Reader,
     store: &Store,
     plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     hash: PlanHash,
+    lock: impl FnOnce() -> binding::Result<Option<Vec<u8>>>,
 ) -> HostResult<Delayed> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
         return Ok(Delayed::Gone);
     };
     let bytes = reader
-        .read(|s| s.plan_bytes(hash))?
+        .read(|s| following::executable_bytes(s, hash))?
         .ok_or("Missing application plan")?;
     let Some(plan) = plans.plan(store, hash, &bytes)? else {
         plans.refusal(hash).ok_or("Invalid application plan")?;
@@ -4553,16 +4609,12 @@ fn installed_plan(
     if plan.header.lineage != row.lineage {
         return Err("Invalid application plan".into());
     }
-    let lock = reader
-        .read(|s| s.source_bundle(hash))?
-        .and_then(|b| b.files)
-        .map(|f| f.lock);
     Ok(Delayed::Ready(Box::new(InstancePlan {
         existence: Default::default(),
         plan,
         ui: None,
         hash,
-        lock,
+        lock: lock()?,
         branch: None,
     })))
 }
@@ -5508,6 +5560,7 @@ impl super::Worker {
             id,
             actor,
             hash,
+            || following::plan_lock(store, hash),
         )
         .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
         {

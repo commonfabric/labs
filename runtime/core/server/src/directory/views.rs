@@ -1431,7 +1431,10 @@ impl Demand {
                 );
             }
             3 => {
-                for member in live.core.members(actor).ok()? {
+                // A row keeps its place when its role changes (READ-21).
+                let mut members = live.core.members(actor).ok()?;
+                members.sort_unstable_by_key(|member| member.subject);
+                for member in members {
                     let entry = live.core.store().members().entry(member.subject)?;
                     let key = content_hash(&entry.id);
                     add(
@@ -1654,6 +1657,11 @@ impl Demand {
                 }
             }
             _ => return None,
+        }
+        // The row before the page is gone, so nobody knows where the page
+        // begins. An empty page would say that the list ends here.
+        if seeking {
+            return None;
         }
         for row in &mut output.rows {
             if let Some(label) = existence.remove(row.id.as_bytes()) {
