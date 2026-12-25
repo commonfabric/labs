@@ -4,15 +4,38 @@ import { test } from "@commonfabric/pattern-language/test";
 
 import Subject from "./long-text-in-parts.tsx";
 
-/** 300,000 characters have 30 whole lines of 9,972 characters. */
+/** Each line has 9,972 characters. */
 export const long = test("reads a long text in several events", (t) => {
   const owner = t.owner("Ada");
   const subject = Subject({});
   return [
-    owner.sends(subject.fill, { size: 300_000 }),
-    owner.sees(subject.from, 300_000),
+    owner.sends(subject.fill, { lines: 30, words: 1_990 }),
+    owner.sees(subject.from, 299_160),
     owner.sees(subject.count, 30),
     owner.sees(subject.problem, ""),
+  ];
+});
+
+/** The link starts at 49,990, and the first part could have 50,000 characters. */
+export const whole = test("does not cut a link", (t) => {
+  const owner = t.owner("Ada");
+  const subject = Subject({});
+  return [
+    owner.sends(subject.fill, { lines: 1, words: 9_998 }),
+    owner.sees(subject.from, 50_012),
+    owner.sees(subject.count, 1),
+    owner.sees(subject.first, "https://example.org/a"),
+  ];
+});
+
+/** Nothing tells where a link in this text would end. */
+export const endless = test("says that a word is too long", (t) => {
+  const owner = t.owner("Ada");
+  const subject = Subject({});
+  return [
+    owner.sends(subject.solid, { size: 60_000 }),
+    owner.sees(subject.from, 0),
+    owner.sees(subject.problem, "handler"),
   ];
 });
 

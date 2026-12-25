@@ -39,12 +39,21 @@ const load = handler<{ text: string }, State>(({ text }, s) => {
 });
 
 /**
- * Loads a text of `size` characters with a link at the end of each line. The
- * fuel of an event is enough to make about 400,000.
+ * Loads a text of `lines` lines, each with `words` words and a link. The fuel of
+ * an event is enough to make about 400,000 characters.
  */
-const fill = handler<{ size: number }, State>(({ size }, s) => {
-  const line = `${"word ".repeat(1_990)}https://example.org/a\n`;
-  s.text = line.repeat(Math.ceil(size / line.length)).slice(0, size);
+const fill = handler<{ lines: number; words: number }, State>((
+  { lines, words },
+  s,
+) => {
+  s.text = `${"word\t".repeat(words)}https://example.org/a\n`.repeat(lines);
+  s.imports += 1;
+  s.from = 0;
+});
+
+/** Loads a text without a space. */
+const solid = handler<{ size: number }, State>(({ size }, s) => {
+  s.text = "a".repeat(size);
   s.imports += 1;
   s.from = 0;
 });
@@ -54,9 +63,10 @@ const readPart = handler<{ from: number }, State>(({ from }, s) => {
   if (from !== s.from) return;
   let part = s.text.slice(from, from + MOST);
   if (from + part.length < s.text.length) {
-    // A part must not cut a link, so end it with a line or a word.
-    const end = Math.max(part.lastIndexOf("\n"), part.lastIndexOf(" "));
-    if (end > LEAST) part = part.slice(0, end);
+    // A part must not cut a link, so end it after the last space or line end.
+    const words = part.slice(LEAST).match(/^[\s\S]*\s/);
+    if (words === null) throw new Error("A word is too long for one part");
+    part = part.slice(0, LEAST + words[0].length);
   }
   for (const link of part.matchAll(/https?:\/\/\S+/g)) {
     s.links.push({ url: link[0] });
@@ -77,7 +87,9 @@ export default pattern((s: PatternState<State>) => {
     next,
     [TITLE]: "Links",
     fill: fill(s),
+    solid: solid(s),
     count: s.links.length,
+    first: s.links.at(0)?.url ?? "",
     from: s.from,
     problem: reading.error ?? "",
     [UI]: (

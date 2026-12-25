@@ -1759,9 +1759,10 @@ const readPart = handler<{ from: number }, State>(({ from }, s) => {
   if (from !== s.from) return;
   let part = s.text.slice(from, from + MOST);
   if (from + part.length < s.text.length) {
-    // A part must not cut a link, so end it with a line or a word.
-    const end = Math.max(part.lastIndexOf("\n"), part.lastIndexOf(" "));
-    if (end > LEAST) part = part.slice(0, end);
+    // A part must not cut a link, so end it after the last space or line end.
+    const words = part.slice(LEAST).match(/^[\s\S]*\s/);
+    if (words === null) throw new Error("A word is too long for one part");
+    part = part.slice(0, LEAST + words[0].length);
   }
   for (const link of part.matchAll(/https?:\/\/\S+/g)) {
     s.links.push({ url: link[0] });
@@ -1804,6 +1805,9 @@ export default pattern((s: PatternState<State>) => {
   not tried again, so the page would say "Read 640000 of 900000 characters" for
   ever if it did not show the error. Choose the least size of a part so that
   the longest text needs fewer than 32. A text has at most 1,048,576 characters.
+- **A part ends after a space or a line end.** Otherwise it could cut a link,
+  and half of the link would be stored. Where the last 10,000 characters of a
+  part have neither, the handler throws, and `reading.error` is `handler`.
 - **Each event is stored on its own.** Readers see the parts arrive, and a
   failure in a later part does not take back an earlier one. A second text that
   arrives during the reading replaces the first, and the links that were found
