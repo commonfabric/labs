@@ -168,12 +168,13 @@ impl Places {
     }
 }
 
-/// The parts of one page by plan, by the wishes that the page leaves open, and by
-/// the instances that only the part reads. A lookup depends on nothing else that a
-/// page binds, so rows of a list share what their part looks up.
+/// The parts of one page by plan and by the wishes that the page leaves open. A
+/// lookup depends on nothing that a page binds, so all rows of a list share what
+/// their part looks up. An instance that only the parts read is projected once for
+/// all of them.
 #[derive(Default)]
 pub(crate) struct SharedParts {
-    parts: BTreeMap<(PlanHash, BTreeSet<InputId>, Handles), SharedPart>,
+    parts: BTreeMap<(PlanHash, BTreeSet<InputId>), SharedPart>,
     policies: BTreeMap<PlanHash, PartPolicies>,
     /// How many contexts the page keeps, including those of the parts of its
     /// parts.
@@ -506,32 +507,20 @@ fn mount(
             })
             .map(|(id, _)| id)
             .collect::<BTreeSet<_>>();
-            let instances = if matches!(site.target, SubPlanTarget::Reference { .. }) {
-                let Some(instances) = unread_instances(eval.world, &child, &values) else {
-                    return Some(());
-                };
-                instances
-            } else {
-                Handles::new()
-            };
-            let part = match parts.parts.entry((hash, open, instances)) {
+            let part = match parts.parts.entry((hash, open)) {
                 Entry::Occupied(part) => part.into_mut(),
                 Entry::Vacant(entry) => {
-                    let (_, open, instances) = entry.key();
-                    let found = if open.is_empty() && instances.is_empty() {
+                    let open = &entry.key().1;
+                    let found = if open.is_empty() {
                         Found::Nothing
                     } else {
                         let mut world = captured_world(eval.world, &Default::default());
                         own.enter(&mut world);
-                        match source.look_up(
-                            &child,
-                            open,
-                            instances,
-                            eval,
-                            &mut world,
-                            labels,
-                            &trail.aside(),
-                        ) {
+                        let instances = Handles::new();
+                        let trail = trail.aside();
+                        match source
+                            .look_up(&child, open, &instances, eval, &mut world, labels, &trail)
+                        {
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
@@ -563,9 +552,54 @@ fn mount(
                     }
                 }
             };
-            looks_up = !matches!(part.found, Found::Nothing);
+            let own_program = matches!(site.target, SubPlanTarget::Plan { .. });
+            let instances = match &part.found {
+                Found::Failed => Some(Handles::new()),
+                // A page reads all that a part of its own program can ask for.
+                Found::Nothing if own_program => Some(Handles::new()),
+                Found::Nothing => {
+                    unread_instances((eval.world, None), &child, &values, eval, labels)
+                }
+                Found::Context(context) => {
+                    let page = own_program.then_some(eval.world);
+                    unread_instances((context, page), &child, &values, eval, labels)
+                }
+            };
+            let Some(instances) = instances else {
+                return Some(());
+            };
+            let mut once = None;
+            if !instances.is_empty() {
+                let kept = matches!(part.found, Found::Context(_));
+                let mut world = match &part.found {
+                    Found::Context(context) => World::clone(context),
+                    Found::Nothing | Found::Failed => {
+                        let mut world = captured_world(eval.world, &Default::default());
+                        own.enter(&mut world);
+                        world
+                    }
+                };
+                let (open, trail) = (BTreeSet::new(), trail.aside());
+                let read =
+                    source.look_up(&child, &open, &instances, eval, &mut world, labels, &trail);
+                if read.is_none() {
+                    return Some(());
+                }
+                let found = Found::Context(world.into());
+                let contexts = &part.parts.contexts;
+                if kept {
+                    part.found = found;
+                } else if contexts.get() < SharedParts::MAX_CONTEXTS {
+                    contexts.set(contexts.get() + 1);
+                    part.found = found;
+                } else {
+                    once = Some(found);
+                }
+            }
+            let found = once.as_ref().unwrap_or(&part.found);
+            looks_up = !matches!(found, Found::Nothing);
             let captured = (values, relations);
-            let world = application(eval, (&part.found, own), &child, row.id, captured, labels);
+            let world = application(eval, (found, own), &child, row.id, captured, labels);
             let Some(world) = world else {
                 if matches!(site.target, SubPlanTarget::Reference { .. }) {
                     return Some(());
@@ -573,7 +607,7 @@ fn mount(
                 return None;
             };
             // A lookup that fails empties only its own part (LANG-92).
-            if matches!(part.found, Found::Failed) {
+            if matches!(found, Found::Failed) {
                 return Some(());
             }
             nested = &mut part.parts;
@@ -871,29 +905,38 @@ fn captured(
     Some((values, relations))
 }
 
-/// The instances that a part gets and of which its page has not read all that the
+/// The instances that a part gets and of which `context` does not have all that the
 /// part can ask for. A page does not know the contract that a part of another
-/// program has for them.
+/// program has for them. If `page` is given, only what it has is asked for: a
+/// context that rows share can be older than what the page of this row got.
+/// Nothing may tell where a reference leads that this person may not read, so such
+/// a reference is not followed.
 fn unread_instances(
-    page: &World,
+    (context, page): (&World, Option<&World>),
     part: &VerifiedPlan,
     values: &BTreeMap<InputId, Datum>,
+    eval: &Evaluator,
+    labels: &mut LabelDictionary,
 ) -> Option<Handles> {
-    let read = |id, interface| {
+    let read = |world: &World, id, interface| {
         let has = |member| {
             let slot = (id, interface, member);
-            page.member_unavailable.contains_key(&slot) || page.withheld.source(&slot).is_some()
+            world.member_unavailable.contains_key(&slot) || world.withheld.source(&slot).is_some()
         };
         part.interface.requires.get(&interface).is_none_or(|asked| {
             let nothing = asked.outputs.is_empty() && !asked.has_member_queries();
             nothing || has(None) && asked.outputs.keys().all(|&field| has(Some(field)))
         })
     };
+    let clearance = eval.session.clearance();
     let mut instances = Handles::new();
     for (id, value) in values {
+        if !commonfabric_core_exec::cfc::readable(value, clearance, labels).ok()? {
+            continue;
+        }
         let ty = part.inputs.get(id)?.ty;
         commonfabric_core_exec::instances::visit_handles(part, ty, value, &mut |id, interface| {
-            if !read(id, interface) {
+            if !read(context, id, interface) && page.is_none_or(|page| read(page, id, interface)) {
                 instances.entry(id).or_default().insert(interface);
             }
         })
