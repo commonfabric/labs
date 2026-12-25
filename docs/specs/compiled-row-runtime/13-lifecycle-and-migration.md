@@ -311,12 +311,10 @@ source with the plan.
   installs no release over a plan that does not decode or pass, and keeps no
   refusal of that release.
 
-  An undo, a merge or an event on a branch that would write rows of a lineage
-  is refused as `unavailable` when the plan it runs does not decode. A lineage
-  that only plans of other lineages use can have retained plans and none that
-  is installed. For its rows, an undo and an event on a branch are refused
-  when any retained plan of it does not decode. While rows with this limit
-  exist, a recovery of the space is refused as well. An undo is also refused
+  An undo or an event on a branch is refused as `unavailable` when it would
+  write a row whose declarations are those of a plan that does not decode
+  (LIFE-100). While such a row exists, a recovery of the space is refused as
+  well. An undo is also refused
   when the rows are in a text index (SEARCH-16) whose texts come from
   functions of a plan that the core refuses. A branch is unavailable as a
   whole when a version that was saved on it does not decode.
@@ -401,6 +399,8 @@ that space's queue.
   plan. An upgrade is one event and moves them together. No instance names
   a plan of its own, and none is upgraded or held back alone, so a space
   holds one layout of the pattern's relations and one set of its handlers.
+  This is not built for an instance that another instance creates. It keeps
+  the plan that it was created with when its lineage is saved.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -435,8 +435,19 @@ anything in this section.
   has changed since is left, and the undo's outcome says so.
 - **LIFE-19.** A value restored by an undo or a recovery is a fresh write,
   under the join of its old label and the location's current declared
-  label. Integrity that was bound to the earlier value or to its provenance
-  is not restored.
+  label. A clause of the declared label that names the current person adds
+  nobody: the value keeps the people whom its old label names, and does not
+  get the one who undoes. Integrity that was bound to the earlier value or to
+  its provenance is not restored.
+- **LIFE-100.** An undo, a recovery, a merge and a branch apply to a row the
+  declarations of the plan that its instance runs, and those of a removed
+  instance's last plan. A row without an instance has those of the lineage's
+  installed plan. So the versions of one pattern that a space keeps for
+  different instances do not affect each other or another pattern. An instance
+  that keeps its plan when its lineage is saved runs that plan on a branch too.
+  Where the instance's own plan does not decode, the installed plan's
+  declarations apply. A column that only another version has keeps the
+  declarations of that version.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
@@ -983,7 +994,9 @@ an outcome, a retry key, and a place in the batch log
   main line, and a grant revoked on the main line is revoked on the branch.
   A merge replays and reports a refused event. A recovery leaves revocations
   in place, leaves out expired rows, and is refused whole when a row fails
-  a raised floor.
+  a raised floor. An undo and a branch work for the instances that a page
+  creates, also when an update of the page gave the later ones another version,
+  and for values whose declared label names the current person.
 - **T-LIFE-9. Parity.** For each workload pattern, a pattern test covers
   each behavior kept from the original, by a send and by an activation of
   the rendered control, with no browser. The cases include a person who has
