@@ -1089,6 +1089,7 @@ impl Live {
                         // kept for a later interval.
                         if let Some(at) = over_rate {
                             self.application.reserved()?.release(&entry);
+                            *used -= 1;
                             if let Some(scan) = local.as_mut() {
                                 scan.deferred.insert(target.encode());
                             }

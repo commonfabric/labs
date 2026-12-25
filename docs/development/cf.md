@@ -136,8 +136,10 @@ A pattern sends to a `post` service with the path `/`, as in
 the address. The service gets the `body` and the headers of the call.
 
 Everybody who can open a page can cause its requests, and a service can cost
-money. A request counts for the person whose page or event caused it. Each
-person has two limits for a second: `max_requests` for all their requests to the
+money. A request counts for the person whose page or event caused it. A rule
+such as `once` reads and asks with the access of the creator, but its requests
+count for the person whose event started it, or for the creator if nobody's did.
+Each person has two limits for a second: `max_requests` for all their requests to the
 service, and 64 for each call of a pattern, or the number in the option
 `maxRequests` of the call. Visitors who are not in the member list of a space
 share one limit there. This limits the number of requests and not their price.
