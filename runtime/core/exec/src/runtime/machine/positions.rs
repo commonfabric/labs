@@ -227,7 +227,9 @@ fn key(value: &Datum) -> Option<ScalarKey> {
 }
 
 impl List {
-    fn new(labels: &mut LabelDictionary, items: &[Datum]) -> Step<Self> {
+    /// Reads the elements up to the first one that is not a row, and charges for
+    /// each of them.
+    fn read(machine: &mut Machine<'_, '_, '_>, items: &[Datum]) -> Step<Self> {
         let mut list = Self {
             first: PlanTable::new(),
             last: PlanTable::new(),
@@ -238,8 +240,15 @@ impl List {
         let mut joined = None;
         let mut previous = None;
         for (at, item) in items.iter().enumerate() {
+            if let Err(error) = machine.charge(1) {
+                // The list is read this far because these elements are rows.
+                if let Some(joined) = &joined {
+                    machine.observe(joined)?;
+                }
+                return Err(error);
+            }
             if previous != Some(&item.label) {
-                Machine::accumulate(labels, &mut joined, &item.label)?;
+                Machine::accumulate(machine.labels, &mut joined, &item.label)?;
                 previous = Some(&item.label);
                 if let Some(joined) = &joined
                     && list.labels.last().is_none_or(|(_, label)| label != joined)
@@ -308,8 +317,7 @@ impl Machine<'_, '_, '_> {
         let list = match list {
             Some(list) => list,
             None => {
-                self.charge(items.len() as u64)?;
-                let list = Rc::new(List::new(self.labels, items)?);
+                let list = Rc::new(List::read(self, items)?);
                 if known.lists.len() == MAX_LISTS {
                     known.lists.remove(0);
                 }
@@ -318,7 +326,9 @@ impl Machine<'_, '_, '_> {
             }
         };
         if !list.rows {
-            // The loop runs because of the element that is not a row.
+            // The loop runs, and costs what it costs, because of the element that
+            // is not a row. A refusal for the fuel therefore has the label of the
+            // elements up to there, also if the loop ends before them.
             if let Some((_, label)) = list.labels.last() {
                 self.observe(label)?;
             }

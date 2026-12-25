@@ -574,13 +574,16 @@ boundary.
   The functions of one query evaluation share the positions of the rows in a
   list that they search, such as with `indexOf`, `includes` or `findIndex`. The
   evaluation is charged once for each element of the list, and then for each
-  search a number of units that grows with the logarithm of its length. The
+  search a number of units that grows with the logarithm of its length. If the
+  list has an element that is not a row, the evaluation is charged for the
+  elements up to the first such one, and then for every search in full. The
   reference interpreter compares every element in every search.
 
 ### Fuel
 
 Fuel is the count of work a function run is charged. It is a function of the
-run's inputs and of nothing else.
+run's inputs and of nothing else, except in a query, where a run is not charged
+for work that an earlier run of the same evaluation has done for it (CORE-68).
 
 - **CORE-69.** Each operation of the representation has a fixed charge in
   the cost table. An operation whose work depends on the size of a value

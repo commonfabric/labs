@@ -11,6 +11,7 @@ const HEAD: &str = r#"
     interface Part { id: number; amount: number }
     interface Mark { id: number; part: number }
     interface Item { n: number; group: number }
+    interface Group { n: number; group: number }
     function need(parts: readonly Part[], id: number): number {
         const found = parts.find(p => p.id === id);
         if (!found) throw new Error("missing");
@@ -51,7 +52,7 @@ const HEAD: &str = r#"
         return items.indexOf(item) + 1;
     }
     type State = {
-        items: Item[]; marks: Mark[]; parts: Part[]; groups: Item[]; open: boolean;
+        items: Item[]; marks: Mark[]; parts: Part[]; groups: Group[]; open: boolean;
         config: { sizes: number[] };
     };
 "#;
