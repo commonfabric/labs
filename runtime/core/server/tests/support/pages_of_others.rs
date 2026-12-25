@@ -30,7 +30,7 @@ const keep = handler<void,State>((_,s)=>{s.own.push({text:"kept"});});
 const both = handler<void,State>((_,s)=>{s.mine += 1; s.votes.push({text:"no"});});
 export const Page = pattern((s:PatternState<State>)=>({
     vote:vote(s), count:count(s), keep:keep(s), both:both(s), shown:`mine ${s.mine}`,
-    [UI]:<main><u>{isUnavailable(s.topic.title)?"no topic":s.topic.title}</u><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
+    [UI]:<main><p>{isUnavailable(s.topic.title)?"no topic":s.topic.title}</p><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
         <i>{`own ${s.own.length}`}</i></main>
 }));
 "#;
