@@ -11,6 +11,7 @@ use crate::{
 use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
+use crate::exec_core::composition::Unfit;
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
 };
@@ -990,17 +991,15 @@ impl Live {
                 return Some(Ok(source.expiry));
             }
             if elsewhere {
-                return self
-                    .project_remote(
-                        &directory,
-                        peer,
-                        host,
-                        reader,
-                        (handle, interface, known),
-                        address,
-                        labels,
-                    )
-                    .map(Ok);
+                return self.project_remote(
+                    &directory,
+                    peer,
+                    host,
+                    reader,
+                    (handle, interface, known),
+                    address,
+                    labels,
+                );
             }
             let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
@@ -1124,12 +1123,12 @@ impl Live {
         (handle, interface, known): (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
-    ) -> Option<ProviderExpiry> {
+    ) -> Option<HostResult<ProviderExpiry>> {
         let worker = &self.application;
         if !worker.remote.borrow().display {
             worker.remote.borrow_mut().touched.insert(address.space);
             host.world.withheld.instance(handle, address.space);
-            return Some(ProviderExpiry(None));
+            return Some(Ok(ProviderExpiry(None)));
         }
         let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
         let lookup = worker
@@ -1162,7 +1161,7 @@ impl Live {
         }
         worker.rise(image.hops);
         worker.record_image(address.space, &image)?;
-        image.project(
+        let projected = image.project(
             peer,
             reader,
             &mut host.world,
@@ -1170,7 +1169,7 @@ impl Live {
             (handle, interface, known),
             labels,
         )?;
-        Some(ProviderExpiry(None))
+        Some(projected.map(|()| ProviderExpiry(None)))
     }
 
     // A wrapper keeps its handle while each field is evaluated by the
@@ -1338,7 +1337,7 @@ impl Live {
         let provider = Program::load(self, &target)?;
         let pd = provider.declaration();
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return None;
+            return Some(Err(Unfit::new(reader, &pd.plan).into()));
         }
         let mut execution = self.execution();
         execution.capture = Some(Capture::Provider);
@@ -1459,7 +1458,7 @@ impl Live {
         let provider = Program::load(live, &target)?;
         let pd = provider.declaration();
         if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return None;
+            return Some(Err(Unfit::new(reader, &pd.plan).into()));
         }
         let trail = if external.is_some() {
             trail.leave(*id.as_bytes())?
@@ -1919,7 +1918,7 @@ pub(crate) fn unavailable_instance(
     reason: UnavailableReason,
 ) {
     let missing = match reason {
-        UnavailableReason::Syncing => Value::Reason(reason),
+        UnavailableReason::Syncing | UnavailableReason::Error => Value::Reason(reason),
         _ => Value::Bool(true),
     };
     let missing = commonfabric_core_exec::Datum::new(missing, audience);
@@ -1934,9 +1933,14 @@ pub(crate) fn unavailable_instance(
     ) {
         let slot = (id, interface, export);
         world.member_values.remove(&slot);
+        world.plain_members.remove(&slot);
         world.member_unavailable.insert(slot, missing.clone());
     }
 }
+
+/// A reference to an instance: the row and field that hold it, and what the reader
+/// asks of the instance.
+type Edge = (commonfabric_core_exec::RowKey, FieldId, InterfaceId);
 
 /// An instance that refers to others, and how it is read.
 struct Referrer<'a> {
@@ -1963,22 +1967,28 @@ struct Composed {
 
 impl Live {
     /// A provider that fails is unavailable to its reader (VIEW-80). The next
-    /// read tries it again, because the failure can belong to the host.
+    /// read tries it again, because the failure can belong to the host. One
+    /// that does not fit its reader stays unavailable until either changes.
     fn available<T>(
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         projected: Option<HostResult<T>>,
-    ) -> Option<T> {
-        match projected? {
-            Ok(value) => Some(value),
-            Err(error) => {
+    ) -> Result<T, UnavailableReason> {
+        match projected {
+            Some(Ok(value)) => return Ok(value),
+            Some(Err(error)) => {
+                if let Some(unfit) = error.downcast_ref() {
+                    crate::exec_core::diagnostics::unfit(unfit);
+                    return Err(UnavailableReason::Error);
+                }
                 crate::exec_core::diagnostics::provider(&*error);
                 if let Some(address) = external {
                     self.application.cuts.borrow_mut().insert(address.space);
                 }
-                None
             }
+            None => {}
         }
+        Err(self.absence(external))
     }
 
     /// Projects the instances that wishes of `reader` return into its world.
@@ -2022,11 +2032,18 @@ impl Live {
                     (&mut *labels, &mut *dependencies),
                     trail,
                 );
-                if let Some(expiry) = self.available(external, projected) {
-                    expires.include(expiry);
-                } else {
-                    let reason = self.absence(external);
-                    unavailable_instance(&mut host.world, reader, id, interface, audience, reason);
+                match self.available(external, projected) {
+                    Ok(expiry) => expires.include(expiry),
+                    Err(reason) => {
+                        unavailable_instance(
+                            &mut host.world,
+                            reader,
+                            id,
+                            interface,
+                            audience,
+                            reason,
+                        );
+                    }
                 }
             }
         }
@@ -2193,18 +2210,12 @@ impl Live {
                         (&mut current.labels, &mut current.dependencies),
                         trail,
                     );
-                    if let Some(expiry) = self.available(external, projected) {
-                        current.provider_expiry.include(expiry);
-                    } else {
-                        let reason = self.absence(external);
-                        unavailable_instance(
-                            &mut members.host.world,
-                            &d.plan,
-                            id,
-                            interface,
-                            audience,
-                            reason,
-                        );
+                    match self.available(external, projected) {
+                        Ok(expiry) => current.provider_expiry.include(expiry),
+                        Err(reason) => {
+                            let world = &mut members.host.world;
+                            unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                        }
                     }
                     current.home_inputs.extend(
                         program
@@ -2270,8 +2281,8 @@ impl Live {
             }) {
                 continue;
             }
-            let withdraw = |current: &mut Projection, world: &mut World| {
-                for (_, _, interface) in &edges {
+            let withdraw = |edges: &[Edge], current: &mut Projection, world: &mut World| {
+                for (_, _, interface) in edges {
                     let known = existence.clone();
                     let reason = UnavailableReason::Error;
                     unavailable_instance(world, &d.plan, id, *interface, known, reason);
@@ -2285,15 +2296,29 @@ impl Live {
                 Ok(provider) => provider,
                 Err(reason) => {
                     self.application.unreadable(id, target.hash, reason);
-                    withdraw(current, &mut members.host.world)?;
+                    withdraw(&edges, current, &mut members.host.world)?;
                     continue;
                 }
             };
+            let delegated = target.plan.interface.delegate.is_some();
+            let (edges, unfit): (Vec<_>, Vec<_>) = {
+                let pd = provider.declaration();
+                let fits = |edge: &Edge| delegated || d.plan.accepts_slot(edge.2, &pd.plan);
+                edges.into_iter().partition(fits)
+            };
+            if !unfit.is_empty() {
+                let given = provider.declaration();
+                crate::exec_core::diagnostics::unfit(&Unfit::new(&d.plan, &given.plan));
+                withdraw(&unfit, current, &mut members.host.world)?;
+            }
+            if edges.is_empty() {
+                continue;
+            }
             let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
                 execution.composed(peer, &target, true, &mut current.labels, &trail)
             });
             let Some(nested) = nested else {
-                withdraw(current, &mut members.host.world)?;
+                withdraw(&edges, current, &mut members.host.world)?;
                 continue;
             };
             let read = (&target, id, &existence);
@@ -2311,7 +2336,7 @@ impl Live {
                 members
                     .exports
                     .retain(|(instance, _, _), _| *instance != id);
-                withdraw(current, &mut members.host.world)?;
+                withdraw(&edges, current, &mut members.host.world)?;
             }
         }
         let Composed {
@@ -2361,7 +2386,7 @@ impl Live {
         &self,
         reader: &Referrer<'_>,
         (target, id, existence): (&InstancePlan, Id, &commonfabric_core_kernel::TimedLabel),
-        edges: &[(commonfabric_core_exec::RowKey, FieldId, InterfaceId)],
+        edges: &[Edge],
         provider: Program,
         mut nested: Projection,
         current: &mut Projection,
@@ -2532,7 +2557,7 @@ impl Live {
                             }
                         }
                     }
-                    owner_frame.project_reference(
+                    let projected = owner_frame.project_reference(
                         &d.plan,
                         crate::exec_core::composition::ReferenceSite {
                             selected: Some(fields),
@@ -2549,7 +2574,22 @@ impl Live {
                         None,
                         &mut host.world,
                         &host.session,
-                    )?;
+                    );
+                    if let Err(error) = projected {
+                        let Some(unfit) = error.downcast_ref() else {
+                            return Err(error);
+                        };
+                        crate::exec_core::diagnostics::unfit(unfit);
+                        exports.retain(|(handle, contract, _), _| {
+                            (*handle, *contract) != (id, interface)
+                        });
+                        let reason = UnavailableReason::Error;
+                        let world = &mut host.world;
+                        unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                        let labels = &mut current.labels;
+                        program.external_arguments(id, interface, labels, world)?;
+                        continue 'edges;
+                    }
                     providers.insert(Id::from_bytes(owner), selected);
                 }
                 if let Some((input, mark)) = &input {
