@@ -1,62 +1,68 @@
 # Show a change before the server answers
 
 On most pages a tick, a new row or a removed row shows only when the server has
-answered. This plan shows it at once, in steps that are useful one by one. The
-counts come from the sources of all 111 entries in `patterns/`, and the last
-section says how they were made.
+answered. This plan shows it at once. The counts come from the sources of all
+111 entries in `patterns/`, and the last section says how they were made.
 
 - [ ] Step 0: a sign on a control that waits
       ([#11262](https://github.com/commonfabric/labs/pull/11262))
-- [ ] Steps 1 and 2 together, after an exact count and a measurement of the
-      drawing
-- [ ] Step 5, first part: decide for each view
-- [ ] Step 3: time in a new row
-- [ ] Step 4: handlers that read a whole list
-- [ ] Step 5, second part: support rows, with a design of its own
+- [ ] Exact count from the compiled plans, and a trial that measures the drawing
+- [ ] Step 1: send the rows of a short list instead of its finished view
+- [ ] Step 2: draw choices, ticks, new rows and removed rows at once
+- [ ] Step 3: decide for each view, not for the page
+- [ ] Step 4: time in a new row
+- [ ] Step 5: handlers that read a whole list
+- [ ] Step 6: long lists, with a design of its own
 
 ## What a person sees
 
 | Step | Today | After the step |
 | --- | --- | --- |
 | 0. A sign | A press on most controls changes nothing until the answer | After 150 ms the pressed control pulses until the answer, in every pattern |
-| 1. Choices in this tab | "Edit" on a row of a check list waits | The editor opens at once |
-| 2. Ticks, new and removed rows on simple pages | A tick changes the box, and the page still says "1 left, 0 done" | The row, the count and the list change at once |
-| 3. New rows with a time | The row appears with the answer | The row appears at once. Its time can change by some seconds with the answer |
-| 4. Handlers that read a whole list | "Clear completed" waits | It shows at once where the page holds the whole list |
-| 5. Home, Topics, FabriChat, lunch poll | Almost everything waits | Steps 1 to 4 work there too, for rows that are shown |
+| 1. Rows of a short list | The server computes every list | Nothing new. The page of a short list needs fewer bytes |
+| 2. Choices, ticks, new and removed rows | A tick changes the box, and the page still says "1 left, 0 done". "Edit" on a row waits | The row, the count, the list and the editor change at once |
+| 3. Each view for itself | One private field makes the whole page wait | Only the views that use the field wait |
+| 4. New rows with a time | The row appears with the answer | The row appears at once. Its time can change by some seconds with the answer |
+| 5. Handlers that read a whole list | "Clear completed" waits | It shows at once if the page holds the whole list |
+| 6. Long lists: Topics, chats | Almost everything waits | Steps 2 to 5 work for the rows that are shown |
 
-A slow connection makes every step more visible. With the server nearby, steps 1
-to 5 save one round trip and the server's own time.
+Steps 1 and 2 belong together: only both show a person something. A slow
+connection makes every step more visible. With the server nearby, they save one
+round trip and the server's own time.
 
 ## Why the page waits
 
-There are four causes.
+There are four causes. A check list has the first three, so no single repair
+helps it.
 
 1. **The compiler** marks a handler as predicted only if it sets single fields
    of the pattern's own state (`event_prediction` in
    `runtime/core/compiler/src/lower/view.rs`). It must not read who acts, and
    must not read or write a row.
-2. **Finished views.** For some pages the server sends computed output and no
-   rows (`projected_only` in `runtime/core/server/src/exec_core/demand.rs`). One
-   private field per person, one computed link, title or image, or one trusted
-   control anywhere in the pattern is enough for the whole page.
+2. **The page has no rows of its lists.** It gets its own fields, the rows that
+   those fields refer to, and finished views (`Demand::new` in
+   `runtime/core/server/src/exec_core/demand.rs`). A handler that changes a row
+   has nothing to run on. In a check list with two items, the first message holds
+   one stored row, the page's own fields. Both items are only in finished views.
+   On some pages even the page's own fields come as finished views
+   (`projected_only`): one private field per person, one computed link, title or
+   image, or one trusted control anywhere in the pattern is enough.
 3. **The page draws single values only.** Where a prediction runs,
    `Scene::predict` copies the predicted holes and regions of one template into
-   the confirmed page. It never changes a list. So a handler that creates a row
-   would show nothing, even if causes 1 and 2 did not exist.
+   the confirmed page. It never changes a list.
 4. **Pages with embedded patterns** draw no prediction of a stored value at all.
    `compose` in `runtime/core/exec/src/client/mod.rs` leaves that branch before
    the pending events run.
 
-`prediction_windows` helps only with finished views of a list that has an index
-and a fixed length. It sends a stored row only if every field of it is already
+There is one exception to cause 2: `prediction_rows` sends a stored row of a
+list that has an index and a fixed length, if every field of the row is already
 on the page.
 
 ## How many controls each step covers
 
 239 of 364 controls wait for the server today.
 
-| What the handler needs | Controls | Page holds rows | Embedded patterns | Finished view |
+| What the handler needs | Controls | Ordinary page | Embedded patterns | Whole page finished |
 | --- | ---: | ---: | ---: | ---: |
 | Only fields of the page (all in Home, which checks who acts) | 17 | 0 | 0 | 17 |
 | The row of the click, a new row, a removed row | 65 | 23 | 14 | 28 |
@@ -68,9 +74,11 @@ on the page.
 The last three columns are an estimate from the sources. The server decides per
 page at run time.
 
-- Steps 1 and 2 cover up to 37 controls, and with step 3 up to 41.
-- Step 4 adds up to 48.
-- Step 5 is needed for 95 more, among them almost all in Home and FabriChat.
+- Steps 1 and 2 cover at most 37 controls, and those only while their list is
+  short. How many are in long lists is not counted yet.
+- Step 3 is needed for the 97 controls in the last column that do not always need
+  the server.
+- Step 4 adds at most 4 on the first two kinds of page, and step 5 at most 48.
 - 49 keep the sign of step 0 only.
 
 ## The steps
@@ -84,47 +92,67 @@ specification](../specs/compiled-row-runtime/09-client-and-rendering.md) once
 #11262 is merged. It costs 730 compressed bytes of TypeScript and nothing in the
 browser module.
 
-### 1. Choices in this tab
+### 1. Send the rows of a short list
 
-`if (s.items.includes(item)) s.selection = item` changes only this tab. It
-waits, because the handler also reads the shared list. The browser already runs
-it, to have the value when the answer comes, and shows nothing.
+Today the server computes the views of a list and sends the result. Module 30
+specifies the other way as an _input hold_ ([REPLICA-8 to
+REPLICA-10](../specs/compiled-row-runtime/30-client-replica.md#holds)): the
+server sends the rows that a view reads, and the browser computes the view. This
+step takes that part of module 30, without the copy on the device.
 
-- The compiler lets such a handler be predicted if its reads of shared rows are
-  only "is this shown row still in the list" and "who acts".
-- The page draws the result as in step 2, because the choice can change a list.
+The browser already evaluates each view whose rows have all arrived. Today only
+the page's own fields arrive. So the server decides for a stored list whether
+its rows go to the page, and then leaves out the finished views that read only
+such rows. It sends rows if all of this holds:
 
-In Topics the choice itself is stored at once, and typed letters show at once.
-The page to the right waits, because the whole page is a finished view: the
-browser may replace an exact copy of a field there, not a value computed from
-it. One private field per person (`shown`) causes that. So Topics needs step 5.
-Its comments are not on the page before the topic is open, so they come with the
-answer in any case.
+- The person and the display may read every row and every field that the view
+  reads. `Admission::admits` decides this, as for all rows sent for prediction
+  (CLIENT-49).
+- The list is short. The bound follows from the measurement of the drawing, and
+  not from the number of bytes alone.
+- The view reads no other space, wish or search.
 
-### 2. Ticks, new rows and removed rows
+If a later change breaks one of these conditions, the server sends finished views
+from then on. Whether that tells a person that a row is withheld is an open
+ruling of REPLICA-10, and this step waits for it.
+
+### 2. Choices, ticks, new rows and removed rows
+
+**Which handlers.** The compiler lets a handler be predicted if it reads and
+writes the row of the click, adds a row, or removes a shown row. "Is this row
+still in the list" and "who acts" are allowed, because the page knows both. That
+includes `if (s.items.includes(item)) s.selection = item`, which changes only
+this tab.
 
 **Draw from the visible state.** Presence already does what is missing: the page
 is composed from a copy of its rows with the pending entries applied
-(`presence::preview`). The same copy takes all pending events, and the whole
-page is composed from it, embedded patterns included. Then trusted places are
-put back from the confirmed page. `Scene::predict` and its list of holes go
-away. Filters, order, counts and rows then follow from the ordinary evaluation.
+(`presence::preview`). The same copy takes all pending events, and the whole page
+is composed from it, embedded patterns included. Then trusted places are put back
+from the confirmed page. `Scene::predict` and its list of holes go away. Filters,
+order, counts and rows then follow from the ordinary evaluation.
 
 Drawing twice for each press costs time. Before `Scene::predict` is removed, the
 smallest form of the new drawing is measured with 50 and with 1,000 rows. If a
-press takes longer than 16 ms at 1,000 rows, this design changes.
-
-**A field that is being edited.** A predicted write to a plain `input` or
-`textarea` must not replace text that a person is typing. The browser protects
-only `cf-input` and `cf-textarea` today, so that protection comes first.
-
-**Which handlers.** Those that read and write the row of the click, add a row or
-remove a shown row. Reading who acts is allowed, because the page knows it.
+press takes longer than 16 ms at 1,000 rows, this design changes or the bound of
+step 1 is lower.
 
 **A view that the server evaluates**, such as a search, keeps its confirmed rows
 until the answer (CLIENT-49).
 
-### 3. Time in a new row
+A smaller step without rows is possible: the browser removes a row from the
+finished list, or keeps the ticked box. It is not planned. The box would be
+ticked beside "1 left, 0 done", and it needs a second way of drawing that this
+step removes again.
+
+### 3. Decide for each view, not for the page
+
+A private field or a computed link then makes only the views that use it finished
+views. The other views of the page follow steps 1 and 2. It needs no new data
+format, because a page can already mix both kinds. It does not depend on steps 4
+and 5, and Home, Topics, FabriChat and the lunch poll are used every day, so it
+comes before them. Their long lists still need step 6.
+
+### 4. Time in a new row
 
 The server gives an event its time from its own clock (SERVER-16). The page uses
 its own clock for the prediction. The confirmed row replaces it. Two rules are
@@ -137,31 +165,24 @@ needed:
 The verifier refuses such a plan today (`Predict` with `Time`), and CLIENT-50
 says nothing about time. Both change in this step.
 
-### 4. Handlers that read a whole list
+### 5. Handlers that read a whole list
 
-The page must know whether it holds a list completely. It does where the browser
-evaluates the list itself. The server states it for each relation, and a handler
-that scans a list which is not complete stops with "a row is missing" and waits
-for the answer, as today. Without this, "Clear completed" could show a wrong
-count.
+The page must know whether it holds a list completely. After step 1 it does for a
+short list. The server states it for each relation, and a handler that scans a
+list which is not complete stops with "a row is missing" and waits for the
+answer, as today. Without this, "Clear completed" could show a wrong count.
 
-### 5. Pages with finished views
+### 6. Long lists
 
-Two parts, in this order:
+Topics shows 50 rows of a list that can have thousands. For a shown row the
+server adds the fields that the handlers of its controls and the computation of
+the row read (support rows, CLIENT-49). The browser computes the row again and
+changes the finished list: replaces it, removes it or adds a new one. Where the
+order or the filter needs more, the list waits for the answer.
 
-1. **Decide for each view, not for the page.** A private field or a link then
-   makes only the views that use it finished views. The others stay with the
-   browser. This removes the cause for many pages and needs no new data format.
-2. **Support rows for what is left** (CLIENT-49). For a shown row the server
-   adds the fields that the handlers of its controls and the computation of the
-   row read, if they are not on the page yet. The browser computes the row again
-   and changes the finished list: replaces it, removes it or adds a new one.
-   Where the order or the filter needs more, the list waits for the answer.
-
-The first part comes before steps 3 and 4 if it does not depend on them, because
-Home, Topics, FabriChat and the lunch poll are used every day. The second part
-is the largest piece of work here. It needs its own design with measurements
-before code.
+This is the largest piece of work here. It needs its own design with measurements
+before code. The comments of a topic are not on the page before the topic is
+open, so they come with the answer in any case.
 
 ## When the server decides otherwise
 
@@ -179,24 +200,36 @@ answer.
 
 ## What may reach the page
 
-Steps 0 to 4 send no row that is not sent today. In step 5 each added field
-needs the clearance of the person and of the display, like a shown field. If one
-is withheld, the server sends none of the added fields of that row, and the page
-waits as it does for any other missing row. The page learns nothing from the
-difference, because it already learns that from the wait.
-
-That last sentence is an assumption. It needs a review for step 5: a control
-that waits on one row and not on another can tell that a hidden field exists.
+Steps 0, 2, 4 and 5 send no row that an earlier step does not send. Steps 1 and 6
+send rows and fields that the page does not show. Each needs the clearance of the
+person and of the display, for the row and for all of its fields, also for a
+field that the row lacks. A row that fails is left out without a message
+(CLIENT-49), and a control that needs it waits as today.
 
 ## Bytes
 
-| Step | Browser module | Each page |
-| --- | --- | --- |
-| 0 | 0, and 730 bytes of TypeScript | 0 |
-| 1 and 2 | One way to draw replaces another. Expected below 2 KB | 0 |
-| 3 | Close to 0 | 0 |
-| 4 | Below 1 KB | A few bytes for each list |
-| 5 | Unknown | At most the unseen fields of the shown rows |
+First message of a page today, measured with the server of 89ba795313. The bytes
+are those of the finished views and the page's own fields.
+
+| Page | Finished views | With gzip | Rows instead |
+| --- | ---: | ---: | ---: |
+| Check list, 50 items | 45,555 | 4,363 | About 6,700 |
+| Check list, 1,000 items | The page does not open | | About 137,000 |
+| Topics, 50 topics | 13,616 | 2,998 | Step 6 |
+| Topics, 1,000 topics, 50 shown | 13,736 | 2,997 | Step 6 |
+
+The last column is calculated from the encoding of a row with title, done and
+quantity, and not compressed. The check list opens with 200 items and is refused
+with 300, because the server's evaluation reaches a bound. That needs a repair of
+its own.
+
+| Step | Browser module |
+| --- | --- |
+| 0 | 0, and about 700 bytes of TypeScript |
+| 1 and 2 | One way to draw replaces another. Expected below 2 KB |
+| 3 and 4 | Close to 0 |
+| 5 | Below 1 KB |
+| 6 | Unknown |
 
 The limit of the module is 655,360 bytes, of which about 626,000 are used. The
 figures for steps 1 to 5 are estimates.
@@ -208,9 +241,10 @@ figures for steps 1 to 5 are estimates.
    read, and refusals are rare. For example, a new item "Milk" appears in normal
    text. If the server refuses it, it goes away and the reason appears.
 2. May the time of a new row change by some seconds with the answer? The
-   recommendation is yes. Otherwise such a row waits. Only step 3 needs this.
-3. Does the second part of step 5 tell a person that a hidden field exists? A
-   review decides this before that part is designed.
+   recommendation is yes. Otherwise such a row waits. Only step 4 needs this.
+3. Does the change from rows to finished views tell a person that a row is
+   withheld? This is the open ruling of REPLICA-10. A review decides it before
+   step 1 is built.
 
 ## How the counts were made
 
@@ -218,4 +252,5 @@ The compiler's CLIENT-50 notices for all 111 entries, 239 in total, of 364 event
 bindings. A script then read the handler of each control and the functions it
 calls with the TypeScript parser. It recognizes names, not types, so single
 controls can be in the wrong row. An exact count needs a small Rust example that
-reads the compiled plans. It is the first thing to build for steps 1 and 2.
+reads the compiled plans. It is built before step 1, and also counts how many of
+the lists are short.
