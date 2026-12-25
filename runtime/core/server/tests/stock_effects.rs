@@ -1068,12 +1068,13 @@ async fn directory_demand(restart: bool) {
             let retry = sink.accept().await;
             assert_eq!(sink.attempts.len(), 2);
             assert_eq!(sink.keys.len(), 1);
-            Sink::reply(retry).await;
             let mut viewer = signed_socket(addr, 2).await;
             assert_eq!(
                 subscribe_in(&mut viewer, space, view, &instance, "one").await,
-                2
+                1
             );
+            Sink::reply(retry).await;
+            assert_position(&mut viewer, 2).await;
             (child, addr, viewer)
         } else {
             Sink::reply(held).await;
