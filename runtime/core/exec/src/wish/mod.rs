@@ -28,6 +28,15 @@ pub trait Root {
     fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal>;
 }
 
+/// An output that a root passes on from another instance. The host reads it as
+/// a member of that root, with the session and the label dictionary of the
+/// reader that wishes for it.
+pub trait Passed {
+    /// The plan that declares the output.
+    fn plan(&self) -> VerifiedPlan<'_>;
+    fn output(&self) -> &QueryOutput;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unavailable {
     Space,
@@ -38,6 +47,11 @@ pub enum Unavailable {
     /// The reader may not read the offer.
     Withheld,
     Integrity,
+    /// The value is still arriving from another space.
+    Syncing,
+    /// An event asks for a value of this space, which the server cannot read
+    /// while it admits the event.
+    Away([u8; 32]),
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +72,21 @@ enum Offers {
     From(Arc<dyn Root>),
 }
 
+/// What serves a wish.
+enum Supplier<'a> {
+    Root(&'a dyn Root),
+    Passed(&'a dyn Passed),
+}
+
+impl Supplier<'_> {
+    fn plan(&self) -> VerifiedPlan<'_> {
+        match self {
+            Self::Root(root) => root.plan(),
+            Self::Passed(passed) => passed.plan(),
+        }
+    }
+}
+
 /// A wish of `plan` that asks for another type than `provider` offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Misfit {
@@ -72,6 +101,7 @@ pub struct Misfit {
 pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Offers>,
+    passed: BTreeMap<(WishSource, Text), Result<Rc<dyn Passed>, Unavailable>>,
     absent: BTreeSet<(PlanHash, InputId)>,
     withheld: BTreeSet<(PlanHash, InputId)>,
     matches: Rc<RefCell<Matches>>,
@@ -83,6 +113,7 @@ impl Sources {
     pub fn reset(&mut self, local: [u8; 32]) {
         self.local = Some(local);
         self.roots.clear();
+        self.passed.clear();
         self.absent.clear();
         self.withheld.clear();
     }
@@ -99,6 +130,11 @@ impl Sources {
         self.withheld.insert((plan, input));
     }
 
+    /// Reads the wish `input` again after [`Self::withhold`].
+    pub fn release(&mut self, plan: PlanHash, input: InputId) {
+        self.withheld.remove(&(plan, input));
+    }
+
     pub fn no_root(&mut self, space: [u8; 32]) {
         self.roots.insert(space, Offers::Nothing);
     }
@@ -110,6 +146,33 @@ impl Sources {
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {
         self.roots.insert(space, Offers::From(root));
+    }
+
+    /// Supplies the output `name` that the root of `source` passes on from
+    /// another instance, or the reason why it has no value. Every wish for that
+    /// name reads this and not the root's own rows.
+    pub fn pass_on(
+        &mut self,
+        source: WishSource,
+        name: Text,
+        output: Result<Rc<dyn Passed>, Unavailable>,
+    ) {
+        self.passed.insert((source, name), output);
+    }
+
+    /// Makes an event that reads `name` wait for `space`, if the value is still
+    /// arriving. Without a space to wait for, the value is withheld.
+    pub fn await_arrival(&mut self, source: WishSource, name: &Text, space: Option<[u8; 32]>) {
+        if let Some(output) = self.passed.get_mut(&(source, name.clone()))
+            && matches!(output, Err(Unavailable::Syncing))
+        {
+            *output = Err(space.map_or(Unavailable::Withheld, Unavailable::Away));
+        }
+    }
+
+    /// Whether the host supplied the output `name` of the root of `source`.
+    pub fn passes_on(&self, source: WishSource, name: &Text) -> bool {
+        self.passed.contains_key(&(source, name.clone()))
     }
 }
 
@@ -162,8 +225,9 @@ fn name(wish: &WishSpec) -> String {
 }
 
 impl Evaluator<'_> {
-    /// The root and the output that the wish `id` matches. This reads no rows.
-    fn matched(&self, id: InputId) -> Result<(&dyn Root, Match), Unavailable> {
+    /// What serves the wish `id`, and the output that matches it. This reads no
+    /// rows.
+    fn matched(&self, id: InputId) -> Result<(Supplier<'_>, Match), Unavailable> {
         let sources = &self.world.wishes;
         let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
@@ -173,8 +237,10 @@ impl Evaluator<'_> {
             WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
             WishSource::Home => self.session.home_space(),
         };
+        let passed = sources.passed.get(&(spec.source, spec.name.clone()));
         let root = match sources.roots.get(&space) {
-            Some(Offers::From(root)) => root,
+            Some(Offers::From(root)) => Some(root),
+            _ if passed.is_some() => None,
             Some(Offers::Nothing) => return Err(Unavailable::Root),
             Some(Offers::Unread) => return Err(Unavailable::Withheld),
             None if sources.absent.contains(&(self.plan.hash(), id)) => {
@@ -182,10 +248,15 @@ impl Evaluator<'_> {
             }
             None => return Err(Unavailable::Space),
         };
-        if root.refused(&spec.name) {
+        if root.is_some_and(|root| root.refused(&spec.name)) {
             return Err(Unavailable::Refused);
         }
-        let provider = root.plan();
+        let supplier = match (passed, root) {
+            (Some(passed), _) => Supplier::Passed(&**passed.as_ref().map_err(|&error| error)?),
+            (None, Some(root)) => Supplier::Root(&**root),
+            (None, None) => return Err(Unavailable::Space),
+        };
+        let provider = supplier.plan();
         let shape = *sources
             .matches
             .borrow_mut()
@@ -203,7 +274,8 @@ impl Evaluator<'_> {
                 }
                 found
             });
-        Ok((&**root, shape?))
+        drop(provider);
+        Ok((supplier, shape?))
     }
 
     /// Whether `id` is a wish that has no value because nothing matches it.
@@ -236,7 +308,15 @@ impl Evaluator<'_> {
         id: InputId,
         labels: &mut LabelDictionary,
     ) -> Result<(Match, QueryOutput), Unavailable> {
-        let (root, shape) = self.matched(id)?;
+        let (supplier, shape) = self.matched(id).inspect_err(|error| {
+            if let Unavailable::Away(space) = *error {
+                self.world.withheld.record(Some(space));
+            }
+        })?;
+        let root = match supplier {
+            Supplier::Root(root) => root,
+            Supplier::Passed(passed) => return Ok((shape, passed.output().clone())),
+        };
         let provider = root.plan();
         let world = root
             .materialize(
@@ -392,6 +472,7 @@ impl Evaluator<'_> {
             // refused (VIEW-83).
             Err(_) => Value::Reason(match self.matched(id) {
                 Err(Unavailable::Shape) => UnavailableReason::Error,
+                Err(Unavailable::Syncing | Unavailable::Away(_)) => UnavailableReason::Syncing,
                 _ => UnavailableReason::Refused,
             }),
         };
