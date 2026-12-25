@@ -308,7 +308,11 @@ async fn a_page_shows_no_field_of_a_list_that_its_viewer_may_not_read() {
     let text = vec![("text", Argument::Text("Red".into()))];
     call(&mut owner, root, "hide", 91, text).await;
     let pages = [
-        ("{size:number}", "`size ${tag.size}`", ["size 7", "unavailable"]),
+        (
+            "{size:number}",
+            "`size ${tag.size}`",
+            ["size 7", "unavailable"],
+        ),
         (
             "{text:string;size:number}",
             "`size ${tag.size} of ${tag.text}`",
