@@ -66,13 +66,15 @@ started, reproducing, building, in review, handed over, waiting for an answer (s
 | 60 | An answer draws only the parts that changed |  | Showcase confirmer | `claude/repaint-changed-parts` | ☐ | #11389 |  | ☐ | ☐ | as item 57; the tests of nested parts are added |
 | 61 | A style text is checked once |  | Showcase confirmer | `claude/cheaper-style-check` | ☐ | #11387 |  | ☐ | ☐ | as item 57; the check was 19 of 48 ms of painting per press on a large page |
 | 62 | An arm of a condition takes only the values that it uses |  | Showcase confirmer | `claude/pass-only-used-values` | ☐ | #11388 |  | ☐ | ☐ | CI green; a press on a large page executes 1,071 instead of 1,164 million instructions; merges alone, after the open compiler changes |
-| 63 | The evaluator needs fewer instructions for a step | | Showcase confirmer | `claude/evaluator-steps` | ☐ | | | ☐ | ☐ | building; the same values, labels, fuel and faults |
-| 64 | An equal call of a pure function is not computed twice | | Showcase confirmer | `claude/keep-pure-calls` | ☐ | | | ☐ | ☐ | building; on one large page 56% of the work of a paint repeats a call with equal arguments |
-| 65 | A parked space wakes without decoding every stored plan | SIDE-401 | Showcase confirmer | `claude/waking-cost` | ☐ | | | ☐ | ☐ | building; most of the first opening after a server start is this work. SIDE-398, a test limit, goes first |
+| 63 | The evaluator needs fewer instructions for a step | | Showcase confirmer | `claude/evaluator-steps` | ☐ | #11393 | | ☐ | ☐ | CI green; a second reader found no lost label; waits for a complete test run and for its own figures |
+| 64 | An equal call of a pure function is not computed twice | | Showcase confirmer | `claude/keep-pure-calls` | ☐ | #11395 | | ☐ | ☐ | draft; merges only if the page benchmark shows a clear gain; on one large page 56% of the work of a paint repeats a call with equal arguments |
+| 65 | A parked space wakes without decoding every stored plan | SIDE-401 | Showcase confirmer | `claude/plan-lineage-index`, `claude/waking-save-events` | ☐ | #11402, #11400 | | ☐ | ☐ | tests green; opening one large space takes 235 instead of 445 million instructions |
 | 66 | A press that stores nothing writes nothing, on every route | | | | ☐ | | | ☐ | ☐ | not started; on a page that reads no other instance, the queue stores the outcome of a press that changes only a session value |
 | 67 | A press that changes nothing on another page does not compute that page | SIDE-281 | | | ☐ | | | ☐ | ☐ | not started; the benchmark for it is #11399: with ten visitors the server spends 56 ms instead of 17 on such a press |
+| 68 | An opening does not repeat the check of the session and the reading of the lock | | Showcase confirmer | `claude/opening-floor` | ☐ | | | ☐ | ☐ | building; about half of the smallest opening |
+| 69 | Defaults that TypeScript accepts are accepted, or the message says what to write | | | | ☐ | | | ☐ | ☐ | not started; low priority |
 
-Items 34 to 45, 52, 57 to 62 and 63 to 67 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
+Items 34 to 45, 52, 57 to 62 and 63 to 68 make pages open within 300 ms and presses show at once. Their measurements, causes and specs are in
 [latency.md](latency.md).
 
 ### Items that already have an owner
@@ -1168,3 +1170,25 @@ number of rows read does not show it.
 session can change only that person's pages.
 **Confirm.** With ten visitors, "Count for me" costs the server as much as without them. A change that the others do see still
 reaches them.
+
+### 68. An opening does not repeat the check of the session and the reading of the lock
+
+**Fault.** The smallest page costs the server about 190 million instructions for each opening, and no page costs less. A profile of 60
+openings says what for. 25% reads and parses the file with the registration of the reader's Home, each time the server checks that the
+session is still valid. 13% loads the lock of the page's plan from the store again, in five places of one opening, and 7% parses it
+again. 6% prepares SQL statements. 3% signs the description of the server.
+**Build.** Read each once for as long as nothing changed. The check of the session decides who gets data. So the answer is kept in
+memory only if every change of a registration drops it: creation, deletion, restore, mount, unmount and a fence. If that cannot be
+shown for a writer, the file is read as today. A lock is kept per running release, so a save cannot leave an old one.
+**Confirm.** A revocation, a deletion, an unmount and a fence are answered at the next request of a session that was already checked. A
+test counts the files that an opening reads and the locks that it parses. The instructions per opening of the smallest page and of a
+large one, before and after.
+
+### 69. Defaults that TypeScript accepts are accepted, or the message says what to write
+
+**Fault.** `Default<number, -1>` is refused with "write a scalar type". Starting rows, `Default<Card[], [{ title: "Ada" }]>`, are refused
+with "missing collection default field x" if the field `x` has a default of its own. With `x` written out they are refused again,
+because starting rows need plain fields without defaults.
+**Build.** Accept a sign before a number in a default. For starting rows, take the field's own default where a row leaves the field
+out. If one of the two is not worth it, the message names what to write.
+**Confirm.** A test pattern with each of the two, or the two messages.
