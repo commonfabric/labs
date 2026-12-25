@@ -704,6 +704,7 @@ impl Runner<'_> {
         } else {
             None
         };
+        let supplier = self.supplier(actor)?;
         let (view, projection) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
@@ -825,7 +826,7 @@ impl Runner<'_> {
             }
             let mut outcome = None;
             for (handler, arg) in gestures {
-                let disposition = self.send(actor, index, handler, arg, None)?;
+                let disposition = self.send(actor, index, handler, arg, execution::Cause::Page)?;
                 let committed = matches!(disposition, Disposition::Committed { .. });
                 outcome = Some(disposition);
                 if !committed {
@@ -954,7 +955,7 @@ impl Runner<'_> {
                             _ => None,
                         }
                         .ok_or_else(|| format!("missing field {}", text(name)))?;
-                        value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                        value::datum(&plan, fields[&id].ty, v, &supplier)?
                     }
                     _ => return Err("unresolved event argument".into()),
                 };
@@ -962,13 +963,19 @@ impl Runner<'_> {
             }
             gestures.push((
                 handler,
-                Datum::new(Value::Record(args), tree.public.clone()),
+                Datum::new(Value::Record(args), supplier.clone()),
                 review,
             ));
         }
         let mut outcome = None;
         for (handler, argument, review) in gestures {
-            let disposition = self.send(actor, index, handler, argument, review)?;
+            let disposition = self.send(
+                actor,
+                index,
+                handler,
+                argument,
+                review.map_or(execution::Cause::Page, execution::Cause::Reviewed),
+            )?;
             let committed = matches!(disposition, Disposition::Committed { .. });
             outcome = Some(disposition);
             if !committed {
