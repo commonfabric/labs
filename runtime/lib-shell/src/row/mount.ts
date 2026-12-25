@@ -17,6 +17,7 @@ import {
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
+  type WorkerCore,
 } from "@commonfabric/client";
 import {
   formatAddress,
@@ -111,6 +112,12 @@ export interface PatternAssets {
    * guest itself.
    */
   guestHolder?: string;
+
+  /**
+   * Hands over a worker that the page started before a view needed it, once.
+   * Without one, or after that, a view starts its own.
+   */
+  startedWorker?: () => WorkerCore | undefined;
 }
 
 /** Locates the document that holds a guest frame, on the page's own origin. */
@@ -166,7 +173,7 @@ export async function mountPattern(
   let current = connection;
   let closed = false;
   const startWorker = () =>
-    openWorkerCore(
+    assets.startedWorker?.() ?? openWorkerCore(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );
@@ -341,7 +348,11 @@ export async function mountPattern(
           callbacks.onCommit?.();
         }
       },
-      onError: report,
+      onError: session.errors(
+        assets.wasm,
+        () => closed ? undefined : current,
+        report,
+      ),
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
       onSubscriptionRefused(_, request, bound) {
@@ -451,7 +462,7 @@ export type MountEnd =
    */
   | { kind: "ended"; message: EndSession }
   /**
-   * The deployment requires a newer build, which is verified here. The host
+   * The mount needs a newer build, which is verified here. The host
    * serves it and mounts again with `journal`, which sends the actions saved
    * under it again. `unconfirmed` lists actions that could not be saved.
    */
@@ -479,8 +490,9 @@ export interface MountOptions extends MountCallbacks {
   assets: PatternAssets;
 
   /**
-   * Receives a failure that does not end the mount, such as a render error.
-   * It defaults to `reportError`.
+   * Receives a failure that does not end the mount, such as a render error. If
+   * no build can read the pattern's plan, the element stays empty and only this
+   * error says why. It defaults to `reportError`.
    */
   onError?: (error: unknown) => void;
 
