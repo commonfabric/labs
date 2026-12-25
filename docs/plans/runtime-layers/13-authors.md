@@ -86,9 +86,12 @@ An ordinary pattern needs only these declarations:
   to the person who stores it. What somebody writes into a row that is there
   already belongs to whoever added the row. Example: Ana adds a review for
   herself and the baker, and can read the reply that the baker writes into it.
-- A default comes from the source of the pattern, and everybody may read it.
-  Only a value that somebody stored has a limit, and that there is one is not
-  hidden.
+- In such a place only a value that somebody stored has a limit. A default comes
+  from the source of the pattern, so everybody may read it, and everybody may
+  know whether there is a value. A field with named readers, such as
+  `UserRole<"baker">`, withholds its default and a missing value too
+  (`project_field` in `exec/src/cfc/mod.rs`). Not decided: whether other people
+  may know there that no value is stored.
 - A declaration of readers on a collection says that its rows may be hidden, and
   adding a row is never refused because of it. Without one, plan 2 refuses a row
   whose adding depends on something that some reader may not read.
@@ -114,6 +117,11 @@ An ordinary pattern needs only these declarations:
      own event, for an agent of Ada and for the answer to Ada's request, and
      whoever installs for initial rows. A write without a person is refused, as
      `readers` (`exec/src/cfc/mod.rs:585`) already does.
+   - _A row that is there already:_ `write_field` takes the clause of the
+     collection from the stored existence label of the row, and only a clause of
+     the field itself from the acting person. A read of the row adds no clause
+     for whoever reads it. Otherwise the reply that the baker writes into Ada's
+     review gets a label for the baker alone, as it does today.
    - _A clause that also names a role_ is stored with the members that the role
      has at the write, as labeled events are today. A known limit: a new baker
      does not read reviews from before, and a former baker still does. Other
@@ -128,7 +136,8 @@ An ordinary pattern needs only these declarations:
    (`workloads/tests/pattern_test.rs`) without labels in `Added`: Ada reads two
    reviews, Ben his own; again after change 5 of plan 2, which takes the
    existence label before the fields. `server/tests/gesture_delivery.rs`: the
-   baker reads all; an agent of Ada adds one that Ben does not see.
+   baker reads all; an agent of Ada adds one that Ben does not see; the baker
+   writes a reply into Ada's review, and Ada reads it.
    `home/home.test.tsx`: a visitor gets no `agentRuns`, and the owner reads an
    offer that a stranger sent. _Person:_ a private review is private. +190 −40.
    Depends on nothing.
