@@ -103,25 +103,27 @@ deno task test-gap --dry-run   # what would run, and what it is projected to cos
 deno task test-gap             # run it
 ```
 
-It finds the test files the change reaches through their imports, and the Rust
-test programs of a changed crate and of every crate that depends on it, takes
-away every test the pull request's default selection runs, and runs the rest,
-choosing them nearest the change first and passing over any that would take the
-run past ten minutes of work as the selection's cost model prices it.
-`--seconds` sets another budget, and `--base` the ref the change is measured
-against. A run that runs tests ends with the block described in [What a run ends
-with](#what-a-run-ends-with). After it come anything the run could not clean up,
-the failing tests that pull requests hold back as too flaky, which do not fail
-the run, and the test units left out by name, among them any this machine lacks
-something for, with the commands that run the Rust ones. The last line says how
-many units and tests neither the pull request nor the run covers, except those
-that a stopped run did not get to: a warning reports that. Read both before
-you write that every test the change reaches has passed, and say so only of the
-ways of reaching that the section below names.
-[Running locally what a pull request leaves out](test-selection.md#running-locally-what-a-pull-request-leaves-out)
-has the detail. A `ci:` label on the pull request makes continuous integration
-itself run more or less; `AGENTS.md`, "Instructions for committing to this
-repository", says when each is worth its cost.
+It finds the test files the change reaches through their imports or through a
+data file whose path the text literals in them or in a module they import spell
+out, and the Rust test programs of a changed crate and of every crate that
+depends on it, takes away every test the pull request's default selection runs,
+and runs the rest, choosing them nearest the change first and passing over any
+that would take the run past ten minutes of work as the selection's cost model
+prices it. `--seconds` sets another budget, and `--base` the ref the change is
+measured against. A run that runs tests ends with the block described in [What a
+run ends with](#what-a-run-ends-with). After it come anything the run could not
+clean up, the failing tests that pull requests hold back as too flaky, which do
+not fail the run, and the test units left out by name, among them any this
+machine lacks something for, with the commands that run the Rust ones. The last
+line says how many units and tests neither the pull request nor the run covers,
+except those that a stopped run did not get to: a warning reports that. Read
+both before you write that every test the change reaches has passed, and say so
+only of the ways of reaching that the section below names. [Running locally what
+a pull request leaves
+out](test-selection.md#running-locally-what-a-pull-request-leaves-out) has the
+detail. A `ci:` label on the pull request makes continuous integration itself
+run more or less; `AGENTS.md`, "Instructions for committing to this repository",
+says when each is worth its cost.
 
 ### Every test has to pass on its own
 
