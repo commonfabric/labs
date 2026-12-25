@@ -1631,9 +1631,10 @@ async fn a_call_keeps_the_boards_label_if_a_row_of_the_view_has_it() {
                 s.board.add({by:s.board.n+s.saved});
             });
             const addSumAndNote = handler<void,State>((_,s)=>{
-                if (s.board===undefined) throw new Error("Not connected.");
+                const {board}=s;
+                if (board===undefined) throw new Error("Not connected.");
                 s.note="Sent";
-                s.board.add({by:s.board.n+s.saved});
+                board.add({by:board.n+s.saved});
             });
             const logShown = handler<void,State>((_,s)=>{
                 if (s.board===undefined) throw new Error("Not connected.");
