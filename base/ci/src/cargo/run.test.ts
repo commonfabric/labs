@@ -566,6 +566,7 @@ describe("run", () => {
       ]);
       expect(started.indexOf(build!)).toBeLessThan(started.indexOf(test!));
       expect(test!.env.LLVM_PROFILE_FILE).toBeUndefined();
+      expect(test!.env.RUSTC_WORKSPACE_WRAPPER).toBeUndefined();
     });
 
     it("measures the planned units' tests and writes their coverage", async () => {
@@ -619,6 +620,10 @@ describe("run", () => {
         [binaryOf(LIB), path.join(profiles, "%p-%m.profraw")],
         [binaryOf(OTHER), unmeasured],
       ]));
+      // A program that a test builds itself is the measured one too.
+      for (const { env } of tests) {
+        expect(env.RUSTC_WORKSPACE_WRAPPER).toBe(wrapper);
+      }
       // A measured unit's listing counts its lines unrun, and what else no
       // measured test starts writes its profile out of the checkout.
       for (const { command, args, env } of started) {

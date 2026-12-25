@@ -422,7 +422,7 @@ class Batch {
       cwd: this.#plan.workspace,
       env: {
         ...this.#plan.env,
-        ...(wrapper === undefined ? {} : { RUSTC_WORKSPACE_WRAPPER: wrapper }),
+        ...instrumented(wrapper),
       },
       stderr: "inherit",
     });
@@ -582,6 +582,9 @@ class Batch {
     }
     const build = builtFrom(this.#plan.targets, messages, exited, {
       CARGO: cargo,
+      // A test that builds a program itself then finds the measured one. An
+      // uninstrumented build would put another program in its place.
+      ...instrumented(wrapper),
       ...rustupToolchain(toolchain.sysroot),
       ...this.#searchPath(
         { ...messages, linked: [...linked, ...messages.linked] },
@@ -838,6 +841,11 @@ function rustupToolchain(sysroot: string): Record<string, string> {
   return path.basename(path.dirname(sysroot)) === "toolchains"
     ? { RUSTUP_TOOLCHAIN: path.basename(sysroot) }
     : {};
+}
+
+/** What makes Cargo instrument the workspace's crates, where there is a wrapper. */
+function instrumented(wrapper: string | undefined): Record<string, string> {
+  return wrapper === undefined ? {} : { RUSTC_WORKSPACE_WRAPPER: wrapper };
 }
 
 /**
