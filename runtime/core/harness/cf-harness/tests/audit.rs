@@ -438,8 +438,15 @@ fn t_run_9_a_closed_session_and_its_files_stay_until_its_required_export_succeed
     assert!(world.serve().end().success());
     assert!(source.exists() && !root.exists());
     world.configure(&json!({"retention":{"age_ms":0,"export_root":root}}));
+    // The root is missing, and then it is a file.
     assert!(!world.output("serve", &["--stdio"]).status.success());
+    fs::write(&root, b"").unwrap();
+    let refused = world.output("serve", &["--stdio"]);
+    assert!(!refused.status.success());
+    let problem = String::from_utf8_lossy(&refused.stderr);
+    assert!(problem.contains("is not a directory"), "{problem}");
     assert!(source.exists());
+    fs::remove_file(&root).unwrap();
     fs::create_dir(&root).unwrap();
     assert!(world.serve().end().success());
     assert!(!source.exists());
@@ -465,6 +472,48 @@ fn t_run_9_a_closed_session_and_its_files_stay_until_its_required_export_succeed
         fs::read(path.join("outputs").join(digest.as_str())).unwrap(),
         b"loaves"
     );
+}
+
+/// The first of two closed sessions has a file that its name does not match, so
+/// its archive fails the audit.
+#[test]
+fn a_session_without_a_valid_archive_stays_and_the_others_are_removed() {
+    let world = World::with_bakery(vec![says("Rye."), says("Wheat.")]);
+    world.configure(&json!({"command_line":{"surface":SURFACE,"subject":SUBJECT}}));
+    for _ in 0..2 {
+        let ran = world.output("run", &["--profile", "main", "Name a bread."]);
+        assert!(ran.status.success());
+    }
+    let sessions = |world: &World| -> Vec<String> {
+        let db = Connection::open(world.store()).unwrap();
+        let mut ids = db.prepare("SELECT id FROM session ORDER BY id").unwrap();
+        let ids = ids.query_map([], |row| row.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    };
+    let ids = sessions(&world);
+    let [damaged, _] = &ids[..] else {
+        panic!("{ids:?}")
+    };
+    let files = world.store().parent().unwrap().join(damaged);
+    fs::create_dir_all(&files).unwrap();
+    let file = files.join(Digest::of(b"loaves").as_str());
+    fs::write(&file, b"changed").unwrap();
+    let root = world.export_directory("archive");
+    fs::create_dir(&root).unwrap();
+    world.configure(&json!({"retention":{"age_ms":0,"export_root":root}}));
+    for _ in 0..2 {
+        let served = world.output("serve", &["--stdio"]);
+        let problem = String::from_utf8_lossy(&served.stderr);
+        assert!(served.status.success(), "{problem}");
+        assert!(problem.contains(damaged.as_str()), "{problem}");
+        assert_eq!(sessions(&world), std::slice::from_ref(damaged));
+        // The failed archive is gone, and the other one is there.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+    fs::write(file, b"loaves").unwrap();
+    assert!(world.output("serve", &["--stdio"]).status.success());
+    assert!(sessions(&world).is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
 
 #[test]
@@ -645,15 +694,21 @@ fn export_and_audit_reopen_the_previous_store_revisions() {
         [serde_json::to_vec(&snapshot).unwrap()],
     )
     .unwrap();
+    let mut reports = 0;
     for mut event in events {
         event.schema.revision = 3;
         event.labels.as_mut().unwrap().label_assumed = false;
+        if let harness_records::EventBody::RunCompleted(ended) = &mut event.body {
+            ended.report.schema.revision = 2;
+            reports += 1;
+        }
         let updated = db.execute(
             "UPDATE event SET body=?1 WHERE row=(SELECT row FROM event ORDER BY key LIMIT 1 OFFSET ?2)",
             rusqlite::params![serde_json::to_vec(&event).unwrap(),event.position],
         ).unwrap();
         assert_eq!(updated, 1);
     }
+    assert_eq!(reports, 1);
     drop(db);
     let path = world.export_directory("previous");
     export(&world, id.as_str(), &path);

@@ -509,7 +509,7 @@ impl Records {
                     "AUD-1: report posture",
                 )?;
                 require(
-                    report.schema == Stamp::current()
+                    matches!(report.schema.revision, 2 | 3)
                         && active == Some((&report.turn, &report.run))
                         && report.session == event.session
                         && report.started <= report.ended
