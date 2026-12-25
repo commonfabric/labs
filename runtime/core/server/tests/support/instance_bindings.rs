@@ -10340,3 +10340,64 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+/// Do not merge: says what a page shows of an instance that the root passes on.
+#[tokio::test]
+async fn debug_a_wish_finds_a_wrapped_instance() {
+    const HEAD: &str = r#"
+import {isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Titled=InstanceRef<{title:string}>;
+"#;
+    const SHOWN: &str = r#"s.page===undefined ? "nothing" : isUnavailable(s.page) ? "no page" : isUnavailable(s.page.title) ? "no title" : s.page.title"#;
+    let roots = [
+        "export const Page=pattern(({page}:PatternState<{page:Titled}>)=>({page}));",
+        "export const Page=pattern((s:PatternState<{page:Titled}>)=>({page:s.page}));",
+        "export const Page=pattern((s:PatternState<{page:Titled}>)=>({page:s.page,title:s.page.title}));",
+    ];
+    let pages = [
+        r#"export const Page=pattern((s:PatternState<{page?:Wish<Titled,"space","page">}>)=>({[UI]:<p>{SHOWN}</p>}));"#,
+        r#"export const Page=pattern((s:PatternState<{entries:Default<{page:Titled}[],[]>;page?:Wish<Titled,"space","page">}>)=>({[UI]:<div><p>{SHOWN}</p>{s.entries.map(e=><p>{e.page.title}</p>)}</div>}));"#,
+        r#"export const Page=pattern((s:PatternState<{page?:Wish<Titled,"space","page">}>)=>({[UI]:<p>{s.page===undefined ? "nothing" : s.page.title}</p>}));"#,
+    ];
+    for (r, root) in roots.iter().enumerate() {
+        for depth in [0, 1, 4] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::start(dir.path(), 99).await;
+            let mut owner = server.connect(1).await;
+            let space = space_for_root(&mut owner).await;
+            let card = save_as(&mut owner, space, CARD, 1, false).await;
+            let wrapper = pattern(&mut owner, space, WRAPPER, 2).await;
+            let title = [("title", text("first"))];
+            let mut top = instance(&mut owner, space, &card, 4, &title).await;
+            for n in 0..depth {
+                let page = [("page", Value::Ref(top.1))];
+                top = instance(&mut owner, space, &wrapper, 7 + n, &page).await;
+            }
+            let root = save_as(&mut owner, space, &format!("{HEAD}{root}"), 13, true).await;
+            let page = [("page", Value::Ref(top.1))];
+            let root = instance(&mut owner, space, &root, 14, &page).await;
+            designate(&mut owner, root).await;
+            for (n, page) in (20..).step_by(2).zip(&pages) {
+                let source = format!("{HEAD}{}", page.replace("SHOWN", SHOWN));
+                let lock = pattern(&mut owner, space, &source, n).await;
+                let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+                let first = open(&server, 1, app, &lock).await;
+                let first = format!("{first:?}");
+                let texts = ["first", "nothing", "no page", "no title"];
+                let found: Vec<_> = texts
+                    .into_iter()
+                    .filter(|t| {
+                        let bytes: Vec<u8> = t.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                        let bytes = format!("{bytes:?}");
+                        first.contains(&bytes[1..bytes.len() - 1])
+                    })
+                    .collect();
+                eprintln!(
+                    "WISH root {r} depth {depth} page {} shows {found:?}",
+                    (n - 20) / 2
+                );
+            }
+            server.stop().await;
+        }
+    }
+}
