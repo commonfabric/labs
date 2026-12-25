@@ -407,6 +407,66 @@ impl Tab {
         (tab, render)
     }
 
+    /// Probe: opens a view of an instance, or says what went wrong.
+    pub(super) async fn attempt(
+        server: &Server,
+        app: Space,
+        view: u32,
+    ) -> Result<(Self, Vec<u8>), String> {
+        let url = format!("ws://{}/ws", server.addr);
+        let mut tab = Self {
+            socket: socket::authenticate_url(url, 1).await,
+            browser: Default::default(),
+        };
+        let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
+        let ServerMessage::First(first) = &reply else {
+            return Err(format!("{reply:?}"));
+        };
+        let size = first.rows.len();
+        let render = tab.try_paint(&reply.encode().unwrap());
+        render
+            .map(|r| (tab, r))
+            .map_err(|e| format!("{e}, {size} bytes of rows"))
+    }
+
+    fn try_paint(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
+        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let reply = self.browser.deliver(message);
+        if !reply.starts_with(b"CRAB\x01\x00") {
+            return Err(format!("deliver {}", String::from_utf8_lossy(&reply)));
+        }
+        let render = self.browser.tick(&clock);
+        if !render.starts_with(b"CRAB\x01\x00") {
+            return Err(format!("tick {}", String::from_utf8_lossy(&render)));
+        }
+        Ok(render)
+    }
+
+    /// Probe: says whether the open page paints a text within five seconds.
+    pub(super) async fn sees(&mut self, text: &str) -> String {
+        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut frames = 0;
+        loop {
+            let Ok(message) = tokio::time::timeout_at(end, self.socket.next()).await else {
+                return format!("not after {frames} frames");
+            };
+            match message {
+                Some(Ok(Message::Binary(message))) => {
+                    frames += 1;
+                    match self.try_paint(&message) {
+                        Ok(render) if times(&render, text) > 0 => {
+                            return format!("yes, {} in frame {frames}", times(&render, text));
+                        }
+                        Ok(_) => {}
+                        Err(e) => return format!("frame {frames}: {e}"),
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => return format!("{other:?} after {frames} frames"),
+            }
+        }
+    }
+
     fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         let reply = self.browser.deliver(message);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");

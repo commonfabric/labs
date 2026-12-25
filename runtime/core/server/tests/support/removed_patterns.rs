@@ -91,6 +91,10 @@ struct Board {
 
 impl Board {
     async fn new() -> Self {
+        Self::with(&with_card()).await
+    }
+
+    async fn with(source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let policy = serde_json::json!({
             "creators": {(did(&id(1))): 2},
@@ -102,7 +106,7 @@ impl Board {
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
-        let lock = pattern(&mut owner, space, &with_card(), 1).await;
+        let lock = pattern(&mut owner, space, source, 1).await;
         let app = instance(&mut owner, space, &lock, 2, &[]).await;
         Self {
             dir,
@@ -402,4 +406,92 @@ async fn an_open_page_keeps_a_card_whose_pattern_was_removed() {
     board.call(card, "note", ("text", "later")).await;
     tab.follow("the page", vec!["later"]).await;
     board.shows_the_card().await;
+}
+
+/// Probe, not to be merged: which page of a card opens in a browser.
+#[tokio::test]
+async fn probe_pages_of_a_card() {
+    let ui = {
+        let start = CARD.find("<section>").unwrap();
+        let end = CARD.find("</section>").unwrap() + "</section>".len();
+        &CARD[start..end]
+    };
+    let forms = [
+        "<b>{s.name}</b>",
+        "<b><Badge label={s.name}/></b>",
+        "<b>{s.name}{s.lines.map(l=><p>{l.text}</p>)}</b>",
+        "<b>{s.name}{s.slips.map(e=><li>{e.slip}</li>)}</b>",
+        "<b><Badge label={s.name}/>{s.lines.map(l=><p>{l.text}</p>)}</b>",
+        "<b><Badge label={s.name}/>{s.slips.map(e=><li>{e.slip}</li>)}</b>",
+        ui,
+    ];
+    let mut found = String::new();
+    for form in forms {
+        let source = with_card().replace(ui, form) + "export default Page;";
+        let mut board = Board::with(&source).await;
+        board.add("one").await;
+        let [card] = board.created()[..] else {
+            panic!()
+        };
+        let view = board.lock.views.active["entry#Card.[UI]"];
+        for filled in [false, true] {
+            if filled {
+                board.call(card, "note", ("text", "hello")).await;
+            }
+            let opened = Tab::attempt(&board.server, card, view).await;
+            let shown = opened.map(|(_, r)| [times(&r, "one"), times(&r, "hello")]);
+            found += &format!("\n{form} filled={filled}: {shown:?}");
+        }
+    }
+    panic!("{found}");
+}
+
+/// Probe, not to be merged: what an open page shows after a save.
+#[tokio::test]
+async fn probe_open_pages_after_a_save() {
+    let mut found = String::new();
+    let other = with_card().replace("\"Board\"", "\"Another\"");
+    let more = with_card().replace("<b>{s.text}</b>", "<b>{s.text}!</b>");
+    for (name, next) in [
+        ("another default", other),
+        ("another slip", more),
+        ("no card", without_card()),
+    ] {
+        let mut board = Board::new().await;
+        let card = board.card().await;
+        let n = board.next();
+        let lock = pattern(&mut board.owner, board.space, HOST, n).await;
+        let n = board.next();
+        let app = Value::Ref(board.app.1);
+        let host = instance(&mut board.owner, board.space, &lock, n, &[("app", app)]).await;
+        let view = board.lock.views.active["entry#Page.[UI]"];
+        let hosts = lock.views.active["entry#Page.[UI]"];
+        let texts = |r: &[u8]| ["one", "hello", "first", "later"].map(|t| times(r, t));
+        let (mut page, r) = Tab::attempt(&board.server, board.app, view).await.unwrap();
+        found += &format!("\n{name}: page {:?}", texts(&r));
+        let (mut outer, r) = Tab::attempt(&board.server, host, hosts).await.unwrap();
+        found += &format!("\n{name}: host {:?}", texts(&r));
+        board.call(card, "note", ("text", "first")).await;
+        found += &format!(
+            "\n{name}: page before the save {}",
+            page.sees("first").await
+        );
+        found += &format!(
+            "\n{name}: host before the save {}",
+            outer.sees("first").await
+        );
+        board.save(&next, vec![]).await;
+        board.call(card, "note", ("text", "later")).await;
+        found += &format!("\n{name}: page after the save {}", page.sees("later").await);
+        found += &format!(
+            "\n{name}: host after the save {}",
+            outer.sees("later").await
+        );
+        for (what, instance, view) in [("page", board.app, view), ("host", host, hosts)] {
+            let r = Tab::attempt(&board.server, instance, view).await;
+            let r = r.map(|(_, r)| texts(&r));
+            found += &format!("\n{name}: new {what} {r:?}");
+        }
+    }
+    panic!("{found}");
 }
