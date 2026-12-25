@@ -2832,7 +2832,7 @@ impl Execution<'_> {
             })
             .ok_or(ReasonClass::Invalid)?;
             if let Some(ui) = &installed.ui {
-                let named = crate::exec_core::demand::named_rows(plan, values.iter());
+                let named = crate::exec_core::demand::stated_rows(plan, &values);
                 ui.named.replace(named);
             }
             for (slot, value) in values.iter_mut() {

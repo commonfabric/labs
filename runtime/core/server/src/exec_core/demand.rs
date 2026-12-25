@@ -1027,6 +1027,24 @@ pub(crate) fn named_rows<'a>(
     named
 }
 
+/// As `named_rows`, for the values that an event states. A list without rows
+/// names none, so that `carry` replaces what an earlier event named there.
+pub(crate) fn stated_rows(
+    plan: &ExecutablePlan,
+    values: &client::TabValues,
+) -> BTreeMap<FieldUse, BTreeSet<[u8; 32]>> {
+    let mut named = named_rows(plan, values.iter());
+    for &relation in values.lists.keys() {
+        for &field in plan.relations[&relation].fields.keys() {
+            let field = FieldUse { relation, field };
+            if can_be_absent(plan, &field) {
+                named.entry(field).or_default();
+            }
+        }
+    }
+    named
+}
+
 /// Whether an optional reference to a row can be in the field.
 fn can_be_absent(plan: &ExecutablePlan, field: &FieldUse) -> bool {
     let ty = &plan.relations[&field.relation].fields[&field.field].ty;

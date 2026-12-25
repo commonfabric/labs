@@ -1396,7 +1396,7 @@ impl BrowserBindings {
             let world = stated.to_mut();
             client::tab_lists::state_lists(world, &values.lists, &session, &supplied);
         }
-        let named = demand::named_rows(plan, values.iter());
+        let named = demand::stated_rows(plan, &values);
         if !named.is_empty() {
             self.session_named.insert(request.ingress(), named);
         }
