@@ -306,15 +306,6 @@ pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
         .unwrap()
 }
 
-/// Labels the existence of an instance as Alice's, while no server runs.
-fn protect(dir: &Path, instance: Space) {
-    let class = intern(dir, instance.0, alice());
-    let data = sharded_path(&dir.join("directory/data"), instance.0);
-    let mut store = Store::open(data.join("space.sqlite")).unwrap();
-    let id = Id::from_bytes(instance.1);
-    store.write(|w| w.label_instance(id, class)).unwrap();
-}
-
 async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
