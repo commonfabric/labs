@@ -664,7 +664,9 @@ fn an_instance_that_can_be_absent_supplies_an_optional_input() {
     for is_optional in [false, true] {
         let mut plan = member_input(is_optional);
         let instance = plan.inputs[&INSTANCE].ty;
-        plan.inputs.get_mut(&INSTANCE).unwrap().ty = optional(&mut plan, instance);
+        let instance = optional(&mut plan, instance);
+        plan.inputs
+            .insert(INSTANCE, input(instance, InputKind::Value));
         let list = items(&mut plan).ty;
         let absent = optional(&mut plan, list);
         plan.inputs.get_mut(&MEMBER).unwrap().ty = absent;

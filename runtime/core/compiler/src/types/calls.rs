@@ -617,20 +617,23 @@ impl<'a> Checker<'a, '_> {
         let Some(m) = call.callee.as_member_expression() else {
             return Ok(None);
         };
-        let named = matches!(m.static_property_name(), Some("get" | "at" | "map"));
+        let name = m.static_property_name();
         let first = crate::frontend::chain_links(m)[0];
-        if !named || !first.optional() {
+        if !matches!(name, Some("get" | "at" | "map")) || !first.optional() {
             return Ok(None);
         }
-        if m.static_property_name() == Some("map")
-            && !self.expr(first.object(), None)?.shows_instance()
-        {
+        let lists = name == Some("map");
+        if lists && !self.expr(first.object(), None)?.shows_instance() {
             return Ok(None);
         }
         let callee = self.chain(m)?;
         let known = matches!(&callee, T::Optional(method)
-            if matches!(&**method, T::Method(owner, _)
-                if matches!(**owner, T::Headers(_) | T::Match(_) | T::Array(..))));
+        if matches!(&**method, T::Method(owner, _)
+            if match **owner {
+                T::Array(..) => lists,
+                T::Headers(_) | T::Match(_) => !lists,
+                _ => false,
+            }));
         if !known {
             return Ok(None);
         }

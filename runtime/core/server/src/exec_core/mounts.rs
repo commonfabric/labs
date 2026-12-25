@@ -878,9 +878,8 @@ fn application(
         };
         let named = match &*instance.value {
             Value::Some(named) => named,
-            // The list of an absent instance is absent as well, and that of one
-            // that is unavailable has the same reason.
-            Value::Undefined | Value::Reason(_) => {
+            // The list of an absent instance is absent as well.
+            Value::Undefined => {
                 let instance = instance.clone();
                 values.entry(id).or_insert(instance);
                 continue;

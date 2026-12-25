@@ -193,10 +193,11 @@ pub(super) fn order(patterns: &Map<String, Pattern>, selected: &str) -> Result<V
 }
 
 /// What `e` in a pattern's body reads: its whole state for `Some("")`, or the
-/// field of the state with this name.
+/// field of the state with this name. `parameter` is the one of the body, with
+/// the file that declares it.
 fn state_field<'a>(
     graph: &Graph<'a, '_>,
-    parameter: &BindingPattern<'a>,
+    parameter: (&str, &BindingPattern<'a>),
     file: &str,
     e: &Expression<'a>,
     depth: usize,
@@ -216,7 +217,10 @@ fn state_field<'a>(
         return None;
     };
     let (file, symbol) = graph.symbol(file, id)?;
-    if let Some(field) = field(parameter, symbol) {
+    // Each file numbers its symbols from the start.
+    if file == parameter.0
+        && let Some(field) = field(parameter.1, symbol)
+    {
         return Some(field);
     }
     let source = &graph.sources[file.as_str()];
@@ -238,7 +242,7 @@ fn state_field<'a>(
 fn lists_of_optional_instances<'a>(
     graph: &mut Graph<'a, '_>,
     state: &Fields,
-    parameter: Option<&BindingPattern<'a>>,
+    parameter: Option<(&str, &BindingPattern<'a>)>,
     (file, source): (&str, &'a Expression<'a>),
 ) -> Result<Vec<String>> {
     let mut found = vec![];
@@ -263,6 +267,9 @@ fn lists_of_optional_instances<'a>(
             continue;
         }
         if let Some(call) = called(e) {
+            // `a.concat(b)` and `Array.from(b)` take the rows of an argument.
+            let arguments = call.arguments.iter().filter_map(|a| a.as_expression());
+            pending.extend(arguments.map(|argument| (file.clone(), argument)));
             if let Some(member) = call.callee.as_member_expression() {
                 pending.push((file, member.object()));
             }
@@ -530,7 +537,8 @@ pub(super) fn declarations<'a>(
                         }
                     }
                 }
-                let parameter = body.params.items.first().map(|p| &p.pattern);
+                let parameter = body.params.items.first();
+                let parameter = parameter.map(|p| (body_file.as_str(), &p.pattern));
                 for (module, source) in &listed {
                     let source = (module.as_str(), *source);
                     for name in lists_of_optional_instances(graph, &state, parameter, source)? {

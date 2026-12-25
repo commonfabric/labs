@@ -102,6 +102,52 @@ fn empty(e: &Expression) -> bool {
     matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
 }
 
+/// The list that `e` gives where an instance is there, if it gives no rows
+/// otherwise. A query reads no rows from the list of an absent instance, so the
+/// test adds nothing: `s.topic && s.topic.items`, `s.topic?.items ?? []` or
+/// `s.topic === undefined ? [] : s.topic.items`. `text` is the source.
+fn list_if_present<'e, 'a>(e: &'e Expression<'a>, text: &str) -> Option<&'e Expression<'a>> {
+    let written = |e: &Expression| {
+        let span = e.get_inner_expression().span();
+        text.get(span.start as usize..span.end as usize)
+    };
+    let absent = |e: &Expression| match e.get_inner_expression() {
+        Expression::NullLiteral(_) => true,
+        Expression::Identifier(id) => id.name == "undefined",
+        _ => false,
+    };
+    let (test, there, list) = match e.get_inner_expression() {
+        Expression::LogicalExpression(either) if either.operator.as_str() == "&&" => {
+            (&either.left, true, &either.right)
+        }
+        Expression::LogicalExpression(either) => {
+            return empty(&either.right).then_some(&either.left);
+        }
+        Expression::ConditionalExpression(c) if empty(&c.alternate) => {
+            (&c.test, true, &c.consequent)
+        }
+        Expression::ConditionalExpression(c) if empty(&c.consequent) => {
+            (&c.test, false, &c.alternate)
+        }
+        _ => return None,
+    };
+    let (tested, present) = match test.get_inner_expression() {
+        Expression::BinaryExpression(b) => {
+            let present = match b.operator.as_str() {
+                "!==" | "!=" => true,
+                "===" | "==" => false,
+                _ => return None,
+            };
+            let sides = [(&b.left, &b.right), (&b.right, &b.left)];
+            let (tested, _) = sides.into_iter().find(|(_, other)| absent(other))?;
+            (tested, present)
+        }
+        _ => (test, true),
+    };
+    let (instance, _) = member_of(list)?;
+    (present == there && written(tested) == written(instance)).then_some(list)
+}
+
 impl<'a> Lower<'a, '_> {
     pub(in crate::lower) fn presence_query(
         &mut self,
@@ -2035,12 +2081,9 @@ impl<'a> Lower<'a, '_> {
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
         }
-        // The query reads no rows from an absent list, so `?? []` adds nothing.
-        if let Expression::LogicalExpression(either) = e.get_inner_expression()
-            && either.operator.as_str() != "&&"
-            && empty(&either.right)
-        {
-            return self.list_source(pipe, &either.left, site, depth + 1);
+        let text = self.graph.sources[&file].program.source_text;
+        if let Some(list) = list_if_present(e, text) {
+            return self.list_source(pipe, list, site, depth + 1);
         }
         // A direct array member already has a named binding. Feed it to
         // the keyed list so its provider occurrences survive reordering.

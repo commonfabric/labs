@@ -2322,7 +2322,9 @@ impl<'a> Lower<'a, '_> {
                             requires_integrity: field.ty.requires_integrity,
                         },
                     );
-                    if !self.entry {
+                    // A page gets the fields of an instance by their names. The
+                    // lists of one that can be absent need a source without it.
+                    if !self.entry || absent {
                         self.plan.interface.member_inputs.insert(
                             input,
                             MemberInput {

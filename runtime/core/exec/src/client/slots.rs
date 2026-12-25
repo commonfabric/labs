@@ -801,6 +801,19 @@ impl render::Snapshot for Library<'_> {
                 );
             }
         }
+        // The list of an absent instance has no rows.
+        for (&list, member) in &plan.interface.member_inputs {
+            if let Some(instance) = inputs.get(&member.instance)
+                && matches!(*instance.value, Value::Undefined)
+            {
+                let nothing = QueryOutput {
+                    rows: vec![],
+                    existence: instance.label.clone(),
+                    cursors: Default::default(),
+                };
+                arrays.insert(list, nothing);
+            }
+        }
         let n = self.count.get();
         let page = self
             .pages

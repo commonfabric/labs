@@ -528,7 +528,7 @@ impl Read<'_> {
         )?;
         demand.begin(self.policy.time);
         if self.host.has_instances(self.policy.instance)
-            || self.host.lists_absent(verified.hash()).is_some()
+            || super::composition::lists_absent(verified)
         {
             demand.cache.park();
             self.host.compose_inputs(

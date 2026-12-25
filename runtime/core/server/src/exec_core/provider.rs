@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    directory::application::{Program, inputs, passed_on},
+    directory::application::{inputs, passed_on},
     resolve::Passed,
 };
 use commonfabric_core_exec::{
@@ -930,12 +930,6 @@ impl BrowserBindings {
         }
     }
 
-    /// The program of a plan that reads a list of an instance that can be absent.
-    pub(super) fn lists_absent(&self, plan: PlanHash) -> Option<&Program> {
-        let program = self.programs.get(&plan)?;
-        program.declaration().lists_absent().then_some(program)
-    }
-
     /// Supplies the lists that `parent` reads from instances that are absent.
     fn absent_inputs(
         &self,
@@ -943,11 +937,18 @@ impl BrowserBindings {
         browser: &BrowserSession,
         policy: &BrowserPolicy,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
-        let Some(program) = parent.plan.and_then(|hash| self.lists_absent(hash)) else {
+        let asset = parent
+            .plan
+            .and_then(|hash| self.assets.installed_plan(hash));
+        let Some(plan) = asset.map(|asset| asset.installed.verified()) else {
             return Ok(BTreeMap::new());
         };
+        if !composition::lists_absent(&plan) {
+            return Ok(BTreeMap::new());
+        }
         let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
-        program.declaration().absent_arguments(
+        composition::absent_lists(
+            &plan,
             caller.clearance(),
             &mut parent.dictionary,
             &mut parent.world,
@@ -1388,13 +1389,6 @@ pub(super) fn declares_instances(plan: &ExecutablePlan) -> bool {
     let instance = commonfabric_core_exec::space_instance::instance_interface;
     let mut slots = plan.inputs.values();
     slots.any(|slot| instance(plan, slot).is_some())
-}
-
-/// Whether a plan has an input that names an instance or nothing.
-pub(crate) fn names_absent(plan: &ExecutablePlan) -> bool {
-    super::composition::optional_instances(plan)
-        .next()
-        .is_some()
 }
 
 /// Whether a plan declares an instance input that this reader may not read. The
