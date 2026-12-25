@@ -62,6 +62,17 @@ impl Bench {
     fn get(&mut self, ids: &[[u8; 32]]) -> usize { self.s().read_accounted(|s| { let mut n = 0; for id in ids { n += s.get(RELATION, id)?.is_some() as usize } Ok(n) }).unwrap() }
     fn window(&mut self, index: Index, prefix: &[Option<Value>], reverse: bool, limit: u32, after: Option<Cursor>) -> usize {
         self.s().read_accounted(|s| Ok(s.ordered_page(RELATION, Window { index, class: 0, prefix, reverse, limit }, after.as_ref())?.len())).unwrap() }
+    /// Prints the pages of one cold read by identifier: rows held, mean, least, most.
+    fn one_row(&mut self, name: &str) {
+        let mut pages = vec![];
+        for _ in 0..60 {
+            self.empty_log(); self.s().read(|s| s.log_head()).unwrap(); self.s().take_work();
+            let i = self.rng.below(self.ids.len() as u64) as usize; let id = self.ids[i]; assert_eq!(self.get(&[id]), 1);
+            pages.push(self.s().take_work().pages_read);
+        }
+        pages.sort(); assert!(pages[0] > 0);
+        println!("{name}\t{}\t{}\t{:.3}\t{}\t{}", self.mode, self.ids.len(), pages.iter().sum::<u64>() as f64 / pages.len() as f64, pages[0], pages[pages.len() - 1]);
+    }
     fn reads(&mut self, when: &str) {
         for cold in [false, true] {
             let k = if cold { 400 } else { 1 };
@@ -78,15 +89,19 @@ impl Bench {
 }
 fn main() {
     let a: Vec<String> = std::env::args().collect(); let n: u64 = a[2].parse().unwrap(); let path = Path::new(&a[1]).join("space.sqlite"); std::fs::create_dir_all(&a[1]).unwrap();
-    let mut rng = Rng(0x9e3779b97f4a7c15); let mut body = String::new(); while body.len() < 8000 { body.push_str(&format!("{:x} ", rng.next())); }
+    let what = a.get(4).map_or("all", String::as_str); let seed: u64 = a.get(5).map_or(5, |s| s.parse().unwrap());
+    let mut rng = Rng(0x9e3779b97f4a7c15 ^ (seed << 7)); let mut body = String::new(); while body.len() < 8000 { body.push_str(&format!("{:x} ", rng.next())); }
     let mut store = Store::open(&path).unwrap(); store.install_plan(&plan()).unwrap();
-    let mut b = Bench { store: Some(store), path: path.clone(), ids: vec![], rng, seq: 0, mode: a[3].clone(), secret: SpaceIdentity::new(&[5; 32]), n, body };
+    let mut b = Bench { store: Some(store), path: path.clone(), ids: vec![], rng, seq: 0, mode: a[3].clone(), secret: SpaceIdentity::new(&[seed as u8; 32]), n, body };
+    let mut stop = 100u64;
     let t = Instant::now();
-    while b.seq < n { if b.seq % 1000 == 0 { b.empty_log() } let rows: Vec<Row> = (0..10.min(n - b.seq)).map(|_| b.row()).collect(); b.s().write(|w| { for r in &rows { w.upsert(RELATION, r)? } Ok(()) }).unwrap(); }
+    while b.seq < n { if b.seq % 1000 == 0 { b.empty_log() } let rows: Vec<Row> = (0..10.min(n - b.seq)).map(|_| b.row()).collect(); b.s().write(|w| { for r in &rows { w.upsert(RELATION, r)? } Ok(()) }).unwrap();
+        if what == "growth" && b.seq >= stop { b.one_row("GROWTH"); stop = stop * 107 / 100 + 1; } }
+    if what == "growth" { return }
     println!("{}\t{n}\tfill rows/s\t{:.0}\t0\t0\t0\t0", a[3], n as f64 / t.elapsed().as_secs_f64());
     b.store.take().unwrap().park().unwrap(); let size = std::fs::metadata(&path).unwrap().len(); b.store = Some(Store::open(&path).unwrap());
     println!("{}\t{n}\tfile bytes per row\t{}\t0\t0\t0\t0", a[3], size / n);
-    b.reads("");
+    if what == "all" { b.reads(""); }
     let writes = |b: &mut Bench| {
         b.empty_log(); b.get(&b.ids[..50.min(b.ids.len())].to_vec());
         b.time("insert a row", 600, false, |b| { let r = b.row(); b.s().write(|w| w.upsert(RELATION, &r)).unwrap(); 1 });
@@ -101,6 +116,7 @@ fn main() {
     // A tenth of the rows goes, and another tenth gets a body of another length.
     for k in 0..n / 10 { if k % 200 == 0 { b.empty_log() } let i = b.rng.below(b.ids.len() as u64) as usize; let id = b.ids.swap_remove(i); let j = b.rng.below(b.ids.len() as u64) as usize; let other = b.ids[j]; let len = 500 + (k * 37 % 3500) as usize; let text = b.body[..len].to_string();
         b.s().write(|w| { w.delete(RELATION, &id)?; let mut r = w.get(RELATION, &other)?.unwrap(); r.fields.insert(2, Value::Text(text.into())); r.version += 1; w.upsert(RELATION, &r) }).unwrap(); }
+    if what == "edits" { b.one_row("EDITS"); return }
     b.reads("after edits: ");
     b.store.take().unwrap().park().unwrap(); println!("{}\t{n}\tafter edits: file bytes per row\t{}\t0\t0\t0\t0", a[3], std::fs::metadata(&path).unwrap().len() / b.ids.len() as u64);
 }

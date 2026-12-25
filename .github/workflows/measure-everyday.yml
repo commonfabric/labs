@@ -35,11 +35,17 @@ jobs:
         run: |
           set -o pipefail
           program=runtime/core/target/release/examples/everyday
-          for rows in 1000 40000 215000; do
-            for run in 1; do
+          for seed in 5 6; do
+            for mode in random timed; do
+              rm -rf "$RUNNER_TEMP/store"
+              "$program" "$RUNNER_TEMP/store" 215000 "$mode" growth "$seed" | sed "s/^/FIGURE $seed /"
+            done
+          done
+          for rows in 300 500 700 1000 1300 1700 2200 3000 4000 5000 10000 20000; do
+            for seed in 5 6 7; do
               for mode in random timed; do
                 rm -rf "$RUNNER_TEMP/store"
-                "$program" "$RUNNER_TEMP/store" "$rows" "$mode" | sed "s/^/FIGURE $run /"
+                "$program" "$RUNNER_TEMP/store" "$rows" "$mode" edits "$seed" | sed "s/^/FIGURE $seed $rows /"
               done
             done
           done
