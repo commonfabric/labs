@@ -4,11 +4,15 @@
             "11361"
         ],
         "commit": "ef90d14ed2a6d958c5aa162fdad46d04fbdd3970",
+        "main": "ce2154d4941fa391c79709404094f38514458944",
         "kinds": [
-            "rust 2/2"
+            "previous deployment"
         ],
         "previous": [
             "430e8f536f"
+        ],
+        "extra": [
+            "open-tab"
         ]
     }
 ]
