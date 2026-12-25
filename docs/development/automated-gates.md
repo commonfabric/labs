@@ -65,9 +65,12 @@ installs them in an empty deployment, and then updates them with the code that
 the start of the changed server runs. The task fails where an update is refused.
 It prints the pattern, the reason, and the fields and numbers that differ. It
 runs where a change reaches the server, the compiler or one of these patterns,
-and like the comparison it finds nothing to do on `main`. It does not cover an
-earlier version that a deployment kept from before the base commit, or a Home
-whose own data does not fit an accepted update.
+and like the comparison it finds nothing to do on `main`.
+
+Two cases are not covered. A deployment can run a version from before the base
+commit, for example where its last releases failed. It then skips the versions
+between, and an update that the check accepts can be refused there. And a Home
+can hold data that does not fit an update that the save accepts.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:

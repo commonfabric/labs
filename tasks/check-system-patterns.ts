@@ -64,7 +64,8 @@ export function fault(
     `A server that runs the version of ${base} of these patterns refuses the ` +
     "version of this change and keeps the earlier one:",
     ...entries,
-    "Change the pattern or the compiler so that the update is accepted.",
+    "Change the pattern or the compiler so that the update is accepted. If you " +
+    "need the change as it is, bring it to a maintainer before you merge it.",
   ].join("\n");
 }
 
