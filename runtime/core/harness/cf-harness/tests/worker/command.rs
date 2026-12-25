@@ -446,7 +446,7 @@ async fn another_persons_press_gives_no_command() {
 /// number of the control.
 #[tokio::test]
 async fn an_agent_cannot_press_a_control_for_its_person() {
-    let mut bench = Bench::start(BAKERY).await;
+    let mut bench = Bench::start(BAKERY, true).await;
     let mut page = bench.open(1).await;
     let now = commonfabric_core_client::now();
     let link = Delegation::issue(
