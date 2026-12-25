@@ -323,6 +323,7 @@ mod tests {
         assert_eq!(page.requiring(&floor(concept)), part);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn readers_differ_by_what_is_known_about_a_space_and_not_by_the_time() {
         let alice = [Atom::User("did:key:alice".into())];
