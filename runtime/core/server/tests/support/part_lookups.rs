@@ -400,6 +400,7 @@ impl Page {
 
 /// A page in the first viewer's browser.
 pub(super) struct Tab {
+    root: u32,
     socket: Socket,
     browser: commonfabric_core_abi::Core,
 }
@@ -435,11 +436,12 @@ impl Tab {
         lock: &PlanLock,
         branch: Option<u64>,
     ) -> (Self, Vec<u8>) {
+        let view = lock.views.active["entry#Page.[UI]"];
         let mut tab = Self {
+            root: view,
             socket,
             browser: Default::default(),
         };
-        let view = lock.views.active["entry#Page.[UI]"];
         let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
         let request = request.encode_scoped(branch).unwrap();
         let reply = open_view(&mut tab.socket, request).await;
@@ -454,7 +456,8 @@ impl Tab {
     fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         let reply = self.browser.deliver(message);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as f64;
+        let clock = [b"CRAB\x01".as_slice(), &now.to_le_bytes()].concat();
         let render = self.browser.tick(&clock);
         assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
         render
@@ -464,21 +467,32 @@ impl Tab {
     /// the outcome.
     pub(super) async fn click_part(&mut self) -> Outcome {
         const CHILD: u32 = 1 << 31;
-        let places = (0..64).flat_map(|part| (0..64).map(move |binding| (part, binding)));
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as f64;
+        let mut replies = std::collections::BTreeSet::new();
+        let places = [self.root]
+            .into_iter()
+            .chain(0..32)
+            .chain((0..64).map(|part| CHILD + part))
+            .flat_map(|part| (0..64).map(move |binding| (part, binding)));
         let event = places.into_iter().find_map(|(part, binding)| {
-            let mut click = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes(), &[0]].concat();
-            for number in [CHILD + part, binding, 5] {
+            let mut click = [b"CRAB\x01".as_slice(), &now.to_le_bytes(), &[0]].concat();
+            for number in [part, binding, 5] {
                 click.extend(number.to_le_bytes());
             }
             click.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
             click.extend([0; 12]);
             let reply = self.browser.submit(&click);
-            // The event is the last part of the reply, after its length.
+            if replies.insert(reply.clone()) {
+                eprintln!(
+                    "PRESS reply {part} {binding} {:02x?}",
+                    &reply[..reply.len().min(60)]
+                );
+            }
+            // The event comes after its length.
             (4..reply.len()).find_map(|at| {
-                let (length, event) = (&reply[at - 4..at], &reply[at..]);
-                let whole = length == (event.len() as u32).to_le_bytes();
-                match ClientMessage::decode(event) {
-                    Ok(ClientMessage::Event(event)) if whole => Some(event),
+                let length = u32::from_le_bytes(reply[at - 4..at].try_into().unwrap()) as usize;
+                match ClientMessage::decode(reply.get(at..at + length)?) {
+                    Ok(ClientMessage::Event(event)) => Some(event),
                     _ => None,
                 }
             })
@@ -486,6 +500,12 @@ impl Tab {
         let event = event.expect("no part takes a click");
         let id = event.client_event_id.clone();
         eprintln!("PRESS argument {:02x?}", event.arguments);
+        eprintln!(
+            "PRESS event handler {} instance {:02x?} plan {:02x?}",
+            event.handler,
+            &event.instance[..4],
+            event.plan.map(|plan| plan[..4].to_vec())
+        );
         let bytes = ClientMessage::Event(event).encode().unwrap();
         self.socket
             .send(Message::Binary(bytes.into()))
