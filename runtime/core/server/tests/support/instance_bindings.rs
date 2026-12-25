@@ -10123,7 +10123,7 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
 // Prints who reads a value in a place that is declared for `CurrentPrincipal`.
 #[tokio::test]
 async fn measure_who_reads_a_private_place() {
-    use super::cross_space_verbs::holds;
+    use super::part_lookups::{Tab, paints};
     let import = r#"import {handler,listWithSkip,pattern,UI,type AllowListingSkip,type AnyOf,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
 type Me = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
 "#;
@@ -10195,28 +10195,24 @@ export const Page=pattern((s:PatternState<State>)=>({{add:add(s),[UI]:<p>{{s.kep
         let reply = invoke(&mut socket, request).await;
         eprintln!("READS {name}: {:?}", reply.outcomes[0].kind);
         for who in [1, 2, 3] {
-            let mut reader = server.connect(who).await;
-            let mut views = vec![];
-            for (path, &view) in &lock.views.active {
-                let bytes = read_bytes(&mut reader, app, view, vec![], None).await;
-                let kind = match ServerMessage::decode(&bytes) {
-                    Ok(ServerMessage::First(first)) => {
-                        let rows = String::from_utf8_lossy(&first.rows).replace('\0', "");
-                        let shown: String = rows
-                            .chars()
-                            .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                            .collect();
-                        format!("page [{shown}]")
-                    }
-                    other => format!("{other:?}"),
-                };
-                let utf8 = bytes.windows(8).any(|w| w == b"a secret");
-                views.push(format!(
-                    "{path} {kind} {} {utf8}",
-                    holds(&bytes, "a secret")
-                ));
-            }
-            eprintln!("READS {name} | person {who} | {views:?}");
+            // Opens the page as the shell does, with its lists.
+            let url = format!("ws://{}/ws", server.addr);
+            let mut reader = socket::authenticate_url(url.clone(), who).await;
+            let view = lock.views.active["entry#Page.[UI]"];
+            let reply = open_view(&mut reader, subscription(app.0, app.1, view)).await;
+            let views = if matches!(reply, ServerMessage::First(_)) {
+                let sent = reply.encode().unwrap();
+                let reader = socket::authenticate_url(url, who).await;
+                let (_, painted) = Tab::show(reader, name, app, &lock).await;
+                format!(
+                    "sent {}, painted {}",
+                    paints(&sent, "a secret"),
+                    paints(&painted, "a secret")
+                )
+            } else {
+                format!("{reply:?}")
+            };
+            eprintln!("READS {name} | person {who} | {views}");
         }
         locks.push((name, lock));
     }
