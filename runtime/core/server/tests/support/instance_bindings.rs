@@ -8368,8 +8368,8 @@ async fn a_root_reads_the_own_field_of_a_wrapper_whose_instance_is_elsewhere() {
     .await;
 }
 
-// A page cannot ask whether a method is unavailable. For a person who may not read
-// what it reads, the view fails as a whole, with and without a text editor.
+// A person who may not read an input of the card gets no answer from its method.
+// The page can ask for that, and the rest of it stays.
 #[tokio::test]
 async fn a_page_with_a_text_editor_withholds_a_method_as_any_other_page_does() {
     let dir = tempfile::tempdir().unwrap();
@@ -8395,11 +8395,8 @@ export const Page = pattern((s:PatternState<State>)=>({
         let app = instance(&mut owner, link.target, &page, n + 1, &[]).await;
         call_connect(&link.server, dir.path(), link.target, app, link.consumer).await;
         shows(open(&link.server, 1, app, &page).await, "marked");
-        let withheld = open(&link.server, 2, app, &page).await;
-        assert!(
-            matches!(withheld, ServerMessage::Refusal(_)),
-            "{withheld:?}"
-        );
+        let withheld = shows(open(&link.server, 2, app, &page).await, "gone");
+        assert!(!contains_value(&withheld.rows, text("marked")));
     }
     link.server.stop().await;
 }

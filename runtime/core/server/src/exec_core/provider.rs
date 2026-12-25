@@ -1059,8 +1059,9 @@ impl BrowserBindings {
     }
 
     /// Projects a provider under its own policies, with the instances that it
-    /// reads itself. Returns a reason if the actor may not read the provider, if
+    /// reads itself. Returns nothing if the actor may not read the provider, if
     /// one of its wishes is refused, or if the image lacks some of its state.
+    /// The provider then counts as failed, as it does for an ordinary page.
     ///
     /// The image holds the rows of every provider that a declared input names.
     /// `read` loads the rows of any other provider from the store.
@@ -1080,8 +1081,7 @@ impl BrowserBindings {
         mut demand: Option<&mut Demand>,
         depth: usize,
         read: Option<&projection::Read>,
-    ) -> HostResult<Result<(composition::Frame, world::Projected<'w>, Role), UnavailableReason>>
-    {
+    ) -> HostResult<Option<(composition::Frame, world::Projected<'w>, Role)>> {
         let instance = *provider.as_bytes();
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
@@ -1093,7 +1093,7 @@ impl BrowserBindings {
             time.saturating_mul(1000).try_into()?,
         )?
         else {
-            return Ok(Err(UnavailableReason::Refused));
+            return Ok(None);
         };
         let mut guard = worlds.project(
             plan,
@@ -1128,7 +1128,7 @@ impl BrowserBindings {
                 if missing.iter().any(|&r| !loads_alone(plan, r, input(r))) {
                     let error = Box::<dyn std::error::Error + Send + Sync>::from;
                     diagnostics::provider(&*error("Missing provider state"));
-                    return Ok(Err(UnavailableReason::Error));
+                    return Ok(None);
                 }
                 guard.activate(read, missing)?;
             }
@@ -1164,7 +1164,7 @@ impl BrowserBindings {
                 // A refused wish withdraws this provider. The caller continues
                 // with the others, so that the consumer can recover in any order.
                 Err(error) if demand.is_some() && error.is::<roots::WishRefused>() => {
-                    return Ok(Err(UnavailableReason::Refused));
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             };
@@ -1192,7 +1192,7 @@ impl BrowserBindings {
             root.positions().space_position,
         );
         let role = policy.viewer_role.ok_or("Missing reader role")?;
-        Ok(Ok((frame, guard, role)))
+        Ok(Some((frame, guard, role)))
     }
 
     /// Follows authenticated input edges in the reader's image. The provider
@@ -1367,14 +1367,14 @@ impl BrowserBindings {
                 .get(PlanHash(edge.provider))
                 .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
             let mut sources = BTreeMap::new();
-            let unavailable_field = |parent: &mut world::Projection, field, path| {
+            let unavailable_field = |parent: &mut world::Projection, field, path, reason| {
                 let slot = (id, interface, Some(field));
                 let audience = passed_on(&mut parent.dictionary, &audience, path)?;
                 parent.world.member_values.remove(&slot);
-                parent.world.member_unavailable.insert(
-                    slot,
-                    Datum::new(commonfabric_core_exec::Value::Bool(true), audience),
-                );
+                parent
+                    .world
+                    .member_unavailable
+                    .insert(slot, Datum::new(reason, audience));
                 HostResult::Ok(())
             };
             if delegated {
@@ -1388,7 +1388,7 @@ impl BrowserBindings {
                 composition::Frame::project_view(&mut parent.world, id, interface, &known, view);
                 let owners = self.member_owners(edge, contract, &consumer, &reach)?;
                 for (field, path) in owners.missing {
-                    unavailable_field(parent, field, path)?;
+                    unavailable_field(parent, field, path, Value::Bool(true))?;
                 }
                 for (instance, (owner, path, members)) in owners.found {
                     sources.insert(instance, (owner, path, Some(members)));
@@ -1401,7 +1401,7 @@ impl BrowserBindings {
                 let unavailable = |parent: &mut world::Projection| {
                     if let Some(members) = &selected {
                         for &field in &members.fields {
-                            unavailable_field(parent, field, path.clone())?;
+                            unavailable_field(parent, field, path.clone(), Value::Bool(true))?;
                         }
                     } else {
                         crate::directory::application::unavailable_instance(
@@ -1449,31 +1449,32 @@ impl BrowserBindings {
                         read,
                     )?
                 } else {
-                    Err(UnavailableReason::Error)
+                    None
                 };
                 if let (Some(demand), Some(before)) = (demand.as_deref_mut(), before) {
                     demand.leave(before);
                 }
-                let (frame, mut guard, role) = match projected {
-                    Ok(projected) => projected,
-                    Err(UnavailableReason::Error) => {
-                        // The other providers of a spread do not count then.
-                        supplied.clear();
-                        let known = passed_on(&mut parent.dictionary, &audience, path)?;
-                        crate::directory::application::unavailable_instance(
-                            &mut parent.world,
-                            &consumer,
-                            id,
-                            interface,
-                            known,
-                            UnavailableReason::Error,
-                        );
-                        break;
-                    }
-                    Err(_) => {
-                        unavailable(parent)?;
+                let Some((frame, mut guard, role)) = projected else {
+                    if let Some(members) = selected.as_ref().filter(|m| m.queries.is_empty()) {
+                        for &field in &members.fields {
+                            let reason = Value::Reason(UnavailableReason::Error);
+                            unavailable_field(parent, field, path.clone(), reason)?;
+                        }
                         continue;
                     }
+                    // Only the whole instance can say that a method is missing. The
+                    // other providers of a spread do not count then.
+                    supplied.clear();
+                    let known = passed_on(&mut parent.dictionary, &audience, path)?;
+                    crate::directory::application::unavailable_instance(
+                        &mut parent.world,
+                        &consumer,
+                        id,
+                        interface,
+                        known,
+                        UnavailableReason::Error,
+                    );
+                    break;
                 };
                 let site = composition::ReferenceSite {
                     handle: id,
@@ -1874,7 +1875,10 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             Vec::new()
         } else if plan.interface.delegate.is_some() {
             let owners = host.member_owners(&edge, contract, reader, &reach)?;
-            missing = owners.missing;
+            missing.extend(owners.missing.into_iter().map(|(field, path)| {
+                let refused = Value::Bool(true);
+                (field, path, refused)
+            }));
             owners.found.into_values().collect()
         } else if reader.accepts_slot(interface, &plan) {
             let members = composition::MemberSelection {
@@ -1912,35 +1916,32 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 )
                 .unwrap_or_else(|error| {
                     diagnostics::provider(&*error);
-                    Err(UnavailableReason::Error)
+                    None
                 })
             } else {
-                Err(UnavailableReason::Error)
+                None
             };
             demand.leave(before);
-            let (frame, mut guard, role) = match projected {
-                Ok(projected) => projected,
-                // A contract with nothing but methods has no field that says so.
-                Err(reason) if plan.interface.delegate.is_none() => return Ok(Some(reason)),
-                Err(UnavailableReason::Error) => {
-                    // The other providers of a wrapper do not count then. That this
-                    // one fails tells where the wrapper's input leads.
-                    let known = passed_on(labels, &existence, path)?;
-                    crate::directory::application::unavailable_instance(
-                        world,
-                        reader,
-                        id,
-                        interface,
-                        known,
-                        UnavailableReason::Error,
-                    );
-                    return Ok(None);
-                }
-                Err(_) => {
-                    let fields = members.fields.into_iter();
-                    missing.extend(fields.map(|field| (field, path.clone())));
+            let Some((frame, mut guard, role)) = projected else {
+                if plan.interface.delegate.is_some() && members.queries.is_empty() {
+                    missing.extend(members.fields.into_iter().map(|field| {
+                        let failed = Value::Reason(UnavailableReason::Error);
+                        (field, path.clone(), failed)
+                    }));
                     continue;
                 }
+                // Only the whole instance can say that a method is missing. The
+                // other providers of a wrapper do not count then.
+                let known = passed_on(labels, &existence, path)?;
+                crate::directory::application::unavailable_instance(
+                    world,
+                    reader,
+                    id,
+                    interface,
+                    known,
+                    UnavailableReason::Error,
+                );
+                return Ok(None);
             };
             let site = composition::ReferenceSite {
                 handle: id,
@@ -1988,14 +1989,13 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                 return Ok(None);
             }
         }
-        for (field, path) in missing {
+        for (field, path, reason) in missing {
             let slot = (id, interface, Some(field));
             let known = passed_on(labels, &existence, path)?;
             world.member_values.remove(&slot);
-            world.member_unavailable.insert(
-                slot,
-                Datum::new(commonfabric_core_exec::Value::Bool(true), known),
-            );
+            world
+                .member_unavailable
+                .insert(slot, Datum::new(reason, known));
         }
         let (known, shown) = if plan.interface.delegate.is_some() {
             let passed = host.field_provider(&edge, "[UI]", &reach)?;
