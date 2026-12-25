@@ -129,6 +129,9 @@ pub struct LabelDictionary {
     recent: [Option<(LabelId, Arc<AccessRequirements>, bool)>; 2],
     access_time: Option<u64>,
     access: DictionaryMap<(LabelId, Arc<AccessRequirements>), bool>,
+    /// The labels that a computation used, while [`Self::traced`] runs it.
+    #[cfg(not(target_arch = "wasm32"))]
+    trace: Option<Vec<TimedLabel>>,
 }
 
 impl Default for LabelDictionary {
@@ -163,6 +166,57 @@ impl LabelDictionary {
             recent: [None, None],
             access_time: None,
             access: DictionaryMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            trace: None,
+        }
+    }
+
+    /// Runs `compute` and joins the labels that it used, each without the clauses that
+    /// `clearance` does not meet. What a reader is told of a value that is withheld from
+    /// them has this label: it depends on everything that they could have read on the
+    /// way. The joined label of the value does not tell this, since a clause for one
+    /// person absorbs a clause for that person and another one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn traced<T>(
+        &mut self,
+        clearance: &Clearance,
+        compute: impl FnOnce(&mut Self) -> T,
+    ) -> Result<(T, TimedLabel), KernelFault> {
+        let outer = self.trace.replace(vec![]);
+        let result = compute(self);
+        let used = std::mem::replace(&mut self.trace, outer).unwrap_or_default();
+        let mut met = self.public();
+        for label in &used {
+            self.note(label);
+            let (clauses, integrity, units) = {
+                let label = self.resolve(label)?;
+                (
+                    label.confidentiality().to_vec(),
+                    label.integrity().to_vec(),
+                    label.exchange_units().to_vec(),
+                )
+            };
+            for clause in clauses {
+                let clause = crate::Label {
+                    confidentiality: vec![clause],
+                    integrity: integrity.clone(),
+                };
+                let clause = self.intern(FactoredLabel::new(clause, units.clone())?)?;
+                if self.can_access_id(clearance, &clause)? {
+                    met = self.join_ids(&met, &clause)?;
+                }
+            }
+        }
+        Ok((result, met))
+    }
+
+    /// Records a label that a computation uses.
+    fn note(&mut self, _label: &TimedLabel) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(trace) = &mut self.trace
+            && !trace.contains(_label)
+        {
+            trace.push(_label.clone());
         }
     }
 
@@ -377,6 +431,8 @@ impl LabelDictionary {
         observation: &TimedLabel,
         observed: bool,
     ) -> Result<TimedLabel, KernelFault> {
+        self.note(value);
+        self.note(observation);
         let original = self.resolve(value)?;
         if original.integrity().is_empty() {
             return self.join_ids(value, observation);
@@ -402,6 +458,8 @@ impl LabelDictionary {
         left: &TimedLabel,
         right: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        self.note(left);
+        self.note(right);
         if left.resolved.is_some() || right.resolved.is_some() {
             return self.intern(self.resolve(left)?.join(self.resolve(right)?));
         }
@@ -557,6 +615,7 @@ impl LabelDictionary {
         label: &TimedLabel,
         value_digest: Option<&str>,
     ) -> Result<bool, KernelFault> {
+        self.note(label);
         let class = self.get(label.class_id)?;
         self.check_clearance_position(clearance)?;
         let resolved = label.resolved.as_deref().unwrap_or(&class.0);

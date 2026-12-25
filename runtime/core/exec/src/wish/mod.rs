@@ -82,7 +82,7 @@ pub struct Sources {
     local: Option<[u8; 32]>,
     roots: BTreeMap<[u8; 32], Offers>,
     absent: BTreeSet<(PlanHash, InputId)>,
-    withheld: BTreeSet<(PlanHash, InputId)>,
+    withheld: BTreeMap<(PlanHash, InputId), TimedLabel>,
     matches: Rc<RefCell<Matches>>,
     /// Hears of a wish that asks for another type than the one on offer.
     pub misfit: Option<Rc<dyn Fn(Misfit)>>,
@@ -108,9 +108,10 @@ impl Sources {
     }
 
     /// Records that the host binds this wish of a plan without a value,
-    /// because the reader may not read the offer.
-    pub fn withhold(&mut self, plan: PlanHash, input: InputId) {
-        self.withheld.insert((plan, input));
+    /// because the reader may not read the offer. `label` is as
+    /// [`Evaluator::withheld_wish`] gives it.
+    pub fn withhold(&mut self, plan: PlanHash, input: InputId, label: TimedLabel) {
+        self.withheld.insert((plan, input), label);
     }
 
     pub fn no_root(&mut self, space: [u8; 32]) {
@@ -261,6 +262,21 @@ impl Evaluator<'_> {
                 labels,
             )
             .map_err(|_| Unavailable::Refused)?;
+        let declared = match provider.interface.outputs[&shape.view].label {
+            LabelExpr::Declared { policy } => world
+                .policies
+                .get(&policy)
+                .cloned()
+                .ok_or(Unavailable::Refused)?,
+            _ => labels.public(),
+        };
+        // The plan of the root alone decides here, so the absence tells nothing.
+        if !labels
+            .can_access_id(self.session.clearance(), &declared)
+            .map_err(|_| Unavailable::Refused)?
+        {
+            return Err(Unavailable::Withheld);
+        }
         let mut counters = EvalCounters::default();
         let mut output = Evaluator::new(
             &provider,
@@ -296,14 +312,6 @@ impl Evaluator<'_> {
                 crate::instances::rename_handles(&mut row.record, &|id| root.handle(reader, id));
             }
         }
-        let declared = match provider.interface.outputs[&shape.view].label {
-            LabelExpr::Declared { policy } => world
-                .policies
-                .get(&policy)
-                .cloned()
-                .ok_or(Unavailable::Refused)?,
-            _ => labels.public(),
-        };
         if declared != labels.public() {
             output.existence = cfc::observe(labels, &output.existence, &declared)
                 .map_err(|_| Unavailable::Refused)?;
@@ -315,24 +323,43 @@ impl Evaluator<'_> {
     /// optional wish whose offer is withheld, as they do where nothing is
     /// offered. A view can tell the two apart.
     pub fn wish(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Unavailable> {
-        match self.resolved(id, labels) {
-            Err(Unavailable::Withheld) if !self.isolated && self.optional_wish(id) => {
-                Ok(Datum::new(Value::Undefined, labels.public()))
-            }
-            result => result,
+        if self.isolated || !self.optional_wish(id) {
+            return self.resolved(id, labels);
+        }
+        match self.traced(id, labels)? {
+            (Err(Unavailable::Withheld), label) => Ok(Datum::new(Value::Undefined, label)),
+            (result, _) => result,
         }
     }
 
-    /// Whether a handler or a rule goes on without the wish `id`, which the
-    /// host has bound without a value.
-    pub(crate) fn goes_without(&self, id: InputId) -> bool {
-        let bound = (self.plan.hash(), id);
-        !self.isolated && self.world.wishes.withheld.contains(&bound) && self.optional_wish(id)
+    /// The label of the absence of a wish that a handler or a rule goes on without,
+    /// because the host has bound it without a value.
+    pub(crate) fn goes_without(&self, id: InputId) -> Option<&TimedLabel> {
+        let label = self.world.wishes.withheld.get(&(self.plan.hash(), id))?;
+        (!self.isolated && self.optional_wish(id)).then_some(label)
     }
 
-    /// Whether the reader may not read the offer for the wish `id`.
-    pub fn withheld_wish(&self, id: InputId, labels: &mut LabelDictionary) -> bool {
-        matches!(self.resolved(id, labels), Err(Unavailable::Withheld))
+    /// The label of the absence of the wish `id`, if the reader may not read its offer.
+    pub fn withheld_wish(&self, id: InputId, labels: &mut LabelDictionary) -> Option<TimedLabel> {
+        let (result, label) = self.traced(id, labels).ok()?;
+        matches!(result, Err(Unavailable::Withheld)).then_some(label)
+    }
+
+    /// Resolves a wish. The label is that of its absence if the offer is withheld: it
+    /// depends on everything that decided this and that the reader may read (VIEW-83).
+    #[allow(clippy::type_complexity)]
+    fn traced(
+        &self,
+        id: InputId,
+        labels: &mut LabelDictionary,
+    ) -> Result<(Result<Datum, Unavailable>, TimedLabel), Unavailable> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return labels
+            .traced(self.session.clearance(), |labels| self.resolved(id, labels))
+            .map_err(|_| Unavailable::Refused);
+        // The server decides about an event, and a browser holds no such offer.
+        #[cfg(target_arch = "wasm32")]
+        Ok((self.resolved(id, labels), labels.public()))
     }
 
     /// Resolves one scalar or record, preserving the source's observations.
