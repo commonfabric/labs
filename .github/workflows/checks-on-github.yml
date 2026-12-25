@@ -1,0 +1,163 @@
+# Runs the checks that a person otherwise runs on their own machine before a
+# merge, for the commits in .github/checks-on-github/entries.json. Each commit
+# is merged with the main of the moment. This file is on a branch of its own
+# and is not for main.
+name: Checks on GitHub
+
+on:
+  push:
+    branches: [claude/checks-on-github]
+
+# A push with a longer list waits for the run before it.
+concurrency:
+  group: checks-on-github
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  INSTALL_TIMEOUT_MINUTES: &install-timeout 10
+  BUILD_TIMEOUT_MINUTES: &build-timeout 30
+  WORK_TIMEOUT_MINUTES: &work-timeout 60
+  JOB_TIMEOUT_MINUTES: &job-timeout 75
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: *install-timeout
+    outputs:
+      main: ${{ steps.plan.outputs.main }}
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - name: 📥 Check out the list
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 🗺️ Make two jobs of each entry
+        id: plan
+        run: |
+          main=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+          jobs=$(jq -c '[.[] | . + {kind: "previous deployment"}, . + {kind: "tests"}
+            | .previous |= join(" ")]' .github/checks-on-github/entries.json)
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  check:
+    name: "${{ matrix.entry.name }}: ${{ matrix.entry.kind }}"
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: *job-timeout
+    permissions:
+      contents: read
+      # The check downloads the program of an earlier publication.
+      actions: read
+    strategy:
+      fail-fast: false
+      # The organization's runners are shared with every pull request.
+      max-parallel: 4
+      matrix:
+        entry: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      MAIN: ${{ needs.plan.outputs.main }}
+      NAME: ${{ matrix.entry.name }}
+      COMMIT: ${{ matrix.entry.commit }}
+      PREVIOUS: ${{ matrix.entry.previous }}
+      SECONDS_OF_TESTS: ${{ matrix.entry.seconds }}
+    steps:
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.entry.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 📥 Check out the checks
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: checks-on-github
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Outside the tree, so that the tree has only the files of the commit.
+      - name: 📥 Merge main
+        run: |
+          mv checks-on-github "$RUNNER_TEMP/tools"
+          echo "CHECKS=$RUNNER_TEMP/tools/.github/checks-on-github" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/tools/.github/checks-on-github/tree.sh" "$COMMIT" "$MAIN" "$NAME"
+
+      - name: 🦕 Set up Deno
+        timeout-minutes: *install-timeout
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      # As compiled-row-publish.yml builds the program of a publication.
+      - name: 🔧 Install the toolchain and the browser build tools
+        if: matrix.entry.kind == 'previous deployment'
+        timeout-minutes: *install-timeout
+        working-directory: runtime/core
+        run: |
+          rustup show
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: 🏗️ Build the browser assets
+        if: matrix.entry.kind == 'previous deployment'
+        timeout-minutes: *build-timeout
+        run: deno task row-assets
+
+      - name: 🏗️ Build cf with the browser build embedded
+        if: matrix.entry.kind == 'previous deployment'
+        timeout-minutes: *build-timeout
+        working-directory: runtime/core
+        run: cargo build --locked --release -p commonfabric-core-cf --features embed-assets
+
+      - name: 🧪 Go on with the deployment of a published cf, and back
+        if: matrix.entry.kind == 'previous deployment'
+        timeout-minutes: *build-timeout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/tools"
+          # The commits are a list of words, and splitting them is the point.
+          # shellcheck disable=SC2086
+          "$CHECKS/previous.sh" "$GITHUB_WORKSPACE/runtime/core/target/release/cf" $PREVIOUS
+
+      # It reports a finding and does not fail the job.
+      - name: 🔎 Run Clippy
+        if: ${{ !cancelled() && matrix.entry.kind == 'previous deployment' }}
+        continue-on-error: true
+        timeout-minutes: *build-timeout
+        run: '"$CHECKS/clippy.sh" "$MAIN"'
+
+      # As a lane of deno.yml.
+      - name: 🔍 Install the dependencies
+        if: matrix.entry.kind == 'tests'
+        timeout-minutes: *install-timeout
+        uses: ./.github/actions/deno-install
+
+      - name: 🔧 Prepare the runner for every kind of test
+        if: matrix.entry.kind == 'tests'
+        timeout-minutes: *build-timeout
+        run: deno run -A --no-check --config deno.jsonc "$CHECKS/runner.ts"
+
+      - name: ♻️ Restore the runtime's Rust dependencies
+        if: matrix.entry.kind == 'tests'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+
+      # The script replaces the shell, so that a run past the bound still ends
+      # its tests and writes its report.
+      - name: 🧪 Run the tests that the pull request's CI leaves out
+        if: matrix.entry.kind == 'tests'
+        timeout-minutes: *work-timeout
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          exec deno run -A --no-check --unstable-lazy-dynamic-imports \
+            --config deno.jsonc "$CHECKS/tests.ts" "$MAIN" "$SECONDS_OF_TESTS"
