@@ -1823,6 +1823,15 @@ const copy = handler<void, State>((_, s) => { s.copies.push({text: s.title}); })
 export const Page = pattern((s: PatternState<State>) => ({copy: copy(s), [UI]: <p>{s.title}</p>}));
 "#;
 
+/// Shows the title only in an embedded part.
+const PASS: &str = r#"
+import {pattern, type PatternState, type Text, UI} from "@commonfabric/pattern-language";
+const Part = pattern((s: PatternState<{line: string}>) => ({[UI]: <b>{s.line}</b>}));
+export const Page = pattern((s: PatternState<{title: Text}>) => ({
+    title: s.title, [UI]: <div><Part line={s.title}/></div>
+}));
+"#;
+
 /// A page of somebody else whose title is linked to a field of the first person's
 /// list. The second person is its guest.
 struct LinkedPage {
@@ -1838,8 +1847,9 @@ struct LinkedPage {
     _dir: tempfile::TempDir,
 }
 
-/// Declares the list with the type `items`. `private` labels the instance that has it.
-async fn linked_page(items: &str, private: bool) -> LinkedPage {
+/// Declares the list with the type `items`. `private` labels the instance that has
+/// it. `shown` is the pattern of the page that has the link.
+async fn linked_page(items: &str, private: bool, shown: &str) -> LinkedPage {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -1852,7 +1862,7 @@ async fn linked_page(items: &str, private: bool) -> LinkedPage {
     let guest = [("guest", text(&did(&id(2))))];
     let app = instance(&mut owner, target, &page, 2, &guest).await;
     send_text(&mut owner, app, "write", "item", 3).await;
-    let reader = pattern(&mut owner, target, COPY, 4).await;
+    let reader = pattern(&mut owner, target, shown, 4).await;
     server.stop().await;
 
     let mut store = Store::open(database(dir.path(), target.0)).unwrap();
@@ -1958,7 +1968,7 @@ async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
         // Here the instance itself is private, and not its pattern.
         (list.to_owned(), true, only(1), none),
     ] {
-        let test = linked_page(&items, private).await;
+        let test = linked_page(&items, private, COPY).await;
         for ((person, reads), copies) in (1..).zip(reads).zip(copies) {
             let case = format!("{items}, private instance {private}, person {person}");
             let answer = open(&test.server, person, test.linked, &test.reader).await;
@@ -1979,36 +1989,50 @@ async fn a_linked_field_has_the_readers_that_its_pattern_declares() {
 }
 
 /// A session that reads for another person reads a linked field with the access of
-/// that person, within the limit of the grant.
+/// that person, within the limits of the grant. The page shows the value itself or
+/// passes it to a part. Nothing that a session without the access receives has it.
 #[tokio::test]
 async fn a_session_reads_a_linked_field_for_the_person_who_may_read_it() {
+    use super::observations::{read_grant, read_grant_for};
     let items = r#"Default<{title: Confidential<string, Person<"OWNER">>}[], []>"#;
-    let mut test = linked_page(items, false).await;
     let ui = "entry#Page.[UI]";
-    let view = test.reader.views.active[ui];
-    let list = test.page.views.active[ui];
+    // The page is in space 10.
     let grants = [
-        (None, false),
-        (Some(super::observations::read_grant(10, true)), false),
-        (Some(super::observations::read_grant(10, false)), true),
+        ("no grant", None, false),
+        ("no labels", Some(read_grant(10, true)), false),
+        ("another space", Some(read_grant_for(&[11], false)), false),
+        ("this space", Some(read_grant(10, false)), true),
     ];
-    for member in [true, false] {
-        if !member {
-            let revoke = SpaceVerb::Revoke(person(2));
-            commit(&mut test.owner, test.target, 30, revoke).await;
-        }
-        for (grant, reads) in &grants {
-            let case = format!("member {member}, grant {}, reads {reads}", grant.is_some());
-            for (app, view) in [(test.linked, view), (test.app, list)] {
-                let url = format!("ws://{}/ws", test.server.addr);
-                let (mut tab, _) =
-                    socket::open_with_reader(url, 2, socket::browser(), grant.as_deref()).await;
-                let answer = open_view(&mut tab, subscription(app.0, app.1, view)).await;
-                assert_eq!(gives(&answer, "item"), *reads, "{case}: {answer:?}");
+    for (page, shown) in [("shows", COPY), ("passes", PASS)] {
+        let mut test = linked_page(items, false, shown).await;
+        let view = test.reader.views.active[ui];
+        let list = test.page.views.active[ui];
+        for member in [true, false] {
+            if !member {
+                let revoke = SpaceVerb::Revoke(person(2));
+                commit(&mut test.owner, test.target, 30, revoke).await;
+            }
+            for (name, grant, reads) in &grants {
+                for (app, view) in [(test.linked, view), (test.app, list)] {
+                    let own = app == test.app;
+                    let case = format!("{page}, own {own}, member {member}, {name}");
+                    let url = format!("ws://{}/ws", test.server.addr);
+                    let (mut tab, _) =
+                        socket::open_with_reader(url, 2, socket::browser(), grant.as_deref()).await;
+                    let answer = open_view(&mut tab, subscription(app.0, app.1, view)).await;
+                    assert_eq!(gives(&answer, "item"), *reads, "{case}: {answer:?}");
+                    if *reads {
+                        continue;
+                    }
+                    // Somebody else can open the page only as a member of its space.
+                    if member || matches!(answer, ServerMessage::First(_)) {
+                        assert_withheld(answer, "item");
+                    }
+                }
             }
         }
+        test.server.stop().await;
     }
-    test.server.stop().await;
 }
 
 /// The role is an input of the page that has the list. A page that only links to
@@ -2016,7 +2040,7 @@ async fn a_session_reads_a_linked_field_for_the_person_who_may_read_it() {
 #[tokio::test]
 async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
     let items = r#"Default<{title: Confidential<string, readonly [UserRole<"guest">]>}[], []>"#;
-    let mut test = linked_page(items, false).await;
+    let mut test = linked_page(items, false, COPY).await;
     let url = format!("ws://{}/ws", test.server.addr);
     let mut open_page = socket::authenticate_url(url, 2).await;
     let view = test.reader.views.active["entry#Page.[UI]"];
