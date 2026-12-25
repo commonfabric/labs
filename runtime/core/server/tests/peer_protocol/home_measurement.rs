@@ -178,39 +178,34 @@ impl Real {
                 instance: made.row(),
             };
             let root = Argument::Text(made.instance.to_string().as_str().into());
-            let fields = [("root", root), ("target", target)].into();
-            real.event(&mut session, "addProfile", fields, true, 9_000 + n)
-                .await;
+            let fields = vec![("root", root), ("target", target)];
+            session.call("addProfile", fields, 230 + n as u8).await;
             session.committed().await;
         }
         drop(owner);
         real
     }
 
-    /// Sends an event as a caller of an export does, or as a page does.
+    /// Sends an event of the page to its handler `name`.
     async fn event(
         &self,
         session: &mut Session,
         name: &str,
         arguments: BTreeMap<&str, Argument>,
-        export: bool,
         n: usize,
     ) {
         let (plan, hash) = &self.pair.plan;
-        let mut verbs = plan.interface.verbs.iter();
-        let verb = verbs.find(|(_, v)| v.name.current == name.into());
-        let verb = *verb.unwrap().0;
-        let mut handlers = plan.handlers.iter();
-        let handler = handlers.find(|(_, h)| h.exported_verb == Some(verb));
-        let (handler, definition) = handler.unwrap();
+        let mut names = self.lock.handlers.active.iter();
+        let handler = names.find(|(path, _)| path.ends_with(&format!("#{name}")));
+        let (_, handler) = handler.unwrap_or_else(|| panic!("{:?}", self.lock.handlers.active));
+        let definition = &plan.handlers[&HandlerId(*handler)];
         let TypeDef::Row { fields } = &plan.types[definition.argument_row_type.0 as usize] else {
-            panic!("A verb takes a row")
+            panic!("A handler takes a row")
         };
-        let names = &self.lock.verb_fields()[&verb.0];
-        assert_eq!(names.len(), fields.len(), "{names:?}");
-        let ids = names.iter().zip(fields.keys());
-        let arguments =
-            ids.filter_map(|(name, id)| Some((id.0, arguments.get(name.as_str())?.clone())));
+        assert_eq!(arguments.len(), fields.len(), "{fields:?}");
+        // The fields have their numbers in the order of their names.
+        let ids = fields.keys().map(|id| id.0);
+        let arguments = ids.zip(arguments.into_values());
         session.sequence += 1;
         let mut signed = Signed {
             request_id: session.sequence,
@@ -224,7 +219,7 @@ impl Real {
                 action: Action::Event(Box::new(Event {
                     target: interaction::Target {
                         instance: self.pair.home.row(),
-                        handler: if export { verb.0 } else { handler.0 },
+                        handler: *handler,
                         owning_row: None,
                     },
                     plan_hash: hash.0,
@@ -233,11 +228,7 @@ impl Real {
                     arguments: encode_arguments(&arguments.collect()).unwrap(),
                     dependencies: vec![],
                     session_scope_values: vec![],
-                    authority: if export {
-                        Authority::Export
-                    } else {
-                        Authority::Ordinary
-                    },
+                    authority: Authority::Ordinary,
                 })),
             }),
             signature: vec![],
@@ -326,7 +317,7 @@ impl Real {
                 let fields = [("did", text("")), ("name", text(&name))].into();
                 let before = page.bytes;
                 let start = Instant::now();
-                self.event(&mut page.session, "addSpace", fields, false, self.presses)
+                self.event(&mut page.session, "addSpace", fields, self.presses)
                     .await;
                 let (mut outcome, mut update) = (None, None);
                 while outcome.is_none() || (tab == "spaces" && update.is_none()) {
