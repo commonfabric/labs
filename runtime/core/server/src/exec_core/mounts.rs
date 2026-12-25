@@ -472,15 +472,20 @@ fn mount(
                     let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
                         return Some(());
                     };
-                    let program =
-                        source.program(request.instance.as_slice().try_into().ok()?, *use_id)?;
+                    let Some(program) =
+                        source.program(request.instance.as_slice().try_into().ok()?, *use_id)
+                    else {
+                        return Some(());
+                    };
                     let pattern = program.declaration();
                     if !host.accepts_slot(interface, &pattern.plan) {
-                        return None;
+                        return Some(());
                     }
                     let mut mapped = BTreeMap::new();
                     for (id, binding) in &captures {
-                        let input = pattern.contract_input(ExportFieldId(id.0)).ok()?;
+                        let Ok(input) = pattern.contract_input(ExportFieldId(id.0)) else {
+                            return Some(());
+                        };
                         mapped.insert(input, binding.clone());
                     }
                     captures = mapped;
@@ -488,7 +493,9 @@ fn mount(
                         && let Value::Reference(Reference::Pattern { bindings, .. }) = &*v.value
                     {
                         for (id, value) in bindings {
-                            let input = pattern.contract_input(ExportFieldId(id.0)).ok()?;
+                            let Ok(input) = pattern.contract_input(ExportFieldId(id.0)) else {
+                                return Some(());
+                            };
                             configured.insert(input, value.clone());
                         }
                     }

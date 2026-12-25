@@ -611,9 +611,11 @@ instance of the sub-pattern's template per item.
   (LANG-92). In the browser all parts share the page's budget, so reaching a
   limit there refuses the page. The server gives each part a limit of its own,
   and a part that reaches it loses only its place. The server's log names the
-  pattern of a sub-pattern that it could not draw. The server also draws no instance inside
-  itself, at any depth, and at most 12 levels of instances and sub-patterns.
-  The place where such a chain ends shows the same text.
+  pattern of a sub-pattern that it could not draw. A stored reference to a
+  pattern that its space no longer has shows nothing (DATA-78). The server also
+  draws no instance inside itself, at any depth, and at most 12 levels of
+  instances and sub-patterns. The place where such a chain ends shows the same
+  text.
 
 ### Pending events
 
