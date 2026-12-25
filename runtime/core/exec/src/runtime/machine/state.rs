@@ -424,10 +424,6 @@ impl Machine<'_, '_, '_> {
             }
         }
         self.use_read_label(&value.label)?;
-        // The host withholds a value without the evidence that it needs.
-        if value.withheld() && !self.isolated {
-            return Err(Failure::read_refused());
-        }
         if self.trace_reads {
             self.overlay
                 .reads

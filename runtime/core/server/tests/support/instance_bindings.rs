@@ -2636,7 +2636,7 @@ fn assert_withdrawn(delta: &[u8]) {
 }
 
 /// Whether rows say that a value is withheld from their reader.
-fn withholds(rows: &[u8], delta: bool) -> bool {
+pub(super) fn withholds(rows: &[u8], delta: bool) -> bool {
     use commonfabric_core_ir::plan::UnavailableReason::Refused;
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     let edits = decode_projection(rows, delta).unwrap();

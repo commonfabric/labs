@@ -1496,8 +1496,12 @@ async fn an_event_stores_a_value_whose_label_is_new_to_its_space() {
             let shown = read_rows(reader, spaces.view, field).await;
             assert_value(&shown, Value::Number(1f64.to_bits()));
         }
-        let hidden = answered(&mut other, spaces.view, field).await;
-        assert!(matches!(hidden, ServerMessage::Refusal(_)), "{hidden:?}");
+        let ServerMessage::First(hidden) = answered(&mut other, spaces.view, field).await else {
+            panic!("{name}")
+        };
+        assert!(super::instance_bindings::withholds(&hidden.rows, false));
+        let value = Value::Number(1f64.to_bits());
+        assert!(!contains_value(&hidden.rows, value), "{hidden:?}");
     }
     spaces.stop().await;
 }

@@ -1825,6 +1825,13 @@ fn assert_wish_refused(reply: &FrameMessage, name: &str) {
     );
 }
 
+/// The view opens and says that its value is withheld. Returns its rows.
+async fn withheld_rows(socket: &mut Socket, app: Space, view: u32) -> Vec<u8> {
+    let rows = rows(socket, app, view, None).await;
+    assert!(instance_bindings::withholds(&rows, false), "{rows:?}");
+    rows
+}
+
 async fn assert_hidden(socket: &mut Socket, app: Space, view: u32) {
     assert!(matches!(
         read(socket, app, view, vec![], None).await,
@@ -6961,9 +6968,11 @@ async fn a_label_that_the_runtime_loosened_reaches_stored_rows_and_spares_carrie
     let app = notes.app;
     invoke_unit(&mut notes.owner, app, "write", 5).await;
     invoke_unit(&mut notes.owner, app, "take", 6).await;
+    let constant = || Value::text(&"a constant".into());
     let mut reader = notes.server.connect(3).await;
     for view in [note, copy] {
-        assert_hidden(&mut reader, app, view).await;
+        let hidden = withheld_rows(&mut reader, app, view).await;
+        assert!(!contains_value(&hidden, constant()));
     }
 
     let edited = format!("{NOTES}// edited\n");
@@ -6979,15 +6988,10 @@ async fn a_label_that_the_runtime_loosened_reaches_stored_rows_and_spares_carrie
     // Both fields were written before the save. The constant has no label of its
     // own. The copy carries the label that its source had when it was read.
     let mut reader = notes.server.connect(3).await;
-    assert_value(
-        &rows(&mut reader, app, note, None).await,
-        Value::text(&"a constant".into()),
-    );
-    assert_hidden(&mut reader, app, copy).await;
-    assert_value(
-        &rows(&mut notes.owner, app, copy, None).await,
-        Value::text(&"a constant".into()),
-    );
+    assert_value(&rows(&mut reader, app, note, None).await, constant());
+    let hidden = withheld_rows(&mut reader, app, copy).await;
+    assert!(!contains_value(&hidden, constant()));
+    assert_value(&rows(&mut notes.owner, app, copy, None).await, constant());
     notes.server.stop().await;
 }
 
@@ -7203,7 +7207,7 @@ async fn a_value_written_back_before_the_runtime_opens_a_field_stays_closed() {
     let shown = rows(&mut notes.owner, app, done, None).await;
     assert_value(&shown, Value::Bool(false));
     let mut reader = notes.server.connect(3).await;
-    assert_hidden(&mut reader, app, done).await;
+    withheld_rows(&mut reader, app, done).await;
     notes.server.stop().await;
 }
 
