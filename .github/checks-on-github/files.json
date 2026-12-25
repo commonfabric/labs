@@ -10,9 +10,9 @@
       "files": "runtime/client/integration/trusted.browser.test.ts,runtime/client/integration/parity-browser.test.ts"
     },
     {
-      "name": "client serve, chat and smoke",
+      "name": "client serve, chat and thread",
       "files": "runtime/client/integration/serve.test.ts,runtime/client/test/chat-extensions/conformance.browser.test.ts,runtime/client/test/chat-extensions/drafts.browser.test.ts",
-      "script": "runtime/client/integration/profile-smoke.ts"
+      "script": "bash base/pattern-language/fabrichat/run.sh browser thread"
     }
   ]
 }

@@ -85,13 +85,13 @@ jobs:
       - name: 🧪 Run the script
         id: script
         if: ${{ !cancelled() && matrix.group.script }}
-        timeout-minutes: 25
+        timeout-minutes: 40
         env:
           SCRIPT: ${{ matrix.group.script }}
         run: |
           git log -1 --oneline
-          (cd runtime/core && cargo build --locked --bins)
-          deno run -A "$SCRIPT" && echo "== $SCRIPT passed"
+          (cd runtime/core && cargo fetch --locked)
+          bash -c "$SCRIPT" && echo "== $SCRIPT passed"
 
       # A failure that main has too is no failure of the pull request.
       - name: 🧪 Run what failed on main
@@ -110,7 +110,7 @@ jobs:
               --config deno.jsonc "$RUNNER_TEMP/checks/tests.ts" again origin/main "$FAILED_TESTS" || code=1
           fi
           if [ "$SCRIPT_RESULT" = failure ]; then
-            (cd runtime/core && cargo build --locked --bins)
-            if deno run -A "$SCRIPT"; then echo "== on main $SCRIPT passed"; else echo "== on main $SCRIPT failed"; code=1; fi
+            (cd runtime/core && cargo fetch --locked)
+            if bash -c "$SCRIPT"; then echo "== on main $SCRIPT passed"; else echo "== on main $SCRIPT failed"; code=1; fi
           fi
           exit "$code"
