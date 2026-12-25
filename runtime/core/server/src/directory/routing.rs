@@ -16975,7 +16975,10 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         space.submit(shared, &mut turn, 1, &limited, "one")?;
         space.copies(shared, &mut turn, space.relation("text"), 0..total - 2, true)?;
         if old > 0 {
-            space.copies(shared, &mut turn, runs, 1_000_000..1_000_000 + old, true)?;
+            for from in (0..old).step_by(500) {
+                let ids = 1_000_000 + from..1_000_000 + (from + 500).min(old);
+                space.copies(shared, &mut turn, runs, ids, true)?;
+            }
             // The older events do not use the allowance of what follows.
             tokio::time::sleep(Duration::from_millis(1_500)).await;
         }
