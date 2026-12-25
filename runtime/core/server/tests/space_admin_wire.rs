@@ -2686,7 +2686,7 @@ export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}
     let word = |text: &str| Value::text(&text.into());
     let count = |members: f64| Value::Number(members.to_bits());
     for value in [word("Writer"), word("Member"), count(2.0)] {
-        assert_value(&first.dictionaries.identifiers, value);
+        assert_value(&first.rows, value);
     }
     // The role of the viewer changes, and then that of somebody else. A frame
     // has only the values that differ.
@@ -2716,8 +2716,11 @@ export const Page = pattern((s: PatternState<{notes:Default<{text:string}[],[]>}
         commit(&mut owner, target, nonce, change).await;
         let (frame, ended) = FrameMessage::decode_batch(&receive(&mut ana).await).unwrap();
         assert!(ended.is_empty(), "{nonce}");
+        let [delta] = &frame.deltas[..] else {
+            panic!("{nonce} {frame:?}")
+        };
         for value in values {
-            assert_value(&frame.dictionaries.identifiers, value);
+            assert_value(&delta.delta, value);
         }
     }
     commit(&mut owner, target, 16, SpaceVerb::Revoke(person(2))).await;
