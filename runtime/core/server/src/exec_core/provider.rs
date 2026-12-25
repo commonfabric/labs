@@ -1184,7 +1184,6 @@ impl BrowserBindings {
             let mut supplied = BTreeMap::new();
             for (edge, path, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection| {
-                    eprintln!("TEMPORARY provider unavailable");
                     if let Some(members) = &selected {
                         for &field in &members.fields {
                             unavailable_field(parent, field, path.clone())?;
