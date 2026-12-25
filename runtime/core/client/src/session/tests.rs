@@ -1,6 +1,7 @@
 //! Signed loopback sessions share one socket and reuse the same request IDs.
 
 use super::*;
+use crate::Label;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
 use commonfabric_core_protocol::lifecycle::open_bytes;
 use commonfabric_core_protocol::protocol::ClientMessage;
@@ -1042,6 +1043,129 @@ async fn a_refused_writing_session_leaves_the_previous_one() -> Result<()> {
     assert!(client.writer.is_some());
     client.submit_through(None)?;
     assert!(client.writer.is_none());
+    Ok(())
+}
+
+/// Answers the resolution and description of a space, whose existence has
+/// `label`.
+async fn describe_space(peer: &mut Socket, space: Id, label: Option<Label>) -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::{
+        describe::{Describe, Described},
+        outcome::ObservationLabel,
+        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
+    };
+    let target = Resolve::decode(&binary(peer).await?).unwrap();
+    assert!(target.address.ends_with("/~space"), "{}", target.address);
+    let (lineage, plan) = (LineageId([4; 32]), PlanHash([5; 32]));
+    let resolved = ResolvedMessage {
+        seq: 1,
+        request_id: target.request_id,
+        result: Resolved::Found {
+            kind: Kind::Instance { lineage, plan },
+            space,
+            entity: [6; 32],
+            canonical: target.address,
+        },
+    };
+    send(peer, 0, resolved.encode().unwrap()).await?;
+    let request = Describe::decode(&binary(peer).await?).unwrap();
+    let description = Described {
+        origins: None,
+        seq: 2,
+        request_id: request.request_id,
+        lineage,
+        plan_hash: plan,
+        system: false,
+        exports: vec![],
+        existence: label.map(|label| ObservationLabel { id: 1, label }),
+        indexes: vec![],
+    };
+    send(peer, 0, description.encode().unwrap()).await
+}
+
+#[tokio::test]
+async fn the_label_of_a_space_is_the_one_the_server_states() -> Result<()> {
+    let readers = Label {
+        confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("did:ada".into())]],
+        ..Default::default()
+    };
+    for stated in [Some(Label::default()), Some(readers), None] {
+        let dir = tempfile::tempdir()?;
+        let (mut client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+        let row = crate::at(
+            &client.home_address()?,
+            crate::Entity::Row([6; 32]),
+            vec!["items".into()],
+        )?;
+        let space = client.principal().digest();
+        let respond = describe_space(&mut peer, space, stated.clone());
+        let ask = async { Ok(client.space_label(&row).await.ok()) };
+        // A space with no stated label is an error, not a public space.
+        assert_eq!(tokio::try_join!(ask, respond)?.0, stated);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_reading_session_learns_what_the_writing_one_is_not_told() -> Result<()> {
+    use commonfabric_core_protocol::{
+        outcome::{self, Disposition, Shown, Value},
+        outcome_query::{OutcomeQuery, Settled, SettledState},
+        protocol::{EventOutcome, FrameMessage, Outcome},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    let (writer, mut writer_peer) = journal_session(journal.clone()).await?;
+    client.submit_through(Some(writer))?;
+    let instance = crate::at(&client.home_address()?, crate::Entity::Row([6; 32]), vec![])?;
+    let verb = crate::at(&instance, crate::Entity::Row([6; 32]), vec!["reset".into()])?;
+    let id = [7; 32];
+    assert_eq!(client.journaled_target(id)?, None);
+    let space = client.principal().digest();
+    let receipt = |disposition| outcome::Outcome {
+        event: Some(id.to_vec()),
+        request: None,
+        generation: 1,
+        disposition,
+        observation: None,
+    };
+    let respond = async {
+        describe_target(&mut peer, space).await?;
+        let signed = interaction::Signed::decode(&binary(&mut writer_peer).await?).unwrap();
+        let interaction::Body::Invoke(event) = signed.body else {
+            panic!("Expected a signed verb call")
+        };
+        assert_eq!(event.client_event_id, id);
+        let hidden = FrameMessage {
+            seq: 1,
+            replies: vec![EventOutcome {
+                client_event_id: id.to_vec(),
+                kind: Outcome::Receipt(Box::new(receipt(Disposition::Undisclosed))),
+            }],
+            ..Default::default()
+        };
+        send(&mut writer_peer, 0, hidden.encode_batch(1, &[]).unwrap()).await?;
+        let query = OutcomeQuery::decode(&binary(&mut peer).await?).unwrap();
+        assert_eq!(query.client_event_id, id);
+        let settled = Settled {
+            seq: 3,
+            request_id: query.request_id,
+            state: SettledState::Found(receipt(Disposition::Committed {
+                positions: Default::default(),
+                result: Shown::Value(Value::Unit),
+                minted: vec![],
+            })),
+        };
+        send(&mut peer, 0, settled.encode().unwrap()).await
+    };
+    let call = async { client.call(&verb, json!({}), id, &mut |_| Ok(false)).await };
+    let (outcome, ()) = tokio::try_join!(call, respond)?;
+    assert_eq!(outcome["status"], "committed", "{outcome}");
+    assert_eq!(client.journaled_target(id)?, Some(instance));
+    assert!(journal.list(true)?.is_empty());
     Ok(())
 }
 
