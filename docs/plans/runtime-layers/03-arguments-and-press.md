@@ -51,7 +51,8 @@ limit", or none.
 (`server/src/directory/gesture.rs`) compares the signed digests with the
 server's own, and refuses a session that acts for somebody. `review_action`
 (`server/src/directory/application/windows.rs`) evaluates the view again. The
-sent arguments have to equal the server's `captures`, which then replace them.
+arguments that come from rows have to equal the server's `captures`, which then
+replace them. What the person entered is checked against its signed digest.
 A press on "Post" with a private draft is therefore refused today: the evidence
 is valid, and nothing releases. Nothing checks that the person could see the
 control.
