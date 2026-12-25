@@ -451,6 +451,10 @@ pub struct BrowserCore {
     pending: Vec<Pending>,
     /// Presses that are no event yet, in the order in which they were made.
     waiting: Vec<waiting::Waiting>,
+    /// Lets no press wait, as in the page of an older build. The tests of the
+    /// server use it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub never_waits: bool,
     session_local: Vec<SessionOverlay>,
     // Only paints register templates. Changes queued between paints
     // survive a failed publication and precede the next diff.
@@ -1761,6 +1765,8 @@ impl BrowserCore {
             gesture.event_type.index_key(),
             b"input" | b"change" | b"cf-input" | b"cf-change"
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let entry = entry || self.never_waits;
         if !session_local
             && !reviewed
             && !entry

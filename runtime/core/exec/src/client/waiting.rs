@@ -306,33 +306,123 @@ pub(super) fn shown_by(
         .unwrap_or_else(|| views::session_fields(plan, policy, std::iter::once(view)))
 }
 
-/// Whether a value in the code can depend on more than the operands that lead
-/// to it, because the code changes a variable or a local collection, reads a
-/// query, or returns early.
-fn hides_operands(plan: &ExecutablePlan, body: &Block) -> bool {
-    use Operation::*;
-    let mut nested = Vec::new();
-    for instruction in &body.instructions {
-        instruction.operation.push_blocks(&mut nested);
-    }
-    while let Some(block) = nested.pop() {
-        if matches!(block.exit, Exit::Return { .. }) {
-            return true;
+/// A value that the outer block of a function computes, or a variable.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Node {
+    Slot(ValueId),
+    Local(LocalId),
+    /// The answer to a query. The code does not show what it depends on.
+    Query,
+}
+
+/// The nodes from which each node of a function can get its value.
+#[derive(Default)]
+struct Sources(PlanTable<Node, PlanSet<Node>>);
+
+impl Sources {
+    /// Reads the outer block of a function. Returns `None` if a nested block
+    /// can end the function.
+    fn of(plan: &ExecutablePlan, body: &Block) -> Option<Self> {
+        let plain = |ty: TypeId| {
+            matches!(
+                plan.types.get(ty.0 as usize),
+                Some(
+                    TypeDef::Unit
+                        | TypeDef::Bool
+                        | TypeDef::Number
+                        | TypeDef::Int
+                        | TypeDef::Decimal { .. }
+                        | TypeDef::String
+                        | TypeDef::Principal
+                        | TypeDef::Time
+                        | TypeDef::Date
+                        | TypeDef::Enum { .. }
+                        | TypeDef::Reference { .. }
+                )
+            )
+        };
+        // The types of the slots, in their order.
+        let mut types = body.parameters.clone();
+        let mut sources = Self::default();
+        for instruction in &body.instructions {
+            let mut found = Found::default();
+            found.visit(plan, &instruction.operation)?;
+            let mut from = found.reads;
+            (instruction.operation.clone()).visit_operands(|slot| {
+                from.insert(Node::Slot(*slot));
+            });
+            if let Some(ty) = instruction.result {
+                let slot = ValueId(types.len() as u32);
+                sources.add(Node::Slot(slot), &from);
+                types.push(ty);
+            }
+            for &local in &found.sets {
+                sources.add(local, &from);
+            }
+            if !found.changes {
+                continue;
+            }
+            // Each list or map that it takes can now hold the other values.
+            // The same one can also be in what it was taken from.
+            let holds = |node: &Node| match node {
+                Node::Slot(slot) => !types.get(slot.0 as usize).is_some_and(|ty| plain(*ty)),
+                Node::Local(_) => true,
+                Node::Query => false,
+            };
+            let mut changed = PlanSet::new();
+            let mut pending: Vec<_> = from.iter().copied().filter(holds).collect();
+            while let Some(node) = pending.pop() {
+                if changed.insert(node)
+                    && let Some(origins) = sources.0.get(&node)
+                {
+                    pending.extend(origins.iter().copied().filter(holds));
+                }
+            }
+            for &node in &changed {
+                sources.add(node, &from);
+            }
         }
-        for instruction in &block.instructions {
-            instruction.operation.push_blocks(&mut nested);
-        }
+        Some(sources)
     }
-    let mut seen = PlanSet::new();
-    let mut pending = vec![body];
-    while let Some(body) = pending.pop() {
-        let mut calls = Vec::new();
-        let found = body.contains_op(|operation| {
+
+    fn add(&mut self, node: Node, from: &PlanSet<Node>) {
+        self.0.entry(node).or_default().extend(from.iter().copied());
+    }
+}
+
+/// What an operation does besides computing a value from its operands.
+#[derive(Default)]
+struct Found {
+    reads: PlanSet<Node>,
+    sets: PlanSet<Node>,
+    /// Whether it changes a list, a map or a set.
+    changes: bool,
+}
+
+impl Found {
+    /// Adds what the operation does, also in its blocks and in the functions
+    /// that it calls. Returns `None` if a block can end the function.
+    fn visit(&mut self, plan: &ExecutablePlan, operation: &Operation) -> Option<()> {
+        use Operation::*;
+        let mut called = PlanSet::new();
+        // The variables and the exits of a called function are its own.
+        let mut pending = vec![(operation, false)];
+        while let Some((operation, inner)) = pending.pop() {
             match operation {
-                Call { function, .. } => calls.push(*function),
-                LocalSet { .. }
-                | Query { .. }
-                | ArrayPush { .. }
+                LocalGet { local } if !inner => {
+                    self.reads.insert(Node::Local(*local));
+                }
+                LocalSet { local, .. } if !inner => {
+                    self.sets.insert(Node::Local(*local));
+                }
+                Query { .. }
+                | QueryRef { .. }
+                | OutputRead { .. }
+                | TextSearch { .. }
+                | Nearest { .. } => {
+                    self.reads.insert(Node::Query);
+                }
+                ArrayPush { .. }
                 | ArrayPop { .. }
                 | ArrayShift { .. }
                 | ArraySet { .. }
@@ -345,24 +435,24 @@ fn hides_operands(plan: &ExecutablePlan, body: &Block) -> bool {
                 | MapClear { .. }
                 | SetAdd { .. }
                 | SetDelete { .. }
-                | SetClear { .. } => return true,
+                | SetClear { .. } => self.changes = true,
+                Call { function, .. } if called.insert(*function) => {
+                    let body = &plan.functions.get(function.0 as usize)?.body;
+                    pending.extend(body.instructions.iter().map(|i| (&i.operation, true)));
+                }
                 _ => {}
             }
-            false
-        });
-        if found {
-            return true;
-        }
-        for id in calls {
-            if seen.insert(id) {
-                let Some(called) = plan.functions.get(id.0 as usize) else {
-                    return true;
-                };
-                pending.push(&called.body);
+            let mut blocks = Vec::new();
+            operation.push_blocks(&mut blocks);
+            for block in blocks {
+                if !inner && matches!(block.exit, Exit::Return { .. }) {
+                    return None;
+                }
+                pending.extend(block.instructions.iter().map(|i| (&i.operation, inner)));
             }
         }
+        Some(())
     }
-    false
 }
 
 /// The fields of the tab in the queries that a handler reads.
@@ -401,7 +491,7 @@ fn trace(
 ) -> Option<PlanKeys<FieldUse>> {
     let query = plan.queries.get(&plan.views.get(&view)?.query)?;
     let Operator::ApplyWithArguments {
-        sources,
+        sources: rows_of,
         arguments,
         function,
         ..
@@ -413,41 +503,43 @@ fn trace(
     let Exit::Return { value: Some(rows) } = body.exit else {
         return None;
     };
-    if hides_operands(plan, body) {
-        return None;
-    }
+    let sources = Sources::of(plan, body)?;
     let record = views::single_record(body, rows)?;
     let (_, Operation::RecordNew { fields }) = views::producer(body, record)? else {
         return None;
     };
-    let mut pending = vec![fields.iter().find(|entry| entry.field == column.0)?.value];
+    let column = fields.iter().find(|entry| entry.field == column.0)?.value;
+    let mut pending = vec![Node::Slot(column)];
     let mut seen = PlanSet::new();
     let mut found = PlanKeys::new();
-    while let Some(slot) = pending.pop() {
-        if !seen.insert(slot) {
+    while let Some(node) = pending.pop() {
+        if !seen.insert(node) {
             continue;
         }
-        let index = slot.0 as usize;
-        if index < body.parameters.len() {
-            let argument = arguments.get(index.checked_sub(sources.len())?)?;
-            let id = match argument {
-                QueryArgument::Parameter { id }
-                | QueryArgument::GuardedParameter { id, .. }
-                | QueryArgument::ComputeWithParameter { id, .. } => id,
-                QueryArgument::Constant { .. } => continue,
-                _ => return None,
-            };
-            let parameter = query.parameters.iter().find(|given| given.id == *id)?;
-            if let ParameterSource::Input { input } = parameter.source
-                && let Some(field) = policy.inputs.get(&input)
-                && of_tab(plan, field)
-            {
-                found.insert(field.clone());
-            }
+        pending.extend(sources.0.get(&node).into_iter().flatten().copied());
+        let index = match node {
+            Node::Slot(slot) => slot.0 as usize,
+            Node::Local(_) => continue,
+            Node::Query => return None,
+        };
+        if index >= body.parameters.len() {
             continue;
         }
-        let (_, operation) = views::producer(body, slot)?;
-        (operation.clone()).visit_operands(|operand| pending.push(*operand));
+        let argument = arguments.get(index.checked_sub(rows_of.len())?)?;
+        let id = match argument {
+            QueryArgument::Parameter { id }
+            | QueryArgument::GuardedParameter { id, .. }
+            | QueryArgument::ComputeWithParameter { id, .. } => id,
+            QueryArgument::Constant { .. } => continue,
+            _ => return None,
+        };
+        let parameter = query.parameters.iter().find(|given| given.id == *id)?;
+        if let ParameterSource::Input { input } = parameter.source
+            && let Some(field) = policy.inputs.get(&input)
+            && of_tab(plan, field)
+        {
+            found.insert(field.clone());
+        }
     }
     Some(found)
 }

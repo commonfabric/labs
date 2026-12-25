@@ -41,6 +41,13 @@ impl Core {
         reply(guest_write(bytes))
     }
 
+    /// Sends each press at once, as the page of an older build does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn never_waits(&mut self) {
+        self.browser.never_waits = true;
+    }
+
     /// Applies a server message using the row-client CRAB envelope.
     pub fn deliver(&mut self, bytes: &[u8]) -> Vec<u8> {
         let result = self.deliver_message(bytes);

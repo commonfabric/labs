@@ -843,6 +843,13 @@ impl Harness {
         }
     }
 
+    /// Lets a viewer send each press at once, as the page of an older build
+    /// does (CLIENT-141).
+    #[allow(dead_code)]
+    pub fn never_waits(&mut self, index: usize) {
+        self.viewers[index].core.never_waits();
+    }
+
     /// Dispatch, paint the immediate result, then settle any outbound event.
     pub async fn fire(&mut self, actor: usize, gesture: Gesture<'_>) -> Delivery {
         let submission = self.submit(actor, gesture);

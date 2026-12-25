@@ -118,10 +118,11 @@ async fn both(app: &mut Harness, first: Gesture<'_>, second: Gesture<'_>) -> [De
 
 #[tokio::test]
 async fn a_second_press_does_not_use_a_text_again() {
-    for name in ["File", "Count"] {
+    for (name, sent) in [("File", false), ("Count", true)] {
         let mut app = open().await;
         let [_, second] = both(&mut app, click(name), click(name)).await;
-        assert!(second.outcome.is_none(), "{name}");
+        // The handler of "Count" reads the text itself, and finds none.
+        assert_eq!(second.outcome.is_some(), sent, "{name}");
         assert_eq!(texts(app.view(1), "li"), ["Lunch"], "{name}");
         assert!(!app.view(0).refused, "{name}");
         app.shutdown().await;
@@ -144,6 +145,16 @@ async fn a_press_uses_what_the_press_before_it_chose() {
     let [_, second] = both(&mut app, click("Next"), click("Next")).await;
     committed(&second);
     assert_eq!(texts(app.view(1), "p"), ["1", "3", "0"]);
+    app.shutdown().await;
+}
+
+/// The page takes the value to the server that the handler found, and not the
+/// one that the page's own run gave to the field.
+#[tokio::test]
+async fn a_handler_that_sets_a_field_and_reads_it_counts_once() {
+    let mut app = open().await;
+    committed(&app.fire(0, click("Next")).await);
+    assert_eq!(texts(app.view(1), "p"), ["0", "1", "0"]);
     app.shutdown().await;
 }
 
