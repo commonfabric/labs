@@ -1,8 +1,18 @@
 [
   {
-    "pulls": [11166],
-    "previous": ["42d6fba577"],
-    "kinds": ["previous deployment", "rust 1/2", "rust 2/2", "typescript", "clippy"],
-    "commit": "25dbc82b3459d9ebf54df38dcb388d706dd2d73a"
+    "pulls": [
+      11168
+    ],
+    "previous": [
+      "430e8f536f"
+    ],
+    "kinds": [
+      "previous deployment",
+      "rust 1/2",
+      "rust 2/2",
+      "typescript",
+      "clippy"
+    ],
+    "commit": "b3d8c0a6b5b66da0708fa6567f62dabc5a58a5b5"
   }
 ]
