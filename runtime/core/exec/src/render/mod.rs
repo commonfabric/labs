@@ -385,9 +385,16 @@ impl Builder<'_, '_, '_> {
                     Ok(value) if value.reason().is_none() => {
                         (self.show_hole)(id, *key, target, value)?
                     }
-                    // Text says that its value is withheld. An attribute and a
-                    // property keep their default.
-                    Ok(value) if value.withheld() && hole.sink == SinkClass::Text => {
+                    // Text says that its value is withheld, and so does a control,
+                    // which then takes no input (VIEW-83). Another property and an
+                    // attribute keep their default.
+                    Ok(value)
+                        if value.withheld()
+                            && matches!(
+                                hole.sink,
+                                SinkClass::Text | SinkClass::ComponentProperty { .. }
+                            ) =>
+                    {
                         Some(value.clone())
                     }
                     _ => None,

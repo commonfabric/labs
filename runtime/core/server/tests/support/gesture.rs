@@ -92,6 +92,7 @@ pub struct Element {
     pub text: String,
     pub attributes: BTreeMap<String, String>,
     pub value: String,
+    pub disabled: bool,
     events: Vec<String>,
 }
 
