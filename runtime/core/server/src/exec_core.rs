@@ -22,6 +22,7 @@ use diagnostics::{Failure, report};
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 pub(crate) mod fixture;
+mod revisions;
 pub(crate) mod roots;
 mod seed;
 pub(crate) use seed::{bound_columns, bound_value, missing_singletons};
@@ -249,7 +250,7 @@ pub struct BrowserBindings {
     indexes: BTreeMap<RelationKey, Vec<Index>>,
     peers: BTreeMap<SessionId, Peer>,
     retry: Option<Arc<RetrySubscriptions>>,
-    revisions: BTreeMap<RelationKey, u64>,
+    revisions: revisions::Revisions,
     /// The batch at which the image was last loaded from the store.
     loaded: u64,
     sites: text::Sites,
@@ -496,7 +497,7 @@ impl BrowserBindings {
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
             retry: None,
-            revisions: BTreeMap::new(),
+            revisions: Default::default(),
             loaded: 0,
             sites: Default::default(),
             columns: Default::default(),
@@ -3111,8 +3112,8 @@ impl Bindings for BrowserBindings {
         Ok(None)
     }
 
-    fn stage_release(&mut self, root: &image::Root) {
-        self.root = Some(root.clone());
+    fn stage_release(&mut self, root: &image::Root, report: &BatchReport) {
+        self.advance_root(root, report.durable.batch, &report.changed);
     }
 
     fn publish(&mut self, root: &image::Root) {
@@ -3367,6 +3368,18 @@ pub(crate) fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
 }
 
 impl BrowserBindings {
+    /// Installs the image after a batch, which changed the rows `changed`.
+    fn advance_root(
+        &mut self,
+        root: &image::Root,
+        batch: u64,
+        changed: &[commonfabric_core_store::sequencer::RowKey],
+    ) {
+        if let Some(before) = self.root.replace(root.clone()) {
+            self.revisions.attribute(&before, root, batch, changed);
+        }
+    }
+
     fn release_batch(
         &mut self,
         resources: SpaceResources,
@@ -3386,9 +3399,7 @@ impl BrowserBindings {
         self.publication
             .reconcile_instances(resources.sequencer.store())?;
         self.publication.position = resources.labels.position();
-        for &(key, _) in &report.changed {
-            self.revisions.insert(key, report.durable.batch);
-        }
+        self.revisions.commit(report.durable.batch, &report.changed);
         if self.root_required() {
             let root = root.clone();
             self.publish_roots(
@@ -3674,7 +3685,7 @@ pub trait Bindings {
         Ok(None)
     }
     fn publish(&mut self, _root: &image::Root) {}
-    fn stage_release(&mut self, root: &image::Root) {
+    fn stage_release(&mut self, root: &image::Root, _report: &BatchReport) {
         self.publish(root);
     }
 
@@ -4574,7 +4585,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         }
         resources.worlds.committed(&report);
         if let Some(image) = &self.image {
-            self.bindings.stage_release(image.sequenced());
+            self.bindings.stage_release(image.sequenced(), &report);
         }
         let mut delivery = self.bindings.release(resources, events, report)?;
         if !rejected.is_empty() {

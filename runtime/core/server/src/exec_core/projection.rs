@@ -89,7 +89,7 @@ pub(super) struct Read<'a> {
     pub labels: &'a LabelStore,
     pub policy: &'a BrowserPolicy,
     pub identity: &'a SpaceIdentity,
-    pub revisions: &'a BTreeMap<RelationKey, u64>,
+    pub revisions: &'a revisions::Revisions,
     pub store: &'a Store,
 }
 
@@ -286,12 +286,23 @@ impl Read<'_> {
         Ok(false)
     }
 
-    /// The batch of the last change to `relation`. A commit without a list of
-    /// its rows makes the space load its image again, which counts as a change
-    /// to each relation.
+    /// The batch of the last change to the rows of `relation` that this reader
+    /// can see. A commit without a list of its rows makes the space load its
+    /// image again, which counts as a change to each relation.
     fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
-        let changed = self.revisions.get(&key(plan, relation)).copied();
-        changed.unwrap_or(0).max(self.host.loaded)
+        let key = key(plan, relation);
+        let selection = &self.host.installations[&self.policy.instance].selection;
+        let changed = match (&selection.directory, plan.relations[&relation].scope) {
+            // As in `Selection::visible`.
+            (Some(inputs), scope @ (Scope::PerSpace | Scope::PerUser)) => {
+                let instance = inputs.collection_instance(relation);
+                let owner =
+                    crate::directory::application::owner(instance, self.actor.principal.0, scope);
+                self.revisions.of(key, owner)
+            }
+            _ => self.revisions.get(&key).copied().unwrap_or(0),
+        };
+        changed.max(self.host.loaded)
     }
 
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
