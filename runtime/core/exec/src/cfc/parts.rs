@@ -183,6 +183,29 @@ impl PartPolicies {
         world.policies = self.ceilings.clone();
         world.integrity = self.floors.clone();
     }
+
+    /// Labels the lists that only the part declares. Its page has neither their
+    /// rows nor a label for them. A list whose policy does not resolve gets none,
+    /// and a read of it is then refused.
+    pub fn label_own_lists(
+        &self,
+        part: &ir::ExecutablePlan,
+        world: &mut World,
+        labels: &LabelDictionary,
+    ) {
+        for (&relation, def) in &part.relations {
+            if world.existence.contains_key(&relation) {
+                continue;
+            }
+            let label = match def.policies.existence {
+                Some(policy) => self.ceilings.get(&policy).cloned(),
+                None => Some(labels.public()),
+            };
+            if let Some(label) = label {
+                world.existence.insert(relation, label);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -421,16 +421,16 @@ impl Tab {
             "{page}: {reply:?}"
         );
         tab.first = reply.encode().unwrap();
-        let render = tab.paint(&tab.first.clone());
+        let render = tab.paint(page, &tab.first.clone());
         (tab, render)
     }
 
-    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+    fn paint(&mut self, page: &str, message: &[u8]) -> Vec<u8> {
         let reply = self.browser.deliver(message);
-        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+        assert!(reply.starts_with(b"CRAB\x01\x00"), "{page}: {reply:?}");
         let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
         let render = self.browser.tick(&clock);
-        assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+        assert!(render.starts_with(b"CRAB\x01\x00"), "{page}: {render:?}");
         render
     }
 
@@ -446,7 +446,7 @@ impl Tab {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 other => panic!("{page}: {other:?} before a view with {texts:?}"),
             };
-            let render = self.paint(&message);
+            let render = self.paint(page, &message);
             texts.retain(|text| !paints(&render, text));
         }
     }

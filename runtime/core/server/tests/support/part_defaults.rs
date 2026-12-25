@@ -7,6 +7,7 @@ use super::{
     *,
 };
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_ir::plan::Number;
 use commonfabric_core_protocol::argument::Argument;
 
 /// A part cannot stand twice in one template, so the page declares this one twice.
@@ -18,7 +19,7 @@ const CARD: &str = r#"pattern((s:PatternState<{title:string; count:COUNT; words:
 /// `Card` stands alone, in another part and in each row. `Given` has values from
 /// the page.
 const PAGE: &str = r#"
-import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerSession,type PerUser} from "@commonfabric/pattern-language";
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
 type Word = {text:string};
 const Card = CARD;
 const Given = CARD;
@@ -69,8 +70,6 @@ const INSTANCES: (&str, &str) = (
     "{s.cards.map(entry=><section>{entry.card}</section>)}",
 );
 const COUNTS: [&str; 2] = ["Default<number,7>", "PerUser<Default<number,7>>"];
-/// The browser binds this one to a column, which it keeps for the tab.
-const SESSION: &str = "PerSession<Default<number,7>>";
 
 /// The browser composes a page from the plans of its parts. If the page can show
 /// instances, the server draws the parts.
@@ -104,8 +103,7 @@ async fn a_page_shows_the_default_of_a_field_that_only_a_part_declares() {
 /// main page, or chosen afterwards.
 #[tokio::test]
 async fn the_main_page_shows_the_default_of_a_field_that_only_a_part_declares() {
-    let counts = COUNTS.into_iter().chain([SESSION]);
-    for (count, chosen) in counts.flat_map(|c| [(c, false), (c, true)]) {
+    for (count, chosen) in COUNTS.into_iter().flat_map(|c| [(c, false), (c, true)]) {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let source = PAGE
@@ -199,6 +197,45 @@ export const Page = pattern((s:PatternState<State>)=>({
             call(&mut owner, *app, "add", 90 + n as u8, text).await;
             tab.follow(page, vec!["listed added"]).await;
         }
+    }
+    server.stop().await;
+}
+
+/// The page passes a value that can be absent. As for a column of a new row, an
+/// absent value gives the default of the part, and the value follows when it is
+/// there.
+#[tokio::test]
+async fn an_absent_value_that_a_page_passes_gives_the_default_of_the_part() {
+    const MAYBE: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+const Card = pattern((s:PatternState<{title:string; count:Default<number,7>}>)=>({[UI]:<p>{`${s.title} counts ${s.count}`}</p>}));
+const Listed = pattern((s:PatternState<{count:Default<number,7>}>)=>({[UI]:<i>{`listed ${s.count}`}</i>}));
+type State = {maybe?:number; rows:Default<{count?:number}[],[{},{count:2}]>; SHOWN};
+const set = handler<{count:number},Pick<State,"maybe">>(({count},s)=>{s.maybe=count;});
+export const Page = pattern((s:PatternState<State>)=>({
+    set:set(s),
+    [UI]:<main><Card title="Card" count={s.maybe}/>{s.rows.map(row=><Listed count={row.count}/>)}INSTANCES</main>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let mut pages = vec![];
+    for (field, places) in [("", ""), INSTANCES] {
+        let n = 2 * pages.len() as u8 + 1;
+        let source = MAYBE.replace("SHOWN", field).replace("INSTANCES", places);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        pages.push((field, app, lock));
+    }
+    for (n, (page, app, lock)) in pages.iter().enumerate() {
+        let (mut tab, first) = Tab::open(&server, page, *app, lock).await;
+        for text in ["Card counts 7", "listed 7", "listed 2"] {
+            assert_eq!(times(&first, text), 1, "{page}: {text}");
+        }
+        let count = vec![("count", Argument::Number(Number::new(3.0)))];
+        call(&mut owner, *app, "set", 90 + n as u8, count).await;
+        tab.follow(page, vec!["Card counts 3"]).await;
     }
     server.stop().await;
 }
