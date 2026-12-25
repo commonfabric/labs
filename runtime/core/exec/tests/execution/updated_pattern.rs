@@ -53,6 +53,8 @@ struct Page {
     core: BrowserCore,
     instance: u32,
     texts: BTreeMap<HoleId, String>,
+    /// How often the page said that a typed text is gone.
+    lost: usize,
     now: f64,
 }
 
@@ -62,6 +64,7 @@ impl Page {
             core: BrowserCore::default(),
             instance: 0,
             texts: BTreeMap::new(),
+            lost: 0,
             now: 0.,
         };
         page.deliver(first);
@@ -96,6 +99,7 @@ impl Page {
                         self.texts.insert(*hole, text.unwrap());
                     }
                 }
+                Change::TextLost => self.lost += 1,
                 _ => {}
             }
         }
@@ -199,6 +203,7 @@ fn typed_text_stays_when_the_pattern_changes_around_it() {
         let mut texts = page.texts();
         texts.sort();
         assert_eq!(texts, shown, "{source}");
+        assert_eq!(page.lost, 0);
 
         // The next press sends the text that the page shows.
         let sent = page.saves().session_values.into_values();
@@ -230,10 +235,74 @@ fn text_of_a_removed_field_reaches_no_other_field() {
     let first = compile_pattern(NOTES);
     let without = next_version(&first, WITHOUT_DRAFT);
     let another = next_version(&without, &with(NOTES, "draft", "title"));
+    for (text, lost) in [("Milk", 1), ("", 0)] {
+        let mut page = Page::open(page(&first, |_| {}));
+        page.types("Milk");
+        page.types(text);
+        page.deliver(replacement(&another));
+        assert_eq!(page.texts(), [""]);
+        assert_eq!(page.lost, lost);
+
+        // The person reads it once.
+        let mut again = replacement(&next_version(&another, &with(NOTES, "draft", "name")));
+        again.sequence = 3;
+        again.request_id = 3;
+        page.deliver(again);
+        assert_eq!(page.lost, lost);
+    }
+}
+
+/// Every kind of text field counts, and so does a field without a default.
+#[test]
+fn a_person_learns_that_the_text_of_a_removed_field_is_gone() {
+    let native = with(
+        &with(
+            NOTES,
+            "<cf-input value={s.draft} oncf-input=",
+            "<textarea value={s.draft} onInput=",
+        ),
+        "{ detail: { value: string } }, Draft>(({ detail }",
+        "{ target: { value: string } }, Draft>(({ target: detail }",
+    );
+    let optional = with(
+        &with(
+            NOTES,
+            r#"draft: PerSession<Default<string, "">>"#,
+            "draft?: PerSession<string>",
+        ),
+        r#"s.saved = s.draft; s.draft = "";"#,
+        r#"s.saved = s.draft ?? ""; s.draft = undefined;"#,
+    );
+    for (source, event, member) in [
+        (&native, "input", "target"),
+        (&optional, "cf-input", "detail"),
+    ] {
+        let first = compile_pattern(source);
+        let mut page = Page::open(page(&first, |_| {}));
+        let gesture = typed(page.instance, "Milk");
+        let payload = gesture
+            .payload
+            .into_values()
+            .map(|value| (member.into(), value));
+        page.submit(Gesture {
+            event_type: event.into(),
+            payload: payload.collect(),
+            ..gesture
+        });
+        page.deliver(replacement(&next_version(&first, WITHOUT_DRAFT)));
+        assert_eq!(page.lost, 1, "{source}");
+    }
+}
+
+/// The answer to the press tells whether the text was saved.
+#[test]
+fn text_that_a_press_has_sent_is_not_called_lost() {
+    let first = compile_pattern(NOTES);
     let mut page = Page::open(page(&first, |_| {}));
     page.types("Milk");
-    page.deliver(replacement(&another));
-    assert_eq!(page.texts(), [""]);
+    page.saves();
+    page.deliver(replacement(&next_version(&first, WITHOUT_DRAFT)));
+    assert_eq!(page.lost, 0);
 }
 
 /// The answer to a press reaches a page that already shows the next version.

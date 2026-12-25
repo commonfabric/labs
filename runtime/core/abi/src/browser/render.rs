@@ -211,6 +211,7 @@ fn change(write: &mut Writer, change: &Change) -> Result<()> {
         }
         Change::Outdated => write.byte(12),
         Change::Baseline => write.byte(13),
+        Change::TextLost => write.byte(14),
     }
 }
 

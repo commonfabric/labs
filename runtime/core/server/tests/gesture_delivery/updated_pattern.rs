@@ -160,3 +160,63 @@ async fn a_private_text_stays_in_the_page_of_its_author() {
     }
     app.shutdown().await;
 }
+
+/// Encodes a list of values as a `subscribe` states them. Each one has its row,
+/// its field, and a tag before its content.
+fn stated(values: &[&[u8]]) -> Vec<u8> {
+    let count = u32::try_from(values.len()).unwrap();
+    [&count.to_le_bytes()[..], &values.concat()].concat()
+}
+
+/// The server cannot trust a page to state only values of its own fields. It
+/// leaves out each other value, and takes the ones that have a place.
+#[tokio::test]
+async fn a_stated_value_needs_a_field_of_the_tab_in_this_instance() {
+    // The server computes the second text of this page.
+    let [_, source] = draft_pages();
+    let mut app = Harness::install(compile(&source), &[1]).await;
+    app.fire(0, edit("Bread")).await;
+    let own = app.resumed_values(0).unwrap().split_off(4);
+    // A text has its tag, its number of units, and two bytes for each.
+    let field = own.len() - (1 + 4 + "Bread".len() * 2) - 4;
+    let mut unknown = own.clone();
+    unknown[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut elsewhere = own.clone();
+    // The identifier of the row stands before the field, and depends on
+    // the instance.
+    elsewhere[field - 1] ^= 1;
+    let boolean = [&own[..field + 4], &[1, 1]].concat();
+
+    for foreign in [&unknown, &elsewhere, &boolean] {
+        app.reconnect_stating(0, stated(&[foreign])).await;
+        assert_eq!(app.view(0).one("span").text, "");
+    }
+    app.reconnect_stating(0, stated(&[&unknown, &own, &elsewhere]))
+        .await;
+    assert_eq!(app.view(0).one("span").text, "Bread");
+    app.shutdown().await;
+}
+
+/// The page keeps a `Private` text back. A page that states one all the same
+/// shows it to its own person only, as if the person had typed it there.
+#[tokio::test]
+async fn a_stated_private_text_reaches_nobody_else() {
+    let private = &POLL[POLL.find("Confidential<Default").unwrap()..];
+    let private = &private[..private.find("}]>>").unwrap() + 3];
+    let public = with(POLL, private, r#"Default<string, "">"#);
+    let mut twin = Harness::install(compile(&public), &[1]).await;
+    twin.fire(0, edit("Noodles")).await;
+    let values = twin.resumed_values(0).unwrap();
+    assert!(!values.is_empty());
+    twin.shutdown().await;
+
+    let mut app = Harness::install(compile(POLL), &[1, 2]).await;
+    app.reconnect_stating(0, values).await;
+    assert_eq!(app.view(0).one("cf-input").value, "Noodles");
+    app.fire(1, click("Claim")).await;
+    assert_eq!(app.view(1).one("cf-input").value, "");
+    for signer in [1, 2] {
+        assert!(!app.receives(signer, "Noodles").await);
+    }
+    app.shutdown().await;
+}

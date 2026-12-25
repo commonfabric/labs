@@ -165,11 +165,7 @@ pub(super) fn preview(
             };
             if plan.relations[&key.relation].fields[field].storage != StorageClass::Presence
                 || local.iter().any(|state| {
-                    state.ordinal > event.ordinal
-                        && state.space == event.space
-                        && state.plan == event.plan
-                        && state.instance == event.instance
-                        && state.replaces(edit)
+                    state.ordinal > event.ordinal && state.reaches(event) && state.replaces(edit)
                 })
             {
                 continue;
