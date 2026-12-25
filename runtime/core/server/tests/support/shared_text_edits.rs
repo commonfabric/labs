@@ -60,7 +60,8 @@ impl Note {
     }
 
     async fn tab(&self, person: u8) -> (Tab, Vec<u8>) {
-        let socket = self.server.socket(person).await;
+        let url = format!("ws://{}/ws", self.server.1);
+        let socket = socket::authenticate_url(url, person).await;
         Tab::show(socket, "note", self.app, &self.page).await
     }
 
