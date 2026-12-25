@@ -481,13 +481,14 @@ anything in this section.
   installed plan. So the versions of one pattern that a space keeps for
   different instances do not affect each other or another pattern. An instance
   that keeps its plan when its lineage is saved runs that plan on a branch too.
-  Any other instance has on a branch the version with which the branch was made
-  or that was saved on it. A read there also adds the labels that the plan of
-  the instance on the main line declares, so a stricter label closes the rows
-  of a branch made before the save.
   Where the instance's own plan does not decode, the installed plan's
   declarations apply. A column that only another version has keeps the
   declarations of that version.
+  On a branch, any other instance runs the version with which the branch was
+  made or that was saved on it. A read there also adds the labels that the
+  instance's plan on the main line declares, so a stricter label closes the
+  rows of a branch made before the save. If the main line's plan does not
+  decode, the instance is unavailable on the branch.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
