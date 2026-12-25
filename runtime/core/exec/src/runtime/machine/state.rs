@@ -1270,7 +1270,9 @@ impl Machine<'_, '_, '_> {
     /// (LABEL-130). Admission comes first, so they do not limit the event's
     /// other writes. A value in a `row` that is there already gets the readers
     /// that the row got when it was added. A row from before its place kept
-    /// readers has none of them, so the value gets those of its writer.
+    /// readers has none of them. The value then gets its writer if the place is
+    /// for one person alone. Otherwise it stays as open as the row, because
+    /// nobody knows who added the row, and that person must not lose a reply.
     // RULING-PENDING(LABEL-130)
     // SPEC-PENDING https://github.com/commonfabric/specs/pull/173
     fn keep_readers(
@@ -1284,11 +1286,13 @@ impl Machine<'_, '_, '_> {
             return Ok(());
         }
         let mut owned = None;
-        if let Some(row) = row
-            && self.row_keeps_readers(relation, row)?
-        {
-            *label = self.labels.declare(label, row)?;
-            owned = field;
+        if let Some(row) = row.filter(|_| self.plan.keeps_readers(relation, None)) {
+            if self.row_keeps_readers(relation, row)? {
+                *label = self.labels.declare(label, row)?;
+                owned = field;
+            } else if !self.plan.keeps_only_the_writer(relation) {
+                owned = field;
+            }
         }
         let writer = self.person()?;
         let Value::Principal(writer) = &*writer.value else {
@@ -1311,9 +1315,6 @@ impl Machine<'_, '_, '_> {
     /// label of an older row can also name people, but only because of the
     /// data that the row was made from.
     fn row_keeps_readers(&self, relation: RelationId, row: &TimedLabel) -> Step<bool> {
-        if !self.plan.keeps_readers(relation, None) {
-            return Ok(false);
-        }
         let clauses = Self::resolve(self.labels, row)?.confidentiality();
         for atom in clauses.iter().flatten() {
             let (Atom::User(name) | Atom::DisplayableToUser(name) | Atom::Service(name)) = atom

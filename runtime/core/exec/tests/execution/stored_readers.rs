@@ -301,6 +301,12 @@ fn a_later_write_into_a_row_keeps_the_readers_of_the_row() {
         let fields = write(body, &row).unwrap();
         assert_eq!(fields["size"], only(ACTOR));
     }
+    // If such a list is also for somebody else, nobody knows who added the row.
+    // The value stays as open as the row, and a field limits its own readers.
+    let body = "for (const item of s.pair) { item.size = value; item.hint = value; }";
+    let fields = write(body, &Label::default()).unwrap();
+    assert_eq!(fields["size"], everyone());
+    assert_eq!(fields["hint"], only(ACTOR));
     // Whoever may not know the row cannot write into it.
     assert_eq!(write(body, &user("bob")), None);
 

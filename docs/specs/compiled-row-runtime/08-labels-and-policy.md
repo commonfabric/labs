@@ -279,8 +279,11 @@ Checks run in four places:
   a field counts at each write of the field, and it limits the readers of
   that value further. If the label of a row
   does not hold what the collection declares, because the row was stored
-  without the declaration, a later value in it gets the writer's name. Every
-  later reader is checked against the stored clause (§8.12.5). The principal is the one of
+  without the declaration, nobody knows who added it. A later value in it
+  gets the writer's name if the declaration names the acting principal
+  alone. If it also names somebody else, the value is as open as the row, so
+  that whoever added the row can read it. Every later reader is checked
+  against the stored clause (§8.12.5). The principal is the one of
   LABEL-24 and LABEL-99. For the values given at an installation it is
   whoever installs. A reference to an instance is a value like any other:
   whoever may not read it gets the rest of the page. A default in a

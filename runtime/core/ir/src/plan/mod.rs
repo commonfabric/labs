@@ -1031,6 +1031,14 @@ impl ExecutablePlan {
         !readers.clauses.is_empty()
     }
 
+    /// Whether the rows that `writer` adds are for nobody beside `writer`. A
+    /// collection can also name somebody else in the same clause.
+    pub fn keeps_only_the_writer(&self, relation: RelationId) -> bool {
+        let readers = self.stored_readers(relation, None, &Text::default());
+        let mut clauses = readers.clauses.iter();
+        clauses.all(|clause| clause.alternatives.len() == 1)
+    }
+
     /// Whether a write to the field can put a value in place of another
     /// person's and depend on nothing of it, not even on its label (LABEL-131).
     /// An edit of a collaborative text depends on the text before it, and the
