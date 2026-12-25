@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 const ID: InputId = InputId(12);
 const FLOOR: PolicyId = PolicyId(0);
+/// The space that a closed wish waits for.
+const HOLDER: [u8; 32] = [9; 32];
 enum Payload {
     Number,
     #[cfg(not(target_arch = "wasm32"))]
@@ -237,6 +239,12 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
     assert_eq!(
         *read(&plan, &data, &mut labels).unwrap().value,
         Value::Undefined
+    );
+    // Nobody knows what a space offers that cannot be opened now.
+    data.wishes.close(local, HOLDER);
+    assert_eq!(
+        read(&plan, &data, &mut labels).unwrap_err(),
+        Unavailable::Closed(HOLDER)
     );
     let private = Label {
         confidentiality: vec![vec![Atom::User("Alice".into())]],
@@ -471,6 +479,24 @@ fn rule_outcomes(
     sent: &str,
     roots: Vec<Option<Arc<Source>>>,
 ) -> Vec<Result<usize, commonfabric_core_exec::issues::Failure>> {
+    use commonfabric_core_exec::wish::Sources;
+
+    let offer = |root: Option<Arc<Source>>| {
+        move |sources: &mut Sources, space| match root {
+            Some(root) => sources.designate(space, root),
+            None => sources.no_root(space),
+        }
+    };
+    outcomes(wishes, sent, roots.into_iter().map(offer))
+}
+
+/// As [`rule_outcomes`], with a space that each of `offers` prepares.
+#[cfg(not(target_arch = "wasm32"))]
+fn outcomes<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
+    wishes: &str,
+    sent: &str,
+    offers: impl IntoIterator<Item = F>,
+) -> Vec<Result<usize, commonfabric_core_exec::issues::Failure>> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
@@ -508,13 +534,10 @@ fn rule_outcomes(
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
     let local = [7; 32];
-    let evaluate = |root: Option<Arc<Source>>| {
+    let evaluate = |offer: F| {
         let mut data = world(&labels);
         data.wishes.reset(local);
-        match root {
-            Some(root) => data.wishes.designate(local, root),
-            None => data.wishes.no_root(local),
-        }
+        offer(&mut data.wishes, local);
         commonfabric_core_exec::issues::trigger(
             &verified,
             &mut data,
@@ -525,7 +548,20 @@ fn rule_outcomes(
         )
         .map(|sent| sent.events.len())
     };
-    roots.into_iter().map(evaluate).collect()
+    offers.into_iter().map(evaluate).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_waits_for_a_wish_from_a_space_that_cannot_be_opened() {
+    use commonfabric_core_exec::{issues::Failure, wish::Sources};
+
+    let outcomes = outcomes(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        r#"once(send, { note: s.offer ?? "nobody" }).pending"#,
+        [|sources: &mut Sources, space| sources.close(space, HOLDER)],
+    );
+    assert_eq!(outcomes, [Err(Failure::Waiting)]);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -363,7 +363,7 @@ impl Shared {
         let _turn = super::remote::Active::enter();
         let id = turn.id;
         if turn.slot.wake(self, id).is_err() {
-            return Fetched::Refused;
+            return Fetched::Unavailable;
         }
         let Some(live) = turn.slot.live.as_deref() else {
             return Fetched::Refused;
@@ -544,10 +544,14 @@ impl Shared {
             {
                 continue;
             }
-            turn.slot.wake(self, id)?;
+            if turn.slot.wake(self, id).is_err() {
+                continue;
+            }
             if let Some(live) = &turn.slot.live {
-                let next = collect(live.core.store(), self.policy.file_retention_ms, time)?;
-                self.file_deadlines.lock().unwrap().insert(id, next);
+                let next = collect(live.core.store(), self.policy.file_retention_ms, time);
+                if let Ok(next) = turn.slot.fence_failed(next) {
+                    self.file_deadlines.lock().unwrap().insert(id, next);
+                }
             } else {
                 std::fs::remove_file(job.path())?;
             }

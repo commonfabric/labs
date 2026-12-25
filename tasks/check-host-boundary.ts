@@ -132,6 +132,11 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
         .replace('first_texts(client, home, "profiles")', "first_texts()")
         .replace("a row of `profiles`", "a row of the other");
     }
+    // The patterns of these tests wish for a value of the person's Home, and the
+    // language names that source with the same word (LANG-113).
+    if (path === "runtime/core/server/src/directory/remote/tests.rs") {
+      source = source.replaceAll('Wish<string,"home",', "Wish<string,,");
+    }
     if (path === "runtime/client/src/bindings/collaborative.ts") {
       source = source.replace('case "profiles":', 'case "":');
     }

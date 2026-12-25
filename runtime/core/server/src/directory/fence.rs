@@ -24,6 +24,9 @@ pub(super) struct Faults {
     last: Option<Instant>,
     cause: String,
     logged: bool,
+    /// All failures, also those that a fenced space reports.
+    #[cfg(test)]
+    reported: u32,
 }
 
 impl Faults {
@@ -35,6 +38,10 @@ impl Faults {
     /// Notes why the space is fenced. A turn can report one failure more than
     /// once, and its first cause counts.
     pub fn record(&mut self, error: &(dyn Error + 'static), now: Instant) {
+        #[cfg(test)]
+        {
+            self.reported += 1;
+        }
         if self.corrupt || self.reopen_at.is_some() {
             return;
         }
@@ -114,31 +121,38 @@ fn sqlite_failure(code: std::ffi::c_int) -> rusqlite::Error {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, sync::Arc};
-
-    use commonfabric_core_exec::space_instance::{
-        Review, ReviewSurface, Role, SpaceVerb, Subject, space_review_signing_bytes,
+    use std::{
+        path::PathBuf,
+        sync::{Arc, atomic::Ordering},
     };
-    use commonfabric_core_identity::SigningKey;
+
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_exec::space_instance::{
+        Review, ReviewSurface, Role, SpaceVerb, SpaceVerbId, Subject, space_review_signing_bytes,
+    };
+    use commonfabric_core_identity::{DelegationId, Revocation, SigningKey, Target};
     use commonfabric_core_store::{binding::ParkedRead, events::PrincipalId};
 
     use super::*;
 
     use super::super::{
         CreationPolicy, DeliveryQueue, Directory, Peer, layout,
-        routing::tests::{connect, create_space},
+        routing::tests::{connect, create_seeded},
     };
     use crate::{
         HostResult,
         http::socket::Request,
-        lifecycle::{Deployment, Lease},
+        lifecycle::{Deployment, Lease, chain::Revocations},
         protocol::{
             ClientMessage, Describe, EventMessage, FrameMessage, Outcome, Refusal, ServerMessage,
-            SubscribeMessage, ViewWindow,
+            SubscribeMessage, ViewWindow, call::Value,
         },
     };
 
     const LIMIT: Duration = Duration::from_secs(20);
+
+    /// The seed of the key that `connect` signs in with.
+    const PERSON: u8 = 2;
 
     struct Fixture {
         directory: Directory,
@@ -148,11 +162,21 @@ mod tests {
         output: DeliveryQueue,
         _lease: Lease,
         root: tempfile::TempDir,
+        revocations: Arc<dyn Revocations>,
     }
 
     impl Fixture {
         fn new() -> HostResult<Self> {
-            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            Self::with_key(3)
+        }
+
+        /// The space is the home of the person whose session is open.
+        fn home() -> HostResult<Self> {
+            Self::with_key(PERSON)
+        }
+
+        fn with_key(seed: u8) -> HostResult<Self> {
+            let mut host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (lease, peer, output) = connect(&host);
             let root = tempfile::tempdir()?;
             let directory = Directory::open(
@@ -162,7 +186,9 @@ mod tests {
                     ..Default::default()
                 },
             )?;
-            let (id, instance) = create_space(&directory, &peer)?;
+            let (id, instance) = create_seeded(&directory, &peer, seed)?;
+            let mut policy = host.config.delegations.take().ok_or("No policy")?;
+            directory.install_revocations(&mut policy, &host.sessions)?;
             Ok(Self {
                 directory,
                 id,
@@ -171,6 +197,7 @@ mod tests {
                 output,
                 _lease: lease,
                 root,
+                revocations: policy.revocations,
             })
         }
 
@@ -189,6 +216,21 @@ mod tests {
             let journal = self.file("restore")?;
             std::fs::rename(&journal, journal.with_extension("aside"))?;
             Ok(std::fs::create_dir(journal)?)
+        }
+
+        /// Parks the space, and puts a directory where its database was.
+        async fn obstruct_database(&self) -> HostResult<()> {
+            let parked = async {
+                while self.directory.shared.heads.get(self.id).is_some() {
+                    self.directory.park_idle(Duration::ZERO)?;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                HostResult::Ok(())
+            };
+            tokio::time::timeout(LIMIT, parked).await??;
+            let database = self.file("data")?.join("space.sqlite");
+            std::fs::rename(&database, database.with_extension("aside"))?;
+            Ok(std::fs::create_dir(database)?)
         }
 
         fn restore_journal(&self) -> HostResult<()> {
@@ -247,6 +289,33 @@ mod tests {
                 created_at_ms: time as f64,
                 arguments: verb.arguments(),
                 evidence: Some(evidence),
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            })
+        }
+
+        /// Whether the server takes the delegation `link` for revoked, or
+        /// `None` if it cannot tell.
+        fn revoked(&self, link: DelegationId) -> Option<bool> {
+            let [person, delegate] = [PERSON, 9].map(|n| SigningKey::from_seed(&[n; 32]));
+            self.revocations.revoked(person.did(), link, delegate.did())
+        }
+
+        /// The person's own event that revokes the delegation `link`.
+        fn revocation(&self, link: DelegationId) -> HostResult<EventMessage> {
+            let person = SigningKey::from_seed(&[PERSON; 32]);
+            let statement = Revocation::sign(&person, person.did().clone(), Target::Id(link))?;
+            Ok(EventMessage {
+                space: self.id.to_vec(),
+                instance: self.instance.to_vec(),
+                handler: SpaceVerbId::RevokeDelegation as u32,
+                client_event_id: link.repeat(2),
+                plan: None,
+                created_at_ms: crate::lifecycle::now() as f64,
+                arguments: arguments(&[(1, Value::Bytes(statement.encode()?))].into())
+                    .ok_or("Arguments")?,
+                evidence: None,
                 session_values: vec![],
                 owning_row: None,
                 dependencies: vec![],
@@ -317,6 +386,19 @@ mod tests {
         );
         assert_eq!(fail(at + Faults::QUIET), 30_000);
         assert_eq!(fail(at + 3 * Faults::QUIET), 250);
+    }
+
+    #[test]
+    fn a_fence_is_logged_again_only_for_another_cause() {
+        let mut faults = Faults::default();
+        let mut lines = 0;
+        for cause in ["full", "full", "full", "gone", "gone"] {
+            faults.record(&std::io::Error::other(cause), Instant::now());
+            lines += u32::from(!faults.logged);
+            faults.log(&[1; 32]);
+            faults.reopen_at = None;
+        }
+        assert_eq!(lines, 2);
     }
 
     #[test]
@@ -451,6 +533,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn many_sessions_cause_one_attempt_to_open_a_space_for_each_delay() -> HostResult<()> {
+        let space = Fixture::new()?;
+        let shared = &space.directory.shared;
+        // The test makes the attempt that the end of a delay makes.
+        shared.hold_fences.store(true, Ordering::Relaxed);
+        space.obstruct_database().await?;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let mut tabs: Vec<_> = (0..20).map(|_| connect(&host)).collect();
+        for attempts in 1..=3 {
+            for (_, peer, output) in &mut tabs {
+                let describe = Request::Describe(Describe {
+                    space: space.id,
+                    instance: space.instance,
+                    request_id: attempts,
+                });
+                shared.dispatch(
+                    Some(shared.turn(space.id).await?),
+                    Default::default(),
+                    peer,
+                    describe,
+                    Default::default(),
+                    Default::default(),
+                )?;
+                let reply = ServerMessage::decode(&output.try_recv()?.0)?;
+                assert!(
+                    matches!(&reply, ServerMessage::Refusal(r)
+                        if matches!(r.reason, Refusal::Busy { .. })),
+                    "{reply:?}"
+                );
+            }
+            let turn = shared.turn(space.id).await?;
+            assert_eq!(turn.slot.faults.reported, attempts);
+            shared.reopen_fenced(turn);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timers_and_file_collection_go_on_past_a_space_that_cannot_open() -> HostResult<()> {
+        let space = Fixture::new()?;
+        let shared = &space.directory.shared;
+        shared.hold_fences.store(true, Ordering::Relaxed);
+        let (other, _) = create_seeded(&space.directory, &space.peer, 5)?;
+        let jobs = shared.root.join("file-jobs");
+        std::fs::create_dir_all(&jobs)?;
+        let job = |id: &SpaceId| jobs.join(crate::auth::hex(id));
+        // No space has the last identifier, so its job goes.
+        let unknown = [0xff; 32];
+        for id in [space.id, unknown] {
+            std::fs::write(job(&id), [])?;
+        }
+        space.obstruct_database().await?;
+        let now = std::time::SystemTime::now();
+        for (id, wait) in [(space.id, 2), (other, 1)] {
+            let due = now - Duration::from_secs(wait);
+            shared.catalog.schedule(id, Some(due))?;
+        }
+
+        // The server's own maintenance can hold either space for a moment.
+        let fired = async {
+            while !shared.fenced(space.id) || shared.catalog.due(now)? != [space.id] {
+                space.directory.wake_due(now)?;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(LIMIT, fired).await??;
+        assert!(!shared.fenced(other));
+        space.directory.collect_files()?;
+        assert!(job(&space.id).exists() && !job(&unknown).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_space_with_damaged_files_stays_fenced() -> HostResult<()> {
         let mut space = Fixture::new()?;
         let grant = space.grant(5).await?;
@@ -533,6 +689,74 @@ mod tests {
 
         journal.execute_batch("DROP TRIGGER full")?;
         let outcome = space.resend(&grant).await?;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        assert_eq!(space.batch()?, batch + 1);
+        Ok(())
+    }
+
+    /// A session under a delegation goes on while its issuer's home is closed.
+    #[tokio::test]
+    async fn a_fenced_home_still_answers_for_its_delegations() -> HostResult<()> {
+        let (revoked, held) = ([4; 16], [5; 16]);
+        let mut space = Fixture::home()?;
+        let outcome = space.send(&space.revocation(revoked)?).await?;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        space.fail(&damage()).await?;
+        assert!(space.directory.shared.fenced(space.id));
+        let answers = |space: &Fixture| (space.revoked(revoked), space.revoked(held));
+        assert_eq!(answers(&space), (Some(true), Some(false)));
+
+        // Without what the server knew, the files answer if it can read them.
+        let known = &space.directory.shared.revocations_read;
+        known.forget(space.id);
+        assert_eq!(answers(&space), (Some(true), Some(false)));
+        space.obstruct_journal()?;
+        known.forget(space.id);
+        assert_eq!(answers(&space), (Some(true), None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_revocation_that_failed_past_its_commit_holds_while_its_home_is_fenced()
+    -> HostResult<()> {
+        let (first, revoked, held) = ([4; 16], [5; 16], [6; 16]);
+        let mut space = Fixture::home()?;
+        // The first event opens the journal, which the next one then finds open.
+        let outcome = space.send(&space.revocation(first)?).await?;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        let batch = space.batch()?;
+        let journal = rusqlite::Connection::open(space.file("restore")?.with_extension("entries"))?;
+        journal.execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON retries
+             BEGIN SELECT RAISE(ABORT,'No space left'); END;",
+        )?;
+        space.send(&space.revocation(revoked)?).await.unwrap_err();
+        assert_eq!(space.batch()?, batch + 1);
+        assert!(space.directory.shared.fenced(space.id));
+        assert_eq!(space.revoked(revoked), Some(true));
+        assert_eq!(space.revoked(held), Some(false));
+        Ok(())
+    }
+
+    /// The server cannot store a revocation in a fenced home, but it holds the
+    /// revocation from then on, and the home stores it when it reopens.
+    #[tokio::test]
+    async fn a_revocation_sent_to_a_fenced_home_holds_at_once() -> HostResult<()> {
+        let link = [4; 16];
+        let mut space = Fixture::home()?;
+        let batch = space.batch()?;
+        let shared = space.directory.shared.clone();
+        shared.hold_fences.store(true, Ordering::Relaxed);
+        space.fail(&StoreError::WritePoisoned).await?;
+        assert_eq!(space.revoked(link), Some(false));
+        let event = space.revocation(link)?;
+        assert!(matches!(space.send(&event).await?, Outcome::Busy { .. }));
+        assert_eq!(space.revoked(link), Some(true));
+        assert_eq!(space.batch()?, batch);
+
+        shared.reopen_fenced(shared.turn(space.id).await?);
+        assert!(!shared.fenced(space.id));
+        let outcome = space.resend(&event).await?;
         assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
         assert_eq!(space.batch()?, batch + 1);
         Ok(())

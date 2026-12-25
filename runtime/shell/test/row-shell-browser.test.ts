@@ -4,12 +4,16 @@ import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 import { dirname, join } from "@std/path";
+// deno-lint-ignore no-external-import -- Deno's own SQLite needs no download.
+import { DatabaseSync } from "node:sqlite";
 
-import { didFromDigest } from "@commonfabric/lib-shell/row";
+import { didFromDigest, spaceDigest } from "@commonfabric/lib-shell/row";
 
 import {
   decodeServerMessage,
   FrameReader,
+  spaceArguments,
+  spaceVerbs,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -24,7 +28,13 @@ import {
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
-import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import { spacePath } from "../../client/scripts/space-path.ts";
+import {
+  decodeDelegation,
+  encodeRevocation,
+  SigningKey,
+  signRevocation,
+} from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
   installBuild,
@@ -199,10 +209,22 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
+/** The server that a page uses, for a test that acts beside the page. */
+interface ServerOfPage {
+  url: string;
+  identity: string;
+
+  /** The directory that holds the server's files. */
+  root: string;
+
+  /** The key of the person who signed in. */
+  owner: SigningKey;
+}
+
 /** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
 async function exerciseInstance(
   source: URL,
-  visit: (page: Page) => Promise<void>,
+  visit: (page: Page, server: ServerOfPage) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
 ) {
@@ -270,7 +292,7 @@ async function exerciseInstance(
           });
           await page.goto(route.href);
           await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page);
+          await visit(page, { url, identity, root: dirname(dir), owner });
           expect(closed).toEqual([]);
           if (await page.locator("cf-code-editor").count()) {
             expect(admitted).toBe(true);
@@ -341,6 +363,64 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.reload();
         await message.waitFor();
       },
+    );
+  });
+  it("keeps the person signed in while their Home is closed", async () => {
+    await exerciseInstance(
+      new URL("./optional-draft.fixture.tsx", import.meta.url),
+      async (page, { url, identity, root, owner }) => {
+        const save = page.getByRole("button", { name: "Save draft" });
+        const draft = page.locator("cf-input input");
+        await save.waitFor();
+
+        const home = spaceDigest(owner.did);
+        const connect = () =>
+          RowDriver.connectDirectory(url, owner, identity, home);
+        let driver = await connect();
+        const statement = signRevocation(
+          owner,
+          owner.did,
+          crypto.getRandomValues(new Uint8Array(16)),
+        );
+        const revocation = driver.event(
+          spaceVerbs.revokeDelegation,
+          spaceArguments(
+            new Map([[1, {
+              kind: "bytes",
+              value: encodeRevocation(statement),
+            }]]),
+          ),
+          undefined,
+          { instance: await driver.spaceInstance() },
+        );
+        // The server can neither finish this write nor open the Home again. It
+        // can still read which delegations are revoked.
+        const journal = spacePath(root, "restore", home) + ".entries";
+        using entries = new DatabaseSync(journal);
+        for (const table of ["statements", "bounds"]) {
+          entries.exec(
+            `CREATE TRIGGER full_${table} BEFORE INSERT ON ${table}
+             BEGIN SELECT RAISE(ABORT,'No space left'); END;`,
+          );
+        }
+        // This write closes the Home and ends the connection, unless the page
+        // has written to the Home before it.
+        const ended = { kind: "ended" } as const;
+        const first = await driver.invoke(revocation).catch(() => ended);
+        expect(["ended", "busy"]).toContain(first.kind);
+        await driver.close();
+        driver = await connect();
+        expect((await driver.invoke(revocation)).kind).toBe("busy");
+        await driver.close();
+
+        await page.reload();
+        await draft.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await save.click();
+        await page.locator('p:text-is("Milk")').waitFor();
+        expect(await page.getByText("Session ended").count()).toBe(0);
+      },
+      true,
     );
   });
   it("commits a present or absent optional session draft", async () => {

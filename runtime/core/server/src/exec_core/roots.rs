@@ -14,6 +14,25 @@ enum Home {
     Published(HeadReader),
 }
 
+/// The spaces of this server that cannot be opened now.
+#[derive(Clone, Default)]
+pub(crate) struct ClosedSpaces(Arc<RwLock<BTreeSet<[u8; 32]>>>);
+
+impl ClosedSpaces {
+    pub fn set(&self, id: [u8; 32], closed: bool) {
+        let mut spaces = self.0.write().expect("closed spaces");
+        if closed {
+            spaces.insert(id);
+        } else {
+            spaces.remove(&id);
+        }
+    }
+
+    fn contains(&self, id: [u8; 32]) -> bool {
+        self.0.read().expect("closed spaces").contains(&id)
+    }
+}
+
 enum Offers {
     From(Arc<Snapshot>),
     Nothing,
@@ -24,6 +43,7 @@ enum Offers {
 pub(crate) struct Homes {
     snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
     pub(crate) heads: Arc<HeadTable>,
+    pub(crate) closed: ClosedSpaces,
     /// The wishes for another type than the one on offer. The log names each
     /// once, because a page finds the same one at every refresh.
     pub(crate) misfits: Arc<Mutex<BTreeSet<wish::Misfit>>>,
@@ -85,9 +105,16 @@ impl Homes {
                 .map_or(Offers::Unknown, |head| published(&head)),
             Some(Home::Ready(snapshot)) => Offers::From(snapshot.clone()),
             // A caller asks after `load_home`, which fails for a home that
-            // exists and cannot be read now.
+            // exists and cannot be read now, and after `waits`, which names one
+            // that cannot be opened.
             Some(Home::Unregistered) | None => Offers::Nothing,
         }
+    }
+
+    /// Whether the Home `id` cannot be read now, so nobody knows what it
+    /// offers.
+    pub(crate) fn waits(&self, id: [u8; 32]) -> bool {
+        self.closed.contains(id) && self.get(id).is_none()
     }
 
     pub(crate) fn unregistered(&self, id: [u8; 32]) {
@@ -161,6 +188,24 @@ impl Homes {
         Ok(())
     }
 
+    /// The person whose Home answers the wishes that `own` does not.
+    fn person(
+        own: Option<&Snapshot>,
+        auth: &Verified,
+        plan: &ExecutablePlan,
+        parts: &[lookups::Lookup],
+    ) -> Option<PrincipalId> {
+        let person = auth.read_home()?;
+        plan.inputs
+            .values()
+            .filter_map(|i| i.wish.as_ref())
+            .chain(parts.iter().map(|lookup| &lookup.wish))
+            .filter(|w| w.source == WishSource::Home)
+            .any(|w| own.is_none_or(|s| !s.exports(&w.name)))
+            .then_some(person)
+    }
+
+    /// That person, with a Home that can be read now.
     fn fallback(
         &self,
         own: Option<&Snapshot>,
@@ -168,16 +213,10 @@ impl Homes {
         plan: &ExecutablePlan,
         parts: &[lookups::Lookup],
     ) -> Option<(PrincipalId, Arc<Snapshot>)> {
-        let person = auth.read_home()?;
-        let fallback = plan
-            .inputs
-            .values()
-            .filter_map(|i| i.wish.as_ref())
-            .chain(parts.iter().map(|lookup| &lookup.wish))
-            .filter(|w| w.source == WishSource::Home)
-            .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
+        let person = Self::person(own, auth, plan, parts)?;
         let root = self.get(person.0)?;
-        (fallback && root.admits(|l| auth.admits_read_label(l))).then_some((person, root))
+        root.admits(|label| auth.admits_read_label(label))
+            .then_some((person, root))
     }
 
     /// Designates the home that `plan` reads. `parts` holds what its parts look
@@ -192,6 +231,11 @@ impl Homes {
     ) -> WishInputs {
         self.report_misfits(world);
         let address = address(actor);
+        let covered = verified.is_none_or(|v| v.covers(&actor.0));
+        if covered && self.waits(actor.0) {
+            world.wishes.close(address, actor.0);
+            return WishInputs::default();
+        }
         // Only a directory lookup can establish that this principal has no
         // home yet. A missing snapshot or a refused export stays unavailable.
         if self.heads.get(actor.0).is_none()
@@ -210,26 +254,34 @@ impl Homes {
         }
         // A session that may not read the home does not learn whether it
         // offers something.
-        let offers = match verified {
-            Some(auth) if !auth.covers(&actor.0) => Offers::Unknown,
-            _ => self.find(actor.0),
+        let offers = match covered {
+            true => self.find(actor.0),
+            false => Offers::Unknown,
         };
         let nothing = matches!(offers, Offers::Nothing);
         let own = match offers {
             Offers::From(home) => Some(home),
             Offers::Nothing | Offers::Unknown => None,
         };
-        if let Some((person, root)) =
-            verified.and_then(|auth| self.fallback(own.as_deref(), auth, plan, parts))
+        if let Some(auth) = verified
+            && let Some(person) = Self::person(own.as_deref(), auth, plan, parts)
         {
-            world.wishes.designate(address, root.clone());
-            return WishInputs {
-                root: Some(root),
-                local: None,
-                empty_home: false,
-                person: Some(person),
-                profile: own.map(|root| (address, root)),
-            };
+            let found = self.fallback(own.as_deref(), auth, plan, parts);
+            let root = found.map(|(_, root)| root);
+            let waits = root.is_none() && self.waits(person.0);
+            if let Some(root) = &root {
+                world.wishes.designate(address, root.clone());
+            } else if waits {
+                world.wishes.close(address, person.0);
+            }
+            if root.is_some() || waits {
+                return WishInputs {
+                    root,
+                    person: Some(person),
+                    profile: own.map(|root| (address, root)),
+                    ..Default::default()
+                };
+            }
         }
         if let Some(root) = own
             && verified.is_none_or(|v| root.admits(|label| v.admits_label(label)))
@@ -268,8 +320,12 @@ fn optional_home(plan: &ExecutablePlan, def: &InputDef) -> bool {
         && matches!(plan.types[def.ty.0 as usize], TypeDef::Optional { .. })
 }
 
+/// A wish has no value, and what needs it shows nothing.
 #[derive(Debug)]
-pub(super) struct WishRefused;
+pub(super) struct WishRefused {
+    /// Whether it has to wait for a space that cannot be opened now.
+    pub waits: bool,
+}
 
 impl std::fmt::Display for WishRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -280,6 +336,12 @@ impl std::fmt::Display for WishRefused {
 impl std::error::Error for WishRefused {}
 
 impl WishInputs {
+    /// The person whose Home the session reads. There is none while that Home
+    /// cannot be opened, because its labels are not known then.
+    pub fn reader(&self) -> Option<PrincipalId> {
+        self.root.as_ref().and(self.person)
+    }
+
     /// Uses exactly the roots pinned during attachment, including a profile
     /// override of a delegated home. An explicit binding shadows the wish.
     pub(super) fn track(

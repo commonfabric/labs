@@ -1527,6 +1527,10 @@ impl Live {
         // Prepared values cannot answer a later query with different
         // arguments. Keep the upstream observations for invalidation.
         cacheable &= exports.remote.is_empty();
+        cacheable &= !exports
+            .homes
+            .keys()
+            .any(|&id| self.application.homes.waits(id));
         exports.dependencies_only = prepared && queried;
         let site = || crate::exec_core::composition::ReferenceSite {
             selected: None,
@@ -1986,20 +1990,52 @@ impl Live {
                 );
                 match self.available(external, projected) {
                     Ok(expiry) => expires.include(expiry),
-                    Err(reason) => {
-                        unavailable_instance(
-                            &mut host.world,
-                            reader,
-                            id,
-                            interface,
-                            audience,
-                            reason,
-                        );
-                    }
+                    Err(reason) => self.without_projection(
+                        &mut host.world,
+                        reader,
+                        (id, interface, audience),
+                        external,
+                        reason,
+                    ),
                 }
             }
         }
         Some(expires)
+    }
+
+    /// Gives the instance `id` of `external` no values, for `reason`. An event
+    /// that reads one while its space is closed runs once the space reopens.
+    fn without_projection(
+        &self,
+        world: &mut World,
+        plan: &ExecutablePlan,
+        (id, interface, audience): (Id, InterfaceId, commonfabric_core_kernel::TimedLabel),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+        reason: UnavailableReason,
+    ) {
+        if let Some(address) = external
+            && matches!(reason, UnavailableReason::Syncing)
+            && !self.application.remote.borrow().display
+        {
+            world.withheld.instance(id, address.space);
+        }
+        unavailable_instance(world, plan, id, interface, audience, reason);
+    }
+
+    /// Why an event cannot use the instance `target` that its argument names.
+    /// One in a space that is closed is there once the space reopens.
+    pub(super) fn unprojected(
+        &self,
+        target: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) -> crate::protocol::ReasonClass {
+        if let Some(address) = target
+            && matches!(self.absence(target), UnavailableReason::Syncing)
+        {
+            let mut busy = self.application.busy_sources.borrow_mut();
+            busy.insert(address.space);
+            return crate::protocol::ReasonClass::Unavailable;
+        }
+        crate::protocol::ReasonClass::NotFound
     }
 
     /// Why an instance that a view could not project has no values.
@@ -2148,10 +2184,13 @@ impl Live {
                     );
                     match self.available(external, projected) {
                         Ok(expiry) => current.provider_expiry.include(expiry),
-                        Err(reason) => {
-                            let world = &mut host.world;
-                            unavailable_instance(world, &d.plan, id, interface, audience, reason);
-                        }
+                        Err(reason) => self.without_projection(
+                            &mut host.world,
+                            &d.plan,
+                            (id, interface, audience),
+                            external,
+                            reason,
+                        ),
                     }
                     current.home_inputs.extend(
                         program
