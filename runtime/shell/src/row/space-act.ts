@@ -207,7 +207,7 @@ async function callback(connect: Connect, proposal: Room | Change) {
     type?.kind === "scalar" && type.name === name;
   // A run can finish long after the view that proposed it has changed, so the
   // verb can ask for the text that this run gave the new root.
-  const inputs = proposal.act === "create" ? optional("bindings") : undefined;
+  const inputs = proposal.act === "create" ? optional("texts") : undefined;
   const entry = inputs?.type.kind === "array" &&
       inputs.type.element.kind === "record"
     ? inputs.type.element.fields

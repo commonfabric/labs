@@ -52,14 +52,14 @@ interface Created {
   /** Address of the room root. */
   root: string;
 
-  /** Text that the run gave the room's inputs, by input number. */
-  bindings?: { id: number; value: string }[];
-
   /** Resolved by the host on the connection that sends the callback. */
   target?: InstanceRef<{ title: string }>;
 
   /** Grants in addition to the creator's ownership. */
   subjects: { role: string; subject: Principal }[];
+
+  /** Text that the run gave the room's inputs, by input number. */
+  texts?: { id: number; value: string }[];
 }
 
 /** Personal and session records for completed starts. */
@@ -99,6 +99,20 @@ export function beginStart(
   }
   s.selected = undefined;
   return s.startSession;
+}
+
+/** Begins the start of a new proposal and leaves room for it among the last
+ * sixteen. The shell can still finish a creation whose proposal was discarded.
+ */
+export function reserveProposal(
+  s: PatternState<
+    Pick<Starts, "startSession" | "sessions" | "selected"> & {
+      proposals: Proposal[];
+    }
+  >,
+) {
+  for (const old of s.proposals.slice(0, -15)) s.proposals.remove(old);
+  return beginStart(s);
 }
 
 /** Returns this tab's latest sixteen results, newest first. */
@@ -143,12 +157,12 @@ type Completion = Starts & {
  * was prepared, so the title and the grants select the proposal.
  */
 export const created = handler<RequiresOwner<Created>, Completion>(
-  ({ root, subjects, target, bindings }, s, { time }) => {
+  ({ root, subjects, target, texts }, s, { time }) => {
     if (s.rooms.some((r) => r.address === root)) return;
     if (!root.startsWith("cf://") || !root.endsWith("/~root")) {
       throw new Error("Expected a room address.");
     }
-    const input = (bindings ?? []).find((b) => b.id === s.titleInput);
+    const input = (texts ?? []).find((b) => b.id === s.titleInput);
     const latest = s.prepared ? s.proposals.at(-1) : undefined;
     // An older shell does not say which title it gave the room.
     const proposal = input === undefined

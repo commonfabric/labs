@@ -948,9 +948,9 @@ for (const restart of [false, true]) {
               `
         import { handler, myRole, pattern, UI, type Default, type Principal, type PatternState } from "@commonfabric/pattern-language";
         interface List { a: Principal; b: Principal; c: Principal; address: Default<string, "">; given: Default<string, ""> }
-        const created = handler<{root:string;subjects:{role:string;subject:Principal}[];bindings?:{id:number;value:string}[]}, List>((event, state) => {
+        const created = handler<{root:string;subjects:{role:string;subject:Principal}[];texts?:{id:number;value:string}[]}, List>((event, state) => {
           state.address = event.root;
-          state.given = (event.bindings ?? []).map((b) => \`\${b.id}=\${b.value}\`).join();
+          state.given = (event.texts ?? []).map((b) => \`\${b.id}=\${b.value}\`).join();
         });
         export default pattern((s: PatternState<List>) => ({
           created: created(s),

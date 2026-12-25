@@ -19,6 +19,7 @@ import {
   moveShortcut,
   outcomes,
   type Proposal,
+  reserveProposal,
   reserveStart,
   selection,
   type Starts,
@@ -42,7 +43,7 @@ const prepareNext = handler<void, Inputs>((_, s) => {
 /** Prepares a proposal as the manager does, after an earlier one was discarded. */
 const propose = handler<{ title: string; recipient?: Principal }, Inputs>(
   ({ title, recipient }, s) => {
-    const session = beginStart(s);
+    const session = reserveProposal(s);
     s.proposals.push({
       title,
       direct: recipient !== undefined,

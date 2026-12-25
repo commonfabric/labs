@@ -30,12 +30,12 @@ import {
   viewDisplayName,
 } from "./profile-view.ts";
 import {
-  beginStart,
   type Conversation,
   created,
   moveShortcut,
   outcomes,
   type Proposal,
+  reserveProposal,
   selection,
   type Starts,
 } from "./starts.ts";
@@ -92,9 +92,7 @@ const prepare: (s: Draft) => Verb<Start> = handler<RequiresOwner<Start>, Draft>(
       title === "" || recipient === issuer ||
       (direct && recipient === undefined)
     ) throw new Error("Name the group or choose a direct chat recipient.");
-    // The shell can still finish a creation whose proposal was discarded.
-    for (const old of s.proposals.slice(0, -15)) s.proposals.remove(old);
-    const session = beginStart(s);
+    const session = reserveProposal(s);
     s.proposals.push({ title, direct, recipient, session });
     s.prepared = true;
   },

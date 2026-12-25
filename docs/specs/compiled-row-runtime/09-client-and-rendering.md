@@ -1575,7 +1575,7 @@ collaboration were compared against the real-time targets:
   such control and opens no such surface. The shell then sends the
   control's event to the verb it is bound to: for `create` a reference
   to the new root and the subjects that were granted, and, if the verb's
-  event has an optional `bindings` list of `id` and `value`, each text
+  event has an optional `texts` list of `id` and `value`, each text
   that the run gave an input of the new root. For `grant` and `revoke` it
   sends the subject and the role, and for the others an event with no
   argument. That event is a step of a run (SHARE-18) and is sent

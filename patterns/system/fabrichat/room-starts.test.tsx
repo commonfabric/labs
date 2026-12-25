@@ -100,7 +100,7 @@ export const resumed =
         {
           root: "cf://localhost/garden/~root",
           subjects: [],
-          bindings: [{ id: 1, value: "Garden" }],
+          texts: [{ id: 1, value: "Garden" }],
         },
       ),
       ada.sees(manager.rooms, [{ title: "Garden", direct: false }]),
@@ -110,7 +110,7 @@ export const resumed =
         ({ read }) => ({
           root: "cf://localhost/direct/~root",
           subjects: [{ role: "writer", subject: read(contact.recipient) }],
-          bindings: [{ id: 1, value: "Direct chat" }],
+          texts: [{ id: 1, value: "Direct chat" }],
         }),
       ),
       ada.sends(
@@ -118,7 +118,7 @@ export const resumed =
         {
           root: "cf://localhost/kitchen/~root",
           subjects: [],
-          bindings: [{ id: 1, value: "Kitchen" }],
+          texts: [{ id: 1, value: "Kitchen" }],
         },
       ),
       ada.sees(manager.rooms, [
@@ -127,5 +127,29 @@ export const resumed =
         { title: "Kitchen", direct: false },
       ]),
       ada.sees(manager.proposed, undefined),
+    ];
+  });
+
+export const repeated =
+  test("lists each creation of proposals with the same title", (t) => {
+    const ada = t.owner("Ada");
+    const manager = Delivery({});
+    return [
+      ada.sends(manager.propose, { title: "Garden" }),
+      ada.sends(manager.propose, { title: "Garden" }),
+      ada.sends(manager.created, {
+        root: "cf://localhost/first/~root",
+        subjects: [],
+        texts: [{ id: 1, value: "Garden" }],
+      }),
+      ada.sends(manager.created, {
+        root: "cf://localhost/second/~root",
+        subjects: [],
+        texts: [{ id: 1, value: "Garden" }],
+      }),
+      ada.sees(manager.rooms, [
+        { title: "Garden", direct: false },
+        { title: "Garden", direct: false },
+      ]),
     ];
   });
