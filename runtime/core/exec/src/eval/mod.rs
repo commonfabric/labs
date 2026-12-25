@@ -122,19 +122,23 @@ impl EvalCounters {
         list.as_ref().map_err(|_| Refusal::Refused)
     }
 
-    /// Takes the failed value that left a view without a result.
-    pub fn take_failure(&mut self) -> Option<Datum> {
+    /// Takes the gap that left a view without a result.
+    pub fn take_gap(&mut self) -> Option<Datum> {
         let outcome = self.unavailable.take()?;
-        matches!(outcome.reason, crate::availability::Reason::Error { .. })
-            .then(|| Datum::new(Value::Reason(UnavailableReason::Error), outcome.label))
+        let reason = match outcome.reason {
+            crate::availability::Reason::Error { .. } => UnavailableReason::Error,
+            crate::availability::Reason::Syncing => UnavailableReason::Syncing,
+            _ => return None,
+        };
+        Some(Datum::new(Value::Reason(reason), outcome.label))
     }
 
-    /// Takes the failed value, or the bound that was reached, that left a view
+    /// Takes the gap, or the bound that was reached, that left a view
     /// without a result, with the label of everything its query observed until
     /// then. Whatever else ended the query is a refusal, and none of these.
-    pub fn take_failure_or_bound(&mut self) -> Option<Datum> {
+    pub fn take_gap_or_bound(&mut self) -> Option<Datum> {
         let label = self.query_fault_label.take();
-        self.take_failure().or_else(|| {
+        self.take_gap().or_else(|| {
             let label = label.filter(|_| self.limited)?;
             Some(Datum::new(Value::Reason(UnavailableReason::Error), label))
         })

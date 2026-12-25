@@ -152,6 +152,22 @@ export default pattern((s:PatternState<{name:string;place:string}>)=>({
 }));
 "#;
 
+/// Shows the name of a profile on a public shelf, and of one that only the
+/// person who put it there may know about.
+const SHELF: &str = r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default, type Confidential,
+    type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Entry = {profile:InstanceRef<{name:string}>};
+type Own = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:CurrentPrincipal}];
+type State = {profiles:Default<Entry[],[]>; own:Confidential<Default<Entry[],[]>,Own>};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const keep = handler<Entry,State>(({profile},s)=>{s.own.push({profile});});
+export default pattern((s:PatternState<State>)=>({
+    add:add(s), keep:keep(s), kind:"shelf",
+    name:s.profiles.at(0)?.profile.name, mine:s.own.at(0)?.profile.name
+}));
+"#;
+
 /// The space of an instance on another server.
 const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
@@ -1460,6 +1476,59 @@ async fn an_export_that_needs_a_third_server_is_waited_for() -> HostResult<()> {
     assert!(greeting.basis.busy.is_empty() && greeting.basis.current(shared));
     let live = turn.slot.live.as_ref().unwrap();
     assert!(live.application.remote.borrow().touched.is_empty());
+    Ok(())
+}
+
+/// VIEW-80, VIEW-83. A server that has closed a space after a failure tells the
+/// others that a value from there can still arrive, but not if the reason has
+/// readers of its own. The other exports arrive.
+#[tokio::test]
+async fn an_export_from_a_space_that_does_not_open_can_still_arrive() -> HostResult<()> {
+    use crate::directory::application::exports::Missing;
+    use commonfabric_core_store::members::Subject;
+    let mut host = Host::with(SHELF, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let shelf = host.open(&client, 4, PROFILE).await?;
+    let profile = std::mem::replace(&mut host.place, shelf);
+    for (id, verb) in [(1, "add"), (2, "keep")] {
+        let link = host.link(verb, profile.home, profile.people, id);
+        committed(host.settle(&mut client, link).await?);
+    }
+    let shared = &host.directory.shared;
+    let mut turn = shared.source_turn(host.home).await.unwrap();
+    // Somebody else can read the shelf, but not what its owner keeps there.
+    turn.slot.wake(shared, host.home)?;
+    tests::edit_space(shared, &mut turn, |store| {
+        store.set_member(Subject::Principal(PrincipalId([9; 32])), Some(Role::Reader))?;
+        Ok(())
+    })?;
+    let names = ["kind", "name", "mine"].map(str::to_owned).into();
+    let mut read = || -> HostResult<_> {
+        forget(&turn);
+        let exports = shared.read_source(&mut turn, &client.peer, &[], |source| {
+            source.exports(host.people, &names)
+        })?;
+        Ok(exports.flatten().unwrap())
+    };
+    let open = read()?;
+    assert!(open.missing.is_empty(), "{:?}", open.missing);
+
+    // It would open again on its own after a moment.
+    shared.hold_fences.store(true, Ordering::Relaxed);
+    let mut source = shared.turn(profile.home).await?;
+    source.slot.fence(&std::fmt::Error);
+    drop(source);
+    let closed = read()?;
+    let expected = [("mine", Missing::Unavailable), ("name", Missing::Waiting)];
+    let expected = expected.map(|(name, missing)| (name.to_owned(), missing));
+    assert_eq!(closed.missing, expected.into());
+    assert!(closed.fields.contains_key("kind"));
+    // The space tells its readers when it is open. A peer that waited for a turn
+    // of it would ask again at once.
+    assert!(closed.basis.spaces().any(|space| space == profile.home));
+    assert!(closed.basis.busy.is_empty());
+    shared.reopen_fenced(shared.turn(profile.home).await?);
+    assert!(read()?.missing.is_empty());
     Ok(())
 }
 

@@ -119,6 +119,9 @@ impl Server {
     ) -> (Socket, Control) {
         open_at(self.addr, n, chain, scope).await
     }
+    /// Opens the session of a program. The server prepares some pages differently for
+    /// a browser, for example one with a text editor. A test of what a person sees on
+    /// a page opens it with `socket::authenticate_url`.
     async fn connect(&self, n: u8) -> Socket {
         let (socket, control) = self.open(n, vec![]).await;
         assert!(matches!(control, Control::Welcome { .. }));

@@ -10,10 +10,10 @@ use super::{
 };
 use crate::{
     directory::remote::{Pass, SourceCut},
-    exec_core::{PublishedSpaceHead, roots::Snapshot},
+    exec_core::{PublishedSpaceHead, composition::Unreadable, roots::Snapshot},
     interconnect::GateRefusal,
 };
-use commonfabric_core_exec::client::views::Field;
+use commonfabric_core_exec::{Datum, Value, client::views::Field};
 use commonfabric_core_kernel::{Label, join_confidentiality};
 use std::{collections::BTreeSet, sync::Weak};
 
@@ -45,7 +45,7 @@ pub(crate) struct Exports {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Missing {
-    /// A source it reads was busy or elsewhere.
+    /// A source it reads was busy, elsewhere or closed after a failure.
     Waiting,
     /// Another plan of the instance's delegation chain declares it, or it goes
     /// with the label of another input.
@@ -418,14 +418,34 @@ impl SourceRead<'_> {
                     .find(|field| field.name.current == output.name.current)?;
                 let current = String::from_utf16(&output.name.current.to_utf16()).ok()?;
                 let export = frame
-                    .export(
+                    .export_member(
                         &declaration,
                         &live.application.identity,
                         &mut nested.labels,
                         &current,
+                        None,
                         &mut counters,
                     )
                     .ok()?;
+                let export = match export {
+                    Ok(export) => export,
+                    Err(Unreadable::Syncing(reason)) => {
+                        let reason = Datum::new(Value::Undefined, reason);
+                        let reason = commonfabric_core_exec::across::transfer_observing(
+                            &reason,
+                            &nested.labels,
+                            &mut labels,
+                            &audience,
+                        )
+                        .ok()?;
+                        // The peer gets the reason without a label.
+                        let known = labels.resolve(&reason.label).ok()?;
+                        return known
+                            .confidentiality_equivalent(labels.resolve(&audience).ok()?)
+                            .then_some(Err(Missing::Waiting));
+                    }
+                    Err(_) => return None,
+                };
                 let value = commonfabric_core_exec::across::transfer_observing(
                     &export.datum,
                     &nested.labels,
@@ -439,14 +459,14 @@ impl SourceRead<'_> {
                     .labels
                     .iter()
                     .all(|label| self.peer.verified.admits_label(label))
-                    .then_some(field)
+                    .then_some(Ok(field))
             })();
-            match field {
-                Some(field) => {
+            match field.unwrap_or(Err(Missing::Unavailable)) {
+                Ok(field) => {
                     fields.insert(name.clone(), field);
                 }
-                None => {
-                    missing.insert(name.clone(), Missing::Unavailable);
+                Err(reason) => {
+                    missing.insert(name.clone(), reason);
                 }
             }
         }

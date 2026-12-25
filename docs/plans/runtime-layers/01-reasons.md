@@ -197,11 +197,7 @@ refused value. *Tests:* `exec/tests/execution/row_labels.rs`,
   stores that differ only in a hidden value that chose between a public and a
   private price send equal bytes.
 
-A value of another server that is still on its way, or whose server does not
-answer, also withholds only itself: it reads `Syncing`. Today it ends the page
-with `not-found`, and the next page of the same person shows it. *Tests:* the
-exceptions for 1.5 in `server/tests/places.rs`, and `Stage::late` in
-`support/places.rs`, go.
+The exception for 1.5 in `server/tests/places.rs` goes.
 
 *A person notices:* the shopping list opens. +450 −150. Depends on nothing.
 
@@ -211,8 +207,10 @@ exceptions for 1.5 in `server/tests/places.rs`, and `Stage::late` in
 `mounts.rs` and `projection.rs` in `server/src/exec_core/`,
 `exec/src/client/member.rs`). A refused nested query ends one expression,
 through `cfc::withheld`. Lists, regions and embedded patterns draw the mark,
-with no label, count or cause. An embedded instance already loses only its
-place, and its fixed text goes. *Removed:* the option `onUnavailable` in
+with no label, count or cause. For a program that reads an exported list, one
+that failed or is still loading also leaves only a gap. Today that ends its
+view. An embedded instance already loses only its place, and its fixed text
+goes. *Removed:* the option `onUnavailable` in
 `runtime/client/src/render/renderer.ts`, which no host sets, and
 `UnavailableProjection` where the cause is a label. *Tests:*
 `exec/tests/execution/row_events.rs`, `runtime/client/test/renderer.test.ts` and

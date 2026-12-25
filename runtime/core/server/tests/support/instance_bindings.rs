@@ -752,20 +752,21 @@ async fn a_page_that_reconnects_follows_who_is_in_the_team() {
 }
 
 fn bound_labels(first: &FirstMessage) -> Vec<Label> {
+    labels_of(first, "bound").unwrap()
+}
+
+/// The labels of the first text on a page that is `shown`.
+fn labels_of(first: &FirstMessage, shown: &str) -> Option<Vec<Label>> {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     let projection = decode_projection(&first.rows, false).unwrap();
-    projection
-        .values()
-        .flatten()
-        .find_map(|edit| match edit {
-            Edit::Update { fields, .. } => fields
-                .values()
-                .flatten()
-                .find(|f| f.value == Some(text("bound")))
-                .map(|f| f.labels.clone()),
-            _ => None,
-        })
-        .unwrap()
+    projection.values().flatten().find_map(|edit| match edit {
+        Edit::Update { fields, .. } => fields
+            .values()
+            .flatten()
+            .find(|f| f.value == Some(text(shown)))
+            .map(|f| f.labels.clone()),
+        _ => None,
+    })
 }
 
 #[tokio::test]
@@ -6861,6 +6862,56 @@ export const Page = pattern((s:PatternState<State>)=>{
     server.stop().await;
 }
 
+// VIEW-79. A list of another instance that failed there has a reason too.
+#[tokio::test]
+async fn a_page_stays_when_the_list_of_another_instance_fails() {
+    use commonfabric_core_ir::plan::UnavailableReason;
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let topic = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+const named = (title:string):string[] => { if (title==="Bad") throw new Error("bad"); return [title]; };
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, names:named(s.title)}));
+"#;
+    let source = r#"
+import {pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Topic = InstanceRef<{title:string;names:string[]}>;
+export const Page = pattern((s:PatternState<{card:Topic;note:string}>)=>({
+    [UI]:<div><i>{s.note}</i><ul>{s.card.names.map(name=><li>{name}</li>)}</ul></div>
+}));
+"#;
+    let topics = pattern(&mut owner, space, topic, 1).await;
+    let lock = pattern(&mut owner, space, source, 2).await;
+    for (n, title, expected) in [
+        (3, "Tea", vec![]),
+        (5, "Bad", vec![UnavailableReason::Error]),
+    ] {
+        let card = instance(&mut owner, space, &topics, n, &[("title", text(title))]).await;
+        let inputs = [("card", Value::Ref(card.1)), ("note", text("here"))];
+        let page = instance(&mut owner, space, &lock, n + 1, &inputs).await;
+        let ServerMessage::First(first) = open(&server, 1, page, &lock).await else {
+            panic!("no page for {title}")
+        };
+        let edits = decode_projection(&first.rows, false).unwrap();
+        let reasons: Vec<_> = edits
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Reason(reason) => *reason,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, expected);
+        let table = [first.rows, first.dictionaries.identifiers].concat();
+        assert!(contains_value(&table, text("here")));
+        assert_eq!(contains_value(&table, text("Tea")), title == "Tea");
+    }
+    server.stop().await;
+}
+
 // VIEW-80, DATA-12. That an instance behind a private input lacks an export tells
 // where the input leads. The input's reader sees it but cannot make it public, and a
 // page looks to everyone else as it did before.
@@ -9716,6 +9767,82 @@ async fn a_private_input_passes_on_its_fields_only_to_its_readers() {
         }
         server.stop().await;
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// LABEL-32, DATA-12. A page tells the reader of a private input that the instance
+// behind it lacks a field, or is protected. That has the label of the input, as the
+// value of the field has.
+#[tokio::test]
+async fn a_missing_value_has_the_label_of_the_private_input_before_it() {
+    let provider = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title, note:s.title}));
+"#;
+    let reader = r#"
+import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string;note:string}>;
+type State = {card?:Card};
+const connect = handler<{card:Card},State>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    connect:connect(s),
+    [UI]:<p>{s.card===undefined?"none":isUnavailable(s.card.note)?"gone":s.card.note}</p>
+}));
+"#;
+    let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
+    let cards = pattern(&mut owner, near, provider, 1).await;
+    let card = instance(&mut owner, near, &cards, 2, &[("title", text("first"))]).await;
+    let lock = pattern(&mut owner, near, &wrapping("{title:string}", true), 3).await;
+    let named = [("card", Value::Ref(card.1))];
+    let wrapper = instance(&mut owner, near, &lock, 4, &named).await;
+    let mut pages = vec![];
+    for (n, space) in [(5, near), (7, far)] {
+        let page = pattern(&mut owner, space, reader, n).await;
+        let app = instance(&mut owner, space, &page, n + 1, &[]).await;
+        call_connect(&server, dir.path(), space, app, wrapper).await;
+        pages.push((space == far, app, page));
+    }
+
+    let mut wrong = vec![];
+    let private = &alice().confidentiality[0];
+    let mut check = async |server: &Server, state: &str, shown: &str| {
+        for (elsewhere, app, page) in &pages {
+            // A space learns of a save in another one after a moment. The open
+            // page tells when it has.
+            let url = format!("ws://{}/ws", server.addr);
+            let mut live = socket::authenticate_url(url, 1).await;
+            let view = page.views.active["entry#Page.[UI]"];
+            let labels = loop {
+                let request = subscription(app.0, app.1, view);
+                let reply = open_view(&mut live, request).await;
+                let ServerMessage::First(first) = reply else {
+                    panic!("{state}, elsewhere {elsewhere}: {reply:?}")
+                };
+                if let Some(labels) = labels_of(&first, shown) {
+                    break labels;
+                }
+                socket::receive(&mut live).await;
+            };
+            let mut clauses = labels.iter().flat_map(|label| &label.confidentiality);
+            if !clauses.any(|clause| clause == private) {
+                wrong.push(format!("{state}, elsewhere {elsewhere}: {labels:?}"));
+            }
+        }
+    };
+    check(&server, "present", "first").await;
+    let without = provider.replace(", note:s.title", "");
+    let updated = upgrade(&mut owner, near, &without, &cards, 20, 1).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    check(&server, "missing", "gone").await;
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), card);
+    let server = Server::start(dir.path(), 99).await;
+    check(&server, "protected", "gone").await;
+    server.stop().await;
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 

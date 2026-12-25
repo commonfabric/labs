@@ -333,7 +333,7 @@ impl Machine<'_, '_, '_> {
             .ok_or_else(Failure::invalid_plan)?;
         if self.isolated && crate::cfc::lost(self.plan, column, Some(&value)) {
             self.use_read_label(&value.label)?;
-            return Err(Failure::unavailable());
+            return Err(Failure::unavailable(UnavailableReason::Error));
         }
         // RULING-PENDING(LABEL-95) Moving a stored position can reveal
         // a later edit whose label differs from the original selection.

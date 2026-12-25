@@ -13,7 +13,7 @@ use commonfabric_core_abi::{
     describe::{Describe, Described, Export},
     peer::*,
 };
-use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;
+use commonfabric_core_ir::plan::{BOOTSTRAP_EXECUTION_PROFILE, UnavailableReason};
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     describe::Type,
@@ -397,6 +397,25 @@ impl Session {
         }
     }
 
+    /// Reads the first rows of the followed view. The one value in them is still
+    /// loading.
+    pub async fn waits(&mut self) {
+        let first = loop {
+            match self.next().await {
+                ServerMessage::First(first) => break first,
+                ServerMessage::Refusal(refusal) => panic!("No view: {:?}", refusal.reason),
+                _ => continue,
+            }
+        };
+        let rows = decode_projection(&first.rows, false).unwrap();
+        let fields = rows.values().flatten().filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields.values().flatten()),
+            _ => None,
+        });
+        let reasons: Vec<_> = fields.flatten().filter_map(|field| field.reason).collect();
+        assert_eq!(reasons, [UnavailableReason::Syncing]);
+    }
+
     /// Reads updates of the followed view until one shows `name`. Returns the
     /// other texts that it showed first.
     pub async fn shows(&mut self, name: &str) -> Vec<String> {
@@ -465,6 +484,13 @@ impl Page {
         }
         self.received = seq;
         self.painted.extend(paint(&mut self.core, message));
+    }
+
+    /// Paints the first rows of the page.
+    pub async fn open(&mut self, session: &mut Session) {
+        while self.received == 0 {
+            self.receive(&mut session.next().await);
+        }
     }
 
     /// Whether the page has painted `text`.

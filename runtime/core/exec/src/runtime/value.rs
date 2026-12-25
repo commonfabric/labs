@@ -338,15 +338,26 @@ impl Datum {
         join_nested_labels(self.label.clone(), self.children(), labels)
     }
 
-    /// Whether this value is a failed computation, which a view goes on
-    /// without (VIEW-79). No other reason is a failure.
-    pub(crate) fn failed(&self) -> bool {
-        matches!(*self.value, Value::Reason(UnavailableReason::Error))
+    /// Why a view leaves a gap for this value and goes on without it
+    /// (VIEW-79). Its computation failed, or it can still arrive. Any other
+    /// reason ends the view.
+    pub fn gap(&self) -> Option<UnavailableReason> {
+        match *self.value {
+            Value::Reason(reason @ (UnavailableReason::Error | UnavailableReason::Syncing)) => {
+                Some(reason)
+            }
+            _ => None,
+        }
     }
 
-    /// Whether this value or one that it holds is a failed computation.
-    pub(crate) fn has_failure(&self) -> bool {
-        self.failed() || self.children().any(Self::has_failure)
+    /// The first-ranked reason for a gap in this value or in one that it holds
+    /// (VIEW-80).
+    pub(crate) fn first_gap(&self) -> Option<UnavailableReason> {
+        self.gap().or_else(|| {
+            self.children()
+                .filter_map(Self::first_gap)
+                .min_by_key(|&reason| crate::availability::Reason::from(reason).priority())
+        })
     }
 
     /// Gives the first-ranked reason that this value, or one that it holds, is

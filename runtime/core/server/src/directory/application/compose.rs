@@ -482,6 +482,7 @@ impl Foreign {
                 .keys()
                 .chain(e.homes.keys())
                 .chain(&e.remote)
+                .chain(&e.read)
                 .copied()
         })
     }
@@ -1290,7 +1291,9 @@ impl Live {
     }
 
     // A wrapper keeps its handle while each field is evaluated by the
-    // instance that declares it, with that instance's schema and labels.
+    // instance that declares it, with that instance's schema and labels. If
+    // one of them cannot be read, `known` is the label of the inputs that lead
+    // to it, and the reason carries that label.
     #[allow(clippy::too_many_arguments)]
     fn project_inherited(
         &self,
@@ -1307,6 +1310,7 @@ impl Live {
         session: &commonfabric_core_exec::cfc::Session,
         labels: &mut LabelDictionary,
         trail: &Trail,
+        known: &mut commonfabric_core_kernel::TimedLabel,
     ) -> Option<HostResult<ProviderExpiry>> {
         let contract = reader.interface.requires.get(&site.interface)?;
         let person = self.path_reader(peer, None);
@@ -1327,6 +1331,7 @@ impl Live {
                 continue;
             };
             if owner != instance && installed.existence != Default::default() {
+                *known = passed_on(labels, &site.audience, passed.label).ok()?;
                 return None;
             }
             owners
@@ -1351,6 +1356,7 @@ impl Live {
                 continue;
             };
             if owner != instance && installed.existence != Default::default() {
+                *known = passed_on(labels, &site.audience, passed.label).ok()?;
                 return None;
             }
             owners
@@ -1366,7 +1372,10 @@ impl Live {
             .instance_roles
             .insert(site.handle, (viewer, site.role, site.audience.clone()));
         let mut expiry = ProviderExpiry(None);
+        let mut all = site.audience.clone();
         for (owner, (installed, path, fields)) in owners {
+            *known = passed_on(labels, &site.audience, path.clone()).ok()?;
+            all = passed_on(labels, &all, path.clone()).ok()?;
             wrapper.2.insert(owner);
             let program = Program::load(self, &installed)?;
             let mut nested;
@@ -1405,6 +1414,9 @@ impl Live {
                 return Some(Err(error));
             }
         }
+        // The caller finds out later whether a space that one of them reads was
+        // in use, and not which one it was.
+        *known = all;
         let name = ExportName {
             current: "[UI]".into(),
             former: Default::default(),
@@ -1492,6 +1504,7 @@ impl Live {
                 session,
                 labels,
                 &trail,
+                known,
             )? {
                 Ok(inherited) => expiry.include(inherited),
                 Err(error) => return Some(Err(error)),
@@ -1687,11 +1700,15 @@ impl Live {
                 &host.session,
                 labels,
                 &trail,
+                known,
             )?;
             match result {
                 Ok(expiry) => nested.provider_expiry.include(expiry),
                 Err(error) => return Some(Err(error)),
             }
+            // Nothing else can fail here, and an event that names the instance
+            // may do so whatever its inputs are.
+            *known = audience.clone();
         } else if spread {
             let previous = live.application.observed.take();
             let cuts = live.application.cuts.take();
@@ -1709,6 +1726,7 @@ impl Live {
                     &host.session,
                     labels,
                     &trail,
+                    known,
                 );
                 exports.remote.append(&mut loan.touched());
                 (inherited, loan.attempt())
@@ -1778,6 +1796,11 @@ impl Live {
                 return Some(Err(error));
             }
         }
+        // Only another read shows whether a space that could not be opened opens
+        // now.
+        cacheable &= exports
+            .read
+            .is_disjoint(&self.application.remote.borrow().closed);
         // Values that cannot be reused still record what they read, so that a
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;
@@ -4189,6 +4212,18 @@ enum Check {
     Between,
     /// As above, where a rule of the space in the middle copies the title.
     Rule,
+    /// The page opens while the space of the title is closed after a failure.
+    /// The directory delivers the page if its reference is optional.
+    Fenced {
+        optional: bool,
+        middle: Middle,
+    },
+    /// The space of the title closes while the page is open. It is `fenced` after
+    /// a failure, or in use. The page reads it itself, or through a third space.
+    Closes {
+        fenced: bool,
+        direct: bool,
+    },
     /// A page with a request and the title of a note in another space, which can be
     /// private to the reader. The request `reads` the title or has a text of its
     /// own. The service is `admitted` if it may have a private title.
@@ -4211,6 +4246,19 @@ enum Check {
     },
 }
 
+/// What the page of a [`Check::Fenced`] refers to.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum Middle {
+    /// The closed space itself.
+    None,
+    /// An instance in a third space, whose title needs the one of the closed
+    /// space.
+    Bare,
+    /// As above, with another text for a title that is not available.
+    Fallback,
+}
+
 // The reader reaches the leaf through a page in a third space. Its last value
 // stays until both spaces can be read, so the first update has the new title.
 #[tokio::test]
@@ -4223,7 +4271,7 @@ const RENAMED: &str = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State={name:Default<string,"Before">};
 const rename=handler<void,State>((_,s)=>{s.name="After";});
-export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
+export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name,names:[s.name]}));
 "#;
 
 // The browser uses the values that a press left in the tab only in the frame
@@ -4255,6 +4303,42 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 #[tokio::test]
 async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()> {
     foreign_windows(RENAMED, Check::Rule).await
+}
+
+/// Neither the page nor the space in the middle changes when the space of the
+/// title opens again. Until then the space in the middle shows another text.
+#[tokio::test]
+async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostResult<()> {
+    for optional in [false, true] {
+        let middle = Middle::Fallback;
+        foreign_windows(RENAMED, Check::Fenced { optional, middle }).await?;
+    }
+    Ok(())
+}
+
+/// The page shows its own text and a gap for the title (VIEW-79), and the title
+/// once the space opens again.
+#[tokio::test]
+async fn a_page_opens_without_the_title_of_a_closed_space() -> HostResult<()> {
+    for middle in [Middle::None, Middle::Bare] {
+        for optional in [false, true] {
+            foreign_windows(RENAMED, Check::Fenced { optional, middle }).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The space of the title closes while the page is open. The other values of the
+/// page still change. The title is missing until the space opens again (XSPACE-56).
+/// If the space is only in use, the page keeps the title.
+#[tokio::test]
+async fn an_open_page_changes_while_the_space_of_its_title_is_closed() -> HostResult<()> {
+    for fenced in [false, true] {
+        for direct in [false, true] {
+            foreign_windows(RENAMED, Check::Closes { fenced, direct }).await?;
+        }
+    }
+    Ok(())
 }
 
 /// The prompt is the title of an instance in another space. A new title asks
@@ -5064,7 +5148,12 @@ export const Rooms = pattern((s:PatternState<State>)=>{
     }
     if matches!(
         check,
-        Check::Between | Check::Rule | Check::Prompt { .. } | Check::Press { .. }
+        Check::Between
+            | Check::Rule
+            | Check::Fenced { .. }
+            | Check::Closes { .. }
+            | Check::Prompt { .. }
+            | Check::Press { .. }
     ) {
         if matches!(check, Check::Rule) {
             use commonfabric_core_store::{members::Subject, schema::Role};
@@ -5469,6 +5558,17 @@ export const Page=pattern((s:PatternState<State>)=>{
 });
 "#
                 }
+                Check::Fenced {
+                    middle: Middle::Fallback,
+                    ..
+                } => {
+                    r#"
+import {pattern, isUnavailable, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:isUnavailable(s.card.title)?"Nothing here":s.card.title+" here"
+}));
+"#
+                }
                 _ => {
                     r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
@@ -5481,18 +5581,43 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             &note,
         )
         .await?;
-        let (page, lock) = install_bound(
-            &mut client,
-            40,
-            r#"
-import {pattern, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
-export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
-    [UI]: <p>{s.card.title}</p>
+        let mut code = r#"
+import {pattern, handler, type Default, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
+type State={card:InstanceRef<{title:string}>; own:Default<string,"Own">};
+const change=handler<void,Pick<State,"own">>((_,s)=>{s.own="Changed";});
+export const Page=pattern((s:PatternState<State>)=>({
+    change:change(s),
+    [UI]: <section><p>{s.own}</p><p>{s.card.title}</p></section>
 }));
-"#,
-            &between,
-        )
-        .await?;
+"#
+        .to_string();
+        if matches!(check, Check::Fenced { optional: true, .. }) {
+            code = code.replace("{card:", "{card?:").replace("card.", "card?.");
+        }
+        let direct = matches!(
+            check,
+            Check::Fenced {
+                middle: Middle::None,
+                ..
+            } | Check::Closes { direct: true, .. }
+        );
+        // A list of the closed space is missing alone too (VIEW-79).
+        let lists = direct && !matches!(check, Check::Fenced { optional: true, .. });
+        if lists {
+            code = code
+                .replace("{title:string}", "{title:string;names:string[]}")
+                .replace(
+                    "</section>",
+                    "<ul>{s.card.names.map(name=><li>{name}</li>)}</ul></section>",
+                );
+        }
+        let missing: &[_] = if lists {
+            &[UnavailableReason::Syncing]
+        } else {
+            &[]
+        };
+        let card = if direct { &note } else { &between };
+        let (page, lock) = install_bound(&mut client, 40, &code, card).await?;
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
@@ -5506,6 +5631,14 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
         }
+        let leaf = space(&note)?;
+        if matches!(check, Check::Fenced { .. }) {
+            // It would open again on its own after a moment.
+            let hold = std::sync::atomic::Ordering::Relaxed;
+            shared.hold_fences.store(true, hold);
+            let mut turn = shared.turn(leaf).await.unwrap();
+            turn.slot.fence(&std::fmt::Error);
+        }
         let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
         let (mut reader, first) = socket::subscription(
             reader,
@@ -5515,6 +5648,20 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             lock.views.active["entry#Page.[UI]"],
         )
         .await;
+        if let Check::Closes { fenced, .. } = check {
+            // Other tests use this function too, and its frame is large already.
+            Box::pin(closes(
+                &shared,
+                (&mut client, &mut reader),
+                (&page, &first),
+                &note,
+                (fenced, direct),
+            ))
+            .await?;
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         let rename = parse_lenient(&format!("{note}/rename"), None)?;
         if matches!(check, Check::Rule) {
             assert!(has_text(&first.rows, false, "Before"));
@@ -5540,6 +5687,67 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             server.await??;
             return Ok(());
         }
+        if let Check::Fenced { middle, .. } = check {
+            assert!(has_text(&first.rows, false, "Own"));
+            if middle == Middle::Fallback {
+                assert!(has_text(&first.rows, false, "Nothing here"));
+            } else {
+                assert_eq!(reasons(&first.rows, false), [UnavailableReason::Syncing]);
+            }
+            assert_eq!(list_reasons(&first.rows), missing);
+            // A single read ends with the same page. It is not told to try again.
+            let read = SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }
+            .encode_read(&ReadOptions {
+                once: true,
+                ..Default::default()
+            })?;
+            let mut single = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let ServerMessage::First(single) = exchange(&mut single, read).await else {
+                panic!("Expected the page")
+            };
+            assert!(has_text(&single.rows, false, "Own"));
+            assert_eq!(reasons(&single.rows, false), reasons(&first.rows, false));
+            assert_eq!(list_reasons(&single.rows), missing);
+            // Without a watcher the test would wait for a frame that never comes.
+            drop(shared.turn(space(&page)?).await.unwrap());
+            assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
+            shared.reopen_fenced(shared.turn(leaf).await.unwrap());
+            let expected = if direct { "Before" } else { "Before here" };
+            // The list has one row, which shows the title again.
+            let expected = vec![expected; 1 + missing.len()];
+            let title = async {
+                let mut shown = vec![];
+                while shown.len() < expected.len() {
+                    let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                        panic!("Expected the title")
+                    };
+                    for delta in &update.deltas {
+                        shown.extend(texts(&delta.delta, true));
+                    }
+                    shown.retain(|text| text == expected[0]);
+                }
+                assert_eq!(shown, expected);
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), title).await?;
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         assert!(has_text(&first.rows, false, "Before here"));
 
         let held = shared.turn(space(&between)?).await.unwrap();
@@ -5549,7 +5757,6 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             .await?;
         assert_eq!(reply["status"], "committed", "{reply}");
         // Run the refresh here, so it meets the busy space every time.
-        let leaf = space(&note)?;
         let source = shared.turn(leaf).await.unwrap();
         consumer.slot.update(|mut live| {
             live.application.sources.get_mut().insert(leaf, source);
@@ -5735,6 +5942,70 @@ export const Book = pattern((s:PatternState<State>)=>({
         }
     }
 
+    /// The space of `note` closes and opens again while a page shows its title.
+    async fn closes(
+        shared: &Arc<super::super::Shared>,
+        (client, reader): (&mut Client, &mut socket::Socket),
+        (page, first): (&Address, &crate::protocol::FirstMessage),
+        note: &Address,
+        (fenced, direct): (bool, bool),
+    ) -> HostResult<()> {
+        let leaf = space(note)?;
+        let title = if direct { "Before" } else { "Before here" };
+        let mut shown = texts(&first.rows, false);
+        shown.retain(|text| text != "Own");
+        assert_eq!(shown, vec![title; shown.len()]);
+        assert!(!shown.is_empty());
+        // It would open again on its own after a moment.
+        let hold = std::sync::atomic::Ordering::Relaxed;
+        shared.hold_fences.store(true, hold);
+        let mut closed = Some(shared.turn(leaf).await.unwrap());
+        if fenced {
+            closed.take().unwrap().slot.fence(&std::fmt::Error);
+        }
+        // Waits until the page shows `expected`, and returns the gaps on the way.
+        let until = async |reader: &mut _, expected: &str| {
+            let mut gaps = vec![];
+            loop {
+                let ServerMessage::Frame(update) = socket::receive(reader).await else {
+                    panic!("Expected {expected}")
+                };
+                for delta in &update.deltas {
+                    gaps.extend(reasons(&delta.delta, true));
+                }
+                let mut deltas = update.deltas.iter();
+                if deltas.any(|delta| has_text(&delta.delta, true, expected)) {
+                    return gaps;
+                }
+            }
+        };
+        let limit = std::time::Duration::from_secs(30);
+        let change = parse_lenient(&format!("{page}/change"), None)?;
+        client.set_busy_retry(None);
+        let reply = client
+            .call(&change, json!({}), [77; 32], &mut |_| Ok(false))
+            .await?;
+        client.set_busy_retry(Some(BusyRetry::default()));
+        if fenced {
+            assert_eq!(reply["status"], "committed", "{reply}");
+            let gaps = tokio::time::timeout(limit, until(reader, "Changed")).await?;
+            assert!(!gaps.is_empty());
+            assert_eq!(gaps, vec![UnavailableReason::Syncing; gaps.len()]);
+            shared.reopen_fenced(shared.turn(leaf).await.unwrap());
+            let gaps = tokio::time::timeout(limit, until(reader, title)).await?;
+            assert_eq!(gaps, []);
+        } else {
+            // The press waits for the space. The page does not lose the title.
+            assert_eq!(reply["status"], "busy", "{reply}");
+            drop(closed);
+            let reply = client.replay([77; 32]).await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            let gaps = tokio::time::timeout(limit, until(reader, "Changed")).await?;
+            assert_eq!(gaps, []);
+        }
+        Ok(())
+    }
+
     async fn exchange(socket: &mut socket::Socket, bytes: Vec<u8>) -> ServerMessage {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         socket::receive(socket).await
@@ -5781,6 +6052,47 @@ export const Book = pattern((s:PatternState<State>)=>({
             })
             .flat_map(|fields| fields.values().flatten())
             .any(|field| field.value.as_ref() == Some(&expected))
+    }
+
+    fn texts(rows: &[u8], delta: bool) -> Vec<String> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        use commonfabric_core_store::schema::Value;
+        let changes = decode_projection(rows, delta).unwrap();
+        let updates = changes.values().flatten().filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        });
+        let fields = updates.flat_map(|fields| fields.values().flatten());
+        let texts = fields.filter_map(|field| match &field.value {
+            Some(Value::Text(bytes)) => String::from_utf8(bytes.clone()).ok(),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    /// Why each list of the page that is not available is missing.
+    fn list_reasons(rows: &[u8]) -> Vec<UnavailableReason> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let changes = decode_projection(rows, false).unwrap();
+        let edits = changes.into_values().flatten();
+        edits
+            .filter_map(|edit| match edit {
+                Edit::Reason(reason) => reason,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Why each value of the page that is not available is missing.
+    fn reasons(rows: &[u8], delta: bool) -> Vec<UnavailableReason> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        let changes = decode_projection(rows, delta).unwrap();
+        let updates = changes.values().flatten().filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        });
+        let fields = updates.flat_map(|fields| fields.values().flatten());
+        fields.filter_map(|field| field.reason).collect()
     }
 
     fn titles(reply: ServerMessage) -> Vec<String> {
@@ -6167,7 +6479,7 @@ export default Page;
         41,
     );
     busy(
-        exchange(&mut socket, subscribe("headings", false, 1)).await,
+        exchange(&mut socket, subscribe("headings", true, 1)).await,
         1,
         41,
     );
@@ -6177,19 +6489,37 @@ export default Page;
         assert!(live.application.busy_sources.borrow().is_empty());
     }
 
-    // A live fallback receives a replacement as soon as the provider is free.
-    let baseline = exchange(&mut socket, subscribe("available", false, 3)).await;
+    // A live view opens with the author's fallback, or with the reason in place
+    // of the title. It receives a replacement as soon as the provider is free.
+    // Its refresh can hold this space until then, so only one view opens here.
+    let mut views = [("available", 3), ("headings", 1)];
+    if matches!(check, Check::Windows) {
+        views.reverse();
+    }
+    let [(name, sub_id), (later, later_id)] = views;
+    let baseline = exchange(&mut socket, subscribe(name, false, sub_id)).await;
     drop(held);
-    assert!(matches!(baseline, ServerMessage::First(m) if m.sub_id == 3));
+    let ServerMessage::First(baseline) = baseline else {
+        panic!("{baseline:?}")
+    };
+    assert_eq!(baseline.sub_id, sub_id);
+    let missing = match name {
+        "headings" => vec![UnavailableReason::Syncing],
+        _ => vec![],
+    };
+    assert_eq!(reasons(&baseline.rows, false), missing);
     let ServerMessage::Frame(refresh) = socket::receive(&mut socket).await else {
         panic!("Missing provider refresh")
     };
-    assert_eq!(refresh.deltas[0].sub_id, 3);
+    assert_eq!(refresh.deltas[0].sub_id, sub_id);
 
     let retry = exchange(&mut socket, subscribe("available", true, 2)).await;
-    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 2));
-    let retry = exchange(&mut socket, subscribe("headings", false, 1)).await;
-    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 1));
+    assert!(matches!(&retry, ServerMessage::First(m) if m.sub_id == 2));
+    let title = titles(retry).remove(0);
+    assert_ne!(title, "unavailable");
+    assert!(has_text(&refresh.deltas[0].delta, true, &title));
+    let retry = exchange(&mut socket, subscribe(later, false, later_id)).await;
+    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == later_id));
 
     let held = shared.turn(space(&note)?).await?;
     if matches!(check, Check::Clock) {

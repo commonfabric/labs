@@ -122,6 +122,23 @@ export const Home = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
+/// A page that shows only the name of one profile, and the same name in exports.
+const ALONE: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{name: string}>};
+type State = {profile?: InstanceRef<{name: string}>; profiles: Default<Entry[], []>;
+    note: Default<string, "none">};
+const add = handler<Entry,State>(({profile},s)=>{
+    s.profile = profile;
+    s.profiles.push({profile});
+});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note, name: s.profile?.name, names: s.profiles.map(row=>row.profile.name),
+    [UI]: <main>{s.profile?.name}</main>
+}));
+"#;
+
 /// A profile that a home on the consumer can refer to.
 struct Pair {
     cluster: Arc<Cluster>,
@@ -272,9 +289,13 @@ impl Pair {
         }
     }
 
-    /// Opens the home's page as a browser does.
+    /// Opens the home's page as the browser of its owner does.
     async fn open_page(&self) -> Session {
-        let mut session = self.session_of(OWNER, &browser()).await;
+        self.open_page_of(OWNER).await
+    }
+
+    async fn open_page_of(&self, viewer: u8) -> Session {
+        let mut session = self.session_of(viewer, &browser()).await;
         let mut templates = self.plan.0.templates.values();
         let page = templates
             .find(|template| {
@@ -820,6 +841,32 @@ async fn a_page_stays_when_a_profile_of_another_server_loses_its_name() {
         lock = saved["lock"].clone();
         page.wait(&mut session, shown).await;
     }
+    pair.stop().await;
+}
+
+/// XSPACE-66, VIEW-80. A page opens before the first value from another server
+/// has arrived, also if it shows nothing else, and shows the value once it is
+/// there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_opens_before_its_only_value_has_arrived() {
+    let mut pair = Pair::start_with("source", ALONE, PROFILE).await;
+    grant(&mut pair.owner, &pair.profile, READER, Role::Reader, 20).await;
+    let mut owner = pair.session(OWNER).await;
+    pair.add(&mut owner, 1).await;
+    pair.cluster.hold(true);
+    // The server has asked for the name as its owner, but not yet as the reader.
+    let (mut name, mut names) = (pair.session(READER).await, pair.session(READER).await);
+    name.follow("name").await;
+    name.waits().await;
+    names.follow("names").await;
+    names.waits().await;
+    let mut session = pair.open_page_of(READER).await;
+    let mut page = Page::default();
+    page.open(&mut session).await;
+    pair.cluster.hold(false);
+    assert_eq!(name.shows("Ada").await, NOTHING);
+    assert_eq!(names.shows("Ada").await, NOTHING);
+    page.wait(&mut session, "Ada").await;
     pair.stop().await;
 }
 

@@ -4,7 +4,6 @@
 //! uses it. Every place has to answer every step alike.
 
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
@@ -44,7 +43,7 @@ use super::{
 /// disappears when its lease ends, after 15 seconds.
 const ANSWER: Duration = Duration::from_secs(40);
 /// How long a step waits for what is known not to happen yet: a rule that does
-/// not run, or a value of another server that never comes.
+/// not run.
 const NOTHING: Duration = Duration::from_secs(5);
 /// The verb of the generated pattern that changes only its own state, and the
 /// field that counts its calls.
@@ -132,9 +131,8 @@ pub struct Step {
     answer: Answer,
     /// The places that do not answer so yet, with the change that repairs it.
     gaps: Vec<(Place, Answer, &'static str)>,
-    /// While the other server does not answer: what the page shall show, what it
-    /// does instead, and the change that repairs it.
-    away: Option<(Answer, Answer, &'static str)>,
+    /// Why the page shows no value while the other server does not answer.
+    away: Option<UnavailableReason>,
 }
 
 /// `person` calls the verb `verb`, and the call commits.
@@ -238,11 +236,11 @@ impl Step {
     }
 
     /// While the server that holds the pattern does not answer, the page of
-    /// another server shows no value for this reason. Until `plan` lands it
-    /// gives `answer`. Afterwards it shows the value again.
-    pub fn while_away(self, reason: UnavailableReason, answer: Answer, plan: &'static str) -> Self {
+    /// another server shows no value for this reason. Afterwards it shows the
+    /// value again.
+    pub fn while_away(self, reason: UnavailableReason) -> Self {
         Self {
-            away: Some((Missing(reason), answer, plan)),
+            away: Some(reason),
             ..self
         }
     }
@@ -283,17 +281,6 @@ pub async fn places(pattern: &str, outputs: &[(&str, &str)], steps: &[Step]) {
                 wrong.push(format!("{place:?}, step {}: {step}: {error}", n + 1));
             }
         }
-        // The owner's page has asked for its values before.
-        let reads = |step: &Step| {
-            let far = step.gaps.iter().any(|(place, ..)| *place == TwoServers);
-            step.act == Act::Read && step.person != Owner && !far
-        };
-        if place == TwoServers && steps.iter().any(reads) && !stage.late.get() {
-            let late = "No page ended while its value was on its way from the other \
-                server. If pages wait for it now, remove `Stage::late`. If an earlier step \
-                had loaded every value, read one first.";
-            wrong.push(late.into());
-        }
         stage.stop().await;
     }
     assert!(wrong.is_empty(), "\n{}\n", wrong.join("\n"));
@@ -314,9 +301,6 @@ struct Stage {
     events: u8,
     /// How many of them called [`NUDGE`].
     nudges: u32,
-    /// Whether a page ended as not found although the value was only on its way
-    /// from the other server. The next page of that person showed it.
-    late: Cell<bool>,
 }
 
 impl Stage {
@@ -357,7 +341,6 @@ impl Stage {
             far,
             events: 0,
             nudges: 0,
-            late: Cell::new(false),
         };
         if place != Alone {
             stage.show(outputs, watched).await;
@@ -440,16 +423,11 @@ impl Stage {
 
     async fn run(&mut self, step: &Step) -> Result<(), String> {
         let mut wrong = vec![];
-        if let (Some((away, instead, plan)), TwoServers) = (&step.away, self.place) {
+        if let (Some(reason), TwoServers) = (step.away, self.place) {
             self.cluster.hold(true);
-            // No value comes, so the end of a page is final.
-            let seen = self.reads(step, instead, Some(away), Duration::ZERO).await;
+            let seen = self.reads(step, &Missing(reason), None).await;
             self.cluster.hold(false);
-            let error = match seen {
-                Ok(answer) if answer == *instead => None,
-                Ok(_) => Some(format!("works now. Remove the exception for change {plan}")),
-                Err(error) => Some(error),
-            };
+            let error = seen.err();
             wrong.extend(error.map(|error| format!("while the other server is away: {error}")));
         }
         wrong.extend(self.answers(step).await.err());
@@ -467,11 +445,7 @@ impl Stage {
             Act::Call(event) => self.calls(step, event, true).await,
             Act::Read | Act::Look => {
                 let better = instead.map(|_| &step.answer);
-                let patience = match self.place {
-                    TwoServers => NOTHING,
-                    _ => Duration::ZERO,
-                };
-                self.reads(step, expected, better, patience).await?
+                self.reads(step, expected, better).await?
             }
             Act::Wake {
                 event,
@@ -530,8 +504,7 @@ impl Stage {
         }
         if self.place == Alone {
             let read = read(step.person, output, value.clone());
-            let limit = Duration::ZERO;
-            return self.reads(&read, &step.answer, None, limit).await;
+            return self.reads(&read, &step.answer, None).await;
         }
         let text = notice(output, value);
         let ran = self.has_stored(&text, limit).await;
@@ -631,25 +604,18 @@ impl Stage {
         answer(&session.outcome().await)
     }
 
-    /// Reads the output of `step` until the page shows `expected` or `better`. A
-    /// page that ends as not found is opened again for as long as `patience`,
-    /// because its value can be on its way.
+    /// Reads the output of `step` until the page shows `expected` or `better`.
     async fn reads(
         &self,
         step: &Step,
         expected: &Answer,
         better: Option<&Answer>,
-        patience: Duration,
     ) -> Result<Answer, String> {
         let kind = match step.act {
             Act::Look => browser(),
             _ => ClientKind::Row,
         };
-        // A page that is opened again has the authority that it had before.
-        let evidence = self.evidence(step.person, true);
-        let (host, installed) = self.at(true);
-        let open = || host.session(&evidence, step.person.signer(), &kind, installed);
-        let mut session = open().await;
+        let mut session = self.session(step.person, true, &kind).await;
         session.follow(step.export).await;
         let mut rows = Rows::default();
         let mut page = Page::default();
@@ -660,7 +626,6 @@ impl Stage {
                 seen.push((start.elapsed(), answer));
             }
         };
-        let mut ended = false;
         let found = timeout(ANSWER, async {
             loop {
                 let mut message = session.next().await;
@@ -671,16 +636,8 @@ impl Stage {
                         Refusal::Busy { .. } | Refusal::Unavailable => ReasonClass::Unavailable,
                         Refusal::Limit { .. } => ReasonClass::Budget,
                     });
-                    let again =
-                        refused == Refused(ReasonClass::NotFound) && self.place == TwoServers;
-                    if refused == *expected && !(again && start.elapsed() < patience) {
+                    if refused == *expected {
                         return refused;
-                    }
-                    if again {
-                        ended = true;
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        session = open().await;
-                        session.follow(step.export).await;
                     }
                     sees(refused);
                     continue;
@@ -727,11 +684,9 @@ impl Stage {
                 sees(answer);
             }
         });
-        let found = found.await;
-        if ended && matches!(found, Ok(Shown(_) | Missing(_))) {
-            self.late.set(true);
-        }
-        found.map_err(|_| format!("expected {expected:?}, saw {seen:?}"))
+        found
+            .await
+            .map_err(|_| format!("expected {expected:?}, saw {seen:?}"))
     }
 
     async fn stop(self) {

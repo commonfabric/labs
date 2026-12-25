@@ -656,7 +656,9 @@ can be sent back unchanged. The Rust client returns such text as
   `removed` list of field IDs. References appear as canonical addresses.
   A delta contains only changes. Use `describe` to look up field names.
   A field whose computation failed is `null` in `fields`, and `unavailable`
-  gives its reason, as in `{"4":"error"}`.
+  gives its reason, as in `{"4":"error"}`. The reason is `syncing` for a value
+  of another space that has not arrived yet. `read` ends with that, and `follow`
+  prints the value once it has arrived.
   Add `--named` to `read` or `follow` to use declared names in `fields`,
   nested records, `removed` and `unavailable`, and to print string literal unions such
   as `"open"` by name. A tagged record prints as an object with its case

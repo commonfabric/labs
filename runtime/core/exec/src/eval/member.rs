@@ -731,7 +731,7 @@ impl QuerySource {
                 Err(refusal) => {
                     let observed = counters.query_fault_label.clone();
                     let failed = counters
-                        .take_failure_or_bound()
+                        .take_gap_or_bound()
                         .filter(|_| reader.isolated && refusal != Refusal::Limit);
                     // A query without a label failed to join one.
                     let label = failed.as_ref().map(|value| value.label.clone());

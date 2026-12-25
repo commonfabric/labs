@@ -226,16 +226,16 @@ impl Machine<'_, '_, '_> {
             }
             _ => 0,
         };
-        let in_place = commonfabric_core_oplib::profile::operation(op.0)
-            .is_some_and(|operation| operation.reads_in_place());
-        for argument in &arguments {
-            if in_place {
+        if commonfabric_core_oplib::profile::operation(op.0)
+            .is_some_and(|operation| operation.reads_in_place())
+        {
+            for argument in &arguments {
                 self.operand(&argument.label)?;
                 self.branch_on()?;
                 self.charge(1)?;
-            } else {
-                self.inspect(argument, false)?;
             }
+        } else {
+            self.inspect_each(&arguments.iter().collect::<Vec<_>>(), false)?;
         }
         Ok((arguments, unspent))
     }
@@ -448,7 +448,7 @@ impl Machine<'_, '_, '_> {
             // a view it ends only its own expression (VIEW-79).
             if left.reason().or(right.reason()).is_some() {
                 return Err(if self.isolated {
-                    Failure::unavailable()
+                    Failure::unavailable(UnavailableReason::Error)
                 } else {
                     Failure::invalid_value()
                 });
@@ -456,8 +456,7 @@ impl Machine<'_, '_, '_> {
             return Ok(Value::Bool(left.value == right.value));
         }
         if matches!(op, RefEq { .. } | Distance { .. }) {
-            self.inspect(&left, false)?;
-            self.inspect(&right, false)?;
+            self.inspect_each(&[&left, &right], false)?;
             if let Distance { metric, .. } = op {
                 let left = self.vector(&left.value)?;
                 let right = self.vector(&right.value)?;
@@ -611,7 +610,7 @@ impl Machine<'_, '_, '_> {
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
-                            && matches!(*kind, FailureKind::Unavailable) =>
+                            && matches!(*kind, FailureKind::Unavailable(_)) =>
                     {
                         self.branch_on()?;
                         return self.immutable_result(Value::Bool(true));
@@ -1522,8 +1521,8 @@ impl Machine<'_, '_, '_> {
             native::disclosure(row, self.labels).ok_or_else(Failure::policy_unavailable)?;
         self.operand(&disclosure)?;
         // A prompt that could not be computed is not sent (VIEW-80).
-        if row.has_failure() {
-            return Err(Failure::unavailable());
+        if let Some(reason) = row.first_gap() {
+            return Err(Failure::unavailable(reason));
         }
         let mut label = self.operation_label()?;
         let reply = if Request::idle(payload) {
@@ -1675,8 +1674,7 @@ impl Machine<'_, '_, '_> {
     /// Ranks authorized keys using the exact text or vector search library.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn search_ranks(&mut self, keys: &Datum, target: &Datum, spec: &SearchSpec) -> Step<Slot> {
-        self.inspect(keys, false)?;
-        self.inspect(target, false)?;
+        self.inspect_each(&[keys, target], false)?;
         self.branch_on()?;
         let Value::Array(keys) = &*keys.value else {
             return Err(Failure::invalid_value());

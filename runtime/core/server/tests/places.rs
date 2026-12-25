@@ -75,11 +75,7 @@ async fn a_verb_answers_alike_in_every_place() {
     let steps = [
         read(Reader, "total", json!(0)),
         far_call(call(Writer, "add", by(2))),
-        read(Reader, "total", json!(2)).while_away(
-            UnavailableReason::Syncing,
-            Refused(ReasonClass::NotFound),
-            "1.5",
-        ),
+        read(Reader, "total", json!(2)).while_away(UnavailableReason::Syncing),
         far_call(call(Agent, "add", by(3))),
         read(Agent, "total", json!(5)),
         // An instance beside the pattern hides why the called handler failed.
@@ -110,6 +106,8 @@ async fn an_output_reads_alike_in_every_place() {
             json!({ "notes": [{ "text": "one" }] }),
         )),
         far_call(call(Agent, "write", more)),
+        // This exception does not report by itself that 9.8 has landed, because a
+        // list that is still loading is refused too. Change 9.8 removes it by hand.
         read(Reader, "notes", json!(["one", "**two**", "three"])).except(
             TwoServers,
             Refused(ReasonClass::NotFound),

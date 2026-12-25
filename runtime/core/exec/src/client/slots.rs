@@ -684,7 +684,7 @@ impl render::Snapshot for Library<'_> {
                 for (&id, field) in &row.fields {
                     let ty = &relation.fields.get(&id).ok_or(Refusal::InvalidInput)?.ty;
                     // A value that the row lacks fails only where it is used.
-                    if !field.failed() && !valid_input(plan, ty, field) {
+                    if field.gap().is_none() && !valid_input(plan, ty, field) {
                         return Err(Refusal::InvalidInput);
                     }
                 }

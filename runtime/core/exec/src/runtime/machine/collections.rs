@@ -462,9 +462,11 @@ impl Machine<'_, '_, '_> {
         start: ValueId,
         end: Option<ValueId>,
     ) -> Step<std::ops::Range<usize>> {
-        let start = relative_index(index(&self.arg(frame, start)?.value)?, len);
+        // Without an end, the start is read twice.
+        let (start, limit) = self.pair(frame, start, end.unwrap_or(start))?;
+        let start = relative_index(index(&start.value)?, len);
         let end = match end {
-            Some(end) => relative_index(index(&self.arg(frame, end)?.value)?, len),
+            Some(_) => relative_index(index(&limit.value)?, len),
             None => len,
         };
         self.branch_on()?;
@@ -520,8 +522,7 @@ impl Machine<'_, '_, '_> {
                 self.elements(entries.len())?;
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
-                    let key = self.arg(frame, pair.key)?;
-                    let value = self.added(|vm| vm.arg(frame, pair.value))?;
+                    let (key, value) = self.entry(frame, pair.key, pair.value)?;
                     self.put(&slot, key, Some(value))?;
                 }
                 return Ok(Some(slot));
@@ -558,13 +559,16 @@ impl Machine<'_, '_, '_> {
                     | SetClear { .. }
             ),
         )?;
-        let probe = probe.map(|id| self.arg(frame, id)).transpose()?;
+        let (probe, value) = match (probe, op) {
+            (Some(key), MapSet { value, .. }) => {
+                let (key, value) = self.entry(frame, key, *value)?;
+                (Some(key), Some(value))
+            }
+            (Some(key), _) => (Some(self.arg(frame, key)?), None),
+            (None, _) => (None, None),
+        };
         if matches!(op, MapSet { .. } | SetAdd { .. }) {
             drop(current);
-            let value = match op {
-                MapSet { value, .. } => Some(self.added(|vm| vm.arg(frame, *value))?),
-                _ => None,
-            };
             self.put(slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
             return Ok(Some(slot.clone()));
         }

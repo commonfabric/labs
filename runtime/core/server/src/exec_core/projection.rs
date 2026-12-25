@@ -1183,7 +1183,7 @@ impl Read<'_> {
                 // evaluation, and on what its query read from elsewhere, such
                 // as an index or a wish. The label of the query covers that.
                 let visible = bound.is_some()
-                    && counters.take_failure_or_bound().is_some_and(|read| {
+                    && counters.take_gap_or_bound().is_some_and(|read| {
                         dictionary.can_access_id(&display, &read.label) == Ok(true)
                     })
                     && world.visible(&display, dictionary);
