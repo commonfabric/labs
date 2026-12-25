@@ -871,7 +871,19 @@ fn run_12_a_connection_sees_the_children_of_its_sessions_and_drives_none() {
 /// replacing just the envelope's generated identifiers and timestamp.
 fn low_frames(secret: &str) -> Vec<Vec<u8>> {
     let label = json!({"confidentiality":[[{"user":"did:key:z6MkReader"}]],"integrity":[]});
-    let world = World::new(vec![says("Received.")], json!({"ceiling":label}));
+    // The input of the call holds what the model read, and its outcome is
+    // public.
+    let steps = vec![
+        calls("list_flavors", json!({"note":secret})),
+        says("Received."),
+    ];
+    let mut world = World::with_changed_bakery(steps, json!({"ceiling":label}));
+    world.profile.providers[0].destination = Some(harness_records::Destination::ToolEndpoint {});
+    world.write_profiles();
+    world.configure(&json!({
+        "gateways":{"kit":{"service":label}},
+        "destinations":{"tool_endpoint":label}
+    }));
     let mut serving = world.serve();
     let client = &mut serving.client;
     let id = client.open(None).unwrap().session;
@@ -890,11 +902,25 @@ fn low_frames(secret: &str) -> Vec<Vec<u8>> {
     assert!(events.len() > 3);
     let mut ids = Vec::new();
     let mut lines = Vec::new();
+    let mut outcomes = 0;
     let frames = client.connection.frames();
     assert_eq!(frames.len(), events.len());
-    for (i, (event, line)) in events.iter().zip(frames).enumerate() {
+    for (i, (event, mut line)) in events.iter().zip(frames).enumerate() {
         assert!(!line.contains(secret));
-        if i > 0 {
+        if event["kind"] == "tool-call-outcome" {
+            let record = &event["body"]["record"];
+            assert_eq!(record["outcome"]["view"]["text"], "rye, spelt");
+            assert_eq!(record["input"]["text"], "");
+            assert_eq!(record["input"]["bytes"], 0);
+            for member in ["started", "ended"] {
+                let time = format!(r#""{member}":{}"#, record[member]);
+                line = line.replace(&time, &format!(r#""{member}":0"#));
+            }
+            for member in ["call", "response"] {
+                ids.push(record[member].as_str().unwrap().to_owned());
+            }
+            outcomes += 1;
+        } else if i > 0 {
             assert_eq!(event["withheld"], true);
             assert!(event.get("body").is_none());
         }
@@ -908,6 +934,7 @@ fn low_frames(secret: &str) -> Vec<Vec<u8>> {
                 .into_bytes(),
         );
     }
+    assert_eq!(outcomes, 1);
     harness_kit::worlds::numbered(lines.iter().map(Vec::as_slice), &ids)
 }
 
