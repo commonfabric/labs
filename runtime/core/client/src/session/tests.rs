@@ -1243,6 +1243,7 @@ async fn the_reading_session_learns_what_the_writing_one_is_not_told() -> Result
         generation: 1,
         disposition,
         observation: None,
+        not_kept: Default::default(),
     };
     let respond = async {
         describe_target(&mut peer, space).await?;
