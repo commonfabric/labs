@@ -995,7 +995,8 @@ impl Demand {
 }
 
 /// What decides, beside the row itself, whether a reader may know of a row. The
-/// time is not part of it: no reader gets a row whose label has a deadline.
+/// time is not part of it, because no reader gets a row whose label has a deadline
+/// at present. If such rows become readable, the first deadline belongs in here.
 #[derive(PartialEq)]
 pub struct Rights {
     /// With the time 0 and no removed rows.
