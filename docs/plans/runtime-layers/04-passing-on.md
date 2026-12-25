@@ -110,12 +110,12 @@ pub enum LedBy<'a> { Data(&'a Observed), Declared(&'a TimedLabel) }
 
 **Two claims.** `AuthoredBy` in a field that declares `AuthoredByCurrentUser`
 says that this person's own event wrote the value, also if the handler computed
-it, as with `text.trim()` or a composed message. The mark `cf:direct-event` says
-that the person entered exactly this text. Among web addresses that are not
-constants of the plan, only one with the mark opens (`may_follow` in
-`kernel/src/links.rs`), and only the mark can support a command. A page that
-says that a person wrote exact words goes by the mark. The harness worker uses
-authors only to call a text a quotation (`role` in
+it, as with `text + "!"` or a composed message. The mark `cf:direct-event` says
+that the person entered this text, apart from white space at its ends. Among web
+addresses that are not constants of the plan, only one with the mark opens
+(`may_follow` in `kernel/src/links.rs`), and only the mark can support a
+command. A page that says that a person wrote exact words goes by the mark. The
+harness worker uses authors only to call a text a quotation (`role` in
 `harness/cf-harness/src/worker.rs`), and a command needs a captured
 `PromptSlotBound`. One place mixes the two: for a request to an agent,
 `direct_event_input` (`exec/src/outbox/native.rs`) finds typed text by the shape
@@ -124,9 +124,9 @@ Change 3 lets it read and pass on the mark.
 
 What does not inherit the author of its inputs:
 
-- a value that an operation computes, also from one input: `trim`, `+`, a
-  template, `-0` that `distinct` turns into `0`. Only the field that stores it
-  can add a claim, as above;
+- a value that an operation computes, also from one input: `+`, `slice`,
+  `toLowerCase`, a template, `-0` that `distinct` turns into `0`. Only the field
+  that stores it can add a claim, as above;
 - a constant that a condition chose, whoever wrote the condition;
 - a new list or record. While a function runs, its parts keep theirs. Stored in
   one field, they have the label of the whole (CFC §8.3), which names no author
@@ -138,8 +138,13 @@ What does not inherit the author of its inputs:
 - a copy into another row, for `RepresentsPrincipal`. It says whom that row is
   about. Otherwise a person could join another person's name to their own text.
 
+`trim`, `trimStart` and `trimEnd` keep `AuthoredBy`, `AuthoredFor` and the mark
+of their text (LABEL-120, CFC §8.7.2). Another operation joins them only if no
+other value decides its result and a person reads the same characters in the same
+order. The operation decides this, and not whether the text changed.
+
 These no longer exist: `copied_integrity`, `passed_authorship`, `join_write`,
-`overwrite_label`, `without_authorship`, `direct_author`, the repair of a direct
+`overwrite_label`, `without_authorship`, the repair of a direct
 copy in `composition/members.rs`, the private `join` functions, and three of the
 four functions for nested values.
 
@@ -148,8 +153,9 @@ four functions for nested values.
 1. **One pair of operations.** Add `Observed`, `computed` and `passed_on` to the
    kernel, and a test that enumerates every `IntegrityAtom`. Move the machine
    (`branch`, `operands`, `fuel_label`) and `Read` (`observation`, `shared`) to
-   `Observed`. No label changes. *A person notices* nothing. About +250, −200.
-   Depends on nothing.
+   `Observed`. No label changes. The three operations that trim take the label of
+   `computed` and add the named evidence of their one argument. *A person notices*
+   nothing. About +250, −200. Depends on nothing.
 2. **Values from other instances, and choices in a query.** Starts when
    [#11066](https://github.com/commonfabric/labs/pull/11066) has landed. Replace
    its label code and `without_authorship` by `passed_on`. Convert the rows
@@ -174,19 +180,21 @@ four functions for nested values.
    nothing in a firing. Otherwise it adds nothing, and `admit` refuses if the
    field requires the claim. A live edit keeps the author of a shared text if
    the text was empty or only that person's, and the edit is typed. Plan 3 says
-   which arguments and tab fields are typed. The server puts the mark of change
-   6 on these too, and `passed_on` carries it. Tests, each with `if`, a loop and
-   a helper: Bea pins Ada's text and the row names Ada; Bea cannot store it as
-   Bea's, alone or in a record; `text.trim()` and a template are Bea's in such a
-   field and have no mark, so a link made of them stays closed; a text that the
-   pattern put into the input has no mark; an agent's copy names Ada and not the
-   agent; Ada's private text pinned by Ada stays unreadable for Bea. Topics then
-   checks the trimmed address of a link, stores it as entered, and draws it as a
-   link. *A person notices:* a pinned message says who wrote it, and a link that
-   somebody typed into a topic opens in a private space. About +350, −420.
-   Depends on 1; on change 5 of plan 3, because a click would otherwise store
-   Ada's text as Bea's in every field; and on the change of plan 2 that gives
-   each write its own label, which itself needs only change 1 of this plan.
+   which arguments and tab fields are typed. The server puts the mark of
+   LABEL-109 on these too, and `passed_on` carries it. Tests, each with `if`, a
+   loop and a helper: Bea pins Ada's text and the row names Ada; Bea cannot
+   store it as Bea's, alone or in a record; `text + "!"` and a template are
+   Bea's in such a field and have no mark, so a link made of them stays closed;
+   Ada's text that Bea's event trims still names Ada, and Bea cannot store it as
+   Bea's; a text that the pattern put into the input has no mark; an agent's
+   copy names Ada and not the agent; Ada's private text pinned by Ada stays
+   unreadable for Bea. Topics then stores the trimmed address of a link and
+   draws it as a link. *A person notices:* a pinned message says who wrote it,
+   and a link that somebody typed into a topic opens in a private space. About
+   +350, −420. Depends on 1; on change 5 of plan 3, because a click would
+   otherwise store Ada's text as Bea's in every field; and on the change of plan
+   2 that gives each write its own label, which itself needs only change 1 of
+   this plan.
 4. **One read.** This and change 5 can wait until everything else has landed: no
    refusal and no leak depends on them. Replace the rows "read" of the table by
    `cfc::read`, one file for each commit. `first_rows` uses `cfc::write`; its
@@ -199,24 +207,6 @@ four functions for nested values.
    Convert `outbox/dialog.rs`, `client/presence.rs`, `client/local_model.rs` and
    `client/prediction.rs`. Keep `Datum::joined_label` alone. About +120, −250.
    Depends on 4. Changes 1 to 5: about +1,520, −1,670.
-6. **The mark is set when the text arrives.** This comes before change 1. The
-   server and the browser's prediction put `cf:direct-event` on each typed field
-   of an event, by the rule of `person_input` (`verify/src/plan.rs`). In place
-   of `exported_verb.is_none()` they ask whether this event was selected by an
-   export ID (`Authority::Export`). The machine passes the mark on, drops it
-   when it computes, as it does with an author today, and `join_write` keeps it.
-   `direct_author`, `copied_input`, `event_field` and `in_unconditional_entry`,
-   which find a copy by the shape of the code, go. `direct_author` takes the
-   author only from a label whose integrity is a single `AuthoredBy`. Look for
-   other places that do so before the event's label gets a second entry.
-   Bookmarks checks the trimmed text, stores it as entered, and draws
-   `<a href>` in place of `cf-link-preview`, which draws nothing. Tests, in the
-   guide's four places: a typed address stored after an `if`, in a loop and
-   through a helper opens; `trim`, `+` and a template do not have the mark;
-   neither has a call by export ID, a value from a guest frame, or one that an
-   agent sends. Until change 5 of plan 3, a text that the pattern put into the
-   field counts as typed, as today. *A person notices:* bookmarks open in a
-   private space. Depends on `may_follow` alone, which is in the kernel.
 
 ## Stored data and running clients
 
@@ -248,10 +238,6 @@ which ones those are. Plans do not change.
 - *The value's own label counts as a reason for choosing it.* `read_field` adds
   it to the operands first. `passed_on` must get what was observed before that,
   as `select` does.
-- *More texts carry the mark.* `direct_author` gives none after a branch, and
-  today a plain read sets the branch. In the target a condition adds its limits
-  and leaves the mark (LABEL-109). Test a typed address stored in one arm of an
-  `if`: the link opens if the condition is public, and not if it is private.
 - *An app copies another person's text into a field for one's own words.* It
   names the wrong author today. Run `bin/cf test patterns/` for change 3. Lunch
   Poll, Topics, Lobby and FabriChat declare such fields.

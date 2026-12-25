@@ -7282,6 +7282,25 @@ fn exchange_sets_cannot_take_ownership_of_imported_rules() {
         if errors[0].rule == "LANG-27" && errors[0].message.contains("local owner")));
 }
 
+/// The rule compiles, because the same source becomes right once a server gives
+/// the evidence.
+#[test]
+fn exchange_rule_for_evidence_that_no_server_gives_has_a_notice() {
+    let notices = |source: &str| match parity(&request(source)) {
+        CompileResponse::Analyzed { diagnostics, .. } => diagnostics,
+        rejected => panic!("{rejected:?}"),
+    };
+    let [notice] = &notices(WITNESSED_RULES)[..] else {
+        panic!("one notice for the rule")
+    };
+    assert_eq!(
+        (&notice.severity, notice.rule.as_str(), notice.line),
+        (&Severity::Notice, "LANG-27", 3)
+    );
+    assert!(notice.message.ends_with("so this rule never applies."));
+    assert_eq!(notices(READER_RULES), []);
+}
+
 #[test]
 fn exchange_keeps_both_reader_and_transformation_rules_in_declared_order() {
     let reader = READER_RULES

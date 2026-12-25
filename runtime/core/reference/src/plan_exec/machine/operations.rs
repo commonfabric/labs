@@ -225,7 +225,14 @@ impl Machine<'_, '_, '_> {
                 };
                 // An array is new, so the function can change it.
                 let mutable = matches!(value, Value::Array(_));
-                return self.result(value, mutable).map(Some);
+                let mut result = self.result(value, mutable)?;
+                if BootstrapLibraryOp::keeps_writer(op.0)
+                    && let [text] = arguments.as_slice()
+                {
+                    let label = &mut result.datum.label;
+                    *label = self.labels.with_writer(label, &text.label)?;
+                }
+                return Ok(Some(result));
             }
             RecordNew { fields } => Value::Record(self.record_entries(
                 frame,

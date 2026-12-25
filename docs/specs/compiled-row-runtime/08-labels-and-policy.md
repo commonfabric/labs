@@ -684,7 +684,7 @@ timing the engine reports, and an audit record.
 
   | The URL | Who is sent it |
   | --- | --- |
-  | A person entered it, and it reached the hole unchanged (LABEL-46) | Each viewer whom every limit on it names as a reader |
+  | A person entered it, and no code computed it (LABEL-46, LABEL-120) | Each viewer whom every limit on it names as a reader |
   | A constant of the plan | Everyone, if its labels admit everyone |
   | A `mailto` or `tel` location | Each viewer who may read it, because the program on the person's device shows the draft or the number before anything is sent |
 
@@ -699,6 +699,35 @@ timing the engine reports, and an audit record.
   read what that person may read, and not send it to a site. No surface of the
   host reviews a URL, and nothing is sent before the person acts
   ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
+
+  A text counts as entered when it arrives: the event comes from a binding of a
+  page that the server gave to the person's own session, and every binding of
+  that handler fills the field with the text of a text control. A call by the
+  handler's export identifier, an event of a session that shows no page of the
+  instance, an agent's event, the message of a guest frame and a value that the
+  session kept mark nothing. The server cannot tell a page from a program that
+  signs in with the person's key and asks for that page. A check, a loop, a helper or a
+  choice passes the text on with this evidence, and adds the limits of what
+  decided it (LABEL-116). A text that an operation computes does not have it,
+  except where LABEL-120 keeps it. A space stores the evidence with each
+  combination of readers and authors that a field has. A branch adds no such
+  combination. If the space lacks it, the branch stores the text without the
+  evidence. When a branch is merged, a handler that is also exported marks
+  nothing, because the log does not say whether a page called it.
+
+  Open problem: a control can show a text that the pattern gave it. If the
+  person sends that text on, it counts as entered, although code may have
+  composed it. [Change 5 of plan
+  3](../../plans/runtime-layers/03-arguments-and-press.md) ends this.
+- **LABEL-120.** `trim`, `trimStart` and `trimEnd` keep the evidence of who
+  wrote their text and of who entered it: `AuthoredBy`, `AuthoredFor` and the
+  mark of LABEL-109 (§8.7.2). All other evidence of the text drops, as for any
+  computed value, also a receipt with a digest, because the digest no longer
+  fits. The result has the limits of the text and of what chose it. The operation
+  decides this, and not whether the text changed. Another operation joins the
+  three only if no other value decides its result and a person reads the same
+  characters in the same order. `slice`, `replace`, `+` and a template can drop
+  or add a word, and `toLowerCase` changes what a person reads.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -1240,21 +1269,27 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   of another writer. A principal whose role is `sender` publishes nothing and
   is sent nothing.
 - **T-LABEL-42. Links and labels.** Two members read a list of bookmarks, and
-  one of them may not read one row. That member's bytes hold neither the URL
-  nor a refusal that differs from an absent row's, in two worlds that differ
-  only in that row. The other member, whom the row's limit names, is sent the
-  URL. A URL that a person typed and a handler stored unchanged is sent, as is
-  a constant of the plan, and a `tel` and a `mailto` location. A constant that a
-  view draws for each row of a list that only the viewer may read is not sent.
-  A typed URL that is stored with spaces around it is sent without them. An
-  agent whose reads are limited gets the rest of a view whose typed URL is
-  outside of its limit. A URL that a handler composed, or that came from a
+  one of them may not read one row. That member's bytes hold neither the URL nor
+  a refusal that differs from an absent row's, in two worlds that differ only in
+  that row. The other member, whom the row's limit names, is sent the URL. A URL
+  that a person typed and a handler stored unchanged or trimmed is sent, also
+  after a check, in a loop, through a helper or as one arm of a choice, and from
+  a field that is optional, that names its author or that only some people read,
+  as is a constant of the plan, and a `tel` and a `mailto` location. A constant
+  that a view draws for each row of a list that only the viewer may read is not
+  sent. A typed URL that is stored with spaces around it is sent without them.
+  An agent whose reads are limited gets the rest of a view whose typed URL is
+  outside of its limit. A URL that a caller supplied by the handler's export is
+  not sent, and one from a control bound to the same handler is. A choice by a
+  value that only somebody else may read withholds the typed URL that it chose.
+  A URL that a handler composed or cut out of a typed text, or that came from a
   connector's response or a model's result, is not sent, also in a space that
-  everyone may read. A person whom one limit on a typed URL does not name is
-  not sent it. An inside link whose reference was taken from a list the
-  viewer may not read is refused though its target is public. A view can choose
-  between URLs that a person typed. No request leaves the client for any of
-  these before an activation.
+  everyone may read. A trimmed text keeps the names of its writers, the limits
+  of the text and those of what chose it, and loses a receipt with a digest. A
+  person whom one limit on a typed URL does not name is not sent it. An inside
+  link whose reference was taken from a list the viewer may not read is refused
+  though its target is public. A view can choose between URLs that a person
+  typed. No request leaves the client for any of these before an activation.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is

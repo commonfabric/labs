@@ -46,7 +46,7 @@ has been measured or run unless a plan says so.
 
 ## The first pull requests
 
-In this order: 6.1, 1.5, 4.6, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2,
+In this order: 6.1, 1.5, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2,
 12.3, 2.1, 3.1 and 3.2. None of them waits for a specification: code that
 carries out a ruling lands with a marker ([plan
 15](15-specification-and-cleanup.md)).
@@ -57,7 +57,6 @@ These give people the most:
 | --- | --- | --- |
 | 6.1 | `generateText`, `generateObject` and `fetch` work on a server | nothing; then `commonfabric/infra` adds `services` |
 | 1.5 | The shopping list opens, and one private price reads "Not shown to you" | nothing |
-| 4.6 | Bookmarks open in a private space | nothing |
 | 5.1 | Unfolding and filtering work in a list that they may only read | nothing |
 | 12.1 | A trusted button in a sub-pattern works. Today it is refused | 3.3 |
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 3.3, 12.1, 12.2 |
@@ -97,7 +96,6 @@ only a part of the change needs it.
 | --- | --- | --- | --- | --- |
 | 6.1 | Services by name, no grant |  | specs#166 (in part) | All viewers of a call share `maxRequests` until 6.2a. Keep `sinks` readable |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
-| 4.6 | A typed text keeps its mark through checks, loops and helpers |  | specs#172 (in part) | Topics opens its links with 4.3 |
 | 14.2 | A page loads from its own server | [labs#11033](https://github.com/commonfabric/labs/pull/11033) for faces |  | A face from an outside address is an initial until [labs#11033](https://github.com/commonfabric/labs/pull/11033) |
 | 3.1 | Carry provenance |  |  | Pages loaded before it reload |
 | 3.3 | A press counts only if visible |  |  | A covered control stops working, and says why |
@@ -120,7 +118,7 @@ only a part of the change needs it.
 
 One after the other, because they edit the same file: `views.rs` and `links.rs`:
 1.5, then 12.2. `event.rs`: 6.1, then 11.3. `state.rs`:
-1.5, then 4.6, then 13.1.
+1.5, then 13.1.
 
 ### Step 2
 

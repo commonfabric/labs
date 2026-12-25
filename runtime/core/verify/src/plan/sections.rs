@@ -400,22 +400,28 @@ impl Schema<'_> {
                             )?;
                             shortcuts.insert(*handler);
                         }
-                        let text_edit = match node {
+                        // Where the event of a text control holds its text.
+                        let entered: Option<&[u8]> = match node {
                             TemplateNode::Element { tag, .. }
-                            | TemplateNode::Component { component: tag, .. } => matches!(
-                                (tag.index_key(), name.index_key()),
-                                (b"input" | b"textarea", b"input" | b"change")
+                            | TemplateNode::Component { component: tag, .. } => {
+                                match (tag.index_key(), name.index_key()) {
+                                    (b"input" | b"textarea", b"input" | b"change")
                                     | (
                                         b"cf-input" | b"cf-textarea",
-                                        b"cf-input" | b"cf-change" | b"cf-submit"
-                                    )
-                            ),
-                            _ => false,
+                                        b"cf-input" | b"cf-change" | b"cf-submit",
+                                    ) => Some(b"value"),
+                                    (b"cf-message-input", b"cf-send") => Some(b"message"),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
                         };
                         for (&field, arg) in &event.arguments {
                             let key = (*handler, field);
-                            let person = text_edit
-                                && matches!(arg, EventArgument::Payload { name } if name.index_key() == b"value");
+                            let person = matches!(
+                                arg,
+                                EventArgument::Payload { name } if Some(name.index_key()) == entered
+                            );
                             let allowed = person && inputs.get(&key).copied().unwrap_or(true);
                             inputs.insert(key, allowed);
                         }

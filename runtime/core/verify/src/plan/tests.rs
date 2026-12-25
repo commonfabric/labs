@@ -5498,6 +5498,21 @@ fn only_control_bindings_can_establish_person_input() {
         inputs.get(&(RECEIVE, FIELD)) == Some(&true)
     };
     assert!(direct(&plan));
+    // The text of a message box is under another name.
+    for (field, person) in [("message", true), ("value", false)] {
+        let mut sent = plan.clone();
+        let mut event = event.clone();
+        event
+            .arguments
+            .insert(FIELD, EventArgument::Payload { name: field.into() });
+        sent.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: "cf-message-input".into(),
+            properties: Default::default(),
+            events: [("cf-send".into(), event)].into(),
+            children: vec![],
+        };
+        assert_eq!(direct(&sent), person, "{field}");
+    }
     let site = SubPlanUseId(0);
     let verb = Binding::Verb {
         handler: RECEIVE,

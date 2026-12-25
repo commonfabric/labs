@@ -232,6 +232,17 @@ impl BootstrapLibraryOp {
         id == Self::HtmlToMarkdown as u32
     }
 
+    /// Reports whether the result is still the text that somebody wrote, so that
+    /// it keeps the evidence of who wrote and entered it (§8.7.2). No other value
+    /// may decide the result, and a person has to read the same characters in the
+    /// same order. The operation counts, and not whether the text changed.
+    pub fn keeps_writer(id: u32) -> bool {
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/172
+        [Self::StringTrim, Self::StringTrimStart, Self::StringTrimEnd]
+            .iter()
+            .any(|op| *op as u32 == id)
+    }
+
     /// For an operation that only chooses and orders the elements of an array,
     /// the position of the first argument after the array that is an element or
     /// holds some. The arguments before it are numbers. The list holds the

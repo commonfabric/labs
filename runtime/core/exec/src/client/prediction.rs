@@ -486,6 +486,7 @@ impl Pending {
             &authority,
         );
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         // Replay the session inputs the server received, even after another edit.
         // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);

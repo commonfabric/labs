@@ -2261,6 +2261,68 @@ async fn forwarded_verbs_keep_the_actor_without_signing_generated_text() {
     app.shutdown().await;
 }
 
+/// The page and an instance on it store one typed text in a single event, each
+/// under a label that the space does not have yet. Both sort by the text, so its
+/// label also decides that of an index.
+#[tokio::test]
+async fn a_typed_text_is_stored_by_the_page_and_by_a_member_in_one_event() {
+    const SHELVES: &str = r#"
+import {handler,pattern,UI,type Confidential,type Default,type InstanceRef,type Members,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Reader = readonly [{type:"https://commonfabric.org/cfc/atom/User"; subject:"READER"}];
+type Lines = Confidential<Default<{text: string}[], []>, Reader>;
+type Kept = {lines: Lines};
+const keep = handler<{value: string}, Kept>((e, s) => { s.lines.push({text: e.value}); });
+export const Shelf = pattern((s: PatternState<Kept>) => ({
+  title: "Shelf", keep: keep(s),
+  [UI]: <ul>{s.lines.toSorted((a, b) => a.text < b.text ? -1 : a.text > b.text ? 1 : 0)
+    .map((line) => <li>{line.text}</li>)}</ul>,
+}));
+interface Keeper {title: string; keep: Verb<{value: string}>}
+const Adapter = pattern((s: PatternState<{item: InstanceRef<Keeper>}>) => ({[UI]: <div>{s.item}</div>}));
+export const Gallery = pattern((_: PatternState<{}>) => {
+  const shelf = Shelf({});
+  return {[UI]: <Adapter item={shelf}/>};
+});
+type State = {
+  items: Members<Keeper>;
+  cards: Default<{name: string}[], []>;
+  draft: Default<string, "">;
+  sent: Lines;
+};
+const type = handler<{value: string}, Pick<State, "draft">>((e, s) => { s.draft = e.value; });
+const send = handler<{item: InstanceRef<Keeper>}, Pick<State, "draft" | "sent">>(({item}, s) => {
+  s.sent.push({text: s.draft});
+  item.keep({value: s.draft});
+});
+export default pattern((s: PatternState<State>) => {
+  const pass = send(s);
+  return {[UI]: <div>
+    {s.cards.map((card) => <i>{card.name}</i>)}
+    <cf-input value={s.draft} oncf-input={type(s)}/>
+    {s.sent.toSorted((a, b) => a.text < b.text ? -1 : a.text > b.text ? 1 : 0)
+      .map((line) => <p>{line.text}</p>)}
+    {s.items.map((item) => <div>{item}<button type="button" onClick={() => pass({item})}>Send</button></div>)}
+  </div>};
+});
+"#;
+    let source = SHELVES.replace("READER", socket::key(1).did().as_ref());
+    let mut app = Harness::members(compile(&source), &[1], None).await;
+    let typed = on("cf-input", "cf-input", json!({"value": "typed"}));
+    for gesture in [typed, click("Send")] {
+        let outcome = app.fire(0, gesture).await.outcome;
+        assert!(
+            matches!(outcome, Some(Outcome::Committed { .. })),
+            "{outcome:?}"
+        );
+    }
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("p").text, "typed");
+    // The shelf's own page shows its private rows.
+    let shelf = app.watch_provider("Shelf", 1).await;
+    assert_eq!(app.view(shelf).one("li").text, "typed");
+    app.shutdown().await;
+}
+
 /// Nobody has a row of their own in the instance until they mark it. Everybody
 /// sees what the instance shares, with a mark and without one.
 #[tokio::test]

@@ -322,6 +322,34 @@ impl LabelDictionary {
         )?)
     }
 
+    /// Gives a computed text the claims about who wrote and entered `source`. The
+    /// operation must be one that leaves the text as its writer wrote it (§8.7.2).
+    pub fn with_writer(
+        &mut self,
+        computed: &TimedLabel,
+        source: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        let mut integrity: Vec<_> = self
+            .resolve(source)?
+            .integrity()
+            .iter()
+            .filter(|atom| atom.names_writer())
+            .cloned()
+            .collect();
+        if integrity.is_empty() {
+            return Ok(computed.clone());
+        }
+        let computed = self.resolve(computed)?;
+        integrity.extend_from_slice(computed.integrity());
+        self.intern(FactoredLabel::new(
+            crate::Label {
+                confidentiality: computed.confidentiality().to_vec(),
+                integrity,
+            },
+            computed.exchange_units().to_vec(),
+        )?)
+    }
+
     /// Whether a label restricts no reader. Its integrity does not matter.
     pub fn is_public(&self, label: &TimedLabel) -> bool {
         self.resolve(label).is_ok_and(FactoredLabel::is_public)
@@ -661,6 +689,43 @@ mod tests {
         assert!(labels.resolve(&label).unwrap().integrity().is_empty());
         assert_eq!(labels.can_write_ids(&label, &public), Ok(false));
         assert_eq!(labels.can_access_id(&clearance, &label), Ok(false));
+    }
+
+    /// LABEL-120. The readers come from the computed label alone.
+    #[test]
+    fn a_text_that_stays_as_written_keeps_who_wrote_and_entered_it() {
+        use crate::{IntegrityAtom, links::direct_event};
+        let mut labels = LabelDictionary::new();
+        let writers = [
+            IntegrityAtom::AuthoredBy {
+                sender: "did:alice".into(),
+                message_id: None,
+            },
+            IntegrityAtom::AuthoredFor {
+                principal: "did:alice".into(),
+                delegate: "did:agent".into(),
+            },
+            direct_event("did:alice".into()),
+        ];
+        let certified = |name: &str| IntegrityAtom::PolicyCertified {
+            policy_id: name.into(),
+            enforcer: None,
+        };
+        let mut text = Label::default();
+        text.integrity.extend(writers.clone());
+        text.integrity.push(certified("text"));
+        let text = labels.intern(text).unwrap();
+        let computed = Label {
+            integrity: vec![certified("operation")],
+            ..readers(&[Atom::User("did:alice".into())])
+        };
+        let mut expected = computed.clone();
+        expected.integrity.extend(writers);
+        let computed = labels.intern(computed).unwrap();
+        let result = labels.with_writer(&computed, &text).unwrap();
+        assert_eq!(result, labels.intern(expected).unwrap());
+        // A text without a writer gives the computed label itself.
+        assert_eq!(labels.with_writer(&text, &computed).unwrap(), text);
     }
 
     #[test]

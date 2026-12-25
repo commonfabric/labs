@@ -1493,7 +1493,8 @@ pub(in crate::directory) fn rebind(
             row.fields.insert(field, value.clone());
             row.field_labels.insert(field, label);
             let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
-            exec_core::index_classes(&mut row, table, &labels).map_err(|_| invalid())?;
+            exec_core::index_classes(&mut row, table, &labels, |shape| labels.find_class(shape))
+                .map_err(|_| invalid())?;
             result.push((key, row));
         }
     }

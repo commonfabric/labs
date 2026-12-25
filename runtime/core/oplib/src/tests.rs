@@ -10,6 +10,24 @@ use super::{
     text::Text,
 };
 
+#[test]
+fn only_a_text_without_the_spaces_around_it_keeps_its_writer() {
+    use crate::profile::{BootstrapLibraryOp, OPERATIONS};
+    let keeping: Vec<_> = OPERATIONS
+        .iter()
+        .map(|operation| operation.id)
+        .filter(|id| BootstrapLibraryOp::keeps_writer(*id as u32))
+        .collect();
+    assert_eq!(
+        keeping,
+        [
+            BootstrapLibraryOp::StringTrim,
+            BootstrapLibraryOp::StringTrimStart,
+            BootstrapLibraryOp::StringTrimEnd,
+        ]
+    );
+}
+
 pub(crate) fn cases(data: &str) -> Vec<Value> {
     serde_json::from_str::<Value>(data).unwrap()["cases"]
         .as_array()

@@ -1584,6 +1584,7 @@ impl BrowserCore {
             &verified, &world, &session, &identity, &bindings, &authority,
         );
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         // A deadline may pass between the last paint and this gesture.
         if row.as_ref().is_some_and(|row| {
             self.snapshots[&id]
@@ -2347,6 +2348,7 @@ impl BrowserCore {
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
         evaluator.origin = EventOrigin::Session;
+        evaluator.from_view = true;
         let mut args = event.args.clone();
         if event.handler.is_none() {
             for &input in verified.handlers[&handler].state.values() {

@@ -851,7 +851,14 @@ impl Machine<'_, '_, '_> {
                     &self.operation_label()?,
                     &mut self.fuel,
                 )?;
-                return self.library_result(value);
+                let mut result = self.library_result(value)?;
+                if BootstrapLibraryOp::keeps_writer(op.0)
+                    && let (Some(result), [text]) = (&mut result, arguments.as_slice())
+                {
+                    let label = &mut result.datum.label;
+                    *label = self.labels.with_writer(label, &text.label)?;
+                }
+                return Ok(result);
             }
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));

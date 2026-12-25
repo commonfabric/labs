@@ -165,6 +165,15 @@ impl FactoredLabel {
         self.confidentiality().is_empty() && self.exchange_units().is_empty()
     }
 
+    /// Returns the label without the marks that a person entered the text, or
+    /// `None` if it has none.
+    pub fn without_direct_event(&self) -> Option<Self> {
+        let mut label = self.clone();
+        let integrity = &mut label.plain.integrity;
+        integrity.retain(|atom| !crate::links::is_direct_event(atom));
+        (label != *self).then_some(label)
+    }
+
     /// Returns the label with the same readers and no integrity witnesses.
     pub(crate) fn without_integrity(&self) -> Self {
         Self {
@@ -471,6 +480,29 @@ mod tests {
         let bob = vec![vec![Atom::User("bob".into())]];
         let unit = ExchangeUnit::new(bob, vec![], vec![]).unwrap();
         assert_ne!(first, readers("alice", "bob", 10, vec![unit]));
+    }
+
+    #[test]
+    fn a_label_without_the_mark_of_a_person_keeps_its_readers_and_author() {
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:alice".into(),
+            message_id: None,
+        };
+        let label = |integrity| {
+            let confidentiality = vec![vec![Atom::User("did:alice".into())]];
+            FactoredLabel::try_from(Label {
+                confidentiality,
+                integrity,
+            })
+            .unwrap()
+        };
+        let mark = crate::links::direct_event("did:alice".into());
+        let plain = label(vec![author.clone()]);
+        assert_eq!(
+            label(vec![author, mark]).without_direct_event(),
+            Some(plain.clone())
+        );
+        assert_eq!(plain.without_direct_event(), None);
     }
 
     #[test]

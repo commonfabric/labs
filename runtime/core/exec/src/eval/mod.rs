@@ -8,7 +8,9 @@ use crate::{
     cfc::{self, Session},
 };
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{
+    Clearance, FactoredLabel, IntegrityAtom, Label, LabelDictionary, TimedLabel,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod composition;
@@ -190,6 +192,10 @@ pub struct Evaluator<'a> {
     /// A host that runs a session's own event states so. The default attests
     /// no authorship.
     pub origin: EventOrigin,
+    /// A binding of a view sent the event, so controls filled in its texts. A
+    /// host that runs a call by the verb's export, or does not know, leaves
+    /// this unset.
+    pub from_view: bool,
     /// The principal behind an `EventOrigin::Delegate`
     /// event, where the deployment records it as an `AuthoredFor` claim.
     pub delegate: Option<&'a str>,
@@ -273,6 +279,7 @@ impl<'a> Evaluator<'a> {
             #[cfg(not(target_arch = "wasm32"))]
             used: None,
             origin: EventOrigin::default(),
+            from_view: false,
             delegate: None,
             world,
             session,
@@ -643,6 +650,9 @@ impl<'a> Evaluator<'a> {
             types::event(self.plan(), definition.argument_row_type, event, labels)?;
         }
         self.check_arguments(definition.function, &args)?;
+        if let Some(event) = args.first_mut() {
+            self.mark_entered(handler, event, labels)?;
+        }
         // Every dispatch path observes the event floor on the unchanged field.
         if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
             let event = args.first_mut().ok_or(Refusal::InvalidInput)?;
@@ -690,6 +700,62 @@ impl<'a> Evaluator<'a> {
             used.record(&run.0, labels);
         }
         Ok(run)
+    }
+
+    /// Marks each text of the event that a person entered into a control. A text
+    /// keeps the mark wherever code passes it on, and a computed one has none.
+    fn mark_entered(
+        &self,
+        handler: HandlerId,
+        event: &mut Datum,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Refusal> {
+        if self.origin != EventOrigin::Session || !self.from_view {
+            return Ok(());
+        }
+        let Value::Record(values) = &*event.value else {
+            return Ok(());
+        };
+        let mut marked = Vec::new();
+        for (&id, value) in values {
+            // The host labels the event and its arguments with the sender.
+            if !matches!(*value.value, Value::Text(_))
+                || value.label != event.label
+                || !self.plan.person_input(handler, FieldId(id))
+            {
+                continue;
+            }
+            let label = labels.resolve(&value.label).map_err(|_| Refusal::Refused)?;
+            let [
+                author @ IntegrityAtom::AuthoredBy {
+                    sender,
+                    message_id: None,
+                },
+            ] = label.integrity()
+            else {
+                continue;
+            };
+            if !sender.starts_with("did:") || !self.session.is_reader(&Text::from(sender.as_str()))
+            {
+                continue;
+            }
+            let label = FactoredLabel::new(
+                Label {
+                    confidentiality: label.confidentiality().to_vec(),
+                    integrity: vec![author.clone(), crate::runtime::direct_event(sender.clone())],
+                },
+                label.exchange_units().to_vec(),
+            )
+            .and_then(|label| labels.intern(label))
+            .map_err(|_| Refusal::Refused)?;
+            marked.push((id, Datum::new((*value.value).clone(), label)));
+        }
+        if !marked.is_empty() {
+            let mut values = values.clone();
+            values.extend(marked);
+            event.replace_data(&Datum::new(Value::Record(values), event.label.clone()));
+        }
+        Ok(())
     }
 
     /// Runs a handler for a caller that acts on some failures. A run that lacks

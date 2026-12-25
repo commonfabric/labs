@@ -47,6 +47,8 @@ pub struct Worlds {
     pub(super) windows: std::collections::VecDeque<super::window::Page>,
     pub(super) uploads: BTreeMap<u64, (commonfabric_core_exec::Datum, LabelDictionary)>,
     pub(super) batch: collaborative::Batch,
+    /// The labels that the last event of the writer needs and the space lacks.
+    pub(super) new_classes: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
     entries: BTreeMap<(Viewer, Option<SessionId>), Box<Projection>>,
     clock: u64,

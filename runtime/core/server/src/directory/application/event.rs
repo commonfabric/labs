@@ -3152,6 +3152,12 @@ impl Execution<'_> {
             } else {
                 EventOrigin::Session
             };
+            evaluator.from_view = match origin {
+                // The page that the server gave this session declares the control.
+                Origin::Live(_) => installed.ui.is_some(),
+                // A branch does not record how the event selected the verb.
+                Origin::Replay { .. } => plan.handlers[&handler].exported_verb.is_none(),
+            };
             delegate
         } else {
             None
@@ -3783,9 +3789,14 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // Branches record rows without installing staged classes.
             if installed.branch.is_some() {
-                return Err(ReasonClass::Unsupported(Unsupported::Branch));
+                // A branch adds no class. If the space has none for a text with the
+                // mark that a person entered it, the branch stores the text
+                // without the mark, and an address in it does not open there.
+                return shape
+                    .without_direct_event()
+                    .and_then(|shape| classes.find_class(&shape))
+                    .ok_or(ReasonClass::Unsupported(Unsupported::Branch));
             }
             let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {

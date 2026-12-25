@@ -66,7 +66,7 @@ Value::Outbound(Follow, Box<Datum>) // exec/src/runtime/value.rs, like `Trusted`
 | --- | --- | --- |
 | Everyone may read the address | `Public` | An ordinary link, whoever put the address together |
 | This person may not lift one of its limits (`may_lift`, plan 3) | `Denied` | The text of the link and the reason |
-| A person typed or pasted the address, and nothing changed it (the mark `cf:direct-event`, plan 4) | `Typed` | An ordinary link |
+| A person typed or pasted the address, and no code computed it (the mark `cf:direct-event`, plan 4) | `Typed` | An ordinary link |
 | Anything else | `Shown` | The link, and its address |
 
 `mailto:` and `tel:` are not part of this table. They open a program on the

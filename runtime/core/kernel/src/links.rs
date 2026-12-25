@@ -4,8 +4,9 @@ use crate::{Atom, ExternalIngest, IntegrityAtom, Label, within_ceiling};
 
 pub const DIRECT_EVENT: &str = "cf:direct-event";
 
-/// Marks an unchanged control value for local link
-/// release. The empty digest keeps this marker outside every integrity floor.
+/// Marks a text that a person entered into a control, for local link release.
+/// The text keeps it as long as it stays as they wrote it (§8.7.2). The empty
+/// digest keeps this marker outside every integrity floor.
 pub fn direct_event(sender: String) -> IntegrityAtom {
     IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
         channel: DIRECT_EVENT.into(),
@@ -28,7 +29,7 @@ pub fn is_direct_event(atom: &IntegrityAtom) -> bool {
 /// checked that the viewer may read the address.
 ///
 /// Following a link releases that the link was there, so the labels of its row
-/// and its view do not count. An address that a person entered, unchanged, is
+/// and its view do not count. An address that a person entered is
 /// released by each person whom every limit on it names. A constant of the plan
 /// needs labels that admit everyone. An address that code composed is refused,
 /// also where its labels admit everyone, because a value of a private space has
