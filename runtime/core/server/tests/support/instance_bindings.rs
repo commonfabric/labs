@@ -9646,12 +9646,19 @@ async fn a_limited_session_reads_the_rows_of_a_page_that_its_limit_admits() {
             let shown = match open_view(&mut program, view.clone()).await {
                 ServerMessage::First(first) => {
                     let names = first.dictionaries.identifiers;
-                    let sent = [first.rows, first.support_rows, names].concat();
-                    let mut texts = vec!["public", "secret", "hidden"];
-                    texts.retain(|part| contains_value(&sent, text(part)));
-                    texts.join(" ")
+                    let sent = [("rows", first.rows), ("support", first.support_rows), ("names", names)];
+                    let mut found = vec![];
+                    for part in ["public", "secret", "hidden", "withheld"] {
+                        for (at, bytes) in &sent {
+                            let wide: Vec<_> = part.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                            let plain = bytes.windows(part.len()).filter(|b| *b == part.as_bytes()).count();
+                            let wide = bytes.windows(wide.len()).filter(|b| *b == wide).count();
+                            if plain + wide > 0 { found.push(format!("{part} in {at} {plain}/{wide}")); }
+                        }
+                    }
+                    found.join(", ")
                 }
-                _ => "refused".into(),
+                other => format!("{other:?}").chars().take(300).collect(),
             };
             if shown != if private { all } else { less } {
                 wrong.push(format!("{n}, {name}: {shown}"));
