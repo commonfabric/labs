@@ -1,7 +1,7 @@
 //! Pages that show a list which another pattern offers (DATA-91, DATA-34).
 
 use super::{
-    instance_bindings::{instance, pattern, upgrade},
+    instance_bindings::{instance, open_view, pattern, upgrade},
     part_lookups::{Tab, call, times},
     *,
 };
