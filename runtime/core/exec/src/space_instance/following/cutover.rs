@@ -421,15 +421,16 @@ impl SpaceInstance {
         }))
     }
 
-    /// The version that [`Self::installed_source`] names, without the source.
+    /// The version of the compiler that is known to give the plan of `running`
+    /// from its source. This does not read the source.
     pub fn compiler_version(&self, running: &Saved) -> binding::Result<Option<String>> {
         let Some(bundle) = running.bundle_id else {
             return Ok(None);
         };
-        if generation(&self.store, running.plan_hash)?.is_some() {
-            return release_compiler(&self.store, running.plan_hash, bundle);
+        match release_compiler(&self.store, running.plan_hash, bundle)? {
+            Some(version) => Ok(Some(version)),
+            None => self.store.compiler_version(running.plan_hash),
         }
-        self.store.compiler_version(running.plan_hash)
     }
 
     /// Returns true if `running` is an installed release whose bundle was kept,

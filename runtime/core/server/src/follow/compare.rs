@@ -23,6 +23,8 @@ pub(super) struct Compiler {
     pool: Weak<CompilePool>,
     /// Held during a compile, which leaves the pool's other workers to users.
     turn: Semaphore,
+    /// Held while a compile waits for its turn that nobody waits for.
+    later: Semaphore,
 }
 
 impl Compiler {
@@ -30,6 +32,7 @@ impl Compiler {
         Self {
             pool,
             turn: Semaphore::new(1),
+            later: Semaphore::new(1),
         }
     }
 
@@ -37,9 +40,16 @@ impl Compiler {
         self.pool.upgrade()
     }
 
+    /// Waits for the turn to compile. Of the compiles that are not `urgent`,
+    /// at most one is in front of an urgent one that comes later.
     pub(super) async fn turn(
         &self,
+        urgent: bool,
     ) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::AcquireError> {
+        let _later = match urgent {
+            true => None,
+            false => Some(self.later.acquire().await?),
+        };
         self.turn.acquire().await
     }
 }
@@ -176,7 +186,7 @@ async fn compile(rt: &Runtime, source: &StoredSourceBundle, plan: PlanHash) -> O
     let server = PrincipalId(rt.key.did().digest());
     let mut failures = 0;
     loop {
-        let turn = rt.compiler.turn.acquire().await.ok()?;
+        let turn = rt.compiler.turn(false).await.ok()?;
         let pool = rt.compiler.pool.upgrade()?;
         let result = compiled_plan(&pool, server, source, plan).await;
         drop((pool, turn));

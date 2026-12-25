@@ -76,6 +76,7 @@ describe("report", () => {
         "Lost the cake in space#0123456789ab",
         "Lost the cake in space#ba9876543210",
         "Rule did not run for one principal in space#0123456789ab",
+        "Plan 0123456789ab: replaced by ba9876543210",
       );
       expect(compare(before, after).failures).toEqual([
         "The server logs what the previous one does not: " +

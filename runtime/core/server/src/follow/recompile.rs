@@ -13,7 +13,7 @@ use crate::{
 use commonfabric_core_compiler::{
     CompileRequest, CompiledPlan, VERSION, is_older, lacks_installed_fix, last_installed_fix,
 };
-use commonfabric_core_exec::space_instance::{Recompile, Saved, SpaceInstance};
+use commonfabric_core_exec::space_instance::{Recompile, Saved};
 use tokio::sync::OnceCell;
 
 /// Raise this when a try that failed can succeed with the same compiler
@@ -53,14 +53,17 @@ fn build() -> String {
 }
 
 /// Returns the running plans that lack a fix for installed patterns, when a
-/// space opens. Leaves out a plan for whose source a compiler with all fixes
+/// space opens. Leaves out a followed lineage, which gets the fix with its next
+/// release. Also leaves out a plan for whose source a compiler with all fixes
 /// gave the same plan, or one that the space does not take. So a compiler from
 /// after an unrelated change does not try it again.
-pub(in crate::directory) fn unfixed(core: &SpaceInstance) -> BTreeSet<PlanHash> {
+pub(in crate::directory) fn unfixed(live: &Live) -> BTreeSet<PlanHash> {
+    let core = &live.core;
     let lacks_fix = |running: &Saved| -> HostResult<bool> {
         let version = core.compiler_version(running)?;
         Ok(version.is_some_and(|version| lacks_installed_fix(&version))
-            && !core.recompile(running.lineage)?.is_some_and(has_all_fixes))
+            && !core.recompile(running.lineage)?.is_some_and(has_all_fixes)
+            && stage::active(live, running.lineage)?.is_none())
     };
     let running = core.running_with_source().filter(|running| {
         lacks_fix(running).unwrap_or_else(|error| {
@@ -93,7 +96,8 @@ pub(in crate::directory) fn start(dir: &Arc<Shared>, live: &mut Live) {
         match wanted(dir, rt, live, &running) {
             Ok(None) => {}
             Ok(Some(wait)) => {
-                let job = run(dir.clone(), live.core.space_id(), running, wait);
+                let refused = plans.refusal(running.plan_hash).is_some();
+                let job = run(dir.clone(), live.core.space_id(), running, refused, wait);
                 dir.tasks.spawn_on(job, &rt.handle);
             }
             Err(error) => log_error("Reading the source of a plan failed", error),
@@ -118,10 +122,17 @@ fn wanted(
         return Ok(None);
     };
     let refused = live.application.plans.refusal(running.plan_hash).is_some();
-    let plan = format!("Plan {} is not compiled again", hex(&running.plan_hash.0));
+    let kept = |reason| {
+        // A plan that lacks only a fix can stay for good, so the log would
+        // repeat this each time the space opens.
+        if refused || !live.application.plans.unfixed.contains(&running.plan_hash) {
+            let plan = hex(&running.plan_hash.0);
+            log_error(&format!("Plan {plan} is not compiled again"), reason);
+        }
+    };
     if !is_older(&source.compiler_version, &VERSION.to_string()) {
         if refused {
-            log_error(&plan, "it is not known to come from an older compiler");
+            kept("it is not known to come from an older compiler");
         }
         return Ok(None);
     }
@@ -139,17 +150,14 @@ fn wanted(
         || dir.policy.supplied.proposals(running.plan_hash).is_some()
         || live.application.effects.names_plans()
     {
-        log_error(
-            &plan,
-            "this server has rules that name plans by their hashes",
-        );
+        kept("this server has rules that name plans by their hashes");
         return Ok(None);
     }
     // A person who may not read the source of a published pattern can create a
     // room from it only if the publisher runs the plan of a release. No room
     // can run a refused one.
     if !refused && is_released(live, running)? {
-        log_error(&plan, "it still runs, and the space has released it");
+        kept("it still runs, and the space has released it");
         return Ok(None);
     }
     Ok(wait(&last(live, running)?))
@@ -239,9 +247,9 @@ async fn in_turn<T: Send + 'static>(
         .await?
 }
 
-async fn run(dir: Arc<Shared>, space: SpaceId, running: Saved, wait: Duration) {
+async fn run(dir: Arc<Shared>, space: SpaceId, running: Saved, refused: bool, wait: Duration) {
     let stop = dir.stop.clone();
-    let work = replace(&dir, space, running, wait);
+    let work = replace(&dir, space, running, refused, wait);
     if let Some(Err(error)) = stop.run_until_cancelled(work).await {
         log_error("Compiling an installed plan again failed", error);
     }
@@ -251,6 +259,7 @@ async fn replace(
     dir: &Arc<Shared>,
     space: SpaceId,
     running: Saved,
+    refused: bool,
     mut left: Duration,
 ) -> HostResult<()> {
     let bundle = running.bundle_id.ok_or("Missing bundle")?;
@@ -273,7 +282,7 @@ async fn replace(
         let mut asked = false;
         let compiled = answer.get_or_try_init(|| {
             asked = true;
-            ask(dir, space, running)
+            ask(dir, space, running, refused)
         });
         match compiled.await {
             Ok(compiled) => break (compiled.clone(), asked),
@@ -309,9 +318,14 @@ async fn replace(
 }
 
 /// Compiles the bundle of `running` for `space`, which counts the start.
-async fn ask(dir: &Arc<Shared>, space: SpaceId, running: Saved) -> Result<Compiled, Stopped> {
+async fn ask(
+    dir: &Arc<Shared>,
+    space: SpaceId,
+    running: Saved,
+    refused: bool,
+) -> Result<Compiled, Stopped> {
     let rt = dir.following.runtime();
-    let permit = rt.compiler.turn().await;
+    let permit = rt.compiler.turn(refused).await;
     let _permit = permit.map_err(|error| Stopped::Failed(error.into()))?;
     // A space with a lease does not go to sleep.
     let _lease = dir.lease(space);

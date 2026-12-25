@@ -81,7 +81,7 @@ mod migration;
 pub(super) use migration::Destination;
 mod replacement;
 mod replay;
-pub(super) use replay::{lacks_releases, retain_recompiled};
+pub(super) use replay::{active, lacks_releases, retain_recompiled};
 
 impl History {
     fn read(records: &[RecordedStatement], key: Key) -> Option<Self> {

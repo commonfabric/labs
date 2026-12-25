@@ -62,7 +62,9 @@ exceptions.
 In the third step, a space whose pattern the new server saved again may differ,
 because the previous server may not know the new form of its plan. The report
 lists the difference. A space that was not saved again has to show the same
-content.
+content. This also holds for a pattern that the new server compiled again by
+itself (LIFE-99), so the check fails if the previous server does not know a form
+of such a plan.
 
 The report also lists what works with the new server only, and a table shows
 every item with both servers.

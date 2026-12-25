@@ -312,7 +312,7 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     let lineage = draft["lineage"].as_str().unwrap().to_owned();
     // An older compiler gives the plan of the release. It has another text, so
     // that this build does not give the plan that it refuses.
-    other_compiler::select(&lineage, "1", |plan| {
+    other_compiler::select(&lineage, "0.0.0", |plan| {
         for constant in &mut plan.constants {
             if let Constant::Value {
                 value: Literal::String { value },
@@ -350,7 +350,16 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
         let instance = made["instance"].as_str().unwrap();
         let path = instance.rsplit('/').next().unwrap().to_owned();
         shows(&mut host, space, &path, "good morning").await;
-        host.wait_for_compiler(space, plan, "1").await;
+        host.wait_for_compiler(space, plan, "0.0.0").await;
+        {
+            // The next release brings the fixes that the plan lacks.
+            let turn = host.shared.turn(space).await.ok().unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            let running = live.core.running(LineageId(id)).unwrap();
+            let version = live.core.compiler_version(&running).unwrap();
+            assert_eq!(version.as_deref(), Some("0.0.0"));
+            assert!(unfixed(live).is_empty());
+        }
         followers.push((space, path));
     }
     host.stop().await;

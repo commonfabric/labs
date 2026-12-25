@@ -310,7 +310,7 @@ source with the plan.
   private, and §9.6.1 gives its rules and what it still discloses.
 
   LIFE-90, LIFE-91, and LIFE-93 are ruled, and LIFE-92 is proposed. LIFE-90 is
-  built for refused and outdated plans (LIFE-99), without the points on stored
+  built for the plans that LIFE-99 names, without the points on stored
   rows and on statements about the old plan, without a looser label or
   integrity floor, and without the installation under a follow. The other three
   are not built. LIFE-96 and LIFE-97 are. LIFE-90 also needs a change in how an
@@ -386,28 +386,32 @@ source with the plan.
   patterns show that it saves enough work. No plan is replaced for its age
   alone.
 
-  The space is open meanwhile, and an outdated or unfixed plan runs until it is
-  replaced. The server compiles only a plan whose source record names a lower
-  version than its own compiler has (PLAN-96), because the same compiler
-  gives the same plan. It runs these compiles one at a time, under its own
-  principal's bounds (SERVER-53), and installs the result only if the lineage
-  still runs the old plan. Spaces that run one plan from one bundle share the
-  compiler's answer. A version that an owner saves in the meantime stays. If an
-  owner goes back to an outdated or unfixed plan that the server has replaced,
-  that stays too. A compiler with every fix can give an unfixed plan again, or
-  one that the space does not take. The server then leaves the plan until the
-  compiler lists another fix.
+  The space is open meanwhile, and an outdated or unfixed plan runs until it
+  is replaced. The server compiles only a plan whose source record names a
+  lower version than its own compiler has (PLAN-96), because the same
+  compiler gives the same plan. It runs these compiles one at a time, under
+  its own principal's bounds (SERVER-53). A refused plan waits for at most
+  one that still runs, besides the one that is compiled. The server installs
+  the result only if the lineage still runs the old plan. Spaces that run one
+  plan from one bundle share the compiler's answer. A version that an owner
+  saves in the meantime stays. If an owner goes back to an outdated or
+  unfixed plan that the server has replaced, that stays too. If a compiler
+  with every fix gives an unfixed plan again, or the space refuses the result
+  for good, the server leaves the plan until the compiler lists another fix.
 
   A followed lineage stays followed, and the next release replaces the
   server's plan as it would replace the release's own (LIFE-90). A space that
   was restored from a backup first gets the releases that it lacks
   (FOLLOW-46). A retraction does not stop a release that a space runs
-  (FOLLOW-6), so the server also compiles the bundle of a retracted one.
+  (FOLLOW-6), so the server also compiles the bundle of a retracted one. In
+  this build, an unfixed plan of a followed lineage stays, and the next
+  release brings the fix.
 
-  Until LABEL-126 is built, what names the old plan by its hash does not cover
-  the plan that the server made from the same source. The server therefore keeps
-  a plan of any of the three kinds in these cases, and its log names the plan and
-  the reason:
+  Until LABEL-126 is built, what names the old plan by its hash does not
+  cover the plan that the server made from the same source. The server
+  therefore keeps a plan of any of the three kinds in these cases. Its log
+  names the plan and the reason, except for an unfixed plan, which can stay
+  for good:
 
   - A setting of the operator names plans by their hashes: `reviewed_actions`
     or `require_plan_endorsement` (CLIENT-70), or a connector binding for the
@@ -416,11 +420,12 @@ source with the plan.
     rules of its own (EFFECT-54).
 
   A person who may only read a published pattern can create a room from it
-  while the publisher's space runs the plan of a release. The server therefore
-  also keeps an outdated or unfixed plan of which the space offers a release. It does so
-  until that release is retracted or the lineage is deprecated. It replaces a
-  refused plan, which no room can run either. The pattern can be used for a
-  room again once its publisher releases the version that the server made.
+  while the publisher's space runs the plan of a release. The server
+  therefore also keeps an outdated or unfixed plan of which the space offers
+  a release. It does so until that release is retracted or the lineage is
+  deprecated. It replaces a refused plan, which no room can run either. The
+  pattern can be used for a room again once its publisher releases the
+  version that the server made.
 
   The first two cases end with the changes 6.1, 7.3 and 11.6a of [this
   plan](../../plans/runtime-layers/README.md), which remove the settings and
@@ -1283,30 +1288,32 @@ an outcome, a retry key, and a place in the batch log
   release that an owner has taken over is judged in the same way once a
   server got its plan from its bundle, and against the installed plan alone
   before.
-- **T-LIFE-31. An installed plan is compiled again.** A space runs plans of an
-  older compiler. A server whose verifier refuses one of them opens the space
-  and compiles that plan's bundle. The instances then run with the rows they
-  had, without an act of an owner. The bundle and the lock are the same, the
-  source record names the server's compiler, and the version names the host.
-  The same holds for a plan that links the refused one, and for the plan of a
-  followed release in two spaces, which share one compile. The next release
-  then installs in one of them. That space is restored from a backup from
-  before the server's plan, and runs the server's plan and the release again in
-  that order. Where the source does not compile, or the space cannot take the
-  result, the plan stays unavailable, and the next server with that compiler
-  does not compile it. After three compiles that ended without an answer, the
-  server waits for a day. A version that an owner saves during the compile
-  stays, and a save on the revision before the server's version is accepted. A
-  page that reads a response through an input opens before and after its plan
-  is replaced, and an owner who goes back to the old plan keeps it. A server
-  whose settings name plans by their hashes replaces none, and the next server
-  without them does. A server also keeps a plan of the Proposals pattern, every
-  plan of a space with a connector binding, and an outdated plan of which the
-  space offers a release. A plan from before a fix for installed patterns is
-  compiled once when a page uses it, and runs until then. If the result is the
-  same plan, a later compiler without another fix does not compile it. A plan
-  of an older compiler that is of none of the three kinds is not compiled, and
-  the space records nothing for it.
+- **T-LIFE-31. An installed plan is compiled again.** A space runs plans of
+  an older compiler. A server whose verifier refuses one of them opens the
+  space and compiles that plan's bundle. The instances then run with the rows
+  they had, without an act of an owner. The bundle and the lock are the same,
+  the source record names the server's compiler, and the version names the
+  host. The same holds for a plan that links the refused one, and for the
+  plan of a followed release in two spaces, which share one compile. The next
+  release then installs in one of them. That space is restored from a backup
+  from before the server's plan, and runs the server's plan and the release
+  again in that order. Where the source does not compile, or the space cannot
+  take the result, the plan stays unavailable, and the next server with that
+  compiler does not compile it. After three compiles that ended without an
+  answer, the server waits for a day. A version that an owner saves during
+  the compile stays, and a save on the revision before the server's version
+  is accepted. A page that reads a response through an input opens before and
+  after its plan is replaced, and an owner who goes back to the old plan
+  keeps it. A server whose settings name plans by their hashes replaces none,
+  and the next server without them does. A server also keeps a plan of the
+  Proposals pattern, every plan of a space with a connector binding, and an
+  outdated or unfixed plan of which the space offers a release. A plan from
+  before a fix for installed patterns is compiled once when a page uses it,
+  and runs until then. If the result is the same plan, or one that the space
+  refuses, the plan goes on running, and a later compiler without another fix
+  does not compile it. The plan of a followed release stays. A plan of an
+  older compiler that is of none of the three kinds is not compiled, and the
+  space records nothing for it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).

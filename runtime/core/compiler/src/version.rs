@@ -75,7 +75,9 @@ const FILES: u32 = match u32::from_str_radix(env!("PLAN_CHANGE_FILES"), 10) {
 /// or if you measured on installed patterns that it saves enough work.
 ///
 /// Add it in a change after the one that has the fix, because the version of a
-/// file in `plan-changes/` is only known once the file is on `main`.
+/// file in `plan-changes/` is only known once the file is on `main`. If no
+/// other file has reached `main` since, add one which says that installed
+/// patterns get the fix. The tests need an older compiler that has every fix.
 const INSTALLED_FIXES: &[(u32, &str)] = &[(
     1,
     "Each row of a list repeats work whose result all rows share.",
@@ -120,7 +122,7 @@ mod tests {
     #[test]
     fn each_fix_for_installed_patterns_names_a_version_and_what_it_repairs() {
         for (version, lacks) in INSTALLED_FIXES {
-            assert!((1..=VERSION).contains(version), "{version}");
+            assert!((1..VERSION).contains(version), "{version}");
             assert!(!lacks.is_empty(), "{version}");
         }
     }
@@ -128,7 +130,6 @@ mod tests {
     #[test]
     fn only_a_plan_from_before_the_last_fix_lacks_one() {
         let fix = last_installed_fix();
-        assert!((1..=VERSION).contains(&fix));
         assert!(lacks_installed_fix("0.0.0"));
         assert!(lacks_installed_fix(&(fix - 1).to_string()));
         assert!(!lacks_installed_fix(&fix.to_string()));

@@ -53,7 +53,10 @@ pub(super) fn retain(dir: &Shared, owner: Hash, digest: Hash, input: &[u8]) -> H
     crate::directory::create::replace(&file, input)
 }
 
-fn active(live: &Live, lineage: LineageId) -> HostResult<Option<Follow>> {
+pub(in crate::directory::follow) fn active(
+    live: &Live,
+    lineage: LineageId,
+) -> HostResult<Option<Follow>> {
     let mut follows = live.core.store().list_follows()?.into_iter();
     Ok(follows.find(|f| f.status == Status::Active && f.target.lineage == lineage.0))
 }
