@@ -212,11 +212,11 @@ impl Checkpointer {
     /// Calls `ended` with `false` when the running passive checkpoint has ended.
     /// Returns it if that has happened already.
     fn join_passive(&self, ended: Ended) -> Option<Ended> {
-        let waiting = match &*self.state.borrow() {
-            State::Running(_, waiting) => waiting.upgrade(),
-            State::Ready(_) => None,
+        let state = self.state.borrow();
+        let State::Running(_, waiting) = &*state else {
+            return Some(ended);
         };
-        let Some(waiting) = waiting else {
+        let Some(waiting) = waiting.upgrade() else {
             return Some(ended);
         };
         match &mut *waiting.lock().expect("checkpoint waiters") {
@@ -356,5 +356,55 @@ mod tests {
             assert!(matches!(refused, Err(Error::CheckpointClosed)));
             assert!(checkpointer.backfill().is_err());
         }
+    }
+
+    /// A large event waits for this call, so it must come in every case.
+    #[test]
+    fn a_copy_of_the_log_that_cannot_run_says_so_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space");
+        let _store = Store::open(&path).unwrap();
+        let copied = |checkpointer: &Checkpointer| {
+            let (sender, receiver) = mpsc::channel();
+            checkpointer.passive_then(move |copied| sender.send(copied).unwrap());
+            receiver.try_recv()
+        };
+
+        let failed = Checkpointer::start(&path, false).unwrap();
+        let error = rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_IOERR), None);
+        let connection = failed.with_connection(|connection| {
+            connection.error = Some(Error::Sqlite(error));
+            Ok(())
+        });
+        connection.unwrap();
+        assert_eq!(copied(&failed), Ok(false));
+
+        // The first call finds that the workers have ended, and the second that
+        // the first one has not got its connection back.
+        let mut ended = Checkpointer::start(&path, false).unwrap();
+        ended.queue = mpsc::channel().0;
+        assert_eq!(copied(&ended), Ok(false));
+        assert_eq!(copied(&ended), Ok(false));
+
+        // A worker has told all who waited, but has not given back the connection.
+        let (_reply, receiver) = mpsc::sync_channel(1);
+        let told = Arc::new(Mutex::new(None));
+        *ended.state.borrow_mut() = State::Running(receiver, Arc::downgrade(&told));
+        assert_eq!(copied(&ended), Ok(false));
+    }
+
+    #[test]
+    fn a_checkpoint_reports_a_busy_log_and_an_unknown_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(
+            &dir.path().join("space"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .unwrap();
+        assert_eq!(checkpoint(&db, "SELECT 0, 5, 3").unwrap(), 2);
+        let busy = checkpoint(&db, "SELECT 1, 5, 3");
+        assert!(matches!(busy, Err(Error::CheckpointBusy)));
+        let unknown = checkpoint(&db, "SELECT 2, 5, 3");
+        assert!(matches!(unknown, Err(Error::Format(_))));
     }
 }
