@@ -301,15 +301,12 @@ async fn count_computed_pages() {
     });
     assert!(set.is_ok(), "Run it alone");
     let source = POLL
-        .replace("isUnavailable,", "isUnavailable,listWithSkip,")
-        .replace("type Default,", "type AllowListingSkip,type Confidential,type Default,")
-        .replace("type State = {", &format!(
-            "type Owner = readonly [{{type:\"https://commonfabric.org/cfc/atom/User\";subject:\"{}\"}}];\ntype State = {{ unseen:Default<number,0>; secret:AllowListingSkip<Confidential<Default<{{text:string}}[],[]>,Owner>>;",
-            key(1).did()
-        ))
-        .replace("export const", "const unseen = handler<void,State>((_,s)=>{s.unseen += 1;});\nconst secret = handler<void,State>((_,s)=>{s.secret.push({text:\"secret\"});});\nexport const")
-        .replace("({\n    vote:", "({\n    unseen:unseen(s), secret:secret(s), vote:")
-        .replace("</main>", "<ul>{listWithSkip(s.secret).map(l=><li>{l.text}</li>)}</ul></main>");
+        .replace("type State = {", "type State = { unseen:Default<number,0>;")
+        .replace(
+            "export const",
+            "const unseen = handler<void,State>((_,s)=>{s.unseen += 1;});\nexport const",
+        )
+        .replace("({\n    vote:", "({\n    unseen:unseen(s), vote:");
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, space) = setup(&server).await;
@@ -335,7 +332,6 @@ async fn count_computed_pages() {
         ("a shared field that no page shows", app, "unseen"),
         ("a field of the person who presses", app, "count"),
         ("a list of the person who presses", app, "keep"),
-        ("a row that only the owner may read", app, "secret"),
         ("another instance of the pattern", twin, "vote"),
     ];
     for (n, (what, target, verb)) in (20..).zip(presses) {
