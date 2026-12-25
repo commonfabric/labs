@@ -867,6 +867,34 @@ fn run_12_a_connection_sees_the_children_of_its_sessions_and_drives_none() {
     assert!(other.get(&child).is_err());
 }
 
+/// The snapshots of both sessions cannot be decoded.
+#[test]
+fn a_listing_decodes_no_snapshot() {
+    let world = World::new(vec![], json!({}));
+    let serving = world.listen();
+    let mut client = serving.connect("default");
+    let own = client.open(Some("job-1")).unwrap().session;
+    let other = client.open(None).unwrap().session;
+    assert!(serving.terminate().success());
+    let db = rusqlite::Connection::open(world.store()).unwrap();
+    for (session, snapshot) in [(&own, r#"{"profile_name":"main"}"#), (&other, "cut")] {
+        let update = "UPDATE session SET snapshot = ?2 WHERE id = ?1";
+        let changed = db.execute(update, (session.as_str(), snapshot.as_bytes()));
+        assert_eq!(changed.unwrap(), 1);
+    }
+    drop(db);
+
+    let serving = world.listen();
+    let mut client = serving.connect("default");
+    let secret = serving.secret("default");
+    client.connect(Some(secret), &["job-1"]).unwrap();
+    let listed = client.raw("list", "session.list", json!({}));
+    let listed = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["session"], json!(own));
+    assert_eq!(listed[0]["profile"], "main");
+}
+
 /// A caller below the conversation sees the same wire frames after
 /// replacing just the envelope's generated identifiers and timestamp.
 fn low_frames(secret: &str) -> Vec<Vec<u8>> {
