@@ -1,0 +1,1 @@
+Correct, fixed in 55e092e155. Results now count only for as long as they are kept, also after `apart`. A result that did not fit also ends the keeping in its dictionary, because a later result can hold it. `a_read_keeps_a_result_only_if_it_fits` covers both.

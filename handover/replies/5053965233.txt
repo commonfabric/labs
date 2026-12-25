@@ -1,0 +1,1 @@
+Correct. `World::projection_bytes` now counts `member_values`, so they count toward the 64 MiB (55e092e155). The unit test `projection_bytes_charge_the_values_of_other_instances` covers it.

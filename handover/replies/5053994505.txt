@@ -1,0 +1,1 @@
+Correct, it can happen when a read ends exactly at the limit. Fixed in 55e092e155: a result is left out only if the count refused something while it was composed. `a_read_keeps_a_result_that_is_whole_at_the_last_count` covers both cases.
