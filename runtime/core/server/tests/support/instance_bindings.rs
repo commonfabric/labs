@@ -1117,13 +1117,12 @@ async fn an_instance_with_a_link_to_a_personal_field_shows_the_default() {
             let mut tab = server.connect(person).await;
             assert_value(&rows(&mut tab, app, texts, None).await, text(own));
         }
-        // An open page follows an update that changes the default.
-        let (mut tab, _) = Tab::open(&server, name, linked, &reader).await;
         let source = source.replace(shown, next);
         let saved = upgrade(&mut owner, target, &source, &page, 5, 1).await;
         assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
-        tab.follow(name, vec![next]).await;
-        shows(open(&server, 2, linked, &reader).await, next);
+        for person in [1, 2] {
+            shows(open(&server, person, linked, &reader).await, next);
+        }
         server.stop().await;
     }
 }
@@ -1569,10 +1568,13 @@ export const Page = pattern((s:PatternState<State>)=>({
 
     // Nobody has a value of their own on a branch.
     let branch = fork_now(&mut owner, target, 30).await;
+    // On a branch, a browser sends events only from a page that it shows.
+    let url = format!("ws://{}/ws", server.addr);
+    let (mut client, _) = socket::open_kind(url, 1, ClientKind::Row).await;
     for (name, nonce, reason) in [("plain", 31, None), ("add", 32, Some(ReasonClass::Policy))] {
-        let call = unit_event(&mut owner, app, name, nonce).await;
+        let call = unit_event(&mut client, app, name, nonce).await;
         let call = ClientMessage::Event(call).encode_scoped(Some(branch));
-        let reply = exchange(&mut owner, call.unwrap()).await;
+        let reply = exchange(&mut client, call.unwrap()).await;
         let frame = FrameMessage::decode_batch(&reply).unwrap().0;
         assert_eq!(refused(&frame.replies[0].kind), reason, "{name}");
     }
@@ -1661,6 +1663,7 @@ export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), mark:mark(s), rename:rename(s), items:s.items,
     [UI]: <div>PART</div>
 }));
+export default Page;
 "#
     .replace("PART", part);
     let lineage = [43; 32];
