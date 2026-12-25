@@ -726,12 +726,13 @@ A _position_ is a point in a space's order of commits.
   fails the copy or the commit. Writing in portions makes nothing durable and
   replaces no sync. It needs `sync_file_range()`. On systems other than Linux
   the disk gets a large write all at once.
-- **STORE-93.** After an error in a copy of the log into the database file, the
-  space copies nothing more until it has closed, with all its readers, and
-  opened again. Then it copies the whole log from the start. The system reports
-  a page that the disk did not take once, and possibly to a later copy than the
-  one that wrote the page. Commits go on until the log is full (STORE-52), and
-  the commit that finds it full closes the space.
+- **STORE-93.** After an error in a copy of the log into the database file,
+  every new read transaction and the next copy use the whole log again, as after
+  a recovery. The space stays open, and commits go on until the log is full
+  (STORE-52). The system reports a page that the disk did not take only once,
+  and possibly to a later copy than the one that wrote the page. Until a copy
+  hears of the loss, a read can find the page's old content, and a commit that
+  changes the page then keeps that content.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -1139,10 +1140,10 @@ after the database is closed and reopened.
   portions of several copies do not overlap, and each looks for commits after
   the one before it has ended.
 - **T-STORE-33. A lost page.** A copy that a reader's snapshot ends early
-  loses its pages, and the next copy hears of it. The space copies nothing
-  more, commits go on, and it cannot open again while the reader is open.
-  Afterwards it copies the whole log, and the database file alone holds all
-  rows.
+  loses its pages, and the next copy hears of it, once by a sync and once by a
+  portion that the disk refuses. A read then finds every row again, and a commit
+  succeeds. After one more copy the database file alone holds all rows. A
+  connection keeps the index of the log open throughout.
 
 ## Interfaces to other modules
 
