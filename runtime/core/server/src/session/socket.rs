@@ -440,7 +440,7 @@ fn append_field(bytes: &mut Vec<u8>, tag: u8, field: &[u8]) {
     bytes[6..10].copy_from_slice(&size.to_le_bytes());
 }
 
-fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
+pub(crate) fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     ServerMessage::Frame(FrameMessage {
         seq: 1,
         outcomes: vec![EventOutcome {
@@ -794,10 +794,7 @@ impl Routing {
             } else {
                 (request, extensions, Default::default())
             };
-        if !prepare
-            && extensions.branch.is_none()
-            && matches!(&request, Request::View(ClientMessage::Event(_), _))
-        {
+        if queued(&request, &extensions) {
             return match directory
                 .enqueue(
                     &state.lookups,
@@ -892,6 +889,15 @@ impl Routing {
             reply=self.output.recv()=>Ok(reply.ok_or(Closing::Restart)?.0),
         }
     }
+}
+
+/// Whether [`Routing::dispatch`] puts `request` in the event queue of its
+/// space, which runs it even if the session no longer waits.
+fn queued(request: &Request, extensions: &Options) -> bool {
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    extensions.branch.is_none()
+        && matches!(request, Request::View(ClientMessage::Event(m), _)
+            if m.handler != SpaceVerbId::Merge as u32)
 }
 
 fn pattern_review(bytes: &[u8]) -> Option<Request> {
@@ -1417,10 +1423,43 @@ impl Edits {
             .await
             .map_err(|_| BurstError::Protocol)
     }
+
+    /// Clears what a request that has run no longer needs: its evidence, and
+    /// the burst whose edit it committed.
+    async fn dispatched(
+        &mut self,
+        routing: &Routing,
+        paired: Option<(u16, [u8; 16])>,
+    ) -> Result<(), End> {
+        let invocation = &routing.peer.verified.invocation;
+        invocation.lock().map_err(|_| Closing::Restart)?.take();
+        let Some((slot, id)) = paired else {
+            return Ok(());
+        };
+        let Some(event) = self.events.get(&slot).filter(|e| e.client_event_id == id) else {
+            return Ok(());
+        };
+        let state = &routing.state;
+        let actor = routing.peer.session.principal;
+        if state
+            .directory
+            .predecessor_settled(&state.lookups, actor, event, &id)
+            .await
+            .map_err(|_| Closing::Restart)?
+        {
+            self.chains.committed(slot);
+            let event = self.events.remove(&slot).unwrap();
+            Self::clear(routing, &event).await;
+        }
+        Ok(())
+    }
 }
 
 enum Lookup {
     Outcome(Result<(), End>),
+    /// An event has run, and its changes are sent. With the slot and the
+    /// identifier of the burst that was paired with it.
+    Event(Result<(), End>, Option<(u16, [u8; 16])>),
     Invocation(Result<Box<SignedLookup>, End>),
     Seal(Result<bool, BurstError>),
 }
@@ -1457,12 +1496,14 @@ async fn run(
     let mut burst_slots = BTreeMap::new();
     let mut edits = Edits::default();
     // Keep one request in flight. Delivery and burst deadlines stay live
-    // while maintenance holds the snapshot needed for its receipt.
+    // while maintenance holds the snapshot needed for its receipt, and while
+    // an event waits for its turn or its changes go to other sessions.
     let peer = routing.peer.clone();
     let mut pending: Option<MaybeDone<BoxFuture<'_, (Bytes, Lookup)>>> = None;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
     let mut waiting = None;
+    let mut admitted = false;
     let relay = routing.peer.presence.get().cloned();
     let mut flush = tokio::time::interval(std::time::Duration::from_millis(
         lease
@@ -1558,6 +1599,13 @@ async fn run(
                         result?;
                         continue;
                     }
+                    if let Some(Lookup::Event(result, paired)) = lookup {
+                        admitted = false;
+                        edits.sealing = None;
+                        result?;
+                        edits.dispatched(&routing, paired).await?;
+                        continue;
+                    }
                     #[cfg(feature = "measure")]
                     if lookup.is_none() {
                         crate::directory::measurement::record(
@@ -1599,7 +1647,7 @@ async fn run(
                             let Body::Seal{burst,..}=&seal.body else {return Err(End::Protocol)};
                             let slot = burst.burst_slot;
                             let result = match lookup {
-                                Some(Lookup::Invocation(_) | Lookup::Outcome(_)) => return Err(End::Protocol),
+                                Some(Lookup::Invocation(_) | Lookup::Outcome(_) | Lookup::Event(..)) => return Err(End::Protocol),
                                 Some(Lookup::Seal(result)) => {
                                     edits.sealing = None;
                                     if matches!(result, Ok(true)) {
@@ -1707,6 +1755,7 @@ async fn run(
                                 }
                                 _=>()
                             };
+                            let in_queue = queued(&request, &extensions);
                             let dispatch = Routing::dispatch(&peer, scope.as_deref(), &state, lease.token, request, extensions);
                             if bytes[5] == OUTCOME {
                                 pending = Some(maybe_done(Box::pin(async move {
@@ -1714,17 +1763,22 @@ async fn run(
                                 }) as BoxFuture<'_, _>));
                                 continue;
                             }
-                            dispatch.await?;
-                            routing.peer.verified.invocation.lock().map_err(|_|Closing::Restart)?.take();
-
-                            if let Some((slot,id))=paired_slot
-                                && let Some(event)=edits.events.get(&slot)
-                                && event.client_event_id==id
-                                && state.directory.predecessor_settled(&state.lookups, routing.peer.session.principal,event,&event.client_event_id).await.map_err(|_|Closing::Restart)?{
-                                edits.chains.committed(slot);
-                                let event=edits.events.remove(&slot).unwrap();
-                                Edits::clear(&routing,&event).await;
+                            if in_queue {
+                                // The event can commit this burst, which must not expire meanwhile.
+                                edits.sealing = paired_slot.map(|(slot, _)| slot);
+                                let mut event = maybe_done(Box::pin(async move {
+                                    (bytes, Lookup::Event(dispatch.await, paired_slot))
+                                }) as BoxFuture<'_, _>);
+                                // One poll admits the event, before anything else can end the
+                                // session. Its answer then comes through the peer's queue.
+                                let _ = futures_util::poll!(&mut event);
+                                pending = Some(event);
+                                admitted = true;
+                                waiting = None;
+                                continue;
                             }
+                            dispatch.await?;
+                            edits.dispatched(&routing, paired_slot).await?;
                             waiting = None;
                             continue;
                         }
@@ -1752,6 +1806,10 @@ async fn run(
         }
     };
     let result = exchange.await;
+    // The server runs an admitted event only while its session is registered.
+    if admitted && let Some(event) = &mut pending {
+        event.await;
+    }
     drop(pending);
     for event in edits.events.values() {
         Edits::clear(&routing, event).await
