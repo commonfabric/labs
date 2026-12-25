@@ -5,7 +5,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
     cfc::Session,
-    eval::{EvalCounters, EventOrigin, QueryOutput},
+    eval::{EvalCounters, EventOrigin, QueryOutput, event_fields},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
 use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
@@ -972,6 +972,9 @@ impl Frame {
         let mut event =
             commonfabric_core_exec::members::member_argument(&provider.plan, sent, received, event)
                 .map_err(|_| "Invalid verb argument")?;
+        // The sender can hold the value of an optional field as `Some`.
+        event_fields(&provider.plan, export.argument_row_type, &mut event, labels)
+            .map_err(|_| "Invalid verb argument")?;
         let (TypeDef::Row { fields }, Value::Record(values)) = (
             &provider.plan.types[export.argument_row_type.0 as usize],
             &*event.value,

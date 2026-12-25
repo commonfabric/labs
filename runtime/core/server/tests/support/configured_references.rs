@@ -732,65 +732,68 @@ async fn an_own_reference_equals_its_stored_copy() {
     assert_eq!(room.page(&["one", "two", "again"]).await, [1, 0, 1]);
 }
 
-/// An optional field stores a reference that an event brings, and a copy of one
-/// that the pattern bound itself.
+/// Holds one reference, or none. An event can bring a new one or leave it out.
+const ONE: &str = r#"
+type State = {to?:InstanceRef<{use:Verb<{kind?:Kind}>}>;team:InstanceRef<Team>;list:Default<{kind:Kind}[],[]>;note:Default<string,"no note">;latest?:Kind};
+const Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({title:s.team.name,[UI]:<b>{s.team}</b>}));
+const use = handler<{kind?:Kind},State>(({kind},s)=>{s.latest = kind;});
+const add = handler<{name:string},State>(({name},s)=>{
+    if (name==="bind") s.list.push({kind:Banner.bind({team:s.team})});
+    if (name==="copy") s.latest = s.list.at(-1)?.kind;
+    if (name==="clear") s.latest = undefined;
+    s.note = name;
+});
+const send = handler<{name:string},State>((_,{to,latest})=>{
+    if (to===undefined) throw new Error("Missing receiver.");
+    to.use({kind:latest});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    use:use(s), add:add(s), send:send(s),
+    [UI]:<div><p>{s.note}</p>{s.latest===undefined ? <i>nothing</i> : <s.latest/>}</div>
+}));
+"#;
+
+/// An optional field stores a reference that the pattern bound itself and one that
+/// an event brings, in an optional argument.
 #[tokio::test]
 async fn an_optional_field_stores_a_reference() {
     let mut room = Room::new().await;
-    let shown = "[UI]:<ul>{s.latest===undefined ? null : <s.latest/>}{s.entries.map(e=><li>{e.name}</li>)}</ul>";
-    let list = "[UI]:<ul>{s.entries.map(e=><li>{e.name}<e.kind/></li>)}</ul>";
-    let chat = changed(
-        CHAT,
-        &[
-            ("type State = {", "type State = {latest?:Kind;"),
-            (
-                "    if (name===\"now\") {",
-                "    s.latest = kind;\n    if (name===\"now\") {",
-            ),
-            (
-                "    const entry = s.entries.find(e=>e.name===name);\n    if (entry===undefined)",
-                "    if (name===\"none\") { s.latest = undefined; return; }\n    const entry = s.entries.find(e=>e.name===name);\n    if (entry===undefined)",
-            ),
-            (list, shown),
-        ],
-    );
     let n = room.next();
-    let lock = pattern(&mut room.owner, room.space, &format!("{TYPES}{chat}"), n).await;
+    let lock = pattern(&mut room.owner, room.space, &format!("{TYPES}{ONE}"), n).await;
+    let [reds, blues] = room.teams;
     let n = room.next();
-    let chat = instance(&mut room.owner, room.space, &lock, n, &[]).await;
-    room.chat = (chat, lock);
-    let installer = room.installer(room.teams).await;
-    room.offer(installer, "one", false).await;
-    assert_eq!(room.page(&["Reds", "Blues"]).await, [1, 0]);
-    // An event that writes something else keeps the reference.
-    room.rename(chat, "one", "first").await;
-    assert_eq!(room.page(&["first", "Reds"]).await, [1, 1]);
-    room.offer(installer, "two", true).await;
-    let mut room = room.restart().await;
-    assert_eq!(room.page(&["Reds", "Blues"]).await, [0, 1]);
-    room.open("none").await;
-    assert_eq!(room.page(&["first", "Reds", "Blues"]).await, [1, 0, 0]);
+    let team = [("team", Value::Ref(blues.1))];
+    let to = instance(&mut room.owner, room.space, &lock, n, &team).await;
+    let n = room.next();
+    let bindings = [("team", Value::Ref(reds.1)), ("to", Value::Ref(to.1))];
+    let from = instance(&mut room.owner, room.space, &lock, n, &bindings).await;
+    let (stored, empty) = ([1, 0], [0, 1]);
+    let texts = ["Reds", "nothing"];
 
-    let keeper = changed(
-        KEEPER,
-        &[
-            ("type State = {", "type State = {latest?:Kind;"),
-            (
-                "const open = handler<{name:string},State>(({name},s)=>{",
-                "const open = handler<{name:string},State>(({name},s)=>{\n    if (name===\"own\") { s.latest = s.entries.at(-1)?.kind; return; }",
-            ),
-            (list, shown),
-        ],
-    );
+    room.chat = (from, lock.clone());
+    room.name(from, "add", "bind").await;
+    assert_eq!(room.page(&texts).await, empty);
+    room.name(from, "add", "copy").await;
+    assert_eq!(room.page(&texts).await, stored);
+    // An event that writes another field keeps the reference.
+    room.name(from, "add", "other").await;
+    assert_eq!(room.page(&["other", "Reds"]).await, [1, 1]);
+
+    // The same event a second time changes nothing.
     let n = room.next();
-    let lock = pattern(&mut room.owner, room.space, &format!("{TYPES}{keeper}"), n).await;
-    let n = room.next();
-    let team = [("team", Value::Ref(room.teams[0].1))];
-    let keeper = instance(&mut room.owner, room.space, &lock, n, &team).await;
-    room.chat = (keeper, lock);
-    room.name(keeper, "add", "one").await;
-    room.open("own").await;
-    assert_eq!(room.page(&["Reds"]).await, [1]);
+    for _ in 0..2 {
+        let name = vec![("name", Argument::Text("again".into()))];
+        call(&mut room.owner, from, "send", n, name).await;
+    }
+    room.chat = (to, lock.clone());
+    let mut room = room.restart().await;
+    assert_eq!(room.page(&texts).await, stored);
+    // The receiver gets no reference if the sender has none, and then one again.
+    for (name, shown) in [("clear", empty), ("copy", stored)] {
+        room.name(from, "add", name).await;
+        room.name(from, "send", name).await;
+        assert_eq!(room.page(&texts).await, shown, "{name}");
+    }
 }
 
 /// An instance cannot store a reference that it reads from another instance. The
@@ -854,7 +857,7 @@ async fn a_branch_shows_the_offers_of_its_chat() {
         ("other", Argument::Bool(false)),
     ];
     let sent = send_on(&mut room.owner, installer, "install", n, new, branch).await;
-    assert!(sent.is_some());
+    assert_eq!(sent, Some(ReasonClass::Policy));
     assert_eq!(room.page_on(branch, 1, &["three"]).await, [0]);
     // What happens in the space afterwards does not change the branch.
     room.rename(room.chat.0, "one", "first").await;
