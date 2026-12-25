@@ -542,9 +542,16 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The fields of a tab in which a reference to a missing row reads as absent
+    /// (DATA-15), each with the value in `rows` and the one that the tab holds.
+    pub held: PlanTable<(RowKey, FieldId), (Datum, Datum)>,
+    /// The image has only the rows that a host sent. A view then shows what it
+    /// reads from any other row as unavailable.
+    pub partial: bool,
     /// The rows that the host left out because the reader of this snapshot may
-    /// not see them. A listing omits such a row. A read of the row itself, or of
-    /// the whole collection, is refused.
+    /// not see them. A listing omits such a row. A read of the row through a
+    /// reference and a lookup of the row find nothing, as if the row were gone. A
+    /// read of the whole collection is refused.
     pub omitted: Versioned<RowTable<()>>,
     /// Declared existence labels of the relations.
     pub existence: Versioned<PlanTable<RelationId, TimedLabel>>,
@@ -847,12 +854,32 @@ impl World {
         Ok(Some(label))
     }
 
+    /// The row that a reference leads to. A row that this reader may not know of
+    /// reads as one that is gone, also if the world has it (DATA-15).
+    #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+    pub(crate) fn target(&self, key: &RowKey) -> Option<&Row> {
+        let row = self.rows.get(key)?;
+        (!self.tombstones.contains_key(key)).then_some(row)
+    }
+
     /// Whether the host left out a row of this collection.
     pub(crate) fn withholds_any(&self, relation: RelationId) -> bool {
         self.omitted
             .range(RowKey::start(relation)..)
             .next()
             .is_some_and(|(key, _)| key.relation == relation)
+    }
+
+    /// Puts back the reference that the tab holds in a field where `value` reads
+    /// as absent. An event carries the reference, so the server goes on telling
+    /// the tab that the row is missing.
+    pub(crate) fn restore_reference(&self, row: &RowKey, field: FieldId, value: &mut Datum) {
+        if let Some((shown, held)) = self.held.get(&(row.clone(), field))
+            // The tab can have written the field since.
+            && self.rows.get(row).and_then(|row| row.fields.get(&field)) == Some(shown)
+        {
+            *value = held.clone();
+        }
     }
 
     pub(crate) fn own_presence(&self, field: &FieldUse) -> Option<&Datum> {

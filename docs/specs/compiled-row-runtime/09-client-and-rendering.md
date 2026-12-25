@@ -70,7 +70,9 @@ dedicated worker.
   view therefore carries the values that the tab gave to the session-scope
   fields that the view reads, encoded as in an `event`, and the `first` is
   evaluated with them. They carry no labels, so the client leaves out a value
-  that has a confidentiality label or refers to a row, and forgets it. It
+  that has a confidentiality label or refers to a row, and forgets it. It also
+  forgets each reference of the tab that reads as absent because its row is
+  missing (DATA-15), in a field that no such view reads too. It
   keeps, but does not send, values that are too large for the message, and a
   value that an event may have replaced, if the event has no outcome yet or
   ended without the client knowing which value it left. If it leaves out a
@@ -877,7 +879,13 @@ server's durable store (DATA-24).
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
-  `event` message carries the values that they had before the handler ran. It
+  `event` message carries the values that they had before the handler ran. A
+  client can lack rows on which the path of the handler depends. If its own run
+  ended at such a row, or does not decide the outcome, the event also carries
+  the listed values that the run did not read. It leaves out one that has
+  declared readers, that the server would refuse, or for which the message has
+  no room. The event does not depend (CLIENT-44) on an earlier one that wrote
+  such a value, so it can commit a value whose own event is refused. The event
   also carries each session-scope list that the handler can read or that has a
   row which one of these values names. It states every row of the list in order,
   with the fields that the handler reads, and it states a list without rows too.
@@ -887,14 +895,19 @@ server's durable store (DATA-24).
   everybody may read each part of it that the message would state. The server
   refuses an event as `invalid` if its handler read a session-scope field or
   list that the message does not carry, or if it would store a reference to a
-  session-scope row. The values are bounded in bytes. An event over the bound is
+  session-scope row. The values can name a stored row that this session was
+  never sent, because the tab kept them from an earlier session. The handler
+  finds such a row only if the acting principal may read it. The values are
+  bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft. If the person has
-  changed the same field since, the later change stays. A client can lack
-  stored rows that the handler reads, and its own run could then write
+  changed the same field since, the later change stays. A session-scope value
+  can name a row of an event that has no answer yet. It gets the server's
+  identifier of the row with the answer, and it goes if there is none. A client
+  can lack stored rows that the handler reads, and its own run could then write
   another value or none. The committed outcome therefore comes with the
   values that the server's run wrote to session-scope fields, and the client
   makes those final in place of its own. This also holds for a handler that

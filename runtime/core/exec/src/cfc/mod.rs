@@ -222,7 +222,7 @@ impl Session {
         ))
     }
 
-    pub(crate) fn event_time(&self) -> i64 {
+    pub fn event_time(&self) -> i64 {
         self.time
     }
 
@@ -341,20 +341,21 @@ pub(crate) fn membership(
 }
 
 /// The label of a read of one row. The read is refused if the host left out
-/// that row. Other rows do not matter.
+/// that row, unless this reader finds nothing there (DATA-15). Other rows do not
+/// matter.
 pub(crate) fn row_membership(
     world: &World,
     key: &RowKey,
     labels: &mut LabelDictionary,
 ) -> Result<TimedLabel, Refusal> {
-    if world.omitted.contains_key(key) {
+    if world.omitted.contains_key(key) && !world.tombstones.contains_key(key) {
         return Err(Refusal::Refused);
     }
     membership_bound(world, key.relation, labels)
 }
 
 /// Reads of present and absent rows use the same authenticated bound.
-fn membership_bound(
+pub(crate) fn membership_bound(
     world: &World,
     relation: ir::RelationId,
     labels: &mut LabelDictionary,

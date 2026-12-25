@@ -1,7 +1,7 @@
 //! Publishes committed root images to readers of the same principal.
 
 use super::*;
-use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
+use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, cfc::Session, wish};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
@@ -387,7 +387,7 @@ impl WishInputs {
         &self,
         plan: &VerifiedPlan,
         world: &mut World,
-        caller: &commonfabric_core_exec::cfc::Session,
+        caller: &Session,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
@@ -404,7 +404,7 @@ impl WishInputs {
         &self,
         plan: &VerifiedPlan,
         world: &mut World,
-        caller: &commonfabric_core_exec::cfc::Session,
+        caller: &Session,
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
         selected: Option<&BTreeSet<InputId>>,
@@ -987,7 +987,11 @@ impl wish::Root for Snapshot {
     fn identity(&self) -> &SpaceIdentity {
         &self.identity
     }
-    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+    fn materialize(
+        &self,
+        reader: &Session,
+        labels: &mut LabelDictionary,
+    ) -> Result<World, Refusal> {
         let mut classes = BTreeMap::from([(0, labels.public())]);
         for (&id, label) in &self.classes {
             classes.insert(
@@ -996,7 +1000,8 @@ impl wish::Root for Snapshot {
             );
         }
         let mut policy = self.policy.clone();
-        policy.time = time;
+        let time = reader.event_time().try_into();
+        policy.time = time.map_err(|_| Refusal::Refused)?;
         let rows = match &self.rows {
             SnapshotRows::Dynamic { rows, .. } => rows.clone(),
             SnapshotRows::Resident {
@@ -1022,7 +1027,16 @@ impl wish::Root for Snapshot {
                 rows
             }
         };
-        let mut world = client::materialize(&policy, &self.plan(), rows, labels, &classes)?;
+        let complete = |relation| match &self.rows {
+            SnapshotRows::Dynamic { .. } => true,
+            SnapshotRows::Resident { relations, .. } => relations.contains(&relation),
+        };
+        let missing = client::MissingTarget::Gone {
+            loaded: &complete,
+            reader: reader.clearance(),
+        };
+        let plan = self.plan();
+        let mut world = client::materialize_with(&policy, &plan, rows, labels, &classes, missing)?;
         if let SnapshotRows::Resident { reader, .. } = &self.rows
             && let Some(directory) = &reader.selection.directory
         {

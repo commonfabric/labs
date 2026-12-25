@@ -749,6 +749,8 @@ impl ExecSpaceCore {
                     .map(|(&id, &position)| (id, position))
                     .collect(),
             },
+            // The records do not tell which rows were made or removed.
+            reshaped: changed.iter().map(|&(relation, _)| relation).collect(),
             changed: changed.into_iter().collect(),
             ..Default::default()
         }))
@@ -794,6 +796,9 @@ impl ExecSpaceCore {
 
         for &(key, _) in &report.changed {
             self.bindings.revisions.insert(key, report.durable.batch);
+        }
+        for &key in &report.reshaped {
+            self.bindings.reshaped.insert(key, report.durable.batch);
         }
         let space = self.bindings.roots.space;
         if let Some(snapshot) = self.bindings.roots.local.get(&space)
@@ -1131,6 +1136,11 @@ impl ExecSpaceCore {
                     report.changed.clone()
                 } else {
                     Vec::new()
+                },
+                reshaped: if advance {
+                    report.reshaped.clone()
+                } else {
+                    BTreeSet::new()
                 },
                 ..Default::default()
             },

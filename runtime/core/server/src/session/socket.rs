@@ -252,6 +252,7 @@ fn authenticate(
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
             (lease.mount_reuse, "mount-reuse"),
+            (lease.removed_rows, "removed-rows"),
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.release_session, session::RELEASE_SESSION),
@@ -1027,6 +1028,7 @@ pub(crate) fn register(
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
+    verified.removed_rows = lease.removed_rows;
     verified.list_reason = lease.list_reason;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction

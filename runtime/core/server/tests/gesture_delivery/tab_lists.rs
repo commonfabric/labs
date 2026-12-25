@@ -56,6 +56,7 @@ fn pages(list: &str, act: &str) -> [String; 2] {
     ["", answer].map(|answer| page.replace("ANSWER", answer))
 }
 
+#[track_caller]
 fn committed(answer: &Delivery) {
     let outcome = &answer.outcome;
     assert!(
@@ -335,11 +336,51 @@ async fn a_list_that_is_too_large_for_an_event_changes_nothing() {
     app.shutdown().await;
 }
 
-/// A modified page puts the note of another person into its line. Neither the
-/// session nor its person was ever sent that note.
+/// CLIENT-53: the browser's run ends at a stored list before it reads the line
+/// that the tab has chosen. The event states the list with that line.
 #[tokio::test]
-async fn a_stated_line_names_no_note_of_another_person() {
-    let act = "s.saved = s.lines.at(0)?.note?.body ?? \"no note\";";
+async fn a_handler_can_read_a_stored_list_before_a_chosen_line() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Line { text: string }
+interface Row { name: string; why?: string }
+interface State {
+  rows: Default<Row[], []>;
+  lines: PerSession<Default<Line[], []>>;
+  chosen?: PerSession<Line>;
+}
+const add = handler<void, State>((_, s) => { s.rows.push({ name: "spring" }); });
+const draw = handler<void, State>((_, s) => {
+  s.lines.push({ text: "mine" });
+  s.chosen = s.lines.at(0);
+});
+const write = handler<void, State>((_, s) => {
+  const first = s.rows.at(0);
+  if (first !== undefined) first.why = s.chosen?.text ?? "none";
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={draw(s)}>Draw</button>
+  <button onClick={write(s)}>Write</button>
+  {s.lines.map((line) => <em>{line.text}</em>)}
+  {s.rows.map((row) => <p>{row.name}: {row.why}</p>)}
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    committed(&app.fire(0, click("Add")).await);
+    assert!(app.fire(0, click("Draw")).await.outcome.is_none());
+    committed(&app.fire(1, click("Write")).await);
+    assert_eq!(texts(app.view(1), "p"), ["spring: none"]);
+    committed(&app.fire(0, click("Write")).await);
+    assert_eq!(texts(app.view(1), "p"), ["spring: mine"]);
+    app.shutdown().await;
+}
+
+/// DATA-15: a line and a field of the tab name a note that another tab removes.
+/// The page learns of it from the next press, and each later press goes on.
+#[tokio::test]
+async fn a_line_can_name_a_note_that_another_tab_removed() {
+    let act = "s.count += s.lines.length; \
+               s.saved = `${s.lines.at(0)?.note?.body ?? \"none\"}, ${s.marked?.body ?? \"none\"}`;";
     for page in pages(LIST, act) {
         let page = page
             .replace(
@@ -348,12 +389,89 @@ async fn a_stated_line_names_no_note_of_another_person() {
             )
             .replace(
                 "interface State {",
-                "interface State {\n  notes: PerUser<Default<Note[], []>>;",
+                "interface State {\n  notes: Default<Note[], []>;\n  marked?: PerSession<Note>;",
+            )
+            .replace(
+                "const act =",
+                "const remember = handler<void, State>((_, s) => { s.notes.push({ body: \"Rolls\" }); });
+const forget = handler<void, State>((_, s) => {
+  const first = s.notes.at(0);
+  if (first !== undefined) s.notes.remove(first);
+});
+const link = handler<{ note: Note }, State>(({ note }, s) => {
+  s.lines.push({ text: \"noted\", note });
+  s.marked = note;
+});
+const act =",
+            )
+            .replace(
+                "<button onClick={write(s)}>",
+                "<button onClick={remember(s)}>Remember</button>\
+                 <button onClick={forget(s)}>Forget</button>\
+                 {s.notes.map((note) => <button onClick={() => linked({ note })}>Link</button>)}\
+                 <strong>{s.marked === undefined ? \"none\" : s.marked.body}</strong>\
+                 <button onClick={write(s)}>",
+            )
+            .replace(
+                "=> ({ [UI]:",
+                "=> { const linked = link(s); return { [UI]:",
+            )
+            .replace("</main> }));", "</main> }; });");
+        let mut app = Harness::install(compile(&page), &[1, 1]).await;
+        // A page cannot show the lines themselves yet.
+        let shown = |app: &Harness| {
+            let view = app.view(0);
+            assert!(!view.refused);
+            view.one("strong").text.clone()
+        };
+        committed(&app.fire(0, click("Remember")).await);
+        // The press runs in the tab. It can ask the server for the views of
+        // `marked`.
+        app.fire(0, click("Link")).await;
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(texts(app.view(0), "p"), ["1", "Rolls, Rolls"]);
+        assert_eq!(shown(&app), "Rolls");
+
+        // The last press told the server which note the tab names.
+        committed(&app.fire(1, click("Forget")).await);
+        assert_eq!(shown(&app), "none");
+        for count in ["2", "3", "4"] {
+            committed(&app.fire(0, click("Act")).await);
+            assert_eq!(texts(app.view(0), "p"), [count, "none, none"]);
+            assert_eq!(shown(&app), "none", "{count}");
+            // The new connection was never sent the note that the tab names.
+            app.reconnect(0).await;
+        }
+        app.shutdown().await;
+    }
+}
+
+/// A modified page puts the note of another person into its line. Neither the
+/// session nor its person was ever sent that note. The handler finds no note, as
+/// if it was removed, so it can store no reference to it, and the answer does not
+/// say whether there is such a note, or was one.
+#[tokio::test]
+async fn a_stated_line_names_no_note_of_another_person() {
+    let act = "const note = s.lines.at(0)?.note; \
+               s.kept = note; s.saved = note?.body ?? \"no note\";";
+    for page in pages(LIST, act) {
+        let page = page
+            .replace(
+                "interface Line {",
+                "interface Note { body: string }\ninterface Line { note?: Note;",
+            )
+            .replace(
+                "interface State {",
+                "interface State {\n  notes: PerUser<Default<Note[], []>>;\n  kept?: PerUser<Note>;",
             )
             .replace(
                 "const act =",
                 "const remember = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
   s.notes.push({ body: detail.value });
+});
+const forget = handler<void, State>((_, s) => {
+  const first = s.notes.at(0);
+  if (first !== undefined) s.notes.remove(first);
 });
 const link = handler<{ note: Note }, State>(({ note }, s) => {
   s.lines.push({ text: \"noted\", note });
@@ -363,6 +481,8 @@ const act =",
             .replace(
                 "<button onClick={write(s)}>",
                 "<cf-textarea value=\"\" oncf-input={remember(s)} />\
+                 <button onClick={forget(s)}>Forget</button>\
+                 <em>{s.kept === undefined ? \"none\" : \"kept\"}</em>\
                  {s.notes.map((note) => <button onClick={() => linked({ note })}>Link</button>)}\
                  <button onClick={write(s)}>",
             )
@@ -371,7 +491,8 @@ const act =",
                 "=> { const linked = link(s); return { [UI]:",
             )
             .replace("</main> }));", "</main> }; });");
-        let mut app = Harness::install(compile(&page), &[1, 2]).await;
+        let compiled = compile(&page);
+        let mut app = Harness::install(compiled.clone(), &[1, 2]).await;
         let mut presses = vec![];
         for (person, body) in [(0, "mine"), (1, "theirs")] {
             let note = on("cf-textarea", "cf-input", json!({ "value": body }));
@@ -379,29 +500,85 @@ const act =",
             assert!(app.fire(person, click("Link")).await.outcome.is_none());
             presses.push(app.submit(person, click("Act")));
         }
-        let theirs = presses.pop().unwrap();
-        let mut press = presses.pop().unwrap();
         // Each event states one line, which ends with the identifier of its note.
-        let [own, other] = [&press, &theirs].map(|press| {
+        let identifiers = presses.iter().map(|press| {
             let values = &press.event.as_ref().unwrap().session_values;
-            values[values.len() - 32..].to_vec()
+            <[u8; 32]>::try_from(&values[values.len() - 32..]).unwrap()
         });
-        assert_ne!(own, other);
-        let values = &mut press.event.as_mut().unwrap().session_values;
-        let end = values.len() - 32;
-        values[end..].copy_from_slice(&other);
-        let answer = app.settle(press).await.outcome;
-        assert!(
-            matches!(answer, Some(Outcome::Refused { .. })),
-            "{answer:?}"
-        );
-        assert_eq!(texts(app.view(1), "p"), ["0", ""]);
+        let [mine, theirs] = identifiers.collect::<Vec<_>>()[..] else {
+            panic!("Expected two presses")
+        };
+        assert_ne!(mine, theirs);
+        for (press, shown) in presses.into_iter().zip(["mine", "theirs"]) {
+            committed(&app.settle(press).await);
+            assert_eq!(texts(app.view(0), "p"), ["0", shown]);
+        }
 
-        committed(&app.settle(theirs).await);
-        assert_eq!(texts(app.view(0), "p"), ["0", "theirs"]);
-        committed(&app.fire(0, click("Act")).await);
-        assert_eq!(texts(app.view(1), "p"), ["0", "mine"]);
-        app.shutdown().await;
+        // The page names in turn a note of somebody else and one that never
+        // existed, so that every press names another note than the one before. The
+        // first of these answers changes what the page shows. The other person
+        // removes the note before the fifth press.
+        let mut answers = vec![];
+        let never = [7; 32];
+        for (step, named) in [theirs, never, theirs, never, theirs, never]
+            .iter()
+            .enumerate()
+        {
+            if step == 4 {
+                committed(&app.fire(1, click("Forget")).await);
+            }
+            let mut press = app.submit(0, click("Act"));
+            let values = &mut press.event.as_mut().unwrap().session_values;
+            let end = values.len() - 32;
+            values[end..].copy_from_slice(named);
+            let settled = app.settle(press).await;
+            committed(&settled);
+            assert_eq!(texts(app.view(1), "p"), ["0", "no note"]);
+            assert_eq!(texts(app.view(0), "em"), ["none"]);
+            let answer = settled.answer.unwrap();
+            // An answer may repeat the identifier that the press named.
+            let unnamed = |mut bytes: Vec<u8>| {
+                while let Some(at) = bytes.windows(32).position(|bytes| bytes == named) {
+                    bytes[at..at + 32].fill(0);
+                }
+                bytes
+            };
+            let deltas = answer.deltas.into_iter().map(|delta| unnamed(delta.delta));
+            let deltas: Vec<Vec<u8>> = deltas.collect();
+            // The table has a count, the number of the page, two revisions and the
+            // time in seconds, which can pass between two presses.
+            let mut dictionaries = answer.dictionaries;
+            dictionaries.identifiers[24..32].fill(0);
+            dictionaries.identifiers = unnamed(dictionaries.identifiers);
+            answers.push((settled.outcome, dictionaries, deltas));
+        }
+        // Every press raises the revisions of the rows that it writes. No other
+        // byte differs between these answers.
+        let steps = answers[1..].windows(2).map(|pair| {
+            let [before, after] = pair else {
+                unreachable!()
+            };
+            assert_eq!((&before.0, &before.1), (&after.0, &after.1));
+            let lengths = |deltas: &[Vec<u8>]| deltas.iter().map(Vec::len).collect::<Vec<_>>();
+            assert_eq!(lengths(&before.2), lengths(&after.2));
+            let bytes = before.2.iter().flatten().zip(after.2.iter().flatten());
+            bytes
+                .map(|(before, after)| after.wrapping_sub(*before))
+                .collect::<Vec<_>>()
+        });
+        let steps = steps.collect::<Vec<_>>();
+        assert!(steps.windows(2).all(|pair| pair[0] == pair[1]), "{steps:?}");
+
+        let own = format!("{}/PerUser", compiled.root);
+        let rows = app.stored_rows(&compiled, &own).await;
+        let mut kept = rows.iter().flat_map(|row| {
+            let values = row.fields.values();
+            values.filter_map(move |value| match value {
+                commonfabric_core_store::schema::Value::Ref(id) => Some((row.owner, *id)),
+                _ => None,
+            })
+        });
+        assert!(kept.all(|(owner, id)| owner == installed::id(2) && id == theirs));
     }
 }
 

@@ -142,6 +142,13 @@ fn policy(write: &mut Writer, p: &BrowserPolicy, expose: &dyn Fn(&Label) -> Labe
             write.u32(place.slot)?;
         }
     }
+    if !p.removed.is_empty() {
+        write.u32(u32::MAX - 4)?;
+        count(write, p.removed.len())?;
+        for row in &p.removed {
+            write.bytes(row.as_bytes())?;
+        }
+    }
     if let Some(mounts) = &p.mounts {
         write.u32(u32::MAX)?;
         count(write, mounts.len())?;
@@ -672,6 +679,7 @@ mod tests {
                 row: id_from_bytes(&[5; 32]),
                 slot: 6,
             }],
+            removed: vec![id_from_bytes(&[6; 32]), id_from_bytes(&[7; 32])],
             viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
             ..Default::default()
         };

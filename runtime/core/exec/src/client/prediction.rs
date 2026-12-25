@@ -349,6 +349,70 @@ fn references(value: &Datum, ids: &mut PlanSet<Id>) {
     }
 }
 
+/// The values of the tab's own `fields` that a run has not `read` (CLIENT-53).
+/// The handler may not need them. So the event does not depend on the earlier
+/// events that wrote them, and it goes without a value for which the server would
+/// refuse it.
+pub(super) fn unread(
+    evaluator: &Evaluator,
+    fields: &PlanKeys<FieldUse>,
+    (read, lists): (&Observations, &TabLists),
+    pending: &[Candidate<'_>],
+    labels: &mut LabelDictionary,
+) -> SessionFields {
+    let plan = evaluator.plan().executable();
+    let made = pending.iter().flat_map(|event| event.allocations.keys());
+    let made: PlanSet<Id> = made.copied().collect();
+    let mut values = SessionFields::new();
+    for (row, field) in evaluator.world.inputs.values() {
+        let slot = (row.clone(), *field);
+        let declared = FieldUse {
+            relation: row.relation,
+            field: *field,
+        };
+        if !fields.contains(&declared) || read.fields.contains_key(&slot) {
+            continue;
+        }
+        let Some(value) = evaluator.public_session_input(row, *field, labels) else {
+            continue;
+        };
+        if is_known(plan, (&made, lists), &value) {
+            values.insert(slot, value);
+        }
+    }
+    values
+}
+
+/// Whether the server can read the value from an event. It takes no file and no
+/// instance of another space among the values of a tab. It has the rows of the tab
+/// only from the `lists` of the event, and not those that an earlier event has yet
+/// to make.
+fn is_known(
+    plan: &ExecutablePlan,
+    (made, lists): (&PlanSet<Id>, &TabLists),
+    value: &Datum,
+) -> bool {
+    let known = match &*value.value {
+        Value::Blob(_) | Value::Upload(_) | Value::Reference(Reference::ExternalInstance(_)) => {
+            false
+        }
+        Value::Reference(Reference::Handle(id)) => !made.contains(id),
+        Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
+            if plan.relations[&row.relation].scope == Scope::PerSession {
+                let stated = lists.get(&row.relation);
+                stated.is_some_and(|rows| rows.iter().any(|stated| stated.id == row.id))
+            } else {
+                !made.contains(&row.id)
+            }
+        }
+        _ => true,
+    };
+    known
+        && value
+            .children()
+            .all(|child| is_known(plan, (made, lists), child))
+}
+
 /// Only successful replays contribute writes or provisional identities.
 pub(super) type Revisions = Vec<(RowKey, Option<crate::Row>, Option<crate::Row>)>;
 

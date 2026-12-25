@@ -20,8 +20,10 @@ use commonfabric_core_store::schema::Value as Stored;
 const PATTERN: &str = r#"
 import {pattern,searchText,type PatternState,type Default,type PerSession,type Principal} from '@commonfabric/pattern-language';
 type Kind = "plan"|"log";
-type Note = {title:string; body:string; room:string; done:boolean; rank:number; kind:Kind; topic?:string; by:Principal};
+interface Lesson {name:string}
+type Note = {title:string; body:string; room:string; done:boolean; rank:number; kind:Kind; topic?:string; by:Principal; lesson?:Lesson};
 type State = {
+    lessons:Default<Lesson[],[]>;
     notes:Default<Note[],[]>;
     query:PerSession<Default<string,"">>;
     room:PerSession<Default<string,"">>;
@@ -39,6 +41,7 @@ const graded = (body:string):string => {
 };
 const topicOf = (n:Note):string|undefined => named(n.title)==="beta"?undefined:n.topic;
 export default pattern((s:PatternState<State>,{viewer})=>({
+lessons:s.lessons.length,
 SEARCHES
 }));
 "#;
@@ -46,7 +49,7 @@ SEARCHES
 /// Each search by its name: the rows, the options and what it does with the
 /// hits. The compiler gives a slice of the rows no index, so the pattern has
 /// each search a second time as the search that the index has to match.
-const SEARCHES: [[&str; 4]; 11] = [
+const SEARCHES: [[&str; 4]; 12] = [
     [
         "named",
         "s.notes.filter(n=>n.room===s.room).map(n=>({text:named(n.title)}))",
@@ -106,6 +109,12 @@ const SEARCHES: [[&str; 4]; 11] = [
         "own",
         "s.notes.filter(n=>n.by===viewer&&!n.done)",
         "{fields:n=>[n.title]}",
+        ".map(h=>({score:h.score,title:h.row.title}))",
+    ],
+    [
+        "taught",
+        "s.notes.filter(n=>n.lesson!==undefined)",
+        "{fields:n=>[n.body]}",
         ".map(h=>({score:h.score,title:h.row.title}))",
     ],
     [
@@ -194,6 +203,10 @@ const RANKS: [f64; 4] = [0.0, -0.0, 1.0, f64::NAN];
 const MINE: u32 = 1;
 const OTHER: u32 = 2;
 
+/// The two lessons that notes refer to.
+const LESSON: u32 = 1_000_000;
+const REMOVED: u32 = LESSON + 1;
+
 /// The values that a search is given.
 struct Asked<'a> {
     text: &'a str,
@@ -211,6 +224,9 @@ struct Fixture {
     plan: Arc<InstalledPlan>,
     sites: BTreeMap<QueryId, Site>,
     relation: RelationId,
+    lessons: RelationId,
+    /// Whether one of the two lessons is removed.
+    removed: bool,
     store: Store,
     /// The highest number that a stored row had.
     rows: usize,
@@ -246,6 +262,9 @@ impl Fixture {
         let indexed: BTreeSet<_> = queries.iter().map(|[id, _]| *id).collect();
         assert!(sites.keys().eq(&indexed));
         let relation = sites.values().next().unwrap().relation;
+        let lessons = client::optional_targets(&plan.verified(), relation);
+        assert_eq!(lessons.len(), 1, "the lists that a note refers to");
+        let lessons = lessons.into_iter().next().unwrap();
         for site in sites.values() {
             assert_eq!(site.relation, relation);
             store
@@ -261,6 +280,8 @@ impl Fixture {
             plan,
             sites,
             relation,
+            lessons,
+            removed: false,
             store,
             rows: 0,
         }
@@ -281,6 +302,9 @@ impl Fixture {
         set("by", Stored::Opaque(by.index_key().to_vec()));
         if draw.below(2) == 0 {
             set("topic", Stored::text(&ROOMS[draw.below(4)].into()));
+        }
+        if let lesson @ (LESSON | REMOVED) = LESSON + id % 3 {
+            set("lesson", Stored::Ref(row_id(lesson)));
         }
         row.occurrence = Some(u64::from(id).to_be_bytes().to_vec());
         if draw.below(4) == 0 {
@@ -351,15 +375,38 @@ impl Fixture {
                 };
                 let classes = BTreeMap::from([(MINE, private("Ada")), (OTHER, private("Bo"))]);
                 let rows = snapshot.scan_relation(stored)?;
+                let lesson = self.fields["lesson"];
+                let mut lessons = rows.iter().filter_map(|row| row.fields.get(&lesson));
+                let removed =
+                    self.removed && lessons.any(|lesson| *lesson == Stored::Ref(row_id(REMOVED)));
                 let rows = rows.into_iter().map(|row| ConfirmedRow {
                     relation: self.relation,
                     row: row.into(),
                 });
+                let definition = &plan.relations[&self.lessons];
+                let name = definition.fields.keys().next().unwrap().0;
+                let lessons = [LESSON, REMOVED].into_iter();
+                let lessons = lessons.filter(|&id| !(self.removed && id == REMOVED));
+                let lessons = lessons.map(|id| {
+                    let mut row = empty(row_id(id), [0; 32], 0, &[]);
+                    row.fields.insert(name, Stored::text(&"lesson".into()));
+                    ConfirmedRow {
+                        relation: self.lessons,
+                        row: row.into(),
+                    }
+                });
+                let rows = lessons.chain(rows);
                 let policy = BrowserPolicy::default();
-                let mut world =
-                    client::materialize(&policy, plan, rows, &mut labels, &classes).unwrap();
                 let user = [Atom::User("Ada".into())];
                 let ada = make_principal(0, &user);
+                let missing = client::MissingTarget::Gone {
+                    loaded: &|_| true,
+                    reader: &Clearance::new(&ada, &[], Default::default()),
+                };
+                let labeled = &mut labels;
+                let world =
+                    client::materialize_with(&policy, plan, rows, labeled, &classes, missing);
+                let mut world = world.unwrap();
                 let session = commonfabric_core_exec::cfc::Session::authenticated(
                     "Ada".into(),
                     public.clone(),
@@ -422,9 +469,11 @@ impl Fixture {
                         evaluator.postings = source;
                         let mut counters = EvalCounters::default();
                         let output = evaluator.query(id, &[], &mut labels, 1 << 40, &mut counters);
-                        if source.is_some_and(|source| !source.sites[&id].scan_only)
-                            && counters.rows_scanned > 0
-                        {
+                        let indexed = source.is_some_and(|source| !source.sites[&id].scan_only);
+                        if indexed && name == "taught" {
+                            // The index still has the notes of the removed lesson.
+                            assert_eq!(counters.rows_scanned > 0, removed);
+                        } else if indexed && counters.rows_scanned > 0 {
                             assert!(output.is_err() && FAILING.contains(&name), "{name}");
                             compared.scanned += 1;
                         }
@@ -554,6 +603,7 @@ fn t_search_15_a_filtered_search_matches_the_scan_after_every_change() {
         let hidden = step % 4 == 0;
         let row = (draw.below(5) != 0).then(|| fixture.note(&mut draw, id, hidden));
         fixture.put(&[(id, row)]);
+        fixture.removed = step % 6 > 3;
         let compared = fixture.compare(Asked {
             text: &draw.text(2),
             room: ROOMS[draw.below(4)],

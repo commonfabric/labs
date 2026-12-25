@@ -4,7 +4,7 @@
 //! for each connected person. An event of a program has no such copy, so the
 //! root is read for the event, at the same cut as the handler's instance.
 
-use commonfabric_core_exec::{Refusal, World, eval::member::SourcePlan, wish::Root};
+use commonfabric_core_exec::{Refusal, World, cfc::Session, eval::member::SourcePlan, wish::Root};
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::{
@@ -37,7 +37,7 @@ impl Root for EventRoot {
     }
 
     /// The event already fixed the time and the dictionary.
-    fn materialize(&self, _: u64, _: &mut LabelDictionary) -> Result<World, Refusal> {
+    fn materialize(&self, _: &Session, _: &mut LabelDictionary) -> Result<World, Refusal> {
         Ok(self.world.clone())
     }
 }

@@ -6,7 +6,7 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::PrincipalClaim;
 use commonfabric_core_oplib::{profile::BootstrapLibraryOp, vector};
 
-use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
+use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::plan_exec::{Change, CollectionEdit, Destination, Read, Reference, library, numeric};
 
 impl Machine<'_, '_, '_> {
@@ -341,7 +341,7 @@ impl Machine<'_, '_, '_> {
                 relation,
                 row,
                 field,
-                ..
+                reason,
             } => {
                 let link = self.arg(frame, *row)?;
                 let key = Self::row_key(&link)?;
@@ -349,8 +349,13 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 }
                 // The reference interpreter has only local, loaded relations.
-                self.read_field(key, *field, &link)?;
-                Value::Bool(false)
+                match self.read_field(key, *field, &link) {
+                    Ok(_) => Value::Bool(false),
+                    Err(Failure::Run(RunFault::MissingRow)) if self.removed(key) => {
+                        Value::Bool(reason.is_none_or(|wanted| wanted == UnavailableReason::Error))
+                    }
+                    Err(failure) => return Err(failure),
+                }
             }
             MyRole { .. } => Value::Reason(UnavailableReason::Refused),
             PrincipalOf { values, kind } => {

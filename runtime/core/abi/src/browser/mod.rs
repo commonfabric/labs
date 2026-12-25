@@ -715,6 +715,16 @@ fn read_policy(
     } else {
         vec![]
     };
+    let removed = if read.remaining().starts_with(&(u32::MAX - 4).to_le_bytes()) {
+        read.u32()?;
+        let rows = list(read, |r| Ok(id_from_bytes(&r.fixed()?)))?;
+        if !rows.is_sorted_by(|a, b| a < b) {
+            return Err(Error::Encoding);
+        }
+        rows
+    } else {
+        vec![]
+    };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
         record(read.remaining().len());
@@ -752,6 +762,7 @@ fn read_policy(
     Ok(BrowserPolicy {
         mounts,
         undrawn,
+        removed,
         space_members,
         viewer_role,
         inputs,
@@ -1029,7 +1040,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     blob_out(&mut output, &args.finish())?;
     blob_out(
         &mut output,
-        &tab_values(&event.session_values, &event.causes)?,
+        &values_that_fit(&event.session_values, &event.unread_values, &event.causes)?,
     )?;
     count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
@@ -1047,23 +1058,31 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Encodes the values that a new session gets. One that the message cannot hold
-/// stays in this tab alone.
+/// Encodes the values that a new session gets.
 fn resumed_values(values: SessionFields) -> Result<Vec<u8>> {
-    let encode = |values: &SessionFields| session_values(values, &Default::default());
-    let mut room = MAX_SESSION_VALUES;
-    let mut kept = SessionFields::new();
-    for (slot, value) in values {
+    values_that_fit(&Default::default(), &values, &Default::default())
+}
+
+/// Encodes the `needed` values and those of the `others` that the message can
+/// hold beside them. The rest stays in this tab alone.
+fn values_that_fit(needed: &TabValues, others: &SessionFields, causes: &Causes) -> Result<Vec<u8>> {
+    let bytes = tab_values(needed, causes)?;
+    if others.is_empty() {
+        return Ok(bytes);
+    }
+    let mut room = MAX_SESSION_VALUES.saturating_sub(bytes.len());
+    let mut kept = needed.clone();
+    for (slot, value) in others {
         let one = SessionFields::from([(slot.clone(), value.clone())]);
-        if let Ok(bytes) = encode(&one)
+        if let Ok(bytes) = session_values(&one, causes)
             && bytes.len() <= room
         {
             // Counts the length of the list once for each value.
             room -= bytes.len();
-            kept.insert(slot, value);
+            kept.fields.insert(slot.clone(), value.clone());
         }
     }
-    encode(&kept)
+    tab_values(&kept, causes)
 }
 
 /// Encodes the values of a tab that an event carries. The lists follow the
@@ -1823,6 +1842,7 @@ mod tests {
             target: None,
             causes: Default::default(),
             session_values: Default::default(),
+            unread_values: Default::default(),
             created_at: 123.5,
             owning_row: None,
             arguments: PlanTable::new(),
@@ -1945,6 +1965,7 @@ mod tests {
             target: None,
             causes: [(id, cause)].into(),
             session_values: Default::default(),
+            unread_values: Default::default(),
             created_at: 1.,
             owning_row: Some(provisional),
             arguments: [(0, nested)].into(),

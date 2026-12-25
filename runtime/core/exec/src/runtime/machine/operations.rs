@@ -887,10 +887,16 @@ impl Machine<'_, '_, '_> {
                 if unavailable.is_some() && self.handler.is_some() {
                     return Err(Failure::read_refused());
                 }
-                // A row can lack the field, and a view then goes on without it.
+                // A handler in the browser does not run without the row, since the
+                // server can have it. A row can also lack the field, and a view
+                // then goes on without it.
+                let known = self.handler.is_none() || !self.environment.world.partial;
                 let unavailable = match unavailable {
                     None => match self.read_field(key, *field, &link) {
                         Ok(_) => None,
+                        Err(failure) if known && failure.is_removed_row() => {
+                            Some(UnavailableReason::Error)
+                        }
                         Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
                         Err(failure) => return Err(failure),
                     },

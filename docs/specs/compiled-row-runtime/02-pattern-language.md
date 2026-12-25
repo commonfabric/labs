@@ -656,7 +656,10 @@ ends.
   can visit the removed row. The handler reads the field into a `const`
   before the removal, or collects the rows and removes them after the
   loop. Where the compiler cannot tell that two names hold one row, the
-  read of a removed row refuses the event.
+  read of a removed row refuses the event. So does a read through a stored
+  reference to a row that an earlier event removed, unless the field that
+  holds the reference is optional and therefore `undefined`
+  ([DATA-15](05-data-model.md#references)).
 
 ### Derived values
 

@@ -200,6 +200,7 @@ pub(super) async fn open_with_reader(
 ) -> (Socket, [u8; 32]) {
     let mut understands = vec!["base".into()];
     if matches!(kind, ClientKind::Engine(_)) {
+        understands.push("removed-rows".into());
         understands.push("list-reason".into());
     }
     open_with_features(url, signer, kind, reads_for, understands).await
@@ -350,7 +351,19 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let (socket, token) = open_engine(format!("ws://{addr}/ws"), signer).await;
+    let session = open_engine(format!("ws://{addr}/ws"), signer).await;
+    view_of(session, addr, n, hash, paint, view).await
+}
+
+/// Subscribes an open session to a view of the space that `n` names.
+pub(super) async fn view_of(
+    (socket, token): (Socket, [u8; 32]),
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
     let instance = lookup(
         addr,
         &format!("/spaces/{}", hex(&[n; 32])),
@@ -458,6 +471,7 @@ pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
+        unread_values: Default::default(),
         created_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

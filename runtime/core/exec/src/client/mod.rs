@@ -32,9 +32,13 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
+#[cfg(not(target_arch = "wasm32"))]
+pub use image::settle_tab_values;
 pub use image::{
-    ConfirmedRow, RowEdit, decode_field, encode_field, encode_result, materialize, session_key,
-    storage_columns, update_rows, valid_input,
+    ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, decode_field,
+    decode_rows, encode_field, encode_result, materialize, materialize_with,
+    optional_field_targets, optional_targets, session_key, settle_rows, storage_columns,
+    update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
 pub use tab_lists::{TabLists, TabValues};
@@ -53,6 +57,9 @@ pub struct BrowserPolicy {
     pub mounts: Option<Vec<views::Mount>>,
     /// Member slots that have no window in `mounts`.
     pub undrawn: Vec<views::Undrawn>,
+    /// Rows that optional references in the values of the page name and that
+    /// this reader does not find (DATA-15), in ascending order.
+    pub removed: Vec<Id>,
     /// The instance owning the subscription's session rows.
     pub instance: [u8; 32],
     /// Durable event targets for independently installed children.
@@ -214,6 +221,11 @@ pub struct Event {
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
     pub session_values: TabValues,
+
+    /// Other values of the tab that the server's run can read. The message goes
+    /// without those that it has no room for.
+    pub unread_values: SessionFields,
+
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
@@ -247,6 +259,20 @@ fn session_payload(
         field_payload(plan, ty, value, labels)?;
     }
     Ok(fields)
+}
+
+/// As `session_payload`, for an event. It carries the references that the tab
+/// holds, also those that read as absent in `world`.
+fn event_payload(
+    plan: &ExecutablePlan,
+    world: &World,
+    mut fields: SessionFields,
+    labels: &mut LabelDictionary,
+) -> Result<SessionFields, Refusal> {
+    for ((row, field), value) in fields.iter_mut() {
+        world.restore_reference(row, *field, value);
+    }
+    session_payload(plan, fields, labels)
 }
 
 /// The values of a tab's own fields.
@@ -644,6 +670,7 @@ impl BrowserCore {
             snapshot.views.keys().map(|key| key.0),
         );
         let policy = self.delivery_policy(id)?;
+        self.forget_removed(&request, &policy)?;
         let inputs = views::session_fields(verified.executable(), &policy, views.into_iter());
         let input = |edit: &Staged| match &edit.change {
             RowChange::Set(key, field, _) => {
@@ -727,6 +754,44 @@ impl BrowserCore {
             self.session_local.retain(|state| !state.edits.is_empty());
         }
         session_payload(verified.executable(), values, &mut self.labels).map(Some)
+    }
+
+    /// Clears the references of this tab that lead to a missing row. A new
+    /// session does not know that the tab has them, so nothing would tell the tab
+    /// again that the row is missing.
+    fn forget_removed(
+        &mut self,
+        request: &BrowserSubscription,
+        policy: &BrowserPolicy,
+    ) -> Result<(), Refusal> {
+        if policy.removed.is_empty() || self.session_local.is_empty() {
+            return Ok(());
+        }
+        let held = self.world(request, policy)?.held;
+        let forget = |key: &crate::RowKey, field: FieldId, value: &mut Datum| {
+            if let Some((shown, reference)) = held.get(&(key.clone(), field))
+                && value == reference
+            {
+                *value = shown.clone();
+            }
+        };
+        for overlay in &mut self.session_local {
+            if !overlay.belongs(request) {
+                continue;
+            }
+            for edit in &mut overlay.edits {
+                match &mut edit.change {
+                    RowChange::Set(key, field, value) => forget(key, *field, value),
+                    RowChange::Create(key, row) => {
+                        for (field, value) in row.fields.iter_mut() {
+                            forget(key, *field, value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Marks the start of a new socket session before its first delivery.
@@ -1115,6 +1180,11 @@ impl BrowserCore {
         // Stage the only remaining fallible writes before consuming pending
         // events. Until then a failed frame leaves every replay unchanged.
         self.stage_rows(&mut replacement)?;
+        let made = self
+            .pending
+            .iter()
+            .flat_map(|event| event.allocations.keys());
+        let made: Vec<Id> = made.copied().collect();
         let mut pending = Vec::new();
         for mut entry in std::mem::take(&mut self.pending) {
             if undisclosed.contains(&entry.id) {
@@ -1158,33 +1228,7 @@ impl BrowserCore {
                         overlay.doubt(&entry);
                     }
                 }
-                for (&old, &new) in &rekeys {
-                    for edit in &mut entry.edits {
-                        match &mut edit.change {
-                            RowChange::Set(key, _, value) => {
-                                if key.id == old {
-                                    key.id = new;
-                                }
-                                rewrite_reference(value, old, new);
-                            }
-                            RowChange::Create(_, row) => {
-                                for value in row.fields.values_mut() {
-                                    rewrite_reference(value, old, new);
-                                }
-                            }
-                            RowChange::MoveAfter(key, anchor) => {
-                                if key.id == old {
-                                    key.id = new;
-                                }
-                                if anchor.id == old {
-                                    anchor.id = new;
-                                }
-                            }
-                            RowChange::Remove(key) if key.id == old => key.id = new,
-                            _ => {}
-                        }
-                    }
-                }
+                rekey_edits(&mut entry.edits, &rekeys);
                 let verified = plans[&entry.plan].verified();
                 let snapshot = &self.snapshots[&entry.subscription];
                 let mut edits = entry.edits;
@@ -1277,6 +1321,7 @@ impl BrowserCore {
             snapshot.user_position = user_position;
             advance(&mut self.watermarks, snapshot);
         }
+        self.follow_rows(&made, &rekeys, &pending);
         self.pending = pending;
         self.plans = plans;
         for overlay in finalized {
@@ -1302,6 +1347,30 @@ impl BrowserCore {
         self.last_sequence = frame.sequence;
         self.rebase();
         Ok(())
+    }
+
+    /// A value that stays in this tab can name a row that one of the settled
+    /// events `made`. The value gets the server's identifier of the row. It goes
+    /// if the server made no such row, as nothing could find that row again.
+    fn follow_rows(&mut self, made: &[Id], rekeys: &PlanMap<Id, Id>, pending: &[Pending]) {
+        if self.session_local.is_empty() {
+            return;
+        }
+        let mut unmade = made.to_vec();
+        unmade.retain(|id| {
+            let mut waiting = pending.iter();
+            !rekeys.contains_key(id) && !waiting.any(|event| event.allocations.contains_key(id))
+        });
+        for overlay in &mut self.session_local {
+            rekey_edits(&mut overlay.edits, rekeys);
+            overlay.edits.retain(|edit| {
+                let RowChange::Set(_, _, value) = &edit.change else {
+                    return true;
+                };
+                !unmade.iter().any(|&id| names_row(value, id))
+            });
+        }
+        self.session_local.retain(|state| !state.edits.is_empty());
     }
 
     /// Rolls back the staged prefix if a later image rejects its edits.
@@ -1673,6 +1742,7 @@ impl BrowserCore {
         }
         let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
+        let mut takes_unread = false;
         let mut handler = None;
         let mut confirmed_mixed = None;
         if let Some(id) = remote {
@@ -1732,6 +1802,9 @@ impl BrowserCore {
                         observed.allocations = observed.extend_reads(run.observations);
                         prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
+                        // This browser can lack rows that the server's run finds,
+                        // so that one can take another path.
+                        takes_unread = !decides || run.result.is_err();
                     }
                     // The handler refused the gesture, so nothing is sent.
                     Ok(run) if decides => {
@@ -1780,6 +1853,16 @@ impl BrowserCore {
                 &mut self.labels,
             );
         }
+        let unread = match takes_unread {
+            true => prediction::unread(
+                &evaluator,
+                &session_fields,
+                (&observed, &lists),
+                &candidates,
+                &mut self.labels,
+            ),
+            false => SessionFields::new(),
+        };
         // A paint shows a pending event only through the holes that its binding
         // predicts and through its presence fields.
         let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
@@ -1855,6 +1938,7 @@ impl BrowserCore {
                     fields: values,
                     ..Default::default()
                 },
+                unread_values: Default::default(),
             });
             self.session_local.push(SessionOverlay {
                 ordinal,
@@ -1897,13 +1981,29 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
-            let payload = session_payload(
+            let payload = event_payload(
                 verified.executable(),
+                &world,
                 session_values.clone(),
                 &mut self.labels,
             )?;
-            let stated =
-                tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
+            let stated = tab_lists::payload(
+                verified.executable(),
+                &world,
+                lists.clone(),
+                &mut self.labels,
+            )?;
+            let mut unread_values = SessionFields::new();
+            for (slot, value) in &unread {
+                let one = [(slot.clone(), value.clone())].into();
+                if let Ok(payload) =
+                    event_payload(verified.executable(), &world, one, &mut self.labels)
+                {
+                    unread_values.extend(payload);
+                }
+            }
+            // A replay finds the values that the server's run can read.
+            session_values.extend(unread);
             if !preview {
                 self.pending.push(Pending {
                     id: event_id.clone(),
@@ -1968,6 +2068,7 @@ impl BrowserCore {
                     fields: payload,
                     lists: stated,
                 },
+                unread_values,
             })
         };
         // Session-local edits have their own overlay, which every paint shows.
@@ -2291,6 +2392,19 @@ impl BrowserCore {
             request.plan,
             snapshot.policy.partition,
         );
+        if !policy.removed.is_empty() {
+            let browser = self.session.as_ref().ok_or(Refusal::Missing)?;
+            let (session, _) = policy.session(browser, 0, &self.labels)?;
+            let reader = session.clearance();
+            image::settle_removed(
+                &mut world,
+                policy,
+                plan.executable(),
+                Some(&snapshot.decoded.referring),
+                reader,
+                &mut self.labels,
+            )?;
+        }
         for ((sub, field), rows) in &self.presence {
             if *sub == request.id {
                 world.presence.insert(field.clone(), rows.clone());
@@ -3137,6 +3251,37 @@ fn prediction_identity(session: &[u8]) -> SpaceIdentity {
 
 fn same_target(request: &BrowserSubscription, event: &Pending) -> bool {
     request.space == event.space && request.instance == event.instance && request.plan == event.plan
+}
+
+/// Gives the rows that the edits name the identifiers of the server.
+fn rekey_edits(edits: &mut [Staged], rekeys: &PlanMap<Id, Id>) {
+    for (&old, &new) in rekeys {
+        for edit in &mut *edits {
+            match &mut edit.change {
+                RowChange::Set(key, _, value) => {
+                    if key.id == old {
+                        key.id = new;
+                    }
+                    rewrite_reference(value, old, new);
+                }
+                RowChange::Create(_, row) => {
+                    for value in row.fields.values_mut() {
+                        rewrite_reference(value, old, new);
+                    }
+                }
+                RowChange::MoveAfter(key, anchor) => {
+                    if key.id == old {
+                        key.id = new;
+                    }
+                    if anchor.id == old {
+                        anchor.id = new;
+                    }
+                }
+                RowChange::Remove(key) if key.id == old => key.id = new,
+                _ => {}
+            }
+        }
+    }
 }
 
 fn rewrite_reference(
