@@ -368,10 +368,15 @@ impl BatchReport {
     /// state. The sequencer records a commit above the page bound as refused
     /// (STORE-83), and that is an error here.
     pub fn require_accepted(self) -> Result<Self> {
-        if self.accepted == 0 {
-            return Err(Error::WalBudgetExceeded);
+        if self.accepted > 0 {
+            return Ok(self);
         }
-        Ok(self)
+        Err(match self.outcomes.last() {
+            Some((_, EventOutcome::Refused(RefusalReason::Denied(_)))) => {
+                Error::Format("The store refused a required write")
+            }
+            _ => Error::WalBudgetExceeded,
+        })
     }
 }
 
@@ -1315,7 +1320,14 @@ fn decide(
             return Ok(Some(RefusalReason::class(ReasonClass::Guard)));
         }
     }
-    if view.base.snapshot().holds_foreign_file(
+    let base = view.base.snapshot();
+    for (key, row) in &overlay.upserts {
+        if let Some(cause) = base.misfit(*key, row) {
+            eprintln!("Refused an event: {cause} (relation {})", key.relation.0);
+            return Ok(Some(RefusalReason::class(ReasonClass::Unavailable)));
+        }
+    }
+    if base.holds_foreign_file(
         overlay
             .upserts
             .iter()

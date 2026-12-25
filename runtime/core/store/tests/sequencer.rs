@@ -703,6 +703,61 @@ fn version_guards_require_an_unchanged_pre_batch_observation() {
     assert!(!current[&RELATION].contains_key(&id(4)));
 }
 
+/// An instance can keep an earlier version of its pattern than the one whose
+/// tables the space has.
+#[test]
+fn a_row_that_does_not_fit_its_table_refuses_only_its_own_event() {
+    let change = |edit: fn(&mut Row)| {
+        let mut row = row(1, 0, 1);
+        edit(&mut row);
+        put(row)
+    };
+    let mut elsewhere = put(row(1, 0, 1));
+    elsewhere.upserts[0].0.relation = RelationId(9);
+    let overlays = [
+        change(|row| {
+            row.fields.insert(9, Value::Int(1));
+        }),
+        change(|row| {
+            row.field_labels.insert(9, 0);
+        }),
+        change(|row| {
+            row.fields.insert(1, Value::Bytes(vec![1]));
+        }),
+        change(|row| {
+            row.visibility.remove(&ORDERED);
+        }),
+        change(|row| {
+            row.visibility.insert(Index::Declared(9), 0);
+        }),
+        elsewhere,
+        put(row(2, 0, 2)),
+    ];
+    let count = overlays.len() as u64;
+    let mut overlays = overlays.into_iter();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("fit"));
+    let report = Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            (1..=count).map(event).collect(),
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unavailable));
+    for (n, outcome) in report.outcomes {
+        let expected = if n < count {
+            refused.clone()
+        } else {
+            EventOutcome::Accepted(vec![1])
+        };
+        assert_eq!(outcome, expected, "event {n}");
+    }
+    let current = rows(&store);
+    assert_eq!(current[&RELATION].keys().collect::<Vec<_>>(), [&id(2)]);
+}
+
 #[test]
 fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()> {
     const SPACE: [u8; 32] = [7; 32];

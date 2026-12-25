@@ -399,7 +399,10 @@ that space's queue.
   a plan of its own, and none is upgraded or held back alone, so a space
   holds one layout of the pattern's relations and one set of its handlers.
   This is not built for an instance that another instance creates. It keeps
-  the plan that it was created with when its lineage is saved.
+  the plan that it was created with when its lineage is saved. If the saved
+  version changes a table so that a row of that plan does not fit it, an
+  event that writes such a row is refused with the class `unavailable`. The
+  space goes on.
 - **LIFE-16.** An upgrade of a space that holds real data is first run on a
   branch or on a writable copy, following
   [the rehearsal procedure](../../development/space-clone-rehearsal.md).
@@ -983,7 +986,11 @@ an outcome, a retry key, and a place in the batch log
   binds an instance to it before the root's page opens. Reads, the page, and
   the next revision's page all have that instance. If each person has the
   input, everyone without a row of their own has the instance too, also a
-  person who comes later and one whose page was open.
+  person who comes later and one whose page was open. A card that a page
+  created keeps its version when a save changes the card's table. If the save
+  added an index, the card's event commits. If it retired a field that the
+  event writes, the event is refused with the class `unavailable`, also when
+  it is sent again, and the space answers the next event without a pause.
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).

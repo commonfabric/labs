@@ -3,7 +3,7 @@
 
 use super::{
     cross_space_verbs::{described, holds},
-    refused_plans::{App, Desk, PAGE},
+    refused_plans::{Desk, PAGE},
     *,
 };
 
@@ -50,7 +50,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 /// Returns the instances that a page created, in the order of their creation.
 /// `installed` are all others.
-fn cards(desk: &Desk, installed: &[&App]) -> Vec<Space> {
+pub(super) fn cards(desk: &Desk, installed: &[Space]) -> Vec<Space> {
     let database = desk.database();
     let mut query = database
         .prepare("SELECT id FROM instances ORDER BY created_batch")
@@ -59,7 +59,7 @@ fn cards(desk: &Desk, installed: &[&App]) -> Vec<Space> {
         .query_map([], |row| row.get::<_, [u8; 32]>(0))
         .unwrap();
     ids.map(|id| (desk.space.0, id.unwrap()))
-        .filter(|card| installed.iter().all(|app| app.address != *card))
+        .filter(|card| !installed.contains(card))
         .collect()
 }
 
@@ -78,13 +78,19 @@ async fn gets(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, t
 }
 
 /// Reads an exported number of an instance.
-async fn shows(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, number: u32) {
+pub(super) async fn shows(
+    desk: &mut Desk,
+    target: Space,
+    name: &str,
+    branch: Option<u64>,
+    number: u32,
+) {
     let view = exported(desk, target, name).await.unwrap();
     let read = rows(&mut desk.owner, target, view, branch).await;
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
 }
 
-async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
+pub(super) async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
     let n = desk.next();
     invoke_unit(&mut desk.owner, target, verb, n).await;
     n
@@ -110,7 +116,7 @@ async fn an_undo_and_a_branch_work_on_the_cards_that_a_page_creates() {
     let (mut desk, root) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
     let app = desk.install(&MAKER.replace("NAME", "maker")).await;
     desk.add(&app).await;
-    let card = cards(&desk, &[&root, &app])[0];
+    let card = cards(&desk, &[root.address, app.address])[0];
     // Each round leaves one merged change.
     for merged in [0, 1] {
         if merged == 1 {
@@ -149,22 +155,9 @@ async fn an_update_of_a_card_keeps_undo_for_every_pattern_of_the_space() {
         "type Notes = {",
         "type Notes = {pinned:Default<boolean,false>; ",
     );
-    let save = SourceMessage::SavePattern {
-        request_id: 4,
-        space: desk.space.0.to_vec(),
-        expected_plan_hash: None,
-        lock_mode: LockMode::Update,
-        bundle: SourceBundle {
-            entry: "main.tsx".into(),
-            modules: [("main.tsx".into(), updated)].into(),
-            lock: Some(app.lock.to_json().unwrap().into_bytes()),
-        },
-    };
-    let condition = options(desk.next(), Condition::ExpectedRevision(1));
-    let saved = save_message(&mut desk.owner, save, condition).await;
-    assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
+    desk.update(&app.lock, updated).await;
     desk.add(&app).await;
-    let cards = cards(&desk, &[&root, &app]);
+    let cards = cards(&desk, &[root.address, app.address]);
     assert_eq!(cards.len(), 2);
 
     let elsewhere = press(&mut desk, root.address, "add").await;

@@ -4117,15 +4117,15 @@ impl Execution<'_> {
                 std::collections::btree_map::Entry::Vacant(e) => e.insert(
                     self.reader
                         .borrow_mut()
-                        .read(|s| s.indexes(relation))
+                        .read(|s| s.index_keys(relation))
                         .map_err(|_| ReasonClass::Invalid)?,
                 ),
             };
             let mut staged = staged_labels.borrow_mut();
             let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
-            for &index in keys.iter() {
+            for (&index, fields) in keys.iter() {
                 let shape = stored
-                    .index_label(def, index, |id| {
+                    .key_label(fields, |id| {
                         classes
                             .class_shape(id)
                             .or_else(|| staged.get(id.checked_sub(first)? as usize))

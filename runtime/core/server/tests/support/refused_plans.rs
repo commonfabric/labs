@@ -123,6 +123,24 @@ impl Desk {
         App::new(&mut self.owner, address, lock).await
     }
 
+    /// Saves the second version of a pattern.
+    pub(super) async fn update(&mut self, lock: &PlanLock, source: String) {
+        let save = SourceMessage::SavePattern {
+            request_id: 4,
+            space: self.space.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Update,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), source)].into(),
+                lock: Some(lock.to_json().unwrap().into_bytes()),
+            },
+        };
+        let condition = options(self.next(), Condition::ExpectedRevision(1));
+        let saved = save_message(&mut self.owner, save, condition).await;
+        assert!(matches!(saved.0, SaveResult::Accepted { .. }), "{saved:?}");
+    }
+
     fn file(&self) -> std::path::PathBuf {
         sharded_path(&self.dir.path().join("directory/data"), self.space.0).join("space.sqlite")
     }

@@ -195,6 +195,24 @@ impl Field {
 }
 
 impl Schema {
+    /// The indexes of the table, each with the fields by which it orders rows.
+    /// An earlier version of the pattern can order an index with the same ID by
+    /// other fields.
+    pub(crate) fn index_keys(&self) -> BTreeMap<Index, Vec<u32>> {
+        let fields = |access: &Access| {
+            let keys = access.keys.iter();
+            keys.filter_map(|(column, _)| match *column {
+                Column::Field(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+        };
+        let indexes = self.indexes.iter();
+        indexes
+            .map(|(name, access)| (index_id(name), fields(access)))
+            .collect()
+    }
+
     pub(crate) fn can_hold_files(&self) -> bool {
         self.fields
             .values()

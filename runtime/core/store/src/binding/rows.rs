@@ -95,29 +95,30 @@ impl Row {
                 _ => return None,
             },
         };
-        self.key_label(keys, resolve)
+        self.key_label(&keys, resolve)
     }
 
-    /// Joins the labels of the columns `keys`, by which an index orders this row.
-    pub(crate) fn key_label<'a>(
+    /// Joins the labels of the fields by which an index orders this row.
+    /// [`Snapshot::index_keys`] gives them for the present table.
+    pub fn key_label<'a>(
         &self,
-        keys: impl IntoIterator<Item = u32>,
+        keys: &[u32],
         resolve: impl Fn(u32) -> Option<&'a commonfabric_core_kernel::FactoredLabel>,
     ) -> Option<commonfabric_core_kernel::FactoredLabel> {
         let mut label = resolve(self.labels.existence)?.clone();
         for id in keys {
             let field = self
                 .field_labels
-                .get(&id)
+                .get(id)
                 .copied()
                 .unwrap_or(self.labels.derived);
             label = label.join(resolve(field)?);
-            if matches!(self.fields.get(&id), Some(Value::Ref(_)))
-                || self.reference_labels.contains_key(&id)
+            if matches!(self.fields.get(id), Some(Value::Ref(_)))
+                || self.reference_labels.contains_key(id)
             {
                 let link = self
                     .reference_labels
-                    .get(&id)
+                    .get(id)
                     .map_or(self.labels.link, |r| r.link);
                 label = label.join(resolve(link)?);
             }
@@ -1327,15 +1328,11 @@ pub(super) fn upsert(
     write_values(db, catalog, relation, table, schema, row, None)
 }
 
-fn write_values(
-    db: &Database,
-    catalog: &Catalog,
-    relation: &str,
-    table: &str,
+/// The values of a row as the table stores them, or why it cannot hold the row.
+pub(super) fn table_values<'a>(
     schema: &Schema,
-    row: &Row,
-    insert: Option<&mut String>,
-) -> Result<()> {
+    row: &'a Row,
+) -> std::result::Result<Cow<'a, BTreeMap<u32, Value>>, &'static str> {
     if row
         .fields
         .keys()
@@ -1346,19 +1343,31 @@ fn write_values(
                 || !row.fields.contains_key(id)
         })
     {
-        return Err(Error::Format(
-            "Row contains a value or label outside its relation schema",
-        ));
+        return Err("Row contains a value or label outside its relation schema");
     }
-    if row.visibility.len() != schema.indexes.len() {
-        return Err(Error::Format(
-            "A row must carry exactly one visibility class per index",
-        ));
+    if row.visibility.len() != schema.indexes.len()
+        || schema
+            .indexes
+            .keys()
+            .any(|name| !row.visibility.contains_key(&index_id(name)))
+    {
+        return Err("A row must carry exactly one visibility class per index");
     }
     let mut fields = Cow::Borrowed(&row.fields);
-    schema
-        .normalize_values(&mut fields)
-        .map_err(Error::Format)?;
+    schema.normalize_values(&mut fields)?;
+    Ok(fields)
+}
+
+fn write_values(
+    db: &Database,
+    catalog: &Catalog,
+    relation: &str,
+    table: &str,
+    schema: &Schema,
+    row: &Row,
+    insert: Option<&mut String>,
+) -> Result<()> {
+    let fields = table_values(schema, row).map_err(Error::Format)?;
     let packed = fields
         .iter()
         .filter(|(id, _)| !schema.fields[id].column)
@@ -1468,17 +1477,14 @@ fn write_values(
         }
     }
     for name in schema.indexes.keys() {
-        let label = row
-            .visibility
-            .get(&index_id(name))
-            .ok_or(Error::Format("A row is missing an index visibility class"))?;
+        let label = row.visibility[&index_id(name)];
         if prior
             .as_ref()
-            .is_some_and(|prior| prior.row.visibility[&index_id(name)] == *label)
+            .is_some_and(|prior| prior.row.visibility[&index_id(name)] == label)
         {
             unchanged.insert(format!("v_{name}"));
         }
-        values.push(integer(*label));
+        values.push(integer(label));
     }
     let mut old = prior
         .as_ref()

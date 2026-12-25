@@ -573,10 +573,12 @@ impl Policy {
                 }
             }
         }
+        let mut table = BTreeMap::new();
         if let Action::Restore(_, later) = action {
             // The version that wrote the row can have had other indexes. The
             // loop below computes the class of each entry from the table's.
-            row.visibility = later.indexes().map(|index| (index, 0)).collect();
+            table = later.index_keys();
+            row.visibility = table.keys().map(|&index| (index, 0)).collect();
         }
         let first = self.labels.next_class(0)?;
         let public = FactoredLabel::default();
@@ -590,8 +592,8 @@ impl Policy {
                         .or_else(|| self.staged.get(id.checked_sub(first)? as usize))
                 }
             };
-            let shape = if let Action::Restore(_, later) = action {
-                row.key_label(later.index_keys(index), resolve)
+            let shape = if let Some(keys) = table.get(&index) {
+                row.key_label(keys, resolve)
             } else {
                 let declaring = self.declarations.having(store, plan, relation, |def| {
                     !matches!(index, Index::Declared(id) if !def.indexes.contains_key(&SearchIndexId(id)))

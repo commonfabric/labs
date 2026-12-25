@@ -1252,15 +1252,20 @@ pub(in crate::directory) fn rebind(
         client::session_key(instance, relation, 0).id,
         exec_core::install::space_state(&live.application.identity, owner, key.lineage, relation),
     ] {
-        if let Some(mut row) = live.core.store().read(|s| s.get(key, id.as_bytes()))? {
+        let stored = live.core.store();
+        let stored = stored.read(|s| Ok((s.get(key, id.as_bytes())?, s.index_keys(key)?)))?;
+        if let (Some(mut row), indexes) = stored {
             if row.owner != instance || row.partition != 0 {
                 return Err(invalid());
             }
             row.fields.insert(field, value.clone());
             row.field_labels.insert(field, label);
             let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
-            exec_core::index_classes(&mut row, &plan.relations[&relation], &labels)
-                .map_err(|_| invalid())?;
+            for (index, fields) in indexes {
+                let shape = row.key_label(&fields, |id| labels.class_shape(id));
+                let class = labels.find_class(&shape.ok_or_else(invalid)?);
+                row.visibility.insert(index, class.ok_or_else(invalid)?);
+            }
             result.push((key, row));
         }
     }

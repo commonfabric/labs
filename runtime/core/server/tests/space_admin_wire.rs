@@ -6318,6 +6318,8 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     );
 }
 
+#[path = "support/changed_tables.rs"]
+mod changed_tables;
 #[path = "support/cross_space_verbs.rs"]
 mod cross_space_verbs;
 

@@ -2527,15 +2527,20 @@ impl Snapshot<'_> {
         self.db.record_build();
     }
 
-    /// The physical indexes whose classes an event must supply.
-    pub fn indexes(&self, key: RelationKey) -> Result<Vec<Index>> {
-        Ok(self
-            .catalog
-            .schema(key)?
-            .indexes
-            .keys()
-            .map(|name| index_id(name))
-            .collect())
+    /// The physical indexes whose classes an event must supply, each with the
+    /// fields that [`Row::key_label`] joins for it.
+    pub fn index_keys(&self, key: RelationKey) -> Result<BTreeMap<Index, Vec<u32>>> {
+        Ok(self.catalog.schema(key)?.index_keys())
+    }
+
+    /// Why the space has no table that can hold the row, if so. An instance
+    /// that keeps an earlier version of its pattern can write a row for a table
+    /// that a save has changed.
+    pub(crate) fn misfit(&self, key: RelationKey, row: &Row) -> Option<&'static str> {
+        match self.catalog.schemas.get(&key) {
+            Some(schema) => rows::table_values(schema, row).err(),
+            None => Some("The space has no table for a row"),
+        }
     }
 
     pub(crate) fn db(&self) -> &Database {
