@@ -13486,7 +13486,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         use commonfabric_core_abi::Core;
         use commonfabric_core_exec::{
             Datum, Value,
-            client::{Event, Target, session_key, views::REFRESH},
+            client::{Event, TabValues, Target, session_key, views::REFRESH},
         };
         use commonfabric_core_ir::plan::{FieldId, HandlerId, PlanHash, RelationId};
         const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -13567,10 +13567,13 @@ export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
                 },
                 target: look.then_some(Target::Refresh),
                 causes: Default::default(),
-                session_values: look
-                    .then(|| ((session.clone(), open), value))
-                    .into_iter()
-                    .collect(),
+                session_values: TabValues {
+                    fields: look
+                        .then(|| ((session.clone(), open), value))
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
                 created_at: crate::lifecycle::now() as f64,
                 owning_row: None,
                 arguments: Default::default(),
