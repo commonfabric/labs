@@ -1871,13 +1871,16 @@ event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice
 is for information. It remains when the control shows a pending action.
 
-After 150 ms without a visible result or an answer, the browser fades the
-pressed control and marks it `aria-busy`. A checkbox, a select, a submitting
-field and a row with `onClick` get this sign too. Typing does not. The control
-can still be used, and the sign ends when every press of the control is
-answered. While the connection is lost, the sign stays. A control that sets
-`aria-busy` in the view keeps its own value and gets no sign. Neither does a
-control with a pending text, as the rest of this section describes.
+After 150 ms without a visible result or an answer, the pressed control pulses
+slowly between 90 and 70 percent of its opacity, and the browser marks it
+`aria-busy`. With the reduced motion preference it fades to 70 percent and stays
+there. A checkbox, a select, a chip, a file picker, a submitting field and a row
+with `onClick` get this sign too. Typing does not, and neither does a set of
+tabs, which shows the chosen tab itself. The control can still be used, and the
+sign ends when every press of the control is answered. While the connection is
+lost, the sign stays. A control that sets `aria-busy` in the view keeps its own
+value and gets no sign. Neither does a control with a pending text, as the rest
+of this section describes.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting

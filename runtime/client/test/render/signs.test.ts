@@ -18,7 +18,7 @@ import {
 function page(node: TemplateNode) {
   let presses = 0;
   const timers = new Set<() => void>();
-  const { root, renderer } = fixture({
+  const { document, root, renderer } = fixture({
     onEvent: (gesture: RenderEvent) =>
       renderer.pendingSigns.start(gesture, `${++presses}`, (callback) => {
         timers.add(callback);
@@ -32,6 +32,7 @@ function page(node: TemplateNode) {
   );
   expect(renderer.apply([mount(1, 1)])).toEqual([]);
   return {
+    document,
     renderer,
     signs: renderer.pendingSigns,
     timers,
@@ -59,23 +60,34 @@ describe("signs", () => {
     expect(button.getAttribute("aria-busy")).toBe(null);
   });
 
-  it("fades the control and restores it", () => {
-    const { control, signs, wait } = page(press("li"));
-    const row = control("li");
-    let faded = 0;
-    Object.assign(row, {
-      animate() {
-        faded++;
-        return { cancel: () => faded-- };
-      },
+  for (const reduced of [false, true]) {
+    it(`${reduced ? "fades" : "pulses"} below the control's own opacity`, () => {
+      const { control, document, signs, wait } = page(press("li"));
+      Object.assign(document, {
+        defaultView: {
+          matchMedia: () => ({ matches: reduced }),
+          getComputedStyle: () => ({ opacity: "0.5" }),
+        },
+      });
+      const row = control("li");
+      const running: [PropertyIndexedKeyframes, KeyframeAnimationOptions][] =
+        [];
+      Object.assign(row, {
+        animate(...animation: typeof running[number]) {
+          running.push(animation);
+          return { cancel: () => running.pop() };
+        },
+      });
+      row.dispatch(new Event("click"));
+      expect(running).toEqual([]);
+      wait();
+      const [[{ opacity }, { iterations }]] = running;
+      expect(opacity).toEqual(reduced ? 0.35 : [0.45, 0.35]);
+      expect(iterations).toBe(reduced ? undefined : Infinity);
+      signs.finish("1");
+      expect(running).toEqual([]);
     });
-    row.dispatch(new Event("click"));
-    expect(faded).toBe(0);
-    wait();
-    expect(faded).toBe(1);
-    signs.finish("1");
-    expect(faded).toBe(0);
-  });
+  }
 
   it("marks a changed checkbox and no changed text", () => {
     const { control, wait } = page(element("div", [
@@ -103,17 +115,62 @@ describe("signs", () => {
     expect(timers.size).toBe(0);
   });
 
-  it("marks the button that submits a form", () => {
-    const { control, wait } = page(
-      element("form", [element("button")], [], [["submit", binding()]]),
-    );
-    const event = Object.assign(new Event("submit"), {
-      submitter: control("button"),
-    });
-    control("form").dispatch(event);
+  it("marks a component that is clicked and not a set of tabs", () => {
+    const { control, wait } = page(element("div", [
+      press("cf-chip", "cf-remove"),
+      press("cf-tabs", "cf-change"),
+    ]));
+    control("cf-chip").dispatch(new Event("cf-remove"));
+    control("cf-tabs").dispatch(new Event("cf-change"));
     wait();
-    expect(control("button").getAttribute("aria-busy")).toBe("true");
-    expect(control("form").getAttribute("aria-busy")).toBe(null);
+    expect(control("cf-chip").getAttribute("aria-busy")).toBe("true");
+    expect(control("cf-tabs").getAttribute("aria-busy")).toBe(null);
+  });
+
+  describe("in a form", () => {
+    const form = (
+      ...attributes: (readonly [string, { kind: "Constant"; value: number }])[]
+    ) =>
+      page(element(
+        "form",
+        [element("input"), element("button", [], attributes)],
+        [],
+        [["submit", binding()]],
+      ));
+    const submitBy = ({ control }: ReturnType<typeof page>) =>
+      control("form").dispatch(
+        Object.assign(new Event("submit"), { submitter: control("button") }),
+      );
+
+    it("marks the button that submits", () => {
+      const f = form();
+      submitBy(f);
+      f.wait();
+      expect(f.control("button").getAttribute("aria-busy")).toBe("true");
+      expect(f.control("form").getAttribute("aria-busy")).toBe(null);
+    });
+
+    it("marks the field that submits", () => {
+      const f = form();
+      f.document.activeElement = f.control("input");
+      f.control("form").dispatch(new Event("submit"));
+      f.wait();
+      expect(f.control("input").getAttribute("aria-busy")).toBe("true");
+      expect(f.control("form").getAttribute("aria-busy")).toBe(null);
+    });
+
+    it("leaves a button whose template sets its own state", () => {
+      const f = form(["aria-busy", { kind: "Constant", value: 1 }]);
+      submitBy(f);
+      expect(f.timers.size).toBe(0);
+      expect(f.control("button").getAttribute("aria-busy")).toBe("false");
+    });
+
+    it("leaves a reviewed button to its own event", () => {
+      const f = form(["data-ui-action", { kind: "Constant", value: 1 }]);
+      submitBy(f);
+      expect(f.timers.size).toBe(0);
+    });
   });
 
   it("leaves a control whose template sets its own state", () => {
@@ -128,12 +185,18 @@ describe("signs", () => {
   });
 
   it("does not mark a control that left the page", () => {
-    const { control, renderer, timers, wait } = page(press("button"));
+    const { control, renderer, wait } = page(press("button"));
     const button = control("button");
     button.dispatch(new Event("click"));
     renderer.apply([{ kind: "Unmount", instance: 1 }]);
     wait();
     expect(button.getAttribute("aria-busy")).toBe(null);
+  });
+
+  it("stops waiting when the page closes", () => {
+    const { control, renderer, timers } = page(press("button"));
+    control("button").dispatch(new Event("click"));
+    expect(timers.size).toBe(1);
     renderer.dispose();
     expect(timers.size).toBe(0);
   });

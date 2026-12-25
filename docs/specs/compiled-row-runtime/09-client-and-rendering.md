@@ -669,14 +669,16 @@ the only source of confirmed state.
 ### The sign on a pressed control
 
 The host marks the control of a gesture whose event is still open 150 ms after
-the core returned it. The control fades and gets `aria-busy`. It gets no mark if
-the core's reply to the gesture changed the page, if the control supplies a
-pending display value, if its template sets `aria-busy`, or if it is a text
-control that already shows the reported text. The mark ends with the outcome of
-the event, a refusal by the core, or the end of the view. A busy reply and a lost
-connection keep it, because the event is still open. A control of a trusted
-surface gets it only after the confirmation. The mark says that an event is on
-its way and nothing about its result, so CLIENT-51 holds.
+the core returned it. The control pulses, or fades under the reduced motion
+preference, and gets `aria-busy`. A form's gesture marks the button or the field
+that submitted it. The control gets no mark if the core's reply to the gesture
+contained a change of the page, if the control supplies a pending display value,
+if its template sets `aria-busy`, or if the component already shows the change,
+as a text field and a set of tabs do. The mark ends with the outcome of the
+event, a refusal by the core, or the end of the view. A busy reply and a lost
+connection keep it, because the event is still open. A reviewed control gets it
+only from its own event, after the confirmation. The mark says that an event is
+on its way and nothing about its result, so CLIENT-51 holds.
 
 ### Pending display values
 

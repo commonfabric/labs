@@ -1,7 +1,7 @@
 /** Marks a pressed control while its event waits for the server's answer. */
 
 import type { RenderEvent } from "./change.ts";
-import type { DomElement, DomNode } from "./dom.ts";
+import type { DomElement, DomHost, DomNode } from "./dom.ts";
 
 /** An answer within this time leaves the control unmarked. */
 const signDelayMs = 150;
@@ -9,8 +9,11 @@ const signDelayMs = 150;
 /** Events that end a gesture. Typing and pointer movement show themselves. */
 const presses = new Set([
   "cf-change",
+  "cf-click",
+  "cf-files",
   "cf-pick-address",
   "cf-pick-principal",
+  "cf-remove",
   "cf-send",
   "cf-submit",
   "change",
@@ -18,18 +21,22 @@ const presses = new Set([
   "submit",
 ]);
 
-const textControls = new Set([
+/** Components that show a change themselves. Tabs also contain their panels. */
+const showChanges = new Set([
   "cf-code-editor",
   "cf-input",
   "cf-message-input",
+  "cf-tabs",
   "cf-textarea",
   "textarea",
 ]);
 
-/** Whether the control already shows the text that `event` reports. */
-function showsText(element: DomElement, { type }: Event) {
+/** Whether the control already shows the change that `event` reports. */
+function showsChange(element: DomElement, { type }: Pick<Event, "type">) {
   if (type !== "change" && type !== "cf-change") return false;
-  if (element.localName !== "input") return textControls.has(element.localName);
+  if (element.localName !== "input") {
+    return showChanges.has(element.localName);
+  }
   const kind = element.getAttribute("type");
   return kind !== "checkbox" && kind !== "radio";
 }
@@ -37,9 +44,10 @@ function showsText(element: DomElement, { type }: Event) {
 /**
  * Presses whose events have no outcome yet. The control stays usable, and
  * `aria-busy` makes no announcement. The animation leaves the control's own
- * styles in place, and it does not repeat.
+ * styles in place.
  */
 export class PendingSigns {
+  readonly #document: DomHost;
   readonly #root: DomNode;
 
   /** Controls whose template sets `aria-busy` itself. */
@@ -48,10 +56,11 @@ export class PendingSigns {
   readonly #open = new Map<string, { element: DomElement; cancel(): void }>();
   readonly #shown = new Map<
     DomElement,
-    { events: Set<string>; fade?: Pick<Animation, "cancel"> }
+    { events: Set<string>; pulse?: Pick<Animation, "cancel"> }
   >();
 
-  constructor(root: DomNode) {
+  constructor(document: DomHost, root: DomNode) {
+    this.#document = document;
     this.#root = root;
   }
 
@@ -61,13 +70,31 @@ export class PendingSigns {
   }
 
   /** Remembers which control `gesture` came from. */
-  capture(gesture: RenderEvent, element: DomElement, event: Event) {
-    if (!presses.has(event.type) || showsText(element, event)) return;
-    const submitter = Reflect.get(event, "submitter") as DomElement | null;
-    const control = submitter && element.contains(submitter)
-      ? submitter
+  capture(
+    gesture: RenderEvent,
+    element: DomElement,
+    event: Pick<Event, "type">,
+  ) {
+    if (!presses.has(event.type) || showsChange(element, event)) return;
+    const control = event.type === "submit"
+      ? this.#submitter(element, event)
       : element;
-    if (!this.#declared.has(control)) this.#origins.set(gesture, control);
+    if (control && !this.#declared.has(control)) {
+      this.#origins.set(gesture, control);
+    }
+  }
+
+  /**
+   * The button or the field that submitted `form`, or the form if the page does
+   * not know it. A reviewed button gets its sign only from its own event.
+   */
+  #submitter(form: DomElement, event: Pick<Event, "type">) {
+    const control = (Reflect.get(event, "submitter") ??
+      this.#document.activeElement) as DomElement | null;
+    if (!control || !form.contains(control)) return form;
+    return control.getAttribute("data-ui-action") === null
+      ? control
+      : undefined;
   }
 
   /** Marks the control of `gesture` if the event `id` is still open later. */
@@ -92,7 +119,7 @@ export class PendingSigns {
     if (!shown?.events.delete(id) || shown.events.size) return;
     this.#shown.delete(open.element);
     open.element.removeAttribute("aria-busy");
-    shown.fade?.cancel();
+    shown.pulse?.cancel();
   }
 
   /** Ends the wait of every event that `waits` no longer names. */
@@ -105,10 +132,24 @@ export class PendingSigns {
     const shown = this.#shown.get(element);
     if (shown) return void shown.events.add(id);
     element.setAttribute("aria-busy", "true");
-    const fade = element.animate?.({ opacity: 0.6 }, {
-      duration: 200,
-      fill: "forwards",
+    this.#shown.set(element, {
+      events: new Set([id]),
+      pulse: this.#pulse(element),
     });
-    this.#shown.set(element, { events: new Set([id]), fade });
+  }
+
+  #pulse(element: DomElement) {
+    const view = this.#document.defaultView;
+    const style = view?.getComputedStyle?.(element as unknown as Element);
+    const opacity = Number(style?.opacity ?? 1);
+    const low = opacity * 0.7;
+    return view?.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ? element.animate?.({ opacity: low }, { duration: 200, fill: "forwards" })
+      : element.animate?.({ opacity: [opacity * 0.9, low] }, {
+        direction: "alternate",
+        duration: 600,
+        easing: "ease-in-out",
+        iterations: Infinity,
+      });
   }
 }

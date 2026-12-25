@@ -782,6 +782,19 @@ describe("host", () => {
       expect(f.busy()).toBe(null);
     });
 
+    it("does not appear when the result comes with an earlier change", () => {
+      const f = fixture();
+      f.show();
+      f.transport.receive(frame(2n));
+      f.submit({
+        event: event("press"),
+        changes: [setHole(1, 0, "predicted")],
+      });
+      f.scheduler.advance(150);
+      expect(f.root.elements("button")[0]!.getAttribute("aria-busy"))
+        .toBe(null);
+    });
+
     it("stays while the event waits for the server or the connection", () => {
       const f = pressed();
       f.transport.receive(frame(2n, [{
@@ -4008,7 +4021,8 @@ it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed t
     key: new Uint8Array(1952).fill(41),
     signature: new Uint8Array(3309).fill(42),
   };
-  const confirmReview = spy(() => Promise.resolve(signed));
+  const confirmation = Promise.withResolvers<typeof signed>();
+  const confirmReview = spy(() => confirmation.promise);
   const f = fixture(undefined, { confirmReview });
   f.show();
   const button = f.root.elements("button")[0]!;
@@ -4038,7 +4052,12 @@ it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed t
     }),
   );
   f.submit({ event: event("approved"), changes: [] });
+  f.scheduler.advance(150);
+  expect(button.getAttribute("aria-busy")).toBe(null);
+  confirmation.resolve(signed);
   await new Promise<void>((resolve) => queueMicrotask(resolve));
+  f.scheduler.advance(150);
+  expect(button.getAttribute("aria-busy")).toBe("true");
   expect(f.errors).toEqual([]);
   expect(confirmReview.calls.map((call) => call.args)).toEqual([[
     expect.objectContaining({
@@ -4059,6 +4078,7 @@ it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed t
       reason: { class: "evidence" },
     }]),
   );
+  expect(button.getAttribute("aria-busy")).toBe(null);
   f.scheduler.paint();
   expect(f.transport.subscriptions()).toHaveLength(2);
   f.stage([setHole(1, 0, "new title")]);

@@ -394,7 +394,7 @@ export class Renderer {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
-    this.#pendingSigns = new PendingSigns(root);
+    this.#pendingSigns = new PendingSigns(document, root);
     this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
@@ -894,30 +894,29 @@ export class Renderer {
       drawing: false,
     }));
     for (
-      const [
-        bindingIndex,
-        { path, eventType, busy, handles, payload, review, guest },
-      ] of blueprint
-        .events
-        .entries()
+      const [bindingIndex, { path, eventType, handles, payload, review, guest }]
+        of blueprint
+          .events
+          .entries()
     ) {
       if (guest) continue;
       const element = atPath(fragment, path) as DomElement;
       if (urlValues.has(element)) continue;
-      if (busy) this.#pendingSigns.exclude(element);
       if (
         element.localName === "cf-file" && eventType === "cf-files" &&
         payload.includes("files")
       ) {
         cleanups.push(bindPicker(element, this.#options.files, (files) => {
           if (this.#disposed || !this.#root.contains(element)) return;
-          this.#options.onEvent?.({
+          const gesture: RenderEvent = {
             instance,
             bindingIndex,
             eventType,
             handles: {},
             payload: { files },
-          });
+          };
+          this.#pendingSigns.capture(gesture, element, { type: eventType });
+          this.#options.onEvent?.(gesture);
         }));
         continue;
       }
@@ -1006,6 +1005,9 @@ export class Renderer {
       };
       element.addEventListener(eventType, listener);
       cleanups.push(() => element.removeEventListener(eventType, listener));
+    }
+    for (const path of blueprint.busy) {
+      this.#pendingSigns.exclude(atPath(fragment, path) as DomElement);
     }
     for (const path of blueprint.forms) {
       const form = atPath(fragment, path) as DomElement;

@@ -922,8 +922,7 @@ export class RowClientHost {
           submitted?.(result);
           if (result.event) {
             edits.sent(event, result.event.clientEventId);
-            // Changes that waited for a paint are not this gesture's result.
-            if (!unpainted && result.changes.length) {
+            if (result.changes.length) {
               this.#renderer.pendingSigns.finish(result.event.clientEventId);
             }
           }

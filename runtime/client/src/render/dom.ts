@@ -104,8 +104,10 @@ export interface DomElement extends DomContainer {
 
 /** A browser `Document` or a deterministic DOM adapter. */
 export interface DomHost {
-  /** Supplies the media preferences of the window hosting this document. */
-  readonly defaultView?: Pick<Window, "matchMedia"> | null;
+  /** Supplies media preferences and computed styles of the hosting window. */
+  readonly defaultView?:
+    | (Pick<Window, "matchMedia"> & Partial<Pick<Window, "getComputedStyle">>)
+    | null;
 
   readonly activeElement: DomNode | null;
   getSelection?(): DomSelection | null;
