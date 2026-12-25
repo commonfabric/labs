@@ -28,19 +28,23 @@ const write = handler<{text:string},Pick<State,"mine"|"fixed">>(({text},s)=>{s.m
 const add = handler<{text:string;tag:string},Pick<State,"notes"|"lines">>(({text,tag},s)=>{s.notes.push({text,tag});s.lines.push({text,tag});});
 const judge = handler<void,Pick<State,"mine"|"verdict">>((_,s)=>{s.verdict=hasIntegrity<Author>(s.mine)?"signed verdict":"open verdict";});
 const leak = handler<void,Pick<State,"secret"|"verdict">>((_,s)=>{s.verdict=hasIntegrity<Author>(s.secret)?"signed secret":"open secret";});
-export const Page = pattern((s:PatternState<State>)=>({
+export const Page = pattern((s:PatternState<State>)=>{
+    const record = hasIntegrity<Author>({a:{b:s.mine}});
+    const mixed = hasIntegrity<Author>({a:{b:s.mine,c:s.fixed}});
+    return {
     write:write(s),add:add(s),judge:judge(s),leak:leak(s),
     [UI]:<main>
         <p>{hasIntegrity<Author>(s.mine) ? "mine signed" : "mine open"}</p>
-        <p>{hasIntegrity<Author>({a:{b:s.mine}}) ? "record signed" : "record open"}</p>
-        <p>{hasIntegrity<Author>({a:{b:s.mine,c:s.fixed}}) ? "mixed signed" : "mixed open"}</p>
+        <p>{record ? "record signed" : "record open"}</p>
+        <p>{mixed ? "mixed signed" : "mixed open"}</p>
         <p>{hasIntegrity<Author>(s.fixed) ? "fixed signed" : "fixed open"}</p>
         {s.notes.map(note=><p>{hasIntegrity<Author>(note) ? "note signed" : "note open"}</p>)}
         {s.notes.map(note=><p>{hasIntegrity<Author>(note.text) ? "text signed" : "text open"}</p>)}
         {s.lines.map(line=><p>{hasIntegrity<Author>(line) ? "line signed" : "line open"}</p>)}
         <b>{s.verdict}</b>
     </main>
-}));
+    };
+});
 export default Page;
 "#;
 
