@@ -3752,8 +3752,8 @@ impl Shared {
             (peer, _) => peer,
         };
         let peer = peer.as_ref();
-        if peer.is_some_and(|p| p.verified.undecided(now())) {
-            let retry = RuleRetry::At(now() + UNDECIDED_MS);
+        if peer.is_some_and(|p| p.verified.undecided(crate::lifecycle::now())) {
+            let retry = RuleRetry::At(crate::lifecycle::now() + UNDECIDED_MS);
             turn.deferred.lock().unwrap().insert(turn.cause.id, retry);
             return Ok((live, BTreeSet::new()));
         }
