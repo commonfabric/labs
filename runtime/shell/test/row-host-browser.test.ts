@@ -747,22 +747,34 @@ describe("row-host-browser", () => {
               );
 
               // Nothing else has a text that the tab cannot keep.
-              await page.evaluate(() => {
+              answers = false;
+              const lost = [" and", " coffee"];
+              await saved.press("End");
+              await saved.pressSequentially(lost[0]);
+              const part = await page.evaluate(() => {
+                document.dispatchEvent(new Event("visibilitychange"));
+                const part = sessionStorage.getItem("cf.row.unsaved.1");
                 const { setItem } = Storage.prototype;
                 Storage.prototype.setItem = function (key, value) {
                   if (this === sessionStorage) throw new Error("No room");
                   setItem.call(this, key, value);
                 };
+                return part;
               });
-              answers = false;
-              const lost = " and coffee";
-              await saved.press("End");
-              await saved.pressSequentially(lost);
+              expect(part).not.toBe(null);
+              await saved.pressSequentially(lost[1]);
               await page.evaluate(() => host.close("second"));
               const report = page.locator("body > div").filter({
                 hasText: "This text may not have been saved:",
               });
-              expect(await report.locator("p").textContent()).toBe(lost);
+              expect(await report.locator("p").textContent()).toBe(
+                lost.join(""),
+              );
+              expect(
+                await page.evaluate(() =>
+                  sessionStorage.getItem("cf.row.unsaved.1")
+                ),
+              ).toBe(null);
             });
           },
           install,

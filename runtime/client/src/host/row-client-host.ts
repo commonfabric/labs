@@ -1442,6 +1442,9 @@ export class RowClientHost {
   #handOverTexts(): void {
     for (const bound of this.#editors) {
       if (!this.#keep(bound)) {
+        // The report has all of the text. The next page must not send the
+        // part that the tab kept earlier.
+        if (bound.kept) this.#options.unsavedTexts?.keep(bound.key);
         bound.editor.close("unavailable");
         this.#retireEditor(bound);
         continue;
