@@ -77,7 +77,7 @@ async fn a_part_that_cannot_be_drawn_leaves_the_rest_of_the_page() {
 async fn a_part_that_reaches_a_limit_on_the_server_returns_when_it_needs_less() {
     const LONG: &str = r#"
 import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-const Long = pattern((s:PatternState<{size:number}>)=>({[UI]:<p>{"length "+"x".repeat(s.size).length}</p>}));
+const Long = pattern((s:PatternState<{size:number}>)=>({[UI]:<p>{`length ${"x".repeat(s.size).length}`}</p>}));
 type State = {size:Default<number,3>; cards:Default<{card:InstanceRef<{title:string}>}[],[]>};
 const resize = handler<{size:number},Pick<State,"size">>(({size},s)=>{s.size=size;});
 export const Page = pattern((s:PatternState<State>)=>({
