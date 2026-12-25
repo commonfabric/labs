@@ -1,17 +1,20 @@
 [
     {
         "pulls": [
-            11326
+            "linked-notes-1"
+        ],
+        "commit": "541ccf30929d083fd0b759ae4146d8b295080be1",
+        "kinds": [
+            "rust 1/2",
+            "rust 2/2"
+        ]
+    },
+    {
+        "pulls": [
+            11222
         ],
         "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy",
             "own checks"
-        ],
-        "previous": [
-            "ca9613eeaa"
         ],
         "extra": [
             "patterns"
