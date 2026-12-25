@@ -806,6 +806,40 @@ async fn a_part_shows_what_an_instance_without_a_page_computes() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// Two parts of one pattern each create such an instance, and each shows what its
+/// own instance computes.
+#[tokio::test]
+async fn two_parts_of_one_pattern_show_their_own_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let source = format!(
+        "{GREETING}export const Page = pattern((s:PatternState<State>)=>({{\
+         rename:rename(s),own:own(s),\
+         [UI]:<main><Card name={{s.name}}/><Card name={{s.mine}}/></main>}}));\
+         export default Page;"
+    );
+    let lock = pattern(&mut owner, space, &source, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    let mut n = 22;
+    for (verb, name, expected) in [
+        ("", "", ["Hello Ada", "Hello nobody"]),
+        ("rename", "Eve", ["Hello Eve", "Hello nobody"]),
+        ("own", "Flo", ["Hello Eve", "Hello Flo"]),
+    ] {
+        if !verb.is_empty() {
+            let name = Argument::Text(name.into());
+            call(&mut owner, app, verb, n, vec![("name", name)]).await;
+            n += 1;
+        }
+        let (_, painted) = Tab::open(&server, "Page", app, &lock).await;
+        assert_eq!(times(&painted, "Hello "), 2, "{expected:?}");
+        for text in expected {
+            assert_eq!(times(&painted, text), 1, "{text} of {expected:?}");
+        }
+    }
+}
+
 /// Reports a panic, so that a test can go on with its next page.
 async fn attempt<T>(page: impl Future<Output = T>) -> std::thread::Result<T> {
     futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(page)).await

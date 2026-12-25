@@ -376,7 +376,9 @@ impl World {
                     relation,
                     id: owner,
                 };
-                if !self.rows.contains_key(&key) {
+                // A change of the table clears what it has indexed.
+                let known = self.rows.contains_key(&key);
+                if !known {
                     let row = Row {
                         existence: label,
                         fields: Default::default(),
