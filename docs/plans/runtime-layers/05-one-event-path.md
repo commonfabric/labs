@@ -47,9 +47,9 @@ rules and the commit.
 | Evidence, effects, new instances | no | yes; one new instance for each event | yes |
 | Paired edits, branches, a system verb | no | yes | no |
 | A call to another instance as the only change | yes | yes, not for branches or receivers with effects | "unsupported" |
-| Several calls, a call and a write | yes | `policy` | "unsupported" |
-| A call from a called handler | yes | `policy`, except for one call from a verb that is called from another space | "unsupported" |
-| A called handler that uses a `PerSession` value | "Unbound provider session" | `policy` | "unsupported" |
+| Several calls, a call and a write | yes | `unsupported` | "unsupported" |
+| A call from a called handler | yes | `unsupported`, except for one call from a verb that is called from another space | "unsupported" |
+| A called handler that uses a `PerSession` value | "Unbound provider session" | `unsupported` | "unsupported" |
 | An instance on another server, a call into another space | no | yes | no |
 | An event of a rule (`once`, `agent`), as creator or as the person | no | yes, needs a writer | yes, needs a writer |
 | A row made by an unsettled event (`dependencies`) | yes | `invalid` | not needed |
@@ -110,11 +110,11 @@ enum RowOwner { Instance, Author }
 ## Changes
 
 Tests are in `runtime/core/server/tests/`. Sizes are estimates. Pages keep the
-present choice until 7, so each change leaves `main` working. 1 needs the change
-of plan 1 that adds the reasons, 2 to 4b are in order, 5 needs 2, 6 needs 4a and
-5, 7 needs all of 2 to 6, 7 to 9 are in order, and 10 and 11 come later: 10 at
-the end, because no person notices it, and 11 after a trial. Open pull requests
-that come first: labs#10959 before 2, labs#10985 before 4a, labs#11056 before 8.
+present choice until 7, so each change leaves `main` working. 1 needs nothing, 2
+to 4b are in order, 5 needs 2, 6 needs 4a and 5, 7 needs all of 2 to 6, 7 to 9
+are in order, and 10 and 11 come later: 10 at the end, because no person notices
+it, and 11 after a trial. Open pull requests that come first: labs#10959 before
+2, labs#10985 before 4a, labs#11056 before 8.
 
 **1. A role belongs to a write.** (+650/-250) `describe::verb_role` returns
 `Option<Role>`, the declared role. `authorize_mount` and `verb_access` ask for
@@ -165,8 +165,8 @@ created waits, and is sent after its creator becomes a writer; a session with
 the limit `sender` calls a verb that admits senders, and no other. *A person
 notices:* unfolding and filtering work in a list that they may only read.
 
-These pattern tests change. The other steps with `refused("policy")` write
-shared values, declare a role or ask for evidence, and stay.
+These pattern tests change. The other steps with `refused("role")` write shared
+values or declare a role, and stay.
 
 | Test in `patterns/` | Reader's step | After | Right for people |
 | --- | --- | --- | --- |
