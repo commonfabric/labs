@@ -811,3 +811,118 @@ fn a_withheld_offer_looks_the_same_whether_it_is_empty() {
     let expected = ["unavailable", "unavailable", "Hello", "none"];
     assert_eq!(shown, expected.map(|text| Some(vec![text.into()])));
 }
+
+/// A root whose one row exists only for Alice and Bob. The root also prepares a label for
+/// Bob alone, as a field for each person has it, and offers nothing that depends on it.
+#[cfg(not(target_arch = "wasm32"))]
+struct Flagged(Arc<Source>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Root for Flagged {
+    fn plan(&self) -> commonfabric_core_exec::VerifiedPlan<'_> {
+        self.0.plan()
+    }
+    fn identity(&self) -> &SpaceIdentity {
+        self.0.identity()
+    }
+    fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        let mut data = self.0.materialize(time, labels)?;
+        let own = labels.intern(readers(&["Bob"])).unwrap();
+        let public = labels.public();
+        labels.join_ids(&public, &own).unwrap();
+        let row = data.rows.get_mut(&key(self.identity(), 1)).unwrap();
+        row.existence = labels.intern(readers(&["Alice", "Bob"])).unwrap();
+        Ok(data)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn readers(names: &[&str]) -> Label {
+    Label {
+        confidentiality: vec![names.iter().map(|&name| Atom::User(name.into())).collect()],
+        ..Default::default()
+    }
+}
+
+/// DATA-93: only Alice may read the number, and only Alice and Bob may know that it is
+/// there. Bob's wish goes without it, and its absence has the label of what Bob knows. The
+/// joined label of the number names only Alice, so it cannot tell this. The second
+/// read finds the labels that the first one joined.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_absence_of_a_withheld_wish_has_the_label_of_what_its_reader_read() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let mut plan = reader(WishSource::Space, INT);
+    plan.inputs.get_mut(&ID).unwrap().ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value: INT });
+    let verified = verify_plan(&plan).unwrap();
+    let offer = source("count", Some((7, readers(&["Alice"]))));
+    let mut data = world(&labels);
+    data.wishes.reset([7; 32]);
+    data.wishes.designate([7; 32], Arc::new(Flagged(offer)));
+    let (bindings, authority) = Default::default();
+    let eval = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+    let both = labels.intern(readers(&["Alice", "Bob"])).unwrap();
+    for _ in 0..2 {
+        let absent = eval.wish(ID, &mut labels).unwrap();
+        assert_eq!(*absent.value, Value::Undefined);
+        assert_eq!(absent.label, both);
+    }
+}
+
+/// DATA-93: a computation reads a value for Alice and Bob and a text for Alice. It is
+/// refused to Bob, and its trace has the label of the first value. The second time, the
+/// dictionary remembers the joins, and the trace is the same.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_trace_has_the_label_of_a_value_beside_a_refused_text() {
+    for loud in [
+        r#"s.flag ? s.secret + "!" : """#,
+        "`${s.secret} ${s.count}`",
+        "`${s.count} ${s.secret}`",
+    ] {
+        let compiled = compile_pattern(
+            &r#"
+import {pattern, type Default, type PatternState} from "@commonfabric/pattern-language";
+interface State {
+    flag: Default<boolean, false>; count: Default<number, 0>; secret: Default<string, "">;
+}
+export const Page = pattern((s: PatternState<State>) => ({ loud: LOUD }));
+"#
+            .replace("LOUD", loud),
+        );
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let verified = verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let both = labels.intern(readers(&["Alice", "Bob"])).unwrap();
+        let alice = labels.intern(readers(&["Alice"])).unwrap();
+        let mut data = world(&labels);
+        let view = plan.interface.outputs.keys().next().unwrap();
+        let query = plan.views[view].query;
+        for parameter in &plan.queries[&query].parameters {
+            let value = match plan.types[parameter.ty.0 as usize] {
+                TypeDef::String => Datum::new(Value::Text("secret".into()), alice.clone()),
+                TypeDef::Bool => Datum::new(Value::Bool(true), both.clone()),
+                TypeDef::Number => Datum::new(Value::Number(Number::new(1.)), both.clone()),
+                ref ty => panic!("{ty:?}"),
+            };
+            data.query_parameters.insert((query, parameter.id), value);
+        }
+        let viewer = session(&labels, "Bob", 2);
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        for _ in 0..3 {
+            let (read, trace) = labels
+                .traced(|labels| eval.query(query, &[], labels, 65_536, &mut Default::default()));
+            assert!(matches!(read, Err(Refusal::Refused)), "{loud}");
+            assert_eq!(
+                labels.met(&trace, viewer.clearance()).unwrap(),
+                both,
+                "{loud}"
+            );
+        }
+    }
+}
