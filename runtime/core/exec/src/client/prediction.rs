@@ -329,6 +329,37 @@ pub(super) struct Candidate<'a> {
     pub allocations: PlanTable<Id, Creation>,
 }
 
+/// Puts what the handler found in the fields of the tab in place of what the run
+/// left there, because the server runs the handler again from these values. A
+/// found value that names a row which the page no longer has stays out, because
+/// the server would refuse the event for it.
+pub(super) fn restore_found(
+    observed: &mut Observations,
+    evaluator: &Evaluator,
+    labels: &mut LabelDictionary,
+) {
+    let (plan, world) = (evaluator.plan.executable(), evaluator.world);
+    for ((row, field), value) in observed.fields.iter_mut() {
+        if plan.relations[&row.relation].scope != Scope::PerSession {
+            continue;
+        }
+        let Some(fields) = world.rows.get(row).map(|row| &row.fields) else {
+            continue;
+        };
+        let found = match (
+            fields.get(field),
+            world.field_labels.get(&(row.relation, *field)),
+        ) {
+            (Some(found), _) => found.clone(),
+            (None, Some(label)) => Datum::new(Value::Undefined, label.clone()),
+            (None, None) => continue,
+        };
+        if evaluator.may_name(&found, labels) {
+            *value = found;
+        }
+    }
+}
+
 pub(super) fn dependencies(
     pending: &[Candidate<'_>],
     read: &Observations,
