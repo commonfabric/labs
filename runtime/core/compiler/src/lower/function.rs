@@ -2320,7 +2320,7 @@ impl<'a> Lower<'a, '_> {
             {
                 a = self.stringify(&mut yes, a)?;
                 b = self.stringify(&mut no, b)?;
-            } else {
+            } else if a.ty != b.ty {
                 let ty = self.scalar(checked)?;
                 a = self.cast_value(&mut yes, a, ty, branches[0].span())?;
                 b = self.cast_value(&mut no, b, ty, branches[1].span())?;

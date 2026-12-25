@@ -22,13 +22,14 @@ impl<'a> Lower<'a, '_> {
         };
         // The text has only the fields that the type names. No other code reads
         // this copy of a value that already exists.
-        self.unread = !parse
+        let unread = !parse
             && matches!(
                 argument.get_inner_expression(),
                 Expression::Identifier(_) | Expression::StaticMemberExpression(_)
             );
+        let outer = std::mem::replace(&mut self.unread, unread);
         let value = self.expected(f, argument, operand);
-        self.unread = false;
+        self.unread = outer;
         let value = value?;
         let result = f.push(
             result,

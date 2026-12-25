@@ -132,6 +132,17 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
                + ns.map((n) => n > 1 ? { a: { size: n } } : { a: row }).map((x) => x.a.note ?? \"\").join(); \
              s.size = [{ a: { size: 1 } }, { a: row }].length;",
         ),
+        // One of two records keeps a field that the joined type does not name.
+        (
+            "type Row = { size: number; note?: string }; const size = (r: { size: number }) => r.size; \
+             const pick = (first: boolean, a: { size: number }, b: Row) => first ? a : b; \
+             const either = (first: boolean, a: { size: number }, b: Row) => { if (first) return a; return b; };",
+            "const row: Row = { size: 1, note: t }; const plain = { size: i }; \
+             const c = i > 1 ? plain : row; const { size: taken } = i > 1 ? plain : row; \
+             s.size = c.size + taken + (i > 1 ? plain : row).size + size(i > 1 ? plain : row) \
+               + { ...(i > 1 ? plain : row) }.size + pick(i > 1, plain, row).size \
+               + either(i > 1, plain, row).size + [i > 1 ? plain : row].length;",
+        ),
         // `null` beside a record that is written in place changes nothing.
         (
             "type Row = { size: number; note?: string };",
@@ -315,6 +326,11 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
             "const name = (t: string, size: number | undefined) => `${t}${size ?? 0}`; const alias = name;",
             "s.text = alias(t);",
             "no `?` and no default",
+        ),
+        (
+            "const kind = (value = undefined) => value === undefined ? \"none\" : \"one\";",
+            "s.text = kind();",
+            "`value?: string`",
         ),
         // The rule goes by the fields of a type, and `plain` has those of the
         // records in the list.

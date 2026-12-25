@@ -1033,6 +1033,14 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             }
         }
+        fn taken(pattern: &BindingPattern) -> bool {
+            match pattern {
+                BindingPattern::BindingIdentifier(_) => true,
+                BindingPattern::AssignmentPattern(a) => read(&a.right) && taken(&a.left),
+                BindingPattern::ObjectPattern(o) => o.properties.iter().all(|p| taken(&p.value)),
+                BindingPattern::ArrayPattern(a) => a.elements.iter().flatten().all(taken),
+            }
+        }
         if !arguments[index + 1..]
             .iter()
             .all(|arg| arg.as_expression().is_some_and(read))
@@ -1040,7 +1048,7 @@ impl<'a> Lower<'a, '_> {
                 .params
                 .items
                 .iter()
-                .all(|param| param.initializer.as_deref().is_none_or(read))
+                .all(|param| param.initializer.as_deref().is_none_or(read) && taken(&param.pattern))
         {
             return false;
         }

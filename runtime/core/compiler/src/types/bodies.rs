@@ -329,6 +329,13 @@ impl<'a> Checker<'a, '_> {
                 ty
             } else if let (None, Some(e)) = (context.get(i), &param.initializer) {
                 let ty = self.expr(e, None)?.wide();
+                if matches!(ty, T::Undefined | T::Null) {
+                    return Err(self.bad(
+                        param.span,
+                        "write the type of the parameter, because its default names none, as in \
+                         `value?: string` or `value: string | null = null`",
+                    ));
+                }
                 widened(ty, e)
             } else {
                 context
