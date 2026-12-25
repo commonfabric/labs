@@ -90,7 +90,7 @@ if (!chrome) {
 }
 await Deno.mkdir(paths[2]); // Fails if the folder exists.
 const dir = await Deno.realPath(paths[2]);
-for (const name of ["page", "counter", "card", "part"]) {
+for (const name of ["page", "counter", "card", "part", "lines"]) {
   await Deno.writeTextFile(
     `${dir}/${name}.tsx`,
     await Deno.readTextFile(new URL(`${name}.tsx`, import.meta.url)),
@@ -459,6 +459,9 @@ interface Instances {
   counter: string;
   card: string;
   part: string;
+
+  /** Missing if OLD cannot save a handler that reads a list of the tab. */
+  lines?: string;
   others: BrowserContext;
 }
 
@@ -704,6 +707,77 @@ async function checkPart(
   await compare("it works again", works);
 }
 
+// ---- The page with a list of the tab ----
+
+/**
+ * Whether a program keeps a line of the tab that depends on a stored value, if
+ * the page and the server both come from it.
+ */
+const keepsCounted = new Map<string, boolean>();
+
+/** A page with a list of its own, and the texts that the list has to have. */
+interface Lines {
+  tab: Tab;
+  texts: string[];
+}
+
+const linesReady = (lines: string[]) => lines.includes("Store the lines");
+
+/** Presses the three buttons, and returns what the tab had in its list. */
+async function writeAndStore({ tab }: Lines) {
+  const number = (lines: string[]) =>
+    Number(lines.find((line) => line.startsWith("Written:"))?.slice(8));
+  const before = number(await visibleLines(tab.page));
+  const click = (name: string) =>
+    tab.page.getByRole("button", { name, exact: true })
+      .click({ timeout: DEADLINE_AFTER_FAULT }).catch(() => {});
+  await click("Write a line");
+  await click("Write a counted line");
+  await until(() => visibleLines(tab.page), (l) => number(l) === before + 1);
+  // The outcome and the new text of the page can arrive one after the other.
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await click("Store the lines");
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const shown = await visibleLines(tab.page);
+  const stored = shown.find((line) => line.startsWith("Stored:"))?.slice(8);
+  return { counted: `line ${before + 1}`, stored: stored?.trim(), shown };
+}
+
+/** Checks both presses in a page whose files and server are of one program. */
+async function tryLines(name: string, lines: Lines) {
+  const { counted, stored, shown } = await writeAndStore(lines);
+  const own = [...lines.texts, "own"];
+  const kept = stored === `/${[...own, counted].join("/")}`;
+  lines.texts = kept ? [...own, counted] : own;
+  const known = keepsCounted.get(name);
+  keepsCounted.set(name, kept);
+  info(
+    `with ${name}, a line of the tab that depends on a stored value ${
+      kept ? "stays" : "is lost"
+    }`,
+  );
+  expect(
+    `the list of the tab with ${name} has the lines of its presses`,
+    (kept || stored === `/${own.join("/")}`) && (known ?? kept) === kept,
+    { stored, own, counted, shown },
+  );
+}
+
+/** Checks both presses in the tab of `before` with the server of `after`. */
+async function checkLines(lines: Lines, before: string, after: string) {
+  const kept = keepsCounted.get(before) && keepsCounted.get(after);
+  const { counted, stored, shown } = await writeAndStore(lines);
+  lines.texts.push("own", ...kept ? [counted] : []);
+  const wanted = `/${lines.texts.join("/")}`;
+  expect(
+    `the tab keeps its list and ${
+      kept ? "gets every line" : "gets the lines that it can make itself"
+    }`,
+    stored === wanted && !shown.some((line) => /refused|again/i.test(line)),
+    { stored, wanted, shown },
+  );
+}
+
 // ---- The two directions ----
 
 /**
@@ -741,6 +815,17 @@ async function change(
     `part-of-${before}.log`,
   );
   await countAndCompare(part, instances);
+  const { lines: address } = instances;
+  const list: Lines | undefined = address === undefined ? undefined : {
+    tab: await open(
+      people,
+      pathOf(address),
+      linesReady,
+      `lines-of-${before}.log`,
+    ),
+    texts: [],
+  };
+  if (list) await tryLines(before, list);
   const ready = faults.length;
 
   await stop();
@@ -790,6 +875,16 @@ async function change(
   if (await tab.reloaded()) subject.presses = 0;
   await pressAll(subject);
   await checkPart(part, instances, before, after);
+  if (list && address !== undefined) {
+    if (!keepsCounted.has(after)) {
+      const fresh = await open(instances.others, pathOf(address), linesReady);
+      await tryLines(after, { tab: fresh, texts: [] });
+      await fresh.page.close();
+    }
+    if (await list.tab.reloaded()) list.texts = [];
+    await checkLines(list, before, after);
+    await list.tab.page.close();
+  }
   dropping = false;
 
   const reloaded = await tab.reloaded();
@@ -866,7 +961,12 @@ try {
   const counter = await make("counter");
   const card = await make("card");
   const bindings = JSON.stringify({ counter, card });
+  const lines = await make("lines").catch((error) => {
+    info(`OLD cannot save the page with a list of the tab: ${error}`);
+    return undefined;
+  });
   const instances = {
+    lines,
     page: await make("page", "--bindings", bindings),
     counter,
     card,
