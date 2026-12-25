@@ -160,7 +160,7 @@ impl Machine<'_, '_, '_> {
         {
             self.observe_scan(slot, &cell.borrow())?;
             self.charge(1)?;
-            let value = self.arg(frame, value)?;
+            let value = self.added(|vm| vm.arg(frame, value))?;
             let mut local = cell.borrow_mut();
             let key = |item: &Datum| {
                 if item.query_cursor().is_some() {
@@ -203,9 +203,7 @@ impl Machine<'_, '_, '_> {
             }
             ArrayNew { elements } => {
                 self.elements(elements.len())?;
-                let shape = self.operands.clone();
-                let elements = self.parts(frame, elements)?;
-                self.operands = shape;
+                let elements = self.members(|vm| vm.parts(frame, elements))?;
                 return self.array_result(elements);
             }
             ArrayConcat { arrays } => {
@@ -267,7 +265,7 @@ impl Machine<'_, '_, '_> {
                                 .ok_or(RunFault::Range)?,
                             _ => items.len(),
                         };
-                        let value = self.part(frame, *value)?;
+                        let value = self.added(|vm| vm.part(frame, *value))?;
                         let length = items.len().max(position + 1);
                         drop(datum);
                         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
@@ -332,7 +330,7 @@ impl Machine<'_, '_, '_> {
                         let delete =
                             (index(&delete.value)?.trunc() as usize).min(items.len() - start);
                         self.elements(items.len() - delete + insert.len())?;
-                        let insert = self.parts(frame, insert)?;
+                        let insert = self.added(|vm| vm.parts(frame, insert))?;
                         let end = start + delete;
                         let mut updated = Vec::with_capacity(items.len() - delete + insert.len());
                         updated.extend_from_slice(&items[..start]);
@@ -352,7 +350,7 @@ impl Machine<'_, '_, '_> {
                         value, start, end, ..
                     } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
-                        let value = self.part(frame, *value)?;
+                        let value = self.added(|vm| vm.part(frame, *value))?;
                         let mut items = items.clone();
                         items[limits].fill(value);
                         self.replace_array(slot, items)?;
@@ -523,8 +521,9 @@ impl Machine<'_, '_, '_> {
                 self.elements(entries.len())?;
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
-                    let (key, value) = self.pair(frame, pair.key, pair.value)?;
-                    self.put(&slot, key, Some(value.held()))?;
+                    let key = self.arg(frame, pair.key)?;
+                    let value = self.added(|vm| vm.part(frame, pair.value))?;
+                    self.put(&slot, key, Some(value))?;
                 }
                 return Ok(Some(slot));
             }
@@ -564,7 +563,7 @@ impl Machine<'_, '_, '_> {
         if matches!(op, MapSet { .. } | SetAdd { .. }) {
             drop(current);
             let value = match op {
-                MapSet { value, .. } => Some(self.part(frame, *value)?),
+                MapSet { value, .. } => Some(self.added(|vm| vm.part(frame, *value))?),
                 _ => None,
             };
             self.put(slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
@@ -706,13 +705,12 @@ impl Machine<'_, '_, '_> {
         len: usize,
         child: &Datum,
     ) -> Step<()> {
-        if len > MAX_ELEMENTS || !child.fits_child() {
+        if len > MAX_ELEMENTS {
             self.branch_on()?;
-            return Err(if len > MAX_ELEMENTS {
-                Failure::elements()
-            } else {
-                Failure::value_depth()
-            });
+            return Err(Failure::elements());
+        }
+        if !child.fits_child() {
+            return self.too_deep(child);
         }
         let (old, width) = match &*local.datum.value {
             Value::Array(v) | Value::Set(v) => (v.len(), 64),

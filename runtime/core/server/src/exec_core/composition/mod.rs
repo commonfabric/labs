@@ -742,11 +742,11 @@ pub fn first_rows(
     let mut bound = PlanTable::new();
     let mut lists = FirstRows::new();
     for (&input, argument) in arguments {
+        public(argument, labels)?;
         let (Some(_), Value::Record(relations)) = (plan.list_input(input), &*argument.value) else {
             bound.insert(input, argument.clone());
             continue;
         };
-        public(argument, labels)?;
         for (&relation, list) in relations {
             let Value::Array(items) = &*list.value else {
                 return Err("Invalid first rows".into());

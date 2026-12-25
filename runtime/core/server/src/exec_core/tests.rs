@@ -1182,6 +1182,57 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     Ok(())
 }
 
+/// A new instance has no place for a private value: not inside a list, and not
+/// in a row that it starts with.
+#[test]
+fn a_new_instance_takes_no_argument_that_holds_a_private_value() {
+    use commonfabric_core_exec::Datum;
+    let compiled = compile(
+        r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; words:string[][]};
+export default pattern((s:PatternState<State>)=>({
+    first:s.items.at(0)?.title, words:s.words.length, [UI]:<p>Items</p>
+}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    // A stored field also has a writable input, which is neither.
+    let is_rows = |input: &InputId| plan.list_input(*input).is_some();
+    let is_list = |input: &InputId| {
+        let ty = plan.inputs[input].ty;
+        matches!(plan.types[ty.0 as usize], TypeDef::Array { .. })
+    };
+    let mut inputs = plan.inputs.keys().copied();
+    let items = inputs.clone().find(is_rows).unwrap();
+    let words = inputs
+        .find(|input| is_list(input) && !is_rows(input))
+        .unwrap();
+    let row_type = plan.list_input(items).unwrap();
+    let stored = plan.relations.iter().find(|(_, r)| r.row_type == row_type);
+    let (&relation, definition) = stored.unwrap();
+    let &title = definition.fields.keys().next().unwrap();
+
+    let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+    let secret = labels.intern(private(&did(&[2; 32]))).unwrap();
+    let public = labels.public();
+    let list = |item| Datum::new(Value::Array(vec![item]), public.clone());
+    let record = |field, value| Datum::new(Value::Record([(field, value)].into()), public.clone());
+    for (label, taken) in [(public.clone(), true), (secret, false)] {
+        let text = Datum::new(Value::Text("text".into()), label);
+        let first = record(relation.0, list(record(title.0, text.clone())));
+        for (input, argument) in [(words, list(list(text))), (items, first)] {
+            let arguments = [(input, argument)].into();
+            let made = composition::first_rows(&plan, &arguments, &labels);
+            assert_eq!(made.is_ok(), taken, "{input:?}");
+            if let Ok((bound, rows)) = made {
+                let filled = (bound.contains_key(&words), rows.contains_key(&relation));
+                assert_eq!(filled, (input == words, input == items));
+            }
+        }
+    }
+}
+
 /// Compiles a module that needs no import of another module.
 pub(super) fn compile(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
     use commonfabric_core_compiler::{
