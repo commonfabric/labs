@@ -3367,7 +3367,7 @@ impl Execution<'_> {
                         &run,
                         (policy.instance, policy.partition),
                         &mut labels,
-                        peer.is_some_and(|peer| peer.verified.tab_list_changes),
+                        peer.map_or(client::Told::Nothing, |peer| peer.verified.told()),
                     )
                 })
                 .flatten();

@@ -721,6 +721,16 @@ impl Verified {
         self.policy.as_ref().is_some_and(|p| p.accepts(link))
     }
 
+    /// What an answer tells this session of the lists of its tab.
+    pub(crate) fn told(&self) -> commonfabric_core_exec::client::Told {
+        use commonfabric_core_exec::client::Told;
+        match self.tab_list_changes {
+            true if self.unrestricted() => Told::Places,
+            true => Told::Rows,
+            false => Told::Nothing,
+        }
+    }
+
     pub(crate) fn unrestricted(&self) -> bool {
         let scope = &self.authority.scope;
         !self.authority.acts_for

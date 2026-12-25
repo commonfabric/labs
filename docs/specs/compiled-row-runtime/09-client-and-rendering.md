@@ -642,8 +642,8 @@ the only source of confirmed state.
   holds for a place that two rows of _e_ share. Every pass of a loop reaches
   the same instructions, so a row that a loop creates has no place. An event
   can name it once the outcome of _e_ has arrived, and is refused before.
-  No outcome that is sent states a place, because a place tells what the
-  handler branched on. The core therefore cannot tell whether a named row
+  No outcome that is sent states the place of a stored row, because a place
+  tells what the handler branched on. The core therefore cannot tell whether a named row
   exists where no site and ordinal match, and keeps the later event pending
   until its own outcome arrives. A row the server created and the client did
   not predict arrives in the frame.
@@ -957,7 +957,9 @@ server's durable store (DATA-24).
   own run did to this list, so that its rows are the ones that the server knows.
   If its own run created the same row, the client keeps the identifier that the
   row has on the page. It is the same row if both runs created it in the same
-  place of the handler, or, in a loop, with the same number and the same values.
+  place (CLIENT-46). The outcome states no place for a row that a loop created,
+  nor to a session with limits, because a place tells what the handler branched
+  on. The site, the ordinal and all values have to be equal then.
   A value that a later event could not restore the confidentiality of stays on
   the server, and the row has an unavailable value there. If the declaration of
   the list does not add the confidentiality of what decided a step, the outcome

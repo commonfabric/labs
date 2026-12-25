@@ -766,7 +766,15 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
             bound: None,
         };
         let owner = (instance, 0);
-        let changes = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, false);
+        let changes = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &run,
+            owner,
+            &mut labels,
+            Told::Nothing,
+        );
         let values = changes.and_then(|changes| changes.fields);
         assert_eq!(
             values.map(|values| values.len()),
@@ -851,7 +859,16 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
         run.changes
             .push(staged(Change::Remove(key.clone()), &public));
         let owner = (instance, 0);
-        let changes = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, true).unwrap();
+        let changes = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &run,
+            owner,
+            &mut labels,
+            Told::Places,
+        )
+        .unwrap();
         let [(REL, list)] = &changes.lists.unwrap()[..] else {
             panic!("one list");
         };
@@ -871,8 +888,28 @@ fn a_tab_learns_of_a_new_row_only_if_its_list_declares_what_decided_it() {
                 }
             );
         }
+        // A session with limits does not learn on what the handler branched.
+        let limited = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, Told::Rows);
+        let step = limited.unwrap().lists.unwrap()[0].1.steps.first().cloned();
+        let without = Creation {
+            place: None,
+            ..made
+        };
+        assert!(
+            !told
+                || matches!(step, Some(ListStep::Put { place, .. })
+            if place == ListPlace::New(without))
+        );
         // A page without the feature gets no list at all.
-        let older = tab_changes(&plan, HANDLER, &world, &run, owner, &mut labels, false);
+        let older = tab_changes(
+            &plan,
+            HANDLER,
+            &world,
+            &run,
+            owner,
+            &mut labels,
+            Told::Nothing,
+        );
         assert!(older.is_none_or(|changes| changes.lists.is_none()));
     }
 }

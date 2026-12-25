@@ -1497,7 +1497,7 @@ impl BrowserBindings {
                 &run,
                 (policy.instance, policy.partition),
                 dictionary,
-                peer.is_some_and(|peer| peer.tab_list_changes),
+                peer.map_or(client::Told::Nothing, |peer| peer.told()),
             );
             if let Some(changes) = returned {
                 self.session_results.insert(

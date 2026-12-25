@@ -70,12 +70,22 @@ pub enum ListPlace {
     After([u8; 32]),
 }
 
+/// What a session learns of the lists of its tab.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Told {
+    /// The page does not understand changes of its lists.
+    Nothing,
+    Rows,
+    /// Also the place in which the run created each row. It tells on what the
+    /// handler branched, so a session with limits does not get it.
+    Places,
+}
+
 /// Collects what `run` changed in the tab of its event. `owner` names the
 /// instance and the partition of the tab. Returns nothing if the
 /// handler cannot write there. A value that cannot leave the server and come
 /// back stays out. The browser may have predicted the handler, but the server
-/// does not know with which rows. `with_lists` says whether the page
-/// understands the changes of its lists.
+/// does not know with which rows.
 pub fn tab_changes(
     plan: &ExecutablePlan,
     handler: HandlerId,
@@ -83,11 +93,11 @@ pub fn tab_changes(
     run: &Run,
     owner: ([u8; 32], u32),
     labels: &mut LabelDictionary,
-    with_lists: bool,
+    told: Told,
 ) -> Option<TabChanges> {
     let def = plan.handlers.get(&handler)?;
-    let lists = with_lists
-        .then(|| list_changes(plan, def, world, run, labels))
+    let lists = (told != Told::Nothing)
+        .then(|| list_changes(plan, def, world, run, labels, told))
         .flatten();
     let rows = (lists.as_ref()).is_some_and(|lists| lists.iter().all(|(_, list)| !list.withheld));
     let fields = session_values(plan, def, world, run, owner, labels, rows);
@@ -183,6 +193,7 @@ fn list_changes(
     world: &World,
     run: &Run,
     labels: &mut LabelDictionary,
+    told: Told,
 ) -> Option<ListChanges> {
     let is_list = |id: RelationId| {
         (plan.relations.get(&id)).is_some_and(|of| of.scope == Scope::PerSession && !of.presence())
@@ -225,13 +236,14 @@ fn list_changes(
         let id = *key.id.as_bytes();
         let step = match &entry.change {
             RowChange::Create(_, row) => {
-                let made = run.observations.allocations.get(&key.id)?;
+                let mut made = *run.observations.allocations.get(&key.id)?;
+                made.place = made.place.filter(|_| told == Told::Places);
                 let fields = (row.fields.iter()).map(|(&field, value)| {
                     (field, kept(plan, world, key.relation, field, value, labels))
                 });
                 ListStep::Put {
                     id,
-                    place: ListPlace::New(*made),
+                    place: ListPlace::New(made),
                     fields: fields.collect(),
                 }
             }
@@ -324,8 +336,8 @@ impl TabChanges {
 
 impl SessionResult {
     /// The rows that this browser's own run created too, by the identifiers that
-    /// the server gave them. The place says that both are the same row. In a
-    /// loop there is none, so the values have to be equal as well. `edits` is
+    /// the server gave them. The place says that both are the same row. Without
+    /// one, as in a loop, the values have to be equal. `edits` is
     /// what the own run did.
     fn own_rows(
         &self,
@@ -363,9 +375,10 @@ impl SessionResult {
                         if key.relation == *relation
                             && (allocations.get(&key.id)).is_some_and(|own| {
                                 own.site == made.site
-                                    && own.place == made.place
-                                    && (made.place.is_some()
-                                        || own.ordinal == made.ordinal && same(row))
+                                    && match made.place {
+                                        Some(_) => own.place == made.place,
+                                        None => own.ordinal == made.ordinal && same(row),
+                                    }
                             }) =>
                     {
                         Some(key.id)
