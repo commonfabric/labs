@@ -17,6 +17,20 @@ export function reportsEntry(element: DomElement, eventType: string): boolean {
   return REPORTS.get(element.localName)?.includes(eventType) ?? false;
 }
 
+/** Native inputs whose value a person chooses instead of typing it. */
+const CHOICES = ["checkbox", "color", "file", "radio", "range"];
+
+/** Whether a person types the value of `element`. */
+function isTyped(element: DomElement): boolean {
+  const type = element.getAttribute("type")?.toLowerCase() ?? "";
+  return element.localName !== "select" && !CHOICES.includes(type);
+}
+
+/** Whether `eventType` hands over the text of a component without an edit. */
+function submitsText(element: DomElement, eventType: string): boolean {
+  return eventType === "cf-submit" && reportsEntry(element, "cf-input");
+}
+
 /** One gesture, from its dispatch to its answer. */
 interface Gesture {
   /** Position among the gestures and native edits of this renderer. */
@@ -38,8 +52,11 @@ interface Gesture {
   delivered?: () => boolean;
 }
 
-/** One mounted control whose edits a handler receives. */
+/** One mounted control whose value a handler receives. */
 interface Control {
+  /** Whether a handler receives the edits, and not only the submitted text. */
+  edits: boolean;
+
   /** Position of the latest edit, including one the control holds back. */
   edited: number;
 
@@ -55,17 +72,21 @@ interface Control {
 
 /**
  * Reports the text that a composition left in a native field. The renderer
- * leaves out the edits inside a composition, and the browser sends no other
- * event after it. The binding of a component does this itself.
+ * leaves out the edits inside a composition, and Chromium and Safari send no
+ * other event after it. The binding of a component does this itself.
  */
-function reportComposed(element: DomElement, cleanups: (() => void)[]): void {
+function reportComposed(
+  element: DomElement,
+  control: Control,
+  cleanups: (() => void)[],
+): void {
   let before: unknown;
   const start = () => {
     before = Reflect.get(element, "value");
   };
   const end = () => {
-    if (Reflect.get(element, "value") === before) return;
-    element.dispatchEvent?.(new Event("input", { bubbles: true }));
+    if (Reflect.get(element, "value") === before) control.buffered = false;
+    else element.dispatchEvent?.(new Event("input", { bubbles: true }));
   };
   element.addEventListener("compositionstart", start);
   element.addEventListener("compositionend", end);
@@ -137,7 +158,7 @@ export class PendingEdits {
   settled(node: DomNode): boolean {
     if (!this.#entered.has(node)) return false;
     const control = this.#controls.get(node);
-    if (!control) return true;
+    if (!control?.edits) return true;
     return this.#entered.get(node)?.id !== undefined && !control.open.size;
   }
 
@@ -157,7 +178,7 @@ export class PendingEdits {
   }
 
   /**
-   * Follows a control that reports its edits as `eventType`.
+   * Follows a control that hands over its value as `eventType`.
    *
    * @param reported Whether a handler receives them as edits.
    */
@@ -167,15 +188,25 @@ export class PendingEdits {
     cleanups: (() => void)[],
     reported: boolean,
   ): void {
-    if (!reportsEntry(element, eventType)) return;
-    const control: Control = this.#controls.get(element) ??
-      { edited: 0, buffered: false, reported: false, open: new Set() };
-    control.reported ||= reported;
+    const edits = reportsEntry(element, eventType);
+    if (!edits && !submitsText(element, eventType)) return;
+    const control: Control = this.#controls.get(element) ?? {
+      edits: false,
+      edited: 0,
+      buffered: false,
+      reported: false,
+      open: new Set(),
+    };
+    control.edits ||= edits;
+    control.reported ||= edits && reported;
     this.#controls.set(element, control);
     cleanups.push(() => this.#controls.delete(element));
     // These report each letter at once.
     if (eventType === "cf-input") return;
-    if (eventType === "input") return reportComposed(element, cleanups);
+    if (eventType === "input") {
+      return reportComposed(element, control, cleanups);
+    }
+    if (!isTyped(element)) return;
     // The control can report a change later than it shows it, or never
     // when the person restores the text. Leaving the control ends the wait.
     const edited = (event: Event) => {
@@ -220,8 +251,7 @@ export class PendingEdits {
       if (this.#entered.has(element)) this.#entered.set(element, gesture);
       control.edited = order;
     }
-    // Enter in a component reports the text too, but it is not an edit.
-    if (source && (edit || event.eventType === "cf-submit")) {
+    if (source && (edit || submitsText(element, event.eventType))) {
       source.buffered = false;
     }
   }
@@ -277,9 +307,9 @@ export class PendingEdits {
   }
 
   /**
-   * Returns whether a value for a control has to wait. The core's own result
-   * for `event` does not wait when the person has not typed since that
-   * gesture.
+   * Returns whether a value for a control has to wait. Every value waits for
+   * the report of the text. After it, the core's own result for `event` does
+   * not wait when the person has not typed since that gesture.
    */
   holds(node: DomNode, event?: RenderEvent): boolean {
     const control = this.#controls.get(node);

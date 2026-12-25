@@ -181,6 +181,21 @@ describe("InputTimingController — throttle", () => {
     expect(calls).toEqual(["first", "third"]);
   });
 
+  it("runs the call queued for the trailing edge when the input is left", () => {
+    const ctrl = new InputTimingController(createMockHost(), {
+      strategy: "throttle",
+      delay: 100,
+    });
+    const calls: string[] = [];
+
+    ctrl.schedule(() => calls.push("first"));
+    ctrl.schedule(() => calls.push("second"));
+    ctrl.onBlur();
+    expect(calls).toEqual(["first", "second"]);
+    time.tick(200);
+    expect(calls).toEqual(["first", "second"]);
+  });
+
   it("leading:false suppresses leading edge", () => {
     const ctrl = new InputTimingController(createMockHost(), {
       strategy: "throttle",

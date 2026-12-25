@@ -70,8 +70,12 @@ function textField(
   return { renderer, root, host, inner, events, submit };
 }
 
-/** Mounts native text fields that report their edits as `types`. */
-function nativeField(tag: string, ...types: readonly ("input" | "change")[]) {
+/** Mounts a native field that reports its edits as `types`. */
+function nativeField(
+  tag: string,
+  types: readonly ("input" | "change")[],
+  type?: string,
+) {
   const events: RenderEvent[] = [];
   const { document, root, renderer } = fixture({
     onEvent: (event) => events.push(event),
@@ -82,11 +86,15 @@ function nativeField(tag: string, ...types: readonly ("input" | "change")[]) {
       element(
         tag,
         [],
-        [["value", { kind: "Hole", hole: 0 }]],
+        [
+          ["value", { kind: "Hole", hole: 0 }],
+          ...(type ? [["type", { kind: "Constant", value: 0 }]] as const : []),
+        ],
         [...types, "keydown"].map((type) => [type, binding("value")]),
       ),
       [{ kind: "ComponentProperty", property: "value" }],
     ),
+    new Map([[0, type]]),
   );
   expect(renderer.apply([mount(1, 1)])).toEqual([]);
   const [field] = root.elements(tag);
@@ -415,6 +423,29 @@ describe("events", () => {
         expect(inner.value).toBe("later");
       });
 
+      it("keeps text that only a submit reports until the person leaves", () => {
+        const f = textField(tag, undefined, ["value"]);
+        const edits = f.renderer.pendingEdits;
+        const show = (value: string, gesture?: RenderEvent) =>
+          expect(f.renderer.apply([setHole(1, 0, value)], gesture)).toEqual([]);
+        f.inner.value = "Lunch";
+        f.host.dispatch(new Event("input"));
+        show("theirs");
+        expect(f.inner.value).toBe("Lunch");
+        f.submit(f.host.value);
+        edits.start(f.events[0]);
+        edits.sent(f.events[0], "enter");
+        show("", f.events[0]);
+        edits.settle(() => false);
+        expect(f.inner.value).toBe("");
+        f.inner.value = "Dinner";
+        f.host.dispatch(new Event("input"));
+        show("elsewhere");
+        expect(f.inner.value).toBe("Dinner");
+        f.host.dispatch(new Event("focusout"));
+        expect(f.inner.value).toBe("elsewhere");
+      });
+
       it("keeps a buffered edit when another property changes", () => {
         const { renderer, host, inner, events } = textField(tag, "cf-change", [
           "value",
@@ -610,7 +641,7 @@ describe("events", () => {
   for (const tag of ["input", "textarea"]) {
     describe(tag, () => {
       it("keeps text typed after a button was pressed, and reports it", () => {
-        const f = nativeField(tag, "change");
+        const f = nativeField(tag, ["change"]);
         f.type("Bread");
         const first = f.change();
         f.leave();
@@ -636,7 +667,7 @@ describe("events", () => {
       });
 
       it("shows a value at once when the person typed nothing new", () => {
-        const f = nativeField(tag, "change");
+        const f = nativeField(tag, ["change"]);
         f.show("first");
         expect(f.field.value).toBe("first");
         f.type("Bread");
@@ -650,7 +681,7 @@ describe("events", () => {
       });
 
       it("shows the waiting value when the person restores the text", () => {
-        const f = nativeField(tag, "change");
+        const f = nativeField(tag, ["change"]);
         f.show("mine");
         f.type("mine!");
         f.type("mine");
@@ -663,7 +694,7 @@ describe("events", () => {
       });
 
       it("keeps the text while the person uses another window", () => {
-        const f = nativeField(tag, "change");
+        const f = nativeField(tag, ["change"]);
         f.type("Butter");
         f.show("theirs");
         f.document.activeElement = f.field;
@@ -676,7 +707,7 @@ describe("events", () => {
       });
 
       it("keeps the text when a key that does not report it is answered", () => {
-        const f = nativeField(tag, "change");
+        const f = nativeField(tag, ["change"]);
         f.type("Butter");
         f.field.dispatch(new Event("keydown", { bubbles: true }));
         const [key] = f.events;
@@ -688,7 +719,7 @@ describe("events", () => {
       });
 
       it("reports composed text once, and only if it changed", () => {
-        const f = nativeField(tag, "input");
+        const f = nativeField(tag, ["input"]);
         const compose = (value: string) => {
           f.field.dispatch(new Event("compositionstart", { bubbles: true }));
           f.type(value);
@@ -705,8 +736,18 @@ describe("events", () => {
         ]);
       });
 
+      it("shows later values after a canceled composition", () => {
+        const f = nativeField(tag, ["input", "change"]);
+        f.field.dispatch(new Event("compositionstart", { bubbles: true }));
+        f.type("に");
+        f.type("");
+        f.field.dispatch(new Event("compositionend", { bubbles: true }));
+        f.show("theirs");
+        expect(f.field.value).toBe("theirs");
+      });
+
       it("keeps later letters when an answer shows an earlier text", () => {
-        const f = nativeField(tag, "input", "change");
+        const f = nativeField(tag, ["input", "change"]);
         const type = (value: string) => {
           f.type(value);
           const gesture = f.events.at(-1)!;
@@ -724,6 +765,18 @@ describe("events", () => {
         f.show("elsewhere");
         expect(f.field.value).toBe("elsewhere");
       });
+    });
+  }
+
+  // A slider can go back to its start without a `change` or the focus.
+  for (const [tag, type] of [["input", "range"], ["select", undefined]]) {
+    it(`shows a value at once in a ${type ?? tag} control`, () => {
+      const f = nativeField(tag!, ["change"], type);
+      f.show("3");
+      f.type("4");
+      f.type("3");
+      f.show("5");
+      expect(f.field.value).toBe("5");
     });
   }
 

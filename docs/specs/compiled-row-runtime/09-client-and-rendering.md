@@ -114,33 +114,35 @@ dedicated worker.
   person is composing. It also does not replace text that the field has not
   reported yet, whoever caused the value: another person, a button, or the
   server's answer to an earlier edit. This holds for `cf-input`,
-  `cf-textarea`, and the elements `input`, `select` and `textarea`. An
-  element with only `onChange` reports its text when the person leaves it or
-  presses Enter, and the value waits until then. If the field reports
-  nothing, because the person restored the text, the field shows the value
-  when the person leaves it. A value does not replace newer text with older
-  text either. The server's answer to an edit shows the field as that edit
-  left it, and the person may have typed more. While an edit is unanswered,
-  or a later gesture whose immediate result wrote to the field, a value that
-  comes from the server waits. When the last of these answers is applied,
-  the field shows the latest value. The core's immediate result for the last
-  edit, or for a gesture after it, does not wait (CLIENT-10). While an edit
-  is unanswered, what the core received before a gesture is painted before
-  that gesture is submitted, because the reply contains both. When a view
-  waits for a new baseline, that paint is not possible, and the text field
-  values in the reply wait too. A composition counts as an edit when it
-  starts and when it ends. A value that waited for it is applied after the
-  field has reported the composed text, so the value cannot replace that
-  text first. A browser sends no event for the text that a composition
-  leaves in an element with `onInput`, so the client reports that text
-  itself. The binding of a text field is required to do three things, and
-  where a kept component does not, the component is changed. It neither
-  submits nor replaces text while an input-method composition is in
-  progress. It shows a value that arrives from the core, a reset to the
-  empty string included, when the component's property already holds that
-  value and only the inner field differs. It delivers one event for one
-  gesture, for a component that today sends both its own event and a native
-  one.
+  `cf-textarea`, `textarea`, and an `input` in which people type. The value
+  waits until the field reports the text or the person leaves it. A native
+  field with only `onChange` reports its text when the person leaves it, and
+  an `input` also on Enter. A submit reports the text of a component too. If
+  the person leaves a field that has nothing to report, for example because
+  they restored the text, the field shows the value. In these fields and in
+  a `select`, a value does not replace newer text with older text either.
+  The server's answer to an edit shows the field as that edit left it, and
+  the person may have typed more. While an edit is unanswered, or a later
+  gesture whose immediate result wrote to the field, a value that comes from
+  the server waits. When the last of these answers is applied, the field
+  shows the latest value. The core's immediate result for the last edit, or
+  for a gesture after it, does not wait once the field has reported its text
+  (CLIENT-10). While an edit is unanswered, what the core received before a
+  gesture is painted before that gesture is submitted, because the reply
+  contains both. When a view waits for a new baseline, that paint is not
+  possible, and the text field values in the reply wait too. A composition
+  counts as an edit when it starts and when it ends. A value that waited for
+  it is applied after the field has reported the composed text, so the value
+  cannot replace that text first. Not every browser sends an event for the
+  text that a composition leaves in an element with `onInput`, so the client
+  reports that text itself. The binding of a text field is required to do
+  three things, and where a kept component does not, the component is
+  changed. It neither submits nor replaces text while an input-method
+  composition is in progress. It shows a value that arrives from the core, a
+  reset to the empty string included, when the component's property already
+  holds that value and only the inner field differs. It delivers one event
+  for one gesture, for a component that today sends both its own event and a
+  native one.
 - **CLIENT-12.** The first screen has a combined budget of 470,000 gzip
   bytes for WebAssembly and client JavaScript (CORE-17). Gzip each executable
   separately and sum the sizes. JavaScript includes the shell, browser host,
