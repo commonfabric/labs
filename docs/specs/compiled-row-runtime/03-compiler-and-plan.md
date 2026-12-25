@@ -928,7 +928,9 @@ know about a plan without reading its body.
   window and subscribes to it as it does to any view
   ([READ-14](19-interface-and-reads.md)). It is never exported as one
   array value, so its length is not bounded by the elements a value may
-  hold.
+  hold. A sort, a filter and a cut keep the identity of each row, so a
+  reader of the same lineage that asks for references to these rows gets
+  them (DATA-34).
 - **PLAN-52.** For each exported query and each verb, the interface states
   counts of work: whether its work grows with the rows returned, with the
   changes since the last read, or with the size of a relation; the number of

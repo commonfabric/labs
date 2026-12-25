@@ -2393,8 +2393,7 @@ impl Read<'_, '_> {
         }
         self.evaluator
             .world
-            .rows
-            .get(key)
+            .referenced(self.evaluator.session, key)
             .map(|row| self.scan_row(key, row, false))
             .transpose()
     }

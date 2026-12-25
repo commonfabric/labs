@@ -363,9 +363,19 @@ that holds its plan's hash and its owner.
   check does not find a source that renames a tag, or that reorders cases
   whose fields have the same types. Where only one case of a union
   holds records, as in a record or `null`, their fields are matched by
-  name. No registry of field identifiers is shared between patterns. The
-  binding stores the map from each of the reader's field identifiers to
-  the source's, and from then on the two agree by identifier, so a rename
+  name. A type that the reader stores as rows is a reference to a row, also
+  in the interface that the reader states. A source of the same lineage
+  fits it with references to rows of that relation, and with records that a
+  view made from such rows without a change to a field (PLAN-102). The
+  reader gets a reference to each row, with the label of the record or
+  reference that the source gave. If the reader holds the row itself, as in
+  a list that it lent to the source, the reference is one to that row, and a
+  write through it is decided as any other write. Otherwise the reader gets
+  the row's fields with it, each with its own label, and a write through the
+  reference is refused. A record with a computed field, or with a field under
+  the name of another, does not fit. No registry of field identifiers is
+  shared between patterns. The binding stores the map from each of the
+  reader's field identifiers to the source's, and from then on the two agree by identifier, so a rename
   that either lock records keeps the binding. A binding that fails the
   check is refused when it is made.
 - **DATA-35.** A read through a binding whose source refuses, and a read
@@ -582,9 +592,12 @@ name.
   release
   ([FOLLOW-16](25-releases-and-following.md#learning-of-a-release)). A
   reference that names an earlier version makes an instance of the
-  version the space holds. An upgrade that removes or changes the type of
-  an input some stored pattern reference binds is refused, as LIFE-12
-  refuses any upgrade that would break stored state.
+  version the space holds. An upgrade can remove a pattern that a stored
+  pattern reference names, or remove or change an input that it binds. The
+  upgrade is not refused for that. The reference stays stored and equal to
+  itself, but it makes no instance, and a site that applies it shows
+  nothing. The other fields of the row that holds it, and the other rows,
+  are not affected.
 
 - **DATA-79.** A verb reference names a verb of an instance, or a handler
   with its state bound. It holds the instance, the handler, and a

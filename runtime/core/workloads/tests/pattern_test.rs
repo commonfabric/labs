@@ -958,12 +958,13 @@ fn private_values_refuse_the_first_rows() {
 }
 
 #[test]
-fn nested_instance_arguments_check_the_contract_even_when_the_handler_ignores_them() {
+fn a_handler_takes_an_instance_that_gives_less_than_it_declares() {
     let book = r#"import {handler, pattern, type InstanceRef, type PatternState, type Default} from "@commonfabric/pattern-language";
 type Card = { title:string };
 type State = {count:Default<number,0>};
 const append = handler<{items:{piece:InstanceRef<Card>}[]}, State>((_,s)=>{s.count++;});
-export const Book = pattern((s:PatternState<State>)=>({append:append(s),count:s.count}));"#;
+const read = handler<{piece:InstanceRef<Card>}, State>(({piece},s)=>{if(piece.title==="A")s.count+=10;});
+export const Book = pattern((s:PatternState<State>)=>({append:append(s),read:read(s),count:s.count}));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
 import {Book} from "./book.tsx";
 import {Note} from "./note.tsx";
@@ -972,9 +973,12 @@ export const nested = test("nested providers", t=>{
     const note = Note({title:"A"});
     const book = Book({});
     return [
-        ada.sends(book.append, {items:[{piece:note},{piece:book}]}).refused("not-found"),
-        ada.sends(book.append, {items:[{piece:note}]}),
-        ada.sees(book.count, 1)
+        ada.sends(book.append, {items:[{piece:note},{piece:book}]}),
+        ada.sees(book.count, 1),
+        ada.sends(book.read, {piece:note}),
+        ada.sees(book.count, 11),
+        ada.sends(book.read, {piece:book}).refused("handler"),
+        ada.sees(book.count, 11)
     ];
 });"#;
     let plan = compile_test_bundle(&CompileRequest {
@@ -3913,4 +3917,60 @@ export const pages = test("converts each page once", t => {
 });"##;
     let report = list_test(source, tests);
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+/// A page stores lines, and its cards give lines of the page or of their own. Each
+/// field is there in both cases. Only a line of the page can change through the page.
+#[test]
+fn a_page_reads_and_changes_the_lines_that_a_card_returns() {
+    let source = r#"import {handler, pattern, UI, type Default, type InstanceRef, type JSX, type PatternState} from "@commonfabric/pattern-language";
+interface Line { text: string; rank: number; note?: string }
+interface Named { name: string }
+interface Shown { texts: Line[] }
+type CardInput = { lines: Line[] };
+export const Card = pattern<CardInput, { texts: Line[]; named: Named[]; [UI]: JSX.Element }>((s: PatternState<CardInput>) => ({
+  texts: TEXTS, named: s.lines.map(l => ({ name: l.text })), [UI]: <p>card</p>,
+}));
+type Page = { lines: Line[]; cards: Default<{ piece: InstanceRef<Shown> }[], []> };
+const fill = handler<{}, Page>((_, s) => { for (const text of ["a", "b"]) s.lines.push({ text, rank: 2 }); });
+const make = handler<{}, Page>((_, s) => { const piece: InstanceRef<Shown> = Card({ lines: GIVEN }); s.cards.push({ piece }); });
+const up = handler<{}, Page>((_, s) => { for (const c of s.cards) for (const line of c.piece.texts) line.rank = line.rank + 10; });
+export default pattern((s: PatternState<Page>) => ({
+  fill: fill(s), make: make(s), up: up(s),
+  ranks: s.lines.map(l => ({ text: l.text, rank: l.rank })),
+  shown: s.cards.map(c => ({ rows: c.piece.texts.map(t => ({ text: t.text, rank: t.rank, note: t.note ?? "none" })) })),
+  [UI]: <main>page</main>,
+}));"#;
+    let tests = |steps: &str| {
+        format!(
+            r#"import {{test}} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const returned = test("reads the lines of a card", t => {{
+  const ada = t.owner("Ada");
+  const page = Page({{ lines: [] }});
+  return [ada.sends(page.fill, {{}}), ada.sends(page.make, {{}}), {steps}];
+}});"#
+        )
+    };
+    let shared = r#"
+        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 2, note: "none" }, { text: "b", rank: 2, note: "none" }] }]),
+        ada.sends(page.up, {}),
+        ada.sees(page.ranks, [{ text: "a", rank: 12 }, { text: "b", rank: 12 }]),
+        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 12, note: "none" }, { text: "b", rank: 12, note: "none" }] }])"#;
+    let own = r#"ada.sees(page.shown, [{ rows: [{ text: "own", rank: 5, note: "n" }] }])"#;
+    for texts in [
+        "s.lines",
+        "s.lines.toSorted((a, b) => b.rank - a.rank)",
+        "s.lines.filter(l => l.rank > 1)",
+        "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 3)",
+    ] {
+        for (given, steps) in [
+            ("s.lines", shared),
+            ("[{ text: \"own\", rank: 5, note: \"n\" }]", own),
+        ] {
+            let source = source.replace("TEXTS", texts).replace("GIVEN", given);
+            let report = list_test(&source, &tests(steps));
+            assert_eq!(report.kind, ResultKind::Passed, "{given} {texts}: {report}");
+        }
+    }
 }

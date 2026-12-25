@@ -823,3 +823,421 @@ fn a_translation_tells_a_copy_from_a_value_with_selected_fields() {
         );
     }
 }
+
+/// The relation that [`lines`] adds.
+const LINES: RelationId = RelationId(1);
+
+/// Adds a relation of lines and a type for a list of references to them. A line
+/// has a text, a number and an optional note.
+fn lines(plan: &mut ExecutablePlan) -> TypeId {
+    // Two plans without the names of any record are compared by position.
+    named(plan, &[("title", STRING)]);
+    let view = provide(plan, "stored", &line_columns());
+    let row_type = plan.views[&view].row_type;
+    let kind = RefKind::RowRef { row_type };
+    let line = add(plan, TypeDef::Reference { kind });
+    array(plan, line)
+}
+
+/// A function that copies fields of its argument into a record. A row is
+/// resolved first. Each entry is the source of the next column.
+fn copy(row: Option<RelationId>, columns: &[u32]) -> Function {
+    let mut map = function(NO_ARGS, vec![ROW], FunctionKind::Pure);
+    let mut from = ValueId(0);
+    let reads = &mut map.body.instructions;
+    if let Some(relation) = row {
+        let resolve = Operation::RowResolve {
+            relation,
+            row: from,
+        };
+        reads.push(instruction(Some(ROW), resolve));
+        from = ValueId(1);
+    }
+    let first = reads.len() as u32 + 1;
+    reads.extend(columns.iter().map(|&column| {
+        let read = match row {
+            Some(_) => Operation::RowGet {
+                row: from,
+                field: FieldId(column),
+            },
+            None => Operation::RecordGet {
+                record: from,
+                field: column,
+            },
+        };
+        instruction(Some(STRING), read)
+    }));
+    let fields = (0..columns.len() as u32)
+        .map(|field| RecordEntry {
+            field,
+            value: ValueId(first + field),
+        })
+        .collect();
+    let record = Operation::RecordNew { fields };
+    reads.push(instruction(Some(ROW), record));
+    let value = Some(ValueId(reads.len() as u32));
+    map.body.exit = Exit::Return { value };
+    map
+}
+
+/// Adds a sequence `items` with these columns. The nodes follow a scan of the
+/// lines, each on the node before it. Only the comparison reads this plan.
+fn items_of(
+    plan: &mut ExecutablePlan,
+    nodes: impl IntoIterator<Item = Operator>,
+    columns: &[(&str, FieldType)],
+) {
+    let view = provide(plan, "items", columns);
+    plan.interface.sequences.insert(view);
+    let row_type = plan.views[&view].row_type;
+    let query = plan.queries.get_mut(&QueryId(view.0)).unwrap();
+    query.nodes[0].operator = Operator::Scan { relation: LINES };
+    let nodes = nodes.into_iter();
+    query
+        .nodes
+        .extend(nodes.map(|operator| QueryNode { row_type, operator }));
+    query.output.node = NodeId(query.nodes.len() as u32 - 1);
+}
+
+fn edge(node: u32) -> QueryEdge {
+    QueryEdge {
+        node: NodeId(node),
+        row_type: ROW,
+    }
+}
+
+fn mapped(plan: &mut ExecutablePlan, from: u32, map: Function) -> Operator {
+    plan.functions.push(map);
+    Operator::Map {
+        from: edge(from),
+        function: FunctionId(plan.functions.len() as u32 - 1),
+        sub_key: None,
+    }
+}
+
+fn schema(plan: &ExecutablePlan) -> PlanSchema<'_> {
+    PlanSchema {
+        plan,
+        hash: PlanHash([0; 32]),
+    }
+}
+
+/// How a reader that wants references gets `items`.
+fn reads_lines(
+    reader: &ExecutablePlan,
+    list: TypeId,
+    provider: &ExecutablePlan,
+) -> Option<MemberResult> {
+    let items = wants("items", field(list));
+    let (reader, provider) = (schema(reader), schema(provider));
+    let found = reader.array_result(&items, &provider);
+    assert_eq!(reader.gives_field(&items, &provider), found.is_some());
+    found
+}
+
+/// The columns that [`copy`] gives for the three fields of a line.
+fn line_columns() -> [(&'static str, FieldType); 3] {
+    [
+        ("text", field(STRING)),
+        ("rank", field(NUMBER)),
+        ("note", missing(STRING)),
+    ]
+}
+
+#[test]
+fn a_list_of_references_matches_one_of_the_same_relation() {
+    let mut reader = fixture();
+    let list = lines(&mut reader);
+    let mut provider = fixture();
+    let own = lines(&mut provider);
+    let other = provide(&mut provider, "other", &line_columns());
+    let row_type = provider.views[&other].row_type;
+    let kind = RefKind::RowRef { row_type };
+    let other = add(&mut provider, TypeDef::Reference { kind });
+    let other = array(&mut provider, other);
+    let kind = RefKind::RowRef { row_type: STRING };
+    let nothing = add(&mut provider, TypeDef::Reference { kind });
+    let nothing = array(&mut provider, nothing);
+    for (supplied, found) in [(own, true), (other, false), (nothing, false)] {
+        let mut provider = provider.clone();
+        provide(&mut provider, "items", &[("items", field(supplied))]);
+        let result = reads_lines(&reader, list, &provider);
+        assert_eq!(result.is_some(), found, "{supplied:?}");
+        assert!(result.is_none_or(|shape| shape.reads_rows() && shape.value.direct()));
+
+        // The numbers mean something else in another lineage.
+        provider.header.lineage = LineageId([1; 32]);
+        assert!(reads_lines(&reader, list, &provider).is_none());
+    }
+}
+
+/// A list that is sorted, cut or filtered comes with the fields of its rows, and
+/// not with references.
+#[test]
+fn records_of_whole_rows_match_references_to_the_rows() {
+    let mut reader = fixture();
+    let list = lines(&mut reader);
+    let mut provider = fixture();
+    lines(&mut provider);
+    let whole = || copy(Some(LINES), &[0, 1, 2]);
+    let filter = Operator::Filter {
+        from: edge(0),
+        predicate: FunctionId(2),
+    };
+    let first = |filter| Operator::Project {
+        from: edge(0),
+        sources: vec![],
+        arguments: vec![],
+        function: FunctionId(2),
+        filter,
+        first: false,
+    };
+    let cut = Operator::Window {
+        from: edge(0),
+        spec: Window {
+            order: vec![],
+            anchor: WindowAnchor::Start,
+            direction: Direction::Ascending,
+            offset: None,
+            count: QueryArgument::Constant { id: ConstantId(0) },
+        },
+    };
+    let ahead = Operator::Filter {
+        from: edge(1),
+        predicate: FunctionId(2),
+    };
+    for (before, found) in [
+        (filter, true),
+        (first(true), true),
+        (cut, true),
+        // A projection can make other rows, and an edge names an earlier node.
+        (first(false), false),
+        (ahead, false),
+    ] {
+        let mut provider = provider.clone();
+        let map = mapped(&mut provider, 1, whole());
+        items_of(&mut provider, [before.clone(), map], &line_columns());
+        let result = reads_lines(&reader, list, &provider);
+        assert_eq!(result.is_some(), found, "{before:?}");
+        let Some(shape) = result else { continue };
+        assert!(shape.reads_rows() && shape.sequence && !shape.value.direct());
+        assert!([0, 1, 2].iter().all(|&n| shape.selects(FieldId(n))));
+        assert!(!shape.selects(FieldId(3)));
+        let Translation::Row(row) = shape.value else {
+            panic!("{:?}", shape.value)
+        };
+        assert_eq!(row.relation, LINES);
+        let columns = row.columns.iter();
+        let columns: Vec<_> = columns.map(|c| (c.source, c.target, c.optional)).collect();
+        assert_eq!(columns, [(0, 0, false), (1, 1, false), (2, 2, true)]);
+    }
+
+    // A record without a map is the row itself, which a reader gets otherwise.
+    items_of(&mut provider, [], &line_columns());
+    assert!(reads_lines(&reader, list, &provider).is_none());
+}
+
+/// Each map can put a field into another column. The reader finds it there.
+#[test]
+fn a_field_is_followed_through_several_maps() {
+    let mut reader = fixture();
+    let list = lines(&mut reader);
+    let mut provider = fixture();
+    lines(&mut provider);
+    let [text, rank, note] = line_columns();
+    let [text, rank, note] = [text.1, rank.1, note.1];
+    let columns = [("rank", rank), ("note", note), ("text", text)];
+    for (second, found) in [
+        // The first gives note, text, rank, and the second rank, note, text.
+        (copy(None, &[2, 0, 1]), true),
+        // There is no such column.
+        (copy(None, &[2, 0, 7]), false),
+        // The second map gets a record, and not a row.
+        (copy(Some(LINES), &[2, 0, 1]), false),
+    ] {
+        let mut provider = provider.clone();
+        let first = mapped(&mut provider, 0, copy(Some(LINES), &[2, 0, 1]));
+        let second = mapped(&mut provider, 1, second);
+        items_of(&mut provider, [first, second], &columns);
+        let result = reads_lines(&reader, list, &provider);
+        assert_eq!(result.is_some(), found);
+        let Some(Translation::Row(row)) = result.map(|shape| shape.value) else {
+            continue;
+        };
+        let columns = row.columns.iter();
+        let columns: Vec<_> = columns.map(|c| (c.source, c.target)).collect();
+        assert_eq!(columns, [(2, 0), (0, 1), (1, 2)]);
+    }
+}
+
+/// The reader gets a reference to the stored row, so each field that it can read
+/// has to be the stored one.
+#[test]
+fn a_record_that_changes_a_line_does_not_match_a_reference() {
+    let mut reader = fixture();
+    let list = lines(&mut reader);
+    let mut provider = fixture();
+    lines(&mut provider);
+    let whole = || copy(Some(LINES), &[0, 1, 2]);
+    let changed: [fn(&mut Function); 7] = [
+        |map| map.body.parameters.push(ROW),
+        |map| map.body.instructions.clear(),
+        |map| map.body.instructions[1].result = None,
+        |map| {
+            let constant = ConstantId(0);
+            map.body.instructions[1].operation = Operation::Constant { constant };
+        },
+        |map| {
+            let row = ValueId(0);
+            let relation = RelationId(0);
+            map.body.instructions[0].operation = Operation::RowResolve { relation, row };
+        },
+        |map| {
+            map.body.instructions.pop();
+        },
+        |map| map.body.exit = Exit::Return { value: None },
+    ];
+    for (n, change) in changed.into_iter().enumerate() {
+        let mut provider = provider.clone();
+        let mut map = whole();
+        change(&mut map);
+        let map = mapped(&mut provider, 0, map);
+        items_of(&mut provider, [map], &line_columns());
+        assert!(reads_lines(&reader, list, &provider).is_none(), "{n}");
+    }
+
+    // A record can hold the row or its argument, which are no fields of it.
+    let mut map = whole();
+    let Operation::RecordNew { fields } = &mut map.body.instructions[4].operation else {
+        panic!("{map:?}")
+    };
+    fields[0].value = ValueId(1);
+    let map = mapped(&mut provider, 0, map);
+    items_of(&mut provider, [map], &line_columns());
+    assert!(reads_lines(&reader, list, &provider).is_none());
+}
+
+#[test]
+fn only_a_shared_stored_relation_gives_its_rows() {
+    let mut reader = fixture();
+    let list = lines(&mut reader);
+    let mut provider = fixture();
+    lines(&mut provider);
+    let map = mapped(&mut provider, 0, copy(Some(LINES), &[0, 1, 2]));
+    items_of(&mut provider, [map], &line_columns());
+    assert!(reads_lines(&reader, list, &provider).is_some());
+    let changed: [Change; 4] = [
+        |plan| plan.relations.get_mut(&LINES).unwrap().scope = Scope::PerUser,
+        |plan| {
+            plan.relations.get_mut(&LINES).unwrap().source = RelationSource::Occurrences {
+                member: FieldId(0),
+                order: FieldId(1),
+            };
+        },
+        |plan| {
+            plan.relations.remove(&LINES);
+        },
+        |plan| plan.header.lineage = LineageId([1; 32]),
+    ];
+    for (n, change) in changed.into_iter().enumerate() {
+        let mut provider = provider.clone();
+        change(&mut provider);
+        assert!(reads_lines(&reader, list, &provider).is_none(), "{n}");
+    }
+
+    // The rows of another relation are not lines, even with the same fields.
+    let other = provide(&mut provider, "other", &line_columns());
+    let relation = RelationId(other.0 + 1);
+    let map = mapped(&mut provider, 0, copy(Some(relation), &[0, 1, 2]));
+    let view = provider.interface.sequences.iter().next().copied().unwrap();
+    let query = provider.queries.get_mut(&QueryId(view.0)).unwrap();
+    query.nodes[0].operator = Operator::Scan { relation };
+    query.nodes[1].operator = map;
+    assert!(reads_lines(&reader, list, &provider).is_none());
+}
+
+/// Two versions of a pattern can differ in the fields of a line.
+#[test]
+fn a_reader_needs_each_field_that_its_line_requires() {
+    let mut reader = fixture();
+    let list = lines(&mut reader);
+    let mut provider = fixture();
+    lines(&mut provider);
+    let maybe = optional(&mut provider, STRING);
+    let [text, rank, note] = line_columns();
+    let found = |copied: &[u32], columns: &[(&str, FieldType)]| {
+        let mut provider = provider.clone();
+        let map = mapped(&mut provider, 0, copy(Some(LINES), copied));
+        items_of(&mut provider, [map], columns);
+        let shape = reads_lines(&reader, list, &provider)?;
+        let Translation::Row(row) = shape.value else {
+            panic!("{:?}", shape.value)
+        };
+        Some(row.columns.len())
+    };
+    let all = [text.clone(), rank.clone(), note];
+    assert_eq!(found(&[0, 1, 2], &all), Some(3));
+    // The note can be absent. The rank cannot.
+    assert_eq!(found(&[0, 1], &[text.clone(), rank.clone()]), Some(2));
+    assert_eq!(found(&[0], std::slice::from_ref(&text)), None);
+    let optional_rank = ("rank", missing(NUMBER));
+    assert_eq!(found(&[0, 1], &[text.clone(), optional_rank]), None);
+    assert_eq!(
+        found(&[0, 1], &[text.clone(), ("rank", field(STRING))]),
+        None
+    );
+    // The output leaves out a column that the record has.
+    assert_eq!(found(&[0, 1], std::slice::from_ref(&text)), None);
+    // A list that is cut gives an optional field as an optional value.
+    let cut = [text.clone(), rank.clone(), ("note", field(maybe))];
+    assert_eq!(found(&[0, 1, 2], &cut), Some(3));
+    let required = [text, ("rank", field(maybe))];
+    assert_eq!(found(&[0, 1], &required), None);
+}
+
+#[test]
+fn a_translation_tells_whether_it_gives_references() {
+    let row = || {
+        Box::new(Translation::Row(StoredRow {
+            relation: LINES,
+            columns: vec![],
+        }))
+    };
+    let copy = || Box::new(Translation::Copy);
+    let held = |value: Box<Translation>| {
+        Translation::Record(vec![MemberColumn {
+            source: 0,
+            target: 0,
+            optional: false,
+            value: *value,
+        }])
+    };
+    let union = |second: Box<Translation>| {
+        Translation::Union(PlanTable::from([(0, *copy()), (1, *second)]))
+    };
+    let shape = |value| MemberResult {
+        view: VIEW,
+        sequence: false,
+        wrap: false,
+        column: None,
+        value,
+    };
+    let around: [fn(Box<Translation>) -> Translation; 4] = [
+        Translation::Array,
+        Translation::Map,
+        Translation::Optional,
+        Translation::OptionalColumn,
+    ];
+    for (value, found) in [(row(), true), (copy(), false)] {
+        assert!(
+            around
+                .iter()
+                .all(|a| shape(a(value.clone())).reads_rows() == found)
+        );
+        assert_eq!(shape(held(value.clone())).reads_rows(), found);
+        assert_eq!(shape(union(value.clone())).reads_rows(), found);
+        assert_eq!(shape(*value).reads_rows(), found);
+    }
+    assert!(shape(Translation::Reference).reads_rows());
+    assert!(!Translation::Reference.selects_fields() && row().selects_fields());
+}

@@ -341,6 +341,15 @@ impl Row {
 }
 
 impl World {
+    /// Finds a row that a reference names. It can be one that another instance
+    /// gave this reader.
+    pub(crate) fn referenced(&self, session: &crate::cfc::Session, key: &RowKey) -> Option<&Row> {
+        match self.references.get(key) {
+            Some(read) => read.get(session).ok(),
+            None => self.rows.get(key),
+        }
+    }
+
     /// Returns whether a display may show the existence and all contents of each row.
     pub fn visible(&self, display: &Clearance, labels: &mut LabelDictionary) -> bool {
         self.rows.values().all(|row| {
@@ -350,6 +359,15 @@ impl World {
                     .values()
                     .all(|field| crate::cfc::readable(field, display, labels) == Ok(true))
         })
+    }
+
+    /// Whether the reader does not get some member of another instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lacks_member(&self) -> bool {
+        let mut members = self.member_unavailable.values();
+        let mut queries = self.member_queries.values().flat_map(PlanTable::values);
+        members.any(|status| !matches!(*status.value, crate::Value::Bool(false)))
+            || queries.any(Result::is_err)
     }
 }
 
@@ -503,15 +521,13 @@ pub struct World {
     /// Labeled absence or refusal decisions, independent of the withheld
     /// payload. A member is readable at `false` and refused at `true`. The
     /// reason `Syncing` marks one whose source is still loading or cannot be
-    /// reached.
+    /// reached, and `Error` one that the source failed to supply.
     pub member_unavailable: PlanTable<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
     /// Reader-scoped targets for parameterized queries. The client receives
-    /// the projected result, never a provider's private execution frame.
+    /// the projected result, never a provider's private execution frame. A query
+    /// that the provider does not have gives the reason instead.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_queries: PlanTable<
-        (Id, InterfaceId),
-        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
-    >,
+    pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,

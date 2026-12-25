@@ -68,10 +68,24 @@ pub(super) enum ReferenceShape {
     Query(Box<SemanticType>),
     Members(u32),
     PerRow(u32, Box<SemanticType>),
-    Pattern(u32),
+    Pattern(Contract),
     Verb(Box<SemanticType>),
-    Instance(u32),
+    Instance(Contract),
 }
+
+/// The number of the contract that a plan gives a reference. It does not count in
+/// a comparison, because only the reference itself is stored.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct Contract(u32);
+
+impl PartialEq for Contract {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Contract {}
 
 impl FieldTypeShape {
     pub(super) fn derive(plan: &ExecutablePlan, field: &FieldType) -> Result<Self, &'static str> {
@@ -214,9 +228,13 @@ impl SemanticType {
                     RefKind::PerRowRef { interface, owner } => {
                         ReferenceShape::PerRow(interface.0, child(*owner)?)
                     }
-                    RefKind::PatternRef { interface } => ReferenceShape::Pattern(interface.0),
+                    RefKind::PatternRef { interface } => {
+                        ReferenceShape::Pattern(Contract(interface.0))
+                    }
                     RefKind::Verb { signature } => ReferenceShape::Verb(child(*signature)?),
-                    RefKind::Instance { interface } => ReferenceShape::Instance(interface.0),
+                    RefKind::Instance { interface } => {
+                        ReferenceShape::Instance(Contract(interface.0))
+                    }
                 })
             }
             TypeDef::Signature { parameters, result } => Self::Signature(

@@ -547,7 +547,7 @@ struct Projection {
     search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
-    origins: BTreeMap<SubPlanUseId, pattern::Origin>,
+    origins: pattern::Origins,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
@@ -1821,7 +1821,7 @@ impl Execution<'_> {
         let patterns = if let Some(live) = self.live
             && installed.branch.is_none()
         {
-            pattern::extract(live.core.store(), &live.application.plans, plan, &mut rows)?
+            pattern::extract(live.core.store(), plan, &mut rows)?
         } else {
             vec![]
         };
@@ -1952,7 +1952,7 @@ impl Execution<'_> {
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
-                BTreeMap::new(),
+                Default::default(),
                 BTreeMap::new(),
             )
         } else {
@@ -1976,9 +1976,9 @@ impl Execution<'_> {
             }
             *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
-            let mut origins = BTreeMap::new();
+            let mut origins = pattern::Origins::default();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
+                item.restore(plan, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {

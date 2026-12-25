@@ -51,7 +51,7 @@ mod facts;
 mod flows;
 mod imports;
 mod member_query;
-pub use member_query::{MemberColumn, MemberQuery, MemberResult, Translation};
+pub use member_query::{MemberColumn, MemberQuery, MemberResult, StoredRow, Translation};
 mod lookup;
 mod profile;
 mod query;
