@@ -2,22 +2,24 @@
 
 const fallback = new WeakMap<object, Map<string, unknown>>();
 
-/** Applies a single change while the transaction still owns the record. */
+/** Records to write by key. An `undefined` value removes the record. */
+export type RecordChanges = Iterable<readonly [key: string, value: unknown]>;
+
+/** Applies all changes while the transaction still owns the records it read. */
 function transact(
   scope: object,
-  key: string,
-  change?: (value: unknown) => unknown,
-): Promise<unknown> {
+  keys: readonly string[],
+  change?: (values: unknown[]) => RecordChanges,
+): Promise<unknown[]> {
   if (typeof indexedDB === "undefined" && typeof document === "undefined") {
     let records = fallback.get(scope);
     if (!records) fallback.set(scope, records = new Map());
-    const value = structuredClone(records.get(key));
-    if (change) {
-      const next = change(value);
+    const values = keys.map((key) => structuredClone(records.get(key)));
+    for (const [key, next] of change?.(values) ?? []) {
       if (next === undefined) records.delete(key);
       else records.set(key, structuredClone(next));
     }
-    return Promise.resolve(value);
+    return Promise.resolve(values);
   }
   return new Promise((resolve, reject) => {
     const open = indexedDB.open("cf.row");
@@ -28,16 +30,20 @@ function transact(
       try {
         const tx = db.transaction("records", change ? "readwrite" : "readonly");
         const store = tx.objectStore("records");
-        const request = store.get(key);
+        const requests = keys.map((key) => store.get(key));
+        const values = () => requests.map((request) => request.result);
         tx.onabort = () =>
           reject(tx.error ?? new Error("Record transaction aborted"));
-        tx.oncomplete = () => resolve(request.result);
-        if (change) {
-          request.onsuccess = () => {
+        tx.oncomplete = () => resolve(values());
+        const last = requests.at(-1);
+        if (change && last) {
+          // Requests of one transaction complete in order.
+          last.onsuccess = () => {
             try {
-              const next = change(request.result);
-              if (next === undefined) store.delete(key);
-              else store.put(next, key);
+              for (const [key, next] of change(values())) {
+                if (next === undefined) store.delete(key);
+                else store.put(next, key);
+              }
             } catch (error) {
               tx.abort();
               reject(error);
@@ -55,11 +61,18 @@ function transact(
 
 /** Resolves writes only after commit. A missing IndexedDB scopes memory to the caller. */
 export function binaryRecords(scope: object = globalThis) {
+  const update = async (key: string, change: (value: unknown) => unknown) =>
+    (await transact(scope, [key], ([value]) => [[key, change(value)]]))[0];
   return {
-    read: (key: string) => transact(scope, key),
-    write: (key: string, value: unknown) => transact(scope, key, () => value),
-    update: (key: string, change: (value: unknown) => unknown) =>
-      transact(scope, key, change),
+    read: async (key: string) => (await transact(scope, [key]))[0],
+    write: (key: string, value: unknown) => update(key, () => value),
+    update,
+
+    /** Reads the records of `keys`, at least one, and applies the changes. */
+    transaction: (
+      keys: readonly string[],
+      change: (values: unknown[]) => RecordChanges,
+    ) => transact(scope, keys, change),
   };
 }
 

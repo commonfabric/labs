@@ -17,6 +17,8 @@ import {
   type SubscribeMessage,
   viewRefusalMessage,
 } from "../protocol/mod.ts";
+import { replaceField } from "../protocol/binary.ts";
+import type { KeptPlans } from "../host/kept-plans.ts";
 import type { Delivery } from "./connection.ts";
 
 // A busy receipt waits for the worker just like a terminal one. Once the
@@ -54,6 +56,7 @@ interface OpeningView {
 /** Routes the ordered wire stream before a view or directory consumes it. */
 export class EngineSession {
   readonly #socket: WebSocket;
+  readonly #kept?: Pick<KeptPlans, "fill">;
   readonly #views = new Map<number, EngineView>();
   readonly #detached = new Map<string, (outcome: EventOutcome) => void>();
   #subscription = firstMount;
@@ -61,8 +64,10 @@ export class EngineSession {
   #request = 0;
   #opening?: OpeningView;
 
-  constructor(socket: WebSocket) {
+  /** Constructs an instance on a socket whose `open` named the kept plans. */
+  constructor(socket: WebSocket, kept?: Pick<KeptPlans, "fill">) {
     this.#socket = socket;
+    this.#kept = kept;
     onSigningLookup(socket, (seq) => this.#advance(seq));
     socket.addEventListener("close", () => {
       for (const view of this.#views.values()) view.close();
@@ -205,6 +210,14 @@ export class EngineSession {
   /** Checks the wire sequence once. Only directory deliveries enter its history. */
   receive(message: Delivery, bytes: Bytes): Delivery | undefined {
     this.#advance(message.seq);
+    if (message.kind === "first" && this.#kept) {
+      // Every later reader finds the plans as if the server had sent them.
+      const plans = this.#kept.fill(message.plans);
+      if (plans !== message.plans) {
+        bytes = replaceField(bytes, message.plans, plans);
+        message = { ...message, plans };
+      }
+    }
     if (message.kind === "interaction-failure") {
       if (this.#settleDetached(rejection(message))) return;
     }

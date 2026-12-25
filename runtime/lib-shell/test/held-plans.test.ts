@@ -1,0 +1,393 @@
+import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
+
+import { binaryRecords, recordBytes } from "@commonfabric/client/host";
+import {
+  type Bytes,
+  decodeControl,
+  encodeControl,
+  encodeMessage,
+  type FirstMessage,
+  type Open,
+} from "@commonfabric/client/protocol";
+import { sha256 } from "@commonfabric/content-hash";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import {
+  encodeDelegation,
+  fullScope,
+  issueDelegation,
+  SigningKey,
+  welcomeStatement,
+} from "../../client/src/identity/mod.ts";
+import { writePlanTable } from "../../client/src/protocol/plan-table.ts";
+import { connectDevice, DeviceIdentity } from "../src/row/mod.ts";
+import { spaceDigest } from "../src/row/device-identity.ts";
+import { boundWelcome, savedDevice } from "./device.fixture.ts";
+
+const offers = ["base", "held-plans"];
+const plan = Uint8Array.of(1, 2, 3);
+const hash = sha256(plan).toHex();
+const whole = writePlanTable(new Map([[hash, plan]]));
+const named = writePlanTable(new Map([[hash, new Uint8Array()]]));
+
+/**
+ * Waits one turn of the event loop. Without IndexedDB, the storage completes
+ * within one.
+ */
+function turn() {
+  return new Promise((resolve) => setTimeout(resolve));
+}
+
+/** A browser with a linked device, and the deployment that it opens. */
+class Browser {
+  /** The browser's storage, with nothing in the legacy text store. */
+  readonly storage = { getItem: () => null, removeItem() {} };
+
+  /** Every `open` that the deployment's server received. */
+  readonly sent: Bytes[] = [];
+
+  readonly #server = new SigningKey();
+
+  /** Links a new device key to `person`, as signing in does. */
+  link(person: SigningKey, lifetimeMs = 60_000) {
+    return DeviceIdentity.link(
+      this.storage,
+      () => Promise.resolve(person),
+      this.#server.did,
+      BigInt(Date.now() + lifetimeMs),
+      () => Promise.resolve(),
+    );
+  }
+
+  /** Links the key of a request to `person`, as a host does. */
+  accept(person: SigningKey) {
+    const request = DeviceIdentity.request(this.storage);
+    const now = BigInt(Date.now());
+    return request.accept(
+      encodeDelegation(issueDelegation(person, {
+        kind: "represents",
+        delegate: request.did,
+        scope: fullScope,
+        notBefore: now,
+        expires: now + 60_000n,
+        server: this.#server.did,
+      })),
+      person.did,
+    );
+  }
+
+  /**
+   * Opens a session for the personal space of `device`'s principal, with a
+   * server that offers `offered`.
+   *
+   * @returns The connection, the `open` that the server received, and a
+   *   function that delivers a message.
+   */
+  async open(device: DeviceIdentity, offered = offers) {
+    const nonce = new Uint8Array(16);
+    const now = BigInt(Date.now());
+    const listening = Promise.withResolvers<void>();
+    const opened = Promise.withResolvers<Open>();
+    const key = this.#server;
+    const { sent } = this;
+    const deliver = (bytes: Bytes) => {
+      socket.dispatchEvent(new MessageEvent("message", { data: bytes.buffer }));
+    };
+    class Peer extends EventTarget {
+      set onmessage(listener: (event: Event) => void) {
+        this.addEventListener("message", listener);
+      }
+
+      override addEventListener(
+        ...args: Parameters<EventTarget["addEventListener"]>
+      ) {
+        super.addEventListener(...args);
+        if (args[0] === "message") listening.resolve();
+      }
+    }
+    const socket = Object.assign(new Peer(), {
+      readyState: Number(WebSocket.OPEN),
+      url: "wss://server.invalid/socket",
+      close() {
+        socket.readyState = WebSocket.CLOSED;
+        socket.dispatchEvent(new CloseEvent("close"));
+      },
+      send(bytes: Bytes) {
+        // The other messages are subscriptions, which `page()` answers.
+        if (bytes[5] !== 14) return;
+        const open = decodeControl(bytes);
+        sent.push(bytes);
+        if (open.kind !== "open") throw new Error("Expected open");
+        opened.resolve(open);
+        deliver(encodeControl(boundWelcome(
+          {
+            kind: "welcome",
+            principal: device.principal,
+            expires: now + 30_000n,
+            renewalNonce: nonce,
+            retryWindowMs: 1n,
+            limits: { message: 65536, window: 1, eventsPerSecond: 1 },
+            token: new Uint8Array(32),
+            serverKey: key.publicKey,
+            serverSignature: key.signCoseSign1(
+              welcomeStatement(open.clientNonce, device.principal),
+            ),
+          },
+          key.did,
+          nonce,
+          open,
+        )));
+      },
+    });
+    const pending = connectDevice(
+      {
+        base: new URL("https://server.invalid/"),
+        identity: key.did,
+        channels: {
+          open: () =>
+            Promise.resolve({ socket: socket as unknown as WebSocket }),
+          refresh: () => Promise.resolve(),
+          close: () => socket.close(),
+        },
+      },
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening.promise;
+    // Here the connection takes longer than the read.
+    await turn();
+    deliver(encodeControl({
+      kind: "challenge",
+      identity: key.did,
+      nonce,
+      time: now,
+      offers: offered,
+      requires: [],
+    }));
+    return { connection: await pending, open: await opened.promise, deliver };
+  }
+
+  /** Opens a page whose plans the server sends as `table`. */
+  async page(device: DeviceIdentity, table: Bytes, offered = offers) {
+    const { connection, open, deliver } = await this.open(device, offered);
+    const space = spaceDigest(device.principal);
+    const view = connection.engine.mount();
+    const screen = view.open({
+      space,
+      instance: "33".repeat(32),
+      view: 0,
+      subId: 1,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 1 },
+      includeChanges: true,
+    });
+    deliver(encodeMessage({
+      kind: "first",
+      seq: 1n,
+      subId: view.subId,
+      requestId: 1,
+      generation: 7n,
+      positions: { space: 5n, user: 6n },
+      plans: table,
+      identifiers: Uint8Array.of(4),
+      labels: Uint8Array.of(5),
+      rows: Uint8Array.of(6),
+      supportRows: Uint8Array.of(7),
+      changes: Uint8Array.of(8),
+    } as FirstMessage));
+    const { plans } = await screen;
+    connection.keepPlans(space, plans);
+    await turn();
+    connection.socket.close();
+    return { open, plans };
+  }
+
+  /** Returns the keys and values of the records with plans. */
+  async records() {
+    const store = binaryRecords(this.storage);
+    const list = await store.read("cf.row.plans");
+    if (list === undefined) return [];
+    if (!Array.isArray(list)) throw new Error("Expected a list");
+    return await Promise.all(
+      list.map(async (key) => [String(key), await store.read(key)] as const),
+    );
+  }
+}
+
+/** Returns the hashes that an `open` names. */
+function claim(open: Open) {
+  return open.heldPlans?.map((bytes) => bytes.toHex());
+}
+
+describe("held plans", () => {
+  it("are named by the next page, which gets them from its storage", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+
+    const first = await browser.page(device, whole);
+    const second = await browser.page(device, named);
+
+    expect(claim(first.open)).toBeUndefined();
+    expect(first.open.understands).not.toContain("held-plans");
+    expect(claim(second.open)).toEqual([hash]);
+    expect(second.open.understands).toContain("held-plans");
+    expect(second.plans).toEqual(whole);
+  });
+
+  it("are not named to a server that does not offer the feature", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+
+    const { open, plans } = await browser.page(device, whole, ["base"]);
+
+    expect(claim(open)).toBeUndefined();
+    expect(open.understands).not.toContain("held-plans");
+    expect(plans).toEqual(whole);
+  });
+
+  it("are not named to another deployment than the one that sent them", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+    const other = new Browser();
+
+    await expect(other.open(device)).rejects.toThrow("for another server");
+
+    expect(other.sent).toEqual([]);
+  });
+
+  it("are not named when they are damaged, and the page opens", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+    const [[key]] = await browser.records();
+    await binaryRecords(browser.storage).update(key, (record) => {
+      if (!recordBytes(record)) throw new Error("Expected a table");
+      record[record.length - 1] ^= 1;
+      return record;
+    });
+
+    const { open, plans } = await browser.page(device, whole);
+
+    expect(claim(open)).toBeUndefined();
+    expect(plans).toEqual(whole);
+    // That page repaired the entry.
+    expect(claim((await browser.page(device, named)).open)).toEqual([hash]);
+  });
+
+  it("are not stored when the link cannot be read, and the page stays open", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await binaryRecords(browser.storage).write("cf.row.device.v1", {
+      chain: [Uint8Array.of(1)],
+    });
+    using warn = stub(console, "warn");
+
+    const { plans } = await browser.page(device, whole);
+
+    expect(plans).toEqual(whole);
+    expect(await browser.records()).toEqual([]);
+    expect(warn.calls.map(({ args }) => args[0])).toEqual([
+      "Cannot keep the plans",
+    ]);
+  });
+
+  it("are not stored when the saved record has no link", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await binaryRecords(browser.storage).write("cf.row.device.v1", {
+      chain: [],
+    });
+
+    const { plans } = await browser.page(device, whole);
+
+    expect(plans).toEqual(whole);
+    expect(await browser.records()).toEqual([]);
+  });
+
+  it("are not stored for a page of another space than the session's", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    const { connection } = await browser.open(device);
+
+    connection.keepPlans("44".repeat(32), whole);
+    await turn();
+
+    expect(await browser.records()).toEqual([]);
+  });
+
+  it("are removed when the link is removed", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+    const [[key]] = await browser.records();
+
+    await DeviceIdentity.unlink(browser.storage);
+
+    expect(await browser.records()).toEqual([]);
+    expect(await binaryRecords(browser.storage).read(key)).toBeUndefined();
+    // A tab that is still open cannot bring them back.
+    await browser.page(device, whole);
+    expect(await browser.records()).toEqual([]);
+  });
+
+  for (const way of ["link", "accept"] as const) {
+    it(`are removed when \`${way}()\` signs another person in`, async () => {
+      const browser = new Browser();
+      const before = await browser.link(new SigningKey());
+      await browser.page(before, whole);
+      const [[key]] = await browser.records();
+      const person = new SigningKey();
+
+      const device = await browser[way](person);
+
+      expect((await savedDevice(browser.storage)).principal).toBe(person.did);
+      expect(await binaryRecords(browser.storage).read(key)).toBeUndefined();
+      await browser.page(before, whole);
+      expect(await browser.records()).toEqual([]);
+      const { open } = await browser.page(device, whole);
+      expect(claim(open)).toBeUndefined();
+    });
+  }
+
+  it("are removed when the saved link has expired", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+
+    const restored = await DeviceIdentity.restore(
+      browser.storage,
+      () => device.expires,
+    );
+
+    expect(restored).toBeUndefined();
+    expect(await browser.records()).toEqual([]);
+  });
+
+  it("are removed when the server withdraws the session's authority", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+    const { deliver } = await browser.open(device);
+
+    deliver(encodeControl({ kind: "closing", reason: "authority" }));
+    await turn();
+
+    expect(await browser.records()).toEqual([]);
+  });
+
+  it("stay when the server closes the session for another reason", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+    const { deliver } = await browser.open(device);
+
+    deliver(encodeControl({ kind: "closing", reason: "features" }));
+    await turn();
+
+    expect(await browser.records()).toHaveLength(1);
+  });
+});

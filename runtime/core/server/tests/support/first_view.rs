@@ -31,17 +31,27 @@ pub(super) async fn open(
     signer: u8,
     addresses: &[&[u8]],
 ) -> (Socket, Control) {
+    let fields = addresses.iter().map(|address| (15, *address));
     let features = [FIRST_VIEW, FIRST_DRAWING];
-    open_with(addr, instance, kind, signer, addresses, &features).await
+    open_with(
+        addr,
+        instance,
+        kind,
+        signer,
+        &fields.collect::<Vec<_>>(),
+        &features,
+    )
+    .await
 }
 
-/// Opens an engine that lists these features when it names an address.
+/// Opens a session whose signed `open` ends with the given tagged fields. It
+/// lists these features if there is a field.
 pub(super) async fn open_with(
     addr: SocketAddr,
     instance: [u8; 32],
     kind: ClientKind,
     signer: u8,
-    addresses: &[&[u8]],
+    fields: &[(u8, &[u8])],
     features: &[&str],
 ) -> (Socket, Control) {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
@@ -62,7 +72,7 @@ pub(super) async fn open_with(
     let signature = open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap();
     let mut requires = vec!["base".into()];
     let client_nonce = [1; 16];
-    if !addresses.is_empty() {
+    if !fields.is_empty() {
         understands.extend(features.iter().map(|name| name.to_string()));
         understands.push("d52".into());
         requires.push("d52-compact".into());
@@ -80,7 +90,7 @@ pub(super) async fn open_with(
         client: None,
     });
     let mut bytes = open.encode().unwrap();
-    if addresses.is_empty() {
+    if fields.is_empty() {
         let reply = Control::decode(&exchange(&mut s, bytes).await).unwrap();
         return (s, reply);
     }
@@ -90,16 +100,16 @@ pub(super) async fn open_with(
         welcome: None,
     };
     bytes = binding.attach(&bytes).unwrap();
-    let (tag, mut fields) = Reader::message(&bytes).unwrap();
+    let (tag, mut signed) = Reader::message(&bytes).unwrap();
     let mut writer = Writer::message(tag);
     writer
-        .u32(fields.u32().unwrap() + addresses.len() as u32)
+        .u32(signed.u32().unwrap() + fields.len() as u32)
         .unwrap();
-    writer.bytes(fields.remaining()).unwrap();
-    for address in addresses {
-        writer.byte(15).unwrap();
-        writer.len(address.len()).unwrap();
-        writer.bytes(address).unwrap();
+    writer.bytes(signed.remaining()).unwrap();
+    for (tag, field) in fields {
+        writer.byte(*tag).unwrap();
+        writer.len(field.len()).unwrap();
+        writer.bytes(field).unwrap();
     }
     let response = exchange(&mut s, writer.finish_fields()).await;
     let reply = Control::decode(&response).unwrap();

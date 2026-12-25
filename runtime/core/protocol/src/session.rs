@@ -17,6 +17,10 @@ pub const FIRST_VIEW: &str = "first-view";
 /// The page draws the changes of a first message before its core has rendered.
 pub const FIRST_DRAWING: &str = "first-drawing";
 
+/// The server accepts, in field 17 of an engine open, the hashes of plans that
+/// the client kept. It leaves the bytes of those plans out of each `first`.
+pub const HELD_PLANS: &str = "held-plans";
+
 /// Requests one more challenge on an authenticated connection.
 pub const FURTHER: u8 = 30;
 

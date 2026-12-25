@@ -55,6 +55,14 @@ T-REPLICA-11
 T-REPLICA-12
 T-REPLICA-13
 T-REPLICA-14
+
+# Client replica: the plans that a browser keeps. Run by
+# client/test/host/kept-plans.test.ts and lib-shell/test/held-plans.test.ts.
+T-REPLICA-15
+
+# Connection and compatibility: the plans that an `open` names. Run by
+# server/tests/describe_read.rs and server/src/session/held_plans.rs.
+T-CONN-17
 T-SERVER-19
 
 # Identity and delegation: a device linked by the holder of a root key.
