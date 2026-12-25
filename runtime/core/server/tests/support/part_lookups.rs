@@ -192,7 +192,9 @@ pub(super) async fn send(
                 tokio::time::sleep(time).await;
             }
             Outcome::Committed { .. } => return None,
-            Outcome::Refused { reason } => return Some(reason.class()),
+            Outcome::Refused { reason } | Outcome::Rejected { reason } => {
+                return Some(reason.class());
+            }
             _ => panic!("{reply:?}"),
         }
     }

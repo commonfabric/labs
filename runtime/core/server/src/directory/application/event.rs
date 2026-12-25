@@ -2836,6 +2836,7 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
+                let mut protected = BTreeMap::new();
                 for &(id, interface) in edges.union(&wishes) {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
@@ -2869,9 +2870,6 @@ impl Execution<'_> {
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
-                        // An argument does not say that its instance is protected.
-                        // A handler could store it where others can read it.
-                        .filter(|_| target.is_some() || wished || labels.is_public(&audience))
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
@@ -2886,6 +2884,13 @@ impl Execution<'_> {
                         self.application.remote.borrow_mut().missing.clear();
                         return Err(class);
                     }
+                    if target.is_none() && !wished && !labels.is_public(&audience) {
+                        protected.insert(id, audience);
+                    }
+                }
+                if !protected.is_empty() {
+                    super::inputs::observe_instances(&mut argument, &protected, &mut labels)
+                        .ok_or(ReasonClass::Policy)?;
                 }
                 if self.application.awaits_image() {
                     return Err(ReasonClass::Unavailable);
