@@ -372,6 +372,9 @@ pub(in crate::directory) struct Foreign {
     audience: Label,
     expiry: ProviderExpiry,
     exports: Option<PreparedExports>,
+    /// The homes in which the provider, or an instance that it reads, looks up a
+    /// wish.
+    wished: std::collections::BTreeSet<Space>,
     rows: Vec<ProviderRow>,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
@@ -476,14 +479,11 @@ impl ProviderRow {
 }
 
 impl Foreign {
+    /// The spaces that the provider reads by an address. A wish that it looks up
+    /// in a home is in `wished`.
     pub(in crate::directory) fn upstream(&self) -> impl Iterator<Item = Space> + '_ {
-        self.exports.iter().flat_map(|e| {
-            e.sources
-                .keys()
-                .chain(e.homes.keys())
-                .chain(&e.remote)
-                .copied()
-        })
+        let exports = self.exports.iter();
+        exports.flat_map(|e| e.sources.keys().chain(&e.remote).copied())
     }
 
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
@@ -1020,6 +1020,7 @@ impl Live {
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 self.record_head(address.space, &head)?;
+                worker.wished.borrow_mut().extend(&source.wished);
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
@@ -1601,6 +1602,9 @@ impl Live {
                 );
             }
         }
+        if external.is_some() {
+            live.application.wished.take();
+        }
         let mut nested = if let Some(address) = external {
             let mut execution = live.execution();
             execution.capture = Some(Capture::Provider);
@@ -1781,6 +1785,11 @@ impl Live {
         // Values that cannot be reused still record what they read, so that a
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;
+        let mut wished = Default::default();
+        if external.is_some() {
+            wished = live.application.wished.take();
+            self.application.wished.borrow_mut().extend(&wished);
+        }
         if (cacheable || prepared)
             && let Some(address) = external
             && let Some(head) = self
@@ -1811,6 +1820,7 @@ impl Live {
                 audience: super::super::views::members_label(live),
                 expiry: nested.provider_expiry,
                 exports: prepared.then_some(exports),
+                wished,
                 rows,
                 policy: nested.policy.clone(),
                 classes,

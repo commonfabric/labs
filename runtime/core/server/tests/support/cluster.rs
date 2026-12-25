@@ -6,6 +6,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use commonfabric_core_abi::{
@@ -18,7 +19,7 @@ use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     describe::Type,
     interaction::{self, Action, Authority, Body, Event, Invocation, Signed},
-    payload::{Edit, decode_projection},
+    payload::{Changes, Edit, Field, decode_projection},
     session::{ClientKind, CoreSupport},
 };
 use commonfabric_core_server::{
@@ -397,33 +398,68 @@ impl Session {
         }
     }
 
+    /// The edits of the next update of the followed view.
+    async fn edits(&mut self) -> Changes<Field> {
+        let (rows, delta) = loop {
+            match self.next().await {
+                ServerMessage::First(first) => break (first.rows, false),
+                ServerMessage::Frame(mut frame) if !frame.deltas.is_empty() => {
+                    break (frame.deltas.remove(0).delta, true);
+                }
+                ServerMessage::Refusal(refusal) => panic!("No view: {:?}", refusal.reason),
+                _ => {}
+            }
+        };
+        decode_projection(&rows, delta).unwrap()
+    }
+
+    /// The texts that the next update of the followed view shows.
+    pub async fn update(&mut self) -> Vec<String> {
+        let edits = self.edits().await;
+        let updates = edits.values().flatten().filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        });
+        let values = updates.flat_map(|fields| fields.values().flatten());
+        let mut texts = vec![];
+        values
+            .filter_map(|field| field.value.as_ref())
+            .for_each(|value| add_texts(value, &mut texts));
+        texts
+    }
+
     /// Reads updates of the followed view until one shows `name`. Returns the
     /// other texts that it showed first.
     pub async fn shows(&mut self, name: &str) -> Vec<String> {
         let mut before = vec![];
         loop {
-            let (rows, delta) = match self.next().await {
-                ServerMessage::First(first) => (first.rows, false),
-                ServerMessage::Frame(mut frame) if !frame.deltas.is_empty() => {
-                    (frame.deltas.remove(0).delta, true)
+            for text in self.update().await {
+                if text == name {
+                    return before;
                 }
-                _ => continue,
-            };
-            for edit in decode_projection(&rows, delta).unwrap().values().flatten() {
-                let Edit::Update { fields, .. } = edit else {
-                    continue;
-                };
-                for field in fields.values().flatten() {
-                    if let Some(Value::Text(bytes)) = &field.value {
-                        let text = String::from_utf8(bytes.clone()).unwrap();
-                        if text == name {
-                            return before;
-                        }
-                        before.push(text);
-                    }
-                }
+                before.push(text);
             }
         }
+    }
+
+    /// Expects that the open view gets no update for `time`.
+    pub async fn stays(&mut self, time: Duration) {
+        let update = timeout(time, self.edits()).await;
+        assert!(update.is_err(), "{update:?}");
+    }
+}
+
+/// Adds the texts in `value`, also those inside a record or a list.
+fn add_texts(value: &Value, texts: &mut Vec<String>) {
+    match value {
+        Value::Text(bytes) => texts.push(String::from_utf8(bytes.clone()).unwrap()),
+        Value::Record(fields) => fields.values().for_each(|value| add_texts(value, texts)),
+        Value::Array(items) => {
+            let items = items.iter().flatten();
+            items.for_each(|value| add_texts(value, texts));
+        }
+        Value::Union(_, Some(value)) => add_texts(value, texts),
+        _ => {}
     }
 }
 

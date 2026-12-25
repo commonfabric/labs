@@ -146,6 +146,9 @@ pub(super) struct Worker {
     /// The number of edges on the longest path the current read followed.
     pub height: std::cell::Cell<usize>,
     pub homes: crate::exec_core::roots::Homes,
+    /// The homes in which the instances on the current page look up a wish. The
+    /// page itself is not counted, because only some of its views may do that.
+    pub wished: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
     /// The writer epoch and head of the last application commit, resumed
@@ -423,6 +426,7 @@ impl Worker {
             directory: Default::default(),
             sources: Default::default(),
             observed: Default::default(),
+            wished: Default::default(),
             foreign: Default::default(),
             leases: Default::default(),
             catalog_edges: Default::default(),
@@ -2072,9 +2076,11 @@ impl Execution<'_> {
                         .as_ref()
                         .is_some_and(|wish| wish.source == WishSource::Home)
             }) {
-                dependencies.insert(actor.0);
-                if let Some(person) = fallback.person {
-                    dependencies.insert(person.0);
+                let homes = [Some(actor), fallback.person].into_iter().flatten();
+                let homes = homes.map(|home| home.0);
+                dependencies.extend(homes.clone());
+                if !matches!(self.capture, Some(Capture::Window)) {
+                    self.application.wished.borrow_mut().extend(homes);
                 }
             }
             let home_inputs = if fallback.needs_binding() {

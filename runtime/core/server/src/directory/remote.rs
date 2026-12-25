@@ -335,7 +335,9 @@ impl Arrivals {
             .unwrap()
             .get(&space)
             .into_iter()
-            .flat_map(|watchers| watchers.values().filter_map(Weak::upgrade))
+            .flat_map(|watchers| watchers.values())
+            .filter(|watcher| watcher.follows)
+            .filter_map(|watcher| watcher.peer.upgrade())
             .collect();
         peers.iter().any(|peer| {
             peer.session.principal == viewer
@@ -643,6 +645,13 @@ impl Shared {
         self.remote.connected() && self.unserved(id)
     }
 
+    /// Whether no wish can read the home `id` now. A wish reads its viewer's home
+    /// only in place, and a home that moves is closed here before another server
+    /// has it.
+    pub(super) fn home_away(&self, id: SpaceId) -> bool {
+        self.elsewhere(id) || self.homes.is_away(id)
+    }
+
     /// Whether `id` can become readable here again without the remote view.
     pub(super) fn returns(&self, id: SpaceId) -> bool {
         !self.unserved(id)
@@ -699,17 +708,19 @@ impl Shared {
         // The last reference to a peer must not drop under the lock.
         let peers: Vec<_> = {
             let watchers = self.watchers.lock().unwrap();
-            let entries = watchers.get(&space).into_iter().flatten();
-            entries.filter_map(|(_, peer)| peer.upgrade()).collect()
+            let entries = watchers.get(&space).into_iter().flat_map(|w| w.values());
+            entries
+                .filter_map(|watcher| Some((watcher.peer.upgrade()?, watcher.follows)))
+                .collect()
         };
         if self.elsewhere(space) {
             // A wish reads its viewer's home only in place.
-            return peers.iter().any(|peer| !peer.uses_home(space));
+            return peers.iter().any(|(_, follows)| *follows);
         }
         let Ok(turn) = self.turn(space).await else {
             return false;
         };
-        if !peers.iter().any(|peer| peer.uses_home(space)) {
+        if !peers.iter().any(|(peer, _)| peer.uses_home(space)) {
             return true;
         }
         let directory = self.clone();

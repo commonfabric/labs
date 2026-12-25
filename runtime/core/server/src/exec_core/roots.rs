@@ -10,6 +10,8 @@ use std::sync::{Mutex, RwLock};
 
 enum Home {
     Unregistered,
+    /// This server held the home and has given it up.
+    Away,
     Ready(Arc<Snapshot>),
     Published(HeadReader),
 }
@@ -17,6 +19,8 @@ enum Home {
 enum Offers {
     From(Arc<Snapshot>),
     Nothing,
+    /// The home is closed for a move or on another server.
+    Away,
     Unknown,
 }
 
@@ -63,7 +67,7 @@ impl Homes {
     pub fn get(&self, id: [u8; 32]) -> Option<Arc<Snapshot>> {
         match self.find(id) {
             Offers::From(home) => Some(home),
-            Offers::Nothing | Offers::Unknown => None,
+            Offers::Nothing | Offers::Away | Offers::Unknown => None,
         }
     }
 
@@ -84,10 +88,26 @@ impl Homes {
                 .load()
                 .map_or(Offers::Unknown, |head| published(&head)),
             Some(Home::Ready(snapshot)) => Offers::From(snapshot.clone()),
+            // A view that this server computes again can ask for a home that
+            // another server holds.
+            Some(Home::Away) => Offers::Away,
             // A caller asks after `load_home`, which fails for a home that
             // exists and cannot be read now.
             Some(Home::Unregistered) | None => Offers::Nothing,
         }
+    }
+
+    pub(crate) fn away(&self, id: [u8; 32]) {
+        self.snapshots
+            .write()
+            .expect("home snapshots")
+            .insert(id, Home::Away);
+    }
+
+    /// Whether this server is closing the home, or gave it up and has not opened it
+    /// again.
+    pub(crate) fn is_away(&self, id: [u8; 32]) -> bool {
+        matches!(self.find(id), Offers::Away | Offers::Unknown)
     }
 
     pub(crate) fn unregistered(&self, id: [u8; 32]) {
@@ -216,9 +236,10 @@ impl Homes {
             _ => self.find(actor.0),
         };
         let nothing = matches!(offers, Offers::Nothing);
+        let away = matches!(offers, Offers::Away);
         let own = match offers {
             Offers::From(home) => Some(home),
-            Offers::Nothing | Offers::Unknown => None,
+            Offers::Nothing | Offers::Away | Offers::Unknown => None,
         };
         if let Some((person, root)) =
             verified.and_then(|auth| self.fallback(own.as_deref(), auth, plan, parts))
@@ -242,9 +263,11 @@ impl Homes {
                 ..Default::default()
             };
         }
+        // Nothing is known of a home that is away. A rule that wishes for it does
+        // not run.
         if nothing {
             world.wishes.no_root(address);
-        } else {
+        } else if !away {
             world.wishes.unread(address);
         }
         WishInputs::default()

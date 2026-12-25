@@ -535,9 +535,14 @@ display uses an image. No commit depends on one, so these reads need no fence.
 
 A view follows a space that moves. When a server gives up a space or opens one,
 it computes the views that read the space again, through an image or in place.
-While the space is closed for a move, those views keep what they show. A view
-that wishes for its viewer's home keeps its value while the home is on another
-server, because a wish reads the home only in place.
+While the space is closed for a move, those views keep what they show.
+
+A wish reads its viewer's home only in place. A view that looks up a wish in the
+home, or shows an instance that does, is therefore not computed again when the
+home goes to another server, and keeps the value. If that view also reads the
+home by an address, it keeps those values too. A change in another space, or in
+the view's own space, does compute the view again, and the wish then has no value
+until the home is back on this server.
 
 ### Mirrors and leases
 

@@ -13,7 +13,8 @@ use crate::{
 use axum::body::Bytes;
 use commonfabric_core_exec::{eval::indexed::SortedWindow, space_instance::PrivatePlan};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, QueryId, WishSource, WishSpec, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, QueryId, ViewId, ViewInput, WishSource, WishSpec, decode_executable,
+    executable_hash,
 };
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
@@ -75,6 +76,34 @@ impl PlanAsset {
     /// Whether the plan or a part of it looks up something in the viewer's home.
     pub(crate) fn reads_home(&self) -> bool {
         self.wishes().any(|wish| wish.source == WishSource::Home)
+    }
+
+    /// Whether one of the plan's `views`, or a part, looks up something in the
+    /// viewer's home.
+    pub(crate) fn reads_home_in(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
+        let home = |wish: &WishSpec| wish.source == WishSource::Home;
+        if self.parts.lookups.iter().any(|lookup| home(&lookup.wish)) {
+            return true;
+        }
+        let mut pending: Vec<_> = views.into_iter().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            let Some(view) = self.views.get(&id).filter(|_| seen.insert(id)) else {
+                continue;
+            };
+            for read in view.inputs.iter() {
+                match read {
+                    ViewInput::View { view } => pending.push(*view),
+                    ViewInput::Binding { input } | ViewInput::BindingRelation { input, .. }
+                        if self.inputs[input].wish.as_ref().is_some_and(home) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     /// The windows that the engine can read through an index.
