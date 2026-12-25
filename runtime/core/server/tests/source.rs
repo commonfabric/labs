@@ -1108,6 +1108,67 @@ export const App=pattern((s:PatternState<State>)=>({run:run(s)}));"#,
 }
 
 #[tokio::test]
+async fn a_save_adds_a_field_to_an_entity_that_other_entities_refer_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, &pool, Arc::new(NativeEmitter)).unwrap();
+    // The fields of `Body`, an extra one of `Post`, and what a new row gives them.
+    let frame = |[body, posted]: [&str; 2], [post, pinned]: [&str; 2], lock: Option<PlanLock>| {
+        let source = format!(
+            r#"import {{handler,pattern,type Default,type PatternState}} from "@commonfabric/pattern-language";
+interface Body {{ {body} }}
+interface Post {{ body?: Body; root?: Post; {post} }}
+interface State {{ bodies: Default<Body[], []>; posts: Default<Post[], []> }}
+const add = handler<{{text: string}}, State>(({{text}}, s) => {{
+  s.bodies.push({{text, {posted}}});
+  const body = s.bodies.at(-1);
+  if (body === undefined) throw new Error("No body.");
+  s.posts.push({{body, {pinned}}});
+}});
+export const Room = pattern((s: PatternState<State>) => ({{count: s.posts.length, add: add(s)}}));"#
+        );
+        let mut request = compiler::request(&source);
+        if lock.is_some() {
+            request.lock_mode = LockMode::Update;
+        }
+        request.lock = lock;
+        request.encode().unwrap()
+    };
+    let first = service
+        .save(owner, &frame(["text: string;", ""], ["", ""], None))
+        .await
+        .unwrap();
+
+    // `Post` refers to `Body` and to itself. A new field without a value is
+    // refused in either, as it is in an entity that nothing refers to.
+    for (body, post) in [
+        (["text: string; posted: number;", "posted: 1"], ["", ""]),
+        (["text: string;", ""], ["pinned: boolean;", "pinned: true"]),
+    ] {
+        let refused = service
+            .save(owner, &frame(body, post, Some(first.lock.clone())))
+            .await;
+        assert!(matches!(refused, Err(SaveError::Refused)), "{refused:?}");
+    }
+    // Both take an optional one, and a required field can become optional.
+    let both = service
+        .save(
+            owner,
+            &frame(
+                ["text?: string; posted?: number;", "posted: 1"],
+                ["pinned?: boolean;", "pinned: true"],
+                Some(first.lock.clone()),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_ne!(both.source.plan_hash, first.source.plan_hash);
+    space.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn recompiling_with_another_compiler_replaces_the_plan_and_keeps_the_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::InProcess);
@@ -2673,7 +2734,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
             dependencies: vec![],
         };
         let field = FieldId(lock.fields[&relation].active[name]);
-        event.session_values.insert(
+        event.session_values.fields.insert(
             (key.clone(), field),
             Datum::new(Value::Text(name.into()), LabelDictionary::new().public()),
         );
