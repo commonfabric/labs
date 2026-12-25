@@ -725,16 +725,22 @@ fn a_child_with_a_new_hash_is_no_difference_of_its_parent() {
 
 #[test]
 fn an_embedded_pattern_that_receives_other_data_is_listed() {
+    let with_two_handlers = || {
+        let mut plan = plan();
+        let handler = plan.handlers[&HANDLER].clone();
+        plan.handlers.insert(HandlerId(20), handler);
+        plan
+    };
     // A use holds its bindings where it repeats for each row, and the page
     // holds them where the pattern is mounted once.
     let in_use = |binding: &Binding| {
-        let mut plan = plan();
+        let mut plan = with_two_handlers();
         let bindings = [(INPUT, binding.clone())].into();
         plan.sub_plans.insert(CHILD, child(bindings));
         plan
     };
     let in_page = |binding: &Binding| {
-        let mut plan = plan();
+        let mut plan = with_two_handlers();
         plan.sub_plans.insert(CHILD, child(Default::default()));
         template(&mut plan).root = TemplateNode::Application {
             sub_plan: CHILD,

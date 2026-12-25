@@ -7017,15 +7017,12 @@ async fn a_save_does_not_loosen_what_an_owner_keeps_from_runtime_updates() {
             "flip: flip(s),",
             "flip: flip(s), [UI]: <main><Card text={s.note} /></main>,",
         );
-    let row = |name: &str| other_compiler::select(name, "0.0.0", stricter);
-    let view = |name: &str| other_compiler::select(name, "0.0.0", stricter_views);
-    let card = |name: &str| other_compiler::select_linked(name, "0.0.0", stricter);
-    let cases: [(u8, &str, &dyn Fn(&str)); 3] = [
-        (95, NOTES, &row),
-        (96, NOTES, &view),
-        (97, &embedded, &card),
-    ];
-    for (lineage, source, older) in cases {
+    for (lineage, source) in [(95, NOTES), (96, NOTES), (97, &embedded)] {
+        let older = |name: &str| match lineage {
+            95 => other_compiler::select(name, "0.0.0", stricter),
+            96 => other_compiler::select(name, "0.0.0", stricter_views),
+            _ => other_compiler::select_linked(name, "0.0.0", stricter),
+        };
         let mut notes = Notes::install_source(lineage, source, older).await;
         let edited = format!("{source}// edited\n");
         let setting = |never_relax: bool, n| {
