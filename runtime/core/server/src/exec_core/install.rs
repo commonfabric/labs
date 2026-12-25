@@ -206,7 +206,6 @@ impl DirectoryInputs {
             ..Default::default()
         };
         if let (Some(bindings), Some(references)) = (&self.bindings, &self.references)
-            && let Some(roles) = inputs::roles_with_references(plan, bindings, references, labels)
             && crate::directory::application::bind_resolved_inputs(
                 plan,
                 self.lock.as_deref(),
@@ -218,7 +217,7 @@ impl DirectoryInputs {
             )
             .is_some()
         {
-            self.roles = roles;
+            self.roles = inputs::roles_with_references(plan, bindings, references, labels);
             policy.inputs
         } else {
             self.references = None;

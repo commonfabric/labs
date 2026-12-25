@@ -73,8 +73,8 @@ export function refusalMessage(reason: Reason): string {
     return "The page changed before this action arrived. Check the page and try again.";
   }
   if (reason.class === "invalid" && reason.detail !== undefined) {
-    return "The action creates an instance, and its input " + reason.detail +
-      " must name at least one person. Everybody must be able to read who it names.";
+    return "The action creates an instance, and not everybody may read who its input " +
+      reason.detail + " names.";
   }
   return "The action could not be completed (" + reason.class + ").";
 }

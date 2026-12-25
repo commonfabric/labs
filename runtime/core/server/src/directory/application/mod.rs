@@ -664,11 +664,7 @@ impl Live {
             }
             Ok((bindings, references))
         })?;
-        let Some(roles) =
-            inputs::roles_with_references(plan, &bindings, &references, Some(&*labels))
-        else {
-            return Ok(vec![]);
-        };
+        let roles = inputs::roles_with_references(plan, &bindings, &references, Some(&*labels));
         let name = did(&actor.0);
         let mut missing = Vec::new();
         for def in plan.policies.values() {
@@ -1492,7 +1488,7 @@ impl Execution<'_> {
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
         let roles = if uses_roles {
-            inputs::roles_with_references(plan, &bindings, &references, Some(&store))?
+            inputs::roles_with_references(plan, &bindings, &references, Some(&store))
         } else {
             BTreeMap::new()
         };

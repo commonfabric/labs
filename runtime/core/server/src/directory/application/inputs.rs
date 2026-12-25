@@ -516,7 +516,9 @@ impl Inputs {
                 };
                 policy_roles(snapshot, &mut classes, &policies, &self.bindings, source)
             })?
-            .map_err(|role| AdminError::Input(role.0))?;
+            .into_iter()
+            .map(|(role, people)| Ok((role, people.ok_or(AdminError::Input(role.0))?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
         // Compare authenticated role assignments after resolving all
         // arguments, independent of their order on the wire.
         for (&input, binding) in &self.bindings {
@@ -666,17 +668,32 @@ pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
-/// The people that each role names, or `None` where a role has nobody or not
-/// everyone may read who has it. A name can have an author, as one that a person
-/// chose in a page does.
+/// The people that each role names. There are none if not everyone may read who
+/// has the role, so nobody reads what it protects. A name can have an author, as
+/// one that a person chose in a page does.
 pub(crate) fn roles_with_references(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,
     labels: Option<&LabelStore>,
-) -> Option<BTreeMap<InputId, Vec<String>>> {
-    resolve_roles(parameters(plan), bindings, references, labels).ok()
+) -> BTreeMap<InputId, Vec<String>> {
+    people(resolve_roles(
+        parameters(plan),
+        bindings,
+        references,
+        labels,
+    ))
 }
+
+/// Who may read what each role protects.
+pub(crate) fn people(roles: Roles) -> BTreeMap<InputId, Vec<String>> {
+    let people = |(role, people): (_, Option<_>)| (role, people.unwrap_or_default());
+    roles.into_iter().map(people).collect()
+}
+
+/// The people of each role. A role has `None` if it is not bound, if it has
+/// expired, or if not everyone may read who has it.
+pub(crate) type Roles = BTreeMap<InputId, Option<Vec<String>>>;
 
 /// The policies that a plan declares for the values of one of its inputs: for
 /// the existence of the row, for all of its fields and for this one.
@@ -725,9 +742,7 @@ pub(crate) fn current(policies: &[&PolicyDef], references: &References, time: u6
     })
 }
 
-/// The members of the roles that these policies use. The error names a role that is
-/// not bound, has expired or has no members at this snapshot, or whose members not
-/// everyone may know.
+/// The members at this snapshot of the roles that these policies use.
 /// `plan` returns the plan of an instance that supplies one, as in [`reference`].
 pub(crate) fn policy_roles(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
@@ -735,9 +750,7 @@ pub(crate) fn policy_roles(
     policies: &[&PolicyDef],
     bindings: &BTreeMap<InputId, Binding>,
     plan: impl Fn(PlanHash) -> commonfabric_core_store::binding::Result<Option<Declared>>,
-) -> commonfabric_core_store::binding::Result<
-    std::result::Result<BTreeMap<InputId, Vec<String>>, InputId>,
-> {
+) -> commonfabric_core_store::binding::Result<Roles> {
     let used = || policy_parameters(policies.iter().copied());
     let now = (crate::lifecycle::now() / 1000) as i64;
     let mut references = References::new();
@@ -745,13 +758,10 @@ pub(crate) fn policy_roles(
         let AtomParameter::Input { input } = parameter else {
             continue;
         };
-        let Some(binding) = bindings.get(input) else {
-            return Ok(Err(*input));
-        };
-        if let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)? {
-            if role.expiry.is_some_and(|end| end < now) {
-                return Ok(Err(*input));
-            }
+        if let Some(binding) = bindings.get(input)
+            && let Some(role) = reference(snapshot, labels, binding, &plan, |_| true)?
+            && role.expiry.is_none_or(|end| end >= now)
+        {
             references.insert(*input, role);
         }
     }
@@ -783,7 +793,7 @@ fn same_roles(
         resolve_roles(parameters, bindings, &References::new(), labels)
     };
     let first = people(first);
-    first.is_ok() && first == people(second)
+    first.values().all(Option::is_some) && first == people(second)
 }
 
 fn resolve_roles<'a>(
@@ -791,7 +801,7 @@ fn resolve_roles<'a>(
     bindings: &BTreeMap<InputId, Binding>,
     references: &References,
     labels: Option<&LabelStore>,
-) -> std::result::Result<BTreeMap<InputId, Vec<String>>, InputId> {
+) -> Roles {
     let public = |class| labels.map_or(class == 0, |labels| labels.is_public(class));
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
@@ -809,20 +819,15 @@ fn resolve_roles<'a>(
             _ => return None,
         };
         match value {
-            // An empty roster is a valid binding, but the instance has no
-            // resolvable audience until the role has a member again.
-            Value::Array(items) if items.is_empty() => None,
             Value::Array(items) => items.iter().map(|v| principal(v.as_ref()?)).collect(),
             v => Some(vec![principal(v)?]),
         }
     };
-    let mut roles = BTreeMap::new();
-    for p in parameters {
-        if let AtomParameter::Input { input } = p {
-            roles.insert(*input, people(input).ok_or(*input)?);
-        }
-    }
-    Ok(roles)
+    let roles = parameters.filter_map(|parameter| match parameter {
+        AtomParameter::Input { input } => Some((*input, people(input))),
+        _ => None,
+    });
+    roles.collect()
 }
 
 pub(crate) type References = BTreeMap<InputId, Reference>;
@@ -993,13 +998,12 @@ pub(crate) fn reference(
         Some(Reference {
             value: value.clone(),
             stored: label,
-            roles: resolve_roles(
+            roles: people(resolve_roles(
                 policy_parameters(rules.iter()),
                 &bindings,
                 &References::new(),
                 Some(labels),
-            )
-            .ok()?,
+            )),
             rules,
             required,
             evidence: evidence.try_into().ok()?,

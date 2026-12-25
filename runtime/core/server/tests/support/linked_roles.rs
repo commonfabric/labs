@@ -98,7 +98,7 @@ async fn start(server: &Server) -> (Socket, Space) {
     (ana, space)
 }
 
-/// Who reads the note. Everybody reads the open text while the role has people.
+/// Who reads the note. Everybody reads the open text, also if the role has nobody.
 async fn readers(server: &Server, app: Space, notes: &PlanLock) -> Vec<u8> {
     let mut found = vec![];
     for who in [ANA, BEN, CARL] {
@@ -153,29 +153,63 @@ async fn a_role_has_the_people_that_its_list_has_now() {
     }
 }
 
-/// An instance is not made with a role that has nobody, or whose list not
-/// everybody may read. A role whose row is removed opens nothing to anybody.
+/// Nobody reads what a role without people protects, and everything else works.
+/// Ana can write the note. Who comes into the list later reads it.
+#[tokio::test]
+async fn a_role_without_people_opens_only_its_values_to_nobody() {
+    for linked in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut server = Server::start(dir.path(), 99).await;
+        let (mut ana, space) = start(&server).await;
+        let list = People::new(&server, &mut ana, space, &[], 30).await;
+        let notes = pattern(&mut ana, space, NOTES, 40).await;
+        let app = if linked {
+            let made = link(&mut ana, space, &notes, list.field("title"), 41).await;
+            (space.0, created(&made))
+        } else {
+            instance(&mut ana, space, &notes, 41, &[("title", people(&[]))]).await
+        };
+        assert!(readers(&server, app, &notes).await.is_empty(), "{linked}");
+        invoke_unit(&mut ana, app, "write", 42).await;
+        assert!(readers(&server, app, &notes).await.is_empty(), "{linked}");
+        drop(ana);
+        server.stop().await;
+        server = Server::start(dir.path(), 99).await;
+        assert!(readers(&server, app, &notes).await.is_empty(), "{linked}");
+        let mut ana = server.connect(ANA).await;
+        for (n, now) in [(50, [ANA, BEN].as_slice()), (51, &[]), (52, &[ANA, BEN])] {
+            if linked {
+                invoke_unit(&mut ana, list.app, "swap", n).await;
+            } else {
+                let input = notes.exports.active["input:entry#Page.title"];
+                bind_input(&mut ana, space, app.1, input, n, people(now)).await;
+            }
+            assert_eq!(readers(&server, app, &notes).await, now, "{linked} {n}");
+        }
+        server.stop().await;
+    }
+}
+
+/// An instance is not made with a role whose list not everybody may read. A role
+/// whose row is removed opens nothing to anybody.
 #[tokio::test]
 async fn a_linked_role_without_readable_people_opens_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut ana, space) = start(&server).await;
-    let empty = People::new(&server, &mut ana, space, &[], 30).await;
-    let list = People::new(&server, &mut ana, space, &[ANA], 40).await;
-    let notes = pattern(&mut ana, space, NOTES, 50).await;
+    let list = People::new(&server, &mut ana, space, &[ANA], 30).await;
+    let notes = pattern(&mut ana, space, NOTES, 40).await;
     let role = notes.exports.active["input:entry#Page.title"];
-    for (n, field) in [(51, empty.field("title")), (52, list.field("hidden"))] {
-        let made = link(&mut ana, space, &notes, field, n).await;
-        let Outcome::Rejected { reason } = &made.replies[0].kind else {
-            panic!("{n}: {made:?}")
-        };
-        assert_eq!(reason.detail(), Some(&Detail::Position(role)), "{n}");
-    }
-    let made = link(&mut ana, space, &notes, list.field("title"), 53).await;
+    let made = link(&mut ana, space, &notes, list.field("hidden"), 41).await;
+    let Outcome::Rejected { reason } = &made.replies[0].kind else {
+        panic!("{made:?}")
+    };
+    assert_eq!(reason.detail(), Some(&Detail::Position(role)));
+    let made = link(&mut ana, space, &notes, list.field("title"), 42).await;
     let app = (space.0, created(&made));
-    invoke_unit(&mut ana, app, "write", 54).await;
+    invoke_unit(&mut ana, app, "write", 43).await;
     assert_eq!(readers(&server, app, &notes).await, [ANA]);
-    invoke_unit(&mut ana, list.app, "clear", 55).await;
+    invoke_unit(&mut ana, list.app, "clear", 44).await;
     for who in [ANA, BEN, CARL] {
         let mut reader = server.connect(who).await;
         let note = notes.views.active["entry#Page.note"];

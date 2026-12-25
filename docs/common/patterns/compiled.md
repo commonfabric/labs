@@ -291,8 +291,8 @@ A new instance starts with public data only:
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
 - An input that names the readers of the new instance, as `UserRole<"owner">`
-  uses it, must name at least one person. Otherwise the event is refused with
-  `invalid` and the number of that input.
+  uses it, can name nobody. Nobody then reads what the role protects, also not
+  the person who made the instance.
 - A web address that a person typed opens as an outside link only from a field
   that their event wrote, or from a row that it added with `push`. An address in
   an argument or a first row does not open.
@@ -1317,9 +1317,14 @@ in the same space, such as the list of people in one row. The audience then
 follows that field: a person who comes into the list later reads what was
 written before, and a person who leaves it reads nothing any more. If the row is
 removed, nobody reads the value. Restrict who can edit that field. When the
-instance is made, the list must have a person in it. If it has none, or if not
-everyone may read it, `cf instantiate` names the input. To manage access to a
-whole room, use a separate space and change its membership.
+instance is made, everyone must be able to read the list. If they cannot,
+`cf instantiate` names the input. To manage access to a whole room, use a
+separate space and change its membership.
+
+A list with nobody in it, given directly or through a link, means that nobody
+reads the value yet. The rest of the instance works as usual. A person who may
+write the field can also write it then, although they cannot read it afterward.
+Whoever comes into the list later reads what was written before.
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
 

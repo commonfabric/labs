@@ -357,8 +357,7 @@ describe("Compiled-row shell", () => {
       "The action could not be completed (invalid).",
     );
     expect(refusalMessage({ class: "invalid", detail: 7 })).toBe(
-      "The action creates an instance, and its input 7 must name at least one person. " +
-        "Everybody must be able to read who it names.",
+      "The action creates an instance, and not everybody may read who its input 7 names.",
     );
   });
 

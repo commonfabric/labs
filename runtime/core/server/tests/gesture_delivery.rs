@@ -25,7 +25,7 @@ use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::{Reference, Value};
 use commonfabric_core_ir::plan::{RuleTrigger, decode_executable};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass, call::Detail};
+use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
 use commonfabric_core_store::members::Role;
 use gesture::*;
 use serde_json::json;
@@ -4770,30 +4770,20 @@ async fn a_person_chosen_in_a_page_can_be_the_reader_of_a_new_instance() {
     app.shutdown().await;
 }
 
-// An instance whose text nobody may read cannot be created. The event is refused
-// with the number of the input that names nobody, and the space stays open.
+// A letter whose text nobody may read yet can be written. The page lists it.
 #[tokio::test]
-async fn a_creation_that_names_no_reader_is_refused() {
+async fn a_new_instance_can_have_a_role_without_people() {
     let source = LETTERS.replace("readers: [person]", "readers: []");
     assert_ne!(source, LETTERS);
-    let lock = compile(&source).updated_lock;
-    let mut inputs = lock.exports.active.iter();
-    let (_, &readers) = inputs
-        .find(|(name, _)| name.starts_with("input:") && name.ends_with("#Letter.readers"))
-        .unwrap();
     let mut app = letters(&source).await;
-    for _ in 0..2 {
-        let written = app.fire(1, click("Write")).await;
-        let Some(Outcome::Refused { reason }) = &written.outcome else {
-            panic!("{:?}", written.outcome)
-        };
-        assert_eq!(reason.class(), ReasonClass::Invalid);
-        assert_eq!(reason.detail(), Some(&Detail::Position(readers)));
-    }
-    let joined = app.fire(1, click("Join")).await;
-    assert!(matches!(joined.outcome, Some(Outcome::Committed { .. })));
+    let written = app.fire(1, click("Write")).await;
+    assert!(
+        matches!(written.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        written.outcome
+    );
     app.reload(1).await;
-    assert_eq!(app.view(1).one("i").text, "0");
+    assert_eq!(app.view(1).one("i").text, "1");
     app.shutdown().await;
 }
 

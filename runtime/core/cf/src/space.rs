@@ -183,7 +183,7 @@ pub(crate) async fn delegate(
 }
 
 /// The input that names the people of a role, if the server refused an instance
-/// because the role has nobody or not everybody may read who has it.
+/// because not everybody may read who has the role.
 fn unusable_role(reply: &Value) -> Option<u32> {
     if reply["status"] != "rejected" || reply["class"] != "invalid" {
         return None;
@@ -220,9 +220,8 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
             if let Some(input) = unusable_role(&reply) {
                 let name = crate::source::input_name(client, &base, lineage_id, input).await?;
                 reply["message"] = json!(format!(
-                    "The server created no instance. The input {name} names the people of a role. \
-                     Its list is empty, or it links to a field that is gone or that not everybody \
-                     may read."
+                    "The server created no instance. The input {name} names the people of a role, and \
+                     not everybody may read who they are."
                 ));
             }
             return Ok(reply);
