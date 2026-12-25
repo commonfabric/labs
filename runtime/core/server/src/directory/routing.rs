@@ -17020,14 +17020,14 @@ const write=handler<{text:string},State>(({text},s)=>{s.others.push({note:text})
 const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
- SHARED
+ PREPARE
  return {add:add(s),edit:edit(s),remove:remove(s),greet:greet(s),write:write(s),send,
  tasks:s.tasksSTEPS.map(task=>({pending:once(send,{text:`${VALUE} ${task.text}`},task.text).pending}))};
 });"#;
             let code = code
                 .replace("STEPS", steps)
                 .replace("VALUE", value)
-                .replace("SHARED", shared_list);
+                .replace("PREPARE", shared_list);
             let space = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
