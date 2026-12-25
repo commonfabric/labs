@@ -443,7 +443,16 @@ export class RowClientHost {
       ...options.renderer,
       onReviewPress: (target) => this.#reviewPress(target),
       onReview: (target) => this.#review(target),
-      onEvent: (event) => this.submit(event),
+      onEvent: (event, current) =>
+        this.#submit(
+          event,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          current,
+        ),
       onGuest: (event, signal) =>
         new Promise((resolve) => {
           const close = () => resolve({ kind: "fault" });
@@ -984,7 +993,8 @@ export class RowClientHost {
 
   /**
    * `proof` is the evidence of a reviewed gesture, or the press that signs it.
-   * `baselines` is the page's count when the person made the gesture.
+   * `baselines` is the page's count when the person made the gesture. An event
+   * for which `current` is false when its turn comes is dropped.
    */
   #submit(
     event: RenderEvent,
@@ -993,6 +1003,7 @@ export class RowClientHost {
     signal?: AbortSignal,
     prepared?: PreparedReview,
     baselines = this.#baselines,
+    current?: () => boolean,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
@@ -1025,7 +1036,9 @@ export class RowClientHost {
     );
     const submit = () => {
       const { core, codec } = this.#options;
-      if (this.#closing || signal?.aborted) return edits.finish(event);
+      if (this.#closing || signal?.aborted || current?.() === false) {
+        return edits.finish(event);
+      }
       let evidence = proof instanceof Uint8Array ? proof : undefined;
       let entered: EnteredPress | undefined;
       if (press) {

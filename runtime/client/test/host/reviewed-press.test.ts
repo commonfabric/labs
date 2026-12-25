@@ -212,6 +212,9 @@ interface PageOptions {
    * delivery until the test calls `render()`. The delivery holds "$10".
    */
   readonly drawn?: string;
+
+  /** The price in the page's URL, which the page keeps in step with its own. */
+  readonly linked?: string;
 }
 
 /**
@@ -230,6 +233,7 @@ async function page(
     withName,
     withMessage,
     drawn,
+    linked,
   }: PageOptions = {},
 ) {
   const { document, root } = testDom();
@@ -304,7 +308,23 @@ async function page(
     }]]),
     children: [],
   };
-  const constants = new Map([[0, "Letter"], [1, "Send"]]);
+  const parameter: TemplateNode = {
+    kind: "Component",
+    component: "cf-url-param",
+    properties: new Map<string, Attribute>([
+      ["name", constant(2)],
+      ["value", { kind: "Hole", hole: 1 }],
+    ]),
+    events: new Map([["cf-change", {
+      ...binding(),
+      arguments: new Map<number, EventArgument>([
+        [0, { kind: "Payload", name: "value" }],
+      ]),
+      prediction: { kind: "SessionLocal" },
+    }]]),
+    children: [],
+  };
+  const constants = new Map([[0, "Letter"], [1, "Send"], [2, "price"]]);
   const screen: TemplateRegistration[] = [{
     key: key(1, plan),
     definition: template({
@@ -318,6 +338,7 @@ async function page(
         ...withList ? [listNode] : [],
         ...withName ? [name] : [],
         ...withMessage ? [message] : [],
+        ...linked ? [parameter] : [],
       ],
     }, [{ kind: "ComponentProperty", property: "value" }, { kind: "Text" }]),
     constants,
@@ -458,6 +479,7 @@ async function page(
     },
     renderer: {
       components: { ...componentBindings, register: undefined },
+      urlParameters: { read: () => linked, write() {} },
       onRefused: ({ reason }) => refusals.push(reason),
     },
     ...confirmed
@@ -1515,4 +1537,21 @@ describe("a press on a reviewed control", () => {
       expect(f.confirmations).toEqual([{ 0: "" }]);
     });
   });
+});
+
+describe("a value in the page's URL", () => {
+  for (const replaces of [false, true]) {
+    const outcome = replaces ? "replaces" : "keeps";
+    it(`is sent once if the core ${outcome} the server's drawing`, async () => {
+      await using f = await page([1], "input", {
+        drawn: replaces ? "$20" : "$10",
+        linked: "$5",
+      });
+      expect(f.taken).toEqual([]);
+      await f.render(replaces);
+      expect(f.taken).toEqual(["$5"]);
+      expect(f.sent).toHaveLength(1);
+      expect(f.refusals).toEqual([]);
+    });
+  }
 });
