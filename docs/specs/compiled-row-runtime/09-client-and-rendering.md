@@ -511,7 +511,8 @@ A template holds:
   list of examples tests the verifier and the renderer. A `transform` gives a
   view no more reach than `position:absolute` with a size and a `z-index`: a
   dialog of the host opens in the browser's top layer, which no style of a view
-  moves, scales or covers.
+  moves, scales or covers. The shell keeps a view in a layer of its own, below
+  the shell's navigation and messages.
 - **CLIENT-31.** The host builds one HTML template element per template hash,
   clones it to mount an instance, and finds each hole once, by its path in
   the tree.
