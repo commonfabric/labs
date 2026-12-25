@@ -15506,7 +15506,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         }
         let refused = (
             Value::Bytes(other.session.principal.0.to_vec()),
-            Value::Record([(0, Value::text(&"role".into())), (1, Value::Bool(false))].into()),
+            Value::Record([(0, Value::text(&"policy".into())), (1, Value::Bool(false))].into()),
         );
         let pending = (
             Value::Bytes(granted.session.principal.0.to_vec()),
@@ -22587,19 +22587,20 @@ export const Work=pattern((s:PatternState<State>)=>{
                     relation: commonfabric_core_ir::plan::RelationId(rule),
                 };
                 let rows = live.core.store().read(|s| s.scan_relation(markers))?;
-                let error = [(0, Value::text(&"policy".into())), (1, Value::Bool(false))];
-                let error = Value::Record(error.into());
                 assert_eq!(rows.len(), 2);
-                for row in &rows {
-                    assert_eq!(row.fields[&7], Value::Bytes(first.0.to_vec()));
-                    assert_eq!(row.fields[&11], error);
-                }
-                // The run that started has the same error, because the server has
-                // no agent. The other one was refused in the next interval. A run
-                // starts after its rule has read the rows, and nothing read them
-                // for this one.
+                // The server has no agent for the run that started. The other one
+                // was refused in the next interval, because the person may only
+                // read by then.
+                // A run starts after its rule has read the rows, and nothing read
+                // them for this one.
                 let next = Value::Int(4_000_000_000_000);
-                assert_eq!(rows.iter().filter(|row| row.fields[&6] == next).count(), 1);
+                for (reason, refused) in [("policy", false), ("role", true)] {
+                    let row = rows.iter().find(|row| (row.fields[&6] == next) == refused);
+                    let row = row.unwrap();
+                    let error = [(0, Value::text(&reason.into())), (1, Value::Bool(false))];
+                    assert_eq!(row.fields[&7], Value::Bytes(first.0.to_vec()));
+                    assert_eq!(row.fields[&11], Value::Record(error.into()));
+                }
                 assert!(live.application.after_rule_read.is_some());
             } else {
                 assert_eq!(
