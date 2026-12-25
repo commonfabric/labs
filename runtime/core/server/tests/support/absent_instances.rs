@@ -296,15 +296,8 @@ async fn an_agents_first_lookup_finds_a_main_page_that_nobody_reads() {
     for (text, nonce) in [("text-1", 34), ("text-2", 35)] {
         send_text(&mut owner, main, "write", text, nonce).await;
         let shown = format!("open {text}");
-        let follows = async {
-            loop {
-                let message = receive(&mut agent).await;
-                let mut parts = message.windows(shown.len());
-                if parts.any(|part| part == shown.as_bytes()) {
-                    break;
-                }
-            }
-        };
+        let follows =
+            async { while !super::cross_space_verbs::holds(&receive(&mut agent).await, &shown) {} };
         let followed = tokio::time::timeout(Duration::from_secs(20), follows).await;
         assert!(followed.is_ok(), "the agent waits for {shown}");
     }
