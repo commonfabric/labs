@@ -58,7 +58,7 @@ pub fn count_daily_calls(
     let day = now_ms / DAY_MS;
     store.write(|w| {
         w.write_op(|db| {
-            db.execute_batch(TABLE)?;
+            db.batch(TABLE)?;
             db.execute("DELETE FROM daily_calls WHERE day<?", [day])?;
             db.execute(
                 "INSERT INTO daily_calls VALUES(?1,?2,?3)
