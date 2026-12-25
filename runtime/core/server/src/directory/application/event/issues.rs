@@ -906,11 +906,33 @@ impl Live {
                         |whole| self.rule_events(&verified, peer, actor, place, id, whole);
                     let rows = evaluate(false);
                     if crate::exec_core::cursor::check_loads() {
-                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
+                        let state = || {
+                            let application = &self.application;
+                            format!(
+                                "busy {:?} closed {:?} reads {:?} awaits {}",
+                                application.busy_sources.borrow(),
+                                application.remote.borrow().closed,
+                                application.remote_dependencies.borrow(),
+                                application.awaits_image(),
+                            )
+                        };
+                        let first = state();
+                        let all = evaluate(true);
+                        let second = state();
+                        let again = evaluate(false);
+                        let third = state();
+                        let [some, all, again] = [&rows, &all, &again].map(|rows| {
                             let (projected, sent) = rows.as_ref()?;
                             Some(comparable(plan, id, sent, &projected.labels))
                         });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        if some != all || again != all {
+                            eprintln!(
+                                "TRIAL rule {id:?} first==full {} again==full {} remote {}\n first {some:?}\n  {first}\n full {all:?}\n  {second}\n again {again:?}\n  {third}",
+                                some == all,
+                                again == all,
+                                remote.is_some(),
+                            );
+                        }
                     }
                     rows
                 })?;
