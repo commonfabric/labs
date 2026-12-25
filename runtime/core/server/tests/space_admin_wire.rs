@@ -6288,6 +6288,8 @@ mod cross_space_verbs;
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/linked_roles.rs"]
+mod linked_roles;
 #[path = "support/named_readers.rs"]
 mod named_readers;
 #[path = "support/part_lookups.rs"]
