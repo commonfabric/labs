@@ -304,7 +304,11 @@ describe("EngineSession", () => {
             .toBeUndefined();
         }
         expect(engine!.takeFirst({ ...ui, view: 2 }, () => {})).toBeUndefined();
-        const first = engine!.takeFirst(ui, () => {})!;
+        // The opening view carries its changes, which a page draws at once.
+        const first = engine!.takeFirst(
+          { ...ui, includeChanges: true },
+          () => {},
+        )!;
         expect((await first.screen).requestId).toBe(first.view.nextRequest());
         expect(sent).toHaveLength(0);
         expect(engine!.nextRequest()).toBe(4);

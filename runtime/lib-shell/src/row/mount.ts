@@ -211,7 +211,8 @@ export async function mountPattern(
     }
     session.settle(outcome).catch(report);
   };
-  const { socket, engine } = connection;
+  const { socket, engine, welcome } = connection;
+  sub = drawingFor(sub, welcome.offers);
   const first = engine.takeFirst(sub, settleDetached);
   let view = first?.view ?? engine.mount(undefined, settleDetached);
   sub = { ...sub, subId: view.subId };
@@ -403,6 +404,8 @@ export async function mountPattern(
       ),
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
+      onRedrawn: () =>
+        console.warn("The server's first screen differed and was drawn again"),
       onSubscriptionRefused(_, request, bound) {
         report(new Error(viewRefusalMessage(bound)));
         if (request === "subscribe" && !closed) withdraw();
@@ -466,6 +469,21 @@ export async function mountPattern(
   }
 }
 
+/**
+ * Asks for the changes of the first screen only if the server knows that a page
+ * draws them before its core has rendered. Another server can fail the whole
+ * delivery when it cannot make them.
+ */
+export function drawingFor(
+  sub: ViewSubscription,
+  offers: readonly string[] = [],
+): ViewSubscription {
+  return {
+    ...sub,
+    includeChanges: sub.includeChanges && offers.includes("first-drawing"),
+  };
+}
+
 /** A view `mountPattern` drew. */
 type Mounted = NonNullable<Awaited<ReturnType<typeof mountPattern>>>;
 
@@ -496,7 +514,7 @@ export function interfaceView(
     subId: 1,
     parameters: new Uint8Array(),
     window: { cursor: new Uint8Array(), count: 65536 },
-    includeChanges: false,
+    includeChanges: true,
   };
 }
 
