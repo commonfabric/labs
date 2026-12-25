@@ -2009,19 +2009,12 @@ impl Live {
                     (&mut *labels, &mut *dependencies),
                     trail,
                 );
-                match self.available(external, projected) {
-                    Ok(expiry) => expires.include(expiry),
-                    Err(reason) => {
-                        unavailable_instance(
-                            &mut host.world,
-                            reader,
-                            id,
-                            interface,
-                            audience,
-                            reason,
-                        );
-                        self.withhold_busy(&mut host.world, id, external);
-                    }
+                if let Some(expiry) = self.available(external, projected) {
+                    expires.include(expiry);
+                } else {
+                    let reason = self.absence(external);
+                    unavailable_instance(&mut host.world, reader, id, interface, audience, reason);
+                    self.withhold_busy(&mut host.world, id, external);
                 }
             }
         }
@@ -2196,13 +2189,13 @@ impl Live {
                         (&mut current.labels, &mut current.dependencies),
                         trail,
                     );
-                    match self.available(external, projected) {
-                        Ok(expiry) => current.provider_expiry.include(expiry),
-                        Err(reason) => {
-                            let world = &mut host.world;
-                            unavailable_instance(world, &d.plan, id, interface, audience, reason);
-                            self.withhold_busy(&mut host.world, id, external);
-                        }
+                    if let Some(expiry) = self.available(external, projected) {
+                        current.provider_expiry.include(expiry);
+                    } else {
+                        let reason = self.absence(external);
+                        let world = &mut host.world;
+                        unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                        self.withhold_busy(&mut host.world, id, external);
                     }
                     current.home_inputs.extend(
                         program
