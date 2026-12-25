@@ -371,6 +371,8 @@ impl Page {
 pub(super) struct Tab {
     pub(super) socket: Socket,
     browser: commonfabric_core_abi::Core,
+    /// The message that opened the page.
+    pub(super) first: Vec<u8>,
 }
 
 impl Tab {
@@ -406,6 +408,7 @@ impl Tab {
         let mut tab = Self {
             socket,
             browser: Default::default(),
+            first: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
@@ -413,7 +416,8 @@ impl Tab {
             return Err(refusal.reason);
         }
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
-        let render = tab.paint(&reply.encode().unwrap());
+        tab.first = reply.encode().unwrap();
+        let render = tab.paint(&tab.first.clone());
         Ok((tab, render))
     }
 
@@ -427,7 +431,7 @@ impl Tab {
     }
 
     /// Waits until the open page has painted each text.
-    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {

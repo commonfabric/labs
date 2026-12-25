@@ -115,6 +115,11 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+A handler can take a list from its state by name, as in
+`({ flavor }, { rows }) => { rows.push({ flavor }); }`, or with
+`const { rows } = s`. After `const rows = s.rows`, the constant holds the rows
+that the list had then, and `push` on it is refused.
+
 ## Write a loop
 
 A handler or a function at module scope can use `for (const item of items)`,
@@ -175,7 +180,12 @@ A `for` loop can update two variables:
 `for (let i = 0, j = items.length - 1; i < j; i++, j--)`.
 
 An assignment is a statement and not a value. Write `i++` on a line of its own
-instead of inside `items.at(i++)`.
+instead of inside `items.at(i++)`. An arrow function can consist of one
+assignment: `const open = handler<void, State>((_, s) => s.open = true)`. A
+function that ends with an assignment, with a call that changes stored data, with
+`set` of a `Map` or with `add` of a `Set` gives no value. To use the new value,
+return it in a statement after the change. `delete` of a `Map` or a `Set` gives
+its `boolean`, and `push` on a local array gives the new length.
 
 A loop can go through a text by position, as above. `text.length`, `text[i]` and
 `text.charCodeAt(i)` cost the same in a long text as in a short one, and
@@ -210,11 +220,18 @@ of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The same happens
-when its view starts to need another index, for example for the first five rows
-of a list in another order. The server's log names the pattern or the list whose
-fields or indexes changed. Creation works again when you save the earlier
-version. A new list is no problem, because it gets a table of its own.
+event that creates an instance is refused with `unavailable`. The instances that
+exist keep their version of the pattern and go on working. A row that one of
+them adds has the default of each field that its version lacks. What a person
+enters there for a field that you removed is not kept. Two things can fail in
+them. They cannot add a row if a field that their version lacks has no default,
+or one whose readers depend on the person. A value that they show from a field
+that you removed is not available if that field had no such default. Creation is
+also refused when its view starts to need another index, for example for the
+first five rows of a list in another order. The server's log names the pattern
+or the list whose fields or indexes changed. Creation works again when you save
+the earlier version. A new list is no problem, because it gets a table of its
+own.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -281,6 +298,13 @@ collection can change them. The server refuses a change from the new instance
 with `policy`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
+
+You can add a field to that `interface` later if the field is optional or has a
+default, unless the `interface` refers to itself. An instance that exists does
+not see the new field. For each other field, the version of the pattern that the
+instance runs decides. While the instance shares the list, a save is refused if
+it removes a field that this version has or changes the field's type or scope,
+and also if the scope of the list changes.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
@@ -378,7 +402,9 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing.
+supply it. A rule does not run on a value that is missing. The
+[counter list example](../../../patterns/examples/counter/list.tsx) stores
+references to counters in other spaces and shows which of them it cannot read.
 
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
@@ -497,7 +523,9 @@ The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
 
 A page that shows or reads an instance can have up to 16 instances and
-sub-patterns inside each other. The place of a deeper one shows that text too.
+sub-patterns inside each other, in all spaces and on all servers together. The
+place of a deeper one shows that text too. A sub-pattern that only draws rows of
+its page does not count.
 The same limit applies to a value that one instance reads from another, which
 reads it from a third, and so on. Past the limit, the value is unavailable.
 
@@ -1154,6 +1182,16 @@ If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
 
+A request can read what another instance exports, as in
+`generateText({ prompt: s.menu.title })`. That instance can be in another space.
+If that space is on another server, this is not supported yet, and the request
+stays pending. The values keep their labels. A value from another space is also
+labeled with the people who may read that space, unless everyone may. If a label
+does not let the service have the value, nothing is sent, and the `error` of the
+request is `Denied`. A viewer who may not read the value causes no request, and
+the view that shows the answer is unavailable to them. The compiler does not
+support `isUnavailable` inside a request yet.
+
 **Model requests for each row.** Call `generateText` or `generateObject` in a
 `map` over stored rows to ask one question for each row. To keep the answers,
 pass each one to `once`. The answers are then stored even when nobody has the
@@ -1314,6 +1352,9 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
+If the browser composes a page that also has a text editor, the place of an
+optional instance from a stored reference stays empty. Where the server composes
+the page, a text editor makes no difference.
 
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.

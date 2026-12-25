@@ -344,7 +344,9 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-18.** A client names a row only by an identifier the server sent
   to that session. The server keeps, per session, the set of identifiers it
   has sent. An event that names any other identifier is refused before a
-  handler runs, with the refusal a missing identifier gets.
+  handler runs, with the refusal a missing identifier gets. The exception is
+  the event's target instance, which the server tests against the session's
+  role and bound (IDENT-17).
 - **CLIENT-19.** A message carries the identifiers its own rows need and no
   others.
 - **CLIENT-20.** A row sent to a client carries label identifiers in a
@@ -2006,6 +2008,9 @@ run in a native application in place of a browser.
   first entry exceeds its budget, or when the JavaScript loaded before the
   first screen exceeds either ceiling. It warns when the WebAssembly build
   exceeds its limit in CLIENT-12, or their combined gzip size the total.
+  The check launches the page twice, each time in a new browser process and
+  profile. The time of the second launch has to meet the budget, and that of
+  the first is only reported.
   A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.

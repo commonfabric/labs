@@ -668,16 +668,14 @@ impl Machine<'_, '_, '_> {
                                 self.overlay.reads.read_member(handle, plain);
                                 result.map(|answer| (answer.value, answer.bytes))
                             } else {
+                                let window = kind == LibraryOpId::MEMBER_WINDOW;
                                 let slot = (handle, interface, Some(field));
-                                let plain = world.plain_members.contains(&slot);
+                                // A query can have the number of a field.
+                                let plain = window && world.plain_members.contains(&slot);
                                 self.overlay.reads.read_member(handle, plain);
-                                let array = world
-                                    .member_values
-                                    .get(&slot)
-                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let array = world.member_values.get(&slot).filter(|_| window);
                                 let Some(array) = array else {
                                     // An instance without values has no queries either.
-                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
                                     let slot = (handle, interface, window.then_some(field));
                                     let name = if window {
                                         contract.outputs.get(&field).map(|o| &o.name)
@@ -885,9 +883,15 @@ impl Machine<'_, '_, '_> {
                 if unavailable.is_some() && self.handler.is_some() {
                     return Err(Failure::read_refused());
                 }
-                if unavailable.is_none() {
-                    self.read_field(key, *field, &link)?;
-                }
+                // A row can lack the field, and a view then goes on without it.
+                let unavailable = match unavailable {
+                    None => match self.read_field(key, *field, &link) {
+                        Ok(_) => None,
+                        Err(failure) if self.isolated => Some(failure.reason().ok_or(failure)?),
+                        Err(failure) => return Err(failure),
+                    },
+                    unavailable => unavailable,
+                };
                 Value::Bool(unavailable.is_some_and(|r| reason.is_none_or(|wanted| wanted == r)))
             }
             MyRole { viewer, reference } => {
