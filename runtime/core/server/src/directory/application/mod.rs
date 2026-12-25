@@ -23,6 +23,7 @@ use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
 
 mod bindings;
+pub(in crate::directory) use bindings::has_stored_instance_reads;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
 
@@ -548,6 +549,7 @@ struct Projection {
     member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
     local: Vec<ConfirmedRow>,
+    user_rows: Vec<ConfirmedRow>,
     policy: BrowserPolicy,
     session: BrowserSession,
     world: World,
@@ -1696,6 +1698,48 @@ impl Execution<'_> {
         } else {
             vec![]
         };
+        let user_rows = if installed.branch.is_none() && skip && installed.ui.is_some() {
+            let allowed = |id| {
+                cursor::resolved_class(&store, id).is_some_and(|shape| {
+                    clearance.allows(shape)
+                        || delegated.is_some_and(|p| {
+                            crate::describe::clearance_at(p, &store, time).allows(shape)
+                        })
+                })
+            };
+            rows.iter()
+                .filter_map(|entry| {
+                    let row = &entry.row;
+                    (plan.relations[&entry.relation].scope == Scope::PerUser
+                        && row.partition == policy.partition
+                        && !entry.expired(policy.time)
+                        && row.labels.declared == 0
+                        && row.labels.integrity == 0
+                        && row.labels.link == 0
+                        && row.reference_labels.is_empty()
+                        && allowed(row.labels.existence))
+                    .then(|| {
+                        let mut trimmed = entry.clone();
+                        trimmed.row.fields.retain(|f, _| {
+                            let id = *trimmed
+                                .row
+                                .field_labels
+                                .get(f)
+                                .unwrap_or(&trimmed.row.labels.derived);
+                            allowed(id)
+                        });
+                        trimmed
+                            .row
+                            .field_labels
+                            .retain(|f, _| trimmed.row.fields.contains_key(f));
+                        trimmed
+                    })
+                    .filter(|trimmed| !trimmed.row.fields.is_empty())
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
         for &id in policy
@@ -1721,7 +1765,9 @@ impl Execution<'_> {
             let indexed = self
                 .windows
                 .is_some_and(|keys| keys.contains(&row.relation));
-            if indexed || !configured && !plan.interface.requires.is_empty() {
+            let collect_handles =
+                !plan.interface.requires.is_empty() && (!configured || installed.lock.is_some());
+            if indexed || collect_handles {
                 let targets = crate::exec_core::targets(&row.row.fields);
                 if !targets.is_empty() {
                     if indexed {
@@ -1736,7 +1782,7 @@ impl Execution<'_> {
                             targets,
                         );
                     }
-                    if !configured && !plan.interface.requires.is_empty() {
+                    if collect_handles {
                         handles.push(commonfabric_core_exec::RowKey {
                             relation: row.relation,
                             id: Id::from_bytes(row.row.id),
@@ -2119,6 +2165,7 @@ impl Execution<'_> {
             external_fields,
             contextual,
             local,
+            user_rows,
             policy,
             world,
             labels: std::mem::take(labels),

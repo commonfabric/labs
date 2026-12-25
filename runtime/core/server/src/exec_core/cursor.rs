@@ -1082,12 +1082,15 @@ fn scanned(
         let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
         named.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
     }
-    // Without a configured binding table, composition discovers providers
-    // from stored handles. Their dependencies include the target space even
-    // when the selected view reads a different relation.
-    if !configured && !plan.interface.requires.is_empty() {
+    // Composition discovers providers from stored handles, including on
+    // configured roots with a saved lock whose verbs store cross-space
+    // InstanceRefs. Their dependencies include the target space even when the
+    // selected view reads a different relation.
+    if (!configured || lock.is_some()) && !plan.interface.requires.is_empty() {
         for (&id, relation) in &plan.relations {
-            if super::demand::carries_instances(plan, relation)? {
+            if matches!(relation.source, RelationSource::Stored)
+                && super::demand::carries_instances(plan, relation)?
+            {
                 named.insert(id);
             }
         }
