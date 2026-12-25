@@ -426,12 +426,7 @@ impl Tab {
     }
 
     fn paint(&mut self, message: &[u8]) -> Vec<u8> {
-        let reply = self.browser.deliver(message);
-        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
-        let render = self.browser.tick(&clock);
-        assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
-        render
+        paint(&mut self.browser, message)
     }
 
     /// Waits until the open page has painted each text.
@@ -450,6 +445,16 @@ impl Tab {
             texts.retain(|text| !paints(&render, text));
         }
     }
+}
+
+/// Gives a message to a browser and returns what it paints.
+pub(super) fn paint(browser: &mut commonfabric_core_abi::Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
 }
 
 pub(super) fn paints(render: &[u8], text: &str) -> bool {
