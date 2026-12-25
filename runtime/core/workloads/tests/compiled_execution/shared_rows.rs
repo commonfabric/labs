@@ -1,7 +1,8 @@
 //! The part of a list callback that does not depend on the row runs once.
 
 use super::*;
-use commonfabric_core_ir::plan::{Operator, QueryArgument, QueryNode};
+use commonfabric_core_ir::plan::{LibraryOpId, Operator, QueryArgument, QueryNode};
+use commonfabric_core_oplib::{collections::Family, profile::BootstrapLibraryOp};
 use commonfabric_core_reference::plan_exec as reference;
 use std::collections::BTreeMap;
 
@@ -134,13 +135,21 @@ impl List {
             &[],
             MemoPosition::default(),
         );
+        let library = [
+            (BootstrapLibraryOp::ArrayIndexOf, "indexOf"),
+            (BootstrapLibraryOp::ArrayLastIndexOf, "lastIndexOf"),
+        ]
+        .map(|(op, name)| {
+            let operation = reference::LibraryOp::Collection(Family::Array, name);
+            (LibraryOpId(op as u32), operation)
+        });
         let environment = reference::Environment {
             delegate: None,
             origin: Default::default(),
             world: &world,
             clearance: &clearance,
             reader: None,
-            library: &BTreeMap::new(),
+            library: &BTreeMap::from(library),
             identity: &SpaceIdentity::new(&[8; 32]),
             ingress: 0,
         };
