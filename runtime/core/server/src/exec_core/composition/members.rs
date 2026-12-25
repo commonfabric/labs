@@ -148,6 +148,32 @@ impl ReferenceSite {
     }
 }
 
+/// The provider lacks something that its reader requires, or has it with
+/// another type. It is then unavailable to that reader (VIEW-80), with the
+/// reason `error`: no label decides it, and waiting does not change it.
+#[derive(Debug)]
+pub(crate) struct Unfit {
+    pub reader: PlanHash,
+    pub provider: PlanHash,
+}
+
+impl Unfit {
+    pub fn new(reader: &VerifiedPlan, provider: &VerifiedPlan) -> Self {
+        Self {
+            reader: reader.hash(),
+            provider: provider.hash(),
+        }
+    }
+}
+
+impl std::fmt::Display for Unfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Provider does not fit its reader")
+    }
+}
+
+impl std::error::Error for Unfit {}
+
 impl Declaration<'_> {
     /// Match a stored occurrence against the provider's current or former
     /// name. A missing optional export has a value even without a source view.
@@ -333,13 +359,13 @@ impl Frame {
         let mut queries = Vec::new();
         for (id, contract) in site.methods(reader) {
             if site.selected.is_some() && reader.member_query(contract, &provider.plan).is_none() {
-                return Err("Mismatched provider query".into());
+                return Err(Unfit::new(reader, &provider.plan).into());
             }
             queries.push(Member::Method(id));
         }
         for (id, field) in site.windows(reader) {
             if reader.array_result(field, &provider.plan).is_none() {
-                return Err("Mismatched window source".into());
+                return Err(Unfit::new(reader, &provider.plan).into());
             }
             queries.push(Member::Window(id));
         }
@@ -385,7 +411,7 @@ impl Frame {
             ));
             let sources = world.member_queries.entry(key).or_default();
             for id in queries {
-                sources.insert(id, source.clone());
+                sources.insert(id, Ok(source.clone()));
             }
         }
         Ok(())
@@ -423,7 +449,7 @@ impl Frame {
         let direct = path == Label::default();
         let audience = passed_on(labels, &known, path)?;
         if selected.is_none() && !reader.accepts_slot(interface, provider) {
-            return Err("Mismatched instance".into());
+            return Err(Unfit::new(reader, provider).into());
         }
         let mut projected = Vec::new();
         let mut windows = Vec::new();
@@ -516,15 +542,13 @@ impl Frame {
                     })
                 } else if is_optional {
                     Ok(Datum::new(Value::Undefined, audience.clone()))
-                } else if column.is_none() {
-                    return Err("Missing export field".into());
                 } else {
-                    return Err("Mismatched export".into());
+                    return Err(Unfit::new(reader, provider).into());
                 }
             } else if is_optional {
                 Ok(Datum::new(Value::Undefined, audience.clone()))
             } else {
-                return Err("Missing required export".into());
+                return Err(Unfit::new(reader, provider).into());
             };
             let value = match value {
                 Ok(datum)
