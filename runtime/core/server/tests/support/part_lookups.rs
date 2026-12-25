@@ -610,25 +610,26 @@ const MOTTOS: [(&str, [&str; 2]); 3] = [
         ["Festina lente", "no banner"],
     ),
     ("<Lines/>", ["Festina lente", "no banner"]),
-    // A page that shows an instance has no value of the root.
-    ("<ByProfile/><Lines/>", ["unavailable", "no banner"]),
+    ("<ByProfile/><Lines/>", ["Festina lente", "no banner"]),
 ];
 
-#[tokio::test]
-async fn a_part_finds_what_the_root_of_the_space_offers() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let mut owner = server.connect(1).await;
-    let modules = [("main.tsx", ROOT)];
+/// Creates a space with a root and with pages of these contents. Returns the space, its
+/// root and the pages.
+async fn mottos<'a>(
+    server: &Server,
+    owner: &mut Socket,
+    root: &str,
+    contents: impl IntoIterator<Item = &'a str>,
+) -> (Space, Space, Vec<(Space, PlanLock)>) {
+    let modules = [("main.tsx", root)];
     let (frame, _, space) =
-        install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
+        install_instance(server, 12, "main.tsx", &modules, |_| [].into(), true).await;
     let Value::Bytes(root) = result(&frame) else {
         panic!("{frame:?}")
     };
     let root = (space.0, root.as_slice().try_into().unwrap());
     let mut pages = vec![];
-    for (n, (content, shows)) in MOTTOS.iter().enumerate() {
+    for (n, content) in contents.into_iter().enumerate() {
         let n = 2 * n as u8 + 20;
         let parts = MOTTO_PARTS
             .iter()
@@ -638,24 +639,77 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
             "{MOTTO_TYPES}{parts}export const Page = pattern((s:PatternState<Lookups>)=>({{\
              [UI]:<main>{content}</main>}}));"
         );
-        let lock = pattern(&mut owner, space, &source, n).await;
-        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
-        pages.push((content, shows, app, lock));
+        let lock = pattern(owner, space, &source, n).await;
+        pages.push((instance(owner, space, &lock, n + 1, &[]).await, lock));
     }
+    (space, root, pages)
+}
+
+#[tokio::test]
+async fn a_part_finds_what_the_root_of_the_space_offers() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let contents = MOTTOS.map(|(content, _)| content);
+    let (_, root, pages) = mottos(&server, &mut owner, ROOT, contents).await;
     let mut tabs = vec![];
-    for (content, shows, app, lock) in pages {
+    for ((content, shows), (app, lock)) in MOTTOS.into_iter().zip(pages) {
         let (tab, first) = Tab::open(&server, content, app, &lock).await;
         let texts = ["Festina lente", "unavailable", "no motto", "no banner"];
         let shown = texts.into_iter().filter(|text| paints(&first, text));
         assert_eq!(shown.collect::<Vec<_>>(), shows, "{content}");
-        if shows.contains(&"Festina lente") {
-            tabs.push((content, tab));
-        }
+        tabs.push((content, tab));
     }
     let motto = Argument::Text("Carpe diem".into());
     call(&mut owner, root, "rename", 91, vec![("motto", motto)]).await;
     for (content, mut tab) in tabs {
         tab.follow(content, vec!["Carpe diem"]).await;
+    }
+}
+
+/// The root of the space offers a motto that only one person may read. A page and its
+/// part show it to this person, and say to another member that it is unavailable, whether
+/// or not the page shows an instance.
+#[tokio::test]
+async fn a_part_finds_a_private_text_of_the_root_only_for_its_reader() {
+    const PRIVATE: &str = r#"
+import {pattern,handler,type Confidential,type Default,type PatternState,type Verb} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {motto:Confidential<Default<string,"Festina lente">,Owner>};
+type Offers = {rename:Verb<{motto:string}>; motto:Confidential<string,Owner>};
+const rename = handler<{motto:string},State>(({motto},s)=>{s.motto=motto;});
+export const Root = pattern((s:PatternState<State>):Offers=>({rename:rename(s), motto:s.motto}));
+"#;
+    const OWN: &str = r#"<b>{isUnavailable(s.motto) ? "unavailable" : s.motto ?? "no motto"}</b>"#;
+    let both = format!("{OWN}<ByProfile/><Lines/>");
+    let contents = [(OWN, 1), ("<Lines/>", 1), (&both, 2)];
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let root = PRIVATE.replace("OWNER", &did(&id(1)));
+    let sources = contents.map(|(content, _)| content);
+    let (space, _, pages) = mottos(&server, &mut owner, &root, sources).await;
+    let member = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 80, member).await;
+    let url = format!("ws://{}/ws", server.addr);
+    for ((content, count), (app, lock)) in contents.into_iter().zip(&pages) {
+        for (reader, text, other) in [
+            (2, "unavailable", "Festina lente"),
+            (1, "Festina lente", "unavailable"),
+        ] {
+            let socket = socket::authenticate_url(url.clone(), reader).await;
+            let (_, first) = Tab::show(socket, content, *app, lock).await;
+            let shows = [text, other, "no motto"].map(|text| times(&first, text));
+            assert_eq!(shows, [count, 0, 0], "{reader}: {content}");
+        }
+        // Nothing beside the texts of the page has the motto either.
+        let mut socket = socket::authenticate_url(url.clone(), 2).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        let reply = open_view(&mut socket, subscription(app.0, app.1, view)).await;
+        assert!(!paints(&reply.encode().unwrap(), "Festina"), "{content}");
     }
 }
 
