@@ -3385,57 +3385,113 @@ mod tests {
         assert_eq!(core.counters.query_evaluations, 4);
     }
 
-    /// A page with one embedded part per second in `parts`. The label of each
-    /// part's row expires after that second.
-    fn page_of_parts(parts: &[u64]) -> (BrowserCore, BrowserPolicy) {
+    /// A plan that shows one number in each row and can be a part of a page.
+    fn part_plan(lineage: u8) -> ExecutablePlan {
         use crate::browser_fixture as fixture;
 
-        let mut child = fixture::fixture();
-        child.header.lineage = LineageId([7; 32]);
-        fixture::scan_template(&mut child, fixture::REL, fixture::ROW).prediction =
+        let mut plan = fixture::fixture();
+        plan.header.lineage = LineageId([lineage; 32]);
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
             Prediction::ConfirmedOnly;
-        let plan = executable_hash(&child).unwrap();
-        let mut parent = fixture::fixture();
-        fixture::scan_template(&mut parent, fixture::REL, fixture::ROW);
+        plan
+    }
+
+    /// Adds `count` slots for `part` to the template of `host`.
+    fn embed(host: &mut ExecutablePlan, part: &ExecutablePlan, count: usize) {
         let sub_plan = SubPlanUseId(0);
-        parent.sub_plans.insert(
+        host.sub_plans.insert(
             sub_plan,
             SubPlanUse {
-                target: SubPlanTarget::Plan { hash: plan },
+                target: SubPlanTarget::Plan {
+                    hash: executable_hash(part).unwrap(),
+                },
                 mode: SubPlanMode::Once,
                 bindings: Default::default(),
                 site: SiteId([3; 32]),
             },
         );
-        let root = &mut parent.templates.get_mut(&TemplateId(0)).unwrap().root;
+        let root = &mut host.templates.get_mut(&TemplateId(0)).unwrap().root;
         let TemplateNode::Element { children, .. } = root else {
             unreachable!()
         };
-        children.extend(parts.iter().map(|_| TemplateNode::Application {
+        children.extend((0..count).map(|_| TemplateNode::Application {
             sub_plan,
             bindings: Default::default(),
         }));
-        let mut first = fixture::baseline(&parent);
-        first.policy.time = 1;
-        first.plans.push(PlanBytes {
-            hash: plan,
-            bytes: encode_executable(&child).unwrap(),
-        });
-        let mounts = parts.iter().enumerate().map(|(slot, &end)| views::Mount {
+    }
+
+    /// The part `plan` in the first slot of the page's row, with a label that
+    /// allows second `end`.
+    fn mount(plan: &ExecutablePlan, end: u64) -> views::Mount {
+        views::Mount {
             parent: 0,
             template: TemplateId(0),
             row: Id::from_bytes([1; 32]),
-            slot: slot as u32,
+            slot: 0,
             instance: Id::from_bytes([4; 32]),
-            plan,
-            view: fixture::VIEW,
+            plan: executable_hash(plan).unwrap(),
+            view: crate::browser_fixture::VIEW,
             changes: part(0, end),
-        });
-        first.policy.mounts = Some(mounts.collect());
+        }
+    }
+
+    /// A `page` that shows `mounts`, whose plans are `parts`, before its first
+    /// paint.
+    fn page_with(
+        page: &ExecutablePlan,
+        parts: &[&ExecutablePlan],
+        mounts: Vec<views::Mount>,
+    ) -> (BrowserCore, BrowserPolicy) {
+        let mut first = crate::browser_fixture::baseline(page);
+        first.policy.time = 1;
+        first.plans.extend(parts.iter().map(|plan| PlanBytes {
+            hash: executable_hash(plan).unwrap(),
+            bytes: encode_executable(plan).unwrap(),
+        }));
+        first.policy.mounts = Some(mounts);
         let policy = first.policy.clone();
         let mut core = BrowserCore::default();
         core.first(first).unwrap();
         (core, policy)
+    }
+
+    /// A page with one embedded part per second in `parts`. The label of each
+    /// part's row expires after that second.
+    fn page_of_parts(parts: &[u64]) -> (BrowserCore, BrowserPolicy) {
+        use crate::browser_fixture as fixture;
+
+        let child = part_plan(7);
+        let mut page = fixture::fixture();
+        fixture::scan_template(&mut page, fixture::REL, fixture::ROW);
+        embed(&mut page, &child, parts.len());
+        let mounts = parts.iter().enumerate().map(|(slot, &end)| views::Mount {
+            slot: slot as u32,
+            ..mount(&child, end)
+        });
+        page_with(&page, &[&child], mounts.collect())
+    }
+
+    /// A page with one embedded part, the first mount, which embeds the second
+    /// mount.
+    fn page_of_nested_parts() -> (BrowserCore, BrowserPolicy) {
+        use crate::browser_fixture as fixture;
+
+        let inner = part_plan(8);
+        let mut outer = part_plan(7);
+        embed(&mut outer, &inner, 1);
+        let mut page = fixture::fixture();
+        fixture::scan_template(&mut page, fixture::REL, fixture::ROW);
+        embed(&mut page, &outer, 1);
+        let mounts = vec![
+            mount(&outer, 1000),
+            views::Mount {
+                parent: 1,
+                row: Id::from_bytes([3; 32]),
+                instance: Id::from_bytes([5; 32]),
+                ..mount(&inner, 1000)
+            },
+        ];
+        page_with(&page, &[&outer, &inner], mounts)
     }
 
     /// The delivery of a part that shows one row with the number `shown`.
@@ -3515,6 +3571,55 @@ mod tests {
             );
             assert_eq!((unchanged, changed), (0, 1), "{count} parts");
         }
+    }
+
+    /// Delivers the number `shown` for the mount at `index`. Checks that the
+    /// paint computes that part alone and changes one text on the page. Returns
+    /// the instance that shows the text.
+    fn change_one(
+        core: &mut BrowserCore,
+        policy: &mut BrowserPolicy,
+        index: usize,
+        shown: i64,
+        now_ms: f64,
+    ) -> InstanceRef {
+        policy.mounts.as_mut().unwrap()[index].changes = part(shown, 1000);
+        let before: Vec<_> = core.trees.windows_of(1).drawn().cloned().collect();
+        let (commands, computed) = paint(core, policy, now_ms);
+        let after: Vec<_> = core.trees.windows_of(1).drawn().cloned().collect();
+        assert_eq!((before.len(), after.len(), computed), (2, 2, 1));
+        assert!(!Rc::ptr_eq(&before[index], &after[index]));
+        let [
+            render::Command::Render(Change::SetHole {
+                instance, value, ..
+            }),
+        ] = &commands[..]
+        else {
+            panic!("{commands:?}")
+        };
+        assert_eq!(*value.value, Value::Int(shown));
+        instance.clone()
+    }
+
+    #[test]
+    fn a_changed_part_inside_an_unchanged_part_is_computed_alone() {
+        let (mut core, mut policy) = page_of_nested_parts();
+        core.tick_composed(1000.).unwrap();
+        assert_eq!(paint(&mut core, &policy, 2000.), (vec![], 0));
+        let inner = change_one(&mut core, &mut policy, 1, 1, 3000.);
+        // The next change finds the same text on the page.
+        assert_eq!(change_one(&mut core, &mut policy, 1, 2, 4000.), inner);
+    }
+
+    #[test]
+    fn an_unchanged_part_inside_a_changed_part_stays_on_the_page() {
+        let (mut core, mut policy) = page_of_nested_parts();
+        core.tick_composed(1000.).unwrap();
+        let outer = change_one(&mut core, &mut policy, 0, 1, 2000.);
+        // Both parts are still on the page and can change.
+        let inner = change_one(&mut core, &mut policy, 1, 2, 3000.);
+        assert_ne!(inner, outer);
+        assert_eq!(change_one(&mut core, &mut policy, 0, 3, 4000.), outer);
     }
 
     #[test]
