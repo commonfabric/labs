@@ -16,7 +16,7 @@ const NOTE: &str = r#"
 import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
 type Note = InstanceRef<{shown:string}>;
 type State = {title:string;notes:Default<{note:Note}[],[]>};
-const link = handler<RequiresOwner<{notes:Note[]}>,State>(({notes},s)=>{for(const note of notes) s.notes.push({note});});
+const link = handler<RequiresOwner<{links:{note:Note}[]}>,State>(({links},s)=>{for(const {note} of links) s.notes.push({note});});
 export const Page = pattern((s:PatternState<State>)=>({
     link:link(s),
     shown:s.title+s.notes.map(n=>isUnavailable(n.note.shown)?"-":"+").join(""),
@@ -43,11 +43,11 @@ impl Notes {
     }
 
     async fn link(&mut self, from: usize, to: impl IntoIterator<Item = usize>) {
-        let notes = to.into_iter().map(|n| Argument::Handle(self.apps[n].1));
-        let notes = Argument::Array(notes.collect());
+        let note = |n: usize| Argument::Record([(0, Argument::Handle(self.apps[n].1))].into());
+        let links = Argument::Array(to.into_iter().map(note).collect());
         let mut event = unit_event(&mut self.owner, self.apps[from], "link", 0).await;
         event.client_event_id = vec![100 + u8::try_from(from).unwrap(); 32];
-        event.arguments = encode_arguments(&[(0, notes)].into()).unwrap();
+        event.arguments = encode_arguments(&[(0, links)].into()).unwrap();
         assert_eq!(
             result(&invoke_when_free(&mut self.owner, event).await),
             &Value::Unit

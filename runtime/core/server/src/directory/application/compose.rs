@@ -1713,9 +1713,12 @@ impl Live {
 /// instances that all refer to each other can have many of those.
 const MAX_INDIRECT: usize = 16_384;
 
-/// The most results that one read keeps for one instance. Each of them can hold
-/// the whole state of the instance.
+/// The most results that one read keeps for one instance.
 const MAX_KEPT: usize = 256;
+
+/// The most memory for the results that one read keeps. Each of them holds the
+/// state of its instance. A result beyond this is computed again for each path.
+const MAX_KEPT_BYTES: usize = 64 * 1024 * 1024;
 
 /// The levels of one page, the page included.
 const MAX_LEVELS: usize = 12;
@@ -1732,6 +1735,8 @@ struct Composed {
     frame: Frame,
     expiry: ProviderExpiry,
     dependencies: std::collections::BTreeSet<Space>,
+    /// The estimated size of the frame.
+    bytes: usize,
 }
 
 /// What the result of a composition depends on beyond the instance itself.
@@ -1780,6 +1785,8 @@ pub(crate) struct Trail {
     indirect: std::rc::Rc<std::cell::Cell<usize>>,
     /// Compositions whose labels are in the dictionary of this read.
     kept: std::rc::Rc<KeptInstances<std::rc::Rc<Composed>>>,
+    /// The size of all results that this read has kept.
+    bytes: std::rc::Rc<std::cell::Cell<usize>>,
     /// What each composition that has not ended yet has met so far, with the
     /// number of levels to its instance.
     reaches: std::rc::Rc<RefCell<Vec<(usize, Reach)>>>,
@@ -1794,6 +1801,7 @@ impl Trail {
             crossed: false,
             indirect: Default::default(),
             kept: Default::default(),
+            bytes: Default::default(),
             reaches: Default::default(),
         }
     }
@@ -1810,6 +1818,7 @@ impl Trail {
         Self {
             levels: vec![instance],
             indirect: self.indirect.clone(),
+            bytes: self.bytes.clone(),
             ..Self::outside()
         }
     }
@@ -1868,13 +1877,25 @@ impl Trail {
         });
     }
 
+    /// Counts the size of another kept result. Returns whether the read may keep it.
+    fn hold(&self, bytes: usize) -> bool {
+        let total = self.bytes.get().saturating_add(bytes);
+        let fits = total <= MAX_KEPT_BYTES;
+        if fits {
+            self.bytes.set(total);
+        }
+        fits
+    }
+
     /// Returns the result for the instance at the end of this path, and calls
     /// `compose` if `kept` has none that holds for this path and is `usable`.
+    /// Keeps the new result if it `fits`.
     fn once<T: Clone>(
         &self,
         outer: &Self,
         kept: &KeptInstances<T>,
         usable: impl Fn(&T) -> bool,
+        fits: impl FnOnce(&T) -> bool,
         compose: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
         let id = *self.levels.last()?;
@@ -1901,7 +1922,7 @@ impl Trail {
         if !self.full() {
             let mut kept = kept.borrow_mut();
             let kept = kept.entry(id).or_default();
-            if kept.len() < MAX_KEPT {
+            if kept.len() < MAX_KEPT && composed.as_ref().is_none_or(fits) {
                 kept.push(Kept {
                     depth,
                     reach,
@@ -1971,12 +1992,15 @@ impl Execution<'_> {
         // A frame that has read a withheld member withholds all that is read of
         // it later.
         let usable = |c: &std::rc::Rc<Composed>| c.frame.world.withheld.read().is_none();
-        below.once(trail, &below.kept, usable, || {
+        let fits = |c: &std::rc::Rc<Composed>| below.hold(c.bytes);
+        below.once(trail, &below.kept, usable, fits, || {
             let mut current = self.composed(peer, installed, true, labels, &below)?;
             let frame = current.frame(installed.hash);
             *labels = current.labels;
+            let mut frame = frame?;
             Some(std::rc::Rc::new(Composed {
-                frame: frame?,
+                bytes: frame.world.projection_bytes(),
+                frame,
                 expiry: current.provider_expiry,
                 dependencies: current.dependencies,
             }))
@@ -2038,6 +2062,29 @@ fn a_trail_ends_at_a_cycle_at_twelve_levels_and_at_its_count() {
     assert!(trail.enter([2; 32]).is_some());
 }
 
+#[test]
+fn a_read_keeps_a_result_only_if_it_fits() {
+    let trail = Trail::new([0; 32]);
+    let kept = KeptInstances::default();
+    let mut composed = 0;
+    // Only the second result is kept, so the third read finds it.
+    for (fits, expected) in [(false, 1), (true, 2), (true, 2)] {
+        let next = trail.follow([1; 32]).unwrap();
+        let compose = || {
+            composed += 1;
+            Some(composed)
+        };
+        let found = next.once(&trail, &kept, |_| true, |_| fits, compose);
+        assert_eq!(found, Some(expected));
+    }
+
+    // Everything that belongs to the read counts together.
+    assert!(trail.hold(MAX_KEPT_BYTES - 1));
+    assert!(!trail.apart().hold(2));
+    assert!(trail.restart([2; 32]).hold(1));
+    assert!(!trail.hold(1));
+}
+
 /// Reads instance 0 of instances that refer to each other as `edges` say. The
 /// text of an instance holds the texts of those it refers to, with `-` for each
 /// that it has no value of. Returns the text and the number of compositions.
@@ -2056,7 +2103,13 @@ fn read_text(edges: &[(u8, u8)], reuse: bool) -> (std::rc::Rc<str>, usize) {
             let inner = trail.follow([to; 32]).and_then(|next| {
                 let fresh = Texts::default();
                 let kept = read.kept.as_ref().unwrap_or(&fresh);
-                next.once(trail, kept, |_| true, || Some(text(read, to, &next)))
+                next.once(
+                    trail,
+                    kept,
+                    |_| true,
+                    |_| true,
+                    || Some(text(read, to, &next)),
+                )
             });
             out += &inner.map_or("-".into(), |inner| format!("({inner})"));
         }
