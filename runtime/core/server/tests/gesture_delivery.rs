@@ -545,6 +545,93 @@ const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string
 }
 
 #[tokio::test]
+async fn zz_trace_of_a_child_that_uses_a_field() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, UI, type Verb,
+  type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+interface State { title: WriteAuthorizedBy<Default<string, "">, typeof rename> }
+const rename = handler<{ text: string }, State>(({ text }, s) => { s.title = text; });
+DECLARED
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={() => rename(s)({ text: "Pear" })}>Pear</button>
+    <h2>{s.title}</h2>
+    CHILD
+  </main>,
+}));"#;
+    let declared_count = r#"
+interface CountState { text: string; uses: PerSession<Default<number, 0>> }
+const use = handler<void, CountState>((_, s) => { if (s.text === "Pear") s.uses += 1; });
+const Count = pattern((s: PatternState<CountState>) => ({
+  [UI]: <div>
+    <button onClick={use(s)}>Use</button>
+    <h4>{`${s.text || "nothing"} ${s.uses}`}</h4>
+  </div>,
+}));
+"#;
+    let declared_eat = r#"
+const Eat = pattern((s: PatternState<{ text: string; rename: Verb<{ text: string }> }>) => ({
+  [UI]: <button onClick={() => s.rename({ text: `${s.text} core` })}>Eat</button>,
+}));
+"#;
+    // A page opens only if no part that the server draws shows a session field,
+    // and the server draws the parts of a page that passes a verb.
+    let count = [("Use", "nothing 0"), ("Pear", "Pear 0"), ("Use", "Pear 1")];
+    let eat = [("Pear", "Pear"), ("Eat", "Pear core")];
+    let count = (declared_count, "<Count text={s.title} />", "h4", &count[..]);
+    let eat = (
+        declared_eat,
+        "<Eat text={s.title} rename={rename(s)} />",
+        "h2",
+        &eat[..],
+    );
+    let authorized = "WriteAuthorizedBy<Default<string, \"\">, typeof rename>";
+    let mut trace = String::new();
+    for (name, ty, from, to) in [
+        ("authorized", authorized, "", ""),
+        ("plain", "Default<string, \"\">", "", ""),
+        (
+            "always",
+            authorized,
+            "if (s.text === \"Pear\") s.uses += 1",
+            "s.uses += 1",
+        ),
+        (
+            "length",
+            authorized,
+            "if (s.text === \"Pear\") s.uses += 1",
+            "s.uses += s.text.length + 1",
+        ),
+    ] {
+        let page = source.replace(
+            "DECLARED",
+            &count
+                .0
+                .replacen(if from.is_empty() { "\u{0}" } else { from }, to, 1),
+        );
+        let page = page.replace("CHILD", count.1).replace(authorized, ty);
+        let mut app = Harness::install(compile(&page), &[1]).await;
+        for press in ["Use", "Pear", "Use", "Use"] {
+            let sent = app.fire(0, click(press)).await;
+            let event = sent.submission.event.as_ref();
+            trace += &format!(
+                "\n{name} {press}: predicted {:?}, now {:?}, outcome {:?}, handler {:?}, values {:?}",
+                sent.submission.predicted.one("h4").text,
+                app.view(0).one("h4").text,
+                sent.outcome,
+                event.map(|e| e.handler),
+                event.map(|e| e.session_values.len()),
+            );
+        }
+        app.shutdown().await;
+    }
+    let _ = eat;
+    panic!("{trace}");
+}
+
+#[tokio::test]
 async fn a_stored_list_keeps_fields_that_a_child_does_not_show_on_the_server() {
     let owner = socket::key(1).did().to_string();
     let source = r#"
