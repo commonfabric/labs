@@ -14,7 +14,7 @@ use commonfabric_core_client::{
 use commonfabric_core_ir::plan::Text;
 use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, can_write, links::is_direct_event};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use harness_fabric::{Delegated, Settings};
+use harness_fabric::{Delegated, Settings, floor};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
     Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
@@ -94,6 +94,11 @@ fn default_unlisted() -> u64 {
 
 const PREFIX: &str = "cf-request:";
 
+/// Said of a request whose text the profile's model provider may not see.
+const PRIVATE_QUEUE: &str = "Not everyone can read the space of this request, and the ceiling of \
+    its profile does not admit what only the space's readers can see. To run it, name the \
+    requester in the profile's `ceiling` and in the gateway's `service` label.";
+
 pub(crate) fn reserved(key: &IdempotencyKey) -> bool {
     key.as_str().starts_with(PREFIX)
 }
@@ -113,6 +118,9 @@ struct Worker {
     /// profiles while it watches, and that of one run while it follows a
     /// request.
     ceiling: Label,
+    /// The label of what the queue's space governs, which is public where
+    /// everyone can read the space (D38).
+    governed: Label,
     /// The profile of the request, once it is known. `None` for a request
     /// whose profile the queue does not list, which only ends it.
     profile: Option<ProfileName>,
@@ -242,10 +250,6 @@ async fn unclaimed(updates: &mut Updates, wait: u64) -> bool {
     }
 }
 
-fn unbounded(row: &Request) -> bool {
-    row.task.as_ref().is_some_and(|task| task.ceiling.is_none())
-}
-
 /// The conversation label belongs to the run even when the model
 /// supplied neither a structured result nor a final message.
 fn completed(
@@ -272,6 +276,19 @@ fn output_bound(response: &Label, conversation: &Label) -> Label {
     let mut label = commonfabric_core_kernel::join_labels(&response.0, &conversation.0);
     label.integrity.clear();
     Label(label)
+}
+
+/// Adds `confined`'s confidentiality to `label`, and keeps the integrity.
+fn confine(label: &Label, confined: &Label) -> Label {
+    if confined.is_public() {
+        return label.clone();
+    }
+    let mut label = label.clone();
+    label.0.confidentiality = commonfabric_core_kernel::join_confidentiality(
+        &label.0.confidentiality,
+        &confined.0.confidentiality,
+    );
+    label
 }
 
 /// The common read bound is the disjunction of the two CNFs. Distribute
@@ -548,6 +565,37 @@ impl Worker {
         )
     }
 
+    /// Whether the request states no ceiling, so that each output carries the
+    /// label of its conversation. A request with no such field has the
+    /// profile's ceiling, except where the space's readers govern it.
+    fn unbounded(&self, row: &Request) -> bool {
+        match &row.task {
+            Some(task) => task.ceiling.is_none(),
+            None => !self.governed.is_public(),
+        }
+    }
+
+    /// The label of what this request's row holds: its own, and the space's.
+    fn held(&self, label: &Label) -> Label {
+        confine(label, &self.governed)
+    }
+
+    /// Opens a session on this queue that writes content labeled `written`.
+    async fn session(&self, written: &Label, journal: &str) -> Result<Delegated> {
+        let fabric = &self.queue.fabric;
+        let target = &self.engine.target;
+        let mut engine = if self.governed.is_public() {
+            fabric.connect(written, journal).await?
+        } else {
+            fabric.connect_private(written, journal, target).await?.0
+        };
+        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
+            return Err("Request identity changed".into());
+        }
+        engine.target = target.clone();
+        Ok(engine)
+    }
+
     /// A request key is local to the authenticated queue and requester.
     fn key(&self, row: &Request) -> IdempotencyKey {
         let namespace = format!("{}:{}", self.engine.target, self.engine.issuer);
@@ -560,7 +608,7 @@ impl Worker {
         let subject = self.engine.issuer.to_string();
         let mut parts = vec![];
         let mut context = |content: String| {
-            let mut label = row.response.clone();
+            let mut label = self.held(&row.response);
             label.0.integrity.clear();
             parts.push(PromptPart {
                 role: PromptRole::Context,
@@ -582,12 +630,9 @@ impl Worker {
             .as_ref()
             .map_or(direct.as_slice(), |task| task.parts.as_slice())
         {
-            let mut label = label.clone();
-            if unbounded(row) && !can_write(&row.response.0, &label.0) {
-                label.0.confidentiality = commonfabric_core_kernel::join_confidentiality(
-                    &label.0.confidentiality,
-                    &row.response.0.confidentiality,
-                );
+            let mut label = self.held(label);
+            if self.unbounded(row) && !can_write(&row.response.0, &label.0) {
+                label = confine(&label, &row.response);
             }
             parts.push(PromptPart {
                 role: role(&label, &subject),
@@ -674,33 +719,32 @@ impl Worker {
                 self.ceiling.clone()
             }
         };
-        if row.task.is_none() && own == self.ceiling {
+        // The ceiling of the run's own profile decides what its model may see.
+        if profile.is_some() && !can_write(&self.governed.0, &own.0) {
+            if row.task.is_none() {
+                return Err(PRIVATE_QUEUE.into());
+            }
+            eprintln!("cf-harness: {PRIVATE_QUEUE}");
+        }
+        if row.task.is_none() && !self.unbounded(&row) && own == self.ceiling {
             return self.follow(updates).await;
         }
         // RULING-PENDING(IDENT-26) Without a declared ceiling, claims
         // carry the request bound and each output binds its conversation.
+        // A declared one admits what the queue's space governs too.
         let declared = row.task.as_ref().and_then(|task| task.ceiling.as_ref());
-        let ceiling = narrow(&own, declared);
-        let queue_bound = if unbounded(&row) {
+        let declared = declared.map(|declared| self.held(declared));
+        let ceiling = narrow(&own, declared.as_ref());
+        let queue_bound = if self.unbounded(&row) {
             row.response.clone()
         } else {
             ceiling.clone()
         };
-        let mut engine = self
-            .queue
-            .fabric
-            .connect(
-                &queue_bound,
-                &format!(
-                    "requests:{}:{}:{:?}",
-                    self.engine.target, self.engine.issuer, queue_bound
-                ),
-            )
-            .await?;
-        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
-            return Err("Request identity changed".into());
-        }
-        engine.target = self.engine.target.clone();
+        let journal = format!(
+            "requests:{}:{}:{:?}",
+            self.engine.target, self.engine.issuer, queue_bound
+        );
+        let engine = self.session(&queue_bound, &journal).await?;
         let mut grant = self.grant.clone();
         grant.inline_profiles = row.task.is_some();
         Self {
@@ -708,6 +752,7 @@ impl Worker {
             engine,
             plan: self.plan,
             ceiling,
+            governed: self.governed.clone(),
             profile,
             queue: self.queue.clone(),
             service: self.service.clone(),
@@ -770,7 +815,8 @@ impl Worker {
                 continue;
             }
             if ours {
-                if !unbounded(&row) && !can_write(&self.ceiling.0, &row.response.0) {
+                let written = floor(&self.ceiling, &self.engine.target)?;
+                if !self.unbounded(&row) && !can_write(&written.0, &row.response.0) {
                     return Err("Request read bound exceeds the response label".into());
                 }
                 let lease = if let Some(active) = active {
@@ -891,11 +937,11 @@ impl Worker {
         if task.parts.is_empty() {
             return Err("Missing prompt parts".into());
         }
-        if (unbounded(row) && !can_write(&row.response.0, &self.ceiling.0))
+        if (self.unbounded(row) && !can_write(&row.response.0, &self.ceiling.0))
             || task
                 .parts
                 .iter()
-                .any(|(_, label)| !can_write(&label.0, &self.ceiling.0))
+                .any(|(_, label)| !can_write(&self.held(label).0, &self.ceiling.0))
         {
             return Err("Prompt exceeds requested ceiling".into());
         }
@@ -960,7 +1006,7 @@ impl Worker {
         for (name, value) in task.inputs.as_object().ok_or("Invalid request inputs")? {
             inputs.insert(
                 name.clone(),
-                input_handle(&self.engine.target, value, &row.response)?,
+                input_handle(&self.engine.target, value, &self.held(&row.response))?,
             );
         }
         Ok(inputs)
@@ -1040,7 +1086,7 @@ impl Worker {
                 parts.push(PromptPart {
                     role: PromptRole::Context,
                     content: serde_json::to_string(&handles)?.into(),
-                    label: Some(row.response.clone()),
+                    label: Some(self.held(&row.response)),
                     evidence: None,
                     data: None,
                 });
@@ -1088,36 +1134,28 @@ impl Worker {
         args: serde_json::Value,
         id: Id,
     ) -> Result<bool> {
-        if !unbounded(row) {
+        if !self.unbounded(row) {
             return self.verb(name, args, id).await;
         }
         let bound = output_bound(
             &row.response,
             conversation.as_ref().unwrap_or(&self.ceiling),
         );
-        if bound == row.response {
+        let bound = floor(&bound, &self.engine.target)?;
+        if bound.0.confidentiality == row.response.0.confidentiality {
             return self.verb(name, args, id).await;
         }
-        let mut engine = self
-            .queue
-            .fabric
-            .connect(
-                &bound,
-                &format!(
-                    "output:{}:{}:{bound:?}",
-                    self.engine.target, self.engine.issuer
-                ),
-            )
-            .await?;
-        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
-            return Err("Request identity changed".into());
-        }
-        engine.target = self.engine.target.clone();
+        let journal = format!(
+            "output:{}:{}:{bound:?}",
+            self.engine.target, self.engine.issuer
+        );
+        let engine = self.session(&bound, &journal).await?;
         Self {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
             ceiling: bound,
+            governed: self.governed.clone(),
             profile: self.profile.clone(),
             queue: self.queue.clone(),
             service: self.service.clone(),
@@ -1238,13 +1276,11 @@ impl Worker {
             Some(client::Entity::Row(queue)),
             vec![],
         )?;
-        let mut engine = self
+        let journal = format!("requests:{target}:{}:{id:?}", self.engine.issuer);
+        let (mut engine, governed) = self
             .queue
             .fabric
-            .connect(
-                &self.ceiling,
-                &format!("requests:{target}:{}:{id:?}", self.engine.issuer),
-            )
+            .connect_queue(&self.ceiling, &journal, &target)
             .await?;
         if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
             return Err("Request identity changed".into());
@@ -1253,12 +1289,12 @@ impl Worker {
         if engine.client.system_lineage("harness_requests_plan") != Some(plan) {
             return Err("Unrecognized request queue".into());
         }
-        engine.target = target;
         Self {
             permits: self.permits.clone(),
             engine,
             plan,
             ceiling: self.ceiling.clone(),
+            governed,
             profile: self.profile.clone(),
             queue: self.queue.clone(),
             service: self.service.clone(),
@@ -1476,17 +1512,24 @@ async fn supervise(
     loop {
         let started = tokio::time::Instant::now();
         let attempt = async {
-            let discovery = if queue.home {
-                Label(commonfabric_core_kernel::Label {
+            // Only the person reads a home, and nothing it lists reaches a
+            // model. The session on each queue has its own bound.
+            let (mut engine, governed) = if queue.home {
+                let person = Label(commonfabric_core_kernel::Label {
                     confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
                         identity.1.clone(),
                     )]],
                     ..Default::default()
-                })
+                });
+                let engine = queue.fabric.connect(&person, &journal).await?;
+                (engine, Label::default())
             } else {
-                ceiling.clone()
+                let target = client::parse_lenient(&identity.0, None)?;
+                queue
+                    .fabric
+                    .connect_queue(&ceiling, &journal, &target)
+                    .await?
             };
-            let mut engine = queue.fabric.connect(&discovery, &journal).await?;
             if engine.target.to_string() != identity.0 || engine.issuer.as_str() != identity.1 {
                 return Err("Request delegation changed person".into());
             }
@@ -1504,6 +1547,7 @@ async fn supervise(
                 permits: permits.clone(),
                 plan,
                 ceiling: ceiling.clone(),
+                governed,
                 profile: queue.profiles.first().cloned(),
                 engine,
                 service: service.clone(),
