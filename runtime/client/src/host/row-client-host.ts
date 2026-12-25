@@ -1690,6 +1690,13 @@ export class RowClientHost {
     if (message.kind === "frame") {
       for (const end of message.refusals ?? []) {
         const sub = this.#subscriptions.get(end.subId);
+        if (sub?.opened === end.requestId) {
+          // The pattern can have a new version, whose view the server gives to
+          // a new subscription. It refuses that one if the person has lost
+          // access, or if the instance is gone.
+          this.#request(sub, "subscribe");
+          continue;
+        }
         if (!sub || sub.request && sub.request.requestId !== end.requestId) {
           continue;
         }

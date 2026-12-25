@@ -428,7 +428,9 @@ states what a committed outcome and a refusal carry:
   send the refused event again, because the action the person took was
   drawn by a plan that no longer applies. It tells the person that the
   action was not applied. An update of the pattern also ends its open views,
-  and the client subscribes to them again in the same way. The values that the
+  and the client subscribes to them again in the same way. A view can end for
+  another reason, such as a lost access. The server then refuses the new
+  subscription, and the client removes the view. The values that the
   tab gave to its session-scope fields stay with the instance, because a field
   keeps its number in every version of the pattern
   ([DATA-6](05-data-model.md)). A field that nobody edited shows the

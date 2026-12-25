@@ -734,10 +734,12 @@ impl Harness {
                 return true;
             }
             viewer.deliver(&message, 0);
-            let ServerMessage::Frame(frame) = message else {
-                panic!("Expected a frame, got {message:?}")
-            };
+            // The directory ends a view inside a frame.
+            let (frame, ended) = FrameMessage::decode_batch(&bytes).unwrap();
             viewer.advance(&frame);
+            if ended.iter().any(|end| end.sub_id == viewer.subscription) {
+                return true;
+            }
         }
     }
 

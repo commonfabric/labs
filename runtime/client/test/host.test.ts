@@ -1669,6 +1669,35 @@ describe("host", () => {
       expect(f.errors).toEqual([]);
     });
 
+    it("asks once more for a view that a frame ends, and gives it up if it is refused", () => {
+      const refusals: number[] = [];
+      const f = fixture(undefined, {
+        onSubscriptionRefused: (subId) => refusals.push(subId),
+      });
+      f.show();
+      f.resumed.set(1, Uint8Array.of(1));
+      const [open] = f.transport.subscriptions();
+      f.transport.receive({
+        ...frame(2n),
+        refusals: [{ subId: 1, requestId: open!.requestId, code: "not-found" }],
+      });
+      const again = f.transport.subscriptions().at(-1)!;
+      expect(again).not.toBe(open);
+      expect([again.sessionValues, again.positions])
+        .toEqual([Uint8Array.of(1), undefined]);
+      expect(refusals).toEqual([]);
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: again.requestId,
+        reason: "refused",
+      });
+      f.scheduler.paint();
+      expect(refusals).toEqual([1]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("subscribes again in place of a window change that the ended view left open", () => {
       const f = fixture();
       f.show();

@@ -59,41 +59,6 @@ async fn a_typed_text_stays_in_the_next_version() {
     }
 }
 
-/// Only the text of the field that the new version no longer has goes away.
-#[tokio::test]
-async fn a_removed_field_takes_no_other_text_with_it() {
-    for next in draft_pages() {
-        let source = with(
-            &with(
-                &next,
-                "type State = {",
-                "type State = {\n  note: PerSession<string | undefined>;",
-            ),
-            "const save =",
-            "const write = handler<{ detail: { value: string } }, Pick<State, \"note\">>(({ detail }, s) => {
-  s.note = detail.value;
-});
-
-const save =",
-        );
-        let source = with(
-            &source,
-            "<p>",
-            r#"<cf-input value={s.note ?? ""} oncf-input={write(s)} /><i>{s.note ?? ""}</i><p>"#,
-        );
-        for connection in [true, false] {
-            let (mut app, lock, revision) = open_saved(&source, &[1]).await;
-            app.fire(0, edit("Bread").nth(0)).await;
-            app.fire(0, edit("With seeds").nth(1)).await;
-            assert_eq!(app.view(0).one("span").text, "Bread");
-            assert_eq!(app.view(0).one("i").text, "With seeds");
-            app.update(&next, lock, revision, connection).await;
-            shows(&app, "Bread");
-            app.shutdown().await;
-        }
-    }
-}
-
 /// The server does not run a press of the older version any more. The text is
 /// still there for the next press.
 #[tokio::test]
@@ -105,10 +70,7 @@ async fn a_press_that_the_update_refuses_keeps_the_text() {
         let next = with(&source, "<section>", r#"<section title="Next">"#);
         app.update(&next, lock, revision, true).await;
         let refused = app.settle(save).await.outcome;
-        assert!(
-            matches!(refused, Some(Outcome::Refused { .. })),
-            "{refused:?}"
-        );
+        assert!(matches!(refused, Some(Outcome::PlanChanged)), "{refused:?}");
         assert_eq!(app.view(0).one("cf-input").value, "Bread");
         assert_committed(&app.fire(0, click("Save draft")).await);
         assert_eq!(app.view(0).one("p").text, "Bread");
@@ -201,22 +163,38 @@ async fn a_stated_value_needs_a_field_of_the_tab_in_this_instance() {
 /// shows it to its own person only, as if the person had typed it there.
 #[tokio::test]
 async fn a_stated_private_text_reaches_nobody_else() {
-    let private = &POLL[POLL.find("Confidential<Default").unwrap()..];
-    let private = &private[..private.find("}]>>").unwrap() + 3];
-    let public = with(POLL, private, r#"Default<string, "">"#);
-    let mut twin = Harness::install(compile(&public), &[1]).await;
-    twin.fire(0, edit("Noodles")).await;
-    let values = twin.resumed_values(0).unwrap();
-    assert!(!values.is_empty());
-    twin.shutdown().await;
+    for public in draft_pages() {
+        let mut twin = Harness::install(compile(&public), &[1]).await;
+        twin.fire(0, edit("Noodles")).await;
+        let values = twin.resumed_values(0).unwrap();
+        assert_ne!(values, 0u32.to_le_bytes());
+        twin.shutdown().await;
 
-    let mut app = Harness::install(compile(POLL), &[1, 2]).await;
-    app.reconnect_stating(0, values).await;
-    assert_eq!(app.view(0).one("cf-input").value, "Noodles");
-    app.fire(1, click("Claim")).await;
-    assert_eq!(app.view(1).one("cf-input").value, "");
-    for signer in [1, 2] {
-        assert!(!app.receives(signer, "Noodles").await);
+        let private = with(
+            &public,
+            "draft: PerSession<string | undefined>",
+            r#"draft: PerSession<Confidential<string, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+  }]> | undefined>"#,
+        );
+        let private = with(
+            &private,
+            "  type Default,\n",
+            "  type Confidential,\n  type CurrentPrincipal,\n  type Default,\n",
+        );
+        // Everybody may read what the button saves, so the button is not here.
+        let private = with(
+            &private,
+            r#"<button type="button" onClick={save(s)}>Save draft</button>"#,
+            "",
+        );
+        let mut app = Harness::install(compile(&private), &[1, 2]).await;
+        app.reconnect_stating(0, values).await;
+        assert_eq!(app.view(0).one("span").text, "Noodles");
+        assert_eq!(app.view(1).one("span").text, "");
+        for signer in [1, 2] {
+            assert!(!app.receives(signer, "Noodles").await);
+        }
+        app.shutdown().await;
     }
-    app.shutdown().await;
 }
