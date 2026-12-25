@@ -70,6 +70,15 @@ endorsements do not carry over. The server does that by itself after it installs
 a release, where the publisher offers the source and the follow keeps it.
 [What is built](#what-is-built) names one exception.
 
+A page can look different after a recompile, without a save. Something that a
+compiler fault kept from working can start to work. For example, an older
+compiler stored the fields of a theme without their names, so the theme had no
+effect. After the recompile, the page has the theme's colors and fonts. The
+state inspector shows "server" for a version that the server compiled, and the
+succession in the `lineages` view
+([LIFE-68](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md))
+marks it.
+
 A label that becomes looser by accident is a security bug, like any other.
 [Finding regressions](#finding-regressions) describes how to find those.
 Refusing every relaxation is not the way to do it.
