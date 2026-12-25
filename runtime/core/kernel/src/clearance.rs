@@ -7,6 +7,14 @@ use crate::{
     Principal, integrity_satisfies_floor, make_principal,
 };
 
+/// Whether a person may read a space. A clearance without an entry for a space
+/// does not know.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Membership {
+    Reader,
+    NotReader,
+}
+
 /// Clearance for one event or delivery, using the time in its principal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clearance {
@@ -14,6 +22,10 @@ pub struct Clearance {
     pub(crate) position: MemoPosition,
     pub(crate) requirements: Arc<AccessRequirements>,
     derivations: Arc<[IntegrityDerivation]>,
+
+    /// The spaces that this person may not read. The others that are known are
+    /// among the facts.
+    closed: Arc<[[u8; 32]]>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -70,6 +82,7 @@ impl Clearance {
         Self {
             now: principal.now,
             derivations: Arc::default(),
+            closed: Arc::default(),
             position,
             requirements: AccessRequirements::new(facts, required_integrity),
         }
@@ -88,7 +101,9 @@ impl Clearance {
     /// decision still needs the current clock and dictionary position.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn same_requirements(&self, other: &Self) -> bool {
-        self.requirements == other.requirements && self.derivations == other.derivations
+        self.requirements == other.requirements
+            && self.derivations == other.derivations
+            && self.closed == other.closed
     }
 
     /// Compares the inputs to a clearance except the clock. This comparison
@@ -102,6 +117,43 @@ impl Clearance {
     pub fn with_trust_closure(mut self, derivations: Arc<[IntegrityDerivation]>) -> Self {
         self.derivations = derivations;
         self
+    }
+
+    /// States which spaces the person may read, in place of what was known.
+    pub fn with_spaces(mut self, spaces: impl IntoIterator<Item = ([u8; 32], Membership)>) -> Self {
+        let mut facts = self.requirements.facts.clone();
+        facts.retain(|fact| !matches!(fact, Atom::Space(_)));
+        let mut closed = Vec::new();
+        for (space, membership) in spaces {
+            match membership {
+                Membership::Reader => facts.push(Atom::Space(space)),
+                Membership::NotReader => closed.push(space),
+            }
+        }
+        crate::sort_unique(&mut facts);
+        self.requirements = AccessRequirements::new(facts, &self.requirements.required_integrity);
+        self.closed = closed.into();
+        self
+    }
+
+    /// What is known about this person and the space.
+    pub fn membership(&self, space: &[u8; 32]) -> Option<Membership> {
+        if self.facts().contains(&Atom::Space(*space)) {
+            Some(Membership::Reader)
+        } else {
+            self.closed.contains(space).then_some(Membership::NotReader)
+        }
+    }
+
+    /// The same person if they could also read these spaces.
+    pub(crate) fn supposing(&self, spaces: &[[u8; 32]]) -> Self {
+        let mut facts = self.requirements.facts.clone();
+        facts.extend(spaces.iter().copied().map(Atom::Space));
+        crate::sort_unique(&mut facts);
+        Self {
+            requirements: AccessRequirements::new(facts, &self.requirements.required_integrity),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn facts(&self) -> &[Atom] {
@@ -269,5 +321,21 @@ mod tests {
         assert_eq!(dictionary.can_access_id(&part, &uncertified), Ok(false));
         assert_eq!(dictionary.can_access_id(&part, &private), Ok(false));
         assert_eq!(page.requiring(&floor(concept)), part);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn readers_differ_by_what_is_known_about_a_space_and_not_by_the_time() {
+        let alice = [Atom::User("did:key:alice".into())];
+        let at = |now| Clearance::new(&make_principal(now, &alice), &[], MemoPosition::default());
+        let space = [1; 32];
+        let reader = |now| at(now).with_spaces([(space, Membership::Reader)]);
+        let closed = |now| at(now).with_spaces([(space, Membership::NotReader)]);
+        assert!(reader(30).same_except_time(&reader(31)));
+        assert!(closed(30).same_except_time(&closed(31)));
+        for other in [at(30), reader(30)] {
+            assert!(!closed(30).same_requirements(&other));
+        }
+        assert!(!at(30).same_requirements(&reader(30)));
     }
 }

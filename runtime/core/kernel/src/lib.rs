@@ -26,11 +26,13 @@ mod order;
 mod prompt_slot;
 pub mod ref_writes;
 use ref_writes::Writer;
+mod release;
 pub mod succession;
 pub mod text;
 pub mod trusted;
+mod unknown;
 
-pub use clearance::Clearance;
+pub use clearance::{Clearance, Membership};
 pub use command::CommandCapture;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
@@ -42,6 +44,7 @@ pub use dictionary::{
 };
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
+pub use unknown::{UNKNOWN_ATOM_BYTES, UNKNOWN_LABEL_BYTES, UnknownAtom};
 // RULING-PENDING(LABEL-102)
 #[cfg(not(target_arch = "wasm32"))]
 pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label, valid_fetch_url};
@@ -49,6 +52,7 @@ pub use integrity::{
     DerivedIntegrity, IntegrityCheck, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
     PinnedSourcePattern, integrity_satisfies_floor,
 };
+pub use release::{Presser, may_lift, release};
 // RULING-PENDING(LABEL-101)
 #[cfg(not(target_arch = "wasm32"))]
 pub use prompt_slot::{
@@ -82,6 +86,9 @@ pub enum Atom {
     Expires(u64),
     Ttl(u64),
     ModulePolicy(Box<PolicyRef>),
+    /// Whoever may read the space (§3.6.1). Among the facts of a principal it
+    /// says that this person may (§4.9.3).
+    Space([u8; 32]),
     SpaceReader {
         space: [u8; 32],
         principal: String,
@@ -94,6 +101,9 @@ pub enum Atom {
     Redacted {
         digest: [u8; 32],
     },
+    /// An atom of a later version. It admits nobody here, and is stored and sent
+    /// on as it came. A version that adds an atom writes it in this form.
+    Unknown(Box<UnknownAtom>),
 }
 
 /// Standard runtime principal environments from §4.1.2.

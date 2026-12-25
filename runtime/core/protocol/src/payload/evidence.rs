@@ -178,6 +178,12 @@ impl Binary for Atom {
             5 => Self::Runtime {
                 environment: Binary::read(input)?,
             },
+            7 => Self::Space(input.fixed()?),
+            8 => {
+                let name = Binary::read(input)?;
+                let atom = UnknownAtom::new(name, blob(input)?.to_vec());
+                Self::Unknown(Box::new(atom.ok_or(Error::Limit)?))
+            }
             _ => return Err(Error::Encoding),
         })
     }
@@ -189,6 +195,15 @@ impl Binary for Atom {
             Self::Redacted { digest } => {
                 out.byte(6)?;
                 out.bytes(digest)
+            }
+            Self::Space(space) => {
+                out.byte(7)?;
+                out.bytes(space)
+            }
+            Self::Unknown(atom) => {
+                out.byte(8)?;
+                atom.name().to_owned().write(out)?;
+                blob_out(out, atom.body())
             }
             Self::User(s) => {
                 out.byte(0)?;
@@ -404,6 +419,10 @@ mod tests {
                     },
                 ],
                 vec![Atom::Expires(123)],
+                vec![Atom::User("a".into()), Atom::Space([4; 32])],
+                vec![Atom::Unknown(Box::new(
+                    UnknownAtom::new("later".into(), vec![0, 255]).unwrap(),
+                ))],
             ],
             integrity: vec![IntegrityAtom::ExternalIngest(ExternalIngest::Fetch {
                 kind: IngestKind::Fetch,

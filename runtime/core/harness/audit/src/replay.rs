@@ -174,7 +174,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=7)
+                matches!(event.schema.revision, 3..=8)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -509,7 +509,7 @@ impl Records {
                     "AUD-1: report posture",
                 )?;
                 require(
-                    matches!(report.schema.revision, 2 | 3)
+                    matches!(report.schema.revision, 2..=4)
                         && active == Some((&report.turn, &report.run))
                         && report.session == event.session
                         && report.started <= report.ended

@@ -65,7 +65,7 @@ pub fn can_access(principal: &Principal<'_>, label: &Label) -> bool {
             return false;
         }
         clause.iter().any(|atom| match atom {
-            Atom::Redacted { .. } => false,
+            Atom::Redacted { .. } | Atom::Unknown(_) => false,
             Atom::Expires(timestamp) => principal.now <= *timestamp,
             Atom::Ttl(_) | Atom::ModulePolicy(_) | Atom::SpaceReader { .. } => false,
             _ => principal.facts.contains(atom),
