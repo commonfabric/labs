@@ -1001,9 +1001,9 @@ describe("directory instances", { ignore: unavailable }, () => {
       new URL("./covering-view.fixture.tsx", import.meta.url),
       async (page) => {
         await page.getByRole("button", { name: "grant…" }).press("Enter");
-        const message = page.locator("body > p");
+        const messages = page.locator(".row-messages");
+        const message = messages.getByRole("alert").locator("p");
         await message.waitFor();
-        await message.scrollIntoViewIfNeeded();
         for (const own of [message, page.locator("nav a").first()]) {
           expect(
             await own.evaluate((element) => {
@@ -1016,6 +1016,8 @@ describe("directory instances", { ignore: unavailable }, () => {
             }),
           ).toBe(true);
         }
+        await messages.getByRole("button", { name: "Dismiss" }).click();
+        await message.waitFor({ state: "detached" });
       },
     );
   });
