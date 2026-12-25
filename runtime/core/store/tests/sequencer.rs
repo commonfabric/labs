@@ -12,7 +12,9 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
-    binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store, WAL_BATCH_FRAMES},
+    binding::{
+        Error, ReferenceLabels, Result, Row, RowLabels, SenderLimits, Store, WAL_BATCH_FRAMES,
+    },
     events::PrincipalId,
     instances::Labeled,
     log::{
@@ -817,10 +819,18 @@ fn a_row_that_its_table_cannot_hold_refuses_only_its_event() -> Result<()> {
         unreachable!()
     };
     fields.get_mut(&FieldId(1)).unwrap().optional = false;
+    // The limits of a sender count the bytes of the rows before the commit.
+    for limits in [None, Some(SenderLimits::default())] {
+        refuses_unfit_rows(&plan, limits)?;
+    }
+    Ok(())
+}
+
+fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("rows");
     let mut store = Store::open(&path)?;
-    store.install_plan(&plan)?;
+    store.install_plan(plan)?;
     let changed = |number, change: &dyn Fn(&mut Row)| {
         let mut row = row(number, 0, 1);
         change(&mut row);
@@ -842,7 +852,11 @@ fn a_row_that_its_table_cannot_hold_refuses_only_its_event() -> Result<()> {
     .into_iter();
     let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
         (1..=7).map(event).collect(),
-        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = overlays.next().unwrap();
+            overlay.sender_limits = limits;
+            Ok(overlay)
+        },
         BatchOptions::default(),
     )?;
     let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unavailable));
