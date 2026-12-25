@@ -4536,6 +4536,100 @@ async fn a_tab_value_that_depends_on_stored_rows_reaches_the_next_handler() {
     app.shutdown().await;
 }
 
+/// CLIENT-53: the browser's own run finds no rows in the list, so it ends before
+/// it reads the field of the tab. The event carries the value all the same.
+#[tokio::test]
+async fn a_handler_can_read_a_list_before_the_value_of_the_tab() {
+    let body = r#"const row = s.chosen;
+  if (row === undefined) s.rows.push({ name: "nothing chosen" });
+  else row.why = "written";"#;
+    let first = r#"const first = s.rows.at(0);
+  if (first !== undefined && first === s.chosen) first.why = "written";"#;
+    let each = r#"for (const row of s.rows) if (row === s.chosen) row.why = "written";"#;
+    assert!(SELECTION.contains(body));
+    for write in [first, each] {
+        let mut app = Harness::install(compile(&SELECTION.replace(body, write)), &[1, 2]).await;
+        app.fire(0, click("Add")).await;
+        app.fire(0, click("Listed")).await;
+        // The other tab has chosen nothing.
+        for (viewer, text) in [(1, "spring: "), (0, "spring: written")] {
+            let outcome = app.fire(viewer, click("Write")).await.outcome;
+            let committed = matches!(outcome, Some(Outcome::Committed { .. }));
+            assert!(committed, "{write}: {viewer}: {outcome:?}");
+            assert_eq!(app.view(1).one("p").text, text, "{write}");
+        }
+        app.shutdown().await;
+    }
+}
+
+const UNREAD: &str = r#"
+import { type Confidential, type CurrentPrincipal, type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface Row { name: string; why?: string }
+interface State {
+  open: Default<boolean, true>;
+  picks: Default<number, 0>;
+  rows: Default<Row[], []>;
+  note: PerSession<Default<string, "">>;
+  long: PerSession<Default<string, "">>;
+  own: PerSession<Confidential<Default<string, "">, Own>>;
+}
+const add = handler<void, State>((_, s) => { s.rows.push({ name: "spring" }); });
+const close = handler<void, State>((_, s) => { s.open = false; });
+const pick = handler<void, State>((_, s) => {
+  if (!s.open) throw new Error("closed");
+  s.note = "picked";
+  s.picks = s.picks + 1;
+});
+const fill = handler<void, State>((_, s) => {
+  s.own = "own";
+  s.long = "long ".repeat(20_000);
+});
+const write = handler<void, State>((_, s) => {
+  const first = s.rows.at(0);
+  if (first !== undefined) {
+    if (first.name !== "nobody") first.why = s.note;
+    else if (s.own === s.long) first.why = "same";
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={add(s)}>Add</button><button onClick={close(s)}>Close</button>
+    <button onClick={pick(s)}>Pick</button><button onClick={fill(s)}>Fill</button>
+    <button onClick={write(s)}>Write</button>
+    <i>{s.open ? "open" : "closed"} {s.picks} {s.note}</i>
+    {s.rows.map((row) => <p>{row.name}: {row.why}</p>)}
+  </div>,
+}));"#;
+
+/// The browser does not know whether the handler needs these values. So it leaves
+/// out one that has readers of its own and one that is too long for the event.
+/// The event also does not depend on an earlier one that wrote such a value.
+#[tokio::test]
+async fn a_tab_value_that_a_handler_may_not_need_stops_no_event() {
+    let mut app = Harness::install(compile(UNREAD), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    app.fire(1, click("Fill")).await;
+    let picked = app.submit(1, click("Pick"));
+    let written = app.submit(1, click("Write"));
+    app.fire(0, click("Close")).await;
+    let picked = app.settle(picked).await.outcome;
+    assert!(
+        matches!(&picked, Some(Outcome::Refused { reason })
+        if reason.class() == ReasonClass::Handler),
+        "{picked:?}"
+    );
+    let written = app.settle(written).await.outcome;
+    assert!(
+        matches!(written, Some(Outcome::Committed { .. })),
+        "{written:?}"
+    );
+    // The tab showed this value at the press.
+    assert_eq!(app.view(0).one("p").text, "spring: picked");
+    assert_eq!(app.view(1).one("i").text, "closed 0 ");
+    app.shutdown().await;
+}
+
 /// The server also sends the identity of a row that the page does not show, so
 /// that the tab may name it in the next event.
 #[tokio::test]
