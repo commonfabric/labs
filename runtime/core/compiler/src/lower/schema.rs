@@ -1199,7 +1199,11 @@ impl Lower<'_, '_> {
                 // The functions of `dates.ts` use the plain types.
                 let items: Vec<_> = items.iter().map(Ty::undated).collect();
                 for (id, variants) in &self.variants {
-                    if *variants == items {
+                    // The type of a call's result can list the cases of the
+                    // handler's result in another order. Both number them alike.
+                    if variants.len() == items.len()
+                        && items.iter().all(|item| variants.contains(item))
+                    {
                         return Ok(*id);
                     }
                 }

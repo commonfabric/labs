@@ -116,15 +116,21 @@ impl<'a> Lower<'a, '_> {
             }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
                 let ty = self.scalar(t)?;
-                let (cases, types) = self.json_shapes(f, items)?;
+                let (shapes, types) = self.json_shapes(f, items)?;
                 let TypeDef::Union { cases: expected } = &self.plan.types[ty.0 as usize] else {
                     return Err(f.fail("expected a tagged union"));
                 };
-                if !types.iter().eq(expected.values()) {
-                    return Err(f.fail(
-                        "JSON cannot hold a row inside a tagged union. Declare the row's fields as a type",
-                    ));
-                }
+                // The plan type can list the cases in another order.
+                let place = |case| types.iter().position(|ty| ty == case);
+                let cases = expected
+                    .values()
+                    .map(|case| place(case).map(|index| shapes[index]))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        f.fail(
+                            "JSON cannot hold a row inside a tagged union. Declare the row's fields as a type",
+                        )
+                    })?;
                 let tag = items[0].fields().and_then(|fields| {
                     fields.iter().find_map(|(name, field)| {
                         let Ty::Literal(value) = &field.ty else {
