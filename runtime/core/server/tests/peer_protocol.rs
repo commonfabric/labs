@@ -1081,7 +1081,7 @@ async fn a_value_of_a_role_appears_once_the_list_has_the_viewer() {
         20,
     )
     .await;
-    grant(&mut owner, &party, READER, 21).await;
+    grant(&mut owner, &party, READER, Role::Reader, 21).await;
 
     let mut peer = host.open(READER, party.space()).await;
     peer.watch(1, &party, ["plan"]).await;
