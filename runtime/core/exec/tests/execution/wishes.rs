@@ -811,3 +811,144 @@ fn a_withheld_offer_looks_the_same_whether_it_is_empty() {
     let expected = ["unavailable", "unavailable", "Hello", "none"];
     assert_eq!(shown, expected.map(|text| Some(vec![text.into()])));
 }
+
+/// A root whose exports choose between a note that only Alice may read and a public
+/// text. `flag` decides, and `readers` may read it.
+#[cfg(not(target_arch = "wasm32"))]
+struct Chosen {
+    plan: ExecutablePlan,
+    identity: SpaceIdentity,
+    flag: bool,
+    readers: &'static [&'static str],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Chosen {
+    fn new(flag: bool, readers: &'static [&'static str]) -> Arc<Self> {
+        let compiled = compile_pattern(
+            r#"
+import {pattern, type Confidential, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "Alice" }];
+type Bob = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "Bob" }];
+interface State {
+    note: Confidential<Default<string, "">, Owner>;
+    flag: Confidential<Default<boolean, false>, Bob>;
+    count: Default<number, 0>;
+}
+export const Page = pattern((s: PatternState<State>) => ({
+    passed: s.flag ? s.note : "x",
+    computed: s.flag ? s.note + "!" : "x",
+    apart: s.note + `${s.count}`,
+}));
+"#,
+        );
+        Arc::new(Self {
+            plan: decode_executable(&compiled.plan_bytes).unwrap(),
+            identity: SpaceIdentity::new(&[4; 32]),
+            flag,
+            readers,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Root for Chosen {
+    fn plan(&self) -> commonfabric_core_exec::VerifiedPlan<'_> {
+        verify_plan(&self.plan).unwrap()
+    }
+    fn identity(&self) -> &SpaceIdentity {
+        &self.identity
+    }
+    fn materialize(&self, _: u64, labels: &mut LabelDictionary) -> Result<World, Refusal> {
+        let mut only = |readers: &[&str]| {
+            let readers = readers.iter().map(|name| Atom::User((*name).into()));
+            let label = Label {
+                confidentiality: vec![readers.collect()],
+                ..Default::default()
+            };
+            labels.intern(label).unwrap()
+        };
+        let (note, flag) = (only(&["Alice"]), only(self.readers));
+        let mut data = world(labels);
+        for (&id, query) in &self.plan.queries {
+            for parameter in &query.parameters {
+                let value = match self.plan.types[parameter.ty.0 as usize] {
+                    TypeDef::String => Datum::new(Value::Text("secret".into()), note.clone()),
+                    TypeDef::Bool => Datum::new(Value::Bool(self.flag), flag.clone()),
+                    TypeDef::Number => Datum::new(Value::Number(Number::new(0.)), labels.public()),
+                    ref ty => panic!("{ty:?}"),
+                };
+                data.query_parameters.insert((id, parameter.id), value);
+            }
+        }
+        Ok(data)
+    }
+}
+
+/// VIEW-83: a value that the reader may read can decide that an offer is withheld. The
+/// absence then has the label of that value, as the offer has it in the other case.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_withheld_offer_keeps_the_label_of_what_its_reader_could_read() {
+    let compiled = compile_pattern(
+        r#"
+import { pattern, type PatternState, UI, type Wish } from "@commonfabric/pattern-language";
+interface State {
+    passed?: Wish<string, "space", "passed">;
+    computed?: Wish<string, "space", "computed">;
+    apart?: Wish<string, "space", "apart">;
+}
+export const Page = pattern((s: PatternState<State>) => ({
+    [UI]: <p>{s.passed}{s.computed}{s.apart}</p>,
+}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let (bindings, authority) = Default::default();
+    // What Bob finds, and who may read that.
+    let read = |flag, readers| {
+        let mut labels = LabelDictionary::new();
+        let viewer = session(&labels, "Bob", 2);
+        let mut data = world(&labels);
+        data.wishes.reset([7; 32]);
+        data.wishes.designate([7; 32], Chosen::new(flag, readers));
+        let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let mut found = vec![];
+        for (&id, input) in &plan.inputs {
+            let Some(wish) = &input.wish else { continue };
+            let name = String::from_utf8(wish.name.index_key().to_vec()).unwrap();
+            let value = evaluator.wish(id, &mut labels).unwrap();
+            let kind = match *value.value {
+                Value::Undefined => "absent",
+                _ => "x",
+            };
+            let mut readers = vec![];
+            for person in ["Bob", "Alice", "Carol"] {
+                let clearance = session(&labels, person, 2).clearance().clone();
+                if labels.can_access_id(&clearance, &value.label).unwrap() {
+                    readers.push(person);
+                }
+            }
+            found.push(format!("{name}: {kind}, {}", readers.join(" ")));
+        }
+        found.sort();
+        found
+    };
+    let shared: &[_] = &["Alice", "Bob"];
+    let mut seen = vec![];
+    let mut expected = vec![];
+    for (readers, able) in [(&["Bob"][..], "Bob"), (shared, "Bob Alice")] {
+        for (flag, kind) in [(false, "x"), (true, "absent")] {
+            seen.push(read(flag, readers));
+            // Nothing that Bob may read decides that `apart` is withheld.
+            expected.push(vec![
+                "apart: absent, Bob Alice Carol".to_string(),
+                format!("computed: {kind}, {able}"),
+                format!("passed: {kind}, {able}"),
+            ]);
+        }
+    }
+    assert_eq!(seen, expected);
+}
