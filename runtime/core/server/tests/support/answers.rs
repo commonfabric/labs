@@ -416,3 +416,22 @@ async fn an_admitted_event_runs_when_its_session_ends_first() -> HostResult<()> 
     page.visitor.shown("Page!").await;
     page.stop().await
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_event_gets_no_answer_when_its_session_ends_for_another_reason() -> HostResult<()>
+{
+    let mut page = open().await?;
+    let turn = page.shared.turn(page.space).await?;
+    page.press(31).await;
+    page.queued().await;
+    page.sessions.set_features(crate::lifecycle::Features {
+        requires: vec!["later".into()],
+        ..Default::default()
+    });
+    drop(turn);
+    assert_eq!(page.author.closing().await, Closing::Features);
+    // The session's authority still held, so nothing was refused by policy.
+    let logged = page.author.peer.refusals_logged.get();
+    assert!(logged.is_none_or(|count| count.load(Ordering::Relaxed) == 0));
+    page.stop().await
+}

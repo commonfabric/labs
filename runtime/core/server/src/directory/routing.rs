@@ -31,7 +31,7 @@ use super::{
 use crate::{
     HostResult,
     exec_core::Retry,
-    http::socket::{Request, event_reply},
+    http::socket::Request,
     interconnect::WritePermit,
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
@@ -702,16 +702,6 @@ impl Peer {
         );
     }
 
-    /// Refuses `event`, which did not run because its session has ended
-    /// (IDENT-20). The session sends this only if it lost its authority.
-    fn refuse_ended(&self, space: &SpaceId, event: &EventMessage) {
-        use crate::protocol::{Outcome, Reason, ReasonClass};
-        self.log_refusal(space, ReasonClass::Policy);
-        let reason = Reason::new(ReasonClass::Policy);
-        let reply = event_reply(&event.client_event_id, Outcome::Refused { reason });
-        self.send(reply.encode().expect("bounded policy outcome"));
-    }
-
     /// Refuses a read, naming the bound it reached where one is given.
     pub(super) fn refuse_bound(
         &self,
@@ -756,6 +746,19 @@ impl Peer {
         }
     }
 }
+
+/// A queued event did not run, because its session ended first. The session
+/// knows why it ended and what its client may still learn.
+#[derive(Debug)]
+pub(crate) struct SessionEnded;
+
+impl std::fmt::Display for SessionEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session ended")
+    }
+}
+
+impl std::error::Error for SessionEnded {}
 
 pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
 
@@ -2014,10 +2017,7 @@ impl Shared {
                     Default::default(),
                 )
             } else {
-                if let Request::View(ClientMessage::Event(event), _) = &request {
-                    peer.refuse_ended(&id, event);
-                }
-                Ok(())
+                Err(SessionEnded.into())
             };
             let held = aside.lock().unwrap().take();
             match held {

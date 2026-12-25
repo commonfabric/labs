@@ -4,7 +4,7 @@
 mod first_view;
 
 use super::*;
-use crate::directory::{DeliveryQueue, Peer};
+use crate::directory::{DeliveryQueue, Peer, SessionEnded};
 use crate::interconnect::{
     ConnectedRouter, GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader,
     WritePermit, read_frame, write_frame,
@@ -419,7 +419,7 @@ fn append_field(bytes: &mut Vec<u8>, tag: u8, field: &[u8]) {
     bytes[6..10].copy_from_slice(&size.to_le_bytes());
 }
 
-pub(crate) fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
+fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     ServerMessage::Frame(FrameMessage {
         seq: 1,
         outcomes: vec![EventOutcome {
@@ -785,6 +785,7 @@ impl Routing {
                 .await
             {
                 Ok(()) => Ok(()),
+                Err(error) if error.is::<SessionEnded>() => Err(End::NotRun),
                 Err(error) => match error.downcast_ref::<GateRefusal>() {
                     Some(&refusal) => Err(refusal.into()),
                     None => Err(Closing::Restart.into()),
@@ -891,6 +892,8 @@ enum End {
     Protocol,
     /// The gate refused a routed session's space.
     Refused(GateRefusal),
+    /// An admitted event did not run, because the session had ended already.
+    NotRun,
 }
 
 impl From<Closing> for End {
@@ -1482,7 +1485,8 @@ async fn run(
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
     let mut waiting = None;
-    let mut admitted = false;
+    // The identifier of the event that `pending` runs.
+    let mut admitted = None;
     let relay = routing.peer.presence.get().cloned();
     let mut flush = tokio::time::interval(std::time::Duration::from_millis(
         lease
@@ -1579,8 +1583,12 @@ async fn run(
                         continue;
                     }
                     if let Some(Lookup::Event(result, paired)) = lookup {
-                        admitted = false;
+                        let event = admitted.take();
                         edits.sealing = None;
+                        if matches!(result, Err(End::NotRun)) {
+                            waiting = event;
+                            return Err(lease.live().err().unwrap_or(Closing::Restart).into());
+                        }
                         result?;
                         edits.dispatched(&routing, paired).await?;
                         continue;
@@ -1752,8 +1760,7 @@ async fn run(
                                 // session. Its answer then comes through the peer's queue.
                                 let _ = futures_util::poll!(&mut event);
                                 pending = Some(event);
-                                admitted = true;
-                                waiting = None;
+                                admitted = waiting.take();
                                 continue;
                             }
                             dispatch.await?;
@@ -1786,8 +1793,14 @@ async fn run(
     };
     let result = exchange.await;
     // The server runs an admitted event only while its session is registered.
-    if admitted && let Some(event) = &mut pending {
-        event.await;
+    if admitted.is_some()
+        && let Some(event) = &mut pending
+    {
+        (&mut *event).await;
+        let ran = std::pin::Pin::new(event).take_output();
+        if matches!(ran, Some((_, Lookup::Event(Err(End::NotRun), _)))) {
+            waiting = admitted;
+        }
     }
     drop(pending);
     for event in edits.events.values() {
@@ -1859,6 +1872,7 @@ fn end_message(reason: End) -> Option<Vec<u8>> {
             .encode();
         }
         End::Session(c) => c,
+        End::NotRun => Closing::Restart,
         End::Protocol => Closing::Features,
         End::Refused(_) => Closing::Authority,
     })
