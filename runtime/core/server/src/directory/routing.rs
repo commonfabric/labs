@@ -1977,7 +1977,7 @@ impl Shared {
             replies,
             changed,
             None,
-            Publication::Application(instance, None, DeliveryOrigin::Other),
+            Publication::Application(instance, vec![], DeliveryOrigin::Other),
         );
         let sources = self.finish_sources(live);
         release.and(sources)
@@ -5743,7 +5743,8 @@ pub(super) enum Publication {
     Private,
     Rebind(SpaceId),
     Removed(SpaceId),
-    Application(SpaceId, Option<SpaceId>, DeliveryOrigin),
+    /// The instance of an event, and the others that the event changed.
+    Application(SpaceId, Vec<SpaceId>, DeliveryOrigin),
     Session(SpaceId, DeliveryOrigin),
 }
 
@@ -5839,7 +5840,7 @@ impl Live {
             None,
             true,
             None,
-            Publication::Application(instance, None, DeliveryOrigin::Other),
+            Publication::Application(instance, vec![], DeliveryOrigin::Other),
         )
     }
 
@@ -6026,15 +6027,15 @@ impl Live {
                         (_, Publication::Home(_)) => return true,
                         (Some(read), Publication::Clock(now)) if read.expiry.passed(*now) => {}
                         (_, Publication::Clock(_)) => return true,
-                        (Some(read), Publication::Application(instance, destination, _)) => {
-                            // A delegated write can affect both the caller's
-                            // instance and its destination in one batch.
+                        (Some(read), Publication::Application(instance, others, _)) => {
+                            // A write can affect the instance of its event, the one
+                            // that it calls and the owners of lent lists.
                             let affected = |id: &SpaceId| {
                                 read.instance() == *id || read.dependencies.contains(id)
                             };
                             if branch != demand.branch
                                 || !affected(instance)
-                                    && !destination.as_ref().is_some_and(affected)
+                                    && !others.iter().any(affected)
                                     && (branch.is_some()
                                         || !self
                                             .with_space_engine(|engine| {

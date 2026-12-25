@@ -81,6 +81,9 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// Why an instance cannot use a place of a list.
+type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -133,6 +136,8 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The refused writes and the unavailable lists that the log already names.
+    pub unmet: RefCell<std::collections::BTreeSet<Unmet>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
@@ -429,6 +434,7 @@ impl Worker {
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
+            unmet: Default::default(),
             blocked: Default::default(),
             held: Default::default(),
             remote: Default::default(),
@@ -561,7 +567,7 @@ struct Projection {
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
     origins: pattern::Origins,
-    borrowed: std::collections::BTreeSet<RelationId>,
+    borrowed: event::Borrowed,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
@@ -1098,7 +1104,7 @@ impl Execution<'_> {
             }
         };
         let mut dependencies = std::collections::BTreeSet::new();
-        let mut borrowed = std::collections::BTreeSet::new();
+        let mut borrowed = event::Borrowed::new();
         let mut member_branch = None;
         let mut branch_keys = None;
         let mut contextual = context::Rows::new();
@@ -1279,12 +1285,24 @@ impl Execution<'_> {
                             relation,
                             &mut bindings,
                             Some(&store),
+                            |hash| {
+                                let bytes = snapshot.plan_bytes(hash)?;
+                                let plans = &self.application.plans;
+                                Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
+                            },
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
-                        )?;
-                        if let Some(id) = collection {
-                            dependencies.insert(id);
-                            borrowed.insert(relation);
-                        }
+                        )
+                        .inspect_err(|error| {
+                            if let commonfabric_core_store::binding::Error::Format(why) = error {
+                                let what = event::Lack::Unread(why);
+                                self.report_refused((instance, installed), (relation, None), what);
+                            }
+                        })?;
+                        let collection = collection.map(|lender| {
+                            dependencies.extend(lender.suppliers);
+                            borrowed.insert(relation, lender.instance);
+                            lender.instance
+                        });
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
                             if request.row.relation == relation
@@ -1872,7 +1890,7 @@ impl Execution<'_> {
                 let source = &plan.relations[&relation];
                 if !matches!(source.source, RelationSource::Stored)
                     || source.allow_skip
-                    || borrowed.contains(&relation)
+                    || borrowed.contains_key(&relation)
                     || loaded
                         .as_ref()
                         .is_some_and(|load| !load.scan(relation, false))

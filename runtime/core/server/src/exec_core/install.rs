@@ -80,6 +80,20 @@ pub(super) struct DirectoryInputs {
     pub roles: BTreeMap<InputId, Vec<String>>,
 }
 
+/// Reads a plan for its declarations, from the loaded plans if it is one of them.
+fn declared_plan(
+    assets: &PlanAssets,
+    snapshot: &binding::Snapshot<'_>,
+    hash: PlanHash,
+) -> binding::Result<Option<Declared>> {
+    Ok(match assets.installed_plan(hash) {
+        Some(asset) => Some(Declared::Verified(asset.clone())),
+        None => snapshot
+            .plan_bytes(hash)?
+            .and_then(|bytes| declared(hash, &bytes)),
+    })
+}
+
 impl DirectoryInputs {
     #[cfg(test)]
     pub(super) fn unbound(instance: [u8; 32], creator: PrincipalId, plan: PlanHash) -> Self {
@@ -177,14 +191,7 @@ impl DirectoryInputs {
         assets: &PlanAssets,
         live: impl Fn(Id) -> bool,
     ) -> binding::Result<Option<inputs::References>> {
-        let plan = |hash| {
-            Ok(match assets.installed_plan(hash) {
-                Some(asset) => Some(Declared::Verified(asset.clone())),
-                None => snapshot
-                    .plan_bytes(hash)?
-                    .and_then(|bytes| declared(hash, &bytes)),
-            })
-        };
+        let plan = |hash| declared_plan(assets, snapshot, hash);
         let mut references = inputs::References::new();
         for (&input, binding) in self.external() {
             let Some(reference) = inputs::reference(snapshot, labels, binding, plan, &live)? else {
@@ -613,15 +620,16 @@ impl BrowserBindings {
                 let mut bindings = snapshot.authenticated_bindings(instance)?;
                 let mut borrowed = BTreeMap::new();
                 for &relation in plan.relations.keys() {
-                    if let Some(id) = inputs::collection_owner(
+                    if let Some(lender) = inputs::collection_owner(
                         snapshot,
                         &plan,
                         relation,
                         &mut bindings,
                         labels.as_ref(),
+                        |hash| declared_plan(&self.assets, snapshot, hash),
                         |id| space.live_instance(id),
                     )? {
-                        borrowed.insert(relation, id);
+                        borrowed.insert(relation, lender.instance);
                     }
                 }
                 Ok((bindings, borrowed))

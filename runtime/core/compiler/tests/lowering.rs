@@ -4749,6 +4749,44 @@ fn written_handler_and_identical_inherited_policy_link_to_the_writer() {
     );
 }
 
+/// LABEL-103. A page can name the writers of a list and give the list to a card. No
+/// handler of the card's plan is one of them.
+#[test]
+fn a_card_gets_a_list_whose_writer_is_a_handler_of_the_page() {
+    use commonfabric_core_ir::plan::atom_kind;
+    let source = r#"
+        import {UI,handler,pattern,type InstanceRef,type JSX,type PatternState,type WriteAuthorizedBy} from "@commonfabric/pattern-language";
+        interface Line {text:string}
+        interface Shown {[UI]:JSX.Element}
+        type Given = {lines:Line[]};
+        const add = handler<{text:string},Given>(({text},s)=>{s.lines.push({text});});
+        const Card = pattern((s:PatternState<Given>)=>({add:add(s),[UI]:<p>{s.lines.length}</p>}));
+        type State = {lines:WriteAuthorizedBy<Line[],typeof own>;card?:InstanceRef<Shown>};
+        const own = handler<{text:string},State>(({text},s)=>{s.lines.push({text});});
+        const make = handler<void,State>((_,s)=>{const card:InstanceRef<Shown>=Card({lines:s.lines});s.card=card;});
+        export const Page = pattern((s:PatternState<State>)=>({own:own(s),make:make(s),[UI]:<p>{s.card}</p>}));
+    "#;
+    let (compiled, page) = linked(&request(source));
+    let writers = |plan: &ExecutablePlan| {
+        let policies = plan.policies.values();
+        let mut writers = policies.filter_map(|p| p.authorized_writers.clone());
+        let found = writers.next().expect("the list names its writers");
+        assert_eq!(found.clauses.len(), 1);
+        found.clauses.first().unwrap().alternatives.clone()
+    };
+    let own = writers(&page);
+    assert_eq!(own.len(), 1);
+    assert_eq!(own.iter().next().unwrap().kind, atom_kind::HANDLER);
+    let card = &compiled.links[0];
+    let (card, _) = decode_hashed_executable(&card.plan_bytes).unwrap();
+    assert!(writers(&card).is_empty());
+
+    // The list of a pattern itself has to name one of its own handlers.
+    let mut own = source.replace("own:own(s),", "");
+    own = own.replace("Card({lines:s.lines})", "Card({lines:[]})");
+    refused(&request(&own), "PLAN-50");
+}
+
 #[test]
 fn writable_keeps_its_scoped_policy_and_default() {
     let (_, plan) = accepted(&request(

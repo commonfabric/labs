@@ -2282,7 +2282,7 @@ const grow = handler<{{ name: string }}, Pick<Board, "count" | "topics">>(({{ na
 
 // LANG-59. A collection passed by name stays the creator's: its rows are not
 // copied, and the new instance reads the ones added later as well.
-// LANG-59 also lets the new instance write them, which the server refuses.
+// The new instance can write them too, and the creator keeps the new row.
 // Another instance of the same pattern keeps the rows that its creation writes
 // out. Both kinds are rows of one relation and stay apart.
 #[tokio::test]
@@ -2361,19 +2361,16 @@ export const Note = pattern((s: PatternState<Shared>) => ({
         let mut append = click(&page, child, &lock, "append", call);
         append.handler = HandlerId(lock.exports.active["verb:entry#Note.append"]);
         let outcome = settle(&mut page, &append).await;
-        let expected = match &outcome {
-            Outcome::Committed { .. } => kind == "keeps",
-            Outcome::Refused { reason } => {
-                kind == "shares" && reason.class() == ReasonClass::Unsupported(Unsupported::Linked)
-            }
-            _ => false,
-        };
-        assert!(expected, "{kind}: {outcome:?}");
+        assert!(
+            matches!(outcome, Outcome::Committed { .. }),
+            "{kind}: {outcome:?}"
+        );
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let stored = stored(dir.path(), &lock, "text");
-    let texts = ["entry 0", "entry 1", "own", "child"].map(|text| Value::Text(text.into()));
+    let texts =
+        ["entry 0", "entry 1", "own", "child", "child"].map(|text| Value::Text(text.into()));
     assert_eq!(stored.len(), texts.len(), "{stored:?}");
     assert!(texts.iter().all(|text| stored.contains(text)), "{stored:?}");
 }

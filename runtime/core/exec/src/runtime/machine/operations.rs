@@ -52,9 +52,14 @@ fn member_copy(frame: &Frame<'_>) -> bool {
 }
 
 impl Machine<'_, '_, '_> {
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
-        let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
+        self.constant_of(self.plan, id)
+    }
+
+    /// Reads a constant of `plan`, which can be the plan of another instance.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn constant_of(&mut self, plan: &ExecutablePlan, id: ConstantId) -> Step<Datum> {
+        let Some(Constant::Value { value, .. }) = plan.constants.get(id.0 as usize) else {
             return Err(Failure::invalid_plan());
         };
         let mut stack = vec![(value, 0)];

@@ -1124,7 +1124,7 @@ impl Projection {
                         0,
                     )
                     .is_some_and(|site| {
-                        !self.borrowed.contains(&site.relation)
+                        !self.borrowed.contains_key(&site.relation)
                             && super::cursor::local_fields(&installed.plan, site.relation)
                             && !self
                                 .external_fields

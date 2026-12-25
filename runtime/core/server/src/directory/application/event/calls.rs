@@ -864,6 +864,37 @@ impl Live {
         })
     }
 
+    /// Whether a page's event can write to a list that another instance owns, itself or
+    /// through an instance that it calls.
+    pub(in crate::directory) fn writes_elsewhere(
+        &self,
+        peer: &Peer,
+        event: &EventMessage,
+        instance: SpaceId,
+        installed: &InstancePlan,
+    ) -> bool {
+        let handler = HandlerId(event.handler);
+        let lent = |id, plan: &ExecutablePlan| {
+            let mut reader = self.reader.borrow_mut();
+            super::super::inputs::lent_lists(plan, || reader.read(|s| s.bindings(id)))
+        };
+        let writes = |plan: &ExecutablePlan| {
+            let handler = plan.handlers.get(&handler);
+            handler.is_some_and(|h| super::writes_lent(h, &lent(Id::from_bytes(instance), plan)))
+        };
+        if writes(&installed.plan) {
+            return true;
+        }
+        let mut sources = receivers(&installed.plan, handler).into_iter();
+        sources.any(|source| {
+            let named = self.named_instances(peer, event, instance, installed, source);
+            named.into_iter().flatten().any(|id| {
+                let called = self.instance_plan(peer, *id.as_bytes(), None);
+                called.is_some_and(|called| !lent(id, &called.plan).is_empty())
+            })
+        })
+    }
+
     /// Whether an event could not read other spaces at one state, and this
     /// server serves all of those spaces.
     pub(super) fn missed_local_sources(&self) -> bool {
@@ -1441,17 +1472,17 @@ impl Live {
         }
         effects.writer = call.provenance.clone();
         effects.creator_delegate = call.delegate;
-        let mut marked = effects.destination.as_ref().map(|(id, _)| *id);
+        let mut others = effects.others().map(|(id, _)| *id).collect::<Vec<_>>();
         if let Some(id) = notice {
-            marked = self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?;
+            others.extend(self.stage_notice(&queued, target, id, &mut overlay, &mut effects)?);
         }
         let person = (actor, maker.as_deref());
         let mut issues =
             self.stage_issues(&queued, person, call.instance, &installed, &mut overlay)?;
-        if let Some((target, plan)) = &effects.destination
-            && *target != call.instance
-        {
-            issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
+        for (target, plan) in effects.others() {
+            if *target != call.instance {
+                issues |= self.stage_issues(&queued, person, *target, plan, &mut overlay)?;
+            }
         }
         issues |= self.stage_created_issues(&queued, person, &effects, &mut overlay)?;
         let report;
@@ -1467,8 +1498,8 @@ impl Live {
             !report.outbox.is_empty() || notice.is_some() && !report.changed.is_empty();
         if !report.changed.is_empty() {
             self.publish_response(call.instance)?;
-            if let Some(marked) = marked {
-                self.publish_response(marked)?;
+            for other in others {
+                self.publish_response(other)?;
             }
         }
         if issues {

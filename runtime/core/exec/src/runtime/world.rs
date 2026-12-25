@@ -566,6 +566,10 @@ pub struct World {
     pub context: PlanTable<ContextValue, Datum>,
     pub reasons: PlanTable<ParameterId, Datum>,
     pub destinations: PlanTable<Destination, WritePolicy>,
+    /// The lists that another instance lends. `destinations` holds what the plan of
+    /// this instance says about them, which decides nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub lent: PlanTable<RelationId, super::Lent>,
     pub integrity: Versioned<PlanTable<PolicyId, Clearance>>,
 }
 
