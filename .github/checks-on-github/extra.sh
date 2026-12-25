@@ -81,6 +81,8 @@ for name in "$@"; do
       run=(env FILL=400 python3 -I "$here/rows/one-index-set/one_index_set.py" "$old" "$cf") ;;
     way-back) what="The way back to $commit with a wish that has no value"
       run=(python3 -I "$here/rows/way_back_beside_a_wish.py" "$old" "$cf") ;;
+    while-saving) what="What others notice while a save builds an index"
+      run=(python3 -I "$here/rows/one-index-set/while_saving.py" "$old" "$cf") ;;
     patterns) what="All pattern tests"
       run=(patterns "$cf" "$old") ;;
     spaces) what="The time to open 1,000 spaces"
