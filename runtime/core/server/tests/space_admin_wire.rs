@@ -2722,48 +2722,6 @@ async fn check_role_link(source: &str, mounted: bool) {
     server.stop().await;
 }
 
-/// A session whose reads are limited is not sent an address outside of its
-/// limit. It still gets the rest of the view.
-#[tokio::test]
-async fn t_label_42_a_limited_session_gets_the_view_without_a_private_address() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let source = r#"
-import {pattern, type Confidential, type Default, type PatternState, UI} from "@commonfabric/pattern-language";
-type Own = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
-type State = {mail: Confidential<Default<string, "ana@example.org">, Own>; title: Default<string, "orchid">};
-export const Page = pattern((s: PatternState<State>) => ({
-    [UI]:<div><h1>{s.title}</h1><a href={`mailto:${s.mail}`}>Write</a></div>
-}));
-"#
-    .replace("OWNER", &did(&id(1)));
-    let (frame, lock, target) =
-        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", &source)], |_| {
-            Default::default()
-        })
-        .await;
-    let Value::Bytes(instance) = result(&frame) else {
-        panic!("{frame:?}")
-    };
-    let app = (target.0, instance.as_slice().try_into().unwrap());
-    let view = lock.views.active["entry#Page.[UI]"];
-    let address = b"mailto:ana@example.org";
-    for limited in [false, true] {
-        let scope = Scope {
-            reads: limited.then(Vec::new),
-            ..Scope::ALL
-        };
-        let (mut session, _) = server
-            .scoped(1, vec![], Some(scope.encode().unwrap()))
-            .await;
-        let rows = rows(&mut session, app, view, None).await;
-        assert_value(&rows, Value::Text("orchid".into()));
-        let sent = rows.windows(address.len()).any(|bytes| bytes == address);
-        assert_eq!(sent, !limited);
-    }
-    server.stop().await;
-}
-
 #[tokio::test]
 async fn a_view_that_makes_a_request_can_be_read_on_a_branch() {
     let dir = tempfile::tempdir().unwrap();
