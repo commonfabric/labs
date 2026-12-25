@@ -273,7 +273,7 @@ fn attribute_present(f: &Field) -> bool {
 
 /// The interface whose stored row an input refers to. A wish, a presence value
 /// and an input that allows `null` hold the record itself.
-pub(super) fn referenced_row(f: &Field) -> Option<&String> {
+pub(super) fn referenced_row(f: &Field) -> Option<&Key> {
     let ty = match &f.ty {
         Ty::Optional(t) => t.as_ref(),
         t => t,
