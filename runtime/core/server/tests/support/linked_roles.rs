@@ -3,7 +3,9 @@
 
 use super::{
     cross_space_verbs::holds,
-    instance_bindings::{FieldSource, bind_input, instance, link, only_row, pattern, text},
+    instance_bindings::{
+        FieldSource, bind_input, instance, link, only_row, open_view, pattern, text,
+    },
     observations::created,
     *,
 };
@@ -48,6 +50,26 @@ type State = {
 const write = handler<void, State>((_, s) => { s.note = "the note"; });
 export const Page = pattern((s: PatternState<State>) => ({
     write: write(s), note: s.note, open: s.open, [UI]: <p>{s.open}</p>
+}));
+"#;
+
+/// A list of rows with a field that the people of the linked role may read.
+const PROTECTED: &str = r#"
+import {handler, pattern, UI, type Confidential, type Default, type PatternState, type Principal,
+    type UserRole} from "@commonfabric/pattern-language";
+type Item = {title: Confidential<string, readonly [UserRole<"title">]>};
+type State = {title: Principal[]; items: Default<Item[], []>};
+const add = handler<void, State>((_, s) => { s.items.push({title: "the note"}); });
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s), items: s.items, [UI]: <p>{s.items.length}</p>
+}));
+"#;
+
+/// Shows a linked field.
+const SHOWN: &str = r#"
+import {pattern, UI, type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{title: string}>) => ({
+    title: s.title, [UI]: <p>{s.title}</p>
 }));
 "#;
 
@@ -182,5 +204,65 @@ async fn a_linked_role_without_readable_people_opens_nothing() {
         let shown = read_bytes(&mut reader, app, note, vec![], None).await;
         assert!(!holds(&shown, "the note"), "{who}");
     }
+    server.stop().await;
+}
+
+/// A page links to a field whose readers come from a list in a third instance. It
+/// follows that list too, also while it is open.
+#[tokio::test]
+async fn a_link_to_a_protected_field_follows_the_list_of_its_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = start(&server).await;
+    let list = People::new(&server, &mut ana, space, &[ANA], 30).await;
+    let protected = pattern(&mut ana, space, PROTECTED, 40).await;
+    let made = link(&mut ana, space, &protected, list.field("title"), 41).await;
+    let app = (space.0, created(&made));
+    invoke_unit(&mut ana, app, "add", 42).await;
+    let items = protected.views.active["entry#Page.items"];
+    let relation = protected.relations.active["entry#Page.items"];
+    let source = FieldSource {
+        instance: app.1,
+        relation,
+        row: only_row(&server, &mut ana, space, (app, items)).await,
+        field: protected.fields[&relation].active["title"],
+    };
+    let shown = pattern(&mut ana, space, SHOWN, 43).await;
+    let made = link(&mut ana, space, &shown, source, 44).await;
+    let page = (space.0, created(&made));
+    let title = shown.views.active["entry#Page.title"];
+    let steps = [
+        (0, [ANA].as_slice()),
+        (50, &[ANA, BEN]),
+        (51, &[ANA]),
+        (52, &[ANA, BEN]),
+    ];
+    let mut tab = server.connect(BEN).await;
+    for (n, now) in steps {
+        if n > 0 {
+            invoke_unit(&mut ana, list.app, "swap", n).await;
+        }
+        if n == 51 {
+            let wait = std::time::Duration::from_secs(20);
+            let told = timeout(wait, tab.next()).await;
+            assert!(matches!(told, Ok(Some(Ok(_)))), "{told:?}");
+        }
+        for who in [ANA, BEN, CARL] {
+            let mut reader = server.connect(who).await;
+            let read = read_bytes(&mut reader, page, title, vec![], None).await;
+            assert_eq!(holds(&read, "the note"), now.contains(&who), "{who} at {n}");
+        }
+        if n == 50 {
+            let ui = shown.views.active["entry#Page.[UI]"];
+            let first = open_view(&mut tab, subscription(page.0, page.1, ui)).await;
+            assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        }
+    }
+    drop((ana, tab));
+    server.stop().await;
+    server = Server::start(dir.path(), 99).await;
+    let mut ben = server.connect(BEN).await;
+    let read = read_bytes(&mut ben, page, title, vec![], None).await;
+    assert!(holds(&read, "the note"));
     server.stop().await;
 }
