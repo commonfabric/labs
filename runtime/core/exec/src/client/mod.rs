@@ -521,9 +521,21 @@ impl BrowserCore {
         self.snapshots.get(&id)?.policy.mounts.as_deref()
     }
 
-    /// Returns the digests of the plans admitted to this core.
-    pub fn held_plan_hashes(&self) -> impl Iterator<Item = PlanHash> + '_ {
-        self.plans.keys().copied()
+    /// Returns the digests of the plans admitted to this core. Of the pattern
+    /// that the subscription `shown` shows, only the version it shows is one of
+    /// them: changes for another version would not fit its view.
+    pub fn held_plan_hashes(&self, shown: Option<u32>) -> impl Iterator<Item = PlanHash> + '_ {
+        let lineage = |plan: &InstalledPlan| plan.verified().executable().header.lineage;
+        let shown = shown.and_then(|id| self.snapshots.get(&id)).map(|view| {
+            let hash = view.request.plan;
+            (hash, lineage(&self.plans[&hash]))
+        });
+        self.plans
+            .iter()
+            .filter(move |(hash, plan)| {
+                shown.is_none_or(|(own, pattern)| **hash == own || lineage(plan) != pattern)
+            })
+            .map(|(&hash, _)| hash)
     }
 
     /// Installs a baseline and its label dictionary entries as one delivery.
@@ -3312,6 +3324,44 @@ mod tests {
         .unwrap();
         assert!(!read(&mut core, 0).rows.contains_key(&key(1)));
         assert!(core.snapshots[&1].classes.is_empty());
+    }
+
+    #[test]
+    fn a_view_names_only_the_version_of_its_pattern_that_it_shows() {
+        use crate::browser_fixture as fixture;
+
+        let first = fixture::fixture();
+        let mut second = fixture::fixture();
+        let verb = second.interface.verbs.get_mut(&VerbId(0)).unwrap();
+        verb.name.current = "put".into();
+        let mut other = fixture::fixture();
+        other.header.lineage = LineageId([7; 32]);
+        let [a, b, c] = [&first, &second, &other].map(|plan| executable_hash(plan).unwrap());
+        let held = |core: &BrowserCore, shown| core.held_plan_hashes(shown).collect::<Vec<_>>();
+        let sorted = |mut hashes: Vec<PlanHash>| {
+            hashes.sort();
+            hashes
+        };
+
+        let mut core = BrowserCore::default();
+        let mut message = fixture::baseline(&first);
+        message.plans.push(PlanBytes {
+            hash: c,
+            bytes: encode_executable(&other).unwrap(),
+        });
+        core.first(message).unwrap();
+        assert_eq!(held(&core, Some(1)), sorted(vec![a, c]));
+        // The first version is saved again after the second one.
+        for (count, plan, shown) in [(2, &second, b), (3, &first, a)] {
+            core.first(First {
+                request_id: count,
+                sequence: count.into(),
+                ..fixture::baseline(plan)
+            })
+            .unwrap();
+            assert_eq!(held(&core, Some(1)), sorted(vec![shown, c]));
+        }
+        assert_eq!(held(&core, None), sorted(vec![a, b, c]));
     }
 
     #[test]

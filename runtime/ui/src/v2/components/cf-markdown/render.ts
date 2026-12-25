@@ -285,8 +285,11 @@ class MarkdownTemplate {
     ) return content;
     const href = safeUrl(link);
     if (href === null) return content;
-    const title = token.title ? decodeEntities(token.title) : nothing;
-    return html`<a href=${href} title=${title}>${content}</a>`;
+    // A title could name another site than the address does. An address such as
+    // `//example.org` has no scheme and still names another site.
+    const base = "https://page.invalid";
+    const target = URL.parse(href, base)?.origin === base ? nothing : "_blank";
+    return html`<a href=${href} rel="noopener noreferrer" target=${target}>${content}</a>`;
   }
 
   #image(token: Tokens.Image): unknown {
