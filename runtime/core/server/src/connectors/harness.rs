@@ -819,8 +819,8 @@ mod tests {
             let mut task = AgentPayload::decode(&bytes).unwrap();
             task.parts.remove(0).1.integrity
         };
-        assert_eq!(claims(&[]), [author.clone()]);
-        assert_eq!(claims(&["e2"]), [author.clone()]);
+        assert_eq!(claims(&[]), std::slice::from_ref(&author));
+        assert_eq!(claims(&["e2"]), std::slice::from_ref(&author));
         let began = claims(&["e2", "e1"]);
         assert!(
             began.contains(&author) && began.contains(&press),

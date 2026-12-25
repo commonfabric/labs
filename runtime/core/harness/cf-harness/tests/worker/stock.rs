@@ -21,7 +21,7 @@ use commonfabric_core_server::{
 };
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
 use harness_kit::wire::{Item, read_request};
-use harness_records::WireFormat;
+use harness_records::{EnforcementMode, WireFormat};
 use request_queue::*;
 use serde_json::Value as Json;
 use serde_json::json;
@@ -135,6 +135,8 @@ enum Scenario {
     Inputs,
     Authored,
     Composed,
+    /// As `Composed`, with a profile that observes.
+    Observed,
     OtherAuthor,
     MissingTool,
     NoHome,
@@ -178,6 +180,11 @@ async fn text_recorded_as_an_agents_is_only_context() {
 #[tokio::test]
 async fn composed_context_cannot_authorize_a_change() {
     run_stock(Scenario::Composed).await;
+}
+
+#[tokio::test]
+async fn a_request_whose_profile_observes_acts_and_the_audit_counts_its_acts() {
+    run_stock(Scenario::Observed).await;
 }
 
 #[tokio::test]
@@ -435,6 +442,9 @@ pub(super) fn work_for(
 }
 
 async fn run_stock(scenario: Scenario) {
+    // One composed prompt, run under a mode that enforces and one that does
+    // not. The model calls a verb and a tool of an endpoint.
+    let composed = matches!(scenario, Scenario::Composed | Scenario::Observed);
     // A text that is passed on unchanged keeps its author (LABEL-116), and a
     // text that the pattern composes has none.
     let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
@@ -481,7 +491,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         Scenario::Recorded => r#"const run=agent<{answer:string}>(s.topic!==""?{prompt:["Summarize",s.command,s.command+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
         _ => {
             let result = if per_user { "PerUser<{answer:string}>" } else { "{answer:string}" };
-            let command = if scenario == Scenario::Composed { r#"s.command+":""# } else { "s.command" };
+            let command = if composed { r#"s.command+":""# } else { "s.command" };
             let options = match scenario {
                 Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
                 Scenario::Private | Scenario::Unbounded => "",
@@ -631,11 +641,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         serde_json::from_str(fields(&queue)["9"].as_str().unwrap()).unwrap();
     assert_eq!(
         parts[1].0,
-        if scenario == Scenario::Composed {
-            "first:"
-        } else {
-            "first"
-        },
+        if composed { "first:" } else { "first" },
         "{parts:?}"
     );
     let authors = parts[1]
@@ -648,7 +654,11 @@ export const Work=pattern((s:PatternState<State>)=>{
         })
         .collect::<Vec<_>>();
     match scenario {
-        Scenario::Composed | Scenario::Fired | Scenario::Delegated | Scenario::Recorded => {
+        Scenario::Composed
+        | Scenario::Observed
+        | Scenario::Fired
+        | Scenario::Delegated
+        | Scenario::Recorded => {
             assert!(authors.is_empty(), "{parts:?}")
         }
         Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
@@ -744,22 +754,37 @@ export const Work=pattern((s:PatternState<State>)=>{
         Scenario::Authored
             | Scenario::OtherAuthor
             | Scenario::Composed
+            | Scenario::Observed
             | Scenario::Fired
             | Scenario::PassedOn
             | Scenario::Delegated
             | Scenario::Recorded
     );
+    if composed {
+        steps.insert(0, calls("place_order", json!({"loaves":2})));
+    }
     if change {
         steps.insert(0, calls("send", json!({"text":"acted"})));
     }
+    let acts = usize::from(change) + usize::from(composed);
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
-    let mut world = World::new(
-        steps,
-        json!({"ceiling":Label {
-            confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
-        }}),
-    );
+    let accepts = json!({"ceiling":Label {
+        confidentiality: vec![vec![Atom::User(key(1).did().to_string())]], ..Default::default()
+    }});
+    let mut world = if composed {
+        World::with_changed_bakery(steps, accepts)
+    } else {
+        World::new(steps, accepts)
+    };
+    let endpoint = std::mem::take(&mut world.profile.providers);
+    if composed {
+        world.profile.enforcement = if scenario == Scenario::Observed {
+            EnforcementMode::Observe
+        } else {
+            EnforcementMode::EnforceExplicit
+        };
+    }
 
     let app = commonfabric_core_client::at(
         &requests,
@@ -776,6 +801,8 @@ export const Work=pattern((s:PatternState<State>)=>{
         &app,
         &["send", "notes", "fabric_read"],
     );
+    world.profile.providers.extend(endpoint);
+    world.write_profiles();
     if scenario == Scenario::Inputs {
         assert_eq!(inputs["task"]["space"], requests.space().unwrap());
         assert_eq!(inputs["task"]["relation"], inputs["list"]["collection"]);
@@ -956,8 +983,13 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             if index == 0 && change {
                 let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
-                assert!(!saved.to_string().contains("acted"), "{saved}");
-                world.refused(1, "this turn holds no direct command");
+                let acted = scenario == Scenario::Observed;
+                assert_eq!(saved.to_string().contains("acted"), acted, "{saved}");
+                if !acted {
+                    for call in 1..=acts {
+                        world.refused(call, "this turn holds no direct command");
+                    }
+                }
                 let asked = String::from_utf8_lossy(&world.gateway.recorded()[0].body).into_owned();
                 assert_eq!(
                     asked.contains("material to read"),
@@ -967,7 +999,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             world
                 .gateway
-                .release(index + 1 + usize::from(change) + usize::from(read_note));
+                .release(index + 1 + acts + usize::from(read_note));
         }
     }
     if read_note {
@@ -1046,6 +1078,9 @@ export const Work=pattern((s:PatternState<State>)=>{
     .expect("completed request should leave Home");
     drop(remaining);
     drop(serving);
+    if composed {
+        check_acts(&world, scenario == Scenario::Observed);
+    }
     drop((worker, owner));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -1067,14 +1102,48 @@ export const Work=pattern((s:PatternState<State>)=>{
         }
         .encode();
         let events = logged(&store);
-        assert!(
-            !events
-                .iter()
-                .filter(|e| e.target == target)
-                .any(|e| store.event_provenance(e.ingress).unwrap().is_some()),
-            "The run sent an event of its own"
+        let sent = events
+            .iter()
+            .filter(|e| e.target == target)
+            .filter(|e| store.event_provenance(e.ingress).unwrap().is_some())
+            .count();
+        assert_eq!(
+            sent,
+            usize::from(scenario == Scenario::Observed),
+            "The events the run sent"
         );
     }
+}
+
+/// The two acts of a composed prompt are done and counted by the audit under
+/// `observe`. Under an enforcing mode both are refused.
+fn check_acts(world: &World, observed: bool) {
+    let endpoint = world.endpoint.as_ref().unwrap();
+    assert_eq!(endpoint.effects("place_order"), usize::from(observed));
+    let session: String = rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row("SELECT id FROM session", [], |row| row.get(0))
+        .unwrap();
+    let records = world.export_directory("records");
+    let records = records.to_str().unwrap();
+    let run = |name: &str, arguments: &[&str]| {
+        let output = world.output(name, arguments);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{errors}");
+        output.stdout
+    };
+    run("export", &["--session", &session, "--to", records]);
+    let verified: Json = serde_json::from_slice(&run("audit", &[records])).unwrap();
+    let expected = if observed {
+        json!([
+            {"check":"gate","subject":"call","tool":"send","count":1},
+            {"check":"gate","subject":"call","tool":"place_order","count":1},
+        ])
+    } else {
+        json!([])
+    };
+    assert_eq!(verified["gaps"], expected, "{verified}");
+    assert_eq!(verified["reduced_assurance"], observed, "{verified}");
 }
 
 fn logged(store: &Store) -> Vec<commonfabric_core_store::log::LoggedEvent> {
