@@ -905,7 +905,16 @@ impl Live {
                     let evaluate =
                         |whole| self.rule_events(&verified, peer, actor, place, id, whole);
                     let rows = evaluate(false);
-                    if crate::exec_core::cursor::check_loads() {
+                    // If a space was in use or closed, the rule runs again later. The
+                    // space can be free by now, and then the full load has events
+                    // that this evaluation could not have.
+                    let waits = || {
+                        let worker = &self.application;
+                        let asked = worker.remote_dependencies.borrow();
+                        !worker.busy_sources.borrow().is_empty()
+                            || !asked.is_disjoint(&worker.remote.borrow().closed)
+                    };
+                    if crate::exec_core::cursor::check_loads() && !waits() {
                         let [some, all] = [&rows, &evaluate(true)].map(|rows| {
                             let (projected, sent) = rows.as_ref()?;
                             Some(comparable(plan, id, sent, &projected.labels))
