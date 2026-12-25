@@ -3016,11 +3016,28 @@ impl Effects {
                 .as_ref()
                 .map(|(id, plan)| (*id, plan.hash))
         };
+        // A label in a staged edit is a number that only the dictionary of its own
+        // run explains. The stored class stands beside the edit, so the rest of
+        // it is compared without these numbers.
+        let edits = |effects: &Self| {
+            let edits = effects.edits.iter().map(|(field, entry, class)| {
+                let value = match &entry.change {
+                    Change::Set(_, _, value) => match &*value.value {
+                        Value::Some(inner) => Ok(inner.value.clone()),
+                        _ => Ok(value.value.clone()),
+                    },
+                    other => Err(other.clone()),
+                };
+                let place = (*field, entry.destination.clone(), entry.site.clone());
+                (place, *class, entry.text.clone(), value)
+            });
+            edits.collect::<Vec<_>>()
+        };
         self.removed_owners == other.removed_owners
             && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child
-            && self.edits == other.edits
+            && edits(self) == edits(other)
             && self.patterns == other.patterns
             && self.flags == other.flags
             && self.call == other.call
