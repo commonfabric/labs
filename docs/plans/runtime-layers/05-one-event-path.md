@@ -248,7 +248,10 @@ exports and the test runner first, then `exec_core/projection.rs`. Delete
 `compose_inputs`, `bind_local_roles`, `attach_root` and `field_provider`.
 *Tests:* a pattern with a profile, a wish and two referenced instances, one of
 them not readable, shows the same values and the same gap in a page, a handler,
-a rule and for an agent. *A person notices:* a button works although one of its
+a rule and for an agent. `a_page_that_only_shows_a_card_does_not_follow_it_back`
+expects today's gap: such a page shows nothing for a card of another space that
+leads back into the page's own space. It must expect the name after this
+change. *A person notices:* a button works although one of its
 arguments names an instance that they cannot read.
 
 **9. Parts of pages, files and branches.** (+300/-600) Move the callers in

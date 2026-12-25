@@ -10205,6 +10205,29 @@ async fn a_value_that_is_read_back_is_for_the_readers_of_both_spaces() {
     server.stop().await;
 }
 
+/// A page that only shows a card goes another way through the server, which does not follow
+/// the card back into the page's space. That is how it works today and not a rule. Change
+/// 5.8 of docs/plans/runtime-layers shows the name there as well.
+#[tokio::test]
+async fn a_page_that_only_shows_a_card_does_not_follow_it_back() {
+    let (_dir, server, mut owner, [near, middle, _]) = three_spaces().await;
+    let source = r#"
+import {isUnavailable,pattern,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{card:InstanceRef<{author:string}>}>)=>({
+    [UI]:<p>{isUnavailable(s.card.author) ? "nothing" : s.card.author}</p>
+}));
+"#;
+    let (person, _) = made(&mut owner, near, RENAMED, 100, &[("name", text("Ada"))]).await;
+    for (place, n, shown) in [(near, 102, "Ada"), (middle, 106, "nothing")] {
+        let inputs = [("person", reference(&server, place, person))];
+        let (card, _) = made(&mut owner, place, AUTHOR, n, &inputs).await;
+        let inputs = [("card", reference(&server, near, card))];
+        let (page, lock) = made(&mut owner, near, source, n + 2, &inputs).await;
+        shows(open(&server, 1, page, &lock).await, shown);
+    }
+    server.stop().await;
+}
+
 /// Two cards in two spaces that refer to each other end where the first one is reached
 /// again, and the page around them stays.
 #[tokio::test]
