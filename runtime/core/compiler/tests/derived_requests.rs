@@ -1447,6 +1447,12 @@ fn a_prompt_says_how_its_field_declares_a_command() {
     // A text that the pattern puts together is no command in either case.
     let composed = bakery("TrustedActionWrite", "`Please: ${s.order}`");
     assert_eq!(notices(&composed), [""; 0]);
+    // Neither is a text inside a record, which is no field of its own.
+    let inside = bakery("TrustedActionWrite", "s.info.text").replace(
+        "interface State {",
+        "interface State { info: {text:string};",
+    );
+    assert_eq!(notices(&inside), [""; 0]);
 }
 
 #[test]
@@ -1570,5 +1576,35 @@ export default pattern((s: PatternState<State>)=>({
             let shown = template.reviewed_words(node, &plan.constants, &|_| value.cloned());
             assert_eq!(shown.as_deref(), words, "{control}");
         }
+    }
+}
+
+/// The author names who may read an answer by inputs that are people.
+#[test]
+fn a_ceiling_names_the_people_of_principal_inputs() {
+    let source = |options: &str| {
+        bakery("TrustedActionWrite", &format!("s.order{options}"))
+            .replace("import {", "import {type Principal,")
+            .replace("interface State {", "interface State { owner: Principal;")
+    };
+    let policies = |options: &str| {
+        let compiled = accepted(&source(options));
+        let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+        plan.policies.len()
+    };
+    assert!(policies(",ceiling:[s.owner]") > policies(""));
+
+    let array = "Use an array of principal inputs for the response ceiling";
+    let input = "Expected a principal input";
+    for (ceiling, expected) in [
+        ("s.owner", array),
+        ("[s.order]", input),
+        (r#"["ada"]"#, input),
+    ] {
+        let response = compile(&source(&format!(",ceiling:{ceiling}")));
+        let CompileResponse::Rejected(errors) = &response else {
+            panic!("{ceiling}: {response:?}")
+        };
+        assert_eq!(errors[0].message, expected, "{ceiling}");
     }
 }
