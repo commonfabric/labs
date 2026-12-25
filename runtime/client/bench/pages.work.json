@@ -270,5 +270,43 @@
         "transactions": 1
       }
     }
+  },
+  "long-list": {
+    "load": {
+      "bytes": 72268,
+      "rows": 387,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Mark 1.3": {
+        "local": false,
+        "bytes": 5861,
+        "rows": 44,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Count for me": {
+        "local": false,
+        "bytes": 5796,
+        "rows": 22,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Mark 1.3, 10 visitors": {
+        "local": false,
+        "bytes": 5861,
+        "rows": 274,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Count for me, 10 visitors": {
+        "local": false,
+        "bytes": 5796,
+        "rows": 42,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
   }
 }
