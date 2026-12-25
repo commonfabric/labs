@@ -194,11 +194,16 @@ fuel, as `Transaction::deliver` does. It accepts several calls, calls with
 writes, calls from a called handler, branches, and receivers with effects or new
 instances. An argument keeps its label, which the branch cannot pass on: it
 refuses every argument that is not public. What a session states has the limit
-of what it may read, if it has one (IDENT-26), and so is refused too. Each write
-of each receiver gets the check of 1. *Tests,* `event_paths.rs`,
-`member_delivery.rs`: two calls and a write commit together, also for an agent;
-a number that an agent states arrives with its label; if the caller may not read
-one receiver, nothing is committed.
+of what it may read, if it has one (IDENT-26), and so is refused too. The label
+of what chose the receiver goes with the call, whether that is the sender's own
+reference or the private input of an instance that passes the verb on. Each
+write of each receiver gets the check of 1, against the receiver's own readers.
+This replaces the two checks in `prepare` that refuse a call with such a
+receiver before it runs. *Tests,* `event_paths.rs`, `member_delivery.rs`: two
+calls and a write commit together, also for an agent; a number that an agent
+states arrives with its label; if the caller may not read one receiver, nothing
+is committed; a call through a private reference commits if only its readers may
+read what the receiver writes.
 
 **4b. Calls and values of the tab.** (+300/-50) The browser adds the
 `PerSession` values of the mounted instances that have a verb with the called
