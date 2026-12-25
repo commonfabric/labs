@@ -146,7 +146,7 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with named arguments to an exported verb.
+/// Calls an exported verb with named arguments.
 pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
@@ -154,6 +154,19 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
+    let refusal = send(caller, target, verb, n, arguments).await;
+    assert_eq!(refusal, None, "{verb}");
+}
+
+/// Sends an event with named arguments to an exported verb. Returns the reason
+/// of a refusal.
+pub(super) async fn send(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Option<ReasonClass> {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -178,7 +191,10 @@ pub(super) async fn call(
             Outcome::Busy { retry_after_ms } => {
                 tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
             }
-            Outcome::Committed { .. } => return,
+            Outcome::Committed { .. } => return None,
+            Outcome::Refused { reason } | Outcome::Rejected { reason } => {
+                return Some(reason.class());
+            }
             _ => panic!("{reply:?}"),
         }
     }
