@@ -34,7 +34,7 @@ pub struct Pattern {
 }
 
 impl Pattern {
-    fn compile(
+    pub(super) fn compile(
         modules: &[(&str, &str)],
         lineage: Option<[u8; 32]>,
         lock_edits: BTreeMap<String, LockEdits>,
