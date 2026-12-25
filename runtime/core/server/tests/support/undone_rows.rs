@@ -323,11 +323,15 @@ async fn a_refused_field_of_a_branch_leaves_the_space_running() {
     let mut raise = unit_event(&mut desk.owner, root.address, "add", n).await;
     raise.handler = lock.exports.active["verb:entry#Page.raise"];
     raise.plan = Some(plan_hash);
-    let outcome = answered(&mut desk, &raise, branch).await;
-    assert!(
-        matches!(&outcome, Outcome::Rejected { reason } if reason.class() == ReasonClass::Invalid),
-        "{outcome:?}"
-    );
+    // A client sends an event again after each connection until it has an outcome.
+    for _ in 0..2 {
+        let outcome = answered(&mut desk, &raise, branch).await;
+        assert!(
+            matches!(&outcome, Outcome::Rejected { reason }
+                if reason.class() == ReasonClass::Invalid),
+            "{outcome:?}"
+        );
+    }
     // The branch takes the next event, which writes what both versions have.
     raise.handler = lock.exports.active["verb:entry#Page.add"];
     raise.client_event_id = vec![desk.next(); 16];
