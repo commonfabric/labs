@@ -6,7 +6,7 @@ mod compare;
 mod event;
 mod exchange;
 mod stage;
-pub(super) use carry::{permits, sink};
+pub(super) use carry::permits;
 
 use super::{
     SpaceId,

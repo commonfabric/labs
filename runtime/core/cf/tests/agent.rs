@@ -19,11 +19,10 @@ use commonfabric_core_client::{
 };
 use commonfabric_core_exec::outbox::SinkSpec;
 use commonfabric_core_identity::{Delegation, Kind, Scope};
-use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::IntegrityAtom;
 use commonfabric_core_server::{
     auth::Auth,
-    connectors::{Harness, Registry, SinkBinding},
+    connectors::{Harness, Registry},
     directory::{Directory, system::HOME_ROOT},
     http::serve,
 };
@@ -178,12 +177,11 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::create_dir(dir.join("public")).unwrap();
-    let (plan, lineage) = install_work(dir, SOURCE);
+    let (_, lineage) = install_work(dir, SOURCE);
     let instance = install_queue(dir);
     home(dir);
     installed::create(dir, 4, &key(4), &HOME_ROOT.plan);
     let spec = SinkSpec {
-        repeatable: false,
         integrity: vec![IntegrityAtom::PolicyCertified {
             policy_id: "harness".into(),
             enforcer: None,
@@ -191,20 +189,9 @@ async fn agent_commands_list_show_cancel_and_remove_requests() {
         ..spec()
     };
     let mut registry = Registry::default();
+    let queue = Harness::new(instance, [installed::id(2)].into());
     registry
-        .register_harness(
-            spec,
-            Harness::new(instance, [installed::id(2)].into()),
-            vec![SinkBinding {
-                plan: executable_hash(&plan).unwrap(),
-                effect: *plan.effects.keys().next().unwrap(),
-                name: "harness".into(),
-                site: SITE,
-                grant: GRANT,
-                lifetime: Duration::from_secs(600),
-                demand_installer: None,
-            }],
-        )
+        .register_harness("harness", Duration::from_secs(600), spec, queue)
         .unwrap();
     let directory =
         Directory::with_effects(&dir.join("spaces"), Default::default(), Arc::new(registry))

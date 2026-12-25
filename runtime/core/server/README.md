@@ -35,12 +35,27 @@ workflow, including `bin/cf dev --agent`, see
 Keep the seed private and stable across restarts. Operators can mount the seed
 as a secret and set `CF_SIGNING_SEED_FILE`. Startup requires it.
 
-At startup the deployment uses its key to publish the bundled Home and Proposals
-patterns with source for everyone. Its publication space has the deployment DID
-and a separate creation allowance. A changed plan starts a new release on the
-same lineage. The signed `/.well-known/cf-server` description names both
-lineages, the publisher and the space in `system_patterns`. The catalog can park
-between requests.
+At startup the deployment uses its key to publish the bundled system patterns
+Home, Proposals and Profile with source for everyone. Its publication space has
+the deployment DID and a separate creation allowance. A changed plan starts a
+new release on the same lineage. The signed `/.well-known/cf-server` description
+names the lineages, the publisher and the space in `system_patterns`. The
+catalog can park between requests.
+
+If a bundled pattern does not compile over the installed lock, or if its save is
+refused, for example because it loosens a label, the server starts anyway. The
+installed version stays installed, and people keep the version that was last
+published. If none was published yet, the server publishes the installed one.
+The log says `<name> was not updated and keeps its installed version` with the
+reason. Until a server starts that can update the pattern, `/health` returns its
+name and the rule that refused it:
+
+```json
+{ "status": "ready", "refused_updates": { "Home": "upgrade" } }
+```
+
+The start fails if a pattern without an installed version cannot be installed,
+if a release cannot be published, or if the storage or its checkpoint fails.
 
 Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
 spaces per named creator unless set with `--creator-limit N`. Use
@@ -171,10 +186,12 @@ because an older catalog can lack later revocations.
 
 A directory without a catalog requires a one-time scan to import registrations
 and recover writers. The server logs this. Subsequent starts reconcile only
-marked writers, interrupted creations and deletions, and pending effects.
-Disabling connectors leaves pending effects marked for recovery. The catalog
-also holds creator counts, revocations, one-shot wake deadlines and follow
-subscriptions. Deleting the catalog loses schedules and subscriptions.
+marked writers, interrupted creations and deletions, and pending effects. A
+pending effect whose service has no entry any more waits until its time is over
+(`request_ms`, one hour by default) and then ends with an error. If the entry
+comes back before that, the server sends it. The catalog also holds creator
+counts, revocations, one-shot wake deadlines and follow subscriptions. Deleting
+the catalog loses schedules and subscriptions.
 
 `Directory::reschedule` sets or cancels a wake. The parking thread waits for the
 earliest deadline and opens the due writer. `Directory::replace_follows` updates
@@ -203,14 +220,15 @@ supply the policy as JSON.
 
 `CF_COMPILE` accepts the entire compiler configuration. Each field also has an
 individual override such as `CF_COMPILE_WORKERS`, `CF_COMPILE_TIMEOUT_MS` or
-`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the same executable as a
-confined `compile-worker` with an empty environment. A save whose child fails or
-passes a limit is answered `fault`, and the server logs the reason and how long
-the child ran. An explicit `compile.executable` selects a standalone framed
-compiler, which receives its memory and processor time limits as arguments and
-sets them itself, so build it from the server's revision. The compatibility
-binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
-resolves paths from the working directory.
+`CF_COMPILE_LIMITS_WORK_BUDGET`. Isolated mode starts the running program again
+as a confined `compile-worker` with an empty environment. On Linux this works
+even after the program's file has been replaced or removed. A save whose child
+fails or passes a limit is answered `fault`, and the server logs the reason and
+how long the child ran. An explicit `compile.executable` selects a standalone
+framed compiler, which receives its memory and processor time limits as
+arguments and sets them itself, so build it from the server's revision. The
+compatibility binary `commonfabric-row-server` uses its sibling
+`commonfabric-compiler` and resolves paths from the working directory.
 
 | Field          | Meaning                                                                                                                                              |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -343,10 +361,9 @@ setting only when every machine in that tailnet may host pages.
 Install `directory::system::REQUESTS_SOURCE` with the lock from
 `REQUESTS.compiled.updated_lock` and instantiate it in the requesting space.
 Register that instance and the workers' signing keys with
-`Registry::register_harness` before opening `Directory::with_effects`. Bind the
-originating executable and effect as for any other M9 site. Use a
-non-repeatable, idempotent sink with a sink integrity stamp and a live send
-grant. Workers also need write access to the instance.
+`Registry::register_harness` under the name that the effect states, before
+opening `Directory::with_effects`. Use a non-repeatable, idempotent sink with a
+sink integrity stamp. Workers also need write access to the instance.
 
 A handler enqueues text. A direct read of a text field of the person's event
 preserves authorship. The server writes the request locally and releases the
@@ -378,7 +395,8 @@ first delivery, updates and resume.
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the
    deployment identity and authority. The liveness endpoint `/health` returns
-   only `{"status":"ready"}`.
+   `{"status":"ready"}`. After a refused update of a system pattern it also has
+   `refused_updates`, which maps the pattern's name to the kind of reason.
 2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
    CRAB `challenge` and sign the module 17 opening statement for that nonce,
    deployment and authority.

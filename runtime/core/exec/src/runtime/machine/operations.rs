@@ -225,8 +225,16 @@ impl Machine<'_, '_, '_> {
             }
             _ => 0,
         };
+        let in_place = commonfabric_core_oplib::profile::operation(op.0)
+            .is_some_and(|operation| operation.reads_in_place());
         for argument in &arguments {
-            self.inspect(argument, false)?;
+            if in_place {
+                self.operand(&argument.label)?;
+                self.branch_on()?;
+                self.charge(1)?;
+            } else {
+                self.inspect(argument, false)?;
+            }
         }
         Ok((arguments, unspent))
     }
@@ -559,6 +567,7 @@ impl Machine<'_, '_, '_> {
                 match self.environment.world.space_members(
                     self.environment.session,
                     reference.as_ref().map(|d| d.value.as_ref()),
+                    self.labels,
                 ) {
                     Ok(list) => {
                         match reference.as_ref().and_then(Datum::instance) {
@@ -591,6 +600,9 @@ impl Machine<'_, '_, '_> {
                     self.branch_on()?;
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
+                }
+                if let Some(from) = BootstrapLibraryOp::elements_from(op.0) {
+                    return self.choose_elements(frame, *op, from, arguments);
                 }
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))

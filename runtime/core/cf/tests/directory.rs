@@ -132,6 +132,20 @@ impl Server {
         Self::launch_mode(dir, deployment, "in-process")
     }
 
+    /// What `/health` returns.
+    fn health(&self) -> Value {
+        use std::io::{Read, Write};
+        let host = self.origin.strip_prefix("ws://").unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        let request = format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        serde_json::from_str(body).unwrap()
+    }
+
     fn launch_mode(dir: TempDir, deployment: u8, mode: &str) -> Self {
         Self::try_launch_mode(dir, deployment, mode).unwrap_or_else(|message| panic!("{message}"))
     }
@@ -182,10 +196,11 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
-        // Before the server listens, it logs each space that it cannot open
-        // and each release of its own patterns that it cannot read.
+        // Before the server listens, it logs each space that it cannot open,
+        // and each of its own patterns that it cannot update or read.
         while line.starts_with("Damaged space ")
             || line.starts_with("Proposals release ")
+            || line.contains(" was not updated and keeps its installed version: ")
             || line.starts_with("Space ") && line.contains(" fenced: ")
         {
             eprint!("{line}");
@@ -1933,193 +1948,6 @@ fn t_follow_5_7_8_15_hold_retraction_and_replacement() {
     inspect_upgrade(s, space, &next, 1);
 }
 
-/// Answers every request and reports its path.
-fn http_sink() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let (seen, paths) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut reader = BufReader::new(stream.unwrap());
-            let mut head = String::new();
-            while !head.ends_with("\r\n\r\n") {
-                assert_ne!(reader.read_line(&mut head).unwrap(), 0);
-            }
-            reader.read_exact(&mut [0; 3]).unwrap();
-            let answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-            reader.get_mut().write_all(answer).unwrap();
-            let path = head.split(' ').nth(1).unwrap().to_owned();
-            if seen.send(path).is_err() {
-                return;
-            }
-        }
-    });
-    (address, paths)
-}
-
-/// The operator binds a sink to the only `fetch` of a pattern, and a
-/// replacement map pairs it with the one of the next pattern (FOLLOW-58). A
-/// later release of the next pattern has another `fetch` in front, which nobody
-/// bound to a sink.
-#[test]
-fn a_paired_sink_stays_with_its_call_in_a_later_release() {
-    use commonfabric_core_kernel::{Atom, Label};
-    use commonfabric_core_store::{
-        binding::Store,
-        labels::{Grant, LabelStore},
-    };
-
-    let post = |to: &str| {
-        format!(
-            r#"if (to === "{to}") {{ fetch({{method: "POST", url: "/{to}", body: "one", sink: "delivery"}}); }}"#
-        )
-    };
-    let letter = |calls: &str| {
-        format!(
-            r#"import {{fetch, handler, pattern, type Default, type PatternState}} from "@commonfabric/pattern-language";
-type State = {{sent: Default<string, "">}};
-const send = handler<{{to: string}}, State>(({{to}}, s) => {{ s.sent = to; {calls} }});
-export const Letter = pattern((s: PatternState<State>) => ({{send: send(s), sent: s.sent}}));"#
-        )
-    };
-    let s = Server::configured(9, json!({"operators":[did(1)]}));
-    let write = |s: &Server, name: &str, text: &str| {
-        fs::write(s.dir.path().join(name), text).unwrap();
-    };
-    write(&s, "letter.tsx", &letter(&post("save")));
-    let install = || {
-        let address = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
-        let saved = s.ok(&["save", &address, "letter.tsx", "--first"]);
-        let lineage = saved["lineage"].as_str().unwrap().to_owned();
-        s.ok(&["publish", &address, &lineage, "--audience", "everyone"]);
-        (address, saved, lineage)
-    };
-    let (source, saved, lineage) = install();
-    let (next, other, replacement) = install();
-    assert_ne!(lineage, replacement);
-    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
-    s.ok(&[
-        "follow",
-        &space,
-        &lineage,
-        "--source",
-        &source,
-        "--publisher",
-        &did(1),
-        "--mode",
-        "auto",
-        "--hold-ms",
-        "0",
-    ]);
-    s.ok(&["wake-followers", &source, &lineage]);
-    let effect = |plan: &Value| {
-        let lock: Value = serde_json::from_str(plan["lock"].as_str().unwrap()).unwrap();
-        let active = lock["relations"]["active"].as_object().unwrap().clone();
-        let mut calls = active.into_iter().filter(|(k, _)| k.contains("/fetch"));
-        let (_, id) = calls.next().unwrap();
-        assert!(calls.next().is_none());
-        id
-    };
-    let map = json!({"publisher":did(1),"number":1,"sinks":[[effect(&saved),effect(&other)]]});
-    s.ok(&[
-        "deprecate",
-        &source,
-        &lineage,
-        "--note",
-        "use successor",
-        "--replacement-source",
-        &next,
-        "--replacement-lineage",
-        &replacement,
-        "--replacement-map",
-        &map.to_string(),
-    ]);
-    s.ok(&["wake-followers", &source, &lineage]);
-    let app = s.ok(&["instantiate", &space, &replacement])["instance"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // The operator binds the sink for the deprecated pattern only.
-    let mut s = s;
-    let host = s.origin.replace("ws://", "cf://");
-    s._process.0.kill().unwrap();
-    s._process.0.wait().unwrap();
-    let (sink, grant) = ([8; 32], [9; 32]);
-    let (address, requests) = http_sink();
-    let origin = format!("http://{address}");
-    let config = s.dir.path().join("config.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
-    settings["sinks"] = json!([{
-        "space": space.rsplit('/').next().unwrap(), "url": format!("{origin}/"),
-        "credential_file": s.dir.path().join("http.json"),
-        "sink_id": hex::encode(sink), "connector": {"http":{"methods":["POST"]}},
-        "timeout_ms": 30_000, "max_response_bytes": 4096, "idempotent": true,
-        "bindings": [{
-            "plan_hash": saved["plan_hash"], "effect": effect(&saved), "name": "delivery",
-            "site": hex::encode([10; 32]), "grant": hex::encode(grant), "lifetime_ms": 60_000
-        }]
-    }]);
-    fs::write(&config, settings.to_string()).unwrap();
-    let credential = json!({"origin":origin, "bearer":"token"}).to_string();
-    write(&s, "http.json", &credential);
-    let mut store = Store::open(s.database(&space)).unwrap();
-    LabelStore::open(&store)
-        .unwrap()
-        .write(&mut store, |tx| {
-            tx.intern_class(Label::default())?;
-            tx.record_grant(Grant {
-                id: grant,
-                resource: sink,
-                kind: "send".into(),
-                grantee: Atom::User(did(1)),
-                deadline: None,
-            })?;
-            Ok(())
-        })
-        .unwrap();
-    store.park().unwrap();
-    let s = Server::launch(s.dir, 9);
-    let local = |a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
-    let (next, app) = (local(&next), local(&app));
-
-    let send = |to: &str| {
-        let description = s.ok(&["describe", &app]);
-        let exports = description["exports"].as_array().unwrap();
-        let verb = exports.iter().find(|e| e["name"] == "send").unwrap();
-        let name = verb["event"]["record"][0]["name"].as_str().unwrap();
-        let event = json!({name:to}).to_string();
-        let output = s
-            .command(1, &["call", &format!("{app}/send"), &event])
-            .output()
-            .unwrap();
-        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-        reply["status"].clone()
-    };
-    let sent = || requests.recv_timeout(std::time::Duration::from_secs(60));
-    assert_eq!(send("save"), "committed");
-    assert_eq!(sent().unwrap(), "/save");
-
-    write(&s, "letter.tsx", &letter(&(post("audit") + &post("save"))));
-    write(&s, "lock", other["lock"].as_str().unwrap());
-    let later = s.ok(&[
-        "save",
-        &next,
-        "letter.tsx",
-        "--lock",
-        "lock",
-        "--update-lock",
-        "--revision",
-        "1",
-    ]);
-    s.ok(&["publish", &next, &replacement, "--base", "1"]);
-    s.ok(&["wake-followers", &next, &replacement]);
-    assert_eq!(s.ok(&["describe", &app])["plan_hash"], later["plan_hash"]);
-    assert_eq!(send("audit"), "refused");
-    assert_eq!(send("save"), "committed");
-    assert_eq!(sent().unwrap(), "/save");
-}
-
 #[test]
 fn t_label_34_t_follow_6_7_10_14_removed_issuer_and_existing_rows() {
     let s = Server::configured(9, json!({"operators":[did(1)]}));
@@ -3167,6 +2995,50 @@ fn special_numbers_survive_a_call_and_read_after_restart() {
     let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
     let reply = s.ok(&["read", &format!("{app}/numbers")]);
     assert_eq!(column(&reply), numbers);
+}
+
+#[test]
+fn a_read_gives_the_rows_beside_a_value_that_failed() {
+    let s = Server::start();
+    let source = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface Note {text:string}
+type State = {notes:Default<Note[],[]>};
+const add = handler<{text:string},State>(({text},s)=>{ s.notes.push({text}); });
+const remove = handler<{note:Note},State>(({note},s)=>{ s.notes.remove(note); });
+const parsed = (text:string):string => JSON.parse(text);
+export const Notes = pattern((s:PatternState<State>)=>({
+  add:add(s),
+  remove:remove(s),
+  parsed:s.notes.map((note)=>parsed(note.text)),
+}));"#;
+    let (_, app, saved) = install_newest(&s, source);
+    for text in [r#""first""#, "not JSON", r#""third""#] {
+        let args = json!({ "text": text }).to_string();
+        s.ok(&["call", &format!("{app}/add"), &args]);
+    }
+    let reply = s.ok(&["read", &format!("{app}/parsed"), "--named"]);
+    assert_eq!(
+        column(&reply),
+        [json!("first"), json!(null), json!("third")]
+    );
+    let edits = reply["edits"].as_array().unwrap();
+    let reasons = edits.iter().filter_map(|edit| edit.get("unavailable"));
+    assert_eq!(reasons.collect::<Vec<_>>(), [&json!({"parsed":"error"})]);
+
+    // The server remembers the rows that it sent, so a call may name one of them.
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let row = json!({
+        "relation":lock["relations"]["active"]["entry#Notes.notes"],"address":reply["rows"][0]
+    });
+    let mut session = Session::start(&s, &s.origin, &[]);
+    let read = session.ask(json!({"id":1,"op":"read","address":format!("{app}/parsed")}));
+    assert_eq!(read["rows"], reply["rows"]);
+    let removed = session.ask(json!({
+        "id":2,"op":"call","address":format!("{app}/remove"),"event":hex::encode([2; 32]),
+        "args":{"note":row}
+    }));
+    assert_eq!(removed["status"], "committed", "{removed}");
+    session.close();
 }
 
 #[test]
@@ -4451,8 +4323,17 @@ fn unified_deployment() -> (TempDir, String) {
 }
 
 fn serve_unified(dir: TempDir, deployment: String, settings: &[(&str, &str)]) -> Server {
+    serve_program(env!("CARGO_BIN_EXE_cf").as_ref(), dir, deployment, settings)
+}
+
+fn serve_program(
+    program: &Path,
+    dir: TempDir,
+    deployment: String,
+    settings: &[(&str, &str)],
+) -> Server {
     let process = Process(
-        Command::new(env!("CARGO_BIN_EXE_cf"))
+        Command::new(program)
             .arg("serve")
             .arg(dir.path())
             .env("CF_LISTEN", "127.0.0.1:0")
@@ -4473,6 +4354,26 @@ fn an_isolated_compile_runs_no_program_that_the_server_wrote() {
     // A server that writes a program for its child has nowhere to put it.
     let missing = dir.path().join("missing");
     let s = serve_unified(dir, deployment, &[("TMPDIR", missing.to_str().unwrap())]);
+    assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
+}
+
+/// A build can replace the file of a server that still runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_isolated_compile_runs_the_program_of_the_server_after_its_file_was_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, deployment) = unified_deployment();
+    let built = Path::new(env!("CARGO_BIN_EXE_cf"));
+    // A link and not a copy: a process that another test starts while the copy is
+    // written would hold it open for writing, and Linux would refuse to run it. A
+    // link has to be on the file system of the build.
+    let release = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
+    let program = release.path().join("cf");
+    fs::hard_link(built, &program).unwrap();
+    let s = serve_program(&program, dir, deployment, &[]);
+    fs::remove_file(&program).unwrap();
+    fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(s.ok(&["home", "setup"])["status"], "committed");
 }
 
@@ -5121,6 +5022,100 @@ fn an_earlier_release_of_the_proposals_keeps_their_rules() {
         };
         let refused = s.run(1, &["call", approve[0], approve[1]], code);
         assert_eq!(refused["class"], class, "{n}");
+        drop(s._process);
+        dir = s.dir;
+    }
+}
+
+/// FOLLOW-3. The deployment has versions of Home and Proposals that this
+/// server's own cannot replace, because each has another name for a handler.
+/// Both stay in use.
+#[test]
+fn a_server_starts_where_the_updates_of_its_own_patterns_are_refused() {
+    use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let home = s.ok(&["home", "create"]);
+    let catalog = home["address"].as_str().unwrap().replace(&did(1), &did(9));
+    let mut installed = vec![];
+    for (name, pattern, rename, edits) in [
+        (
+            "home",
+            &*HOME_ROOT,
+            "handlers:model.ts#setUrl=model.ts#changeUrl",
+            [("setUrl", "changeUrl"), ("14px", "13px")],
+        ),
+        (
+            "proposals",
+            &*PROPOSALS,
+            "handlers:entry#expire=entry#withdraw",
+            [
+                ("const expire =", "const withdraw ="),
+                ("expire: expire(state)", "expire: withdraw(state)"),
+            ],
+        ),
+    ] {
+        let dir = s.dir.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        for (file, text) in &pattern.request.modules {
+            let text = edits
+                .iter()
+                .fold(text.clone(), |t, (from, to)| t.replace(from, to));
+            fs::write(dir.join(file), text).unwrap();
+        }
+        let lock = &pattern.compiled.updated_lock;
+        let (entry, locked) = (format!("{name}/main.tsx"), format!("{name}/main.lock"));
+        fs::write(s.dir.path().join(&locked), lock.to_json().unwrap()).unwrap();
+        let save = ["save", &catalog, &entry, "--lock", &locked, "--update-lock"];
+        let changes = ["--revision", "1", "--rename", rename];
+        let saved = s.run(9, &[&save[..], &changes].concat(), 0);
+        let publish = ["publish", &catalog, &lock.lineage, "--offer-source"];
+        s.run(9, &publish, 0);
+        s.ok(&["wake-followers", &catalog, &lock.lineage]);
+        installed.push(saved["plan_hash"].clone());
+    }
+    assert_ne!(installed[0], hex::encode(HOME_ROOT.hash().0));
+
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let mut dir = s.dir;
+    for n in 0..2 {
+        let s = Server::launch(dir, 9);
+        let refused = json!({"Home":"compile", "Proposals":"compile"});
+        assert_eq!(
+            s.health(),
+            json!({"status":"ready", "refused_updates":refused})
+        );
+        let local = |a: &Value| {
+            let origin = s.origin.replace("ws://", "cf://");
+            a.as_str().unwrap().replace(&host, &origin)
+        };
+        let call = |target: String, args: Value, code| {
+            s.run(1, &["call", &target, &args.to_string()], code)
+        };
+        let root = format!("{}/~root", local(&home["address"]));
+        let resolved = s.ok(&["resolve", &root]);
+        assert_eq!(resolved["target"]["plan_hash"], installed[0]);
+        let id = format!("order-{n}");
+        let run = json!({"requestId":id, "space":did(1), "queue":"queue", "status":"pending"});
+        call(format!("{root}/announceAgent"), run, 0);
+        let runs = s.ok(&["read", &format!("{root}/agentRuns")]).to_string();
+        for id in (0..=n).map(|n| format!("order-{n}")) {
+            let text: Vec<_> = id.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert!(runs.contains(&hex::encode(text)), "{id} {runs}");
+        }
+
+        let inbox = local(&home["proposals"]);
+        let described = s.ok(&["describe", &inbox]);
+        assert_eq!(described["plan_hash"], installed[1]);
+        let offer = json!({
+            "proposalId":id, "target":"bakery", "verb":"order", "args":"{}",
+            "summary":"Order", "delegate":did(1)
+        });
+        call(format!("{inbox}/propose"), offer, 0);
+        // A decision needs a gesture, which this call does not have.
+        let decision = json!({"proposalId":id, "settlement":"receipt"});
+        let refused = call(format!("{inbox}/approve"), decision, 27);
+        assert_eq!(refused["class"], "evidence");
         drop(s._process);
         dir = s.dir;
     }

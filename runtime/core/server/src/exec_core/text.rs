@@ -1,9 +1,11 @@
 //! Maintains projected text keys in the same write transaction as the base rows.
 
 use super::*;
+use crate::plans::verified::intact;
 use commonfabric_core_exec::{
     InstalledPlan,
     eval::postings::{Document as Projected, Site},
+    space_instance::following::executable_bytes,
 };
 use commonfabric_core_store::{
     LabelClassId,
@@ -528,11 +530,12 @@ pub(super) fn root_writes(
     Ok(Prepare(vec![roots, directory], Vec::new()))
 }
 
-/// Finds a lineage's published sites, whichever executable and layout each
-/// one serves.
+/// Finds a lineage's published sites over `relations`, whichever executable
+/// and layout each one serves.
 fn published_sites(
     snapshot: &binding::Snapshot,
     lineage: LineageId,
+    relations: &BTreeSet<RelationId>,
 ) -> binding::Result<Vec<Sites>> {
     let published = snapshot.published_text_sites(&lineage.0)?;
     let hashes: BTreeSet<_> = published
@@ -553,6 +556,7 @@ fn published_sites(
             for (layout, definition) in layouts.iter_mut().zip(definitions) {
                 if let Some(&ordinal) = published.get(&definition)
                     && let Some(mut site) = Site::new(&plan, query, ordinal)
+                    && relations.contains(&site.relation)
                 {
                     if site.runs_functions() {
                         if checked.is_none() {
@@ -569,53 +573,94 @@ fn published_sites(
     Ok(sites)
 }
 
+/// The error for an intact plan that this build cannot decode or refuses.
+const INVALID_PLAN: &str = "Invalid application plan";
+
 fn stored_plan(
     snapshot: &binding::Snapshot,
     hash: PlanHash,
 ) -> binding::Result<(Vec<u8>, ExecutablePlan)> {
-    let bytes = snapshot
-        .plan_bytes(hash)?
-        .ok_or(Error::Format("Missing application plan"))?;
-    let plan = decode_executable(&bytes).map_err(|_| Error::Format("Invalid application plan"))?;
+    let bytes =
+        executable_bytes(snapshot, hash)?.ok_or(Error::Format("Missing application plan"))?;
+    if !intact(hash, &bytes) {
+        return Err(Error::Format("Application plan does not match its hash"));
+    }
+    let plan = decode_executable(&bytes).map_err(|_| Error::Format(INVALID_PLAN))?;
     Ok((bytes, plan))
 }
 
-/// Verifies a stored plan with the plans that it mounts, which are stored
-/// beside it.
+/// Verifies a stored plan with the plans that it mounts.
 fn checked_plan(snapshot: &binding::Snapshot, hash: PlanHash) -> binding::Result<InstalledPlan> {
-    let (bytes, plan) = stored_plan(snapshot, hash)?;
-    let mut imports = Vec::new();
-    for sub in plan.sub_plans.values() {
-        if let SubPlanTarget::Plan { hash } = sub.target {
-            imports.push(checked_plan(snapshot, hash)?);
-        }
+    check_with_parts(hash, |hash| stored_plan(snapshot, hash))
+}
+
+/// Verifies the plan `root` after the plans that it mounts. Each plan is loaded
+/// and verified once, however many places mount it.
+fn check_with_parts(
+    root: PlanHash,
+    mut load: impl FnMut(PlanHash) -> binding::Result<(Vec<u8>, ExecutablePlan)>,
+) -> binding::Result<InstalledPlan> {
+    let mut checked = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut work = vec![(root, None)];
+    while let Some((hash, loaded)) = work.pop() {
+        let Some((bytes, parts)) = loaded else {
+            if !seen.insert(hash) {
+                continue;
+            }
+            let (bytes, plan) = load(hash)?;
+            let parts: BTreeSet<_> = plan
+                .sub_plans
+                .values()
+                .filter_map(|sub| match sub.target {
+                    SubPlanTarget::Plan { hash } => Some(hash),
+                    SubPlanTarget::Reference { .. } => None,
+                })
+                .collect();
+            work.push((hash, Some((bytes, parts.clone()))));
+            work.extend(parts.into_iter().map(|part| (part, None)));
+            continue;
+        };
+        let imports: Vec<_> = parts.iter().filter_map(|part| checked.get(part)).collect();
+        let plan = InstalledPlan::install_with_imports(&bytes, hash, &imports)
+            .map_err(|_| Error::Format(INVALID_PLAN))?;
+        checked.insert(hash, plan);
     }
-    let imports: Vec<_> = imports.iter().collect();
-    InstalledPlan::install_with_imports(&bytes, hash, &imports)
-        .map_err(|_| Error::Format("Invalid application plan"))
+    Ok(checked.remove(&root).expect("the root is verified last"))
 }
 
 /// Maintains the published sites of every lineage whose rows a batch
 /// changes, for a batch that no single plan produced.
 #[derive(Default)]
-pub(crate) struct PublishedText(Prepare);
+pub(crate) struct PublishedText {
+    sites: Prepare,
+
+    /// The batch failed because an index of its rows needs a plan that this
+    /// build refuses (LIFE-98).
+    pub(crate) refused: bool,
+}
 
 impl DeriveHook for PublishedText {
     fn flush(&mut self, relation: RelationKey, view: &BatchView) -> binding::Result<DerivedRows> {
-        self.0.flush(relation, view)
+        self.sites.flush(relation, view)
     }
 
     fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
-        let lineages: BTreeSet<_> = view.changes().keys().map(|(r, _)| r.lineage).collect();
-        self.0.0.clear();
-        for lineage in lineages {
-            self.0.0.extend(published_sites(view.snapshot(), lineage)?);
+        let mut changed = BTreeMap::<_, BTreeSet<_>>::new();
+        for (key, _) in view.changes().keys() {
+            changed.entry(key.lineage).or_default().insert(key.relation);
         }
-        self.0.finish(view)
+        self.sites.0.clear();
+        for (lineage, relations) in changed {
+            let sites = published_sites(view.snapshot(), lineage, &relations);
+            self.refused = matches!(sites, Err(Error::Format(INVALID_PLAN)));
+            self.sites.0.extend(sites?);
+        }
+        self.sites.finish(view)
     }
 
     fn write_indexes(&mut self, writer: &Writer) -> binding::Result<()> {
-        self.0.write_indexes(writer)
+        self.sites.write_indexes(writer)
     }
 }
 

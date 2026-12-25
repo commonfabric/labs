@@ -127,10 +127,12 @@ canonical envelopes.
   contiguous u64 delivery number starting at one. The tag's high nibble
   identifies a live delivery (0), replacement first (1), deferred frame fragment
   (2), or window refusal (3). The reply echoes the applied number followed by a
-  sorted list of plan hashes. If the core canceled events, a list of their
-  identifiers follows the hashes. A gap or repeat fails the call. The host
-  advances confirmed positions, settles events, and stops retries for canceled
-  events on this acknowledgment, before the next paint.
+  sorted list of the hashes of the plans that the core holds. After a first,
+  this list has no other version of the pattern that the view shows, and the
+  host sends it when it continues that view. If the core canceled events, a list
+  of their identifiers follows the hashes. A gap or repeat fails the call. The
+  host advances confirmed positions, settles events, and stops retries for
+  canceled events on this acknowledgment, before the next paint.
 - Before delivering views from a new authenticated session to a retained core,
   the host calls `deliver` with a local reconnect control. Its CRAB header is
   followed by kind `0x47` and a zero u32 body length. It consumes no delivery
@@ -143,22 +145,27 @@ canonical envelopes.
   resync can reuse its confirmed request. The first accepted baseline names the
   new session.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
-  a u32 binding index, its event type as text, a list of named handles, and a
-  list of named payload fields. Each entry is text then a value. Payload values
-  use tags 0, 1, 2, 3, 4, 5, and 8 below. Handles use tags 10, 21, and 22. The
-  core resolves each reference against the mounted row or one of its reference
-  fields. Missing or ill-typed arguments refuse only that gesture. The reply is
-  a render batch followed by an optional u32 subscription number and a blob
-  containing the complete CRAB `event` message. The instance identifier names
-  the durable event target. Tagged field 1 carries the 32-byte hash of the plan
-  that supplied the binding. The field may occur only once. Outcome tag 4
-  (`plan-changed`) has no payload and cancels prediction for the stale event.
-  The event's `arguments` blob is a list of u32 field numbers and values. A
-  reference target prefixes that list with u32 0xffffffff and one target — tag 0
-  with u32 handler and captured value list, tag 1 with a 32-byte verb handle, or
-  tag 2 with row target and u32 field. The session input blob is empty or a list
-  of row target, u32 field, and value triples. An expected refusal succeeds with
-  a Refused or a Threw command and no outbound event.
+  a u32 binding index, its event type as text, a list of named handles, a list
+  of named payload fields, and a u32 with the number of Baseline commands that
+  the page applied after the person made the gesture. The number counts all
+  views. The core finds out which of them concern the view of the gesture. It
+  keeps what the page showed of each view before the last new baseline, so it
+  refuses a gesture that two new baselines of its own view overtook. Each entry
+  of a list is text then a value. Payload values use tags 0, 1, 2, 3, 4, 5, and
+  8 below. Handles use tags 10, 21, and 22. The core resolves each reference
+  against the mounted row or one of its reference fields. Missing or ill-typed
+  arguments refuse only that gesture. The reply is a render batch followed by an
+  optional u32 subscription number and a blob containing the complete CRAB
+  `event` message. The instance identifier names the durable event target.
+  Tagged field 1 carries the 32-byte hash of the plan that supplied the binding.
+  The field may occur only once. Outcome tag 4 (`plan-changed`) has no payload
+  and cancels prediction for the stale event. The event's `arguments` blob is a
+  list of u32 field numbers and values. A reference target prefixes that list
+  with u32 0xffffffff and one target — tag 0 with u32 handler and captured value
+  list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
+  field. The session input blob is empty or a list of row target, u32 field, and
+  value triples. An expected refusal succeeds with a Refused, a Threw, or an
+  Outdated command and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
   When a future stored deadline exists, the earliest one follows the batch as
   u64 seconds. The host schedules another paint at that deadline, even if the
@@ -388,18 +395,26 @@ through 4 are column (u32), compute (u32), handle (text), constant (u32), and
 payload (text). Prediction tags are 0 confirmed only, 1 with a list of u32 hole
 numbers, and 2 session local.
 
-| Command    | Tag | Payload                                                              |
-| ---------- | --- | -------------------------------------------------------------------- |
-| Mount      | 0   | u32 instance, plan hash, u32 template, parent                        |
-| Unmount    | 1   | Instance reference                                                   |
-| SetHole    | 2   | Instance reference, u32 hole, value                                  |
-| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                     |
-| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item |
-| ListMove   | 5   | List reference, row identity, optional row identity before           |
-| ListRemove | 6   | List reference, row identity                                         |
-| Rekey      | 7   | List reference, old row identity, new row identity                   |
-| Refused    | 8   | Optional event identifier                                            |
-| Threw      | 11  | Text with the message of a handler that refused in the browser       |
+| Command    | Tag | Payload                                                                |
+| ---------- | --- | ---------------------------------------------------------------------- |
+| Mount      | 0   | u32 instance, plan hash, u32 template, parent                          |
+| Unmount    | 1   | Instance reference                                                     |
+| SetHole    | 2   | Instance reference, u32 hole, value                                    |
+| SetRegion  | 3   | Instance reference, u32 region, optional u32 arm                       |
+| ListInsert | 4   | List reference, row identity, optional row identity before, u32 item   |
+| ListMove   | 5   | List reference, row identity, optional row identity before             |
+| ListRemove | 6   | List reference, row identity                                           |
+| Rekey      | 7   | List reference, old row identity, new row identity                     |
+| Refused    | 8   | Optional event identifier                                              |
+| Threw      | 11  | Text with the message of a handler that refused in the browser         |
+| Outdated   | 12  | Nothing. See below                                                     |
+| Baseline   | 13  | Nothing. The batch paints a new baseline of a view already on the page |
+
+An Outdated command answers a gesture that lacks evidence for what it would act
+on. Its element is gone, or stands for another row, template or view, or two new
+baselines of its view overtook the gesture. A reviewed gesture also gets it if
+one new baseline of its view overtook it, because the evidence names an earlier
+delivery (CLIENT-65).
 
 A parent is tag 0 for a root or tag 1 followed by a list reference. A Refused
 command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
@@ -423,12 +438,15 @@ command carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte,
 | 29        | Event argument with a 32-byte target space and a 32-byte instance ID       |
 
 A row target is a confirmed reference (10) or a provisional reference (20). An
-allocation cause carries an event identifier blob, a 32-byte site and a u64
-ordinal at that site. A provisional owning row uses that cause as the contents
-of its identity blob. A confirmed owning row uses 32 bytes. A committed
-outcome's allocation blob is empty or a list of 32-byte site, u64 ordinal and
-32-byte confirmed identity triples. The enclosing outcome names the event.
-Reconciliation matches site and ordinal independently of list order.
+allocation cause carries an event identifier blob, a 32-byte site and a u64. The
+u64 holds the place of the row (CLIENT-46) in bits 24 to 62 with bit 63 set, and
+the ordinal at that site below them. It is the ordinal alone for a row without a
+place. A provisional owning row uses that cause as the contents of its identity
+blob. A confirmed owning row uses 32 bytes. A committed outcome's allocation
+blob is empty or a list of 32-byte site, u64 ordinal and 32-byte confirmed
+identity triples. The enclosing outcome names the event. Reconciliation matches
+site and ordinal independently of list order. The server finds a named row by
+event, site and place, and does not compare the ordinal beside the place.
 
 The [TypeScript codec](browser-codec.ts) implements `HostCoreCodec` for these
 bytes.

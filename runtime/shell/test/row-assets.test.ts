@@ -40,6 +40,9 @@ import { publishFiles } from "./row-shell-directory.ts";
 const entry = fromFileUrl(new URL("patterns/system/home/main.tsx", root));
 const chatRoom = "patterns/system/fabrichat/main.tsx";
 const chatManager = "patterns/system/fabrichat/manager.tsx";
+const plainFields = fromFileUrl(
+  new URL("./plain-text-fields.fixture.tsx", import.meta.url),
+);
 const systemPatterns = fromFileUrl(new URL("patterns/system", root));
 
 type MountedRowPage = typeof globalThis & {
@@ -1943,6 +1946,8 @@ describe("row-assets", () => {
       const recovered = Promise.withResolvers<void>();
       let connections = 0;
       const sessions: number[] = [];
+      /** Types of the messages on the last connection, sent (>) or received (<). */
+      const messages: string[] = [];
       let restart: (() => void) | undefined;
       await page.routeWebSocket("**/*", (socket) => {
         if (++connections === 2) {
@@ -1966,7 +1971,17 @@ describe("row-assets", () => {
               })));
             }
           };
-        } else recovered.resolve();
+        } else {
+          socket.onMessage((bytes) => {
+            if (typeof bytes !== "string") messages.push(">" + bytes[5]);
+            peer.send(bytes);
+          });
+          peer.onMessage((bytes) => {
+            if (typeof bytes !== "string") messages.push("<" + bytes[5]);
+            socket.send(bytes);
+          });
+          recovered.resolve();
+        }
       });
       await page.reload();
       await increment.waitFor();
@@ -1982,7 +1997,12 @@ describe("row-assets", () => {
       restart();
       await withStuckNet(recovered.promise, "Directory reconnect");
       await increment.click();
-      await page.getByText("Counter is the 1st number").waitFor();
+      await page.getByText("Counter is the 1st number").waitFor().catch(
+        (error) => {
+          console.error("Messages:", messages.join(" "));
+          throw error;
+        },
+      );
       await settled(page);
       expect([discoveries, connections]).toEqual([5, 3]);
     }, true));
@@ -2793,3 +2813,222 @@ it("shares Home's engine with two inline counters and retires only the removed v
     expect(sockets).toBe(1);
     expect(clients).toEqual(["engine"]);
   }));
+
+/** Lets a test decide when the messages of the server reach a page. */
+async function holdAnswers(page: Page) {
+  let held: (() => void)[] | undefined;
+  await page.routeWebSocket("**/*", (socket) => {
+    const peer = socket.connectToServer();
+    socket.onMessage((bytes) => peer.send(bytes));
+    peer.onMessage((bytes) => {
+      const deliver = () => socket.send(bytes);
+      if (held) held.push(deliver);
+      else deliver();
+    });
+  });
+  return {
+    hold: () => held = [],
+    release() {
+      const late = held ?? [];
+      held = undefined;
+      for (const deliver of late) deliver();
+    },
+  };
+}
+
+it("keeps the text that a plain field has not reported yet", () =>
+  withPatterns(async ({ page, install, open, writer, secondDevice }) => {
+    const address = await install(plainFields, "root");
+    await writer(address);
+    const answers = await holdAnswers(page);
+    await open(address);
+    const item = page.getByLabel("Item");
+    const add = page.getByRole("button", { name: "Add" });
+    const items = page.locator("main li");
+    await item.fill("Bread");
+    answers.hold();
+    await add.click();
+    // The person types on while the answer is on its way.
+    await item.click();
+    await item.selectText();
+    await page.keyboard.type("Butter");
+    answers.release();
+    await items.getByText("Bread").waitFor();
+    await settled(page);
+    expect(await item.inputValue()).toBe("Butter");
+    await add.click();
+    await items.getByText("Butter").waitFor();
+    await settled(page);
+    expect(await items.allTextContents()).toEqual(["Bread", "Butter"]);
+    // Nobody typed since the last press.
+    expect(await item.inputValue()).toBe("");
+
+    // Another page changes the field while the person types.
+    const field = page.getByLabel("Title");
+    await field.click();
+    await page.keyboard.type("Mine");
+    const other = await secondDevice(address);
+    await other.getByLabel("Title").fill("Theirs");
+    await other.keyboard.press("Tab");
+    await page.locator('h1:text-is("Theirs")').waitFor();
+    expect(await field.inputValue()).toBe("Mine");
+    await page.keyboard.press("Tab");
+    await other.locator('h1:text-is("Mine")').waitFor();
+    await page.locator('h1:text-is("Mine")').waitFor();
+    await settled(page);
+    expect(await field.inputValue()).toBe("Mine");
+
+    // The browser sends no event for the text that a composition leaves.
+    const search = page.getByLabel("Search");
+    await search.click();
+    const keys = await page.context().newCDPSession(page);
+    await keys.send("Input.imeSetComposition", {
+      text: "に",
+      selectionStart: 1,
+      selectionEnd: 1,
+    });
+    await keys.send("Input.insertText", { text: "日本" });
+    await page.locator('main p:text-is("日本")').waitFor();
+    expect(await search.inputValue()).toBe("日本");
+  }));
+
+it("does not report the text of another person when the field is left", () =>
+  withPatterns(async ({ page, install, open, writer, secondDevice }) => {
+    const address = await install(plainFields, "root");
+    await writer(address);
+    const answers = await holdAnswers(page);
+    await open(address);
+    const place = page.locator('cf-input[aria-label="Place"] input');
+    await place.click();
+    await page.keyboard.type("Mine");
+    const other = await secondDevice(address);
+    await other.locator('h2:text-is("Mine")').waitFor();
+    const theirs = other.locator('cf-input[aria-label="Place"] input');
+    await theirs.fill("Theirs");
+    await page.locator('h2:text-is("Theirs")').waitFor();
+    expect(await place.inputValue()).toBe("Theirs");
+
+    // The page has yet to receive the next text when the person leaves.
+    answers.hold();
+    await theirs.fill("Newest");
+    await other.locator('h2:text-is("Newest")').waitFor();
+    await settled(other);
+    await page.keyboard.press("Tab");
+    await settled(other);
+    answers.release();
+    await page.locator('h2:text-is("Newest")').waitFor();
+    await settled(page);
+    await settled(other);
+    for (const each of [page, other]) {
+      expect(await each.locator('h2:text-is("Newest")').count()).toBe(1);
+    }
+  }));
+
+const LETTER = "runtime/shell/test/message-press.fixture.tsx";
+
+/**
+ * Opens the page of `LETTER`. `hold` performs an action while the server
+ * sees nothing that the page sends from its first gesture on.
+ */
+async function openLetter({ page, install, writer, open }: Deployment) {
+  const hold = await holdGestures(page);
+  const address = await install(LETTER, "root");
+  await writer(address);
+  await open(address);
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await send.waitFor();
+  await settled(page);
+  return {
+    address,
+    hold,
+    send,
+    place: page.getByLabel("Place"),
+    message: page.locator('cf-textarea[aria-label="Message"] textarea'),
+    sent: page.locator('[data-ui-pattern="Letter"] p'),
+    alert: page.getByRole("alert"),
+  };
+}
+
+it("sends the text that a reviewed press showed and keeps a later letter", () =>
+  withPatterns(
+    async (deployment) => {
+      const { page } = deployment;
+      const f = await openLetter(deployment);
+      await f.hold(
+        async () => {
+          await f.place.fill("Garden");
+          await f.message.fill("See you at ten");
+          await f.send.click();
+        },
+        async () => {
+          // The page shows what the press does only once it has sent it.
+          expect(await f.sent.innerText()).toBe("");
+          expect(await f.message.inputValue()).toBe("See you at ten");
+          expect(await f.alert.count()).toBe(0);
+        },
+      );
+      expect(await f.alert.count()).toBe(0);
+      expect(await f.sent.innerText()).toBe("See you at ten / Garden");
+      expect(await f.message.inputValue()).toBe("");
+
+      await f.hold(
+        async () => {
+          await f.place.fill("Harbor");
+          await f.message.fill("See you at nine");
+          await f.send.click();
+          await f.place.press("End");
+          await page.keyboard.type("s");
+          await f.message.press("End");
+          await page.keyboard.type("!");
+        },
+        async () => expect(await f.alert.count()).toBe(0),
+      );
+      expect(await f.alert.count()).toBe(0);
+      expect(await f.sent.innerText()).toBe("See you at nine / Harbor");
+      expect(await f.place.inputValue()).toBe("Harbors");
+      expect(await f.message.inputValue()).toBe("See you at nine!");
+    },
+    false,
+    [LETTER],
+  ));
+
+it("refuses a reviewed press whose disclosed value changes, until the next press", () =>
+  withPatterns(
+    async (deployment) => {
+      const { page, secondDevice } = deployment;
+      const f = await openLetter(deployment);
+      await f.place.fill("Garden");
+      await settled(page);
+      const other = await secondDevice(f.address);
+      const place = other.getByLabel("Place");
+      await place.waitFor();
+      await settled(other);
+      await f.hold(
+        async () => {
+          await f.message.fill("See you at ten");
+          await f.send.click();
+        },
+        async () => {
+          await place.fill("Harbor");
+          await settled(other);
+          const field = await f.place.elementHandle();
+          await page.waitForFunction(
+            (field) => Reflect.get(field!, "value") === "Harbor",
+            field,
+          );
+          await f.message.press("End");
+          await page.keyboard.type("!");
+        },
+      );
+      await f.alert.waitFor();
+      expect(await f.sent.innerText()).toBe("");
+      expect(await f.message.inputValue()).toBe("See you at ten!");
+
+      await f.send.click();
+      await settled(page);
+      expect(await f.sent.innerText()).toBe("See you at ten! / Harbor");
+      expect(await f.alert.count()).toBe(0);
+    },
+    false,
+    [LETTER],
+  ));

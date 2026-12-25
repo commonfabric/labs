@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::PrincipalClaim;
-use commonfabric_core_oplib::vector;
+use commonfabric_core_oplib::{profile::BootstrapLibraryOp, vector};
 
 use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::plan_exec::{Change, CollectionEdit, Destination, Read, Reference, library, numeric};
@@ -182,10 +182,24 @@ impl Machine<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
+                if let Some(from) = BootstrapLibraryOp::elements_from(op.0)
+                    && self.environment.library.contains_key(op)
+                {
+                    return self.choose_elements(frame, *op, from, arguments);
+                }
                 let arguments = self.frozen_args(frame, arguments)?;
                 self.branch_on()?;
+                let in_place = self
+                    .environment
+                    .library
+                    .get(op)
+                    .is_some_and(|op| op.reads_in_place());
                 for argument in &arguments {
-                    self.inspect(argument, true)?;
+                    self.inspect(argument, !in_place)?;
+                    if in_place {
+                        self.branch_on()?;
+                        self.charge(1)?;
+                    }
                 }
                 let label = self.operation_label()?;
                 let value = if op.is_json() {

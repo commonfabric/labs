@@ -503,14 +503,7 @@ fn t_view_28_link_release_retains_blob_and_checks_only_changed_destinations() {
     let mut release = |output: views::Output| {
         let mut image = views::Image::from([((VIEW, 0), output)]);
         let mut targets = BTreeSet::new();
-        window.release(
-            &plan,
-            actor,
-            Default::default(),
-            Some(&resolver),
-            &mut image,
-            &mut targets,
-        );
+        window.release(&plan, actor, Some(&resolver), &mut image, &mut targets);
         assert!(targets.contains(&Target::Handle([7; 32])));
         image.remove(&(VIEW, 0)).unwrap()
     };
@@ -1421,16 +1414,24 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert!(messages.next().is_none());
         (render, 5 + offset)
     };
-    let hole_update = |render: &[u8]| {
+    // The page counts the paints that start a view anew.
+    let baseline = |read: &mut commonfabric_core_protocol::wire::Reader| {
+        assert_eq!(read.byte().unwrap(), 13); // Baseline
+    };
+    let hole_update = |render: &[u8], anew: bool| {
         let mut read = commonfabric_core_protocol::wire::Reader::new(render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 0);
-        assert_eq!(read.u32().unwrap(), 1);
+        assert_eq!(read.u32().unwrap(), 1 + u32::from(anew));
         assert_eq!(read.byte().unwrap(), 2); // SetHole
         assert_eq!(read.byte().unwrap(), 0); // Explicit instance
         let instance = read.u32().unwrap();
         assert_eq!(read.u32().unwrap(), 0);
-        (instance, read.scalar().unwrap())
+        let value = read.scalar().unwrap();
+        if anew {
+            baseline(&mut read);
+        }
+        (instance, value)
     };
     use commonfabric_core_ir::function::Value as Scalar;
     let cleared = if dropped {
@@ -1439,7 +1440,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         let mut read = commonfabric_core_protocol::wire::Reader::new(&render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
         assert_eq!(read.u32().unwrap(), 0);
-        assert_eq!(read.u32().unwrap(), 2);
+        assert_eq!(read.u32().unwrap(), 3);
         let mut keys = Vec::new();
         for _ in 0..2 {
             assert_eq!(read.byte().unwrap(), 6); // ListRemove
@@ -1448,13 +1449,14 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
             assert_eq!(read.u32().unwrap(), 0);
             keys.push(read.fixed::<32>().unwrap());
         }
+        baseline(&mut read);
         keys.sort();
         let mut expected = [row.id, removed.id];
         expected.sort();
         assert_eq!(keys, expected);
         1
     } else {
-        let (cleared, value) = hole_update(&render);
+        let (cleared, value) = hole_update(&render, resync);
         assert_eq!(value, Scalar::Unit);
         cleared
     };
@@ -1473,7 +1475,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         assert_eq!(frame.deltas.len(), 1);
         assert_eq!(frame.deltas[0].sub_id, 1);
         let render = advance(&mut browser, next_seq, frame)?;
-        assert_eq!(hole_update(&render), (cleared, Scalar::Int(42)));
+        assert_eq!(hole_update(&render, false), (cleared, Scalar::Int(42)));
         return Ok(());
     }
 
@@ -1503,7 +1505,7 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         next_seq,
         delivery.frames.remove(&actor.id).unwrap(),
     )?;
-    let (updated, value) = hole_update(&render);
+    let (updated, value) = hole_update(&render, false);
     assert_ne!(updated, cleared);
     assert_eq!(value, Scalar::Int(43));
     Ok(())
@@ -2392,6 +2394,7 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
         actor,
         1,
         positions,
+        &[executable_hash(&plan).unwrap().0],
     )?;
     resumed.seq = 3;
     assert!(resumed.deltas[0].positions.space > positions.space);

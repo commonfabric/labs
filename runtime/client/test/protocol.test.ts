@@ -15,7 +15,12 @@ import {
 
 import { FrameWriter } from "../src/protocol/binary.ts";
 import { limits } from "../src/protocol/limits.ts";
-import { readResponse, writeResponse } from "../src/protocol/outcome.ts";
+import {
+  readObservation,
+  readResponse,
+  writeObservation,
+  writeResponse,
+} from "../src/protocol/outcome.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -204,6 +209,19 @@ describe("protocol", () => {
       writeResponse(encoded, reply);
       expect(encoded.finish()).toEqual(bytes);
     }
+  });
+
+  it("reads a label with every kind of integrity claim", async () => {
+    const path = new URL(
+      "../../core/protocol/tests/label.hex",
+      import.meta.url,
+    );
+    const label = (await Deno.readTextFile(path)).trim();
+    const entry = { id: 1, label };
+    expect(readObservation(writeObservation(entry))).toEqual(entry);
+    expect(() => writeObservation({ id: 1, label: label.slice(0, -2) }))
+      .toThrow();
+    expect(() => writeObservation({ id: 1, label: `${label}00` })).toThrow();
   });
 
   it("matches the Rust server vectors byte for byte", async () => {
@@ -670,9 +688,10 @@ describe("browserCoreCodec.encodeGesture", () => {
     }
   });
 
-  it("sorts record Map entries in ascending field order", () => {
+  it("sorts record Map entries and appends the number of new baselines", () => {
     const encoded = abi.browserCoreCodec.encodeGesture(
       gesture({ rec: new Map([[3, "b"], [1, "a"]]) }),
+      2,
     );
     const reader = new FrameReader(encoded);
     expect(reader.u8()).toBe(0);
@@ -686,6 +705,7 @@ describe("browserCoreCodec.encodeGesture", () => {
     expect(reader.u32()).toBe(2);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a"]);
     expect([reader.u32(), reader.u8(), reader.text()]).toEqual([3, 4, "b"]);
+    expect(reader.u32()).toBe(2);
     reader.end();
   });
 });

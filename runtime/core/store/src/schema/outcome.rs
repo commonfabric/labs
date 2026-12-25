@@ -1,6 +1,6 @@
 //! Portable receipts shared by the event log, the sequencer and CRAB.
 
-use super::Value;
+use super::{Value, projection::Place};
 #[cfg(any(feature = "server", feature = "client"))]
 use serde::{Deserialize, Serialize};
 
@@ -14,11 +14,54 @@ pub struct Positions {
 
 /// An allocation made by one invocation (CALL-12).
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "server", derive(Deserialize))]
+#[cfg_attr(feature = "server", serde(from = "StoredMinted"))]
 pub struct Minted {
     pub site: [u8; 32],
     pub ordinal: u64,
+    /// Only the event log holds the place. No outcome that is sent states it.
+    pub place: Option<Place>,
     pub id: [u8; 32],
+}
+
+/// The log keeps an ordinal and its place in one number. A report that people
+/// read states the ordinal alone.
+#[cfg(feature = "server")]
+#[derive(Serialize, Deserialize)]
+struct StoredMinted {
+    site: [u8; 32],
+    ordinal: u64,
+    id: [u8; 32],
+}
+
+#[cfg(feature = "server")]
+impl From<StoredMinted> for Minted {
+    fn from(stored: StoredMinted) -> Self {
+        let (place, ordinal) = Place::split(stored.ordinal);
+        Self {
+            site: stored.site,
+            ordinal,
+            place,
+            id: stored.id,
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl Serialize for Minted {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let ordinal = if serializer.is_human_readable() {
+            self.ordinal
+        } else {
+            Place::join(self.place, self.ordinal)
+        };
+        StoredMinted {
+            site: self.site,
+            ordinal,
+            id: self.id,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// A result has its own visibility, independent of the disposition.

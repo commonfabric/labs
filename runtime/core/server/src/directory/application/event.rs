@@ -8,7 +8,7 @@ use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
     auth::did,
-    connectors::{OutboxDispatcher, Registry},
+    connectors::{AGENTS, OutboxDispatcher, Registry, Service, note_refusal},
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
@@ -26,10 +26,15 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::{Evaluator, EventOrigin},
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
+    roles::SpaceRoles,
     runtime::{Change, Destination, Run, WritePolicy, apply_rows, setter_field},
     space_instance::{AdminError, PrincipalId, Role, SpaceInstance},
 };
-use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_ir::{
+    identity::{Id, SiteId},
+    plan::*,
+};
+use commonfabric_core_store::outbox::Outbox;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
@@ -43,13 +48,13 @@ use commonfabric_core_store::{
     },
     signers::SignedBy,
 };
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use super::compose::{Effects, Trail};
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
-pub(in crate::directory) use issues::Notice;
+pub(in crate::directory) use issues::{Notice, RuleRetry};
 pub(super) use issues::{RuleKey, Settled};
 
 #[derive(Clone, Copy)]
@@ -337,20 +342,24 @@ impl Live {
             admitted_at_ms: time as i64,
             random_seed: [0; 32],
         };
-        let (overlay, requests, effects) =
-            binding::Reader::with_snapshot(&self.reader, time / 1000, || {
-                self.execution().prepare(
-                    Input::Verb(peer, &message, role, Origin::Live(settings)),
-                    &installed,
-                    instance,
-                    handler,
-                    &queued,
-                    &self.application.effects,
-                    preview,
-                    Some(prefix),
-                )
-            })
-            .map_err(|_| ReasonClass::Unavailable)??;
+        let prepared = binding::Reader::with_snapshot(&self.reader, time / 1000, || {
+            self.execution().prepare(
+                Input::Verb(peer, &message, role, Origin::Live(settings)),
+                &installed,
+                instance,
+                handler,
+                &queued,
+                &self.application.effects,
+                preview,
+                Some(prefix),
+            )
+        })
+        .map_err(|_| ReasonClass::Unavailable)?;
+        // A source in use can withhold a value, or make the handler fail.
+        if !self.application.busy_sources.borrow().is_empty() {
+            return Err(ReasonClass::Unavailable);
+        }
+        let (overlay, requests, effects) = prepared?;
         let field = setter_field(plan, handler).ok_or(ReasonClass::Invalid)?;
         let [(key, row)] = overlay.upserts.as_slice() else {
             return Err(ReasonClass::Invalid);
@@ -650,7 +659,6 @@ impl Live {
             let mut overlays = overlays.into_iter();
             let check = OutboxCheck {
                 sinks: self.application.effects.specs(),
-                subject: did,
             };
             let engine = self
                 .engine
@@ -719,6 +727,10 @@ impl Live {
         branch: Option<u64>,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         let Some(target) = self.authorize(peer, message, branch) else {
+            let withheld = message.instance.as_slice().try_into().ok();
+            if withheld.is_some_and(|id| self.withheld(peer, id, branch).is_some()) {
+                return self.settled(peer, message, rejected(ReasonClass::Unavailable));
+            }
             return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
         };
         self.invoke_application(peer, message, settings, registry, branch, target, false)
@@ -890,8 +902,8 @@ impl Live {
                 .iter()
                 .any(|&id| {
                     registry
-                        .binding(installed.hash, id, &installed.plan.effects[&id].sink)
-                        .is_some_and(|(sink, _)| registry.is_harness(&sink.sink_id))
+                        .service(&installed.plan.effects[&id].sink)
+                        .is_some_and(|service| registry.is_harness(&service.spec.sink_id))
                 });
         let mut argument_class = self.application.public;
         let mut capture_class = None;
@@ -958,14 +970,6 @@ impl Live {
         let mut burst_entry = None;
         let mut resolved_pair = None;
         let signature = peer.verified.signature_len(message);
-        // Before admission a failed read leaves both retry keys available.
-        // Only an admitted invocation can record an unavailable refusal.
-        let before_admission = |reason| match reason {
-            ReasonClass::Unavailable => Outcome::Busy {
-                retry_after_ms: peer.limits.retry_after_ms,
-            },
-            _ => rejected(reason),
-        };
         if let Some(edit) = edit {
             if branch.is_some()
                 || edit.plan != Some(installed.hash.0)
@@ -979,13 +983,17 @@ impl Live {
                 match self.prepare_setter(peer, &edit, settings, false, &prefix) {
                     Ok(prepared) => prepared,
                     Err(reason @ ReasonClass::Unavailable) => {
-                        return Ok((self, Some(before_admission(reason)), None));
+                        let outcome = self.before_admission(peer, reason);
+                        return Ok((self, Some(outcome), None));
                     }
                     Err(_) => return Ok((self, Some(rejected(ReasonClass::Invalid)), None)),
                 };
             let resolved = match self.resolve_arguments(peer, message, &installed, handler) {
                 Ok(m) => m,
-                Err(class) => return Ok((self, Some(before_admission(class)), None)),
+                Err(class) => {
+                    let outcome = self.before_admission(peer, class);
+                    return Ok((self, Some(outcome), None));
+                }
             };
             let mut arguments = vec![LoggedArgument {
                 value: resolved.arguments.clone(),
@@ -1078,32 +1086,40 @@ impl Live {
                     }
                     Ok(())
                 };
-                let compatible = message.plan.is_none_or(|hash| {
-                    hash == installed.hash.0
-                        || self
-                            .core
-                            .executable_bytes(PlanHash(hash))
-                            .ok()
-                            .flatten()
-                            .and_then(|bytes| {
-                                self.application.plans.declared(
-                                    self.core.store(),
-                                    PlanHash(hash),
-                                    &bytes,
-                                )
-                            })
-                            .is_some_and(|old| {
-                                crate::describe::same_call(
-                                    &old,
-                                    &installed.plan,
-                                    VerbId(message.handler),
-                                )
-                            })
-                });
+                // The numbers of the arguments belong to the plan that the
+                // event names (CALL-8).
+                let current = match message.plan {
+                    Some(hash) if hash != installed.hash.0 => self
+                        .core
+                        .executable_bytes(PlanHash(hash))
+                        .ok()
+                        .flatten()
+                        .and_then(|bytes| {
+                            self.application.plans.declared(
+                                self.core.store(),
+                                PlanHash(hash),
+                                &bytes,
+                            )
+                        })
+                        .and_then(|old| {
+                            crate::describe::moved_arguments(
+                                &old,
+                                &installed.plan,
+                                VerbId(message.handler),
+                                &message.arguments,
+                            )
+                        })
+                        .map(|arguments| {
+                            let mut moved = message.clone();
+                            moved.arguments = arguments;
+                            Cow::Owned(moved)
+                        }),
+                    _ => Some(Cow::Borrowed(message)),
+                };
                 let resolved = if let Some(resolved) = resolved_pair {
                     Ok(resolved)
-                } else if compatible {
-                    self.resolve_arguments(peer, message, &installed, handler)
+                } else if let Some(current) = current {
+                    self.resolve_arguments(peer, &current, &installed, handler)
                 } else {
                     Ok(message.clone())
                 };
@@ -1111,13 +1127,7 @@ impl Live {
                     Ok(message) => message,
                     Err(class) => {
                         release(&mut self.application)?;
-                        // A client that is told an image is unavailable has
-                        // already waited for it here.
-                        let outcome = if self.application.awaits_image() {
-                            rejected(*class)
-                        } else {
-                            before_admission(*class)
-                        };
+                        let outcome = self.before_admission(peer, *class);
                         return Ok((self, Some(outcome), None));
                     }
                 };
@@ -1144,7 +1154,8 @@ impl Live {
                         Ok(request) => execution.request = Some(request),
                         Err(class) => {
                             release(&mut self.application)?;
-                            return Ok((self, Some(before_admission(class)), None));
+                            let outcome = self.before_admission(peer, class);
+                            return Ok((self, Some(outcome), None));
                         }
                     }
                 }
@@ -1252,18 +1263,6 @@ impl Live {
                     )),
                     ok => ok,
                 };
-                if let Ok((overlay, _, effects)) = &mut prepared
-                    && let Some(call) = effects.call.take()
-                {
-                    release(&mut self.application)?;
-                    let made = (overlay.commit_decision.clone(), std::mem::take(effects));
-                    let admitted = (queued, admitted_at_ms);
-                    let edits =
-                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
-                    let (live, outcome) =
-                        self.make_call(peer, message, admitted, signed, call, made, edits)?;
-                    return Ok((live, outcome, None));
-                }
                 if prepared.is_ok()
                     && let Some((_, anchor)) = peer.verified.interaction
                     && let Some(bytes) = message.evidence.as_deref()
@@ -1297,6 +1296,32 @@ impl Live {
                         return Ok((self, Some(outcome), None));
                     }
                 }
+                if let Ok((overlay, _, effects)) = &mut prepared
+                    && let Some(call) = effects.call.take()
+                {
+                    release(&mut self.application)?;
+                    let review = overlay
+                        .plane_records
+                        .iter()
+                        .find_map(|record| match record {
+                            PlaneRecord::ConsumedClaim { claim } => Some(*claim),
+                            _ => None,
+                        });
+                    let made = (overlay.commit_decision.clone(), std::mem::take(effects));
+                    let admitted = (queued, admitted_at_ms);
+                    let edits =
+                        ui.map(|ui| calls::Edits::new(ui, controls, installed.hash, message));
+                    let (live, outcome) = self.make_call(
+                        peer,
+                        message,
+                        admitted,
+                        signed,
+                        (call, review),
+                        made,
+                        edits,
+                    )?;
+                    return Ok((live, outcome, None));
+                }
                 // Each admission consumes one ingress. Both writers replenish
                 // the same reservation only after the durable decision.
                 let session_columns = prepared
@@ -1317,13 +1342,7 @@ impl Live {
                     .is_ok_and(|(_, _, effects)| effects.child.is_some());
                 let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => {
-                        // A space on this server can be read again once its
-                        // turn ends. The sender cannot wait for one elsewhere.
-                        let outcome = if self.missed_local_sources() {
-                            before_admission(class)
-                        } else {
-                            rejected(class)
-                        };
+                        let outcome = self.before_admission(peer, class);
                         (self.core.into_store()?, outcome, false)
                     }
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => (
@@ -1364,11 +1383,20 @@ impl Live {
                         );
                         // A branch holds no row of a relation that declares
                         // authorship or writers. The check precedes any write.
-                        if let Err(AdminError::History(HistoryError::PolicyUnavailable(_))) =
-                            committed
-                        {
+                        // The server may not know the declarations of a row
+                        // (LIFE-100).
+                        let refused = match &committed {
+                            Err(AdminError::History(HistoryError::PolicyUnavailable(_))) => {
+                                Some(ReasonClass::Policy)
+                            }
+                            Err(AdminError::History(
+                                HistoryError::Undecoded(_) | HistoryError::AmbiguousPlan(_),
+                            )) => Some(ReasonClass::Unavailable),
+                            _ => None,
+                        };
+                        if let Some(class) = refused {
                             release(&mut self.application)?;
-                            return Ok((self, Some(rejected(ReasonClass::Policy)), None));
+                            return Ok((self, Some(rejected(class)), None));
                         }
                         committed.map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
@@ -1387,32 +1415,21 @@ impl Live {
                                 self.stage_notice(&queued, target, id, decision, effects)?;
                         }
                         let person = (actor, Some(peer));
-                        if self.starts_issues(peer) {
-                            staged_issues = self.stage_issues(
-                                &queued,
-                                person,
-                                instance,
-                                &installed,
-                                &mut overlay.0,
-                            )?;
-                            if let Some((target, plan)) = &overlay.2.destination
-                                && *target != instance
-                            {
-                                staged_issues |= self.stage_issues(
-                                    &queued,
-                                    person,
-                                    *target,
-                                    plan,
-                                    &mut overlay.0,
-                                )?;
-                            }
-                            staged_issues |= self.stage_created_issues(
-                                &queued,
-                                person,
-                                &overlay.2,
-                                &mut overlay.0,
-                            )?;
+                        staged_issues = self.stage_issues(
+                            &queued,
+                            person,
+                            instance,
+                            &installed,
+                            &mut overlay.0,
+                        )?;
+                        if let Some((target, plan)) = &overlay.2.destination
+                            && *target != instance
+                        {
+                            staged_issues |=
+                                self.stage_issues(&queued, person, *target, plan, &mut overlay.0)?;
                         }
+                        staged_issues |=
+                            self.stage_created_issues(&queued, person, &overlay.2, &mut overlay.0)?;
                         let (mut store, resume) = self.core.pause_rows()?;
                         if overlay.2.child.is_none()
                             && overlay.2.removed_owners.is_empty()
@@ -1766,6 +1783,37 @@ impl Live {
         message.arguments = encode_resolved(fields).map_err(|_| ReasonClass::Invalid)?;
         message.handler = m.handler;
         Ok(message)
+    }
+
+    /// Returns the outcome of an event that stopped before its admission.
+    /// Both retry keys are still available then, so the client can send the
+    /// event again, and `busy` asks it to. Only an admitted invocation can
+    /// record an unavailable refusal.
+    ///
+    /// Sending it again soon helps while a source is in use. It does not help
+    /// where this host cannot serve the source, or where no source is in use,
+    /// as for an argument that names an instance whose plan does not decode
+    /// (LIFE-98). The host has already waited for an image that is missing
+    /// (XSPACE-66).
+    pub(in crate::directory) fn before_admission(
+        &self,
+        peer: &Peer,
+        class: ReasonClass,
+    ) -> Outcome {
+        let worker = &self.application;
+        let return_soon = || {
+            worker.directory.upgrade().is_none_or(|directory| {
+                let sources = worker.busy_sources.borrow();
+                !sources.is_empty() && sources.iter().all(|&space| directory.returns(space))
+            })
+        };
+        if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+            Outcome::Busy {
+                retry_after_ms: peer.limits.retry_after_ms,
+            }
+        } else {
+            rejected(class)
+        }
     }
 
     /// Lets the session name each remote instance in the arguments that an
@@ -2136,7 +2184,10 @@ impl ExecSpaceCore {
         use crate::directory::engine::Invocation;
         let instance = message.instance.as_slice().try_into()?;
         let Some(installed) = live.instance_plan(peer, instance, None) else {
-            return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+            if live.withheld(peer, instance, None).is_none() {
+                return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+            }
+            return live.settled(peer, message, rejected(ReasonClass::Unavailable));
         };
         let mut refusal = rejected(ReasonClass::NotFound);
         let target = match invocation {
@@ -2158,25 +2209,35 @@ impl ExecSpaceCore {
             }
         };
         let Some(target) = target else {
-            // STORE-15. An event that settled under an earlier plan or mount
-            // keeps its outcome, although neither would admit it again.
-            let key = Retry::from_message(peer.session.principal, message);
-            let mut live = live;
-            // One whose call still waits for another space gets that outcome.
-            if live.await_call(peer, message)? {
-                return Ok((live, None, None));
-            }
-            if let Some(key) = key
-                && let SettledState::Found(receipt) =
-                    live.application
-                        .receipts
-                        .query_in(live.core.store(), key, &peer.verified)?
-            {
-                refusal = Outcome::Receipt(Box::new(receipt));
-            }
-            return Ok((live, Some(refusal), None));
+            return live.settled(peer, message, refusal);
         };
         live.invoke_application(peer, message, policy, registry, None, target, true)
+    }
+}
+
+impl Live {
+    /// STORE-15. An event that settled under an earlier plan or mount keeps
+    /// its outcome, although neither would admit it again.
+    fn settled(
+        mut self,
+        peer: &Peer,
+        message: &EventMessage,
+        mut outcome: Outcome,
+    ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
+        // One whose call still waits for another space gets that outcome.
+        if self.await_call(peer, message)? {
+            return Ok((self, None, None));
+        }
+        let key = Retry::from_message(peer.session.principal, message);
+        if let Some(key) = key
+            && let SettledState::Found(receipt) =
+                self.application
+                    .receipts
+                    .query_in(self.core.store(), key, &peer.verified)?
+        {
+            outcome = Outcome::Receipt(Box::new(receipt));
+        }
+        Ok((self, Some(outcome), None))
     }
 }
 
@@ -2266,7 +2327,43 @@ fn verb_access(
     Some((handler, required))
 }
 
+/// Tells requests of one event apart when an effect of another instance, which
+/// can run the same pattern, enqueues them in the same event.
+fn handler_site(instance: [u8; 32], effect: EffectId) -> SiteId {
+    let mut bytes = b"cf.handler-site.v1\0".to_vec();
+    bytes.extend(instance);
+    bytes.extend(effect.0.to_be_bytes());
+    SiteId(commonfabric_core_ir::bundle::content_hash(&bytes))
+}
+
 impl Execution<'_> {
+    /// The service with this name, if it takes requests from this space. The
+    /// commit checks the space too, also for a replayed event, which has no `core`.
+    fn service<'a>(&self, registry: &'a Registry, name: &Text) -> Result<Service<'a>, ReasonClass> {
+        let serves = |service: &Service<'_>| {
+            self.core.is_none_or(|core| {
+                let roles = SpaceRoles::new(core.store().members());
+                service.spec.serves(&roles)
+            })
+        };
+        let reason = match registry.service(name) {
+            Some(service) if serves(&service) => return Ok(service),
+            Some(_) => "it takes requests only from a space that everybody may read",
+            None if name.index_key() == AGENTS.as_bytes() => {
+                // Nobody could take the request, so it does not wait (change 6.7
+                // of docs/plans/runtime-layers).
+                note_refusal(AGENTS, "no server can run an agent for a pattern yet");
+                return Err(ReasonClass::Unavailable);
+            }
+            None => "the server has no service with this name",
+        };
+        // `ReasonClass` cannot say that the server does not support a request, so
+        // the log says it (change 1.1 of docs/plans/runtime-layers).
+        let name = String::from_utf8_lossy(name.index_key());
+        note_refusal(&name, reason);
+        Err(ReasonClass::Policy)
+    }
+
     pub(super) fn run(
         &self,
         input: Input<'_>,
@@ -2336,7 +2433,7 @@ impl Execution<'_> {
         let plan = &installed.plan;
         let assets;
         let checked;
-        let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+        let verified = if !plan.sub_plans.is_empty() {
             let core = self.core.ok_or(ReasonClass::Invalid)?;
             assets = self
                 .application
@@ -2544,29 +2641,24 @@ impl Execution<'_> {
                 &mut labels,
             )?;
         }
-        let binding = |id: EffectId| {
-            registry
-                .binding(installed.hash, id, &plan.effects[&id].sink)
-                .or_else(|| crate::directory::follow::sink(self.core?, registry, plan, id))
-        };
         for (&id, effect) in &plan.effects {
-            if let Some((sink, _)) = binding(id)
-                && (!effect.repeatable || sink.repeatable)
-            {
-                let ceiling = labels
-                    .intern(commonfabric_core_kernel::Label {
-                        confidentiality: sink.ceiling.clone(),
-                        ..Default::default()
-                    })
-                    .map_err(|_| ReasonClass::Policy)?;
-                world.destinations.insert(
-                    Destination::Effect(id),
-                    WritePolicy {
-                        ceiling,
-                        integrity: None,
-                    },
-                );
-            }
+            // `Self::service` gives the reason for a missing service, if the
+            // handler makes the request at all.
+            let service = registry.service(&effect.sink);
+            let confidentiality = service.map_or_else(Vec::new, |s| s.spec.ceiling.clone());
+            let ceiling = labels
+                .intern(commonfabric_core_kernel::Label {
+                    confidentiality,
+                    ..Default::default()
+                })
+                .map_err(|_| ReasonClass::Policy)?;
+            world.destinations.insert(
+                Destination::Effect(id),
+                WritePolicy {
+                    ceiling,
+                    integrity: None,
+                },
+            );
         }
         let (mut caller, display) = policy.session(&session, 0, &labels)?;
         if let Some(creator) = self.core.and_then(|core| {
@@ -2645,7 +2737,13 @@ impl Execution<'_> {
                     class: self.application.public,
                     id,
                 };
-                if classes.is_consumed(&consumed) {
+                // A call into another space holds its review until it settles.
+                let held = self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| commonfabric_core_store::calls::reviewed(s, &id))
+                    .map_err(|_| ReasonClass::Unavailable)?;
+                if held || classes.is_consumed(&consumed) {
                     return Err(ReasonClass::Evidence);
                 }
                 claim = Some(id);
@@ -2671,6 +2769,7 @@ impl Execution<'_> {
             )
             .ok_or(ReasonClass::Invalid)?;
             let mut edges = std::collections::BTreeSet::new();
+            let mut wishes = std::collections::BTreeSet::new();
             super::inputs::instance_arguments(
                 plan,
                 definition.argument_row_type,
@@ -2679,10 +2778,6 @@ impl Execution<'_> {
                 &mut external,
             )
             .ok_or(ReasonClass::Invalid)?;
-            let mut edge_marks = BTreeMap::new();
-            for edge in edges {
-                edge_marks.insert(edge, argument.label.clone());
-            }
             if installed.branch.is_none()
                 && !plan.interface.requires.is_empty()
                 && plan.inputs.iter().any(|(id, slot)| {
@@ -2703,7 +2798,7 @@ impl Execution<'_> {
                     &wish_bindings,
                     &wish_authority,
                 );
-                let mut wish_edges = Vec::new();
+                let mut wished = std::collections::BTreeSet::new();
                 for (&input, slot) in &plan.inputs {
                     if slot.wish.is_none()
                         || world.inputs.contains_key(&input)
@@ -2716,31 +2811,17 @@ impl Execution<'_> {
                     let Ok(datum) = eval.wish(input, &mut labels) else {
                         continue;
                     };
-                    let public = labels.public();
                     commonfabric_core_exec::instances::visit_handles(
                         plan,
                         slot.ty,
                         &datum,
-                        &public,
-                        &mut labels,
-                        &mut |id, interface, mark| {
-                            wish_edges.push((id, interface, mark));
+                        &mut |id, interface| {
+                            wished.insert((id, interface));
                         },
                     )
                     .map_err(|_| ReasonClass::Policy)?;
                 }
-                for (id, interface, mark) in wish_edges {
-                    match edge_marks.entry((id, interface)) {
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert(mark);
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut slot) => {
-                            let joined = labels
-                                .join_ids(slot.get(), &mark)
-                                .map_err(|_| ReasonClass::Policy)?;
-                            slot.insert(joined);
-                        }
-                    }
+                for &(id, _) in &wished {
                     if let Some(target) = self.application.homes.external(
                         peer.session.principal,
                         Some(&peer.verified),
@@ -2749,8 +2830,9 @@ impl Execution<'_> {
                         external.entry(id).or_insert(target);
                     }
                 }
+                wishes = wished;
             }
-            if !edge_marks.is_empty() {
+            if !edges.is_empty() || !wishes.is_empty() {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
@@ -2763,7 +2845,7 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for ((id, interface), mut mark) in edge_marks {
+                for &(id, interface) in edges.union(&wishes) {
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
@@ -2783,17 +2865,25 @@ impl Execution<'_> {
                         )?;
                         continue;
                     }
+                    let mut audience = labels.public();
                     let projected = live
                         .project_handle(
                             peer,
                             &mut host,
                             &verified,
-                            (id, interface, &mut mark),
+                            (id, interface, &mut audience),
                             target,
                             (&mut labels, &mut Default::default()),
                             // An event can name the instance that it is sent to.
                             &Trail::outside(),
                         )
+                        // An argument does not say that its instance is protected.
+                        // A handler could store it where others can read it.
+                        .filter(|_| {
+                            target.is_some()
+                                || !edges.contains(&(id, interface))
+                                || labels.is_public(&audience)
+                        })
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
@@ -3039,10 +3129,6 @@ impl Execution<'_> {
                         peer.access(live).is_none_or(|role| role < required)
                             || !peer.active()
                             || peer.verified.live(now()).is_err()
-                            || ((peer.session.acts_for || peer.verified.restricts_verbs())
-                                && definition.exported_verb.is_none_or(|v| {
-                                    verb_access(peer, v.0, plan, self.core).is_none()
-                                }))
                     })
                 {
                     return Err(ReasonClass::Policy);
@@ -3163,11 +3249,21 @@ impl Execution<'_> {
         let mut args = vec![argument];
         for &input in definition.state.values() {
             let value = match home_inputs.get(&input) {
-                Some(value) => value.clone(),
-                None => evaluator
-                    .input(input, &mut labels)
-                    .map_err(|error| self.application.unread(&world, error.into()))?,
+                Some(value) => Ok(value.clone()),
+                None => evaluator.input(input, &mut labels),
             };
+            let missing = match &value {
+                Ok(value) => matches!(*value.value, Value::Reason(_)),
+                Err(_) => true,
+            };
+            // A withheld read declines the event below, whatever it held.
+            if missing
+                && world.withheld.read().is_none()
+                && let Some(refusal) = evaluator.wish_refusal(input)
+            {
+                return declined(refusal);
+            }
+            let value = value.map_err(|error| self.application.unread(&world, error.into()))?;
             let place = world.inputs.get(&input);
             let supplied = place.is_some_and(|place| values.contains_key(place));
             given.add(plan, input, &value, place, supplied);
@@ -3305,7 +3401,7 @@ impl Execution<'_> {
             &world,
             &home_inputs,
             &effects.external,
-            claim.is_none() && prefix.is_none(),
+            prefix.is_some(),
             &mut labels,
         )?;
         // The other space receives the call after this event is durable.
@@ -3317,7 +3413,8 @@ impl Execution<'_> {
         // original invocation receipt. Mixed or recursive sends fail closed.
         let origin = (instance, installed);
         let mut forwarded = None;
-        let (instance, installed, required, policy, configured) = if let [entry] =
+        // The review covers only the verb that the person confirmed.
+        let (instance, installed, required, policy, configured, covered) = if let [entry] =
             run.changes.as_slice()
             && let Change::SendMember(target, interface, verb, _) = &entry.change
         {
@@ -3334,10 +3431,7 @@ impl Execution<'_> {
             let (Some(live), Some(peer)) = (self.live, peer) else {
                 return Err(ReasonClass::Policy);
             };
-            if installed.branch.is_some()
-                || peer.session.acts_for
-                || !peer.verified.unrestricted()
-                || claim.is_some()
+            if installed.branch.is_some() || peer.session.acts_for || !peer.verified.unrestricted()
             {
                 return Err(ReasonClass::Policy);
             }
@@ -3356,10 +3450,25 @@ impl Execution<'_> {
                 .get(interface)
                 .and_then(|contract| contract.verbs.get(verb))
                 .ok_or(ReasonClass::Invalid)?;
-            let (id, owner) = live
-                .member_owner(peer, *id.as_bytes(), &contract_verb.name)
-                .map_err(|_| ReasonClass::Unavailable)?
-                .ok_or(ReasonClass::NotFound)?;
+            let passed = live
+                .member_owner(
+                    peer,
+                    &live.path_reader(peer, None),
+                    *id.as_bytes(),
+                    &contract_verb.name,
+                )
+                .map_err(|_| ReasonClass::Unavailable)?;
+            // The input decides where the receiver stores something, so everybody who
+            // may read that place would learn which instance the input names (CFC
+            // §14.3.5). The reason is the same wherever the input leads.
+            if passed.label != Default::default() {
+                let mut refused = declined(Disposition::Refused {
+                    reason: call::Reason::new(ReasonClass::Policy),
+                })?;
+                refused.0.commit_decision.record_observation(observation);
+                return Ok(refused);
+            }
+            let (id, owner) = passed.owner.ok_or(ReasonClass::NotFound)?;
             let forwarded = forwarded.insert(owner);
             let mut routed = entry.clone();
             let Change::SendMember(member, ..) = &mut routed.change else {
@@ -3396,10 +3505,10 @@ impl Execution<'_> {
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;
-            let (handler, argument) = frame
-                .receive(&origin.declaration(), &destination, &routed, &mut labels)
-                .map_err(|_| ReasonClass::Policy)?;
-            let verb = forwarded.plan.handlers[&handler]
+            let receiver = destination
+                .receiver(&origin.declaration(), *interface, *verb)
+                .ok_or(ReasonClass::Policy)?;
+            let verb = forwarded.plan.handlers[&receiver.export.handler]
                 .exported_verb
                 .ok_or(ReasonClass::NotFound)?;
             let (_, role) =
@@ -3409,6 +3518,12 @@ impl Execution<'_> {
             {
                 return Err(missing_role(role, peer.access(live)));
             }
+            if !receiver.fits {
+                return declined(Disposition::PlanChanged);
+            }
+            let (handler, argument) = frame
+                .receive(&origin.declaration(), &destination, &routed, &mut labels)
+                .map_err(|_| ReasonClass::Policy)?;
             if forwarded
                 .plan
                 .interface
@@ -3456,9 +3571,11 @@ impl Execution<'_> {
                 required.max(role),
                 recipient.policy,
                 configured,
+                false,
             )
         } else {
-            (instance, installed, required, policy, configured)
+            let covered = claim.is_some();
+            (instance, installed, required, policy, configured, covered)
         };
         // A forwarded handler can read additional sources. Record each cut
         // once, in log order, before the directory releases its reservations.
@@ -3538,26 +3655,39 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. A firing can store another
-            // person's text, an agent can be sent one, and a call from another
-            // space brings the evidence of its argument, each under what led to
-            // it. Stage the executor's exact label with the row and the consumed
-            // gesture. A certificate needs the review also where the label has
-            // an author.
-            let reviewed = claim.is_some()
-                && ceiling
-                    .and_then(|id| plan.policies.get(&id))
-                    .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
-                    .is_some();
-            let has = |evidence: fn(&IntegrityAtom) -> bool| shape.integrity().iter().any(evidence);
-            let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
+            // The space has not stored this label before, for example because the
+            // value comes from another space. Stage the executor's exact label
+            // with the row and the consumed gesture. A certificate of a policy
+            // needs the review, also where the label has an author, and one of an
+            // enforcer needs the author. Neither holds for a certificate that the
+            // field adds to each of its values, where a firing or a call brought
+            // the certificate as evidence of its argument, or where the value also
+            // has evidence of its ingestion.
+            let condition = |kind| {
+                let policy = ceiling.and_then(|id| plan.policies.get(&id));
+                policy.and_then(|policy| policy.condition(kind))
+            };
+            let reviewed = covered && condition(atom_kind::UI_ACTION).is_some();
+            let added = condition(atom_kind::ADD_INTEGRITY)
+                .and_then(|add| add.parameters.first()?.certifications())
+                .unwrap_or_default();
+            let brought = shape.integrity().iter().filter(|atom| {
+                !matches!(
+                    atom,
+                    IntegrityAtom::PolicyCertified { policy_id, enforcer: None }
+                        if added.contains(policy_id)
+                )
+            });
+            let has = |evidence: fn(&IntegrityAtom) -> bool| brought.clone().any(evidence);
+            let certified = has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { .. }));
+            let admitted = !certified
+                || matches!(input, Input::Demand(..) | Input::Call(_))
                 || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
                 || match has(|atom| {
                     matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })
                 }) {
                     true => reviewed,
-                    false => has(IntegrityAtom::is_authorship),
+                    false => has(IntegrityAtom::is_of_one_value),
                 };
             if installed.branch.is_some() || !admitted {
                 return Err(ReasonClass::Policy);
@@ -3622,11 +3752,12 @@ impl Execution<'_> {
                 }
                 Change::Enqueue(id, payload) => {
                     let effect = &plan.effects[id];
-                    let (sink, binding) = binding(*id).ok_or(ReasonClass::Policy)?;
+                    let service = self.service(registry, &effect.sink)?;
+                    let sink = service.spec;
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,
-                        site: binding.site,
+                        site: handler_site(instance, *id),
                         ordinal: *ordinal,
                         payload_bytes: if registry.is_harness(&sink.sink_id) {
                             if let Input::Issue(_, rule, ..) = input
@@ -3727,12 +3858,11 @@ impl Execution<'_> {
                             class(&payload.label)?
                         },
                         branch_label: class(&entry.label)?,
-                        grant: binding.grant,
                         // Connectors compare this with the clock.
                         expires_at_ms: event
                             .admitted_at_ms
                             .min(now() as i64)
-                            .checked_add(binding.lifetime.as_millis() as i64)
+                            .checked_add(service.lifetime.as_millis() as i64)
                             .ok_or(ReasonClass::Invalid)?,
                         response_target: EventTarget {
                             instance,
@@ -3947,6 +4077,15 @@ impl Execution<'_> {
                     && let Some(scope) = plan.interface.field_scopes.get(&column)
                     && *scope != Scope::PerSpace
                 {
+                    // The shared occurrence stores only the declared default.
+                    let def = &def.fields[&field];
+                    let constant = def.default.ok_or(ReasonClass::Policy)?;
+                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
+                        return Err(ReasonClass::Invalid);
+                    };
+                    let default =
+                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
+                    let default = client::encode_field(plan, def.ty.ty, &default)?;
                     let written = run
                         .changes
                         .iter()
@@ -3955,18 +4094,25 @@ impl Execution<'_> {
                         .changes
                         .iter()
                         .any(|s| matches!(&s.change,Change::Create(row,_) if *row==k));
-                    if written || created && *scope == Scope::PerSession {
-                        if installed.branch.is_some() {
-                            return Err(ReasonClass::Policy);
-                        }
+                    if written || created {
                         let value = commonfabric_core_store::instances::Labeled {
-                            value: client::encode_field(plan, def.fields[&field].ty.ty, v)?,
-                            label: class(&v.label)?,
+                            value: client::encode_field(plan, def.ty.ty, v)?,
+                            label: class_for(&v.label, def.write_ceiling)?,
                         };
+                        // Everyone reads the default, so a new row that has it
+                        // needs no value of its creator.
+                        let unchanged = !written && value.value == default;
                         match scope {
-                            Scope::PerUser => effects.flag(plan, &k, &column, value),
+                            _ if unchanged && value.label == stored.labels.existence => {}
+                            Scope::PerUser if installed.branch.is_none() => {
+                                effects.flag(plan, &k, &column, value)
+                            }
+                            // The merge of a branch has no live space.
                             Scope::PerSession
-                                if matches!(input, Input::Verb(..)) && peer.is_some() =>
+                                if installed.branch.is_none()
+                                    && self.core.is_some()
+                                    && matches!(input, Input::Verb(..))
+                                    && peer.is_some() =>
                             {
                                 effects.session_columns.insert(
                                     (
@@ -3979,19 +4125,14 @@ impl Execution<'_> {
                                     value,
                                 );
                             }
+                            // Here nobody can have a value of their own. The
+                            // row's own label, which the default gets, has the
+                            // confidentiality of every value in the `push`.
+                            _ if unchanged => {}
                             _ => return Err(ReasonClass::Policy),
                         }
                     }
-                    let constant = def.fields[&field].default.ok_or(ReasonClass::Policy)?;
-                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
-                        return Err(ReasonClass::Invalid);
-                    };
-                    let initial =
-                        commonfabric_core_exec::eval::constant_datum(value, &labels.public());
-                    stored.fields.insert(
-                        field.0,
-                        client::encode_field(plan, def.fields[&field].ty.ty, &initial)?,
-                    );
+                    stored.fields.insert(field.0, default);
                     stored.field_labels.insert(field.0, stored.labels.existence);
                     continue;
                 }
@@ -4127,18 +4268,6 @@ impl Execution<'_> {
                 let label = classes
                     .class_id(joined.class_id())
                     .ok_or(ReasonClass::Policy)?;
-                if !classes.grant(&request.grant).is_some_and(|grant| {
-                    grant.kind == "send"
-                        && grant.resource == request.sink_id
-                        && grant.grantee == commonfabric_core_kernel::Atom::User(did(&actor.0))
-                        && grant.deadline.is_none_or(|end| {
-                            u64::try_from(event.admitted_at_ms).is_ok_and(|t| t < end.millis())
-                        })
-                }) {
-                    return declined(Disposition::Refused {
-                        reason: call::Reason::new(ReasonClass::Policy),
-                    });
-                }
                 overlay
                     .outbox
                     .push(commonfabric_core_store::sequencer::OutboxEntry {
@@ -4175,27 +4304,28 @@ struct Response {
 
 impl Response {
     /// The first responses that are not stored yet, and whether there are more.
-    fn pending(dispatcher: &OutboxDispatcher) -> HostResult<(Vec<Self>, bool)> {
+    /// A response to a plan that this build refuses stays pending and is passed
+    /// over.
+    fn pending(live: &Live) -> HostResult<(Vec<Self>, bool)> {
         // Only the durable internal event can reach a private receiver. Resolve
         // the plan through its causing batch, independent of any live socket.
         // One transaction writes an answer with its event, and one writes a
         // request with its batch, so every error here means a damaged store.
         // The next turn reads the rest again, so one turn reads only a few.
         const LIMIT: usize = 16;
-        let outbox = dispatcher.outbox();
-        let mut reader = outbox.store().reader()?;
+        let store = live.core.store();
+        let mut reader = store.reader()?;
         let mut replies = Vec::new();
         for pending in reader.read(pending_internal)? {
             let event = pending.event;
-            let Some(result) = outbox.response_for_ingress(event.ingress())? else {
+            let Some(result) = Outbox::lookup_response(store, event.ingress())? else {
                 continue;
             };
             if replies.len() == LIMIT {
                 return Ok((replies, true));
             }
-            let request = outbox
-                .request(result.request_id)?
-                .ok_or("Missing effect request")?;
+            let request =
+                Outbox::lookup(store, result.request_id)?.ok_or("Missing effect request")?;
             let target = event.target();
             if pending.causing_batch != Some(request.batch)
                 || request.principal != event.principal()
@@ -4225,7 +4355,7 @@ impl Response {
                     {
                         return Err("Invalid effect origin".into());
                     }
-                    causes = outbox.store().request_causes(&source.random_seed)?;
+                    causes = store.request_causes(&source.random_seed)?;
                     source.plan_hash
                 }
                 // Without its origin the answer has no plan to run in. No plan
@@ -4248,56 +4378,93 @@ impl Response {
                 random_seed,
             };
             if let Some(row) = &target.owning_row {
-                causes.extend(outbox.store().request_causes(row)?);
+                causes.extend(store.request_causes(row)?);
             }
-            replies.push(Self {
+            let mut reply = Self {
                 queued,
                 causes,
                 target,
                 result,
                 request,
-            });
+            };
+            if !reply.waits(live)? {
+                replies.push(reply);
+            }
         }
         Ok((replies, false))
     }
 
     /// Finds the plan that settles the row of an answer whose own plan is
     /// gone. The row then shows an error, and its view can ask again.
-    fn lose(&mut self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
+    fn lose(&mut self, live: &Live) -> HostResult<Delayed> {
         let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
         let Some(instance) = live.reader.borrow_mut().read(|s| s.instance(id))? else {
-            return Ok(None);
+            return Ok(Delayed::Gone);
         };
         let sent = std::mem::replace(&mut self.queued.plan_hash, instance.plan.0);
-        let installed = self.installation(live, registry)?;
-        if installed.is_none() {
+        let installed = self.installation(live)?;
+        if !matches!(installed, Delayed::Ready(_)) {
             self.queued.plan_hash = sent;
         }
         Ok(installed)
     }
 
-    fn installation(&self, live: &Live, registry: &Registry) -> HostResult<Option<InstancePlan>> {
+    /// Whether this build refuses the plan that the answer runs in, or the one
+    /// that shows its row that the answer is lost.
+    fn waits(&mut self, live: &Live) -> HostResult<bool> {
+        let mut installed = self.installation(live)?;
+        if matches!(installed, Delayed::Gone) && self.target.owning_row.is_some() {
+            let sent = self.queued.plan_hash;
+            installed = self.lose(live)?;
+            self.queued.plan_hash = sent;
+        }
+        Ok(matches!(installed, Delayed::Refused))
+    }
+
+    /// The plan that this answer runs in. An answer for a row only ends the wait
+    /// of that row, so it needs nobody who may write. Without this, a page would
+    /// show the request as pending for ever. A handler runs for the person who
+    /// made the request. Neither needs the service any more.
+    fn installation(&self, live: &Live) -> HostResult<Delayed> {
         let id = commonfabric_core_ir::identity::Id::from_bytes(self.target.instance);
         let actor = self.request.principal;
-        if !live.core.live_instance(id) || !live.core.role(actor).is_some_and(Role::can_write) {
-            return Ok(None);
-        }
         let hash = PlanHash(self.queued.plan_hash);
-        let Some(installed) = live.installation(id, actor, hash)? else {
-            return Ok(None);
+        let installed = if !live.core.live_instance(id) {
+            Delayed::Gone
+        } else if self.target.owning_row.is_some() {
+            live.installed_plan(id, hash)?
+        } else if live.core.role(actor).is_some_and(Role::can_write) {
+            live.delayed(id, actor, hash)?
+        } else {
+            Delayed::Gone
         };
-        if !installed.plan.effects.iter().any(|(&id, effect)| {
-            effect.receiver.0 == self.target.handler
-                && registry
-                    .binding(hash, id, &effect.sink)
-                    .is_some_and(|(sink, binding)| {
-                        sink.sink_id == self.request.sink_id
-                            && binding.grant == self.request.binding.grant
-                    })
-        }) {
-            return Ok(None);
+        let receives = |installed: &InstancePlan| {
+            let mut effects = installed.plan.effects.values();
+            effects.any(|effect| effect.receiver.0 == self.target.handler)
+        };
+        Ok(match installed {
+            Delayed::Ready(installed) if !receives(&installed) => Delayed::Gone,
+            installed => installed,
+        })
+    }
+}
+
+/// What work that was admitted earlier finds on its instance.
+enum Delayed {
+    Ready(Box<InstancePlan>),
+    /// This build refuses the plan. The work waits, because a later build can
+    /// accept it.
+    Refused,
+    /// The instance runs another plan, or the actor has lost access to it.
+    Gone,
+}
+
+impl Delayed {
+    fn ready(self) -> Option<InstancePlan> {
+        match self {
+            Self::Ready(installed) => Some(*installed),
+            Self::Refused | Self::Gone => None,
         }
-        Ok(Some(installed))
     }
 }
 
@@ -4308,7 +4475,16 @@ impl Live {
         actor: PrincipalId,
         hash: PlanHash,
     ) -> HostResult<Option<InstancePlan>> {
-        installation(
+        Ok(self.delayed(id, actor, hash)?.ready())
+    }
+
+    fn delayed(
+        &self,
+        id: commonfabric_core_ir::identity::Id,
+        actor: PrincipalId,
+        hash: PlanHash,
+    ) -> HostResult<Delayed> {
+        delayed(
             &mut self.reader.borrow_mut(),
             self.core.store(),
             &self.application.plans,
@@ -4322,7 +4498,7 @@ impl Live {
         &self,
         id: commonfabric_core_ir::identity::Id,
         hash: PlanHash,
-    ) -> HostResult<Option<InstancePlan>> {
+    ) -> HostResult<Delayed> {
         installed_plan(
             &mut self.reader.borrow_mut(),
             self.core.store(),
@@ -4342,17 +4518,17 @@ impl Live {
 }
 
 /// Resolves delayed inputs against the current instance, plan and clearance.
-pub(super) fn installation(
+fn delayed(
     reader: &mut binding::Reader,
     store: &Store,
     plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     actor: PrincipalId,
     hash: PlanHash,
-) -> HostResult<Option<InstancePlan>> {
+) -> HostResult<Delayed> {
     match reads_instance(reader, id, actor)? {
         true => installed_plan(reader, store, plans, id, hash),
-        false => Ok(None),
+        false => Ok(Delayed::Gone),
     }
 }
 
@@ -4378,17 +4554,16 @@ fn installed_plan(
     plans: &SpacePlans,
     id: commonfabric_core_ir::identity::Id,
     hash: PlanHash,
-) -> HostResult<Option<InstancePlan>> {
+) -> HostResult<Delayed> {
     let Some(row) = reader.read(|s| s.instance(id))?.filter(|r| r.plan == hash) else {
-        return Ok(None);
+        return Ok(Delayed::Gone);
     };
     let bytes = reader
         .read(|s| s.plan_bytes(hash))?
         .ok_or("Missing application plan")?;
     let Some(plan) = plans.plan(store, hash, &bytes)? else {
-        // Nothing can run from an intact plan that does not pass the checks.
-        declared(hash, &bytes).ok_or("Invalid application plan")?;
-        return Ok(None);
+        plans.refusal(hash).ok_or("Invalid application plan")?;
+        return Ok(Delayed::Refused);
     };
     if plan.header.lineage != row.lineage {
         return Err("Invalid application plan".into());
@@ -4397,14 +4572,14 @@ fn installed_plan(
         .read(|s| s.source_bundle(hash))?
         .and_then(|b| b.files)
         .map(|f| f.lock);
-    Ok(Some(InstancePlan {
+    Ok(Delayed::Ready(Box::new(InstancePlan {
         existence: Default::default(),
         plan,
         ui: None,
         hash,
         lock,
         branch: None,
-    }))
+    })))
 }
 
 impl Live {
@@ -4564,28 +4739,11 @@ impl Live {
             dispatcher.drive(&registry, now() as i64, waker, settings.response_share())?;
         self.application.sweep_journal(&dispatcher, settings);
         let publications = dispatcher.take_publications();
-        let (mut replies, mut more) = match self.application.response_turns.only_sends(unsent) {
-            true => (vec![], true),
-            false => Response::pending(&dispatcher)?,
-        };
-        // Publish one response at a time when a downstream writer rule
-        // depends on this space. Pending responses remain in ingress order.
-        if replies.len() > 1
-            && self
-                .application
-                .directory
-                .upgrade()
-                .map(|d| d.catalog.rule_wakes(space, true))
-                .transpose()?
-                .is_some_and(|ids| !ids.is_empty())
-        {
-            replies.truncate(1);
-            more = true;
-        }
+        let only_sends = self.application.response_turns.only_sends(unsent);
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
         self.application.pending = !self.application.refresh_demand.is_empty()
-            || more
+            || only_sends
             || deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
         let store = if deadline.is_some() {
             // The dispatcher's channels and cancellation tokens stay
@@ -4604,6 +4762,25 @@ impl Live {
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
 
+        let (mut replies, mut more) = match only_sends {
+            true => (vec![], true),
+            false => Response::pending(&self)?,
+        };
+        // Publish one response at a time when a downstream writer rule
+        // depends on this space. Pending responses remain in ingress order.
+        if replies.len() > 1
+            && self
+                .application
+                .directory
+                .upgrade()
+                .map(|d| d.catalog.rule_wakes(space, true))
+                .transpose()?
+                .is_some_and(|ids| !ids.is_empty())
+        {
+            replies.truncate(1);
+            more = true;
+        }
+        self.application.pending |= more;
         self.apply_responses(settings, &registry, publications, replies)
     }
 
@@ -4686,35 +4863,24 @@ impl Live {
             let person = reply.causes.iter().find(writes).or(reply.causes.first());
             let person = person.copied().unwrap_or(reply.request.principal);
             self.application.response_writer = Some(RuleWriter::new(person, None));
-            let mut installed = reply.installation(&self, registry)?;
+            let mut installed = reply.installation(&self)?.ready();
             let lost = installed.is_none() && reply.target.owning_row.is_some();
             if lost {
-                installed = reply.lose(&self, registry)?;
+                installed = reply.lose(&self)?.ready();
             }
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
-                && let Some((site, _, binding)) = installed.plan.rules.keys().find_map(|&id| {
-                    super::demand::resolve(
-                        &self,
-                        installed,
-                        reply.target.instance,
-                        id,
-                        reply.queued.admitted_at_ms,
-                    )
-                    .filter(|(site, installer, binding)| {
-                        site.receiver == reply.target.handler
-                            && *installer == reply.request.principal
-                            && binding.grant == reply.request.binding.grant
-                            && binding.sink_id == reply.request.sink_id
-                    })
-                })
+                && let Some(site) = super::demand::answered_by(
+                    installed,
+                    reply.target.instance,
+                    reply.target.handler,
+                )
                 && self
                     .reader
                     .borrow_mut()
                     .read(|s| s.get(site.relation, &row))?
                     .is_some_and(|r| r.owner == reply.target.instance)
             {
-                let requests = commonfabric_core_exec::outbox::DerivedRequests::new(site, binding);
                 self = self.with_ingress()?;
                 let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 let staged = self.stage_issues(
@@ -4725,12 +4891,8 @@ impl Live {
                     &mut overlay,
                 )?;
                 let mut outbox = super::demand::outbox(self.core.into_store()?)?;
-                let report = requests.receive_with_firings(
-                    &mut outbox,
-                    reply.queued,
-                    &overlay.rule_firings,
-                    lost,
-                )?;
+                let report =
+                    site.receive(&mut outbox, reply.queued, &overlay.rule_firings, lost)?;
                 let store = Self::install_batch(
                     &mut self.engine,
                     &mut self.application,
@@ -5118,7 +5280,6 @@ fn commit_batch(
     let mut prepared = Some((overlay, requests));
     let check = OutboxCheck {
         sinks: registry.specs(),
-        subject: did,
     };
     // A new device grant can start within this coarse execution tick.
     // Check its actual validity at commit, including any durable clock floor.
@@ -5185,7 +5346,11 @@ fn commit_batch(
                 }
                 effects.commit(writer, ingress, actor, creator_delegate)?;
                 if let Some(settled) = &effects.settles {
-                    commonfabric_core_store::calls::remove(writer, settled.sequence)?;
+                    commonfabric_core_store::calls::remove(
+                        writer,
+                        settled.sequence,
+                        settled.unknown,
+                    )?;
                 }
                 Ok(())
             })),
@@ -5335,7 +5500,7 @@ impl super::Worker {
                 .map_err(|_| binding::Error::Format("Cannot record a delegate's label"))?;
         }
         let reader = std::cell::RefCell::new(store.reader()?);
-        let mut installed = installation(
+        let mut installed = match delayed(
             &mut reader.borrow_mut(),
             store,
             &self.plans,
@@ -5344,7 +5509,11 @@ impl super::Worker {
             hash,
         )
         .map_err(|_| binding::Error::Format("Cannot read replay installation"))?
-        .ok_or(ReasonClass::NotFound)?;
+        {
+            Delayed::Ready(installed) => installed,
+            Delayed::Refused => return Err(ReasonClass::Unavailable.into()),
+            Delayed::Gone => return Err(ReasonClass::NotFound.into()),
+        };
         let (&number, owner) = verb.split_first_chunk::<4>().ok_or(ReasonClass::Invalid)?;
         let verb = u32::from_le_bytes(number);
         let owning_row = match owner {

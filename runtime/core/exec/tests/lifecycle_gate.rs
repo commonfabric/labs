@@ -6,7 +6,7 @@
 #[path = "support/compiler.rs"]
 mod compiler;
 
-use commonfabric_core_exec::{Datum, Value, upgrade::*};
+use commonfabric_core_exec::{Value, upgrade::*};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, Label, LabelDictionary, make_principal,
@@ -19,10 +19,7 @@ use commonfabric_core_store::{
     labels::{ConsumedClaim, Grant, LabelStore},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
-    schema::{
-        Index, RelationKey, Value as Stored,
-        outcome::{Disposition, ReasonClass},
-    },
+    schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
     sequencer::{EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer},
 };
 use commonfabric_core_verify::{
@@ -1001,15 +998,6 @@ fn every_static_refusal_preserves_the_durable_generation() {
     let mut input = change(&old, &new, &l, &l);
     input.consumers = &bound;
     reject(input, ConsumerContractBroken(OTHER));
-    let label = LabelDictionary::new().public();
-    let args = Datum::new(
-        Value::Record([(F.0, Datum::new(Value::Int(1), label.clone()))].into()),
-        label,
-    );
-    assert_eq!(
-        route_pending_event_after_cutover(&old, &new, HANDLER, &args).refusal(),
-        Some(Disposition::PlanChanged)
-    );
 }
 
 #[test]
@@ -1606,14 +1594,12 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
     store
         .set_member(Subject::Principal(WRITER), Some(Role::Owner))
         .unwrap();
-    let grant = grant(1);
-    let sink_id = grant.resource;
+    let sink_id = [8; 32];
     let binding = Binding {
         sink_id,
         parameters: embedding_parameters([7; 32], 256),
         allow_demand: true,
-        payer: Some(PayerConfig::Viewer),
-        grant: grant.id,
+        payer: PayerConfig::Viewer,
         expires_at_ms: 150,
         debounce_ms: 0,
         max_requests: 10,
@@ -1621,9 +1607,10 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         charge_limit: 10,
         interval_ms: 1000.try_into().unwrap(),
     };
+    // The class of the public request, which a server records before it asks.
     LabelStore::open(&store)
         .unwrap()
-        .write(&mut store, |tx| tx.record_grant(grant))
+        .write(&mut store, |tx| tx.intern_class(Label::default()))
         .unwrap();
     drop(store);
     let sink = SinkSpec {
@@ -1635,10 +1622,10 @@ fn repeated_demand_after_restart_writes_and_queues_only_once() {
         idempotent: true,
         max_retries: 0,
         max_response_bytes: 1024,
+        recipient: Default::default(),
     };
     let check = OutboxCheck {
         sinks: &[(sink_id, sink)].into(),
-        subject: |_| "Ada".into(),
     };
     let mut pending = None;
     for i in 1..=2 {
