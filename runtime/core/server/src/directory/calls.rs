@@ -9,7 +9,6 @@ use super::{
     SpaceId,
     application::{Answer, Delivered, Delivery},
     create::{Shared, Turn, Unavailable},
-    routing::UNDECIDED_MS,
 };
 use crate::{HostResult, interconnect::GateRefusal, lifecycle::now, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{Busy, PrincipalId, QueueSlot};
@@ -146,10 +145,10 @@ impl Shared {
                     continue;
                 }
                 Delivered::Needs(_) => Answer::refused(ReasonClass::Unavailable),
-                Delivered::Undecided => {
+                Delivered::Undecided(limits) => {
                     tokio::select! {
                         _ = self.stop.cancelled() => return Ok(()),
-                        _ = tokio::time::sleep(Duration::from_millis(UNDECIDED_MS)) => continue,
+                        () = self.word(&limits) => continue,
                     }
                 }
                 // A rate counts the events of one second.

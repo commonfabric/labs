@@ -320,8 +320,8 @@ pub(in crate::directory) enum Delivered {
     /// The caller's rate or the space's queue admits no event now.
     Full,
     /// Nobody can say now whether the delegation of the session that made the
-    /// call was revoked.
-    Undecided,
+    /// call, and that had these limits, was revoked.
+    Undecided(Arc<SessionLimits>),
     /// The verb reads a space that another request holds.
     Needs(SpaceId),
 }
@@ -1284,8 +1284,10 @@ impl Live {
             return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
         }
         if let Some(peer) = session {
-            if peer.verified.undecided(now()) {
-                return Ok((self, Delivered::Undecided));
+            if peer.verified.undecided(now())
+                && let Some(limits) = peer.verified.limits()
+            {
+                return Ok((self, Delivered::Undecided(limits.clone())));
             }
             // The delegation has ended (IDENT-20).
             if !peer.active() {
