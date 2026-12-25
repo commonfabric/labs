@@ -35,9 +35,6 @@ jobs:
       - name: Run the tests
         working-directory: runtime/core
         run: |
-          cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --test-threads=1 \
-            an_open_page_shows_an_instance_of_a_pattern_that_was_saved_later \
-            a_card_finds_through_the_home \
-            a_page_draws_an_instance_that_it_also_reads \
-            an_input_of_a_page_with_a_text_editor_reads_through_another_instance \
-            a_page_with_a_text_editor_shows_that_a_method_is_unavailable
+          cargo test --locked --no-run -p commonfabric-core-server --test space_admin_wire
+          cargo test --locked -p commonfabric-core-server --test space_admin_wire -- --nocapture --test-threads=1 diagnose_drawing || true
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --skip diagnose_drawing
