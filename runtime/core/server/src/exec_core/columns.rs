@@ -202,6 +202,21 @@ pub(super) fn private(plan: &ExecutablePlan) -> bool {
         })
 }
 
+/// Whether the server may have to withhold a stored field of the page itself, whose
+/// rows are in `relations` (LABEL-92). A stored row cannot be sent without one of its
+/// values. The reason here is evidence that the field requires and a stored value can
+/// lack. Session rows stay local, as for [`private`].
+pub(super) fn may_withhold(plan: &ExecutablePlan, relations: &BTreeSet<RelationId>) -> bool {
+    relations
+        .iter()
+        .map(|id| &plan.relations[id])
+        .filter(|relation| relation.scope != Scope::PerSession)
+        .flat_map(|relation| relation.fields.values())
+        .any(|field| {
+            field.ty.requires_integrity.is_some() && !super::seed::empty_selection(plan, field)
+        })
+}
+
 /// Cached provider arguments can carry session state from any depth.
 pub(super) fn session_local(plan: &ExecutablePlan) -> bool {
     !plan.interface.field_scopes.is_empty()
