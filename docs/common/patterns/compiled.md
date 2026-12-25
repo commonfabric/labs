@@ -120,6 +120,11 @@ remove its row. A loop collects the rows to remove in an array and removes them
 afterwards, unless each step removes only the row it visits. Never reassign the
 collection field.
 
+A handler can take a list from its state by name, as in
+`({ flavor }, { rows }) => { rows.push({ flavor }); }`, or with
+`const { rows } = s`. After `const rows = s.rows`, the constant holds the rows
+that the list had then, and `push` on it is refused.
+
 ## Write a loop
 
 A handler or a function at module scope can use `for (const item of items)`,
