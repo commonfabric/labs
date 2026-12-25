@@ -1014,7 +1014,7 @@ pub(crate) fn apply_references(
         let ty = plan.relations.get(&row.relation)?.fields.get(field)?.ty.ty;
         let label = labels.intern(reference.label(reader)?).ok()?;
         let value = if reference.value == columns::ABSENT {
-            Datum::new(commonfabric_core_exec::Value::Undefined, label)
+            commonfabric_core_exec::Datum::new(commonfabric_core_exec::Value::Undefined, label)
         } else {
             client::decode_field(plan, ty, reference.value.clone(), &label).ok()?
         };
