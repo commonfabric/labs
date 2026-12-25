@@ -104,21 +104,21 @@ fn a_row_the_writer_may_not_read_stops_only_its_own_event() {
     assert_eq!(failures(&sent), [(2, Failure::Clearance)]);
 }
 
-const OPEN_OR_SENT: &str = r#"type Status = "open" | "sent";
-const state = (text: string): Status => text === "a" ? "open" : "sent";"#;
+const OPEN_OR_SENT: &str = r#""open" | "sent""#;
 
 /// The new text comes before the others in the order of the plan.
-const LATER: &str = r#"type Status = "later" | "open" | "sent";
-const state = (text: string): Status => text === "a" ? "open" : text === "z" ? "later" : "sent";"#;
+const LATER: &str = r#""later" | "open" | "sent""#;
 
-/// Two tasks with the texts "a" and "b", and a call with `key` for each.
-fn keyed(functions: &str, key: &str) -> Tasks {
+/// Two tasks, of which one is open and one is sent, and a call with `key` for
+/// each. `state` is the type of that field.
+fn keyed(state: &str, key: &str) -> Tasks {
     let list = format!(
         "{{ send, list: s.tasks.map((t) => once(send, {{ note: t.text }}, {key}).pending) }}"
     );
-    let mut tasks = Tasks::with_functions(functions, &list);
-    for (row, text) in [(1, "a"), (2, "b")] {
-        tasks.insert(row, PUBLIC, text, None);
+    let mut tasks = Tasks::with_state(state, &list);
+    for (row, text) in [(1, "open"), (2, "sent")] {
+        tasks.insert(row, PUBLIC, "a", None);
+        assert_eq!(tasks.set_state(row, text), state != "string");
     }
     tasks
 }
@@ -134,25 +134,19 @@ fn due(tasks: &mut Tasks) -> BTreeMap<Option<Id>, Id> {
 /// is sent a second time.
 #[test]
 fn a_key_of_a_fixed_text_stays_the_same_when_another_text_is_added() {
-    const SWAPPED: &str = r#"type Status = "open" | "sent";
-const state = (text: string): Status => text === "a" ? "sent" : "open";"#;
-    const TEXT: &str = r#"const state = (text: string): string => text === "a" ? "open" : "sent";"#;
-    let markers = |functions: &str, key: &str| {
-        let mut tasks = keyed(functions, key);
-        let mut types = tasks.plan.types.iter();
-        let is_fixed = types.any(|ty| {
-            matches!(ty, TypeDef::Enum { cases } if cases.values().any(|text| *text == "open".into()))
-        });
-        assert_eq!(is_fixed, functions != TEXT);
-        let markers = due(&mut tasks);
+    let markers = |state: &str, key: &str| {
+        let markers = due(&mut keyed(state, key));
         assert_eq!(markers.len(), 2);
         markers
     };
-    for key in ["state(t.text)", "{ of: t, state: state(t.text) }"] {
+    for key in ["t.state", "{ of: t, state: t.state }"] {
         let before = markers(OPEN_OR_SENT, key);
         assert_eq!(before, markers(LATER, key), "{key}");
-        assert_eq!(before, markers(TEXT, key), "{key}");
-        for (row, marker) in markers(SWAPPED, key) {
+        assert_eq!(before, markers("string", key), "{key}");
+        let mut swapped = keyed(OPEN_OR_SENT, key);
+        swapped.set_state(1, "sent");
+        swapped.set_state(2, "open");
+        for (row, marker) in due(&mut swapped) {
             assert_ne!(before[&row], marker, "{key}");
         }
     }
@@ -199,10 +193,7 @@ fn store_by_place(tasks: &mut Tasks, row: u16, place: i64, in_record: bool) {
 /// An event that an earlier server sent is not sent again.
 #[test]
 fn a_marker_that_names_a_fixed_text_by_its_place_still_counts() {
-    for (key, in_record) in [
-        ("state(t.text)", false),
-        ("{ of: t, state: state(t.text) }", true),
-    ] {
+    for (key, in_record) in [("t.state", false), ("{ of: t, state: t.state }", true)] {
         let mut tasks = keyed(OPEN_OR_SENT, key);
         store_by_place(&mut tasks, 1, 0, in_record);
         let rows: Vec<_> = due(&mut tasks).into_keys().collect();
@@ -215,14 +206,14 @@ fn a_marker_that_names_a_fixed_text_by_its_place_still_counts() {
 /// This is so only for events that a server sent which named texts by place.
 #[test]
 fn a_marker_by_place_counts_for_another_text_after_an_update_that_moves_the_texts() {
-    let mut tasks = keyed(LATER, "state(t.text)");
+    let mut tasks = keyed(LATER, "t.state");
     // Both events were sent when the texts were "open" and "sent".
     store_by_place(&mut tasks, 1, 0, false);
     store_by_place(&mut tasks, 2, 1, false);
     // "open" has the place 1 now, and "sent" has 2, so both are sent again.
     assert_eq!(due(&mut tasks).len(), 2);
     // The place 0 is that of "later", whose event is not sent for the first task.
-    tasks.insert(1, PUBLIC, "z", None);
+    tasks.set_state(1, "later");
     let rows: Vec<_> = due(&mut tasks).into_keys().collect();
     assert_eq!(rows, [Some(row_id(2))]);
 }

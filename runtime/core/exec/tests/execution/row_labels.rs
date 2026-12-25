@@ -49,7 +49,18 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Compiles `list` with functions that it can call.
     pub fn with_functions(functions: &str, list: &str) -> Self {
-        let compiled = compile_pattern(&Self::source(functions, list));
+        Self::compiled(&Self::source(functions, list))
+    }
+
+    /// Compiles `list` for tasks that also have a `state` of this type.
+    pub fn with_state(state: &str, list: &str) -> Self {
+        let source = Self::source("", list);
+        let field = format!("rank: number; state: {state};");
+        Self::compiled(&source.replace("rank: number;", &field))
+    }
+
+    fn compiled(source: &str) -> Self {
+        let compiled = compile_pattern(source);
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
         let mut world = World::default();
@@ -111,6 +122,31 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         self.world.partitions.insert(key(id), vec![1]);
         self.world.row_order.insert(key(id), (id.into(), public));
         self.world.rows.insert(key(id), row);
+    }
+
+    /// Sets the state of the task `id`. Returns whether the plan holds a state by
+    /// its place in a set of fixed texts.
+    pub fn set_state(&mut self, id: u16, state: &str) -> bool {
+        let relation = self.relation();
+        let field = FieldId(self.lock.fields[&relation.0].active["state"]);
+        let ty = self.plan.relations[&relation].fields[&field].ty.ty;
+        let place = match &self.plan.types[ty.0 as usize] {
+            TypeDef::Enum { cases } => cases.iter().find(|(_, text)| **text == state.into()),
+            _ => None,
+        };
+        let value = place.map_or_else(
+            || Value::Text(state.into()),
+            |(&place, _)| Value::Enum(place),
+        );
+        let is_fixed = place.is_some();
+        let value = Datum::new(value, self.labels.public());
+        let row = RowKey {
+            relation,
+            id: row_id(id),
+        };
+        let row = self.world.rows.get_mut(&row).unwrap();
+        row.fields.insert(field, value);
+        is_fixed
     }
 
     /// Makes it private that the task `id` exists.
