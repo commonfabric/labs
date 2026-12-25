@@ -227,6 +227,7 @@ describe("DeviceIdentity", () => {
       return names(browserSupport).filter((name) => !without.includes(name));
     };
     expect(added(shell)).toContain("mount-reuse");
+    expect(added(shell)).toContain("undrawn-instances");
     expect(added(shell)).toEqual(added(client));
   });
 

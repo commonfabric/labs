@@ -84,6 +84,13 @@ pub(super) struct Read<'a> {
 }
 
 impl Read<'_> {
+    /// Whether the browser of this session shows a text in the place of an
+    /// instance that it cannot draw.
+    fn marks_undrawn(&self) -> bool {
+        let session = self.roots.sessions.get(&self.actor.id);
+        session.is_some_and(|session| session.undrawn_instances)
+    }
+
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
@@ -822,6 +829,15 @@ impl Read<'_> {
                                 &mut packed,
                                 dictionary,
                             )?;
+                        }
+                        // Where the server draws the parts, it finds the plan
+                        // of each instance and marks one that it cannot draw.
+                        // Otherwise the browser does, unless its build is older.
+                        if !demand.member_interfaces.is_empty()
+                            && !demand.project_children
+                            && !self.marks_undrawn()
+                        {
+                            provider.resolve_handles(id, &mut packed);
                         }
                         Ok(packed)
                     };

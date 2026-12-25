@@ -360,3 +360,36 @@ async fn an_undrawn_instance_looks_alike_for_every_cause() {
     }
     server.stop().await;
 }
+
+// A browser of an earlier build ends the page at an instance that it cannot draw,
+// so the server sends it an optional one as absent (CONN-5).
+#[tokio::test]
+async fn an_earlier_browser_leaves_the_place_of_an_undrawn_instance_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let source = pattern(&mut owner, space, CARD, 1).await;
+    let title = [("title", Value::text(&"Ann".into()))];
+    let ann = instance(&mut owner, space, &source, 2, &title).await;
+    let page = COMPOSED.replace("EDITOR", "<cf-code-editor $value={s.body}/>");
+    let page = page.replace("PLACE", "{s.card}");
+    let lock = pattern(&mut owner, space, &page, 3).await;
+    let must = [("must", Value::Ref(ann.1))];
+    let app = instance(&mut owner, space, &lock, 4, &must).await;
+    let card = vec![("card", Argument::Handle(ann.1))];
+    call(&mut owner, app, "take", 5, card).await;
+
+    for (feature, marked) in [(None, false), (Some("undrawn-instances"), true)] {
+        let understands = [Some("base"), feature].into_iter().flatten();
+        let understands = understands.map(String::from).collect();
+        let url = format!("ws://{}/ws", server.addr);
+        let browser = socket::browser();
+        let (socket, _) = socket::open_with_features(url, 1, browser, None, understands).await;
+        let (_, first) = Tab::show(socket, "a card", app, &lock).await;
+        assert!(paints(&first, "the rest"), "{feature:?}");
+        assert_eq!(paints(&first, UNDRAWN), marked, "{feature:?}");
+    }
+    server.stop().await;
+}
