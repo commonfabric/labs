@@ -486,7 +486,7 @@ pub(super) async fn answered(desk: &mut Desk, event: &EventMessage, branch: u64)
 }
 
 /// The class of the reason why an event was refused.
-fn refused(reply: &FrameMessage) -> ReasonClass {
+pub(super) fn refused(reply: &FrameMessage) -> ReasonClass {
     let Outcome::Refused { reason } = &reply.outcomes[0].kind else {
         panic!("{reply:?}")
     };
