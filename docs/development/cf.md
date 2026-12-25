@@ -145,8 +145,10 @@ share one limit there. This limits the number of requests and not their price.
 A stored answer belongs to the name, the kind and the `response_headers` of its
 service. With a new address the server keeps the answers and repeats no paid
 request. So if you put another service behind an address, give the entry a new
-name. A new list of `response_headers` starts without the earlier answers and
-refusals.
+name. A new name, kind or list of `response_headers` starts without the earlier
+answers and refusals: pages and rules send their `GET` requests and model calls
+again, and the model calls cost money again. What a handler sent is not sent
+again.
 
 List under `models` only models that accept an answer schema
 (`response_format` with `json_schema`), because `generateObject` sends one and

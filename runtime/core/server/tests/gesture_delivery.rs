@@ -104,6 +104,54 @@ async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
     check_counter(&source, true).await;
 }
 
+/// Bob adds a note while Alice closes the list, so his page still shows it as
+/// open. A page does not predict a row of a shared list. It gets the rows of the
+/// branch that the server runs.
+#[tokio::test]
+async fn a_page_shows_only_the_rows_of_the_branch_that_the_server_ran() {
+    let source = r#"
+import { handler, pattern, UI, type PatternState, type PerSpace, type Default } from "@commonfabric/pattern-language";
+interface State {
+  open: PerSpace<Default<boolean, true>>;
+  notes: PerSpace<Default<{ text: string }[], []>>;
+}
+const close = handler<void, State>((_, s) => { s.open = false; });
+const add = handler<void, State>((_, s) => {
+  if (s.open) {
+    s.notes.push({ text: "first" });
+    s.notes.push({ text: "second" });
+  } else {
+    s.notes.push({ text: "late" });
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <em>{s.open ? "open" : "closed"}</em>
+    <button onClick={add(s)}>Add</button>
+    <button onClick={close(s)}>Close</button>
+    {s.notes.map((note) => <p>{note.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let added = app.submit(1, click("Add"));
+    assert_eq!(added.predicted.one("em").text, "open");
+    assert!(texts(&added.predicted, "p").is_empty());
+    app.fire(0, click("Close")).await;
+    assert_eq!(app.view(1).one("em").text, "closed");
+    let added = app.settle(added).await;
+    assert!(
+        matches!(added.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        added.outcome
+    );
+    for viewer in 0..2 {
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+        app.reload(viewer).await;
+        assert_eq!(texts(app.view(viewer), "p"), ["late"]);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_session_condition_hides_a_child_that_the_server_composes() {
     let source = r#"
@@ -2850,6 +2898,12 @@ async fn serve_demand(
     compiled: &CompiledPlan,
     name: &str,
 ) -> DemandServer {
+    install_source(root, source, compiled);
+    serve_requests(root, compiled, name).await
+}
+
+/// Installs a pattern together with the source that it was compiled from.
+fn install_source(root: &std::path::Path, source: &str, compiled: &CompiledPlan) {
     use commonfabric_core_store::binding::{SourceFiles, SourcePlan, Store};
 
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
@@ -2873,7 +2927,6 @@ async fn serve_demand(
         )
         .unwrap();
     store.park().unwrap();
-    serve_requests(root, compiled, name).await
 }
 
 /// Serves an installed pattern whose requests go to the returned listener.
@@ -3822,6 +3875,169 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     };
     let error = launch::serve(path, options, None).await.unwrap_err();
     assert!(error.to_string().contains("\"Set-Cookie\""), "{error}");
+}
+
+/// A rename in the lock lets a request continue the table of a removed one
+/// (PLAN-12). No service receives a private prompt, and a person who could read
+/// the old answers there does not read what the private request shows.
+#[tokio::test]
+async fn a_private_request_stays_private_in_the_table_of_an_earlier_public_one() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+    };
+
+    let source = |request: &str| {
+        format!(
+            r#"import {{generateText,handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState}} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}}]>;
+type State={{topic:Default<string,"public">;secret:Private<Default<string,"">>}};
+const hide=handler<void,State>((_,s)=>{{s.secret="private";}});
+export default pattern((s:PatternState<State>)=>{{
+ {request}
+ return {{hide:hide(s),answer:page.error ?? page.result ?? "waiting",[UI]:<p>Page</p>}};
+}});"#
+        )
+        .replace("page", if request.contains("secret") { "hidden" } else { "open" })
+    };
+    let public = source("const page=generateText({prompt:s.topic});");
+    let private = source("const page=generateText({prompt:s.secret});");
+    let first = compile(&public);
+    let lock = first.updated_lock.to_json().unwrap();
+    assert!(lock.contains("const:open/"));
+    let lock = PlanLock::parse(&lock.replace("const:open/", "const:hidden/")).unwrap();
+    let CompileResponse::Analyzed {
+        executable: Some(second),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), private.clone())].into(),
+        lock: Some(lock.clone()),
+        edits: Default::default(),
+        lock_mode: LockMode::Update,
+        limits: Default::default(),
+    })
+    else {
+        panic!("the private request compiles")
+    };
+    let row = |compiled: &CompiledPlan, name: &str| {
+        let relations = &compiled.updated_lock.relations.active;
+        *relations
+            .iter()
+            .find(|(path, _)| path.contains(name))
+            .unwrap()
+            .1
+    };
+    assert_eq!(row(&first, "const:open/"), row(&second, "const:hidden/"));
+
+    let dir = tempfile::tempdir().unwrap();
+    install_source(dir.path(), &public, &first);
+    installed::writer(dir.path(), 7, 2);
+    let view = first.updated_lock.views.active[&format!("{}.answer", first.root)];
+
+    let server = serve_requests(dir.path(), &first, "model").await;
+    answer_prompt(&server, view, "public", "an open answer").await;
+    let (_reader, before) = read_answer(&server, view, 2).await;
+    assert!(shows(&before, "an open answer"), "{before:?}");
+    let address = server.ready.address;
+    socket::save_pattern(address, installed::id(7), &lock, 1, &private).await;
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+
+    let server = serve_requests(dir.path(), &second, "model").await;
+    run_verb(server.ready.address, &second, "hide", 9).await;
+    let (mut owner, message) = read_answer(&server, view, 1).await;
+    wait_for_answer(&mut owner, message, "Denied").await;
+    let sent = tokio::time::timeout(std::time::Duration::ZERO, server.service.accept()).await;
+    assert!(sent.is_err(), "the service received a private prompt");
+    let (_reader, after) = read_answer(&server, view, 2).await;
+    assert!(shows(&after, "Denied"), "{after:?}");
+    assert!(!shows(&after, "an open answer"), "{after:?}");
+    server.ready.stop.send(()).unwrap();
+    server.task.await.unwrap().unwrap();
+}
+
+/// Subscribes a person to one view and returns the first reply.
+async fn read_answer(
+    server: &DemandServer,
+    view: u32,
+    signer: u8,
+) -> (
+    socket::Socket,
+    commonfabric_core_server::protocol::ServerMessage,
+) {
+    use commonfabric_core_server::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
+    use futures_util::SinkExt;
+
+    let mut ws = signed_socket(server.ready.address, signer).await;
+    let message = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 42,
+        space: installed::id(7).to_vec(),
+        instance: server.instance.to_vec(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 1,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+        session_values: vec![],
+    });
+    ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+        message.encode().unwrap().into(),
+    ))
+    .await
+    .unwrap();
+    let reply = socket::receive(&mut ws).await;
+    (ws, reply)
+}
+
+fn shows(message: &commonfabric_core_server::protocol::ServerMessage, text: &str) -> bool {
+    use commonfabric_core_server::protocol::ServerMessage;
+
+    match message {
+        ServerMessage::First(first) => has_text(&first.rows, text),
+        ServerMessage::Frame(frame) => frame.deltas.iter().any(|d| has_text(&d.delta, text)),
+        _ => false,
+    }
+}
+
+/// Answers the next model request, which must have `prompt`, and waits until the
+/// owner sees the answer in `view`.
+async fn answer_prompt(server: &DemandServer, view: u32, prompt: &str, text: &str) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let (mut ws, message) = read_answer(server, view, 1).await;
+    let accepted = tokio::time::timeout(LIMIT, server.service.accept()).await;
+    let Ok(Ok((mut stream, _))) = accepted else {
+        let state = tokio::time::timeout(LIMIT, socket::receive(&mut ws)).await;
+        panic!("no request for {prompt}: {message:?} {state:?}")
+    };
+    let mut request = vec![];
+    while !request.ends_with(b"}") {
+        assert!(stream.read_buf(&mut request).await.unwrap() > 0);
+    }
+    let start = request.iter().position(|&b| b == b'{').unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&request[start..]).unwrap();
+    assert_eq!(body["messages"][0]["content"], prompt);
+    stream.write_all(&connectors::answer(text)).await.unwrap();
+    wait_for_answer(&mut ws, message, text).await;
+}
+
+/// Waits until a person sees `text`. `message` is the first one that they got.
+async fn wait_for_answer(
+    ws: &mut socket::Socket,
+    mut message: commonfabric_core_server::protocol::ServerMessage,
+    text: &str,
+) {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    while !shows(&message, text) {
+        let next = tokio::time::timeout(LIMIT, socket::receive(ws)).await;
+        message = next.unwrap_or_else(|_| panic!("the last message was {message:?}"));
+    }
 }
 
 async fn subscribed_answer(
@@ -4789,5 +5005,42 @@ async fn a_returned_tab_value_preserves_newer_typing() {
     app.fire(0, click("Save")).await;
     app.fire(0, click("Start")).await;
     assert_eq!(app.view(0).one("cf-input").value, "Rolls");
+    app.shutdown().await;
+}
+
+/// A press can add rows to one list in several places. The answer brings all of
+/// them to each page at once.
+#[tokio::test]
+async fn a_press_adds_a_row_in_each_place_that_it_reaches() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Line { text: string; kind: Default<string, ""> }
+interface State { lines: Default<Line[], []> }
+const add = handler<void, State>((_, s) => {
+  const note = (text: string) => { s.lines.push({ text, kind: "note" }); };
+  const count = s.lines.length;
+  s.lines.push({ text: `first ${count}` });
+  if (count === 0) note("empty"); else s.lines.push({ text: `more ${count}` });
+  note("last");
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button>
+    {s.lines.map((line) => <p>{line.kind}:{line.text}</p>)}
+  </main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let first = [":first 0", "note:empty", "note:last"];
+    let second = [":first 3", ":more 3", "note:last"];
+    for shown in [first.to_vec(), [first, second].concat()] {
+        let answer = app.fire(0, click("Add")).await;
+        assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+        for viewer in 0..2 {
+            assert_eq!(texts(app.view(viewer), "p"), shown, "viewer {viewer}");
+        }
+    }
+    let shown = texts(app.view(0), "p");
+    app.reload(1).await;
+    assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }
