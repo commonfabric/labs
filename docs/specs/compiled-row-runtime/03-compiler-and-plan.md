@@ -186,9 +186,30 @@ with it.
   with the same name are refused, and a constant for each one gives them names.
   A slice of a list allocates nothing and has no entry.
 
-  The compiler still numbers the `fetch` calls of a handler by their order in
-  the handler. A call that is added, removed or moved can therefore give its
-  entry to another one.
+  A `fetch` in a handler is named by its place in the same way, and by its
+  method and its address. A sink is bound to such a call (FOLLOW-36), so another
+  address in the source is another call. A constant counts by the text that it
+  holds, also in a template, a sum or either side of a conditional. A field of
+  the state and a parameter count by their name: `{.hook}` is a field, and
+  `{@.text}` a field of the event. Every other expression counts as it is
+  written, without its layout and comments, as in `page - 1`, `urlOf(id)` and
+  `s.hooks.at(0)?.url`. In it, each variable stands for what the source gives
+  it: a constant for its value, a `let` for every value that is assigned to it,
+  the variable of a loop for the list, and a list, a map or a set of the handler
+  for every `push`, `set`, `add` and `delete` in the handler. Four other things
+  in the source can change the address and leave the name: what a caller passes
+  to a parameter, the body of a function, the content of a constant record, and
+  when the handler assigns or changes a value. A query can hold a key that the
+  lock must not repeat, so the name shows an address only up to the first `?`,
+  `&`, `=` or `#`. It also stops after a value that it can show only in part,
+  after 120 characters, before a host that can be a name and a password, and
+  where the text after a value does not start with `/`. It then ends in a digest
+  of the whole address. A key in a path is part of the name. What the name shows
+  of an expression can be the name of a variable or a function in it, so another
+  name for that one is another call. An address is refused if more than 256
+  expressions and constants stand in each other.
+  Such a call has no result for a constant to hold. Two calls with the same name
+  need a function each, declared in the handler.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
@@ -455,7 +476,13 @@ an `Apply`.
   of everything the shared work read. If that work fails, so does the
   operator, and it reports this failure before one in a row. In a view, only
   the values that use the failed work are unavailable (VIEW-79). Work under a
-  condition that depends on the row stays with the row.
+  condition that depends on the row stays with the row. A function has at
+  most 64 parameters, and a row that uses more results than that receives
+  the others in one record. A value in the record can also take the label
+  of what the shared work read for the others. A record cannot hold a list
+  of rows. All the work stays with the row where too many of the results
+  are such lists, and where the compiler has used up its fixed allowance
+  for this analysis. A notice then points to the list.
 - **PLAN-101.** The plan declares one index for each of these, and the
   store keeps it (STORE-6):
 
@@ -548,6 +575,9 @@ enum Type {
   function creates is mutable inside that run. Returning it, writing it to a
   row, or passing it to a call that keeps it copies its contents, so nothing
   mutable outlives the run that created it or is shared between two runs.
+  Inside the run, every name, record and array that holds such an array refers
+  to the same one, and a helper gets the same one too, so each sees its changes
+  as in JavaScript (LANG-154).
 - **PLAN-35.** The representation has no function values. A closure in the
   source becomes a function with its captured values as leading parameters.
   A call names its target by index, and the plan's call graph is in the
@@ -576,7 +606,7 @@ The instructions, by group:
 | Records | `record.new`, `record.get`, `record.with` |
 | Optionals | `opt.none`, `opt.some`, `opt.is_some`, `opt.get`, which the verifier accepts only where `opt.is_some` was tested on the path |
 | Unions and enums | `union.new`, `union.tag`, `union.get` inside the matching arm of a `switch`, `enum.eq` |
-| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, `array.push`, `array.set`, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
+| Arrays, maps, sets | `array.new`, `array.len`, `array.get` with a fault or an absent result out of range as the source form requires, `array.push`, `array.pop`, `array.shift`, `array.set`, which appends at the length and faults at any other position without an element, `array.slice`, `array.concat`, and the same for `Map` and `Set`. The array methods that take a callback are lowered to loops. |
 | References | `ref.eq`. `row.get(row, field)` and `row.exists(row)` read through a row reference. `field.get(ref)` reads through a field reference. |
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
@@ -1269,9 +1299,6 @@ the language and counts which ones compile to a plan that runs.
   structured control because a branch's extent is then explicit, which the
   verifier and a later compiler to WebAssembly both use. A flat form with
   basic blocks would be smaller to decode.
-- **Mutable local arrays.** PLAN-34 keeps JavaScript's meaning for an array
-  a function creates and mutates. Whether two names for one such array
-  inside a run are worth supporting is for the survey.
 - **Whether a notice has to be acknowledged.** A cost notice does not stop a
   build. A gate on the interface's counts may be enough.
 - **How much of the lowering table is needed.** Each row is one more thing

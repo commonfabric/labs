@@ -1,6 +1,6 @@
-//! Checks that a request, a search, required integrity, and a child or an
-//! instance made through a reference keep their identifiers when other sites
-//! are added, removed or moved (PLAN-12).
+//! Checks that a request, a search, required integrity, a `fetch` in a handler,
+//! and a child or an instance made through a reference keep their identifiers
+//! when other sites are added, removed or moved (PLAN-12).
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::*;
@@ -1096,4 +1096,546 @@ export default pattern((s: PatternState<{{title: string}}>) => ({{[UI]: <{child}
     assert!(!base.numbers_sites());
     let message = refused(compile("Tile", Some(&base), LockMode::Update), "PLAN-11");
     assert!(message.contains("cards.tsx#Card"), "{message}");
+}
+
+/// A pattern whose handler `save` has this body.
+fn saves(body: &str) -> String {
+    format!(
+        r#"import {{fetch, handler, pattern, UI, type Default, type PatternState}} from "@commonfabric/pattern-language";
+type State = {{hook: Default<string, "/hook">; item: Default<string, "">; text: Default<string, "">}};
+const ROOT = "/api";
+const SAVE = "/save";
+const save = handler<{{text: string}}, State>(({{text}}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{save: save(s), [UI]: <p>{{s.item}}</p>}}));"#
+    )
+}
+
+/// A `fetch` that sends `text` to `url`.
+fn post(url: &str) -> String {
+    format!(r#"fetch({{method: "POST", url: {url}, body: text}});"#)
+}
+
+#[test]
+fn a_fetch_in_a_handler_has_its_method_and_its_address_as_name() {
+    for (body, name) in [
+        (post(r#""/save""#), "fetch:POST:%2Fsave"),
+        (post("SAVE"), "fetch:POST:%2Fsave"),
+        (
+            post("SAVE").replace("POST", "DELETE"),
+            "fetch:DELETE:%2Fsave",
+        ),
+        (
+            post("`${ROOT}/items/${s.item}?key=secret`"),
+            "fetch:POST:%2Fapi%2Fitems%2F{.item}?1cd1504249f8f66b",
+        ),
+        (
+            post(r##""/items/" + text + "#secret""##),
+            "fetch:POST:%2Fitems%2F{@.text}?9249eaebfdc179b7",
+        ),
+        // The value can already have a query.
+        (
+            post(r#"s.item + "&key=secret""#),
+            "fetch:POST:{.item}?4f529163f7b8d60c",
+        ),
+        (post(r#""/a=secret""#), "fetch:POST:%2Fa?1c72be8b974b6d29"),
+        (post("s.hook"), "fetch:POST:{.hook}"),
+        // A value can also end in the middle of a query.
+        (
+            post(r#"s.hook + "secret""#),
+            "fetch:POST:{.hook}?c948978f9073112a",
+        ),
+        (
+            post("`/a/${s.item}secret`"),
+            "fetch:POST:%2Fa%2F{.item}?6182ead9754f2b67",
+        ),
+        (
+            post(r#"s.hook + (text === "" ? "secret" : "/save")"#),
+            "fetch:POST:{.hook}{|%2Fsave}?61ed411366f1dbf9",
+        ),
+        (
+            post(r#""https://me:secret@example.com/save""#),
+            "fetch:POST:?087548a68cbb628c",
+        ),
+        // The field can give the protocol.
+        (
+            post("`${s.item}//me:secret@example.com/save`"),
+            "fetch:POST:{.item}?c95ab1280e7f4254",
+        ),
+        // This text ends inside a password.
+        (
+            post("`https://me:secret${s.item}@example.com/save`"),
+            "fetch:POST:?6a92d86884cdcb3f",
+        ),
+        (
+            post("`https://example.com/${s.item}`"),
+            "fetch:POST:https%3A%2F%2Fexample%2Ecom%2F{.item}",
+        ),
+        // A query can follow the host directly.
+        (
+            post("`https://example.com?key=secret${s.item}`"),
+            "fetch:POST:https%3A%2F%2Fexample%2Ecom?387d28cfacc4c588",
+        ),
+        (
+            post("`https://${s.item}/save`"),
+            "fetch:POST:https%3A%2F%2F{.item}%2Fsave",
+        ),
+        (
+            post("`/items/${text.length - 1}/done`"),
+            "fetch:POST:%2Fitems%2F{}?375951e7787baae8",
+        ),
+        (
+            post(r#"["/a", "/secret"].join("")"#),
+            "fetch:POST:{join()}?0a1722104165e88c",
+        ),
+        (
+            format!("const url = s.hook.trim(); {}", post("url")),
+            "fetch:POST:{hook}?d378e5db4786c8bd",
+        ),
+        (
+            post("`/items/${s.item}/done`"),
+            "fetch:POST:%2Fitems%2F{.item}%2Fdone",
+        ),
+        (post(r#""/{item}""#), "fetch:POST:%2F%7Bitem%7D"),
+        (
+            post(r#"text === "" ? "/blank?secret" : SAVE"#),
+            "fetch:POST:{%2Fblank|%2Fsave}?9c3de7d3cae1fdcd",
+        ),
+        (
+            post(r#""/api" + (text === "" ? "/blank" : SAVE)"#),
+            "fetch:POST:%2Fapi{%2Fblank|%2Fsave}?92333dfad13aa1ed",
+        ),
+        (
+            post(r#"s.hook || SAVE"#),
+            "fetch:POST:{{.hook}|%2Fsave}?b85353fbb6093b61",
+        ),
+        (
+            format!("const version = 1; {}", post("`/v${version}`")),
+            "fetch:POST:%2Fv1",
+        ),
+        (
+            post(&format!("\"/{}\"", "a".repeat(200))),
+            "fetch:POST:%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?f06031c9caad5c19",
+        ),
+        (
+            format!("const path = `${{SAVE}}/all`; {}", post("path")),
+            "fetch:POST:%2Fsave%2Fall",
+        ),
+        (
+            format!("const send = () => {{ {} }}; send();", post("SAVE")),
+            "const:send/fetch:POST:%2Fsave",
+        ),
+    ] {
+        let lock = first(&saves(&body)).updated_lock;
+        let site = format!("entry#save/{name}");
+        let found: Vec<_> = numbers(&lock, "fetch:").into_keys().collect();
+        let expected = [
+            format!("handler {site}/receive"),
+            format!("relation {site}"),
+            format!("site {site}"),
+        ];
+        assert_eq!(found, expected, "{body}");
+        assert!(!lock.to_json().unwrap().contains("secret"), "{body}");
+    }
+}
+
+#[test]
+fn a_fetch_keeps_its_numbers_when_another_one_is_added_or_moved() {
+    let [one, two] = ["SAVE", r#""/audit""#].map(post);
+    let base = first(&saves(&one)).updated_lock;
+    let both = update(&saves(&[&*two, &one].concat()), &base);
+    let kept = |lock: &PlanLock| numbers(lock, "/fetch:POST:%2Fsave");
+    assert_eq!(kept(&base).len(), 3);
+    assert_eq!(kept(&both), kept(&base));
+    let turned = saves(&[one, two.clone()].concat());
+    let turned = compiled(compile(&turned, Some(&both), LockMode::Check));
+    assert_eq!(turned.updated_lock, both);
+    // A call that goes leaves its numbers to no other.
+    let left = update(&saves(&two), &both);
+    assert!(kept(&left).is_empty());
+    assert_eq!(
+        numbers(&left, "/fetch:POST:%2Faudit"),
+        numbers(&both, "/fetch:POST:%2Faudit")
+    );
+}
+
+#[test]
+fn a_fetch_to_another_address_is_another_call() {
+    let source = saves(&post("SAVE"));
+    let base = first(&source).updated_lock;
+    let moved = source.replace(r#"SAVE = "/save""#, r#"SAVE = "/other""#);
+    let message = refused(compile(&moved, Some(&base), LockMode::Update), "PLAN-11");
+    assert!(message.contains("fetch:POST:%2Fsave"), "{message}");
+    let query = |text: &str| saves(&post(&format!("`/save?draft=${{text}}&{text}`")));
+    let queried = first(&query("a=1")).updated_lock;
+    assert!(!queried.to_json().unwrap().contains("a=1"));
+    for changed in ["a=2", "a=1&b=1"] {
+        let response = compile(&query(changed), Some(&queried), LockMode::Update);
+        refused(response, "PLAN-11");
+    }
+    // The same address in another form is the same call.
+    let same = saves(&post(r#"`/${"sa" + "ve"}`"#));
+    let same = compiled(compile(&same, Some(&base), LockMode::Check));
+    assert_eq!(same.updated_lock, base);
+}
+
+/// An expression in an address counts as it is written, whatever it is.
+#[test]
+fn fetches_to_different_addresses_have_different_names() {
+    let numbers = |one: &str, two: &str| [one, two].map(|n| format!("`/p/${{{n}}}`"));
+    let choice = |one: &str, two: &str| format!("\"/\" + (text === \"\" ? {one} : {two})");
+    for [one, two] in [
+        numbers("1 + 1", "11"),
+        numbers("2 * 3", "2 * 4"),
+        numbers("-1", "-2"),
+        numbers("text.length - 1", "text.length - 2"),
+        numbers("text.length - 1", "text.length * 1"),
+        numbers("!true", "!false"),
+        numbers("1e21", "\"1000000000000000000000\""),
+        [
+            choice("\"item\"", "\"hook\""),
+            choice("s.item", "s.hook") + ".trim()",
+        ],
+        [choice("SAVE", "\"\""), choice("SAVE", "\"|\"")],
+        ["", "a"].map(|with| format!("text === \"{with}\" ? \"/a\" : \"/b\"")),
+        ["||", "??"].map(|or| format!("[s.hook].at(0) {or} SAVE")),
+        ["s.hook.trim()", "s.hook"].map(String::from),
+        // An event chooses the first address, and the state the second one.
+        ["text", "s.text"].map(String::from),
+        ["`/${text}`", "`/${s.text}`"].map(String::from),
+        ["s.hook.trim()", "s.hook.toLowerCase()"].map(String::from),
+        ["item()", "s.item"].map(String::from),
+        ["`/${text}`.slice(1)", "`/${text}`.slice(2)"].map(String::from),
+        ["page({of: text, at: 1})", "page({of: text, at: 2})"].map(String::from),
+        ["page({of: text, at: 1})", "page({of: s.item, at: 1})"].map(String::from),
+        [r#"[text, "/a"].join("")"#, r#"[text, "/b"].join("")"#].map(String::from),
+        [r#"["/a", "b"].join("")"#, r#"["/a b"].join("")"#].map(String::from),
+        [0, 1].map(|n| format!(r#"[{{to: text}}, {{to: "/b"}}].at({n})?.to ?? SAVE"#)),
+        ["/a", "/b"].map(|to| format!(r#"[{{to: "{to}"}}].at(0)?.to ?? SAVE"#)),
+        ["/a", "/b"].map(|to| format!(r#"[text].find((t) => t === "{to}") ?? SAVE"#)),
+        [
+            r#"[{to: text, or: "/a"}].at(0)?.to ?? SAVE"#,
+            r#"[{to: text, or: "/a"}].at(0)?.or ?? SAVE"#,
+        ]
+        .map(String::from),
+    ] {
+        let body = [&*one, &two].map(post).concat();
+        let page = "const page = (q: {of: string; at: number}) => `/${q.of}/${q.at}`;";
+        let body = format!("const item = () => \"/a\"; {page} {body}");
+        let lock = first(&saves(&body)).updated_lock;
+        let sites = lock.derived_sites.active.into_keys();
+        let names = sites.filter(|site| site.contains("/fetch:"));
+        assert_eq!(names.count(), 2, "{one} and {two}");
+    }
+}
+
+/// The digest covers the whole address, so it also differs for a part that the
+/// name leaves out.
+#[test]
+fn addresses_that_look_the_same_in_the_lock_have_different_names() {
+    let long = |end: &str| format!("\"/{}{end}\"", "a".repeat(130));
+    let pairs = [
+        ["\"/a?key=1\"", "\"/a?key=2\""],
+        ["s.hook + \"one\"", "s.hook + \"two\""],
+        ["`${s.hook}one/a`", "`${s.hook}one/b`"],
+        ["`/${text.length - 1}/a`", "`/${text.length - 1}/b`"],
+        [
+            "s.hook + (text === \"\" ? \"one\" : \"\")",
+            "s.hook + (text === \"\" ? \"\" : \"one\")",
+        ],
+        [
+            "\"https://me:one@a.example/\"",
+            "\"https://me:one@b.example/\"",
+        ],
+    ]
+    .map(|pair| pair.map(String::from));
+    for [one, two] in pairs.into_iter().chain([[long("1"), long("2")]]) {
+        let body = [&*one, &two].map(post).concat();
+        let lock = first(&saves(&body)).updated_lock;
+        let sites = lock.derived_sites.active.into_keys();
+        let names: Vec<_> = sites.filter(|site| site.contains("/fetch:")).collect();
+        let [one, two] = &names[..] else {
+            panic!("{names:?}")
+        };
+        let shown = |name: &str| name.split('?').next().unwrap().to_owned();
+        assert_eq!(shown(one), shown(two));
+    }
+}
+
+/// An expression in an address counts as it is written, but its layout does not.
+/// Neither does the name of the state, or of a constant that it uses.
+#[test]
+fn an_address_keeps_its_name_in_another_layout() {
+    let body = |address: &str| {
+        let page = "const page = (q: {of: string; at: number}) => `/${q.of}/${q.at}`;";
+        saves(&format!("{page} {}", post(address)))
+    };
+    let base = first(&body("page({of: SAVE + \"/\", at: text.length - 1})")).updated_lock;
+    for other in [
+        "page({\n  // The last page\n  of: SAVE + \"/\",\n  at: text.length\n    - 1,\n})",
+        "page({of:SAVE+'/',at:text.length-1})",
+    ] {
+        let other = body(other).replace("SAVE", "PATH");
+        let other = other.replace("}, s)", "}, state)");
+        let kept = compiled(compile(&other, Some(&base), LockMode::Check));
+        assert_eq!(kept.updated_lock, base);
+    }
+}
+
+/// The method and the address of the only `fetch` in a handler with this body.
+fn fetch_name(body: &str) -> String {
+    let lock = first(&saves(body)).updated_lock;
+    assert!(!lock.to_json().unwrap().contains("secret"), "{body}");
+    let mut sites = lock.derived_sites.active.into_keys();
+    let site = sites.find(|site| site.contains("/fetch:")).unwrap();
+    site.split("/fetch:").last().unwrap().to_owned()
+}
+
+/// A variable counts with everything that the handler puts in it.
+#[test]
+fn a_fetch_follows_the_values_of_a_variable() {
+    let with = |start: &str, url: &str| start.to_owned() + &post(url);
+    let to = |start: &str| with(start, "to");
+    let page = |step: &str| with(&format!("let page = 1; {step} "), "`/${page}`");
+    let list = |change: &str| {
+        let start = format!("const parts: string[] = []; {change} ");
+        with(&start, r#"parts.join("")"#)
+    };
+    let map = |to: &str| {
+        let start = format!(r#"const all = new Map<string, string>(); all.set("a", "{to}"); "#);
+        with(&start, r#"all.get("a") ?? SAVE"#)
+    };
+    let inner = |part: &str| {
+        let send = format!("const send = ({{{part}: to}}: {{one: string; two: string}}) =>");
+        format!(
+            r#"{send} {{ {} }}; send({{one: "/a", two: "/b"}});"#,
+            to("")
+        )
+    };
+    let each = |list: &str, part: &str| format!("for (const {part} of {list}) {{ {} }}", to(""));
+    let rows = r#"[{one: "/a", two: "/b"}]"#;
+    let both = |step: &str| {
+        with(
+            &format!(r#"let a = "/a"; let b = "/b"; {step} a = b; "#),
+            "a",
+        )
+    };
+    let picked = |[name, other]: [&str; 2]| {
+        let pick = "const pick = (q: {to: string; cc: string}) => q.to;";
+        let start = format!(r#"{pick} const {name} = "/a"; "#);
+        with(&start, &format!("pick({{{name}, {other}: SAVE}})"))
+    };
+    for [one, two] in [
+        // A constant that only gives a value another name
+        ["text", "s.text"].map(|from| to(&format!("const to = {from}; "))),
+        ["one", "two"].map(inner),
+        ["/a", "/secret"].map(|value| to(&format!(r#"let to = "{value}"; "#))),
+        ["/a", "/secret"].map(|value| to(&format!(r#"let to = ""; to = "{value}"; "#))),
+        ["/a", "/secret"].map(|value| to(&format!(r#"let to = ""; (to) = "{value}"; "#))),
+        ["page++;", "page--;"].map(page),
+        ["page++;", ""].map(page),
+        ["page += 1;", "page -= 1;"].map(page),
+        ["b = a + b;", "b = b + a;"].map(both),
+        // A list can also change through another name.
+        ["/a", "/secret"].map(|to| list(&format!(r#"parts.push("{to}");"#))),
+        ["/a", "/secret"].map(|to| list(&format!(r#"const same = parts; same.push("{to}");"#))),
+        ["/a", "/secret"].map(|to| {
+            let add = format!(r#"const add = (to: string[]) => {{ to.push("{to}"); }};"#);
+            list(&format!("{add} add(parts);"))
+        }),
+        ["/a", "/secret"].map(map),
+        ["/a", "/secret"].map(|to| each(&format!(r#"["{to}"]"#), "to")),
+        ["{one: to}", "{two: to}"].map(|part| each(rows, part)),
+        // `{to}` is short for `{to: to}`.
+        [["to", "cc"], ["cc", "to"]].map(picked),
+    ] {
+        assert_ne!(fetch_name(&one), fetch_name(&two), "{one} and {two}");
+    }
+
+    let base = r#"let to = "/a"; if (text === "") to = "/b"; "#;
+    let name = fetch_name(&to(base));
+    assert!(name.starts_with("POST:{to}?"), "{name}");
+    // The name does not say when the handler assigns a value.
+    for same in [
+        base.replace("===", "!=="),
+        format!("let other = 1; {base} other++; "),
+    ] {
+        assert_eq!(fetch_name(&to(&same)), name, "{same}");
+    }
+}
+
+/// A constant that takes a part of a value counts by the value.
+#[test]
+fn a_constant_that_takes_a_part_has_the_name_of_its_value() {
+    let names = ["{to}", "{to, more}", "{more, to}", "{more: to}"].map(|taken| {
+        let record = r#"[{to: "/a", more: "/b"}].at(0) ?? {to: "/a", more: "/b"}"#;
+        let body = format!("const {taken} = {record}; {}", post("to"));
+        let lock = first(&saves(&body)).updated_lock;
+        let mut sites = lock.derived_sites.active.into_keys();
+        sites.find(|site| site.contains("/fetch:")).unwrap()
+    });
+    assert!(names[0].contains("/fetch:POST:{to}?"), "{names:?}");
+    assert_eq!(names[0], names[1]);
+    assert_eq!(names[0], names[2]);
+    assert_ne!(names[0], names[3]);
+}
+
+/// The compiler does not read what a function returns or what a record holds.
+#[test]
+fn an_address_can_change_in_a_function_or_a_record_and_keep_its_name() {
+    for (declaration, address, name) in [
+        ("const to = () => \"/a\";", "to()", "{to()}?"),
+        ("const to = {save: \"/a\"};", "to.save", "{to.save}"),
+    ] {
+        let source = saves(&format!("{declaration} {}", post(address)));
+        let base = first(&source).updated_lock;
+        let site = format!("entry#save/fetch:POST:{name}");
+        let mut sites = base.derived_sites.active.keys();
+        assert!(sites.any(|key| key.starts_with(&site)), "{base:?}");
+        let moved = source.replace("\"/a\"", "\"/b\"");
+        let moved = compiled(compile(&moved, Some(&base), LockMode::Check));
+        assert_eq!(moved.updated_lock, base, "{declaration}");
+    }
+}
+
+/// Each constant is twice as long as the one before it.
+#[test]
+fn a_long_address_has_a_short_name() {
+    let name = |text: &str| {
+        let doubled = |n: usize| format!("const a{} = a{n} + a{n}; ", n + 1);
+        let constants = (0..40).map(doubled).collect::<String>();
+        let body = format!("const a0 = \"{text}\"; {constants}{}", post("a40"));
+        let lock = first(&saves(&body)).updated_lock;
+        let sites = lock.derived_sites.active.into_keys();
+        let mut names = sites.filter(|site| site.contains("/fetch:"));
+        names.next().unwrap()
+    };
+    assert_eq!(name("/ab").len(), name("/cd").len());
+    assert!(name("/ab").len() < 200);
+    assert_ne!(name("/ab"), name("/cd"));
+}
+
+/// The compiler follows each constant of an address inside the one before it.
+#[test]
+fn an_address_cannot_follow_a_chain_of_many_constants() {
+    let chain = |length: usize| {
+        let next = |n: usize| format!("const a{} = a{n}; ", n + 1);
+        let constants = (0..length).map(next).collect::<String>();
+        saves(&format!(
+            "const a0 = \"/ab\"; {constants}{}",
+            post(&format!("a{length}"))
+        ))
+    };
+    first(&chain(100));
+    let message = refused(compile(&chain(1000), None, LockMode::Init), "D16");
+    assert!(message.contains("too many constants"), "{message}");
+}
+
+/// Each list counts with every change, for every `fetch`. So the comments in a
+/// change are read many times.
+#[test]
+fn the_comments_in_an_address_count_as_work() {
+    let lists = |make: fn(usize) -> String, between: &str| {
+        let lists: Vec<_> = (0..20).map(make).collect();
+        lists.join(between)
+    };
+    let declared = lists(|n| format!("const l{n}: string[] = [];"), " ");
+    let url = lists(|n| format!("l{n}.join(\"\")"), " + ");
+    let body = |comments: usize| {
+        let send = |n| format!("const f{n} = () => {{ {} }}; f{n}();", post("url"));
+        let calls: String = (0..10).map(send).collect();
+        let comments = "/**/".repeat(comments);
+        saves(&format!(
+            "{declared} l0.push({comments}\"/a\"); const url = {url}; {calls}"
+        ))
+    };
+    first(&body(1));
+    let message = refused(compile(&body(8000), None, LockMode::Init), "D16");
+    assert!(message.contains("work budget"), "{message}");
+}
+
+/// The numbers are the ones that earlier compilers gave these calls.
+#[test]
+fn a_stored_source_names_the_fetches_that_its_lock_numbers() {
+    let [one, two] = ["SAVE", r#""/audit""#].map(post);
+    let source = saves(&[one, two].concat());
+    let plan = first(&source);
+    let named = &plan.updated_lock;
+    let old = numbered(
+        named,
+        &[
+            ("/fetch:POST:%2Fsave", "/fetch/0"),
+            ("/fetch:POST:%2Faudit", "/fetch/1"),
+        ],
+    );
+    assert!(old.numbers_sites());
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    assert_eq!(stored.plan_hash, plan.plan_hash);
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names, &BTreeMap::new());
+    assert_eq!(&taken, named);
+}
+
+/// A stored pattern can send to one address in both branches of an `if`. It keeps
+/// running. Its author learns what to write with the next save.
+#[test]
+fn fetches_that_share_a_name_need_functions() {
+    let branches =
+        |one: &str, two: &str| saves(&format!("if (text === \"\") {{ {one} }}\nelse {{ {two} }}"));
+    let send = |name: &str| format!("const {name} = () => {{ {} }}; {name}();", post("SAVE"));
+    let functions = branches(&send("first"), &send("second"));
+    let named = &first(&functions).updated_lock;
+    let old = numbered(
+        named,
+        &[
+            ("/const:first/fetch:POST:%2Fsave", "/fetch/0"),
+            ("/const:second/fetch:POST:%2Fsave", "/fetch/1"),
+        ],
+    );
+    let source = branches(&post("SAVE"), &post(r#""/save""#));
+    let stored = compiled(compile(&source, Some(&old), LockMode::Stored));
+    assert_eq!(stored.updated_lock, old);
+    let names = compiled(compile(&source, Some(&old), LockMode::NameSites)).updated_lock;
+    let mut taken = old.clone();
+    taken.take_site_names(&old, &names, &BTreeMap::new());
+    assert_eq!(taken, old);
+
+    for lock in [None, Some(&taken)] {
+        let mode = lock.map_or(LockMode::Init, |_| LockMode::Update);
+        let message = refused(compile(&source, lock, mode), "PLAN-12");
+        assert!(
+            message.contains("`fetch` here from the one at line"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`const first = () => { fetch(...); };`, and call it as `first()`"),
+            "{message}"
+        );
+    }
+    // The author then says which number each call has.
+    let message = refused(
+        compile(&functions, Some(&taken), LockMode::Update),
+        "PLAN-11",
+    );
+    assert!(message.contains("fetch/0"), "{message}");
+}
+
+/// A name takes every character that JavaScript allows in an identifier, such
+/// as a combining mark, a connector and a joiner, and not only letters and
+/// digits.
+#[test]
+fn a_shorthand_property_names_the_whole_identifier() {
+    for name in ["to", "a\u{301}", "a\u{203f}b", "a\u{200d}b"] {
+        let call = |object: &str| {
+            let pick = format!("const pick = (q: {{{name}: string}}) => q.{name};");
+            let body = format!(r#"{pick} const {name} = s.text; "#);
+            fetch_name(&(body + &post(&format!("pick({object})"))))
+        };
+        assert_eq!(
+            call(&format!("{{{name}}}")),
+            call(&format!("{{{name}: {name}}}")),
+            "{name:?}"
+        );
+    }
 }

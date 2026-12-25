@@ -1385,6 +1385,80 @@ fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> 
     first
 }
 
+/// T-CLIENT-40. The text stands in the slot only while no window does.
+#[test]
+fn a_member_without_a_window_shows_a_text_until_it_has_one() {
+    let mut first = nested_delivery(Selection::Member);
+    let drawn = first.policy.clone();
+    let member = first.policy.mounts.as_mut().unwrap().remove(1);
+    first.policy.undrawn.push(views::Undrawn {
+        parent: member.parent,
+        template: member.template,
+        row: member.row,
+        slot: member.slot,
+    });
+    let missing = first.policy.clone();
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let children = core.tick_composed(0.).unwrap().children;
+    let texts = children.iter().filter_map(|command| match command {
+        Command::Minimum { parent, text } => Some((parent.clone(), text.clone().unwrap())),
+        _ => None,
+    });
+    let [(slot, text)] = &texts.collect::<Vec<_>>()[..] else {
+        panic!("{children:?}")
+    };
+    assert_eq!(
+        *text.value,
+        Value::Text("This item is not available.".into())
+    );
+
+    let mut show = |sequence, policy: &BrowserPolicy| {
+        let delta = ConfirmedDelta {
+            subscription: 1,
+            window: None,
+            request_id: None,
+            policy: Some(policy.clone()),
+            space_position: sequence,
+            user_position: None,
+            edits: vec![],
+            session: vec![],
+        };
+        let frame = Frame {
+            sequence,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![delta],
+        };
+        core.frame(frame).unwrap();
+        core.tick_composed(sequence as f64).unwrap().children
+    };
+    // An unchanged text is not written again.
+    assert_eq!(show(2, &missing), []);
+    let children = show(3, &drawn);
+    let [
+        Command::Minimum { parent, text: None },
+        Command::MountSlot { parent: filled, .. },
+        ..,
+    ] = &children[..]
+    else {
+        panic!("{children:?}")
+    };
+    assert_eq!((parent, filled), (slot, slot));
+    let children = show(4, &missing);
+    let [
+        Command::Render(Change::Unmount { .. }),
+        Command::Minimum {
+            parent,
+            text: Some(_),
+        },
+    ] = &children[..]
+    else {
+        panic!("{children:?}")
+    };
+    assert_eq!(parent, slot);
+}
+
 #[test]
 fn removing_a_provider_also_disposes_its_scalar_slots() {
     let mut first = nested_delivery(Selection::Dynamic);
@@ -1636,7 +1710,7 @@ fn check_nested_expiry(selection: Selection, first: First) {
                 .any(|c| matches!(c, Command::Minimum { text: None, .. }))
         );
     }
-    assert!(core.submit(click(nested), 3000.).is_err());
+    assert_gone(&mut core, nested, 3000.);
     assert!(core.tick_composed(4000.).unwrap().children.is_empty());
 }
 

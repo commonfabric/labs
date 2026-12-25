@@ -11,6 +11,8 @@ mod origins;
 pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
+#[cfg(target_os = "linux")]
+mod portions;
 pub(crate) mod probe;
 #[cfg(all(
     feature = "test-support",
@@ -29,7 +31,7 @@ pub use parked::{ParkedRead, is_unused};
 mod read_gate;
 mod release;
 pub(crate) use release::MigrationImage;
-pub use release::ReleaseMigration;
+pub use release::{LayoutChange, ReleaseMigration};
 pub mod groups;
 mod retention;
 mod rows;
@@ -57,8 +59,8 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
-    decode_hashed_executable, encode_executable, executable_hash,
+    CodecError, ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
+    decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -98,8 +100,13 @@ const FORMAT: &[u8] = b"6";
 /// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
 pub const COMMIT_PAGES: i32 = 12_288;
 
-/// Recovery must accept the largest commit starting just below high water.
-pub const WAL_PAGE_BOUND: u64 = 2 * COMMIT_PAGES as u64;
+/// The longest WAL that this store writes: the largest commit starting just
+/// below high water.
+const WRITTEN_PAGES: u64 = 2 * COMMIT_PAGES as u64;
+
+/// The longest WAL that recovery accepts. It is longer than `WRITTEN_PAGES`, so
+/// that a store also opens after a server with a higher high water.
+pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
 
 /// The WAL sizes, in pages, that decide when a write transaction checkpoints.
 #[derive(Clone, Copy)]
@@ -524,21 +531,34 @@ pub(crate) fn decode_retained_plan(key: PlanHash, bytes: &[u8]) -> Result<Execut
     Ok(plan)
 }
 
+/// A retained plan, or why this build cannot decode it although its bytes
+/// match its hash.
+type Retained = std::result::Result<ExecutablePlan, Undecoded>;
+
+struct Undecoded {
+    lineage: Option<LineageId>,
+    error: CodecError,
+}
+
 /// Reads the hash and executable at the start of a plan catalog row.
-fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, ExecutablePlan)> {
+fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, Retained)> {
     let key = PlanHash(row.get(0)?);
     let bytes = row
         .get_ref(1)?
         .as_blob()
         .map_err(|_| Error::Format("Invalid retained executable"))?;
-    Ok((key, decode_retained_plan(key, bytes)?))
+    let intact = || commonfabric_core_ir::bundle::content_hash(bytes) == key.0;
+    match decode_retained_plan(key, bytes) {
+        Err(Error::Plan(error)) if intact() => {
+            let lineage = executable_lineage(bytes).ok();
+            Ok((key, Err(Undecoded { lineage, error })))
+        }
+        plan => Ok((key, Ok(plan?))),
+    }
 }
 
 /// Visits one revision at a time, including plans needed only for replay.
-fn visit_retained_plans(
-    db: &Database,
-    mut visit: impl FnMut(PlanHash, ExecutablePlan),
-) -> Result<()> {
+fn visit_retained_plans(db: &Database, mut visit: impl FnMut(PlanHash, Retained)) -> Result<()> {
     db.scan("SELECT hash, executable FROM plans", [], |row| {
         let (key, plan) = retained_plan_row(row)?;
         visit(key, plan);
@@ -554,10 +574,28 @@ pub struct PlanDeclarations {
     pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
 }
 
+/// The declarations of the retained plans that this build can decode.
+#[derive(Default)]
+pub struct RetainedDeclarations {
+    pub plans: Vec<PlanDeclarations>,
+    /// The lineages of the other plans, as far as those name one.
+    undecoded: Vec<Option<LineageId>>,
+}
+
+impl RetainedDeclarations {
+    /// Whether these are the declarations of all retained plans of a lineage.
+    pub fn complete(&self, lineage: LineageId) -> bool {
+        !self
+            .undecoded
+            .iter()
+            .any(|other| other.is_none_or(|other| other == lineage))
+    }
+}
+
 struct DeclarationCache {
     version: i64,
     changes: u64,
-    plans: Arc<[PlanDeclarations]>,
+    retained: Arc<RetainedDeclarations>,
 }
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
@@ -571,8 +609,9 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     idle_projections: RefCell<Vec<Store>>,
-    /// The lineage of each retained plan. The hash of a plan fixes it.
-    lineages: Arc<Mutex<BTreeMap<PlanHash, LineageId>>>,
+    /// The lineage of each retained plan, and whether this build decodes the
+    /// plan. The hash of a plan fixes both.
+    lineages: Arc<Mutex<BTreeMap<PlanHash, (LineageId, bool)>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
@@ -1039,7 +1078,7 @@ impl Store {
 
     /// Shares immutable declarations across branch reads. Active versions,
     /// labels and overrides are resolved independently for each read.
-    pub fn retained_declarations(&self) -> Result<Arc<[PlanDeclarations]>> {
+    pub fn retained_declarations(&self) -> Result<Arc<RetainedDeclarations>> {
         // Both counters belong to this connection. Only cache committed
         // snapshots so a rollback cannot leave provisional declarations.
         let changes = self.db.db.total_changes();
@@ -1052,33 +1091,37 @@ impl Store {
             && cache.version == version
             && cache.changes == changes
         {
-            return Ok(cache.plans.clone());
+            return Ok(cache.retained.clone());
         }
-        let mut plans = Vec::new();
-        visit_retained_plans(&self.db, |hash, plan| {
-            plans.push(PlanDeclarations {
+        let mut retained = RetainedDeclarations::default();
+        visit_retained_plans(&self.db, |hash, plan| match plan {
+            Ok(plan) => retained.plans.push(PlanDeclarations {
                 hash,
                 lineage: plan.header.lineage,
                 relations: plan.relations,
                 policies: plan.policies,
-            });
+            }),
+            Err(plan) => retained.undecoded.push(plan.lineage),
         })?;
-        let plans: Arc<[_]> = plans.into();
+        let retained = Arc::new(retained);
         if committed {
             self.db.declarations.replace(Some(DeclarationCache {
                 version,
                 changes,
-                plans: plans.clone(),
+                retained: retained.clone(),
             }));
         }
-        Ok(plans)
+        Ok(retained)
     }
 
     /// Returns retained executables for adopting an installation without a descriptor.
     pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
         let mut plans = Vec::new();
         visit_retained_plans(&self.db, |_, plan| plans.push(plan))?;
-        Ok(plans)
+        plans
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|plan| Error::Plan(plan.error))
     }
 
     /// Reads each installation descriptor in lineage order, marking the
@@ -1092,7 +1135,9 @@ impl Store {
     }
 
     /// Names each retained plan and its lineage. A plan is decoded, and its
-    /// hash checked, only the first time that this store names it.
+    /// hash checked, only the first time that this store names it. The plans
+    /// that this build cannot decode come last, without those whose header it
+    /// cannot decode either.
     pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
         let hashes = self
             .db
@@ -1100,8 +1145,8 @@ impl Store {
         let mut lineages = self.lineages.lock().expect("plan lineages");
         let mut retained = Vec::with_capacity(hashes.len());
         for hash in hashes {
-            let lineage = match lineages.get(&hash) {
-                Some(&lineage) => lineage,
+            let (lineage, decodes) = match lineages.get(&hash) {
+                Some(&known) => known,
                 None => {
                     let plans = self.db.query(
                         "SELECT hash, executable FROM plans WHERE hash = ?",
@@ -1110,13 +1155,24 @@ impl Store {
                     )?;
                     let plan = plans.into_iter().next();
                     let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
-                    lineages.insert(hash, plan.header.lineage);
-                    plan.header.lineage
+                    let known = match plan {
+                        Ok(plan) => (plan.header.lineage, true),
+                        Err(plan) => match plan.lineage {
+                            Some(lineage) => (lineage, false),
+                            None => continue,
+                        },
+                    };
+                    lineages.insert(hash, known);
+                    known
                 }
             };
-            retained.push((hash, lineage));
+            retained.push((!decodes, hash, lineage));
         }
-        Ok(retained)
+        retained.sort_by_key(|(undecoded, ..)| *undecoded);
+        Ok(retained
+            .into_iter()
+            .map(|(_, hash, lineage)| (hash, lineage))
+            .collect())
     }
 
     /// Names the lineages that have an installation descriptor.
@@ -1637,7 +1693,7 @@ impl Store {
         self.wal_budget_rollbacks
     }
 
-    /// Returns the WAL test bound in bytes for this file's SQLite page size.
+    /// Returns the size in bytes that this store's WAL never passes.
     pub fn wal_bound_bytes(&self) -> u64 {
         wal_bound_bytes(self.page_size)
     }
@@ -1654,6 +1710,13 @@ impl Store {
             return Ok(());
         }
         self.checkpointer()?.truncate()
+    }
+
+    /// Fails if a copy of the log has failed since the store opened (STORE-93).
+    fn check_copies(&self) -> Result<()> {
+        self.checkpointer
+            .as_ref()
+            .map_or(Ok(()), Checkpointer::check)
     }
 
     fn checkpointer(&self) -> Result<&Checkpointer> {
@@ -1814,6 +1877,7 @@ impl Store {
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable_connection()?;
+        self.check_copies()?;
         if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
             self.reset_wal()?;
         }
@@ -1972,7 +2036,7 @@ fn page_size(db: &Database) -> Result<u64> {
 }
 
 fn wal_bound_bytes(page_size: u64) -> u64 {
-    WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
+    WAL_HEADER + WRITTEN_PAGES * (page_size + WAL_FRAME_HEADER)
 }
 
 fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
@@ -3209,6 +3273,219 @@ mod tests {
         std::fs::remove_file(dir.path().join("failed-fullfsync-shm")).unwrap();
         let reopened = Store::open(&path).unwrap();
         assert_eq!(read(&reopened.db), ["before"]);
+    }
+
+    /// A store with rows whose last byte tells which write they come from.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn scattered(path: &Path) -> Store {
+        let store = Store::open_locked(path, None, true).unwrap();
+        store
+            .db
+            .batch("CREATE TABLE IF NOT EXISTS scattered (n INTEGER PRIMARY KEY, v BLOB)")
+            .unwrap();
+        store
+    }
+
+    /// Writes every `step`th row below `rows`, each in a page of its own.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn fill(store: &mut Store, step: u32, rows: u32, byte: u8) -> Result<()> {
+        store.transact_bounded(COMMIT_PAGES, |db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO scattered
+                 WITH RECURSIVE k(n) AS (VALUES (0) UNION ALL SELECT n + ?1 FROM k WHERE n < ?2)
+                 SELECT n, CAST(zeroblob(3000) || char(?3) AS BLOB) FROM k WHERE n < ?2",
+                params![step, rows, byte],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn filled(db: &Database, byte: u8) -> u32 {
+        db.query(
+            "SELECT count(*) FROM scattered WHERE substr(v, 3001) = CAST(char(?) AS BLOB)",
+            [byte],
+            |row| row.get(0),
+        )
+        .unwrap()[0]
+    }
+
+    /// Changes the rows in the pages of the database file that end with `byte`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn lose_rows(path: &Path, page_size: u64, byte: u8, other: u8) {
+        use std::os::unix::fs::FileExt;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        for page in 1..file.metadata().unwrap().len() / page_size {
+            // The last byte of a row is the last one of its page.
+            let at = (page + 1) * page_size - 1;
+            let mut last = [0];
+            file.read_exact_at(&mut last, at).unwrap();
+            if last == [byte] {
+                file.write_all_at(&[other], at).unwrap();
+            }
+        }
+    }
+
+    /// Opens the database file without its log.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn without_log(path: &Path) -> Store {
+        for suffix in ["-wal", "-shm", "-synced"] {
+            let log = lock::sidecar(path, suffix);
+            if log.exists() {
+                std::fs::remove_file(log).unwrap();
+            }
+        }
+        scattered(path)
+    }
+
+    /// The kernel reports a failed write once. A portion that passed over the
+    /// error would let the next sync succeed without the data.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_store_32_a_large_write_fails_if_the_disk_refuses_a_portion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("portions");
+        let mut store = scattered(&path);
+        let refused = |write: &mut dyn FnMut() -> Result<()>| {
+            let error =
+                probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, write).unwrap_err();
+            assert!(
+                matches!(&error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE),
+                "{error:?}"
+            );
+        };
+        // 800 rows need more than one portion of the log.
+        refused(&mut || fill(&mut store, 1, 800, b'a'));
+        assert_eq!(filled(&store.db, b'a'), 0);
+        fill(&mut store, 1, 800, b'a').unwrap();
+        store.checkpointer().unwrap().backfill().unwrap();
+        // 100 rows fit in one, but lie in more than 32 places of the store.
+        probe::with_failed_fullfsync(probe::FullSyncFailure::Portion, || {
+            fill(&mut store, 8, 800, b'b')
+        })
+        .unwrap();
+        refused(&mut || store.checkpointer().unwrap().backfill());
+        drop(store);
+        let store = scattered(&path);
+        store.checkpointer().unwrap().backfill().unwrap();
+        drop(store);
+        let store = without_log(&path);
+        assert_eq!(
+            [filled(&store.db, b'a'), filled(&store.db, b'b')],
+            [700, 100]
+        );
+    }
+
+    /// SQLite's writes and syncs have to reach the coordination of all spaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn t_store_32_sqlite_writes_in_portions_and_announces_small_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = scattered(&dir.path().join("announced"));
+        fill(&mut store, 1, 800, b'a').unwrap();
+        store.checkpointer().unwrap().backfill().unwrap();
+
+        let disk = portions::tests::OwnDisk::new();
+        // The first commit after a complete copy also syncs a new log header.
+        fill(&mut store, 8, 800, b'b').unwrap();
+        assert_eq!(disk.counts(), [2, 0]);
+        fill(&mut store, 8, 8, b'c').unwrap();
+        assert_eq!(disk.counts(), [3, 0]);
+        // More than 1 MiB is a large write itself.
+        fill(&mut store, 1, 800, b'd').unwrap();
+        assert_eq!(disk.counts(), [3, 0]);
+        store.checkpointer().unwrap().backfill().unwrap();
+        let [_, copied] = disk.counts();
+        // 800 pages in one place are 3 MiB.
+        assert!((3..=6).contains(&copied), "{copied} portions");
+
+        fill(&mut store, 8, 800, b'e').unwrap();
+        let [commits, _] = disk.counts();
+        let waited = disk.beside_a_stalled_commit(|| {
+            store.checkpointer().unwrap().backfill().unwrap();
+        });
+        let [after, scattered] = disk.counts();
+        assert_eq!(after, commits + 1);
+        // 100 places, and those of the indexes above them.
+        let portions = u32::try_from(scattered - copied).unwrap();
+        assert!((3..=4).contains(&portions), "{portions} portions");
+        assert!(waited >= portions::tests::OwnDisk::PATIENCE * portions);
+
+        let waited = disk.beside_a_stalled_commit(|| fill(&mut store, 1, 800, b'f').unwrap());
+        assert!(
+            waited >= portions::tests::OwnDisk::PATIENCE * 2,
+            "{waited:?}"
+        );
+    }
+
+    /// The kernel can report a page that a copy lost to the next copy, which
+    /// starts after the frames of the first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn t_store_33_after_a_failed_copy_the_whole_log_counts_again() {
+        let mut failures = vec![probe::FullSyncFailure::Copy];
+        if cfg!(target_os = "linux") {
+            failures.push(probe::FullSyncFailure::Portion);
+        }
+        for failure in failures {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("lost");
+            let mut store = scattered(&path);
+            fill(&mut store, 1, 100, b'a').unwrap();
+            let mut before = store.reader().unwrap();
+            before
+                .read(|snapshot| {
+                    filled(snapshot.db, b'a');
+                    fill(&mut store, 2, 100, b'b')?;
+                    // This copy ends at the snapshot, without a sync of the store.
+                    store.checkpointer()?.backfill()
+                })
+                .unwrap();
+            lose_rows(&path, store.page_size, b'a', b'z');
+            let count = |reader: &mut Reader| {
+                let rows = |snapshot: &Snapshot<'_>| Ok(b"abz".map(|b| filled(snapshot.db, b)));
+                reader.read(rows).unwrap()
+            };
+            assert_eq!(count(&mut before), [0, 50, 50], "{failure:?}");
+            store.db.batch("PRAGMA shrink_memory").unwrap();
+            assert_eq!(filled(&store.db, b'z'), 50);
+
+            let copy = |store: &Store| store.checkpointer().unwrap().backfill();
+            let refused = probe::with_failed_fullfsync(failure, || copy(&store));
+            assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
+            // Its connection still has the lost pages in memory.
+            assert_eq!(filled(&store.db, b'z'), 50);
+            let refused = fill(&mut store, 100, 100, b'c');
+            assert!(
+                matches!(refused, Err(Error::CheckpointClosed)),
+                "{refused:?}"
+            );
+            assert!(copy(&store).is_err());
+            drop(store);
+
+            // The first reader still has the index of the log open.
+            let mut store = scattered(&path);
+            assert_eq!(
+                count(&mut store.reader().unwrap()),
+                [50, 50, 0],
+                "{failure:?}"
+            );
+            fill(&mut store, 100, 100, b'c').unwrap();
+            copy(&store).unwrap();
+            drop((before, store));
+            let store = without_log(&path);
+            assert_eq!(
+                b"abc".map(|byte| filled(&store.db, byte)),
+                [50, 49, 1],
+                "{failure:?}"
+            );
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

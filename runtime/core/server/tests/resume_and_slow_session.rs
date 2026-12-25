@@ -171,6 +171,7 @@ impl Server {
             },
             positions,
             include_changes: false,
+            session_values: vec![],
         });
         socket
             .send(Message::Binary(request.encode().unwrap().into()))

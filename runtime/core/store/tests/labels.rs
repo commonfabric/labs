@@ -14,10 +14,10 @@ use commonfabric_core_ir::plan::{
     RelationId, RelationSource, RowKind, Scope, StorageClass, Text, TypeDef, TypeId, atom_kind,
 };
 use commonfabric_core_kernel::{
-    Atom, Clearance, DeclaredPolicy, DerivedIntegrity, ExchangeUnit, ExternalIngest, FactoredLabel,
-    FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation, IntegrityPattern, Label,
-    LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment, can_write, check_flows,
-    make_principal,
+    Atom, Clearance, CommandCapture, DeclaredPolicy, DerivedIntegrity, ExchangeUnit,
+    ExternalIngest, FactoredLabel, FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation,
+    IntegrityPattern, Label, LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment,
+    can_write, check_flows, make_principal,
 };
 use commonfabric_core_store::{
     LabelClassId, LabelClasses,
@@ -658,6 +658,42 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
     assert_eq!(decision_matrix(&labels, classes, &claim), before);
 }
 
+/// The author of a value does not matter. A class that the table does not have
+/// is not public.
+#[test]
+fn a_class_is_public_if_it_restricts_no_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(directory.path().join("public")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut private_by = private("alice");
+    private_by.integrity.push(authored("alice"));
+    let expiring = Label {
+        confidentiality: vec![vec![Atom::Expires(20)]],
+        ..Default::default()
+    };
+    let by = Label {
+        integrity: vec![authored("alice")],
+        ..Default::default()
+    };
+    let shapes = [Label::default(), by, private("alice"), private_by, expiring];
+    let classes = labels
+        .write(&mut store, |tx| {
+            shapes
+                .map(|label| tx.intern_class(label))
+                .into_iter()
+                .collect()
+        })
+        .unwrap();
+    let public = |id: &LabelClassId| labels.is_public(*id);
+    let classes: Vec<LabelClassId> = classes;
+    let unknown = classes.iter().max().unwrap() + 1;
+    assert_eq!(
+        classes.iter().map(public).collect::<Vec<_>>(),
+        [true, true, false, false, false]
+    );
+    assert!(!public(&unknown));
+}
+
 /// A projection looks classes up in the table while the store adds others.
 #[test]
 fn a_shared_class_table_keeps_the_classes_that_it_was_taken_with() {
@@ -1035,6 +1071,47 @@ fn store_11_locates_nested_atom_variant_and_type_errors() {
         assert!(error.detail.as_deref().unwrap().contains(detail), "{error}");
         assert_eq!(error.offset, offset, "{error}");
     }
+}
+
+/// LABEL-129. A server that cannot read these bytes cannot open the space, so
+/// their form may not change.
+#[test]
+fn the_stored_evidence_of_a_press_keeps_its_bytes() {
+    let claim = IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+        kernel_name: "kernel".into(),
+        subject: "did:ada".into(),
+        surface: "bakery".into(),
+        event_id: "e1".into(),
+        value_digest: [2; 32],
+    }));
+    // The version of the record, the kind of atom, and a map in MessagePack.
+    let mut bytes = b"\x01\x01\x81\xb1prompt_slot_bound\x85".to_vec();
+    bytes.extend(b"\xabkernel_name\xa6kernel\xa7subject\xa7did:ada");
+    bytes.extend(b"\xa7surface\xa6bakery\xa8event_id\xa2e1");
+    bytes.extend(b"\xacvalue_digest\xdc\x00\x20");
+    bytes.extend([2; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("press");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let label = Label {
+        confidentiality: vec![],
+        integrity: vec![claim.clone()],
+    };
+    let class = labels
+        .write(&mut store, |tx| tx.intern_class(label))
+        .unwrap();
+    let stored: Vec<u8> = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT atom FROM label_atoms", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, bytes);
+    drop((labels, store));
+    let store = Store::open(&path).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let label = labels.label(class).unwrap();
+    let shape = labels.dictionary().resolve(label).unwrap();
+    assert_eq!(shape.integrity(), [claim]);
 }
 
 #[test]

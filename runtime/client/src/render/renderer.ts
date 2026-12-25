@@ -3,6 +3,7 @@ import { takeActivation } from "@commonfabric/ui-handles";
 
 import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
+import { PendingEdits, reportsEntry } from "./editing.ts";
 import { bindLink } from "./links.ts";
 import {
   bindGuest,
@@ -86,6 +87,12 @@ const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
   ],
   ["cf-markdown", new Map([["cf-checkbox-change", ["checked", "index"]]])],
   ["cf-message-input", new Map([["cf-send", ["message"]]])],
+  [
+    "cf-person-input",
+    new Map([["cf-pick-address", ["address"]], ["cf-pick-principal", [
+      "value",
+    ]]]),
+  ],
   ["cf-principal-input", new Map([["cf-change", ["value"]]])],
   ["cf-select", new Map([["cf-change", ["value"]], ["change", ["value"]]])],
   ["cf-submit-input", new Map([["submit", ["text", "value"]]])],
@@ -114,11 +121,17 @@ const EDITING_EVENTS = new Set([
 interface TemplateEntry {
   readonly definition: TemplateDef;
   readonly constants: ReadonlyMap<number, unknown>;
-  blueprint?: Blueprint | string;
+
+  /** The blueprint, or why there is none, outside and inside a drawing. */
+  readonly blueprints: Map<boolean, Blueprint | string>;
 }
 
 interface MountSlot {
   readonly anchor: DomNode;
+
+  /** Whether the content is part of a drawing. */
+  readonly drawing: boolean;
+
   child?: Mounted;
 }
 
@@ -137,6 +150,10 @@ interface Region extends MountSlot {
 interface List {
   readonly windowId: number;
   readonly anchor: DomNode;
+
+  /** Whether the items are parts of a drawing. */
+  readonly drawing: boolean;
+
   readonly items: Map<ListKey, Mounted>;
 }
 
@@ -163,17 +180,14 @@ interface HoleWriter {
   readonly editingValue: boolean;
   readonly write: (value: unknown) => boolean;
 
+  /** The latest value from the core for a control that a person can edit. */
+  latest?: unknown;
+
   /** Names that `write` restores before its component receives the value. */
   readonly shape?: ValueShape;
 
   /** Names the declaration a style sink refuses in a value. */
   readonly refused?: ReturnType<typeof makeWriter>["refused"];
-}
-
-/** One mounted editor's most recent local edit. */
-interface Editor {
-  /** Local revision, including edits that repeat a value. */
-  revision: number;
 }
 
 const activations = new WeakMap<RenderEvent, () => boolean>();
@@ -221,35 +235,16 @@ export function activation(event: RenderEvent) {
   return activations.get(event);
 }
 
-// Keep the originating editor off the wire. A submit and its immediate
-// value echoes share this record only for the lifetime of those objects.
-const edits = new WeakMap<RenderEvent | Change, {
-  editor: Editor;
-  revision: number;
-  value: string;
-}>();
-
-/** Associates a gesture's own value echoes with the editor that sent it. */
-export function trackEditReply(
-  gesture: RenderEvent,
-  changes: readonly Change[],
-) {
-  const edit = edits.get(gesture);
-  if (!edit || edit.revision === edit.editor.revision) return;
-  for (const change of changes) {
-    if (change.kind === "SetHole" && change.value === edit.value) {
-      edits.set(change, edit);
-    }
-  }
-}
-
-/** A write suspended until the editing control finishes composing. */
+/** A write that waits until it can no longer replace text a person enters. */
 interface DeferredWrite {
   /** Latest core value for the writer, including resets. */
   readonly value: unknown;
 
   /** Address of the command that supplied the deferred value. */
   readonly issue: SinkIssue;
+
+  /** Gesture whose immediate result supplied the value, if one did. */
+  readonly gesture?: RenderEvent;
 }
 
 /** A bound instance whose nodes are still staged in a fragment. */
@@ -265,6 +260,67 @@ interface Destination {
   readonly owner?: Mounted;
   readonly slot?: Slot | Region;
   readonly list?: List;
+}
+
+/**
+ * Whether a template mounted here belongs to an instance that the page shows or
+ * to a pattern nested in it, and not to the page's own plan.
+ */
+function embedded({ owner, slot }: Destination): boolean {
+  while (slot?.kind !== "slot" && owner) ({ owner, slot } = owner);
+  return slot?.kind === "slot";
+}
+
+/** A mounted control that asks for a review, with the values that it shows. */
+export interface ReviewTarget {
+  planHash: string;
+  templateHash: string;
+
+  /** Projection slot of the owning list, or zero for the subscription. */
+  windowId: number;
+
+  handler: number;
+  node: number;
+
+  /** Surface name from the signed template's constants. */
+  pattern: string;
+
+  /** Action name on this control. */
+  action: string;
+
+  /** Evidence names declared on the surface, in order. */
+  integrity: readonly string[];
+
+  /** Key of the owning row. The server's answer can replace one made here. */
+  readonly owningRow: string | undefined;
+
+  /** What the page showed for each hole when it made this target. */
+  disclosed: Record<string, string>;
+
+  view: number;
+  columns: ReadonlyMap<string, number>;
+
+  /** Names of the disclosed string literal unions, by hole and tag. */
+  cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
+
+  /** A challenge protocol can prepare the binding before activation. */
+  onFocus: boolean;
+
+  /** Native submit events can originate outside the submitter. */
+  form: boolean;
+
+  /**
+   * Whether the field of a disclosed hole shows what a person entered, and no
+   * answer can still confirm it.
+   */
+  settled: (hole: string) => boolean;
+
+  /**
+   * Writes the core's value into each disclosed field that still shows what a
+   * person entered, although the core has made something else of it. A press
+   * that such a field had refused can then succeed.
+   */
+  showCurrent: () => void;
 }
 
 /** Browser callbacks for declared gestures and core-side refusals. */
@@ -289,42 +345,12 @@ export interface RendererOptions {
 
   /** Captures the confirmed disclosure while a browser control is pressed. */
   readonly onReviewPress?: (
-    target: Parameters<NonNullable<RendererOptions["onReview"]>>[0],
+    target: ReviewTarget,
   ) => (() => boolean) | undefined;
 
-  readonly onReview?: (target: {
-    planHash: string;
-    templateHash: string;
-
-    /** Projection slot of the owning list, or zero for the subscription. */
-    windowId: number;
-
-    handler: number;
-    node: number;
-
-    /** Surface name from the signed template's constants. */
-    pattern: string;
-
-    /** Action name on this control. */
-    action: string;
-
-    /** Evidence names declared on the surface, in order. */
-    integrity: readonly string[];
-
-    owningRow?: string;
-    disclosed: Record<string, string>;
-    view: number;
-    columns: ReadonlyMap<string, number>;
-
-    /** Names of the disclosed string literal unions, by hole and tag. */
-    cases: ReadonlyMap<string, ReadonlyMap<number, string>>;
-
-    /** A challenge protocol can prepare the binding before activation. */
-    onFocus: boolean;
-
-    /** Native submit events can originate outside the submitter. */
-    form: boolean;
-  }) => ((event: RenderEvent) => void) | undefined;
+  readonly onReview?: (
+    target: ReviewTarget,
+  ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
   readonly onEvent?: (event: RenderEvent) => void;
@@ -332,7 +358,7 @@ export interface RendererOptions {
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
-  /** Receives rejected writes flushed after an IME composition ends. */
+  /** Receives rejected writes that waited for a composition or an answer. */
   readonly onDeferredIssue?: (issue: SinkIssue) => void;
 
   readonly components?: ComponentBindingRegistry;
@@ -340,20 +366,22 @@ export interface RendererOptions {
   /** Uploads selections and reads files for the mounted session. */
   readonly files?: FileSession;
 
-  /** Binds a code editor to the coordinates of its value hole. */
+  /**
+   * Binds a code editor to the coordinates of its value hole. `embedded` says
+   * that the template belongs to an instance or a pattern inside the page, whose
+   * views and holes are counted separately from the page's own.
+   */
   readonly bindEditor?: (
     element: DomElement,
     planHash: string,
     view: number,
     hole: HoleId,
+    embedded: boolean,
   ) => (() => void) | undefined;
 }
 
-/** Local refusal before a component consumes the gesture or its draft. */
-export const changedReview = {
-  class: "guard",
-  detail: "The action changed. Review it and try again.",
-} as const;
+/** The page no longer shows what the person saw when they made a gesture. */
+export const changedReview = { class: "evidence" } as const;
 
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
@@ -365,6 +393,7 @@ export class Renderer {
   }
 
   readonly #pendingDisplays: PendingDisplays;
+  readonly #pendingEdits: PendingEdits;
   readonly #document: DomHost;
   readonly #root: DomContainer;
   readonly #observeTransitions: ReturnType<typeof observeTransitions>;
@@ -373,9 +402,9 @@ export class Renderer {
   readonly #instances = new Map<InstanceId, Mounted>();
   readonly #roots = new Set<Mounted>();
   readonly #deferredWrites = new Map<HoleWriter, DeferredWrite>();
-  readonly #editors = new WeakMap<DomNode, Editor>();
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
+  readonly #afterComposition: EventListener;
   #composing: DomNode | null = null;
   #applying = false;
   #disposed = false;
@@ -388,6 +417,7 @@ export class Renderer {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
+    this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
@@ -402,17 +432,27 @@ export class Renderer {
     }
     this.#startComposition = (event) => {
       this.#composing = event.target as DomNode | null;
+      if (this.#composing) this.#pendingEdits.compose(this.#composing);
     };
     this.#endComposition = (event) => {
-      if (event.target === this.#composing) this.#finishComposition();
+      if (event.target === this.#composing) this.#composing = null;
     };
+    // The control reports the composed text between these two listeners, so
+    // the value that waited cannot replace it first.
+    this.#afterComposition = () => this.#writeDeferred();
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
+    root.addEventListener("compositionend", this.#afterComposition);
   }
 
   /** Presentation of submitted gestures until their outcomes arrive. */
   get pendingDisplays() {
     return this.#pendingDisplays;
+  }
+
+  /** Text controls whose gestures the host reports as sent and answered. */
+  get pendingEdits() {
+    return this.#pendingEdits;
   }
 
   /** Registers an immutable decoded template and its plan's constant table. */
@@ -425,12 +465,20 @@ export class Renderer {
     let plan = this.#templates.get(key.planHash);
     if (!plan) this.#templates.set(key.planHash, plan = new Map());
     if (!plan.has(key.templateId)) {
-      plan.set(key.templateId, { definition, constants });
+      plan.set(key.templateId, {
+        definition,
+        constants,
+        blueprints: new Map(),
+      });
     }
   }
 
-  /** Applies commands in order and returns the addresses of refused writes. */
-  apply(changes: readonly Change[]): RenderIssue[] {
+  /**
+   * Applies commands in order and returns the addresses of refused writes.
+   *
+   * @param gesture The gesture whose submission returned these commands.
+   */
+  apply(changes: readonly Change[], gesture?: RenderEvent): RenderIssue[] {
     this.#assertOpen();
     if (this.#applying) {
       throw new Error(
@@ -446,6 +494,7 @@ export class Renderer {
           change,
           changeIndex,
           (issue) => issues.push({ ...issue, changeIndex }),
+          gesture,
         );
         if (fault) issues.push({ kind: fault, changeIndex });
       }
@@ -478,6 +527,7 @@ export class Renderer {
       this.#endComposition,
       true,
     );
+    this.#root.removeEventListener("compositionend", this.#afterComposition);
     this.#templates.clear();
   }
 
@@ -489,6 +539,7 @@ export class Renderer {
     change: Change,
     changeIndex: number,
     report: Report,
+    gesture?: RenderEvent,
   ): Fault | undefined {
     switch (change.kind) {
       case "Mount":
@@ -515,6 +566,8 @@ export class Renderer {
       case "Refused":
         this.#options.onRefused?.(change);
         return;
+      case "Baseline":
+        return;
       case "Unmount":
       case "SetHole":
       case "SetRegion": {
@@ -532,6 +585,7 @@ export class Renderer {
           change,
           changeIndex,
           report,
+          gesture,
         );
       }
       case "ListInsert":
@@ -579,7 +633,12 @@ export class Renderer {
     ) {
       return "invalid-change";
     }
-    const prepared = this.#prepare(change.instance, change.templateKey, report);
+    const prepared = this.#prepare(
+      change.instance,
+      change.templateKey,
+      destination,
+      report,
+    );
     if (typeof prepared === "string") return prepared;
     if (prepared) this.#attach(prepared, destination, report);
   }
@@ -588,26 +647,30 @@ export class Renderer {
   #prepare(
     instance: InstanceRef,
     templateKey: TemplateKey,
+    destination: Destination,
     report: Report,
   ): Prepared | Fault | undefined {
     const entry = this.#templates.get(templateKey.planHash)?.get(
       templateKey.templateId,
     );
     if (!entry) return "unknown-target";
-    if (entry.blueprint === undefined) {
+    const { drawing = false } = destination.slot ?? destination.list ?? {};
+    let blueprint = entry.blueprints.get(drawing);
+    if (blueprint === undefined) {
       try {
-        entry.blueprint = compileTemplate(
+        blueprint = compileTemplate(
           this.#document,
           entry.definition,
           entry.constants,
+          drawing,
         );
       } catch (error) {
-        entry.blueprint = error instanceof TemplateCompileError
+        blueprint = error instanceof TemplateCompileError
           ? error.message
           : "Could not compile template";
       }
+      entry.blueprints.set(drawing, blueprint);
     }
-    const blueprint = entry.blueprint;
     if (typeof blueprint === "string") {
       report({ kind: "invalid-template", templateKey, message: blueprint });
       return;
@@ -620,6 +683,7 @@ export class Renderer {
         entry.constants,
         instance,
         templateKey,
+        destination,
         cleanups,
         report,
       );
@@ -640,6 +704,7 @@ export class Renderer {
     constants: ReadonlyMap<number, unknown>,
     instance: InstanceRef,
     templateKey: TemplateKey,
+    destination: Destination,
     cleanups: (() => void)[],
     report: Report,
   ): Prepared {
@@ -735,6 +800,7 @@ export class Renderer {
             templateKey.planHash,
             view,
             hole,
+            embedded(destination),
           );
           if (release) cleanups.push(release);
         }
@@ -824,21 +890,24 @@ export class Renderer {
       }
     }
     const regions = blueprint.regions.map((
-      { path, arms, fallback },
+      { path, arms, fallback, drawing },
     ): Region => ({
       kind: "region",
       anchor: atPath(fragment, path),
+      drawing,
       arms,
       fallback,
     }));
-    const lists = blueprint.lists.map(({ path, windowId }) => ({
+    const lists = blueprint.lists.map(({ path, windowId, drawing }) => ({
       windowId,
       anchor: atPath(fragment, path),
+      drawing,
       items: new Map<ListKey, Mounted>(),
     }));
     const slots = blueprint.slots.map((path): Slot => ({
       kind: "slot",
       anchor: atPath(fragment, path),
+      drawing: false,
     }));
     for (
       const [bindingIndex, { path, eventType, handles, payload, review, guest }]
@@ -865,7 +934,7 @@ export class Renderer {
         }));
         continue;
       }
-      const editor = this.#bindEditor(element, eventType, cleanups);
+      this.#pendingEdits.bind(element, eventType, cleanups, !review);
       let challenge: ((event: RenderEvent) => void) | undefined;
       const target = (onFocus: boolean) => {
         if (!review || this.#disposed || this.#applying) return;
@@ -878,7 +947,7 @@ export class Renderer {
           const hole = definition.holes.get(id)!;
           columns.set(String(id), hole.field);
           if (hole.cases) cases.set(String(id), hole.cases);
-          const value = mounted.shown.get(id);
+          const value = this.#displayed(mounted, id, element);
           if (value === undefined) return;
           disclosed[id] = String(value);
         }
@@ -888,11 +957,20 @@ export class Renderer {
           form: element.localName === "form",
           windowId: owner?.list?.windowId ?? 0,
           planHash: templateKey.planHash,
-          owningRow: owner?.item?.key.toString(),
+          get owningRow() {
+            return owner?.item?.key.toString();
+          },
           disclosed,
           view,
           columns,
           cases,
+          settled: (hole: string) =>
+            this.#entries(mounted, [Number(hole)], element)
+              .some(({ node }) => this.#pendingEdits.settled(node)),
+          showCurrent: () =>
+            this.#showCurrent(
+              this.#entries(mounted, review.discloses, element),
+            ),
         };
       };
       const focus = (focusEvent?: Event) => {
@@ -901,6 +979,13 @@ export class Renderer {
         if (current) challenge = this.#options.onReview?.(current);
       };
       if (review) {
+        for (const id of review.discloses) {
+          for (const { node, editingValue } of holes.get(id) ?? []) {
+            if (editingValue) {
+              this.#pendingEdits.follow(node as DomElement, cleanups);
+            }
+          }
+        }
         if (this.#presses && element instanceof Element) {
           cleanups.push(this.#presses.bind(element, eventType, () => {
             const start = target(false);
@@ -935,7 +1020,6 @@ export class Renderer {
           event,
           handles,
           payload,
-          editor,
           !!review,
           review
             ? (event) => {
@@ -1129,9 +1213,9 @@ export class Renderer {
     change: Extract<Change, { kind: "SetHole" }>,
     changeIndex: number,
     report: Report,
+    gesture?: RenderEvent,
   ): Fault | undefined {
     const { hole, value } = change;
-    const edit = edits.get(change);
     const writers = mounted.holes.get(hole);
     if (!writers) return "unknown-target";
     const issue = {
@@ -1143,19 +1227,23 @@ export class Renderer {
     let accepted = true;
     let declaration: string | undefined;
     for (const writer of writers) {
-      const { node, editingValue, write, refused } = writer;
-      // Other destinations of this hole still need the prediction.
-      if (editingValue && edit && edit.editor === this.#editors.get(node)) {
+      const { node, editingValue, refused } = writer;
+      if (editingValue) writer.latest = value;
+      // Other destinations of this hole still show the value.
+      if (this.#isOlder(writer, gesture) || this.#isComposing(writer)) {
+        this.#deferredWrites.set(writer, {
+          value,
+          issue: deferredIssue,
+          gesture,
+        });
         continue;
       }
-      if (editingValue && this.#composing && node.contains(this.#composing)) {
-        this.#deferredWrites.set(writer, { value, issue: deferredIssue });
-        continue;
-      }
-      if (!write(value)) {
+      this.#deferredWrites.delete(writer);
+      if (!writer.write(value)) {
         accepted = false;
         declaration ??= refused?.(value, false);
       }
+      if (editingValue) this.#pendingEdits.written(node, gesture);
     }
     if (!accepted) report({ ...issue, ...naming(declaration) });
     // A review discloses the name that the component received.
@@ -1170,17 +1258,72 @@ export class Renderer {
     } else mounted.shown.delete(hole);
   }
 
-  /** Applies the latest suspended value for each editing destination. */
-  #finishComposition(): void {
-    this.#composing = null;
-    const writes = [...this.#deferredWrites];
-    this.#deferredWrites.clear();
+  /**
+   * Returns the fields that show something else than the core's value for one
+   * of the holes. The text of the pressed control itself is its input, unless
+   * a handler also receives its edits.
+   */
+  #entries(
+    mounted: Mounted,
+    holes: readonly HoleId[],
+    pressed: DomNode,
+  ): HoleWriter[] {
+    const edits = this.#pendingEdits;
+    return holes.flatMap((id) => mounted.holes.get(id) ?? []).filter((writer) =>
+      writer.editingValue &&
+      (edits.entered(writer.node) || this.#deferredWrites.has(writer)) &&
+      (writer.node !== pressed || edits.reported(pressed))
+    );
+  }
+
+  /** Returns the value that the page shows for a hole at a press. */
+  #displayed(mounted: Mounted, hole: HoleId, pressed: DomNode): unknown {
+    const [edited] = this.#entries(mounted, [hole], pressed);
+    if (!edited) return mounted.shown.get(hole);
+    const { node } = edited;
+    return this.#options.components?.readText?.(node as DomElement) ??
+      Reflect.get(node, "value");
+  }
+
+  /** Writes the core's value into each control that shows a superseded one. */
+  #showCurrent(writers: readonly HoleWriter[]): void {
+    for (const writer of writers) {
+      const { node, latest } = writer;
+      if (this.#isComposing(writer) || !this.#pendingEdits.yields(node)) {
+        continue;
+      }
+      writer.write(latest);
+      this.#pendingEdits.written(node);
+    }
+  }
+
+  /** Returns whether a value could replace newer text of a control. */
+  #isOlder(writer: HoleWriter, gesture?: RenderEvent): boolean {
+    const waiting = this.#deferredWrites.has(writer);
+    return writer.editingValue &&
+      this.#pendingEdits.holds(writer.node, waiting, gesture);
+  }
+
+  /** Returns whether a write would replace text that a person composes. */
+  #isComposing({ node, editingValue }: HoleWriter): boolean {
+    return editingValue && this.#composing !== null &&
+      node.contains(this.#composing);
+  }
+
+  /** Applies the latest value of each destination that need not wait. */
+  #writeDeferred(): void {
+    const writes = [...this.#deferredWrites].filter(([writer, write]) =>
+      !this.#isOlder(writer, write.gesture) && !this.#isComposing(writer)
+    );
+    if (!writes.length) return;
+    for (const [writer] of writes) this.#deferredWrites.delete(writer);
     const rejected = new Set<SinkIssue>();
     const wasApplying = this.#applying;
     this.#applying = true;
     try {
-      for (const [writer, { value, issue }] of writes) {
+      for (const [writer, { value, issue, gesture }] of writes) {
         if (!writer.write(value)) rejected.add(issue);
+        this.#pendingEdits.written(writer.node, gesture);
       }
     } finally {
       this.#applying = wasApplying;
@@ -1205,16 +1348,15 @@ export class Renderer {
     if (templateId === undefined) {
       if (region.child) this.#unmount(region.child);
     } else {
+      const destination = { owner: mounted, slot: region };
       const prepared = this.#prepare(
         { instance: mounted.instance, region: change.region },
         { planHash: mounted.templateKey.planHash, templateId },
+        destination,
         report,
       );
       if (typeof prepared === "string") return prepared;
-      if (
-        !prepared ||
-        !this.#attach(prepared, { owner: mounted, slot: region }, report)
-      ) {
+      if (!prepared || !this.#attach(prepared, destination, report)) {
         return;
       }
     }
@@ -1326,28 +1468,6 @@ export class Renderer {
     restore?.();
   }
 
-  /** Shares a revision across the text gestures of one mounted control. */
-  #bindEditor(
-    element: DomElement,
-    eventType: string,
-    cleanups: (() => void)[],
-  ): Editor | undefined {
-    if (
-      (eventType !== "cf-input" && eventType !== "cf-change") ||
-      (element.localName !== "cf-input" && element.localName !== "cf-textarea")
-    ) return;
-    const editor = this.#editors.get(element) ?? { revision: 0 };
-    this.#editors.set(element, editor);
-    if (eventType === "cf-change") {
-      // A debounced change may still be buffered when a reply arrives.
-      // Capture native input before the component schedules its change.
-      const advance = () => editor.revision++;
-      element.addEventListener("input", advance, true);
-      cleanups.push(() => element.removeEventListener("input", advance, true));
-    }
-    return editor;
-  }
-
   #dispatch(
     instance: InstanceRef,
     element: DomElement,
@@ -1355,7 +1475,6 @@ export class Renderer {
     event: Event,
     handleNames: readonly string[],
     payloadNames: readonly string[],
-    editor: Editor | undefined,
     reviewed: boolean,
     send: RendererOptions["onEvent"],
   ): void {
@@ -1409,6 +1528,23 @@ export class Renderer {
       (event.type !== "cf-change" || !Object.is(event.target, element) ||
         typeof payload.value !== "string" || !parseDid(payload.value))
     ) return;
+    // A finder's pick is one reference and nothing else: a principal, or
+    // the address the viewer matched or typed.
+    // It is read from the event, not from what the handler takes of it: a
+    // handler that takes nothing is still called for a pick, and only one.
+    if (element.localName === "cf-person-input") {
+      const principal = event.type === "cf-pick-principal";
+      const picked = payloadValue(
+        this.#options.components,
+        element,
+        event,
+        principal ? "value" : "address",
+      );
+      if (
+        typeof picked !== "string" ||
+        !(principal ? parseDid(picked) : picked)
+      ) return;
+    }
     const gesture: RenderEvent = {
       instance,
       bindingIndex,
@@ -1416,12 +1552,8 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    if (editor && Object.is(event.target, element)) {
-      const value = payload.value ?? payload.detail ?? handles.value;
-      if (typeof value === "string") {
-        edits.set(gesture, { editor, revision: ++editor.revision, value });
-      }
-    }
+    const edited = reportsEntry(element, event.type);
+    this.#pendingEdits.capture(gesture, edited ? element : undefined);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)

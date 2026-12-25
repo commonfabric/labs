@@ -87,7 +87,6 @@ impl Read<'_> {
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
-        audience: views::LinkAudience,
         image: &mut views::Image,
         links: &mut links::LinkWindow,
         targets: &mut BTreeSet<Target>,
@@ -96,7 +95,6 @@ impl Read<'_> {
             links.release_checked(
                 plan,
                 self.actor,
-                audience,
                 Some((
                     |handle| resolver.inside(self.store, handle),
                     |url: &str| resolver.outside(url),
@@ -108,14 +106,7 @@ impl Read<'_> {
                 *links = Default::default();
             }
         } else {
-            links.release(
-                plan,
-                self.actor,
-                audience,
-                self.host.links.as_deref(),
-                image,
-                targets,
-            );
+            links.release(plan, self.actor, self.host.links.as_deref(), image, targets);
         }
     }
 
@@ -490,10 +481,15 @@ impl Read<'_> {
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
-        self.host
-            .bind_local_roles(plan, self.policy, self.session, projection, |id| {
-                crate::describe::visible(self.store, self.actor.principal, self.labels, id)
-            })?;
+        self.host.bind_local_roles(
+            plan,
+            self.policy,
+            self.session,
+            projection,
+            self.labels,
+            columns::Source::Store(self.store),
+            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+        )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
@@ -522,7 +518,7 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
-            homes.bind_selected(
+            let supplied = homes.bind_selected(
                 verified,
                 world,
                 &session,
@@ -550,8 +546,13 @@ impl Read<'_> {
                 .clone()
                 .map(|host| host as std::rc::Rc<dyn commonfabric_core_exec::requests::Host>);
             let before_handles = demand.targets_read.len();
+            // A page with a text editor stays here even if one of its parts
+            // reads an instance. Any other page here needs only the instances
+            // that its own views look up.
+            let has_editor = !plan.interface.text_editors.is_empty();
             let externals = provider::resolve_external_handles(
                 verified,
+                &supplied,
                 world,
                 &session,
                 self.identity,
@@ -562,6 +563,7 @@ impl Read<'_> {
                     .get(&self.actor.id)
                     .map(Arc::as_ref),
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
+                &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
@@ -899,11 +901,16 @@ impl Read<'_> {
             {
                 return Err(Box::new(UnavailableProjection));
             }
+            // A view that cannot be computed without its wish ends and leaves
+            // the others of this session open. A view of an embedded instance
+            // returns when the wish does.
             if matches!(walk, Err(Refusal::Refused))
-                && demand.projected_only
-                && counters
-                    .refused_wish
-                    .is_some_and(|id| demand.wishes.contains(&id))
+                && counters.refused_wish.is_some_and(|id| {
+                    demand.projected_only && demand.wishes.contains(&id)
+                        || supplied.get(&id).is_some_and(|value| {
+                            matches!(*value.value, commonfabric_core_exec::Value::Reason(_))
+                        })
+                })
             {
                 return Err(Box::new(roots::WishRefused));
             }
@@ -941,7 +948,6 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            let audience = views::LinkAudience::new(self.store.members());
             let mounts = if demand.project_children {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
@@ -981,7 +987,7 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    mounts: vec![],
+                    places: Default::default(),
                 };
                 mounts::collect(
                     &mut children,
@@ -990,13 +996,10 @@ impl Read<'_> {
                     &display,
                     &result,
                     dictionary,
-                    0,
-                    0,
-                    audience,
                     &with_members,
                 )
                 .ok_or("Child projection unavailable")?;
-                Some(children.mounts)
+                Some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
@@ -1004,7 +1007,6 @@ impl Read<'_> {
             };
             self.release_links(
                 plan,
-                audience,
                 &mut result,
                 &mut demand.links,
                 &mut demand.targets_read,
@@ -1241,23 +1243,28 @@ fn held_since(
 impl ExecSpaceCore {
     /// Computes a catch-up frame against the newly admitted, checked window.
     /// The historical read has private demand and cannot advance the live peer.
+    /// `held` names the plans of the page (SERVER-18).
     pub fn resume(
         &self,
         read: CoreRead,
         actor: ActingSession,
         sub: u32,
         requested: crate::protocol::Positions,
+        held: &[[u8; 32]],
     ) -> HostResult<crate::protocol::FrameMessage> {
-        self.resume_window(read, actor, sub, requested, false)
+        self.resume_window(read, actor, sub, requested, Some(held))
     }
 
+    /// As `resume`. Without `held`, the page still has the session in which it
+    /// got its view. The directory ends the sessions of an engine when the
+    /// running plan changes, so the page shows the version that runs now.
     pub(crate) fn resume_window(
         &self,
         read: CoreRead,
         actor: ActingSession,
         sub: u32,
         requested: crate::protocol::Positions,
-        same_session: bool,
+        held: Option<&[[u8; 32]]>,
     ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
         let peer = host
@@ -1267,6 +1274,11 @@ impl ExecSpaceCore {
             .ok_or("Unknown session")?;
         let current = peer.demand.get(&sub).ok_or("Unknown subscription")?;
         let subscription = current.subscription.clone();
+        // The changes are those of the version that runs now. A page of an
+        // earlier version shows other views of the rows.
+        if held.is_some_and(|plans| !plans.contains(&subscription.plan.0)) {
+            return Err("The page holds another version of the pattern".into());
+        }
         let verified = host.assets.entries[&subscription.plan].installed.verified();
         let plan = verified.executable();
         let mut policy = host.policy(
@@ -1337,7 +1349,7 @@ impl ExecSpaceCore {
             &mut Worlds::default(),
             ProjectionMode::Historical,
         )?;
-        policy.mounts = mounts;
+        mounts::Places::deliver(mounts, &mut policy);
         let inputs = policy.inputs.clone();
         let mut rows = host.reader_rows(
             old.sequenced(),
@@ -1371,7 +1383,7 @@ impl ExecSpaceCore {
         // another user's identity can change exposure under redact_for_viewer.
         let depends_on_reader = |atom: &Atom| matches!(atom, Atom::User(id) | Atom::DisplayableToUser(id) if id != &peer.session.principal);
         let resume_classes = |classes: BTreeMap<u32, Label>| -> HostResult<Vec<_>> {
-            if !same_session
+            if held.is_some()
                 && classes.values().any(|label| {
                     label
                         .confidentiality
@@ -1432,17 +1444,19 @@ impl ExecSpaceCore {
             read.labels,
             &current.relations,
         )?;
-        rows.extend(current.prediction_rows(
-            Release {
-                plan: &verified,
-                policy: &policy,
-                session: &peer.session,
-            },
-            root,
-            &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
-            read.labels,
-            next_views,
-        )?);
+        rows.extend(with_release_reader(reader.clone(), || {
+            current.prediction_rows(
+                Release {
+                    plan: &verified,
+                    policy: &policy,
+                    session: &peer.session,
+                },
+                root,
+                &host.viewer(actor, policy.instance, columns::Source::Store(read.store())),
+                read.labels,
+                next_views,
+            )
+        })?);
         let mut remaining = baseline
             .rows
             .iter()
@@ -1473,12 +1487,9 @@ impl ExecSpaceCore {
                 id: row.row.id,
             });
         }
-        policy.mounts = peer
-            .recipient
-            .policy(sub)
-            .ok_or("Missing current policy")?
-            .mounts
-            .clone();
+        let shown = peer.recipient.policy(sub).ok_or("Missing current policy")?;
+        policy.mounts = shown.mounts.clone();
+        policy.undrawn = shown.undrawn.clone();
         host.bind_slots(&mut policy, current, &current.applied, &rows)?;
         let release = Release {
             plan: &verified,

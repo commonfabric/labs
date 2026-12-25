@@ -8,10 +8,17 @@ trap 'rm -rf "$out"' EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(cd ../../../runtime/core && pwd -P)/target}"
 (
   cd ../../../runtime/core
-  cargo build --locked --offline --workspace --lib --bin commonfabric-compiler
+  artifacts=$(cargo build --locked --offline --message-format=json-render-diagnostics \
+    --workspace --lib --bin commonfabric-compiler)
   lib="$CARGO_TARGET_DIR/debug"
+  # Each library's dependencies sit beside the files Cargo reports for them.
+  dirs=$(jq -r 'select(.reason == "compiler-artifact") | .filenames[] | sub("/[^/]*$"; "")' <<<"$artifacts" | sort -u)
+  dependencies=()
+  while read -r dir; do
+    dependencies+=(-L "dependency=$dir")
+  done <<<"$dirs"
   rustc --edition=2024 "$home/test/verify.rs" -o "$out/verify" \
-    -L "dependency=$lib/deps" \
+    "${dependencies[@]}" \
     --extern "commonfabric_core_compiler=$lib/libcommonfabric_core_compiler.rlib" \
     --extern "commonfabric_core_ir=$lib/libcommonfabric_core_ir.rlib" \
     --extern "commonfabric_core_verify=$lib/libcommonfabric_core_verify.rlib"
