@@ -650,7 +650,7 @@ mod tests {
     #[cfg(feature = "tooling")]
     #[test]
     fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
-        use super::super::{Reader, id_from_bytes, mount_delivery, read_policy};
+        use super::super::{MOVED_WINDOW, Reader, id_from_bytes, mount_delivery, read_policy};
         use commonfabric_core_exec::client::views::{Mount, Undrawn};
         use commonfabric_core_ir::plan::{PlanHash, TemplateId, ViewId};
         let window = |slot| Mount {
@@ -698,6 +698,23 @@ mod tests {
         assert!(decode(1, None).is_err());
         assert!(decode(0, Some(&prior)).is_err());
         assert!(decode(2, Some(&prior)).is_err());
+
+        // A window can come back with another parent.
+        let mut patch = table[8..ranges[0].start].to_vec();
+        for n in [MOVED_WINDOW, 4, 1] {
+            patch.extend(n.to_le_bytes());
+        }
+        for n in 1..3 {
+            patch.extend(&table[ranges[n].clone()]);
+        }
+        patch.extend(&table[ranges[2].end..]);
+        let mut read = Reader::payload(&patch);
+        let moved = read_policy(&mut read, Some(&prior), &mut |_| {}).unwrap();
+        read.finish().unwrap();
+        let [first, ..] = moved.mounts.as_deref().unwrap() else {
+            panic!("no window")
+        };
+        assert_eq!((first.parent, first.slot), (4, 2));
     }
 
     #[test]

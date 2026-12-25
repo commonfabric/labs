@@ -2248,7 +2248,8 @@ impl Engine {
                                 ids.resume(self.id, *head);
                                 Some(sub)
                             } else {
-                                if let Some(compact) = ids.batch(self.id, message, &[])
+                                if let Some(compact) =
+                                    ids.batch(self.id, message, &[], peer.verified.mount_moves)
                                     && peer.verified.mount_reuse
                                     && let ServerMessage::Frame(frame) = message
                                 {
