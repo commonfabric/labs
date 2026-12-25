@@ -920,6 +920,7 @@ export const understoodFeatures = [
   "list-reason",
   "first-view",
   editorOccurrence,
+  "first-drawing",
   "d52",
   compactEvidence,
 ] as const;
