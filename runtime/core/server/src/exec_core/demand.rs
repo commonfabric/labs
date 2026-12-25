@@ -64,6 +64,10 @@ pub(super) struct ProjectedEditor {
 }
 
 impl Demand {
+    /// Instances that one projection reads for the instances that it shows.
+    /// References can lead to the same instance on many paths.
+    const NESTED: usize = 2048;
+
     /// Forgets what the previous projection read. Its cached results do not
     /// outlive its expiry, because a row expires with no change of position.
     pub(super) fn begin(&mut self, instance: [u8; 32], time: u64) {
@@ -76,14 +80,27 @@ impl Demand {
         }
     }
 
-    /// Goes from an instance to one that it reads. Returns `None` where that closes
-    /// a cycle (XSPACE-59). The caller passes the result to [`Self::leave`].
-    pub(super) fn enter(&mut self, instance: [u8; 32]) -> Option<usize> {
-        if self.path.contains(&instance) {
-            return None;
+    /// Goes from an instance to one that it reads, unless that closes a cycle
+    /// (XSPACE-59). The caller goes back with [`Self::leave`] and the length that
+    /// the path had before.
+    pub(super) fn enter(&mut self, instance: [u8; 32]) -> bool {
+        let follows = !self.path.contains(&instance);
+        if follows {
+            self.path.push(instance);
         }
-        self.path.push(instance);
-        Some(self.path.len() - 1)
+        follows
+    }
+
+    /// Counts an instance that is read for another one. The log has one line for
+    /// each projection that reaches the limit.
+    pub(super) fn count(&mut self) -> bool {
+        self.nested += 1;
+        if self.nested == Self::NESTED + 1 {
+            let error: Box<dyn std::error::Error + Send + Sync> =
+                "Too many instance references".into();
+            diagnostics::provider(&*error);
+        }
+        self.nested <= Self::NESTED
     }
 
     pub(super) fn leave(&mut self, before: usize) {

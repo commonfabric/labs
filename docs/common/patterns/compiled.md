@@ -400,7 +400,9 @@ pattern as a lineage of its own to read it from a root.
 When the instances on such a page read further instances, the server makes at
 most 2,048 of these further reads for one update of the page. It follows a chain
 of such instances for at most 12 of them. A value beyond either limit is
-unavailable, and only the server's log says why.
+unavailable, and so is one that leads back to the page or to an instance on the
+way to it. What shows the value stays empty, the rest of the page stays, and only
+the server's log names a limit.
 
 ## Choose with a switch
 

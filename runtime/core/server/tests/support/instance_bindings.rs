@@ -8762,6 +8762,70 @@ async fn a_part_of_a_root_reads_the_instance_that_it_was_given() {
     .await;
 }
 
+/// A note whose title is that of another instance once it shows one.
+const PASSING_TITLE: &str = r#"
+import {handler,pattern,type InstanceRef,type PatternState,type RequiresOwner} from "@commonfabric/pattern-language";
+type Titled = {title:string};
+type State = {title:string;shown?:InstanceRef<Titled>};
+const show = handler<RequiresOwner<{shown:InstanceRef<Titled>}>,State>(({shown},s)=>{s.shown=shown;});
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.shown === undefined ? s.title : s.shown.title, show:show(s)
+}));
+"#;
+
+/// A [`FRONT`] page with a value of its own, which does not test whether the title
+/// that it shows is there.
+fn unguarded(editing: bool) -> String {
+    let source = guarded(front_page(editing));
+    let guard = r#"isUnavailable(s.shown.title)?"gone":s.shown.title"#;
+    assert!(source.contains(guard));
+    source.replace(guard, "s.shown.title")
+}
+
+// XSPACE-59. No label withholds the title, so only its place stays empty.
+#[tokio::test]
+async fn a_page_stays_when_the_instance_that_it_shows_leads_back_to_it() {
+    each_case("text editor", |rooted, editing| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let source = unguarded(editing);
+        let mut front = Front::new(dir.path(), &source, PASSING_TITLE, rooted, false).await;
+        front.show_note(20).await;
+        front.show(front.note, front.app, 21).await;
+        for viewer in [1, 2] {
+            let page = shows(front.open(viewer).await, "mine");
+            for text in ["front", "first"].map(text) {
+                assert!(!contains_value(&page.rows, text));
+            }
+        }
+    })
+    .await;
+}
+
+// The same for a title that comes through more instances than a page follows.
+#[tokio::test]
+async fn a_page_stays_when_a_title_comes_through_too_many_instances() {
+    each_case("text editor", |rooted, editing| async move {
+        for (count, follows) in [(10, true), (14, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = unguarded(editing);
+            let mut front = Front::new(dir.path(), &source, PASSING_TITLE, rooted, false).await;
+            let mut notes = vec![front.note];
+            for n in 1..count {
+                notes.push(front.another("last", 40 + n).await);
+            }
+            for (n, pair) in notes.windows(2).enumerate().rev() {
+                front.show(pair[0], pair[1], 100 + n as u8).await;
+            }
+            front.show_note(20).await;
+            for viewer in [1, 2] {
+                let page = shows(front.open(viewer).await, "mine");
+                assert_eq!(contains_value(&page.rows, text("last")), follows, "{count}");
+            }
+        }
+    })
+    .await;
+}
+
 // A page that also has a place for the instance opens and has the title from it.
 #[tokio::test]
 async fn a_page_draws_an_instance_that_it_also_reads() {

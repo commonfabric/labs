@@ -1059,7 +1059,7 @@ impl BrowserBindings {
     }
 
     /// Projects a provider under its own policies, with the instances that it
-    /// reads itself. Returns nothing if the actor may not read the provider, if
+    /// reads itself. Returns a reason if the actor may not read the provider, if
     /// one of its wishes is refused, or if the image lacks some of its state.
     ///
     /// The image holds the rows of every provider that a declared input names.
@@ -1080,7 +1080,8 @@ impl BrowserBindings {
         mut demand: Option<&mut Demand>,
         depth: usize,
         read: Option<&projection::Read>,
-    ) -> HostResult<Option<(composition::Frame, world::Projected<'w>, Role)>> {
+    ) -> HostResult<Result<(composition::Frame, world::Projected<'w>, Role), UnavailableReason>>
+    {
         let instance = *provider.as_bytes();
         let root = self.root.as_ref().ok_or("Missing image")?;
         let identity = self.identity.as_ref().ok_or("Missing identity")?;
@@ -1092,7 +1093,7 @@ impl BrowserBindings {
             time.saturating_mul(1000).try_into()?,
         )?
         else {
-            return Ok(None);
+            return Ok(Err(UnavailableReason::Refused));
         };
         let mut guard = worlds.project(
             plan,
@@ -1127,7 +1128,7 @@ impl BrowserBindings {
                 if missing.iter().any(|&r| !loads_alone(plan, r, input(r))) {
                     let error = Box::<dyn std::error::Error + Send + Sync>::from;
                     diagnostics::provider(&*error("Missing provider state"));
-                    return Ok(None);
+                    return Ok(Err(UnavailableReason::Error));
                 }
                 guard.activate(read, missing)?;
             }
@@ -1163,7 +1164,7 @@ impl BrowserBindings {
                 // A refused wish withdraws this provider. The caller continues
                 // with the others, so that the consumer can recover in any order.
                 Err(error) if demand.is_some() && error.is::<roots::WishRefused>() => {
-                    return Ok(None);
+                    return Ok(Err(UnavailableReason::Refused));
                 }
                 Err(error) => return Err(error),
             };
@@ -1191,7 +1192,7 @@ impl BrowserBindings {
             root.positions().space_position,
         );
         let role = policy.viewer_role.ok_or("Missing reader role")?;
-        Ok(Some((frame, guard, role)))
+        Ok(Ok((frame, guard, role)))
     }
 
     /// Follows authenticated input edges in the reader's image. The provider
@@ -1258,7 +1259,9 @@ impl BrowserBindings {
             if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
                 continue;
             }
-            if depth >= DEPTH {
+            // A handler ends here. A page goes on without the value, as long as it
+            // does not meet the limit too often.
+            if depth >= DEPTH && !demand.as_deref_mut().is_some_and(Demand::count) {
                 return Err("Instance reference depth exceeded".into());
             }
             // The readers of the instance's space or the label of its existence,
@@ -1274,7 +1277,9 @@ impl BrowserBindings {
                 columns::Source::Overlay(view) => view.durable_snapshot().external_instance(id)?,
             };
             if let Some(target) = target {
-                let resolved = if let Some(links) = self.directory_links.get(&actor.id) {
+                let resolved = if depth >= DEPTH {
+                    Err(UnavailableReason::Error)
+                } else if let Some(links) = self.directory_links.get(&actor.id) {
                     links.project_external(
                         &|_| Ok(Some(target)),
                         &self.roots.homes,
@@ -1422,37 +1427,53 @@ impl BrowserBindings {
                     continue;
                 };
                 let plan = provider.declaration().plan;
-                let entered = match demand.as_deref_mut() {
-                    Some(demand) => match demand.enter(edge.instance) {
-                        Some(before) => Some(before),
-                        None => {
-                            unavailable(parent)?;
-                            continue;
-                        }
-                    },
-                    None => None,
+                let before = demand.as_deref().map(|demand| demand.path.len());
+                let follows = depth < DEPTH
+                    && demand
+                        .as_deref_mut()
+                        .is_none_or(|demand| demand.enter(edge.instance));
+                let projected = if follows {
+                    self.provider_frame(
+                        &plan,
+                        provider_id,
+                        contract,
+                        worlds,
+                        actor,
+                        browser,
+                        policy.time,
+                        labels,
+                        source,
+                        visible,
+                        demand.as_deref_mut(),
+                        depth,
+                        read,
+                    )?
+                } else {
+                    Err(UnavailableReason::Error)
                 };
-                let projected = self.provider_frame(
-                    &plan,
-                    provider_id,
-                    contract,
-                    worlds,
-                    actor,
-                    browser,
-                    policy.time,
-                    labels,
-                    source,
-                    visible,
-                    demand.as_deref_mut(),
-                    depth,
-                    read,
-                )?;
-                if let (Some(demand), Some(before)) = (demand.as_deref_mut(), entered) {
+                if let (Some(demand), Some(before)) = (demand.as_deref_mut(), before) {
                     demand.leave(before);
                 }
-                let Some((frame, mut guard, role)) = projected else {
-                    unavailable(parent)?;
-                    continue;
+                let (frame, mut guard, role) = match projected {
+                    Ok(projected) => projected,
+                    Err(UnavailableReason::Error) => {
+                        // The other providers of a spread do not count then.
+                        supplied.clear();
+                        let known = passed_on(&mut parent.dictionary, &audience, path)?;
+                        crate::directory::application::unavailable_instance(
+                            &mut parent.world,
+                            &consumer,
+                            id,
+                            interface,
+                            known,
+                            UnavailableReason::Error,
+                        );
+                        break;
+                    }
+                    Err(_) => {
+                        unavailable(parent)?;
+                        continue;
+                    }
                 };
                 let site = composition::ReferenceSite {
                     handle: id,
@@ -1729,10 +1750,6 @@ pub(super) struct Neighbors<'a, 'r> {
 }
 
 impl<'a, 'r> Neighbors<'a, 'r> {
-    /// Instances that one projection reads for the instances that it shows.
-    /// References can lead to the same instance on many paths.
-    const NESTED: usize = 2048;
-
     /// `depth` counts the instances between the page and this reader.
     pub fn new(
         read: &'a projection::Read<'r>,
@@ -1763,7 +1780,8 @@ impl<'a, 'r> Neighbors<'a, 'r> {
     }
 
     /// Projects an instance of this space for one contract that names it. An
-    /// instance that leads back to itself or to the page is unavailable there.
+    /// instance that leads back to itself or to the page is unavailable there
+    /// (XSPACE-59), and so is one beyond a limit or one that fails.
     #[allow(clippy::too_many_arguments)]
     fn project(
         &mut self,
@@ -1774,29 +1792,38 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         id: Id,
         interface: InterfaceId,
     ) {
-        let entered = self.demand.enter(*id.as_bytes());
-        let projected = entered.is_some_and(|before| {
-            let projected = self
-                .exports(reader, world, session, labels, id, interface)
-                .unwrap_or_else(|error| {
-                    diagnostics::provider(&*error);
-                    false
-                });
-            self.demand.leave(before);
-            projected
+        let read = self.read;
+        let mut known = labels.public();
+        let withheld =
+            if !crate::describe::visible(read.store, read.actor.principal, read.labels, id) {
+                Ok(Some(UnavailableReason::Refused))
+            } else {
+                let source = columns::Source::Store(read.store);
+                instance_existence(source, read.labels, id, labels).and_then(|existence| {
+                    known = existence.clone();
+                    let before = self.demand.path.len();
+                    if !self.demand.enter(*id.as_bytes()) {
+                        return Ok(Some(UnavailableReason::Error));
+                    }
+                    let withheld =
+                        self.exports(reader, world, session, labels, id, interface, existence);
+                    self.demand.leave(before);
+                    withheld
+                })
+            };
+        let withheld = withheld.unwrap_or_else(|error| {
+            diagnostics::provider(&*error);
+            Some(UnavailableReason::Error)
         });
-        if !projected {
+        if let Some(reason) = withheld {
             crate::directory::application::unavailable_instance(
-                world,
-                reader,
-                id,
-                interface,
-                labels.public(),
-                UnavailableReason::Refused,
+                world, reader, id, interface, known, reason,
             );
         }
     }
 
+    /// Projects what the reader's contract asks of an instance that it may know of.
+    /// Returns a reason if the whole instance is unavailable.
     #[allow(clippy::too_many_arguments)]
     fn exports(
         &mut self,
@@ -1806,7 +1833,8 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         labels: &mut LabelDictionary,
         id: Id,
         interface: InterfaceId,
-    ) -> HostResult<bool> {
+        existence: commonfabric_core_kernel::TimedLabel,
+    ) -> HostResult<Option<UnavailableReason>> {
         let Self {
             read,
             worlds,
@@ -1816,29 +1844,19 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         let host = read.host;
         let visible =
             |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
-        if !visible(id) {
-            return Ok(false);
-        }
         if *depth >= DEPTH {
             return Err("Instance reference depth exceeded".into());
         }
         let contract = &reader.interface.requires[&interface];
-        if *depth > 0 {
-            demand.nested += 1;
-            match demand.nested.checked_sub(Self::NESTED) {
-                None | Some(0) => {}
-                // One line in the log for each update.
-                Some(1) => return Err("Too many instance references".into()),
-                Some(_) => return Ok(false),
-            }
+        if *depth > 0 && !demand.count() {
+            return Ok(Some(UnavailableReason::Error));
         }
         let instance = *id.as_bytes();
         let Some(directory) = &host.installations[&instance].selection.directory else {
-            return Ok(false);
+            return Ok(Some(UnavailableReason::Refused));
         };
         let hash = directory.plan;
         let source = columns::Source::Store(read.store);
-        let existence = instance_existence(source, read.labels, id, labels)?;
         let reach = host.reach(read.actor, read.policy.time, read.labels, source, &visible);
         let edge = commonfabric_core_store::instances::InstanceSource {
             instance,
@@ -1866,15 +1884,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             vec![(&edge, Label::default(), members)]
         } else {
             diagnostics::unfit(&composition::Unfit::new(reader, &plan));
-            crate::directory::application::unavailable_instance(
-                world,
-                reader,
-                id,
-                interface,
-                existence,
-                UnavailableReason::Error,
-            );
-            return Ok(true);
+            return Ok(Some(UnavailableReason::Error));
         };
         world.member_queries.remove(&(id, interface));
         for (owner, path, members) in owners {
@@ -1883,7 +1893,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             let declaration = provider.declaration();
             // The caller has entered the instance itself.
             let before = demand.path.len();
-            let follows = owner.instance == instance || demand.enter(owner.instance).is_some();
+            let follows = owner.instance == instance || demand.enter(owner.instance);
             let projected = if follows {
                 host.provider_frame(
                     &declaration.plan,
@@ -1901,29 +1911,31 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                     Some(read),
                 )?
             } else {
-                None
+                Err(UnavailableReason::Error)
             };
             demand.leave(before);
-            let Some((frame, mut guard, role)) = projected else {
-                if plan.interface.delegate.is_none() {
-                    // A contract with nothing but methods has no field that says so.
+            let (frame, mut guard, role) = match projected {
+                Ok(projected) => projected,
+                // A contract with nothing but methods has no field that says so.
+                Err(reason) if plan.interface.delegate.is_none() => return Ok(Some(reason)),
+                Err(UnavailableReason::Error) => {
+                    // The other providers of a wrapper do not count then.
+                    let known = passed_on(labels, &existence, path)?;
                     crate::directory::application::unavailable_instance(
                         world,
                         reader,
                         id,
                         interface,
-                        existence,
-                        UnavailableReason::Refused,
+                        known,
+                        UnavailableReason::Error,
                     );
-                    return Ok(true);
+                    return Ok(None);
                 }
-                missing.extend(
-                    members
-                        .fields
-                        .into_iter()
-                        .map(|field| (field, path.clone())),
-                );
-                continue;
+                Err(_) => {
+                    let fields = members.fields.into_iter();
+                    missing.extend(fields.map(|field| (field, path.clone())));
+                    continue;
+                }
             };
             let site = composition::ReferenceSite {
                 handle: id,
@@ -1968,7 +1980,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
                     known,
                     UnavailableReason::Error,
                 );
-                return Ok(true);
+                return Ok(None);
             }
         }
         for (field, path) in missing {
@@ -1992,7 +2004,7 @@ impl<'a, 'r> Neighbors<'a, 'r> {
             (existence, Some(shown))
         };
         composition::Frame::project_view(world, id, interface, &known, shown);
-        Ok(true)
+        Ok(None)
     }
 }
 
