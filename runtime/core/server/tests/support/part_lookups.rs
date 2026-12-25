@@ -630,3 +630,37 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
         tab.follow(content, vec!["Carpe diem"]).await;
     }
 }
+
+const BOARD: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default,type InstanceRef,type PerSession} from "@commonfabric/pattern-language";
+type Shown = {title:string};
+type State = {notes:Default<{note:InstanceRef<Shown>}[],[]>};
+const Form = pattern((s:PatternState<{own:PerSession<Default<string,"Kept">>}>)=>({[UI]:<i>{s.own}</i>}));
+const add = handler<{note:InstanceRef<Shown>},State>(({note},s)=>{s.notes.push({note});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), [UI]:<main><Form/>{s.notes.map(({note})=><section>{note}</section>)}</main>
+}));
+"#;
+
+const NOTE: &str = r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Note = pattern((s:PatternState<{text:Default<string,"Ada">}>)=>({title:s.text,[UI]:<p>{s.text}</p>}));
+"#;
+
+/// The directory draws the page of an instance that is not the root of its space.
+#[tokio::test]
+async fn a_part_keeps_a_field_beside_the_instances_that_the_page_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = pattern(&mut owner, space, NOTE, 1).await;
+    let note = instance(&mut owner, space, &lock, 2, &[]).await;
+    let lock = pattern(&mut owner, space, BOARD, 3).await;
+    let board = instance(&mut owner, space, &lock, 4, &[]).await;
+    let (_, first) = Tab::open(&server, "without a note", board, &lock).await;
+    assert_eq!(shown(&first), ["Kept"]);
+    let note = vec![("note", Argument::Handle(note.1))];
+    call(&mut owner, board, "add", 90, note).await;
+    let (_, first) = Tab::open(&server, "with a note", board, &lock).await;
+    assert_eq!(shown(&first), ["Ada", "Kept"]);
+}
