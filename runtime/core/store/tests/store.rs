@@ -662,14 +662,15 @@ fn a_row_that_is_written_again_starts_from_its_stored_fields() {
     row.rewrite(relation, false);
     assert_eq!(row, stored);
     row.fields.remove(&2);
-    // A stored field can be absent. Its label says so.
-    assert_eq!([2, 25, LATER].map(|id| row.has_stored(id)), [true; 3]);
+    // An optional field can be stored as absent. Its label says so.
+    assert_eq!([2, 25, LATER].map(|id| row.has_stored(id, true)), [true; 3]);
+    assert!(!row.has_stored(2, false));
 
     // An event that replaces the row writes all fields that its plan has.
     let mut row = stored;
     row.rewrite(relation, true);
     assert_eq!(
-        [2, 25, LATER].map(|id| row.has_stored(id)),
+        [2, 25, LATER].map(|id| row.has_stored(id, true)),
         [false, false, true]
     );
     assert_eq!(row.reference_labels, [(LATER, reference)].into());

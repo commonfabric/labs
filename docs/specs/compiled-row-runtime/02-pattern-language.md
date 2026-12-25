@@ -806,7 +806,13 @@ ends.
   reference takes, or as an arrow function whose body is one call of a
   verb reference, as `() => cast({ option, color })`. The call's arguments
   are expressions over the row, the view's values, and the arrow's
-  parameter, which is the component's event. The attribute's value may
+  parameter, which is the component's event, as
+  `(e) => rename({ row, name: e.value })`. The parameter has the type of
+  what this event of this element sends, and an event that sends nothing
+  takes an arrow without a parameter. An argument holds a value of the
+  event unchanged, and the host supplies it as it does for a handler bound
+  directly (CLIENT-30). An argument that computes with one is a compile
+  error, because the handler can compute the same. The attribute's value may
   also be a conditional expression each of whose branches is one of
   these forms or `undefined`, as `canMove ? move : undefined`. Where the
   value is `undefined`, as it also is for an optional input typed
