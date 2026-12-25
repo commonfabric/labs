@@ -6392,6 +6392,8 @@ mod named_readers;
 mod older_fields;
 #[path = "support/older_indexes.rs"]
 mod older_indexes;
+#[path = "support/page_limits.rs"]
+mod page_limits;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
