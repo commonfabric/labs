@@ -322,6 +322,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Requires a live row and readable existence for every nested row argument.
+    pub fn may_name(&self, value: &Datum, labels: &mut LabelDictionary) -> bool {
+        match &*value.value {
+            Value::Reference(
+                crate::Reference::Row(key) | crate::Reference::Field { row: key, .. },
+            ) => {
+                self.in_scope(key)
+                    && self.world.rows.get(key).is_some_and(|row| {
+                        labels.can_access_id(self.session.clearance(), &row.existence) == Ok(true)
+                    })
+            }
+            _ => value.children().all(|value| self.may_name(value, labels)),
+        }
+    }
+
     /// Returns the verified executable used for this snapshot.
     pub fn plan(&self) -> &'a VerifiedPlan<'a> {
         self.plan

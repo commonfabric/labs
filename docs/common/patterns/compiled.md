@@ -91,6 +91,53 @@ Binding `add(state)` supplies the state. Returning that binding as `add` also
 exposes a verb to clients. Omit the named export for a control that should
 be reachable only through the UI.
 
+**Send an entered value together with a value of the view.** Let the arrow of
+the event take one parameter, and pass a field of it to the handler.
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+interface State {
+  round: Default<number, 1>;
+  notes: Default<{ round: number; text: string }[], []>;
+}
+
+const add = handler<{ round: number; text: string }, State>((e, s) => {
+  s.notes.push({ round: e.round, text: e.text.trim() });
+});
+
+export default pattern((s: PatternState<State>) => {
+  const pin = add(s);
+  return {
+    [UI]: (
+      <cf-message-input
+        buttonText="Pin"
+        oncf-send={(e) => pin({ round: s.round, text: e.message })}
+      />
+    ),
+  };
+});
+```
+
+- The parameter has the fields that a handler bound directly to this event can
+  read, and needs no type. An `input`, a `textarea` and a `select` send
+  `e.value` with `onInput` and `onChange`, and a checkbox sends `e.checked`. The
+  text components send `e.value` when their text changes or is submitted.
+  `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
+  `e.files` with `oncf-files`. The compiler lists the fields if you name another
+  one.
+- Pass each value unchanged. The compiler refuses `e.message.trim()` in the
+  arrow, so compute with the value in the handler.
+- An event that sends nothing, such as a click, takes an arrow without a
+  parameter.
+
 A handler refuses an action with a `throw` inside an `if`, as in
 `if (loaves > s.left) throw new Error("Not enough loaves are left.")`. Nothing
 that it wrote is kept. The page shows the message to the person who acted, if
