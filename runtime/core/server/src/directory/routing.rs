@@ -18045,14 +18045,16 @@ export const Relay=pattern((s:PatternState<State>)=>{
             let (_lease, peer, _output) = connect(&host);
             let dir = tempfile::tempdir()?;
             let directory = open_watched(dir.path())?;
-            let watcher = RuleSpace::install(&directory, &peer, WATCHER, |_| {}).await?;
+            let watcher = started_watcher();
+            let watcher = RuleSpace::install(&directory, &peer, &watcher, |_| {}).await?;
             let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
             let shared = &directory.shared;
-            let mut turn = shared.turn(board.id).await.unwrap();
-            board.act(shared, &mut turn, (2, &peer), "add", None)?;
-            let in_use = Arc::new(Mutex::new(first.then_some(turn)));
             let mut turn = shared.turn(watcher.id).await.unwrap();
-            turn.slot.wake(shared, watcher.id)?;
+            watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            // The rule cannot use what it has read of the board before.
+            let mut writer = shared.turn(board.id).await.unwrap();
+            board.act(shared, &mut writer, (2, &peer), "add", None)?;
+            let in_use = Arc::new(Mutex::new(first.then_some(writer)));
             let change = {
                 let (shared, in_use) = (shared.clone(), in_use.clone());
                 move || {
@@ -18062,7 +18064,7 @@ export const Relay=pattern((s:PatternState<State>)=>{
             };
             let live = turn.slot.live.as_mut().unwrap();
             live.application.between_rule_reads = Some(Box::new(change));
-            watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            watcher.act(shared, &mut turn, (3, &peer), "start", None)?;
             let live = turn.slot.live.as_ref().unwrap();
             assert!(live.application.between_rule_reads.is_none());
             drop(turn);
