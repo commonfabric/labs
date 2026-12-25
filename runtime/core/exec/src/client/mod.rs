@@ -423,8 +423,6 @@ pub struct BrowserCore {
     page: u32,
     /// How many of these paints the oldest gesture that waits is behind.
     waiting: u32,
-    /// Predictions that a waiting gesture can still rest on, in order.
-    expected: Vec<prediction::Expected>,
     trees: slots::Trees,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
@@ -994,8 +992,6 @@ impl BrowserCore {
         let mut undisclosed = PlanSet::new();
         let mut recovered = PlanMap::new();
         let mut rekeys = PlanMap::new();
-        // What the page expected of each event that is no longer predicted.
-        let mut answered = Vec::new();
         let mut finalized = Vec::new();
         let mut seen = PlanSet::new();
         for settlement in frame.settlements {
@@ -1048,9 +1044,6 @@ impl BrowserCore {
                     }
                     let replay = replay.map(|run| run.changes);
                     let event = &self.pending[index];
-                    let made = event.expected(&self.plans[&event.plan].verified());
-                    let rows = mapped.iter().map(|(key, id)| (*key, *id)).collect();
-                    answered.push((event.id.clone(), made, rows));
                     if let Some(result) = returned
                         .get(&settlement.id)
                         .filter(|result| result.plan == event.plan)
@@ -1102,10 +1095,6 @@ impl BrowserCore {
             if entry.unresolved(&completed, &rekeys) {
                 // The server alone knows the place in which it created a row.
                 // Its answer decides whether the event counts (CLIENT-46).
-                if !completed.contains(&entry.id) {
-                    let made = entry.expected(&plans[&entry.plan].verified());
-                    answered.push((entry.id.clone(), made, PlanTable::new()));
-                }
                 entry.handler = None;
                 entry.confirmed_mixed = None;
                 entry.edits.clear();
@@ -1144,11 +1133,11 @@ impl BrowserCore {
                                 if key.id == old {
                                     key.id = new;
                                 }
-                                rewrite_references(value, &[(old, new)]);
+                                rewrite_reference(value, old, new);
                             }
                             RowChange::Create(_, row) => {
                                 for value in row.fields.values_mut() {
-                                    rewrite_references(value, &[(old, new)]);
+                                    rewrite_reference(value, old, new);
                                 }
                             }
                             RowChange::MoveAfter(key, anchor) => {
@@ -1196,7 +1185,7 @@ impl BrowserCore {
                             .iter_mut()
                             .chain(entry.session_values.values_mut())
                         {
-                            rewrite_references(arg, &[(old, new)]);
+                            rewrite_reference(arg, old, new);
                         }
                     }
                 }
@@ -1269,9 +1258,6 @@ impl BrowserCore {
                 self.subscriptions
                     .rekey(subscription, old, new, &mut self.staged);
             }
-        }
-        for (event, made, rows) in answered {
-            self.expect(event, made, rows);
         }
         for event in rejected {
             self.staged.push(Change::Refused { event: Some(event) });
@@ -1561,15 +1547,7 @@ impl BrowserCore {
             return Err(Refusal::Refused);
         }
         // The event uses what the page showed.
-        let mut row = shown;
-        let origins = prediction::Origins::new(&self.expected, page);
-        if !origins.names.is_empty() {
-            if let Some(row) = &mut row {
-                rewrite_references(&mut row.record, &origins.names);
-            }
-            let handles = gesture.handles.values_mut();
-            handles.for_each(|handle| rewrite(handle, &origins.names));
-        }
+        let row = shown;
         let mut observed = crate::runtime::Observations::default();
         let fields = prediction::arguments(
             &browser,
@@ -1824,20 +1802,13 @@ impl BrowserCore {
                     session_values.insert((row.clone(), *field), value.clone());
                 }
             }
-            let Some(prediction::Dependencies {
-                events: dependencies,
-                causes,
-            }) = prediction::dependencies(
+            let (dependencies, causes) = prediction::dependencies(
                 &candidates,
-                origins,
                 &observed,
                 row.as_ref().map(|row| row.id),
                 &args,
                 &target,
-            )
-            else {
-                return publish(outdated());
-            };
+            );
             let (destination, routed) = match binding.target {
                 EventBindingTarget::Handler { handler }
                 | EventBindingTarget::Reviewed { handler, .. } => (handler, None),
@@ -2051,19 +2022,15 @@ impl BrowserCore {
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
         let (subscriptions, trees, mut batch) = self.prepare_tick(time, None)?;
-        // A gesture on the next page rests on what the core expects by now.
         let replaced = subscriptions.replaced()
             || trees.replaced()
-            || self.snapshots.values().any(|s| s.needs_paint)
-            || self.expected.iter().any(|was| was.page == self.page);
+            || self.snapshots.values().any(|s| s.needs_paint);
         if replaced {
             batch.roots.changes.push(Change::Replaced);
         }
         let result = publish(batch)?;
         self.subscriptions = subscriptions;
         self.trees = trees;
-        let oldest = self.page.saturating_sub(self.waiting);
-        self.expected.retain(|was| was.page >= oldest);
         self.page = self.page.saturating_add(replaced.into());
         self.waiting = 0;
         for snapshot in self.snapshots.values_mut() {
@@ -2326,28 +2293,6 @@ impl BrowserCore {
         }
     }
 
-    /// Keeps what the page expected of an event whose rows are `rows` by now.
-    fn expect(
-        &mut self,
-        event: Vec<u8>,
-        made: PlanTable<Id, Creation>,
-        rows: PlanTable<(SiteId, u64), Id>,
-    ) {
-        for was in self.expected.iter_mut().filter(|was| was.event == event) {
-            was.rows.clone_from(&rows);
-        }
-        // The first entry of a page holds what that page expected.
-        let known = |was: &prediction::Expected| was.event == event && was.page == self.page;
-        if !made.is_empty() && !self.expected.iter().any(known) {
-            self.expected.push(prediction::Expected {
-                event,
-                page: self.page,
-                made,
-                rows,
-            });
-        }
-    }
-
     // A second frame can settle a gesture before the host requests a paint.
     fn rebase(&mut self) {
         #[cfg(test)]
@@ -2357,9 +2302,6 @@ impl BrowserCore {
         };
         let identity = prediction_identity(&self.first_session);
         let mut pending = std::mem::take(&mut self.pending);
-        let plans = &self.plans;
-        let expected = |event: &Pending| event.expected(&plans[&event.plan].verified());
-        let before = crate::map_vec(&pending, expected);
         let mut owners = PlanSet::new();
         for event in &pending {
             owners.insert(event.subscription);
@@ -2385,15 +2327,6 @@ impl BrowserCore {
                 for event in pending.iter_mut().filter(|event| event.subscription == id) {
                     event.record(None);
                 }
-            }
-        }
-        for (event, made) in pending.iter().zip(before) {
-            let now = event.expected(&self.plans[&event.plan].verified());
-            if now != made {
-                let rows = now
-                    .iter()
-                    .map(|(id, made)| ((made.site, made.ordinal), *id));
-                self.expect(event.id.clone(), made, rows.collect());
             }
         }
         self.pending = pending;
@@ -3088,38 +3021,37 @@ fn same_target(request: &BrowserSubscription, event: &Pending) -> bool {
     request.space == event.space && request.instance == event.instance && request.plan == event.plan
 }
 
-/// Replaces the first identifier of each pair in `names` by the second.
-fn rewrite(reference: &mut crate::Reference, names: &[(Id, Id)]) {
-    let id = match reference {
-        crate::Reference::Handle(id) => id,
-        crate::Reference::Row(row) | crate::Reference::Field { row, .. } => &mut row.id,
-        crate::Reference::Pattern { bindings, .. } => {
-            return bindings
-                .values_mut()
-                .for_each(|value| rewrite_references(value, names));
-        }
-        _ => return,
-    };
-    if let Some((_, new)) = names.iter().find(|(old, _)| old == id) {
-        *id = *new;
-    }
-}
-
-fn rewrite_references(value: &mut Datum, names: &[(Id, Id)]) {
+fn rewrite_reference(
+    value: &mut Datum,
+    old: commonfabric_core_ir::identity::Id,
+    new: commonfabric_core_ir::identity::Id,
+) {
     let mut payload = (*value.value).clone();
-    let rewrite_all = |value: &mut Datum| rewrite_references(value, names);
     match &mut payload {
-        Value::Reference(reference) => rewrite(reference, names),
-        Value::Record(fields) => fields.values_mut().for_each(rewrite_all),
+        Value::Reference(crate::Reference::Handle(id)) if *id == old => *id = new,
+        Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. })
+            if row.id == old =>
+        {
+            row.id = new
+        }
+        Value::Record(fields) => fields
+            .values_mut()
+            .for_each(|field| rewrite_reference(field, old, new)),
         Value::Object(fields) => fields
             .iter_mut()
-            .map(|(_, value)| value)
-            .for_each(rewrite_all),
-        Value::Array(values) | Value::Set(values) => values.iter_mut().for_each(rewrite_all),
-        Value::Some(value) | Value::Union { payload: value, .. } => rewrite_all(value),
+            .for_each(|(_, field)| rewrite_reference(field, old, new)),
+        Value::Array(values) | Value::Set(values) => values
+            .iter_mut()
+            .for_each(|v| rewrite_reference(v, old, new)),
+        Value::Some(value) | Value::Union { payload: value, .. } => {
+            rewrite_reference(value, old, new)
+        }
+        Value::Reference(crate::Reference::Pattern { bindings, .. }) => bindings
+            .values_mut()
+            .for_each(|v| rewrite_reference(v, old, new)),
         Value::Map(entries) => entries.iter_mut().for_each(|(key, value)| {
-            rewrite_all(key);
-            rewrite_all(value);
+            rewrite_reference(key, old, new);
+            rewrite_reference(value, old, new);
         }),
         _ => return,
     }

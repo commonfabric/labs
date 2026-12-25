@@ -657,16 +657,11 @@ the only source of confirmed state.
   holds for a place that two rows of _e_ share. Every pass of a loop reaches
   the same instructions, so a row that a loop creates has no place. An event
   can name it once the outcome of _e_ has arrived, and is refused before.
-  The core can take a gesture later than the person made it. If the outcome
-  has arrived by then, or the browser has repeated _e_ on newer rows, the
-  event still names the row by the cause that the page expected when the
-  person made the gesture. If the gesture names another row of _e_ by then,
-  the client refuses it for lack of evidence. No outcome that is sent states
-  a place, because a place tells what the handler branched on. The core
-  therefore cannot tell whether a named row exists where no site and ordinal
-  match, and keeps the later event pending until its own outcome arrives. A
-  row the server created and the client did not predict arrives in the
-  frame.
+  No outcome that is sent states a place, because a place tells what the
+  handler branched on. The core therefore cannot tell whether a named row
+  exists where no site and ordinal match, and keeps the later event pending
+  until its own outcome arrives. A row the server created and the client did
+  not predict arrives in the frame.
 - **CLIENT-47.** The server runs one session's events for one space in the
   order the client sent them. A dependency that names a client event the
   server has no record of is refused at once. When an event is refused, each

@@ -329,22 +329,13 @@ pub(super) struct Candidate<'a> {
     pub allocations: PlanTable<Id, Creation>,
 }
 
-/// What a gesture needs of the events before it.
-pub(super) struct Dependencies {
-    pub events: Vec<Vec<u8>>,
-    /// The cause of each new row that the gesture names.
-    pub causes: PlanTable<Id, AllocationCause>,
-}
-
-/// Returns nothing if the gesture names a row that the page did not expect.
 pub(super) fn dependencies(
     pending: &[Candidate<'_>],
-    expected: Origins,
     read: &Observations,
     owner: Option<Id>,
     args: &[Datum],
     target: &Target,
-) -> Option<Dependencies> {
+) -> (Vec<Vec<u8>>, PlanTable<Id, AllocationCause>) {
     let mut ids = PlanSet::new();
     ids.extend(owner);
     match target {
@@ -362,9 +353,6 @@ pub(super) fn dependencies(
     for ((key, _), value) in &read.fields {
         ids.insert(key.id);
         references(value, &mut ids);
-    }
-    if ids.iter().any(|id| expected.other.contains(id)) {
-        return None;
     }
     let mut dependencies = Vec::new();
     let mut causes = PlanTable::new();
@@ -405,83 +393,11 @@ pub(super) fn dependencies(
             dependencies.push(event.id.to_vec())
         }
     }
-    for (id, cause) in expected.causes {
-        if ids.contains(&id) {
-            if !dependencies.contains(&cause.event) {
-                dependencies.push(cause.event.clone());
-            }
-            causes.insert(id, cause);
-        }
-    }
     dependencies.reverse();
-    Some(Dependencies {
-        events: dependencies,
-        causes,
-    })
-}
-
-/// What the page expected of an event, until the prediction changed or the server
-/// answered. A gesture that a person made by then names a new row by its cause in
-/// this prediction. Only the server knows whether it created that row in the same
-/// place (CLIENT-46).
-pub(super) struct Expected {
-    pub event: Vec<u8>,
-    /// The last page on which a person can have made such a gesture.
-    pub page: u32,
-    pub made: PlanTable<Id, Creation>,
-    /// The rows that the event creates by now, or that its answer lists.
-    pub rows: PlanTable<(SiteId, u64), Id>,
-}
-
-/// The new rows that a gesture on an earlier page can name.
-#[derive(Default)]
-pub(super) struct Origins {
-    /// Each identifier on that page, with the one by which the core knows the
-    /// row now.
-    pub names: Vec<(Id, Id)>,
-    causes: PlanTable<Id, AllocationCause>,
-    /// Rows of the same events that the page did not expect.
-    other: PlanSet<Id>,
-}
-
-impl Origins {
-    pub(super) fn new(expected: &[Expected], page: u32) -> Self {
-        let mut origins = Self::default();
-        let mut seen = PlanSet::new();
-        for was in expected {
-            // The first one that is left is what this page expected.
-            if was.page < page || !seen.insert(&was.event) {
-                continue;
-            }
-            let mut rows = was.rows.clone();
-            for (&id, made) in &was.made {
-                let now = rows.remove(&(made.site, made.ordinal)).unwrap_or(id);
-                origins.names.push((id, now));
-                let cause = AllocationCause {
-                    event: was.event.clone(),
-                    creation: *made,
-                };
-                origins.causes.insert(now, cause);
-            }
-            origins.other.extend(rows.into_values());
-        }
-        origins
-    }
+    (dependencies, causes)
 }
 
 impl Pending {
-    /// The rows that the server is expected to create. No answer lists a row that
-    /// only this tab holds.
-    pub(super) fn expected(&self, plan: &ExecutablePlan) -> PlanTable<Id, Creation> {
-        let mut made = self.allocations.clone();
-        for edit in self.edits.iter().filter(|edit| edit.is_session(plan)) {
-            if let RowChange::Create(key, _) = &edit.change {
-                made.remove(&key.id);
-            }
-        }
-        made
-    }
-
     /// Replays at the original event time with the current authenticated clearance.
     pub(super) fn replay(
         &self,
