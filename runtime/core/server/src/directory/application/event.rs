@@ -3639,20 +3639,33 @@ impl Execution<'_> {
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
-            // A reviewed field can combine its new certificate with copied
-            // evidence or a role's confidentiality. A firing can store another
-            // person's text, an agent can be sent one, and a call from another
-            // space brings the evidence of its argument, each under what led to
-            // it. Stage the executor's exact label with the row and the consumed
-            // gesture. A certificate needs the review also where the label has
-            // an author.
-            let reviewed = covered
-                && ceiling
-                    .and_then(|id| plan.policies.get(&id))
-                    .and_then(|policy| policy.condition(atom_kind::UI_ACTION))
-                    .is_some();
-            let has = |evidence: fn(&IntegrityAtom) -> bool| shape.integrity().iter().any(evidence);
-            let admitted = matches!(input, Input::Demand(..) | Input::Call(_))
+            // The space has not stored this label before, for example because the
+            // value comes from another space. Stage the executor's exact label
+            // with the row and the consumed gesture. A certificate of a policy
+            // needs the review, also where the label has an author, and one of an
+            // enforcer needs the author. Neither holds for a certificate that the
+            // field adds to each of its values, where a firing or a call brought
+            // the certificate as evidence of its argument, or where the value also
+            // has evidence of its ingestion.
+            let condition = |kind| {
+                let policy = ceiling.and_then(|id| plan.policies.get(&id));
+                policy.and_then(|policy| policy.condition(kind))
+            };
+            let reviewed = covered && condition(atom_kind::UI_ACTION).is_some();
+            let added = condition(atom_kind::ADD_INTEGRITY)
+                .and_then(|add| add.parameters.first()?.certifications())
+                .unwrap_or_default();
+            let brought = shape.integrity().iter().filter(|atom| {
+                !matches!(
+                    atom,
+                    IntegrityAtom::PolicyCertified { policy_id, enforcer: None }
+                        if added.contains(policy_id)
+                )
+            });
+            let has = |evidence: fn(&IntegrityAtom) -> bool| brought.clone().any(evidence);
+            let certified = has(|atom| matches!(atom, IntegrityAtom::PolicyCertified { .. }));
+            let admitted = !certified
+                || matches!(input, Input::Demand(..) | Input::Call(_))
                 || has(|atom| matches!(atom, IntegrityAtom::ExternalIngest(_)))
                 || match has(|atom| {
                     matches!(atom, IntegrityAtom::PolicyCertified { enforcer: None, .. })

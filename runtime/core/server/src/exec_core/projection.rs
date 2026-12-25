@@ -917,11 +917,7 @@ impl Read<'_> {
             if matches!(
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
-            ) && (self.host.has_instances(self.policy.instance)
-                && world
-                    .member_unavailable
-                    .values()
-                    .any(|v| !matches!(*v.value, commonfabric_core_exec::Value::Bool(false)))
+            ) && (self.host.has_instances(self.policy.instance) && world.lacks_member()
                 || provider::hides_instance_input(plan, world, session.clearance(), dictionary)?)
             {
                 // A page with an instance input that this reader may not read
@@ -954,21 +950,19 @@ impl Read<'_> {
             let mounts = if demand.project_children {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
-                let roster = std::cell::OnceCell::new();
+                let complete = std::cell::OnceCell::new();
                 let with_members = |labels: &LabelDictionary| {
-                    roster
-                        .get_or_init(|| {
-                            let auth = self.roots.sessions.get(&self.actor.id)?;
-                            if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err()
-                            {
-                                return None;
-                            }
-                            let mut mounted = self.policy.clone();
-                            mounted.space_members =
-                                self.roots.roles.participants(self.actor.principal)?;
-                            Some(mounted.session(self.session, 0, labels).ok()?.0)
-                        })
-                        .as_ref()
+                    let complete = complete.get_or_init(|| {
+                        let auth = self.roots.sessions.get(&self.actor.id)?;
+                        if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err() {
+                            return None;
+                        }
+                        let mut policy = self.policy.clone();
+                        policy.space_members =
+                            self.roots.roles.participants(self.actor.principal)?;
+                        Some(policy)
+                    });
+                    Some(complete.as_ref()?.session(self.session, 0, labels).ok()?.0)
                 };
                 let owners = views::checked_owners(
                     &evaluator,
@@ -999,7 +993,7 @@ impl Read<'_> {
                     &display,
                     &result,
                     dictionary,
-                    &with_members,
+                    &mounts::Roster::new(&with_members),
                 )
                 .ok_or("Child projection unavailable")?;
                 Some(children.places)
