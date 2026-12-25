@@ -9,7 +9,7 @@ use commonfabric_core_store::{
     log::{EventOutcome, RefusalReason},
     schema::{
         Value,
-        outcome::{Disposition, Outcome, ReasonClass},
+        outcome::{Disposition, Outcome, Reason, ReasonClass},
     },
     sequencer::{BatchOptions, EventOverlay, Sequencer},
     space::{Provenance, SpaceEvent, SpaceResult, SpaceTransaction, VerifiedReview},
@@ -105,7 +105,7 @@ impl Invocation {
         refusal: Option<ReasonClass>,
         run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
     ) -> binding::Result<Outcome> {
-        self.submit_in(store, review, refusal, None, run)
+        self.submit_in(store, review, refusal.map(Reason::new), None, run)
     }
 
     /// Commits a change that the caller then applies to its own state. The
@@ -126,13 +126,13 @@ impl Invocation {
         &self,
         store: &mut Store,
         review: Option<VerifiedReview>,
-        refusal: Option<ReasonClass>,
+        refusal: Option<Reason>,
         state: Option<&mut commonfabric_core_store::sequencer::SequencerState>,
         run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
     ) -> binding::Result<Outcome> {
         let decision = refusal.map_or_else(
             || EventOutcome::Accepted(vec![]),
-            |r| EventOutcome::Refused(RefusalReason::class(r)),
+            |r| EventOutcome::Refused(RefusalReason::Denied(r)),
         );
         let mut seq = match state {
             Some(state) => Sequencer::resume(store, state),
