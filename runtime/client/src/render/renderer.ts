@@ -1216,11 +1216,10 @@ export class Renderer {
     } else mounted.shown.delete(hole);
   }
 
-  /** Returns whether a value could replace newer text of a control. */
+  /** Returns whether a value could replace text that only the page knows. */
   #isOlder(writer: HoleWriter, gesture?: RenderEvent): boolean {
-    const waiting = this.#deferredWrites.has(writer);
     return writer.editingValue &&
-      this.#pendingEdits.holds(writer.node, waiting, gesture);
+      this.#pendingEdits.holds(writer.node, gesture);
   }
 
   /** Returns whether a write would replace text that a person composes. */
@@ -1471,8 +1470,7 @@ export class Renderer {
       handles,
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
-    const edited = event.type === "cf-input" || event.type === "cf-change";
-    this.#pendingEdits.capture(gesture, edited ? element : undefined);
+    this.#pendingEdits.capture(gesture, element);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)

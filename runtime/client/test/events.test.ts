@@ -70,6 +70,52 @@ function textField(
   return { renderer, root, host, inner, events, submit };
 }
 
+/** Mounts native text fields that report their edits as `types`. */
+function nativeField(tag: string, ...types: readonly ("input" | "change")[]) {
+  const events: RenderEvent[] = [];
+  const { document, root, renderer } = fixture({
+    onEvent: (event) => events.push(event),
+  });
+  renderer.registerTemplate(
+    key(1),
+    template(
+      element(
+        tag,
+        [],
+        [["value", { kind: "Hole", hole: 0 }]],
+        [...types, "keydown"].map((type) => [type, binding("value")]),
+      ),
+      [{ kind: "ComponentProperty", property: "value" }],
+    ),
+  );
+  expect(renderer.apply([mount(1, 1)])).toEqual([]);
+  const [field] = root.elements(tag);
+  const edits = renderer.pendingEdits;
+  return {
+    document,
+    renderer,
+    field,
+    events,
+    edits,
+    /** Edits the field without leaving it. */
+    type(value: string) {
+      field.value = value;
+      field.dispatch(new Event("input", { bubbles: true }));
+    },
+    /** Reports the text as the browser does when the person leaves the field. */
+    change() {
+      field.dispatch(new Event("change", { bubbles: true }));
+      const gesture = events.at(-1)!;
+      edits.start(gesture);
+      return gesture;
+    },
+    leave: () => field.dispatch(new Event("focusout", { bubbles: true })),
+    show(value: string, gesture?: RenderEvent) {
+      expect(renderer.apply([setHole(1, 0, value)], gesture)).toEqual([]);
+    },
+  };
+}
+
 describe("events", () => {
   describe("cf-tabs", () => {
     for (const property of ["value", "$value"]) {
@@ -348,6 +394,27 @@ describe("events", () => {
         expect(inner.value).toBe("elsewhere");
       });
 
+      it("keeps a buffered edit when somebody else changes the value", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-change");
+        const edits = renderer.pendingEdits;
+        inner.value = "mine";
+        host.dispatch(new Event("input"));
+        expect(renderer.apply([setHole(1, 0, "theirs")])).toEqual([]);
+        expect(inner.value).toBe("mine");
+        host.dispatch(
+          new CustomEvent("cf-change", { detail: { value: "mine" } }),
+        );
+        edits.start(events[0]);
+        edits.sent(events[0], "change");
+        host.dispatch(new Event("focusout"));
+        expect(inner.value).toBe("mine");
+        expect(renderer.apply([setHole(1, 0, "mine")])).toEqual([]);
+        edits.settle(() => false);
+        expect(inner.value).toBe("mine");
+        expect(renderer.apply([setHole(1, 0, "later")])).toEqual([]);
+        expect(inner.value).toBe("later");
+      });
+
       it("keeps a buffered edit when another property changes", () => {
         const { renderer, host, inner, events } = textField(tag, "cf-change", [
           "value",
@@ -540,6 +607,126 @@ describe("events", () => {
     });
   }
 
+  for (const tag of ["input", "textarea"]) {
+    describe(tag, () => {
+      it("keeps text typed after a button was pressed, and reports it", () => {
+        const f = nativeField(tag, "change");
+        f.type("Bread");
+        const first = f.change();
+        f.leave();
+        f.edits.sent(first, "first");
+        f.show("Bread", first);
+        f.type("But");
+        // The server answers the edit and the button in one message.
+        f.show("");
+        f.edits.settle(() => false);
+        expect(f.field.value).toBe("But");
+        f.type("Butter");
+        f.show("elsewhere");
+        expect(f.field.value).toBe("Butter");
+        const second = f.change();
+        f.leave();
+        expect(second.handles).toEqual({ value: "Butter" });
+        expect(f.field.value).toBe("Butter");
+        f.edits.sent(second, "second");
+        f.show("Butter", second);
+        f.show("");
+        f.edits.settle(() => false);
+        expect(f.field.value).toBe("");
+      });
+
+      it("shows a value at once when the person typed nothing new", () => {
+        const f = nativeField(tag, "change");
+        f.show("first");
+        expect(f.field.value).toBe("first");
+        f.type("Bread");
+        const gesture = f.change();
+        f.edits.sent(gesture, "change");
+        f.show("Bread", gesture);
+        f.edits.settle(() => false);
+        // The field still has the focus, for example after Enter.
+        f.show("");
+        expect(f.field.value).toBe("");
+      });
+
+      it("shows the waiting value when the person restores the text", () => {
+        const f = nativeField(tag, "change");
+        f.show("mine");
+        f.type("mine!");
+        f.type("mine");
+        f.show("theirs");
+        expect(f.field.value).toBe("mine");
+        // The browser reports no change.
+        f.leave();
+        expect(f.field.value).toBe("theirs");
+        expect(f.events).toEqual([]);
+      });
+
+      it("keeps the text while the person uses another window", () => {
+        const f = nativeField(tag, "change");
+        f.type("Butter");
+        f.show("theirs");
+        f.document.activeElement = f.field;
+        f.leave();
+        expect(f.field.value).toBe("Butter");
+        f.document.activeElement = null;
+        f.change();
+        f.leave();
+        expect(f.field.value).toBe("Butter");
+      });
+
+      it("keeps the text when a key that does not report it is answered", () => {
+        const f = nativeField(tag, "change");
+        f.type("Butter");
+        f.field.dispatch(new Event("keydown", { bubbles: true }));
+        const [key] = f.events;
+        f.edits.start(key);
+        f.edits.sent(key, "key");
+        f.show("", key);
+        f.edits.settle(() => false);
+        expect(f.field.value).toBe("Butter");
+      });
+
+      it("reports composed text once, and only if it changed", () => {
+        const f = nativeField(tag, "input");
+        const compose = (value: string) => {
+          f.field.dispatch(new Event("compositionstart", { bubbles: true }));
+          f.type(value);
+          f.show("theirs");
+          expect(f.field.value).toBe(value);
+          f.field.dispatch(new Event("compositionend", { bubbles: true }));
+        };
+        compose("");
+        expect(f.events).toEqual([]);
+        expect(f.field.value).toBe("theirs");
+        compose("日本");
+        expect(f.events.map((event) => event.handles)).toEqual([
+          { value: "日本" },
+        ]);
+      });
+
+      it("keeps later letters when an answer shows an earlier text", () => {
+        const f = nativeField(tag, "input", "change");
+        const type = (value: string) => {
+          f.type(value);
+          const gesture = f.events.at(-1)!;
+          f.edits.start(gesture);
+          f.edits.sent(gesture, value);
+          f.show(value, gesture);
+        };
+        type("M");
+        type("Mi");
+        f.show("M");
+        f.edits.settle((id) => id === "Mi");
+        expect(f.field.value).toBe("Mi");
+        f.show("Mi");
+        f.edits.settle(() => false);
+        f.show("elsewhere");
+        expect(f.field.value).toBe("elsewhere");
+      });
+    });
+  }
+
   it("sends only declared handles from each instance of a shared template", () => {
     const events: RenderEvent[] = [];
     const { root, renderer } = fixture({
@@ -690,8 +877,8 @@ describe("events", () => {
     expect(renderer.apply([mount(1, 1)])).toEqual([]);
     const [form] = root.elements("form");
     const [input] = form.elements("input");
-    input.value = "編";
     input.dispatch(new Event("compositionstart", { bubbles: true }));
+    input.value = "編";
     for (
       const type of [
         "input",
@@ -722,6 +909,9 @@ describe("events", () => {
     expect(events).toEqual([]);
     input.dispatch(new Event("compositionend", { bubbles: true }));
     expect(input.value).toBe("");
+    // The browser sends no event for the text that the composition left.
+    expect(events.splice(0).map((event) => [event.eventType, event.handles]))
+      .toEqual([["input", { value: "編" }]]);
     const composing = new Event("keydown");
     Object.defineProperty(composing, "isComposing", { value: true });
     input.dispatch(composing);

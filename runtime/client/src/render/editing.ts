@@ -1,7 +1,15 @@
-/** Keeps the text a person types while older gestures are being answered. */
+/** Keeps the text a person types until the field has reported it. */
 
 import type { RenderEvent } from "./change.ts";
 import type { DomElement, DomNode } from "./dom.ts";
+
+/** Text fields, by the events that report their text as an edit. */
+const EDITS: ReadonlyMap<string, readonly string[]> = new Map([
+  ["cf-input", ["cf-input", "cf-change"]],
+  ["cf-textarea", ["cf-input", "cf-change"]],
+  ["input", ["input", "change"]],
+  ["textarea", ["input", "change"]],
+]);
 
 /** One gesture, from its dispatch to its answer. */
 interface Gesture {
@@ -20,10 +28,10 @@ interface Gesture {
 
 /** One mounted text control whose edits a handler receives. */
 interface Control {
-  /** Position of the latest edit, including one the component holds back. */
+  /** Position of the latest edit, including one the control holds back. */
   edited: number;
 
-  /** Whether the component has yet to report its latest edit. */
+  /** Whether the control has yet to report its latest edit. */
   buffered: boolean;
 
   /** Unanswered gestures whose answers can bring an older text. */
@@ -31,9 +39,33 @@ interface Control {
 }
 
 /**
- * Decides when a value from the core may replace the text of a control. An
- * answer describes the field after its own gesture, and the person may have
- * typed more since then. Such a value waits until no answer is outstanding.
+ * Reports the text that a composition left in a native field. The renderer
+ * leaves out the edits inside a composition, and the browser sends no other
+ * event after it. The binding of a component does this itself.
+ */
+function reportComposed(element: DomElement, cleanups: (() => void)[]): void {
+  let before: unknown;
+  const start = () => {
+    before = Reflect.get(element, "value");
+  };
+  const end = () => {
+    if (Reflect.get(element, "value") === before) return;
+    element.dispatchEvent?.(new Event("input", { bubbles: true }));
+  };
+  element.addEventListener("compositionstart", start);
+  element.addEventListener("compositionend", end);
+  cleanups.push(() => {
+    element.removeEventListener("compositionstart", start);
+    element.removeEventListener("compositionend", end);
+  });
+}
+
+/**
+ * Decides when a value from the core may replace the text of a control. Text
+ * that the control has not reported yet is known only to the page, so every
+ * value waits for the report. An answer describes the field after its own
+ * gesture, and the person may have typed more since then. Such a value waits
+ * until no answer is outstanding.
  */
 export class PendingEdits {
   readonly #controls = new Map<DomNode, Control>();
@@ -57,25 +89,30 @@ export class PendingEdits {
     eventType: string,
     cleanups: (() => void)[],
   ): void {
-    if (
-      (eventType !== "cf-input" && eventType !== "cf-change") ||
-      (element.localName !== "cf-input" && element.localName !== "cf-textarea")
-    ) return;
+    if (!EDITS.get(element.localName)?.includes(eventType)) return;
+    const type = element.getAttribute("type")?.toLowerCase();
+    if (type === "checkbox" || type === "radio") return;
     const control: Control = this.#controls.get(element) ??
       { edited: 0, buffered: false, open: new Set() };
     this.#controls.set(element, control);
     cleanups.push(() => this.#controls.delete(element));
+    // These report each letter at once.
     if (eventType === "cf-input") return;
-    // The component can report a change later than it shows it, or never
+    if (eventType === "input") return reportComposed(element, cleanups);
+    // The control can report a change later than it shows it, or never
     // when the person restores the text. Leaving the control ends the wait.
     const edited = (event: Event) => {
-      // The binding repeats the event for composed text that it reported.
+      // The binding of a component repeats the event for composed text that
+      // it reported.
       const source: unknown = event.composedPath()[0];
-      if (source === element) return;
+      if (source === element && element.localName.includes("-")) return;
       control.edited = ++this.#order;
       control.buffered = true;
     };
     const left = () => {
+      // The control keeps the focus while the person uses another window.
+      const root = element.getRootNode?.() ?? element.ownerDocument;
+      if (root?.activeElement === element) return;
       control.buffered = false;
       this.#release();
     };
@@ -94,14 +131,18 @@ export class PendingEdits {
     }
   }
 
-  /** Records a gesture and the control whose text it reports, if any. */
-  capture(event: RenderEvent, edited?: DomNode): void {
-    const control = edited && this.#controls.get(edited);
+  /** Records a gesture that `element` made. */
+  capture(event: RenderEvent, element: DomElement): void {
+    const source = this.#controls.get(element);
+    const edit = EDITS.get(element.localName)?.includes(event.eventType);
+    const control = edit ? source : undefined;
     const order = ++this.#order;
     this.#gestures.set(event, { order, control });
-    if (!control) return;
-    control.edited = order;
-    control.buffered = false;
+    if (control) control.edited = order;
+    // Enter in a component reports the text too, but it is not an edit.
+    if (source && (edit || event.eventType === "cf-submit")) {
+      source.buffered = false;
+    }
   }
 
   /** Expects an answer to a gesture that the host submits. */
@@ -141,28 +182,23 @@ export class PendingEdits {
   }
 
   /**
-   * Returns whether a value for a control can be older than its text. The
-   * core's own result for `event` is current when the person has not typed
-   * since that gesture.
-   *
-   * @param waiting Whether an earlier value for the control waits already.
+   * Returns whether a value for a control has to wait. The core's own result
+   * for `event` does not wait when the person has not typed since that
+   * gesture.
    */
-  holds(node: DomNode, waiting: boolean, event?: RenderEvent): boolean {
+  holds(node: DomNode, event?: RenderEvent): boolean {
     const control = this.#controls.get(node);
     if (!control) return false;
+    if (control.buffered) return true;
     const gesture = event && this.#gestures.get(event);
     if (gesture && gesture.order >= control.edited) return false;
-    // The core's result for an earlier gesture is older than a buffered edit.
-    return control.open.size > 0 ||
-      (control.buffered && (waiting || gesture !== undefined));
+    return control.open.size > 0;
   }
 
   /** Records that a value replaced the text of a control. */
   written(node: DomNode, event?: RenderEvent): void {
     const control = this.#controls.get(node);
     if (!control) return;
-    // The component drops an edit that it has yet to report.
-    control.buffered = false;
     // The answer to this gesture can bring a text older than the next edit.
     const gesture = event && this.#gestures.get(event);
     if (gesture?.id !== undefined) control.open.add(gesture);
