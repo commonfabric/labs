@@ -476,7 +476,7 @@ async fn an_offer_shows_fields_of_the_instances_it_gets() {
             (
                 "Banner = pattern((s:PatternState<{team:InstanceRef<Team>}>)",
                 "Host = pattern((s:PatternState<{host:InstanceRef<Team>}>)=>({[UI]:<i>{s.host.name+\" hosts\"}</i>}));
-const Plays = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({[UI]:<u>{s.team.name+\" plays\"}</u>}));
+const Plays = pattern((s:PatternState<{team:InstanceRef<Team>}>)=>({[UI]:<em>{s.team.name+\" plays\"}</em>}));
 const Banner = pattern((s:PatternState<{team:InstanceRef<Team>;host:InstanceRef<Team>}>)",
             ),
             ("<b>{s.team}</b>", "<b>{s.team.name}<Host host={s.host}/><Plays team={s.team}/></b>"),
