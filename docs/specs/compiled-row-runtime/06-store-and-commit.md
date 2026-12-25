@@ -302,7 +302,8 @@ runs.
   is compared only with keys of the same principal and the same target. An
   event whose principal, target, and retry key match a recorded event is a
   redelivery: the handler does not run, and the sender receives the recorded
-  outcome. The same key from another principal or for another target is a
+  outcome. Its reason can be less exact than that of the first answer
+  (CALL-14). The same key from another principal or for another target is a
   new action.
 - **STORE-16.** An event with no matching record is a new action, whatever
   its content. Two events with identical arguments are two actions.
@@ -371,7 +372,7 @@ bounded (CORE-111), so the time one batch can take is bounded.
   allocator row, outbox entries, and rule firings. A refused or faulted
   event contributes none of them. It writes its outcome and nothing else.
   An event with a row that its table cannot hold is refused with
-  `unavailable`. Such a row lacks a required field, or has a value of another
+  `unsupported`. Such a row lacks a required field, or has a value of another
   type, a field that the table does not have, or not one visibility class for
   each index. An input whose value comes from a wish or from another instance
   has a label and no value in the row, which does not lack that field. If a

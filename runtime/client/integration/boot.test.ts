@@ -1,13 +1,16 @@
+import { fromFileUrl, join, relative } from "@std/path";
+
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
-import { prepareShell } from "../src/boot/assets.ts";
+import { buildPage, prepareShell } from "../src/boot/assets.ts";
 import { ceilings, checkBudget, firstTransport } from "../src/boot/mod.ts";
 import {
   decodeClientMessage,
   encodeMessage,
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
+import { requireOldestWebKit } from "../src/boot/syntax.ts";
 import { inventory } from "../scripts/check-ui-replaced-imports.ts";
 
 describe("first screen", () => {
@@ -184,6 +187,43 @@ describe("first screen", () => {
         "WASM startup",
       );
     }
+  });
+  it("builds no program that the oldest supported WebKit cannot read", async () => {
+    const dir = await Deno.makeTempDir();
+    const client = fromFileUrl(new URL("..", import.meta.url));
+    const build = async (source: string) => {
+      const entry = join(dir, "page.ts");
+      await Deno.writeTextFile(entry, source);
+      return await buildPage(relative(client, entry), new Uint8Array());
+    };
+    const open = "declare const open: () => Disposable;\n";
+    try {
+      await build(open + "const page = open(); console.log(page);");
+      await expect(build(open + "{ using page = open(); console.log(page); }"))
+        .rejects.toThrow(/page\.ts has syntax that safari26\.0 lacks: using /);
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+  it("accepts what the oldest supported WebKit reads and names the rest", async () => {
+    const refused = async (code: string) => {
+      try {
+        await requireOldestWebKit("main.js", code);
+      } catch (error) {
+        return (error as Error).message;
+      }
+    };
+    expect(
+      await refused(
+        "export class A { static #n = 0; static { A.#n ??= 1; } at = this?.b; }",
+      ),
+    ).toBeUndefined();
+    expect(await refused("await fetch('/x'); export {};")).toBeUndefined();
+    expect(await refused("const a = 1;\nclass A { accessor b = a; }")).toBe(
+      "main.js has syntax that safari26.0 lacks: accessor b = a;",
+    );
+    expect(await refused("import defer * as x from './x.js'; x.y();"))
+      .toContain("Deferred imports");
   });
   it("checks every migrated control for replaced package imports", async () => {
     await inventory();

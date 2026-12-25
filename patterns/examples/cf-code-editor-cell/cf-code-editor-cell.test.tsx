@@ -18,7 +18,7 @@ export const preview =
       ada.sees(editor.content, "const x = 1;"),
       ada.fills(field("Markdown", editor), ""),
       ben.fills(control("status", "Content: const x = 1;", editor), ""),
-      ben.sends(editor.setContent, { content: "" }).refused("policy"),
+      ben.sends(editor.setContent, { content: "" }).refused("role"),
       ada.sees(editor.content, "const x = 1;"),
       ada.sends(editor.setContent, { content: "" }),
       ben.sees(editor.content, ""),
