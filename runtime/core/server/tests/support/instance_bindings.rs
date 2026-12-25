@@ -9614,6 +9614,88 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+#[tokio::test]
+async fn scratch_rows_of_pages() {
+    use commonfabric_core_protocol::argument::Argument;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 10, grant).await;
+    let source = SOME_PRIVATE_ROWS.replace("OWNER", &did(&id(1)));
+    let line = r#"        <p>{isUnavailable(s.secret) ? "withheld" : s.secret}</p>"#;
+    assert!(source.contains(line));
+    let plain = |source: &str| {
+        let found = "notes:MaxConfidentiality<Default<{text:string}[],[]>,Owner>";
+        assert!(source.contains(found));
+        let tell = source.find("const tell").unwrap();
+        let page = source.find("export const Page").unwrap();
+        format!("{}{}", &source[..tell], &source[page..])
+            .replace(found, "notes:Default<{text:string}[],[]>")
+            .replace("tell:tell(s), hide:hide(s), ", "")
+            .replace("type MaxConfidentiality,", "")
+    };
+    let simple = r#"
+import {handler,pattern,type Default,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = {notes:Default<{text:string}[],[]>};
+const keep = handler<{text:string},State>((_,s)=>{s.notes.push({text:"kept"});});
+const add = handler<{text:string},State>(({text},s)=>{s.notes.push({text});});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), add:add(s), [UI]:<ul>{s.notes.map(note=><li>{note.text}</li>)}</ul>
+}));
+"#;
+    let list = r#"        <ul>{s.notes.map(note=><li>{isUnavailable(note.text) ? "withheld" : note.text}</li>)}</ul>"#;
+    assert!(source.contains(list));
+    let pages = [
+        ("only a list", simple.to_string()),
+        ("a list and a private text", plain(&source)),
+        ("a list with a bound", source.replace(line, "")),
+        ("a list with a bound and a private text", source.clone()),
+        ("a private text", plain(&source).replace(list, "")),
+    ];
+    let found = |bytes: &[u8]| {
+        let parts = ["public", "secret", "kept", "withheld"].into_iter();
+        parts
+            .filter(|part| bytes.windows(part.len()).any(|b| b == part.as_bytes()))
+            .collect::<Vec<_>>()
+    };
+    for (n, (name, source)) in (20..).step_by(10).zip(pages) {
+        let page = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &page, n + 1, &[]).await;
+        for (n, verb, text) in [(n + 2, "keep", "secret"), (n + 3, "add", "public")] {
+            let text = vec![("text", Argument::Text(text.into()))];
+            super::part_lookups::call(&mut owner, app, verb, n, text).await;
+        }
+        let view = subscription(app.0, app.1, page.views.active["entry#Page.[UI]"]);
+        let url = format!("ws://{}/ws", server.addr);
+        for reader in [1, 2] {
+            for browser in [false, true] {
+                let mut socket = if browser {
+                    socket::authenticate_url(url.clone(), reader).await
+                } else {
+                    server.connect(reader).await
+                };
+                let shown = match open_view(&mut socket, view.clone()).await {
+                    ServerMessage::First(first) => {
+                        format!("{:?} {:?}", found(&first.rows), found(&first.support_rows))
+                    }
+                    other => format!("{other:?}").chars().take(200).collect(),
+                };
+                eprintln!("SCRATCH {name}, person {reader}, browser {browser}: {shown}");
+                let wait = std::time::Duration::from_millis(500);
+                while let Ok(Some(Ok(message))) = tokio::time::timeout(wait, socket.next()).await {
+                    if let Message::Binary(bytes) = message {
+                        eprintln!("SCRATCH   later {} bytes with {:?}", bytes.len(), found(&bytes));
+                    }
+                }
+            }
+        }
+    }
+    server.stop().await;
+    panic!("scratch");
+}
+
 /// A session with a limit gets a page as somebody gets it who may read no more. A private
 /// text withholds only itself. A list with a row that they may not know of is refused, and
 /// with it the view (LABEL-39).
