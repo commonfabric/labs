@@ -228,8 +228,8 @@ async fn pages_that_look_up(server: &Server, app: Space, lock: &PlanLock) -> [Ta
     tabs.try_into().ok().unwrap()
 }
 
-/// The rows of the main page are not in memory while nobody reads them. An open
-/// page that looks something up needs them as soon as the space has the page.
+/// The rows of the main page are not in memory while nobody reads them. A page
+/// that looks something up needs them as soon as the space has the main page.
 #[tokio::test]
 async fn open_pages_find_the_main_page_that_their_space_gets_later() {
     let dir = tempfile::tempdir().unwrap();
@@ -240,8 +240,11 @@ async fn open_pages_find_the_main_page_that_their_space_gets_later() {
     commit(&mut owner, space, 20, grant).await;
     let lock = pattern(&mut owner, space, LOOKS_UP, 21).await;
     let app = instance(&mut owner, space, &lock, 22, &[]).await;
-    let tabs = pages_that_look_up(&server, app, &lock).await;
+    let _before = pages_that_look_up(&server, app, &lock).await;
     let main = name_a_main_page(&mut owner, space).await;
+    // The server ends the connections of a space that gets its main page. A
+    // browser then connects and opens its page again.
+    let tabs = pages_that_look_up(&server, app, &lock).await;
     follow_the_main_page(&mut owner, main, tabs).await;
     server.stop().await;
 }
