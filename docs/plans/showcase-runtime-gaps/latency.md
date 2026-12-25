@@ -16,7 +16,8 @@ times are too high, and the counts are right.
 **Correction of 25 December.** The tool of this first measurement attaches a debugger to the page and to its worker. That makes
 a load slower, by 100 to 200 ms for its content. `deno task bench-pages` does not have this fault: it agrees with a Chrome that
 nothing is attached to. With it, on the same busy Mac, the patterns that were installed from their source opened again in 166
-to 661 ms: 10 of 17 pages within 300 ms, and bar-42, Two Sleeves, One Paragraph and Line 4 in 336 to 661 ms. The figures for
+to 661 ms (medians of only two loads): 8 of 15 pages within 300 ms, three in 306 to 354 ms, and bar-42, Two Sleeves, One
+Paragraph and Line 4 in 359 to 661 ms. The figures for
 loads below, and what items 34, 35 and 40 are expected to save, are therefore too high. Measure with `bench-pages` before you
 build one of them. The figures for presses and for the server's work stay.
 
