@@ -57,9 +57,7 @@ async fn a_part_of_another_program_shows_no_other_field_of_the_page() {
 
         let (_, render) = Tab::open(&server, fields, app, &page).await;
         let shown = ["page", "part", "open", "secret", "none"].map(|text| times(&render, text));
-        eprintln!("{fields}: {shown:?}");
-        assert_eq!(shown[0], 1, "{fields}");
-        assert_eq!(shown[3], 0, "{fields}: {shown:?}");
+        assert_eq!([shown[0], shown[3]], [1, 0], "{fields}: {shown:?}");
         if n == 0 {
             assert_eq!([shown[1], shown[4]], [1, 1], "{shown:?}");
         }
