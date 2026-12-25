@@ -1084,6 +1084,22 @@ impl Schema<'_> {
         )
     }
 
+    /// Checks that a site which applies a reference gives each input that its
+    /// interface requires. An input can state in its type that it is optional.
+    fn site_gives_inputs(&self, interface: InterfaceId, given: impl Fn(&InputId) -> bool) -> Check {
+        let inputs = &self.interface(interface)?.inputs;
+        self.charge_scan(inputs.len())?;
+        for (id, input) in inputs {
+            require(
+                input.ty.optional
+                    || matches!(self.ty(input.ty.ty)?, TypeDef::Optional { .. })
+                    || given(&InputId(id.0)),
+                InvalidBinding,
+            )?;
+        }
+        Ok(())
+    }
+
     fn sub_bindings(
         &self,
         sub: &SubPlanUse,
@@ -1992,6 +2008,9 @@ impl Schema<'_> {
                             query == self.view(template.view)?.query && applied,
                             InvalidReferenceOrigin,
                         )?;
+                        self.site_gives_inputs(interface, |id| {
+                            bindings.contains_key(id) || sub.bindings.contains_key(id)
+                        })?;
                         return self.sub_bindings(sub, bindings, Some(row), bound);
                     }
                     let Some(Binding::Column { field }) =
@@ -2018,17 +2037,7 @@ impl Schema<'_> {
                             },
                         InvalidReferenceOrigin,
                     )?;
-                    let inputs = &self.interface(interface)?.inputs;
-                    self.charge_scan(inputs.len())?;
-                    for (id, input) in inputs {
-                        // An input can state that it is optional in its type.
-                        require(
-                            input.ty.optional
-                                || matches!(self.ty(input.ty.ty)?, TypeDef::Optional { .. })
-                                || bindings.contains_key(&InputId(id.0)),
-                            InvalidBinding,
-                        )?;
-                    }
+                    self.site_gives_inputs(interface, |id| bindings.contains_key(id))?;
                 }
                 self.sub_bindings(sub, bindings, Some(row), bound)?
             }

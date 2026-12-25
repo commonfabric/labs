@@ -609,6 +609,25 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
         bindings: Default::default(),
     };
     let imports = library.entries.values().map(|(p, _)| p).collect::<Vec<_>>();
+    // The site gives no input, so the contract can have only an optional one.
+    for optional in [false, true] {
+        let mut asks = plan.clone();
+        let mut ty = TEXT;
+        if optional {
+            ty = TypeId(asks.types.len() as u32);
+            asks.types.push(TypeDef::Optional { value: TEXT });
+        }
+        let contract = asks.interface.requires.get_mut(&CONTRACT).unwrap();
+        contract.inputs.insert(
+            ExportFieldId(1),
+            ContractField {
+                name: name("text"),
+                ty: field(ty),
+            },
+        );
+        let verified = commonfabric_core_verify::verify_plan_with_imports(&asks, &imports);
+        assert_eq!(verified.is_ok(), optional, "{:?}", verified.err());
+    }
     let verified = commonfabric_core_verify::verify_plan_with_imports(&plan, &imports).unwrap();
     let batch = Composition::default()
         .refresh(
