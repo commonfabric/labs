@@ -1125,9 +1125,13 @@ impl Roots {
         role(person, &self.roles)?.can_read().then_some(person)
     }
 
-    /// Whether the session may read less than its person.
-    pub(super) fn limits_reads(&self, actor: ActingSession) -> bool {
-        (self.sessions.get(&actor.id)).is_some_and(|auth| auth.has_read_grant())
+    /// The person whom a policy names as the current one: the actor, or the person
+    /// that the session reads for if the actor may not read here.
+    pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
+        if role(actor.principal, &self.roles).is_some_and(Role::can_read) {
+            return actor.principal;
+        }
+        self.reader(actor).unwrap_or(actor.principal)
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
@@ -1188,6 +1192,12 @@ impl Roots {
         )
     }
 
+    /// Whether this session also reads for another person.
+    pub(super) fn has_read_grant(&self, actor: ActingSession) -> bool {
+        let auth = self.sessions.get(&actor.id);
+        auth.is_some_and(|auth| auth.has_read_grant())
+    }
+
     /// Checks the rows of `projection` against the limits of the session. A
     /// state of a call outside them is no reason to refuse the other rows. The
     /// evaluations of this session do not find it.
@@ -1198,7 +1208,7 @@ impl Roots {
         projection: &mut world::Projection,
     ) -> HostResult<()> {
         projection.world.unread_states = Default::default();
-        if !self.limits_reads(actor) {
+        if !self.has_read_grant(actor) {
             return Ok(());
         }
         self.check_local(actor, labels, projection.row_classes().into_iter())?;
