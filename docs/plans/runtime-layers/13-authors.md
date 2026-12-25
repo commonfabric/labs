@@ -161,6 +161,7 @@ An ordinary pattern needs only these declarations:
    | A total over rows that some may not read | "This total needs every row of `reviews`. A person who may not read one of them sees 'Not shown to you' here." |
    | A declaration without a form in a plan | "`Confidential` has no effect on `x` here. Write it on the field of the row type." |
    | A shared field whose readers name `CurrentPrincipal`, without `PerUser`. A notice | "`note` holds one value for everybody, and only the person who wrote it last can read it. Use `PerUser` for a value of each person, or a list with these readers and `AllowListingSkip`." |
+   | Something private decides whether a field has a value (change 10). A notice, since the write works where there is a value already | "Whether `note` has a value depends on `secret`, which only the baker may read. Everybody who sees the item would learn that. Write a value in both cases." |
 
 3. **One word leaves rows out.** A list on a page over a collection with
    `AllowListingSkip` omits what its viewer may not read, with the operations
@@ -247,7 +248,18 @@ An ordinary pattern needs only these declarations:
       handler of the baker writes a note only if a private text of the baker
       says "x". That is refused where there is no note yet. The handler can
       write `secret === "x" ? "Too dry" : ""` instead, because then there is a
-      value either way.
+      value either way. A `PerUser` or `PerSession` field needs no such check,
+      since nobody else can see whether it has a value.
+    - _What the author sees:_ `cf check` and saving give the notice of change 2
+      with the field and the private value that decides. The refusal of the
+      press names both too, to whoever may read that value.
+    - _Installed patterns:_ a pattern that does this keeps running, and that one
+      press is refused once the server has this change. No pattern in
+      `patterns/` does it. Each of its stored fields with declared readers is
+      `PerUser`, `PerSession` or `PerSpace`, is a list, or gets its value
+      together with its row. Before building this, count again, also in the
+      patterns that are installed on the team's servers, and tell the owner if
+      there is one.
     - _Tests:_ a pattern test (`workloads/tests/pattern_test.rs`) with
       `UserRole<"baker">` and with `CurrentPrincipal`, for `?` and for a
       default, in a single field and in a row. Somebody else reads the fallback,
@@ -255,8 +267,8 @@ An ordinary pattern needs only these declarations:
       after it was cleared. The write of the example is refused, and its second
       form is stored. _Person:_ Ben sees "No note yet" where there is no note.
       Depends on 1 and on change 5 of plan 1: until then one hidden note refuses
-      the whole page. Fields stored before with their default keep it, and
-      others see "Not shown to you" there.
+      the whole page. The notice waits for 2. Fields stored before with their
+      default keep it, and others see "Not shown to you" there.
 
 ## Stored data and running clients
 
