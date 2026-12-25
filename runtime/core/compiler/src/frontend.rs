@@ -1093,8 +1093,6 @@ pub(crate) fn first_segment(m: &ComputedMemberExpression) -> bool {
                         if !sep.value.is_empty() && limit.value == 1.))
 }
 
-/// The first optional access starts the short-circuit region. A nested
-/// chain expression is a separate receiver.
 /// The object and the field that `e` reads, as in `s.mine.items` or
 /// `s.mine?.items`.
 pub(crate) fn member_of<'e, 'a>(e: &'e Expression<'a>) -> Option<(&'e Expression<'a>, &'e str)> {
@@ -1121,6 +1119,8 @@ pub(crate) fn called<'e, 'a>(e: &'e Expression<'a>) -> Option<&'e CallExpression
     }
 }
 
+/// The first optional access starts the short-circuit region. A nested
+/// chain expression is a separate receiver.
 pub(crate) fn chain_links<'a>(
     mut member: &'a MemberExpression<'a>,
 ) -> Vec<&'a MemberExpression<'a>> {
