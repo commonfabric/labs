@@ -2,7 +2,10 @@
 
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 if __package__:
     from . import layout
@@ -99,6 +102,55 @@ class LayoutTest(unittest.TestCase):
         expected = module(visible + [call(0), call(3), call(4), empty])
         self.assertEqual(layout.deduplicate(source), expected)
         self.assertEqual(layout.deduplicate(expected), expected)
+
+    def test_names_follow_their_functions(self):
+        # The functions differ in their constants. Two of them are equal.
+        constants = [5, 6, 5, 7]
+        count = layout.leb(len(constants))
+        bodies = [b"\x00\x41" + bytes([n]) + b"\x1a\x0b" for n in constants]
+        source = (
+            layout.HEADER + b"\x01\x04\x01\x60\x00\x00"
+            + b"\x03" + layout.frame(count + bytes(len(bodies)))
+            + b"\x0a" + layout.frame(count + b"".join(map(layout.frame, bodies)))
+        )
+        names = ["a", "b", "c", "d"]
+        result = layout.deduplicate(source, names)
+        self.assertEqual(names, ["a", "b", "d"])
+        layout.reorder(result, lambda refs, bodies: [2, 0, 1], names)
+        self.assertEqual(names, ["d", "a", "b"])
+
+    def test_the_program_writes_a_name_for_each_function(self):
+        # A copy of memory that occurs this often becomes a function.
+        copy = b"\x41\x00\x41\x08\x41\x04\xfc\x0a\x00\x00"
+        bodies = [b"\x00" + copy * 12 + b"\x0b", b"\x00\x01\x0b", b"\x00\x0b"]
+        names = b"\x02" + b"\x00\x01a" + b"\x02\x01c"
+        count = layout.leb(len(bodies))
+        source = (
+            layout.HEADER
+            + b"\x01" + layout.frame(b"\x02\x60\x00\x00\x60\x02\x7f\x7f\x00")
+            + b"\x03" + layout.frame(count + bytes(len(bodies)))
+            + b"\x0a" + layout.frame(count + b"".join(map(layout.frame, bodies)))
+            + b"\x00" + layout.frame(b"\x04name\x01" + layout.frame(names))
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            given, result = Path(folder, "given"), Path(folder, "result")
+            for flags in ([], ["--strip"]):
+                given.write_bytes(source)
+                subprocess.run(
+                    [sys.executable, "-B", layout.__file__, given, result, *flags],
+                    check=True,
+                )
+                module = result.read_bytes()
+                self.assertEqual(layout.function_names(module), {})
+                _, _, code, _ = layout.unpack(module)
+                lines = Path(folder, "result.names").read_text().splitlines()
+                found = dict(line.split(" ", 1) for line in lines)
+                self.assertEqual(list(found), [str(i) for i in range(len(code))])
+                known = {name: code[int(i)] for i, name in found.items()}
+                self.assertEqual(known["c"], bodies[2])
+                self.assertEqual(known["merged code"], bodies[1])
+                self.assertEqual("shared code" in known, not flags)
+                self.assertEqual(known["a"] == bodies[0], bool(flags))
 
     def test_indices_crossing_one_byte_boundary(self):
         # Both the call index and the size of the caller change LEB widths.
