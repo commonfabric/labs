@@ -1,6 +1,6 @@
 //! Portable receipts shared by the event log, the sequencer and CRAB.
 
-use super::{Value, projection::Place};
+use super::{Role, Value, projection::Place};
 #[cfg(any(feature = "server", feature = "client"))]
 use serde::{Deserialize, Serialize};
 
@@ -72,25 +72,199 @@ pub enum Shown<T> {
     Withheld,
 }
 
-/// Stable CALL-14 class codes.
+/// Why a session may not do an act, whatever the role of its person is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[repr(u8)]
+pub enum SessionReason {
+    /// The session or a delegation that it uses ended.
+    Ended = 0,
+    /// The access that the session was given does not cover the act.
+    Scope = 1,
+    /// A reason of a later server, which this client does not know. No server
+    /// states it.
+    Other = 255,
+}
+
+impl SessionReason {
+    pub const ALL: [Self; 2] = [Self::Ended, Self::Scope];
+
+    /// The static identifier used by text presentation surfaces.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ended => "ended",
+            Self::Scope => "scope",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// An act that no label forbids and that the infrastructure cannot do yet. Each
+/// entry names the change in `docs/plans/runtime-layers/` that builds the act or
+/// removes the restriction. The codes are on the wire and the names in the format
+/// of the log, so an entry stays here after its change is built.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[repr(u8)]
+pub enum Unsupported {
+    /// A change that a rehearsal branch cannot hold (changes 4a and 9 of plan
+    /// 5).
+    Branch = 0,
+    /// A call to another instance from a rule, a response or a called handler, or
+    /// together with other changes (change 4a of plan 5, and changes 2 and 3 of
+    /// plan 9 across spaces).
+    Call = 1,
+    /// An argument of a call that is a reference, a file or a vector, or that has
+    /// declared readers (change 4a of plan 5, and changes 4 and 5 of plan 9).
+    Argument = 2,
+    /// A value of a tab in an event that no page of this instance sent (change
+    /// 4b of plan 5).
+    TabValue = 3,
+    /// A file that belongs to another space (change 5 of plan 9).
+    File = 4,
+    /// A change to a field that shows a value of another instance (change 4a of
+    /// plan 5), or a link to a field in the user or the session scope. No plan
+    /// changes such a link.
+    Linked = 5,
+    /// A new instance from a rule or a response, or more than one in an event
+    /// (change 4a of plan 5).
+    Instance = 6,
+    /// A new instance whose plan has a field that the space's table lacks or
+    /// stores with another type, or a row that does not fit its table. No plan
+    /// changes this.
+    Tables = 7,
+    /// A request to a service that this server does not offer (change 2a of plan
+    /// 6).
+    Service = 8,
+    /// An event that only the queue of agent requests takes from its worker
+    /// (change 7 of plan 6).
+    AgentQueue = 9,
+    /// An event that only the pattern for proposals takes (plan 7).
+    Proposal = 10,
+    /// An entry of a later server, which this client does not know. No server
+    /// states it.
+    Other = 255,
+}
+
+impl Unsupported {
+    pub const ALL: [Self; 11] = [
+        Self::Branch,
+        Self::Call,
+        Self::Argument,
+        Self::TabValue,
+        Self::File,
+        Self::Linked,
+        Self::Instance,
+        Self::Tables,
+        Self::Service,
+        Self::AgentQueue,
+        Self::Proposal,
+    ];
+
+    /// The static identifier used by text presentation surfaces.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::Call => "call",
+            Self::Argument => "argument",
+            Self::TabValue => "tab-value",
+            Self::File => "file",
+            Self::Linked => "linked",
+            Self::Instance => "instance",
+            Self::Tables => "tables",
+            Self::Service => "service",
+            Self::AgentQueue => "agent-queue",
+            Self::Proposal => "proposal",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// The CALL-14 classes. What `Role`, `Session` and `Unsupported` state follows
+/// from the plan, the session or the build. It says nothing about data, so unlike
+/// a [`Detail`] it needs no label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub enum ReasonClass {
-    Invalid = 0,
-    NotFound = 1,
-    Expired = 2,
-    Dependency = 3,
-    Handler = 4,
-    Policy = 5,
-    Guard = 6,
-    Evidence = 7,
-    Budget = 8,
-    Unavailable = 9,
-    StaleRender = 10,
+    Invalid,
+    NotFound,
+    Expired,
+    Dependency,
+    Handler,
+    Policy,
+    Guard,
+    Evidence,
+    Budget,
+    Unavailable,
+    StaleRender,
+    /// The person lacks this role, which the act needs.
+    Role(Role),
+    Session(SessionReason),
+    Unsupported(Unsupported),
 }
 
 impl ReasonClass {
+    pub const ENDED: Self = Self::Session(SessionReason::Ended);
+    pub const SCOPE: Self = Self::Session(SessionReason::Scope);
+
+    /// The stable code of the class on the wire.
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Invalid => 0,
+            Self::NotFound => 1,
+            Self::Expired => 2,
+            Self::Dependency => 3,
+            Self::Handler => 4,
+            Self::Policy => 5,
+            Self::Guard => 6,
+            Self::Evidence => 7,
+            Self::Budget => 8,
+            Self::Unavailable => 9,
+            Self::StaleRender => 10,
+            Self::Role(_) => 11,
+            Self::Session(_) => 12,
+            Self::Unsupported(_) => 13,
+        }
+    }
+
+    /// The class that a durable record states for this one.
+    ///
+    /// A release reads all stored refusals when it opens a space, and a class
+    /// that it does not know keeps the space closed. If a deployed release does
+    /// not start, the release before it runs again on the same data. A class can
+    /// therefore enter a record only after a release that reads it has run. The
+    /// plan `docs/plans/runtime-layers/01-reasons.md` says when these three can.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub fn recorded(self) -> Self {
+        match self {
+            Self::Role(_) | Self::Session(_) | Self::Unsupported(_) => Self::Policy,
+            known => known,
+        }
+    }
+
+    /// Why a person who has `role` may not do an act that needs `required`.
+    /// Only a person who may read the space learns that it has such an act
+    /// (DATA-61).
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub fn missing_role(role: Option<Role>, required: Role) -> Self {
+        if role.is_some_and(Role::can_read) {
+            Self::Role(required)
+        } else {
+            Self::NotFound
+        }
+    }
+
+    /// What the class states beside its name, as a static identifier.
+    pub fn case(self) -> Option<&'static str> {
+        match self {
+            Self::Session(SessionReason::Other) | Self::Unsupported(Unsupported::Other) => None,
+            Self::Role(role) => Some(role.name()),
+            Self::Session(reason) => Some(reason.name()),
+            Self::Unsupported(act) => Some(act.name()),
+            _ => None,
+        }
+    }
+
     /// The static CALL-14 identifier used by text presentation surfaces.
     pub fn name(self) -> &'static str {
         match self {
@@ -105,6 +279,9 @@ impl ReasonClass {
             Self::Budget => "budget",
             Self::Unavailable => "unavailable",
             Self::StaleRender => "stale-render",
+            Self::Role(_) => "role",
+            Self::Session(_) => "session",
+            Self::Unsupported(_) => "unsupported",
         }
     }
 }

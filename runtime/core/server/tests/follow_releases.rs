@@ -2083,7 +2083,7 @@ fn an_owner_makes_cards_again_after_a_release_changed_them() {
         let press = ["call", &space.export("make"), "{}"];
         let refused = space.server.command(1, &press).output().unwrap();
         let refused: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
-        assert_eq!(refused["class"], "unavailable", "{refused}");
+        assert_eq!(refused["class"], "unsupported", "{refused}");
         assert_cards(&space, 3);
 
         // The space holds the released source and its lock.

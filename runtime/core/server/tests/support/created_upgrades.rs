@@ -481,7 +481,7 @@ impl Board {
         let reply = invoke(&mut self.owner, press).await;
         assert!(
             matches!(&reply.outcomes[0].kind, Outcome::Refused { reason }
-                if reason.class() == ReasonClass::Unavailable),
+                if reason.class() == ReasonClass::Unsupported(Unsupported::Tables)),
             "{reply:?}"
         );
     }

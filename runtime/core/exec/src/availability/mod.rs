@@ -31,6 +31,18 @@ pub struct Unavailable {
 
 pub type Outcome<T> = Result<T, Unavailable>;
 
+impl From<&Reason> for UnavailableReason {
+    fn from(reason: &Reason) -> Self {
+        match reason {
+            Reason::Pending => Self::Pending,
+            Reason::Syncing => Self::Syncing,
+            Reason::Refused => Self::Refused,
+            Reason::Error { .. } => Self::Error,
+            Reason::Obsolete { .. } => Self::Obsolete,
+        }
+    }
+}
+
 impl From<UnavailableReason> for Reason {
     fn from(reason: UnavailableReason) -> Self {
         match reason {

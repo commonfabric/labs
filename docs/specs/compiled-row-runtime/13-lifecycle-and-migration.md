@@ -391,7 +391,9 @@ that space's queue.
   relations and fields by identifier, verbs and exported views against the
   promises of
   [Designing verbs so they can change](../../history/plans/verb-evolution.md), and
-  sites by the lock. The comparison's result is the list of changes in
+  sites by the lock. A stored reference to a row still fits if it names rows
+  of the same relation. A change in the fields of those rows is judged where
+  their relation is compared. The comparison's result is the list of changes in
   the table above. A stored plan whose prediction is no longer admissible
   can supply declarations for this comparison only. Its bytes must decode,
   match the stored hash and pass the schema and flow checks. It cannot serve
@@ -472,7 +474,7 @@ that space's queue.
   it changes keeps the value and the label of such a field. A row that it adds
   has the default, with the confidentiality that the installed version declares
   for the field. An event that would add a row without a value for a required
-  field is refused with `unavailable`. A field that the save removed has the
+  field is refused with `unsupported`. A field that the save removed has the
   default of the earlier plan in every row, unless the label of that default
   depends on the reader. What the instance writes there is dropped, and the
   server's log names the field. A removed field without such a default is
@@ -485,7 +487,7 @@ that space's queue.
   A save does not change the type of a field while rows need a migration for
   it. If such rows belong only to instances that stay behind, the table stays as
   it is. An event that creates an instance whose plan has a field that the table
-  lacks or stores with another type is refused with `unavailable`, because the
+  lacks or stores with another type is refused with `unsupported`, because the
   space could not keep the value.
   If an instance that stays behind uses a list that another pattern passed to
   it, a save that takes away or changes a field which its plan needs there is
@@ -1344,8 +1346,6 @@ Every row is also in
 
 - **The list of rewritten patterns** is the owner's to choose for each
   deployment.
-- **The retention of the batch log** sets how far undo and recovery reach,
-  and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
   Whether a later plan may claim it is not decided.
 - **The file-system mount's layout.** [Surfaces](24-surfaces.md#the-file-system-mount)

@@ -359,10 +359,12 @@ pub(super) fn declarations<'a>(
                     .calls
                     .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
                 {
+                    let place = (module.clone(), *start, *end);
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && let Some(Ty::Array(item, _)) =
-                            graph.facts.expressions.get(&(module.clone(), *start, *end))
-                        && (matches!(&**item, Ty::View | Ty::Instance(_)) || item.nullable_view())
+                        && let Some(Ty::Array(item, _)) = graph.facts.expressions.get(&place)
+                        && (matches!(&**item, Ty::View)
+                            || item.nullable_view()
+                            || graph.facts.shown.contains(&place))
                     {
                         let list = format!("{path}/list/{list_index}");
                         list_index += 1;

@@ -48,6 +48,9 @@ Sorting stored rows requires a comparator.
 in a handler or in a function at module scope, on an array that this code made
 itself
 ([Work with local arrays and records](#work-with-local-arrays-and-records)).
+A handler changes a list of the state by its name: `s.rows.push(row)` adds a
+row, and `s.tags = [...s.tags, tag]` replaces a list of plain values. A function
+that adds rows is declared in the handler.
 
 If a function that computes a displayed value throws, that value shows nothing
 and the rest of the view stays. Use `isUnavailable` to show something in its
@@ -56,10 +59,15 @@ that would send the failed value is refused, and a child that would receive it
 is not shown. In a row of a list, such as `<li>{price(order)}</li>`, only that
 row's value is missing. An object keeps its other properties when one of them
 failed, and an array that holds a failed element, such as `orders.map(price)`,
-is unavailable as a whole. A list whose filter, order or
-number of rows cannot be computed makes the whole view unavailable. So does a
-statement that only checks something, such as `check(state.total)`. Inside the
-function of a row, such a statement makes only that row's values unavailable.
+is unavailable as a whole. A list whose filter, order or number of rows cannot
+be computed shows "This list is not available." in its place, and nothing while
+it waits for a value that still loads. The rest of the view stays. If the failure
+depends on a value that the person may not see, the whole view is unavailable. A
+list without rows shows nothing, so a reader can tell the two apart. Use
+`isUnavailable` with the value that the filter needs to show your own text. A
+statement that only checks something, such as `check(state.total)`, makes the
+whole view unavailable. Inside the function of a row, such a statement makes only
+that row's values unavailable.
 
 A loop, search or lookup table above a list runs once for the list, however many
 rows use its result, and not at all for a list without rows. Work that depends on
@@ -77,8 +85,8 @@ the results of work above the list, and of its own work that is the same for
 every row, do not count, however many there are.
 
 To hide a child, use a conditional such as
-`{state.ready ? <p>Ready</p> : null}`. The literal `null` can go on either
-side. When that side is selected, the child and its controls are absent.
+`{state.ready ? <p>Ready</p> : null}`. The literal `null`, or `undefined`, can
+go on either side. When that side is selected, the child and its controls are absent.
 
 Make changes in synchronous handlers. Type handler and callback parameters
 explicitly. Use string literal unions or tagged records for state variants.
@@ -262,8 +270,8 @@ together. If the event is refused, none of them exist.
 
 An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `policy`, and none
-of its changes are saved.
+to a web request runs the handler, the event is refused with `unsupported`, and
+none of its changes are saved.
 
 When you save a new version of a pattern, the instances that it has created take
 the new version of their own pattern in the same step. A new field gets its
@@ -288,9 +296,13 @@ the names of one of these patterns, existing instances of the others can keep
 their last version too, with their rows. The answer to the save then says so.
 
 An instance that keeps an earlier version goes on working, and the pages that
-refer to it still show it. If you passed it a list and later add a field there, a
-row that the instance adds has the default of that field. It cannot add a row if
-the field has no default, or one whose readers depend on the person. A save that
+refer to it still show it. If the server cannot load that version, only the place
+of the instance is unavailable, and the rest of the page stays. If the page reads
+an exported value of such an instance, ask `isUnavailable` first.
+
+If you passed such an instance a list and later add a field there, a row that
+the instance adds has the default of that field. It cannot add a row if the
+field has no default, or one whose readers depend on the person. A save that
 takes away or changes a field which the instance needs in that list is refused.
 
 A created pattern without instances can change in any way.
@@ -299,7 +311,7 @@ A space that follows the releases of a pattern does not yet move created
 instances when it installs a release. They keep their version until someone saves
 the pattern in that space. If a release added a field to the created pattern or
 changed the type of one, an event that creates an instance is refused there with
-`unavailable`.
+`unsupported`.
 [What the owner can do](../../development/cf.md#when-a-release-changes-a-created-pattern)
 depends on the change.
 
@@ -365,7 +377,7 @@ To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
 rows, also the ones that you add later. Only the instance that owns the
 collection can change them. The server refuses a change from the new instance
-with `policy`. Neither pattern may give that collection a default, and both
+with `unsupported`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
@@ -438,9 +450,9 @@ the same space was bound with `instantiate` or `cf bind`. They do not see a
 reader in another space, or one whose reference a handler stored. Once the
 field is gone, that reader gets none of the provider's fields and queries until
 the provider has the field again. What shows them stays empty, and the rest of
-the page stays. Only a list whose filter, order or number of rows needs one of
-them makes the whole page unavailable. Use `isUnavailable` to show something
-else in either place. A handler that reads one of them is refused, and the
+the page stays. A list whose filter, order or number of rows needs one of them
+shows "This list is not available." Use `isUnavailable` to show something else
+in either place. A handler that reads one of them is refused, and the
 message names the field or query. When the reader declares the exported value as
 optional, it reads `undefined` instead.
 Tuples and the members of a tagged union are matched whole, so adding a field
@@ -593,6 +605,29 @@ export const Board = pattern((state: PatternState<State>) => ({
   ),
 }));
 ```
+
+A field that can be absent or `null`, such as `card?: InstanceRef<…>`, shows
+nothing while it holds no instance. To show something else instead, write
+`{state.card || <p>No card yet</p>}`. `??` works too for a field that is never
+`null`. As everywhere in a pattern, it replaces only an absent value.
+
+The two sides of a condition in braces can show different kinds of values. One
+can be an element and the other an instance, a text or a `map`, as in
+`{state.open ? state.card : <p>Closed</p>}`. A `map` cannot stand before `||`,
+because a list without rows is a value too: ask for the length, as in
+`{state.rows.length > 0 ? state.rows.map(…) : <p>None</p>}`.
+`{state.open && state.title}` shows nothing while `state.open` is false. The same
+holds for what a `map` in braces returns for each entry.
+
+Two results differ from React. A boolean shows as `true` or `false`, so write
+`{state.open ? "yes" : "no"}`. `{state.count && state.title}` shows nothing for
+a count of 0, where React shows the 0.
+
+A list of texts, numbers or booleans in braces shows them one after the other,
+with nothing between them. An entry that is absent or `null` adds nothing. A
+row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
+instances that is no `map`. Write the field to show, or a `map` that says what
+to show of each entry.
 
 The instance can use any pattern that exports the declared fields and a
 `[UI]`. Its controls work as on its own page, except for shared editors and
@@ -1156,6 +1191,19 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`.
 
+A handler can read a `PerSession` list and store what it finds there, as in
+`s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
+of the list to the server, with the fields that the handler reads. A long list
+or long texts can therefore make a press too large. It then changes nothing, and
+the person sees `budget`. A press is also refused if the handler reads a list
+with a value that not everybody may read, or stores a reference to a row of the
+list. Store the texts and numbers of the row instead. If a handler reads a
+stored value as well, as in `s.count = s.count + 1`, the page can lose what the
+handler changes in the list. Change the list in a handler that reads no stored
+value. A page cannot show a `PerSession` list of objects yet: in a view it has
+no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
+field.
+
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
 handler can give it a value in `push` or assign it later. The value then belongs
@@ -1177,9 +1225,9 @@ is an offer of another type, or one that this person may not read, either wish
 is unavailable. An expression that uses it then shows nothing, and the rest of
 the page stays. That also holds for a comparison with `undefined`. To show
 something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. If the page shows a list whose `filter`
-uses the wish, the whole page is refused. Show such a list only where
-`isUnavailable` is false:
+where the wish reads as `undefined`. A list whose `filter`
+uses the wish shows "This list is not available." instead. Show such a list only
+where `isUnavailable` is false:
 
 ```tsx
 // Shown at module scope.
@@ -1816,7 +1864,7 @@ call gets the `error` `creator-lost-access`. It keeps the error, because an
 event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
-the error `policy`. To go on without the creator, another person makes a new
+the error `role`. To go on without the creator, another person makes a new
 instance.
 
 An order can be private to some members, so that the creator may not read it.
@@ -2055,6 +2103,16 @@ same template. Put `data-ui-action="Reserve"` and `onClick={commit(state)}`
 on the button. Use `discloses={[state.savedDate, state.savedItems]}` when
 the date and item list are the two strings under review. Show each disclosed
 value in the same template.
+
+In a list, the event can also send other fields of the item that the control is
+in. An example is `onClick={() => reserve({ price: slot.price })}` on a control
+that discloses `slot.name`. If the price is another one when the event arrives,
+the press is refused, and the person is told that the page changed. A handler
+reads its state when the event arrives, so it can find a newer value there. Send
+in the event what the person decided on. If the exact value matters to them,
+disclose it too. A press right after typing waits in the page, and only what the
+control discloses is fixed at that moment.
+
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
 
@@ -2469,7 +2527,7 @@ export const shares = test("shares a count", (t) => {
     owner.sees(app.count, 0),
     writer.presses(button("Add batch")),
     reader.sees(app.count, 1),
-    reader.sends(app.add, undefined).refused("policy"),
+    reader.sends(app.add, undefined).refused("role"),
     reader.sees(app.count, 1),
   ];
 });
@@ -2516,5 +2574,10 @@ for revision guards and examples.
 
 An entry with `interface:` in its name is what the pattern declares of another
 one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
-that type. Pass `--rename` for these entries, because an existing connection has
-their ID. After `--retire`, the save is refused while an instance is connected.
+that type. If an update changes one such entry, it keeps its ID and there is
+nothing to confirm. If it changes several at once, confirm which new entry
+continues which earlier one with `--rename exports:OLD=NEW`. That can happen with
+one type too, because the entry of a type also changes with each such type inside
+it. The entries of the type's verbs and policies follow by their names, so a verb
+with a new name gets a new ID. An existing connection has the ID of the type, so
+after `--retire` the save is refused while an instance is connected.

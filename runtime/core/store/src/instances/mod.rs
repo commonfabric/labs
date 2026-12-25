@@ -244,6 +244,41 @@ impl Store {
             .pop())
     }
 
+    /// Whether `initialize_root` and `install_root_candidate` would change
+    /// nothing for these root candidates.
+    pub fn roots_installed(
+        &self,
+        owner: Option<crate::events::PrincipalId>,
+        candidates: &[Instance],
+    ) -> Result<bool> {
+        let initialized = self.db().query(
+            "SELECT 1 FROM space_root WHERE singleton=1 AND NOT (
+               length(owner)=0 AND ? AND NOT EXISTS(SELECT 1 FROM root_events))",
+            [owner.is_some()],
+            |_| Ok(()),
+        );
+        if initialized?.is_empty() {
+            return Ok(false);
+        }
+        for candidate in candidates {
+            let installed = self.db().query(
+                "SELECT 1 FROM instances WHERE id=?1 AND plan=?2 AND lineage=?3 AND owner IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM instances WHERE lineage=?3 AND plan<>?2
+                   AND id NOT IN (SELECT id FROM linked_instances))",
+                params![
+                    candidate.id.as_bytes(),
+                    candidate.plan.0,
+                    candidate.lineage.0
+                ],
+                |_| Ok(()),
+            );
+            if installed?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Installs the space's composition tables before opening readers.
     pub fn prepare_instances(&mut self) -> Result<()> {
         // Wake can reuse the current schema. A legacy root journal still
@@ -1079,6 +1114,48 @@ mod tests {
             store.read(|s| s.row_owned_at(Id::from_bytes([0; 32]), 0))?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn roots_are_installed_once_no_write_would_change_them() -> Result<()> {
+        let owner = Some(crate::events::PrincipalId([1; 32]));
+        let mut store = Store::open_in_memory()?;
+        store.prepare_instances()?;
+        let first = Instance {
+            id: Id::from_bytes([2; 32]),
+            plan: PlanHash([3; 32]),
+            lineage: LineageId([4; 32]),
+            owner: None,
+        };
+        let install = |store: &mut Store, owner, row: Instance| {
+            store.write(|w| {
+                w.initialize_root(owner)?;
+                w.install_root_candidate(row)
+            })
+        };
+        assert!(!store.roots_installed(None, &[])?);
+        install(&mut store, None, first)?;
+        assert!(store.roots_installed(None, &[first])?);
+        // A founder that was unknown before is still recorded.
+        assert!(!store.roots_installed(owner, &[first])?);
+        install(&mut store, owner, first)?;
+        assert!(store.roots_installed(owner, &[first])?);
+
+        let upgraded = Instance {
+            plan: PlanHash([5; 32]),
+            ..first
+        };
+        assert!(!store.roots_installed(owner, &[upgraded])?);
+        // Installing a second instance moves its whole lineage to the plan.
+        let second = Instance {
+            id: Id::from_bytes([6; 32]),
+            ..upgraded
+        };
+        assert!(!store.roots_installed(owner, &[first, second])?);
+        install(&mut store, owner, second)?;
+        assert!(store.roots_installed(owner, &[upgraded, second])?);
+        assert!(!store.roots_installed(owner, &[first])?);
         Ok(())
     }
 
