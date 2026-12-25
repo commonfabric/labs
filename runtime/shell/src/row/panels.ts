@@ -26,13 +26,7 @@ import {
   HistoryScrubberController,
   mountHistoryScrubber,
 } from "./history-scrubber.ts";
-import {
-  acceptRowOffer,
-  dismissLeave,
-  joinRowSpace,
-  leaveRowSpace,
-  resumeRun,
-} from "./leave.ts";
+import { acceptRowOffer, joinRowSpace, leaveRowSpace } from "./leave.ts";
 import { type RowLocation, rowLocation } from "./location.ts";
 import { committed, membersPanel } from "./members.ts";
 import {
@@ -50,7 +44,7 @@ import {
   projectionFor,
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
-import { showSpaceAct } from "./space-act.ts";
+import { resumeInterrupted } from "./space-act.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -631,51 +625,16 @@ async function drawPanels(
     let pendingHere = false;
     try {
       const personal = await directory();
-      if (!state.embed && self === top) {
-        for (const pending of await personal.pendingSpaceActs()) {
-          // A space that answers slowly does not hold up the lists.
-          showSpaceAct(messages, device, connect, personal, pending).catch(
-            (error) => messages.append(element("p", String(error))),
-          );
-        }
-      }
-      const pending = await personal.pending();
+      const { pending } = await resumeInterrupted(
+        messages,
+        device,
+        connect,
+        personal,
+        target,
+        !state.embed && self === top,
+      );
       pendingHere = pending.some((run) => run.did === did);
-      for (const run of pending) {
-        if (!messages.isConnected) return pendingHere;
-        try {
-          const status = await resumeRun(
-            personal,
-            await target(run.did, run.instance),
-            run.id,
-          );
-          if (status === "needs-secret") {
-            messages.append(
-              element(
-                "p",
-                "Join pending. Reopen the original invitation link for " +
-                  run.did,
-              ),
-            );
-          }
-        } catch (error) {
-          const line = element(
-            "p",
-            run.kind + " pending · " + String(error) + " ",
-          );
-          if (run.kind === "leave") {
-            action(line, "Dismiss", async () => {
-              await dismissLeave(
-                personal,
-                run,
-                () => target(run.did, run.instance),
-              );
-              line.remove();
-            });
-          }
-          messages.append(line);
-        }
-      }
+      if (!messages.isConnected) return pendingHere;
       const spaces = await personal.spaces();
       if (!messages.isConnected) return pendingHere;
       const showSpace = (space: typeof spaces[number]) => {

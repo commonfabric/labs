@@ -44,6 +44,10 @@ type MembershipDirectory = Pick<
   "principal" | "pending" | "spaces" | "join" | "record" | "remove"
 >;
 
+/** Returns the event ID of a run's step, which every client derives alike. */
+const stepId = (run: { id: string }, step: string) =>
+  deriveProtocolEventId(Uint8Array.fromHex(run.id), step).toHex();
+
 /** Resumes from fresh reads even when neither server retains any receipts. */
 export function resumeRun(
   directory: MembershipDirectory,
@@ -68,8 +72,7 @@ async function driveRun(
   if (target.did !== run.did || target.instance !== run.instance) {
     throw new Error("Target instance unconfirmed");
   }
-  const step = (name: string) =>
-    deriveProtocolEventId(Uint8Array.fromHex(run.id), name).toHex();
+  const step = (name: string) => stepId(run, name);
   let entry = fresh && run.invitationId ? undefined : await target.me();
   if (run.kind === "leave") {
     if (entry?.membershipId === run.membershipId) {
@@ -145,26 +148,49 @@ export async function leaveRowSpace(
   return resumeRun(directory, target, id);
 }
 
+/** Removes a membership from Home after the person has left the space. */
+export async function forgetMembership(
+  directory: PersonalDirectory,
+  { did, instance, membershipId }: {
+    did: string;
+    instance: string;
+    membershipId: string;
+  },
+) {
+  let run = (await directory.pending()).find((r) =>
+    r.kind === "leave" && r.did === did && r.membershipId === membershipId
+  );
+  if (
+    !run &&
+    (await directory.spaces()).some((s) =>
+      s.did === did && s.membershipId === membershipId
+    )
+  ) {
+    const id = await directory.leave(did, instance, membershipId);
+    run = (await directory.pending()).find((r) => r.id === id);
+  }
+  if (run) await directory.remove(run, stepId(run, "removeMembership"));
+}
+
 /**
- * Ends a run that cannot leave its space, and lists the space again. If the
- * space cannot be asked now, Home lists it on the person's next visit.
+ * Ends a leave that has not reached its space. Home has no step that ends the
+ * run alone, so this takes the space off the list and puts it back as it was.
+ * The run that puts it back begins first, so that the next page finishes it if
+ * this one stops in between.
  */
 export async function dismissLeave(
-  directory: MembershipDirectory,
-  run: Awaited<ReturnType<MembershipDirectory["pending"]>>[number],
-  open: () => Promise<MembershipTarget>,
+  directory: PersonalDirectory,
+  run: Awaited<ReturnType<PersonalDirectory["pending"]>>[number],
 ) {
-  await directory.remove(
-    run,
-    deriveProtocolEventId(Uint8Array.fromHex(run.id), "removeMembership")
-      .toHex(),
+  const saved = (await directory.spaces()).find((s) =>
+    s.did === run.did && s.membershipId === run.membershipId
   );
-  try {
-    const target = await open();
-    if (await target.me()) await joinRowSpace(target, directory);
-  } catch {
-    // The run is over either way.
-  }
+  const id = saved && await directory.join(run.did, run.instance, "", false);
+  const listing = (await directory.pending()).find((r) => r.id === id);
+  await directory.remove(run, stepId(run, "removeMembership"));
+  if (!saved || !listing) return;
+  await directory.record(listing, saved, stepId(listing, "recordSpace"));
+  if (saved.name) await directory.rename(saved.did, saved.name);
 }
 
 /** A link can omit the instance, which a pending Home run already names. */

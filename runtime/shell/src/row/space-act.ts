@@ -33,7 +33,14 @@ import {
 import { writeValue } from "../../../client/src/protocol/outcome.ts";
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";
-import { joinRowSpace, leaveRowSpace, type MembershipTarget } from "./leave.ts";
+import {
+  dismissLeave,
+  forgetMembership,
+  joinRowSpace,
+  leaveRowSpace,
+  type MembershipTarget,
+  resumeRun,
+} from "./leave.ts";
 import { committed, reviewMembership, reviewRows } from "./members.ts";
 import {
   type Connect,
@@ -73,6 +80,8 @@ type Change = {
   role: string;
   membership?: string;
 };
+/** A change whose person was a member when they confirmed it. */
+type Leave = Change & { membership: string };
 type Proofs = Awaited<ReturnType<DeviceIdentity["reviewBatch"]>>;
 const bytes = (hex: string): ResultValue => ({
   kind: "bytes",
@@ -156,7 +165,8 @@ async function resolve(connect: Connect, address: string) {
     target.kind !== "found" || target.space !== spaceDigest(did) ||
     target.target.kind !== "instance"
   ) {
-    throw new Error("Instance unavailable");
+    const Problem = target.kind === "unavailable" ? Error : NoResultVerb;
+    throw new Problem("Instance unavailable");
   }
   return {
     driver,
@@ -175,7 +185,7 @@ async function callback(connect: Connect, proposal: Room | Change) {
     instance !== origin.instance || api.planHash !== origin.planHash ||
     verb?.kind !== "verb" || verb.needsPerson || verb.callable === "doesNotMeet"
   ) {
-    throw new Error("Space result verb unavailable");
+    throw new NoResultVerb("Space result verb unavailable");
   }
   const subjects = proposal.act === "create" ? proposal.subjects : undefined;
   const change = proposal.act === "grant" || proposal.act === "revoke"
@@ -246,15 +256,17 @@ async function callback(connect: Connect, proposal: Room | Change) {
       }
     } else if (change) member(change);
     else w.u32(0);
-    committed(
-      await invokeSettled(
-        driver,
-        driver.event(verb.id, w.finish(), event, {
-          instance,
-          planHash: api.planHash,
-        }),
-      ),
+    const outcome = await invokeSettled(
+      driver,
+      driver.event(verb.id, w.finish(), event, {
+        instance,
+        planHash: api.planHash,
+      }),
     );
+    if (outcome.kind === "refused" || outcome.kind === "rejected") {
+      throw new NoResultVerb("Space result verb " + outcome.kind);
+    }
+    committed(outcome);
   };
 }
 
@@ -825,7 +837,7 @@ async function driveChange(
         proofs = await confirmChange(connection, device, change);
       }
     }
-    if (before) await notify();
+    if (before) await (act === "leave" ? tellLeave(notify) : notify());
     await run.once("change", async (event) => {
       if (applied) return;
       if (!proofs) throw new Error("Action needs review");
@@ -869,16 +881,28 @@ async function leave(
   else committed(await target.send(spaceVerbs.leave, fields(), event));
 }
 
+/** Says that a result verb is gone or has refused, so that asking again is no use. */
+class NoResultVerb extends Error {}
+
+/** Tells the result verb of a leave, which does not depend on the answer. */
+async function tellLeave(send: () => Promise<unknown>) {
+  try {
+    await send();
+  } catch (error) {
+    if (!(error instanceof NoResultVerb)) throw error;
+  }
+}
+
 /**
- * Finishes a Leave that the person has confirmed, without asking again.
- * With `resume` unset it only completes the run of a person who has left.
- * Returns whether the run is complete.
+ * Finishes a Leave that the person has confirmed, without asking again. With
+ * `resume` unset it only cleans up after a person who has left. Returns whether
+ * the person has left.
  */
 async function finishLeave(
   connect: Connect,
   home: PersonalDirectory,
   runId: string,
-  change: Change,
+  change: Leave,
   resume: boolean,
 ) {
   const { did, membership, origin } = change;
@@ -887,27 +911,45 @@ async function finishLeave(
   if (space.kind !== "found" && space.kind !== "notFound") {
     throw new Error("Space unavailable");
   }
-  const target = space.kind === "found"
-    ? membershipTarget(driver, home.principal, location.host, did, space.entity)
-    : undefined;
-  const entry = await target?.me();
-  // A later membership is not the one that the person gave up.
-  const member = entry !== undefined && entry.membershipId === membership;
-  if (member && !resume) return false;
-  const run = await spaceRun(home, runId);
-  // The leave does not depend on its result verb, which can be gone or refuse
-  // a person who has left.
-  const tell = () =>
-    run.once(
-      "callback",
-      async (event) => await (await callback(connect, change))(event),
-    ).catch(() => {});
+  const instance = space.kind === "found" ? space.entity : "";
+  const target = membershipTarget(
+    driver,
+    home.principal,
+    location.host,
+    did,
+    instance,
+  );
+  let entry = instance ? await target.me() : undefined;
   const inside = localSpace(origin.address) === did;
-  if (member) {
+  const run = await spaceRun(home, runId);
+  const tell = () =>
+    tellLeave(() =>
+      run.once(
+        "callback",
+        async (event) => await (await callback(connect, change))(event),
+      )
+    );
+  // A later membership is not the one that the person gave up.
+  if (entry?.membershipId === membership) {
+    if (!resume) return false;
     if (inside) await tell();
-    await leave(target!, home, membership, run.id("change"));
+    // The space keeps a refusal under its event, and may admit the leave now.
+    const event = crypto.getRandomValues(new Uint8Array(32)).toHex();
+    const outcome = await target.send(spaceVerbs.leave, fields(), event);
+    entry = await target.me();
+    if (entry?.membershipId === membership) {
+      throw new Error("Leave unconfirmed (" + outcome.kind + ")");
+    }
   }
-  if (!inside) await tell();
+  await forgetMembership(home, { did, instance, membershipId: membership });
+  if (!inside && !entry) {
+    try {
+      await tell();
+    } catch {
+      // The person has left. The next page tries to reach the verb again.
+      return true;
+    }
+  }
   await run.complete();
   return true;
 }
@@ -920,52 +962,139 @@ function readProposal(proposal: string): Room | Change {
   );
 }
 
-/** Returns the stored proposal if it is a Leave. */
-function storedLeave(proposal: string): Change | undefined {
+/** Returns a stored proposal, or nothing if this release cannot read it. */
+function storedProposal(proposal: string): Room | Change | undefined {
   try {
-    const stored = readProposal(proposal);
-    return stored.act === "leave" ? stored : undefined;
+    return readProposal(proposal);
   } catch {
-    // The person can still dismiss a proposal that nothing can read.
+    // The person can still dismiss it.
   }
 }
 
+function isLeave(change?: Room | Change): change is Leave {
+  return change?.act === "leave" && change.membership !== undefined;
+}
+
+const interrupted = {
+  create: "Creating a space",
+  grant: "Giving access",
+  revoke: "Removing access",
+  delete: "Deleting a space",
+  leave: "Leaving a space",
+};
+
+type PendingRun = Awaited<ReturnType<PersonalDirectory["pending"]>>[number];
+
 /**
  * Shows an interrupted action with a way to finish it and one to dismiss it.
- * A Leave needs no notice once the person has left.
+ * A Leave needs no notice once the person has left. `leaving` is the run with
+ * which Home began to carry out this Leave, which goes on by itself.
  */
-export async function showSpaceAct(
+async function showSpaceAct(
   parent: HTMLElement,
   device: DeviceIdentity,
   connect: Connect,
   home: PersonalDirectory,
   run: { runId: string; proposal: string },
+  leaving?: PendingRun,
 ) {
-  const leaving = storedLeave(run.proposal);
-  if (leaving) {
+  const proposal = storedProposal(run.proposal);
+  if (isLeave(proposal)) {
     try {
-      if (await finishLeave(connect, home, run.runId, leaving, false)) return;
+      if (await finishLeave(connect, home, run.runId, proposal, !!leaving)) {
+        return;
+      }
     } catch {
-      // The space cannot be asked now. The person can try again or dismiss it.
+      // The person can try again or dismiss it.
     }
   }
+  const what = proposal && interrupted[proposal.act] || "An action";
+  const did = proposal?.act === "create"
+    ? didFromDigest(Uint8Array.fromHex(proposal.genesis.space))
+    : proposal?.did;
   const notice = element(
     "p",
-    leaving ? "Leaving was interrupted · " + leaving.did + " " : "",
+    [what + " was interrupted", did].filter(Boolean).join(" · ") + " ",
   );
   action(
     notice,
-    leaving ? "Finish leaving" : "Resume space action",
+    isLeave(proposal) ? "Finish leaving" : "Resume space action",
     async () => {
       await resumeSpaceAct(device, connect, home, run);
       location.reload();
     },
   );
   action(notice, "Dismiss", async () => {
+    if (leaving) await dismissLeave(home, leaving);
     await (await spaceRun(home, run.runId)).complete();
     notice.remove();
   });
   parent.append(notice);
+}
+
+/**
+ * Resumes what the person began and did not finish, and shows what needs them.
+ * Returns the runs that Home had, and when the last notice is shown, which can
+ * take as long as a space needs to answer.
+ */
+export async function resumeInterrupted(
+  parent: HTMLElement,
+  device: DeviceIdentity,
+  connect: Connect,
+  home: PersonalDirectory,
+  target: (did: string, instance: string) => Promise<MembershipTarget>,
+  showActs: boolean,
+) {
+  const pending = await home.pending();
+  // The space action that began such a leave finishes or dismisses it.
+  const owned = new Set<PendingRun>();
+  const shown: Promise<unknown>[] = [];
+  for (const act of await home.pendingSpaceActs()) {
+    const proposal = storedProposal(act.proposal);
+    const leaving = isLeave(proposal)
+      ? pending.find((run) =>
+        run.kind === "leave" && run.did === proposal.did &&
+        run.membershipId === proposal.membership
+      )
+      : undefined;
+    if (leaving) owned.add(leaving);
+    if (showActs) {
+      const notice = showSpaceAct(parent, device, connect, home, act, leaving)
+        .catch((error) => parent.append(element("p", String(error))));
+      shown.push(notice);
+      // This one can change which spaces Home lists.
+      if (leaving) await notice;
+    }
+  }
+  for (const run of pending) {
+    if (owned.has(run)) continue;
+    if (!parent.isConnected) break;
+    try {
+      const status = await resumeRun(
+        home,
+        await target(run.did, run.instance),
+        run.id,
+      );
+      if (status === "needs-secret") {
+        parent.append(
+          element(
+            "p",
+            "Join pending. Reopen the original invitation link for " + run.did,
+          ),
+        );
+      }
+    } catch (error) {
+      const line = element("p", run.kind + " pending · " + String(error) + " ");
+      if (run.kind === "leave") {
+        action(line, "Dismiss", async () => {
+          await dismissLeave(home, run);
+          line.remove();
+        });
+      }
+      parent.append(line);
+    }
+  }
+  return { pending, shown: Promise.all(shown) };
 }
 
 function encode(proposal: Room | Change) {
@@ -1063,7 +1192,7 @@ export async function resumeSpaceAct(
       throw new Error("Unknown space act");
     }
     spaceDigest(proposal.did);
-    if (proposal.act === "leave") {
+    if (isLeave(proposal)) {
       await finishLeave(connect, home, run.runId, proposal, true);
       return;
     }
