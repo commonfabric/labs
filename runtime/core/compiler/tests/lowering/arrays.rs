@@ -122,7 +122,7 @@ export default pattern(({{ rows, others }}: PatternState<State>) => {{
 #[test]
 fn an_element_that_can_be_absent_and_a_borrowed_array_name_the_way_out() {
     const ABSENT: &str = "The value can be undefined here. Put it into a `const` and test that";
-    const COPY: &str = "Copy another one first, as in `const copy = xs.slice()`";
+    const COPY: &str = "start with `const copy = xs.slice()`";
     const TAKEN: &str =
         "This callback takes elements out of the array that the method goes through";
     for (body, reason) in [

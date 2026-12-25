@@ -3,7 +3,7 @@
 import { sha256 } from "@commonfabric/content-hash";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import { SigningKey } from "../identity/mod.ts";
+import { DeviceKey, type SessionKey, SigningKey } from "../identity/mod.ts";
 import { type Bytes, MAX_FRAME_BYTES } from "../protocol/binary.ts";
 import {
   coseRecord,
@@ -108,11 +108,12 @@ export function gesturePayload(
  */
 export function confirmAction(
   review: Review,
-  key: SigningKey,
+  key: SessionKey,
   now = Date.now,
 ): Promise<SignedGesture> {
   if (
-    document.defaultView !== globalThis.top || !(key instanceof SigningKey)
+    document.defaultView !== globalThis.top ||
+    !(key instanceof SigningKey || key instanceof DeviceKey)
   ) {
     throw new Error("Expected the shell's session key and top-level document");
   }
@@ -170,8 +171,15 @@ export function confirmAction(
     dialog.onclose = null;
     close();
     result.resolve(
-      Promise.resolve().then(() => {
+      Promise.resolve().then(async () => {
         const payload = gesturePayload(frozen, user_inputs, gesture_time);
+        if (key instanceof DeviceKey) {
+          return {
+            payload,
+            key: key.publicKey,
+            signature: await key.signCose(gestureStatement(payload)),
+          };
+        }
         // CLIENT-65 signs the payload in the invocation. Only a standalone
         // challenge needs the detached signature over these frozen bytes.
         let signature: Uint8Array | undefined;
