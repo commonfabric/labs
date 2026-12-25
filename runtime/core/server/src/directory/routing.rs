@@ -15437,6 +15437,75 @@ export const Tasks=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
+    /// The queue of an agent cannot keep a rule that releases a value. A text with
+    /// such a rule stays out of the queue, although its person may read it.
+    #[tokio::test]
+    async fn a_text_with_a_release_rule_does_not_reach_the_queue_of_an_agent() -> HostResult<()> {
+        use commonfabric_core_exec::outbox::Recipient;
+        use commonfabric_core_kernel::{Atom, ExchangeUnit, FactoredLabel};
+        use commonfabric_core_store::{labels::LabelStore, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, ada, _output) = connect(&host);
+        let code = r#"
+import {pattern,handler,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+export const Tasks=pattern((s:PatternState<State>)=>({
+ add:add(s),
+ tasks:s.tasks.map(task=>{
+  const run=agent<{answer:string}>({prompt:["Summarize",task.text]});
+  return {pending:run.pending,error:run.error};
+ }),
+}));"#;
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let space = RuleSpace::install(&directory, &ada, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let registry = agent_queue(Recipient::Service)?;
+        turn.slot.live.as_mut().unwrap().application.effects = Arc::new(registry);
+        space.submit(shared, &mut turn, 1, &ada, "add")?;
+        let tasks = space.relation("text");
+        space.copies(shared, &mut turn, tasks, 0..1, true)?;
+        space.edit(shared, &mut turn, |store| {
+            let [owner, ..] = crate::exec_core::principal_labels(ada.session.principal);
+            let other = |name: &str| vec![vec![Atom::User(name.into())]];
+            let unit = ExchangeUnit::new(owner.confidentiality, other("reader"), other("judge"))?;
+            let shape = FactoredLabel::new(Default::default(), vec![unit])?;
+            let class =
+                LabelStore::open(store)?.write(store, |tx| tx.intern_class_shape(&shape))?;
+            let mut row = store.read(|s| {
+                let mut id = [0; 32];
+                id[..8].copy_from_slice(&0u64.to_le_bytes());
+                s.get(tasks, &id)
+            })?;
+            let row = row.as_mut().unwrap();
+            let text = space.lock.fields[&tasks.relation.0].active["text"];
+            row.field_labels.insert(text, class);
+            Ok(store.write(|w| w.upsert(tasks, row))?)
+        })?;
+        space.submit(shared, &mut turn, 2, &ada, "add")?;
+
+        let markers = space.key(space.plan.rules.keys().next().unwrap().0);
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let rows = store.read(|s| s.scan_relation(markers))?;
+        let runs = rows.iter().map(|row| &row.fields[&11]);
+        let refused = [
+            (0, Value::text(&"unsupported".into())),
+            (1, Value::Bool(false)),
+        ];
+        let refused = Value::Record(refused.into());
+        let pending = Value::Record([(1, Value::Bool(true))].into());
+        let count = |value: &Value| runs.clone().filter(|run| *run == value).count();
+        assert_eq!([count(&pending), count(&refused)], [2, 1], "{rows:?}");
+        Ok(())
+    }
+
     /// The pattern asks for an agent because of what a session did that has less
     /// access than its person. The list of verbs applies only to what the session
     /// calls itself.

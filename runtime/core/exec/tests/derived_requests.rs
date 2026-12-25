@@ -23,7 +23,7 @@ use commonfabric_core_store::{
     events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
     labels::LabelStore,
     members::{Role, Subject},
-    outbox::{Egress, Outbox},
+    outbox::{Egress, Outbox, Request},
     schema::Value,
     sequencer::{BatchReport, QueuedEvent},
 };
@@ -632,10 +632,33 @@ fn a_reader_asks_and_the_answer_of_a_sent_request_needs_nobody() {
 
     let member = Subject::Principal(reader);
     f.outbox.store_mut().set_member(member, None).unwrap();
-    let refused = check.verify(f.outbox.store(), &request, 0);
-    assert!(matches!(refused, Err(Failure::Canceled)));
+    // An attempt that failed changes nothing about it.
+    for attempt in [0, 1] {
+        let request = Request {
+            attempt,
+            ..request.clone()
+        };
+        let refused = check.verify(f.outbox.store(), &request, 0);
+        assert!(matches!(refused, Err(Failure::Canceled)));
+    }
     f.settle(id, OutboxResponse::Ok(b"done".to_vec()), 1);
     assert!(matches!(f.read(3, 0, 1), Some(DerivedState::Ready { .. })));
+}
+
+/// Two people may read what a page asks, and share its request. The one who asked
+/// first loses access after an attempt has failed, and the other one asks again.
+#[test]
+fn a_shared_request_goes_on_for_the_next_reader() {
+    let mut f = Fixture::new();
+    f.ask(3, 0, b"x", 0);
+    let first = f.fire(0).outbox[0].idempotency_key;
+    f.reserve(first, 1);
+    f.settle(first, OutboxResponse::Error(Failure::Canceled), 2);
+    assert!(f.rows().is_empty());
+    f.ask(1, 0, b"x", 1000);
+    let second = f.fire(1000).outbox[0].idempotency_key;
+    let request = f.outbox.request(second).unwrap().unwrap();
+    assert_eq!(request.principal, PrincipalId([1; 32]));
 }
 
 #[test]

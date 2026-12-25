@@ -3942,6 +3942,15 @@ impl Execution<'_> {
                             effects.asked.insert((what, payer.of(what)), *asked);
                         }
                     }
+                    // The rows of the queue have the readers of the request, and
+                    // cannot state a rule that releases them.
+                    if registry.is_harness(&sink.sink_id) {
+                        let label = labels.resolve(&disclosed[&index]);
+                        let label = label.map_err(|_| ReasonClass::Policy)?;
+                        if !label.exchange_units().is_empty() {
+                            return Err(ReasonClass::Unsupported(Unsupported::AgentQueue));
+                        }
+                    }
                     let ordinal = ordinals.entry(*id).or_default();
                     requests.push(OutboxRequest {
                         sink_id: sink.sink_id,

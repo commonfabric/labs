@@ -365,13 +365,12 @@ impl OutboxCheck<'_> {
         let value = senders.labels.label(request.request_label).cloned();
         let value = value.ok_or(Failure::Denied)?;
         // The person can lose access while the request waits, and a limit in time
-        // can end. The page of a request that was never sent can ask again for
-        // somebody else, because its row goes with the canceled request.
+        // can end. A page can then ask again for somebody else, because the row of
+        // its request goes with the canceled request.
         if !admitted || !senders.may_send(sink, request.principal, &value, now_ms) {
-            return Err(if of_page && request.attempt == 0 {
-                Failure::Canceled
-            } else {
-                Failure::Denied
+            return Err(match of_page {
+                true => Failure::Canceled,
+                false => Failure::Denied,
             });
         }
         Ok(sink)

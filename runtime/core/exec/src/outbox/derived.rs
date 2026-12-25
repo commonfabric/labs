@@ -761,6 +761,7 @@ impl DerivedRequests {
                                 (4, Value::Int(key.freshness_bucket as i64)),
                                 (5, Value::Bytes(request.to_vec())),
                                 (6, Value::Int(time)),
+                                // For whom the request counts. No view shows it.
                                 (7, Value::Bytes(input.asking.payer.0.to_vec())),
                                 (8, Value::Int(0)),
                             ]),
@@ -881,7 +882,7 @@ impl Site {
                     // Cancellation is logged before the demand turn deletes
                     // the pending row. Finish the deletion after a restart
                     // or a refusal of the replacement request.
-                    if request.attempt == 0 && *answer == OutboxResponse::Error(Failure::Canceled) {
+                    if *answer == OutboxResponse::Error(Failure::Canceled) {
                         overlay.deletes.push((relation, id));
                         return Ok(overlay);
                     }
