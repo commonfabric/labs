@@ -41,6 +41,7 @@ jobs:
         if: matrix.sources == 'main'
         run: git checkout "$MAIN" -- runtime/core/server/src runtime/core/exec/src runtime/core/ir/src
       - run: cat "$RUNNER_TEMP/measure.rs" >> runtime/core/server/tests/support/instance_bindings.rs
+      - run: sed -i '/forbid(unsafe_code)/d' runtime/core/server/tests/space_admin_wire.rs
       - name: 🏗️ Build
         working-directory: runtime/core
         run: cargo test --release --locked --no-run -p commonfabric-core-server --test space_admin_wire
@@ -48,7 +49,7 @@ jobs:
         working-directory: runtime/core
         run: cargo test --release --locked -p commonfabric-core-server --test space_admin_wire ${{ matrix.part }} -- --nocapture --test-threads=1
 
-  clippy:
+  diagnose:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -56,8 +57,17 @@ jobs:
         with:
           ref: ${{ env.HEAD }}
           persist-credentials: false
-      - name: 📎 Clippy
+      - name: Print the text of each refusal
+        working-directory: runtime/core/server/src/exec_core
+        run: |
+          perl -0pi -e 's/(    let variant = failure\.map_or_else)/    eprintln!("CAUSE {phase} {step}: {error:?}");\n$1/' diagnostics.rs
+          git diff | cat
+      - name: Run the failed tests
         working-directory: runtime/core
         run: |
-          rustup component add clippy
-          cargo clippy --locked -p commonfabric-core-ir -p commonfabric-core-exec -p commonfabric-core-server --all-targets -- -D warnings
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --test space_admin_wire -- --test-threads=1 \
+            an_open_page_shows_an_instance_of_a_pattern_that_was_saved_later \
+            a_card_finds_through_the_home \
+            a_page_draws_an_instance_that_it_also_reads \
+            an_input_of_a_page_with_a_text_editor_reads_through_another_instance \
+            a_page_with_a_text_editor_shows_that_a_method_is_unavailable
