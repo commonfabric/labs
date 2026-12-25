@@ -5,7 +5,7 @@
         ],
         "commit": "ba2acf5f67ca509d8503cc205b01d330889eb467",
         "kinds": [
-            "clippy"
+            "previous deployment"
         ],
         "previous": [
             "42d6fba577"
