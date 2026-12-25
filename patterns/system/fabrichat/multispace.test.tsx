@@ -1,4 +1,4 @@
-import { mockFile, test } from "@commonfabric/pattern-language/test";
+import { control, mockFile, test } from "@commonfabric/pattern-language/test";
 
 import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { FabriChat } from "./main.tsx";
@@ -74,6 +74,33 @@ export const review =
         "policy",
       ),
       ada.sees(room.title, "Design studio"),
+    ];
+  });
+
+/** The name at creation needs no press. Only a confirmed rename replaces it. */
+export const naming =
+  test("a room shows its first name until an owner renames it", (t) => {
+    const ada = t.owner("Ada");
+    const bea = t.writer("Bea");
+    const room = FabriChat({ attachments: [], firstTitle: "Street gardens" });
+    return [
+      bea.sees(room.title, "Street gardens"),
+      bea.sees(control("h2", "", room).all.textContent, [
+        " FabriChat",
+        "Street gardens",
+      ]),
+      ada.reviews(
+        room.retitle,
+        { detail: { value: "Herb gardens" } },
+        "RenameRoom",
+        "FabriChat",
+        ["FabriChat"],
+      ),
+      bea.sees(room.title, "Herb gardens"),
+      bea.sees(control("h2", "", room).all.textContent, [
+        " FabriChat",
+        "Herb gardens",
+      ]),
     ];
   });
 
