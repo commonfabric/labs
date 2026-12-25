@@ -2473,75 +2473,11 @@ mod tests {
     /// index read, for each of a series of images.
     fn filtered(
         cache: &mut Worlds,
-        images: &[(&[Row], Option<usize>)],
+        images: &[(&[image::Row], Option<usize>)],
     ) -> HostResult<Vec<(usize, u64)>> {
-        use commonfabric_core_oplib::profile::BootstrapLibraryOp as LibraryOp;
-        use fixture::{INT, REL, ROW, instruction};
-        let mut source = fixture::fixture();
-        source.templates.clear();
-        source.views.clear();
-        source.queries.clear();
-        source.functions.truncate(2);
-        source.types[INT.0 as usize] = TypeDef::String;
-        source.constants = vec![Constant::Value {
-            ty: INT,
-            value: Literal::String { value: "k7".into() },
-        }];
-        source.types[8] = TypeDef::Bool;
-        source.types.push(TypeDef::Signature {
-            parameters: vec![ROW],
-            result: TypeId(8),
-        });
-        let order = |op: LibraryOp| Operation::Library {
-            op: LibraryOpId(op as u32),
-            arguments: vec![ValueId(1), ValueId(2)],
-            regex: None,
-        };
-        let mut predicate = source.functions[0].clone();
-        predicate.signature = TypeId(9);
-        predicate.body.instructions.extend([
-            instruction(
-                Some(INT),
-                Operation::Constant {
-                    constant: ConstantId(0),
-                },
-            ),
-            instruction(Some(TypeId(8)), order(LibraryOp::StringLess)),
-            instruction(Some(TypeId(8)), order(LibraryOp::StringGreater)),
-            // Two texts are equal if neither comes before the other.
-            instruction(
-                Some(TypeId(8)),
-                Operation::BoolEq {
-                    left: ValueId(3),
-                    right: ValueId(4),
-                },
-            ),
-        ]);
-        predicate.body.exit = Exit::Return {
-            value: Some(ValueId(5)),
-        };
-        source.functions.push(predicate);
-        let mut query = fixture::point_query();
-        let edge = |node| QueryEdge {
-            node: NodeId(node),
-            row_type: ROW,
-        };
-        query.parameters.clear();
-        query.nodes = [
-            Operator::Scan { relation: REL },
-            Operator::Filter {
-                from: edge(0),
-                predicate: FunctionId(2),
-            },
-        ]
-        .map(|operator| QueryNode {
-            row_type: ROW,
-            operator,
-        })
-        .into();
-        query.output = edge(1);
-        source.queries.insert(fixture::QUERY, query);
-
+        use commonfabric_core_exec::eval::EvalCounters;
+        use fixture::REL;
+        let source = fixture::filter_plan("k7");
         let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
         let labels = LabelStore::default();
         let policy = BrowserPolicy {
@@ -2595,7 +2531,7 @@ mod tests {
     }
 
     /// A row with a text and a place in its collection.
-    fn placed(n: u64, text: &str, place: u64) -> Row {
+    fn placed(n: u64, text: &str, place: u64) -> image::Row {
         let mut row = fixture::confirmed(1, 1).row;
         row.id[..8].copy_from_slice(&n.to_be_bytes());
         row.occurrence = Some(place.to_be_bytes().to_vec());

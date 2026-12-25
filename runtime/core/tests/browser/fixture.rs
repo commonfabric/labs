@@ -3,7 +3,7 @@
 use commonfabric_core_exec::client::*;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::{image, schema};
-use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
+use commonfabric_core_verify::{BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const REL: RelationId = RelationId(0);
@@ -363,6 +363,78 @@ pub fn seek_plan() -> ExecutablePlan {
     handler.bound = false;
     handler.effects = read.effects.clone();
     plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = read.effects;
+    plan
+}
+
+/// A plan whose query keeps the rows of the collection whose text is `text`.
+#[allow(dead_code)]
+pub fn filter_plan(text: &str) -> ExecutablePlan {
+    let mut plan = fixture();
+    plan.templates.clear();
+    plan.views.clear();
+    plan.functions.truncate(2);
+    plan.types[INT.0 as usize] = TypeDef::String;
+    let bool = TypeId(plan.types.len() as u32);
+    let signature = TypeId(bool.0 + 1);
+    plan.types.push(TypeDef::Bool);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![ROW],
+        result: bool,
+    });
+    plan.constants = vec![Constant::Value {
+        ty: INT,
+        value: Literal::String { value: text.into() },
+    }];
+    let order = |op: BootstrapLibraryOp| Operation::Library {
+        op: LibraryOpId(op as u32),
+        arguments: vec![ValueId(1), ValueId(2)],
+        regex: None,
+    };
+    let mut predicate = plan.functions[0].clone();
+    predicate.signature = signature;
+    predicate.body.instructions.extend([
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(Some(bool), order(BootstrapLibraryOp::StringLess)),
+        instruction(Some(bool), order(BootstrapLibraryOp::StringGreater)),
+        // Two texts are equal if neither comes before the other.
+        instruction(
+            Some(bool),
+            Operation::BoolEq {
+                left: ValueId(3),
+                right: ValueId(4),
+            },
+        ),
+    ]);
+    predicate.body.exit = Exit::Return {
+        value: Some(ValueId(5)),
+    };
+    let function = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(predicate);
+    let edge = |node| QueryEdge {
+        node: NodeId(node),
+        row_type: ROW,
+    };
+    let mut query = point_query();
+    query.parameters.clear();
+    query.nodes = [
+        Operator::Scan { relation: REL },
+        Operator::Filter {
+            from: edge(0),
+            predicate: function,
+        },
+    ]
+    .map(|operator| QueryNode {
+        row_type: ROW,
+        operator,
+    })
+    .into();
+    query.output = edge(1);
+    plan.queries = [(QUERY, query)].into();
     plan
 }
 
