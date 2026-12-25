@@ -5571,3 +5571,210 @@ export default pattern((s: PatternState<State>) => ({
     assert_eq!(texts(app.view(1), "p"), shown);
     app.shutdown().await;
 }
+
+/// Main refuses a list that refers to a removed row.
+const ON_MAIN: bool = false;
+
+/// Measures a search whose filter reads an optional reference. It is not a
+/// check: it prints times.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn measure_a_search_for_rows_with_a_reference() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, searchText, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string }
+interface Link { stop?: Stop; note: string }
+type State = {
+  stops: Default<Stop[], []>;
+  links: Default<Link[], []>;
+  presses: Default<number, 0>;
+};
+const add = handler<void, State>((_, s) => { s.stops.push({ name: "Harbor" }); });
+const link = handler<void, State>((_, s) => {
+  s.presses += 1;
+  for (let n = 0; n < 1000; n += 1) {
+    s.links.push({ stop: s.stops.at(0), note: n % 100 === 0 ? "the red boat" : `a note with words ${n}` });
+  }
+});
+const one = handler<void, State>((_, s) => { s.links.push({ stop: s.stops.at(0), note: "one more boat" }); });
+const spare = handler<void, State>((_, s) => { s.stops.push({ name: "spare" }); });
+const drop = handler<void, State>((_, s) => {
+  const stop = s.stops.find((stop) => stop.name === "spare");
+  if (stop !== undefined) s.stops.remove(stop);
+});
+const dropLinked = handler<void, State>((_, s) => {
+  const stop = s.stops.at(0);
+  if (stop !== undefined) s.stops.remove(stop);
+});
+const other = handler<void, State>((_, s) => { s.presses += 1; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={link(s)}>Link</button>
+  <button onClick={one(s)}>One</button>
+  <button onClick={other(s)}>Other</button>
+  <button onClick={spare(s)}>Spare</button>
+  <button onClick={drop(s)}>Drop spare</button>
+  <button onClick={dropLinked(s)}>Drop linked</button>
+  <b>{s.presses}</b>
+  <ul>{searchText(s.links.filter((l) => FILTER), "boat", { fields: (l) => [l.note] }).slice(0, 20).map((hit) => <li>{hit.row.note}</li>)}</ul>
+</main> }));"#;
+    println!("| filter | rows | open ms | press that adds a row ms | other press ms | hits |");
+    println!("| --- | ---: | ---: | ---: | ---: | ---: |");
+    for filter in ["l.stop !== undefined", r#"l.note !== """#] {
+        let mut app = Harness::install(compile(&source.replace("FILTER", filter)), &[1]).await;
+        app.fire(0, click("Add")).await;
+        let mut presses = 0;
+        for rows in [1_000, 10_000, 100_000] {
+            while presses < rows / 1_000 {
+                let done = app.fire(0, click("Link")).await;
+                assert!(
+                    matches!(done.outcome, Some(Outcome::Committed { .. })),
+                    "{:?}",
+                    done.outcome
+                );
+                presses += 1;
+            }
+            let mut opened = Vec::new();
+            for _ in 0..5 {
+                let began = std::time::Instant::now();
+                app.reload(0).await;
+                opened.push(began.elapsed().as_secs_f64() * 1000.0);
+            }
+            let mut pressed = [Vec::new(), Vec::new()];
+            for (button, times) in ["One", "Other"].into_iter().zip(&mut pressed) {
+                for _ in 0..5 {
+                    let began = std::time::Instant::now();
+                    app.fire(0, click(button)).await;
+                    times.push(began.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let [one, other] = &mut pressed;
+            let median = |times: &mut Vec<f64>| {
+                times.sort_by(f64::total_cmp);
+                times[2]
+            };
+            println!(
+                "| `{filter}` | {rows} | {:.1} | {:.1} | {:.1} | {} |",
+                median(&mut opened),
+                median(one),
+                median(other),
+                app.view(0).all("li").count()
+            );
+        }
+        app.shutdown().await;
+        // Presses that add a row to 10,000 rows, after a row that nobody refers
+        // to is removed, and then after one that all refer to.
+        let mut app = Harness::install(compile(&source.replace("FILTER", filter)), &[1]).await;
+        app.fire(0, click("Add")).await;
+        for _ in 0..10 {
+            app.fire(0, click("Link")).await;
+        }
+        for (button, refused_on_main) in [("Drop spare", false), ("Drop linked", true)] {
+            if refused_on_main && ON_MAIN {
+                break;
+            }
+            app.fire(0, click("Spare")).await;
+            app.fire(0, click(button)).await;
+            let mut times = Vec::new();
+            for _ in 0..100 {
+                let began = std::time::Instant::now();
+                app.fire(0, click("One")).await;
+                times.push(began.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "| `{filter}`, after {button} | 10000 | | {:.1} (slowest of 100: {:.1}) | | {} |",
+                times[50],
+                times[99],
+                app.view(0).all("li").count()
+            );
+        }
+        app.shutdown().await;
+    }
+}
+
+/// Measures a page that holds every row of a long list. It is not a check: it
+/// prints times.
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn measure_a_page_with_many_references() {
+    let source = r#"import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Stop { name: string; mark: number }
+interface Link { stop?: Stop; mark: number }
+type State = {
+  stops: Default<Stop[], []>;
+  links: Default<Link[], []>;
+  open?: PerSession<Stop>;
+};
+const add = handler<void, State>((_, s) => {
+  for (let n = 0; n < 100; n += 1) s.stops.push({ name: "Harbor", mark: 0 });
+});
+const spare = handler<void, State>((_, s) => {
+  for (let n = 0; n < 100; n += 1) s.stops.push({ name: "spare", mark: 0 });
+});
+const link = handler<void, State>((_, s) => {
+  let n = 0;
+  for (const stop of s.stops) {
+    if (n < 100 && stop.mark === 0) {
+      stop.mark = 1;
+      s.links.push({ stop, mark: 0 });
+      n += 1;
+    }
+  }
+});
+const edit = handler<void, State>((_, s) => {
+  const link = s.links.at(0);
+  if (link !== undefined) link.mark += 1;
+});
+const removeLinked = handler<void, State>((_, s) => {
+  const stop = s.stops.find((stop) => stop.name === "Harbor");
+  if (stop !== undefined) s.stops.remove(stop);
+});
+const removeSpare = handler<void, State>((_, s) => {
+  const stop = s.stops.find((stop) => stop.name === "spare");
+  if (stop !== undefined) s.stops.remove(stop);
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={add(s)}>Add</button>
+  <button onClick={spare(s)}>Spare</button>
+  <button onClick={link(s)}>Link</button>
+  <button onClick={edit(s)}>Edit</button>
+  <button onClick={removeLinked(s)}>Drop linked</button>
+  <button onClick={removeSpare(s)}>Drop spare</button>
+  <b>{s.links.filter((l) => l.stop !== undefined).length}</b>
+  <i>{s.open === undefined ? "none" : "chosen"}</i>
+</main> }));"#;
+    println!("| rows | press | presses | median ms | slowest ms | reload after ms |");
+    println!("| ---: | --- | ---: | ---: | ---: | ---: |");
+    for rows in [1_000, 2_000, 3_900] {
+        let mut app = Harness::install(compile(source), &[1]).await;
+        for _ in 0..rows / 100 {
+            app.fire(0, click("Add")).await;
+            app.fire(0, click("Link")).await;
+        }
+        app.fire(0, click("Spare")).await;
+        for button in ["Edit", "Drop spare", "Drop linked"] {
+            let mut times = Vec::new();
+            for _ in 0..100 {
+                let began = std::time::Instant::now();
+                let done = app.fire(0, click(button)).await;
+                times.push(began.elapsed().as_secs_f64() * 1000.0);
+                assert!(
+                    matches!(done.outcome, Some(Outcome::Committed { .. })),
+                    "{button}: {:?}",
+                    done.outcome
+                );
+            }
+            times.sort_by(f64::total_cmp);
+            let began = std::time::Instant::now();
+            app.reload(0).await;
+            println!(
+                "| {rows} | {button} | 100 | {:.1} | {:.1} | {:.1} |",
+                times[50],
+                times[99],
+                began.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        assert_eq!(app.view(0).one("b").text, (rows - 100).to_string());
+        app.shutdown().await;
+    }
+}
