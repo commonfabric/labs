@@ -22,6 +22,9 @@ export interface WorkerCore {
   /** Total bytes in transferred buffers in both directions. */
   readonly transferred: number;
 
+  /** Whether the worker has failed or was closed, so that every call rejects. */
+  readonly failed: boolean;
+
   /** Terminates the worker and rejects its outstanding calls. */
   close(): void;
 }
@@ -127,6 +130,9 @@ export function openWorkerCore(
   return {
     get transferred() {
       return transferred;
+    },
+    get failed() {
+      return failure !== undefined;
     },
     core: {
       canPrepare() {

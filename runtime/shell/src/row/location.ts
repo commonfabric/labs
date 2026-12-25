@@ -79,16 +79,25 @@ export function readLocation(url: URL): RowLocation {
 }
 
 /**
- * Gives the page's URL the path `rowLocation()` writes, so that a link copied
- * from the address bar is the short one. The query and the fragment stay as
- * the person opened them.
+ * Records the tab's ID, so that it survives a reload, and gives the page's URL
+ * the path `rowLocation()` writes, so that a link copied from the address bar is
+ * the short one. Except for the URL `/`, the query and the fragment stay as the
+ * person opened them.
+ *
+ * Call this once the page is drawn. In Chrome on macOS, a change of the history
+ * entry delays the next connection by about 20 ms.
  */
-export function showRowPath({ address, embed }: RowLocation) {
-  const url = new URL(location.href);
-  const path = rowPath(address, embed, url.host);
-  if (url.pathname === path) return;
-  url.pathname = path;
-  history.replaceState(history.state, "", url.href);
+export function showLocation(tab: string, state?: RowLocation) {
+  let url = new URL(location.href);
+  if (state && isPersonal(url)) url = rowLocation(url, state);
+  else if (state) url.pathname = rowPath(state.address, state.embed, url.host);
+  if (history.state?.cfTab === tab && url.href === location.href) return;
+  history.replaceState({ ...history.state, cfTab: tab }, "", url.href);
+}
+
+/** Tells whether a URL opens the root of the viewer's own space. */
+export function isPersonal({ pathname }: Pick<URL, "pathname">) {
+  return pathname === "/" || pathname === "/index.html";
 }
 
 /** Milliseconds before a change of the URL that the browser refused is retried. */
