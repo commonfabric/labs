@@ -330,7 +330,8 @@ pub fn released_rows(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
 }
 
 /// Reads what an event left in its tab, and returns the rows that it names. The
-/// `tag` of the edit is 4 for fields and 5 for lists.
+/// `tag` of the edit is 4 for fields and 5 for lists and for the fields whose
+/// values the tab does not get.
 pub fn session_rows(tag: u8, frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
     let len = frame.u32()? as usize;
     let mut r = Reader::payload(frame.take(len)?);
@@ -338,7 +339,12 @@ pub fn session_rows(tag: u8, frame: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
     crate::payload::identifier(&mut r)?;
     r.take(32)?;
     if tag == 5 {
-        ids.lists(&mut r)?;
+        if r.byte()? != 0 {
+            ids.lists(&mut r)?;
+        }
+        for _ in 0..r.count(65536, 8)? {
+            r.take(8)?;
+        }
     } else {
         for _ in 0..r.count(65536, 9)? {
             r.take(8)?;

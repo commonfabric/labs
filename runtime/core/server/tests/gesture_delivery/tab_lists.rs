@@ -248,6 +248,80 @@ async fn a_page_follows_what_the_server_did_to_its_lines() {
     }
 }
 
+/// The page lacks the stored topics and cannot run the handler. The answer states
+/// the new line, the field that names it, and the plain values beside it.
+#[tokio::test]
+async fn an_embedded_pattern_keeps_the_values_beside_a_new_line() {
+    let source = r#"
+import { type Default, generateText, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface Line { text: string }
+interface Topic { title: string }
+interface Card {
+  topics: Default<Topic[], []>;
+  lines: PerSession<Default<Line[], []>>;
+  chosen?: PerSession<Line>;
+  mode: PerSession<Default<string, "read">>;
+}
+const file = handler<void, Card>((_, s) => { s.topics.push({ title: "Lunch" }); });
+const edit = handler<void, Card>((_, s) => {
+  s.lines.push({ text: `line ${s.topics.length}` });
+  s.chosen = s.lines.at(-1);
+  s.mode = `edit ${s.topics.length}`;
+});
+const CardView = pattern((s: PatternState<Card>) => ({ [UI]: <section>
+  <button onClick={file(s)}>File</button><button onClick={edit(s)}>Edit</button>
+  <p>{s.mode}</p><i>{s.chosen?.text ?? "none"}</i>
+</section> }));
+export default pattern((_: PatternState<{}>) => ({ [UI]: <main><CardView />ANSWER</main> }));"#;
+    for answer in ["", r#"{generateText({ prompt: "" }).result ?? "idle"}"#] {
+        let plan = compile(&source.replace("ANSWER", answer));
+        let mut app = Harness::install(plan, &[1, 1]).await;
+        for count in [1, 2] {
+            committed(&app.fire(0, click("File")).await);
+            committed(&app.fire(0, click("Edit")).await);
+            assert_eq!(texts(app.view(0), "p"), [format!("edit {count}")]);
+            assert_eq!(texts(app.view(0), "i"), [format!("line {count}")]);
+        }
+        assert_eq!(texts(app.view(1), "p"), ["read"]);
+        app.shutdown().await;
+    }
+}
+
+/// The new lines are too large for an answer. The field that names one of them
+/// stays out with them, and the plain value beside it does not.
+#[tokio::test]
+async fn an_answer_without_the_lists_still_has_the_plain_values() {
+    let act = "for (const text of [\"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\", \"8\"]) \
+                 s.lines.push({ text: text.repeat(40000) }); \
+               s.chosen = s.lines.at(-1); s.count = s.count + 1; s.note = `${s.count} filled`;";
+    for page in pages(LIST, act) {
+        let app = press(&page, &["Act"]).await;
+        assert_eq!(app.view(0).one("i").text, "1 filled");
+        assert_eq!(app.view(1).one("i").text, "none");
+        app.shutdown().await;
+    }
+}
+
+/// SIDE-526: the server has only the outcome of a press whose answer was lost,
+/// and not the values that its run left in the tab. The page cannot run this
+/// handler, so it keeps what it had until the next press.
+#[tokio::test]
+async fn a_tab_misses_the_values_of_a_lost_answer() {
+    for line in ["", "s.lines.push({ text: `${s.count}` });"] {
+        let act = format!("{line} s.count = s.count + 1; s.note = `${{s.count}} saved`;");
+        let [_, page] = pages(LIST, &act);
+        let mut app = Harness::install(compile(&page), &[1, 1]).await;
+        let press = app.submit(0, click("Act"));
+        app.lose_reply(&press).await;
+        committed(&app.settle(press).await);
+        assert_eq!(texts(app.view(0), "p"), ["1", ""], "{line}");
+        assert_eq!(app.view(0).one("i").text, "none", "{line}");
+        committed(&app.fire(0, click("Act")).await);
+        assert_eq!(app.view(0).one("i").text, "2 saved", "{line}");
+        app.shutdown().await;
+    }
+}
+
 /// An older page does not understand changes of its lists. Its own run could
 /// make another line than the server's run made if it lacks the stored fields or
 /// the members. It then makes none. The engine sends both.

@@ -123,7 +123,7 @@ impl Page {
                 plan: event.plan,
                 changes: TabChanges {
                     fields: Some(vec![(slot, packed)]),
-                    lists: None,
+                    ..Default::default()
                 },
             }],
             window: None,

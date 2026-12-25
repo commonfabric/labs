@@ -776,6 +776,7 @@ mod tests {
             changes: TabChanges {
                 fields: Some(vec![]),
                 lists: Some(vec![(RelationId(4), Default::default())]),
+                ..Default::default()
             },
         };
         let message = Frame {

@@ -27,6 +27,10 @@ pub struct SessionResult {
 pub struct TabChanges {
     /// The fields that the tab has once.
     pub fields: Option<Vec<(FieldUse, views::Field)>>,
+    /// Fields that the run wrote too, and whose values cannot go to the tab. The
+    /// browser keeps its own ones. As for a list, only a session that may know
+    /// the label learns of them, and the label is not sent.
+    pub kept: Vec<(FieldUse, Label)>,
     pub lists: Option<ListChanges>,
 }
 
@@ -119,13 +123,23 @@ pub fn tab_changes(
         .flatten();
     let rows =
         (lists.as_ref()).is_some_and(|lists| lists.iter().all(|(_, list)| list.withheld.is_none()));
-    let fields = session_values(plan, def, world, run, owner, labels, rows);
-    (fields.is_some() || lists.is_some()).then_some(TabChanges { fields, lists })
+    let values = session_values(plan, def, world, run, owner, labels, rows)
+        // An older page would take back what its own run did to the other fields.
+        .filter(|(_, kept)| kept.is_empty() || told != Told::Nothing);
+    let (fields, kept) = values.unzip();
+    (fields.is_some() || lists.is_some()).then_some(TabChanges {
+        fields,
+        kept: kept.unwrap_or_default(),
+        lists,
+    })
 }
 
-/// Collects what `run` wrote to the session fields of `instance`, or nothing if
-/// one of the values has to stay out. `rows` says whether the tab learns the
-/// identifiers of the rows that the run created in it.
+/// The values of fields, and the fields whose values stay on the server.
+type Fields = (Vec<(FieldUse, views::Field)>, Vec<(FieldUse, Label)>);
+
+/// Collects what `run` wrote to the session fields of `instance`. `rows` says
+/// whether the tab learns the identifiers of the rows that the run created in
+/// it.
 fn session_values(
     plan: &ExecutablePlan,
     def: &HandlerDef,
@@ -134,7 +148,7 @@ fn session_values(
     (instance, partition): ([u8; 32], u32),
     labels: &LabelDictionary,
     rows: bool,
-) -> Option<Vec<(FieldUse, views::Field)>> {
+) -> Option<Fields> {
     if !writes_session(plan, def, world) {
         return None;
     }
@@ -150,20 +164,37 @@ fn session_values(
         {
             continue;
         }
-        let packed = returnable(plan, world, (key.relation, *field), value, labels)?;
         // Without the lists, the browser's own run creates the rows of a tab
         // list, with other identities than this run.
         let of_tab = |id| plan.relations[id].scope == Scope::PerSession;
-        if !rows && packed.references.values().any(of_tab) {
-            return None;
-        }
+        let packed = returnable(plan, world, (key.relation, *field), value, labels)
+            .filter(|packed| rows || !packed.references.values().any(of_tab));
+        let left = match packed {
+            Some(packed) => Ok(packed),
+            None => Err(whole(value, labels)?),
+        };
         let slot = FieldUse {
             relation: key.relation,
             field: *field,
         };
-        values.insert(slot, packed);
+        values.insert(slot, left);
     }
-    Some(values.into_iter().collect())
+    let mut fields = Fields::default();
+    for (slot, left) in values {
+        match left {
+            Ok(value) => fields.0.push((slot, value)),
+            Err(label) => fields.1.push((slot, label)),
+        }
+    }
+    Some(fields)
+}
+
+/// The confidentiality of everything in a value.
+fn whole(value: &Datum, labels: &LabelDictionary) -> Option<Label> {
+    Some(Label {
+        integrity: vec![],
+        ..views::joined(value, labels).ok()?
+    })
 }
 
 /// Packs a value that the browser holds from now on. The browser cannot vouch
@@ -266,10 +297,7 @@ fn list_changes(
             let slot = (key.relation, field);
             Some(match returnable(plan, world, slot, value, labels) {
                 Some(value) => ListValue::Stated(value),
-                None => ListValue::Withheld(Label {
-                    integrity: vec![],
-                    ..views::joined(value, labels).ok()?
-                }),
+                None => ListValue::Withheld(whole(value, labels)?),
             })
         };
         let id = *key.id.as_bytes();
@@ -358,11 +386,13 @@ impl TabChanges {
     pub(super) fn join(&mut self, other: Self) -> Result<(), Refusal> {
         if self.fields.is_some() && other.fields.is_some()
             || self.lists.is_some() && other.lists.is_some()
+            || !self.kept.is_empty() && !other.kept.is_empty()
         {
             return Err(Refusal::InvalidInput);
         }
         self.fields = self.fields.take().or(other.fields);
         self.lists = self.lists.take().or(other.lists);
+        self.kept.extend(other.kept);
         Ok(())
     }
 
@@ -372,7 +402,8 @@ impl TabChanges {
             .fields
             .iter()
             .flatten()
-            .flat_map(|(_, value)| &value.labels);
+            .flat_map(|(_, value)| &value.labels)
+            .chain(self.kept.iter().map(|(_, label)| label));
         let lists = || self.lists.iter().flatten().map(|(_, list)| list);
         let steps = lists().flat_map(|list| &list.steps);
         let rows = steps.flat_map(|step| match step {
@@ -606,7 +637,12 @@ impl SessionResult {
             return false;
         }
         if *key == session_key(owner, key.relation, partition) {
-            return self.changes.fields.is_some();
+            let kept = |of: FieldId| {
+                (self.changes.kept.iter())
+                    .any(|(slot, _)| slot.relation == key.relation && slot.field == of)
+            };
+            return self.changes.fields.is_some()
+                && !matches!(&edit.change, RowChange::Set(_, field, _) if kept(*field));
         }
         let mut lists = self.changes.lists.iter().flatten();
         lists.any(|(id, list)| *id == key.relation && list.withheld.is_none())

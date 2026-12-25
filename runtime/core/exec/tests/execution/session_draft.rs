@@ -822,7 +822,7 @@ fn text_typed_after_a_press_replaces_what_the_press_left_in_the_tab() {
             plan: event.plan,
             changes: TabChanges {
                 fields: Some(vec![(slot, left)]),
-                lists: None,
+                ..Default::default()
             },
         };
         let mut frame = settled(2, event.id, Outcome::Committed);
@@ -1055,22 +1055,33 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
             fuel_label: public.clone(),
             bound: None,
         };
-        let owner = (instance, 0);
-        let changes = tab_changes(
-            &plan,
-            HANDLER,
-            &world,
-            &run,
-            owner,
-            &mut labels,
-            Told::Nothing,
-        );
-        let values = changes.and_then(|changes| changes.fields);
+        let mut told = |told| {
+            tab_changes(
+                &plan,
+                HANDLER,
+                &world,
+                &run,
+                (instance, 0),
+                &mut labels,
+                told,
+            )
+        };
+        let values = told(Told::Nothing).and_then(|changes| changes.fields);
         assert_eq!(
             values.map(|values| values.len()),
             returned.then_some(1),
             "{label:?} in a field that declares {declared:?}"
         );
+        // Who may know the label learns that the tab keeps its own value.
+        let changes = told(Told::Rows).unwrap();
+        assert_eq!(changes.fields.unwrap().len(), usize::from(returned));
+        let [kept] = &changes.kept[..] else {
+            assert!(returned && changes.kept.is_empty());
+            continue;
+        };
+        let cause = labels.resolve(label).unwrap();
+        assert_eq!(kept.1.confidentiality, cause.confidentiality());
+        assert_eq!((kept.0.relation, kept.0.field), (REL, KEY));
     }
 }
 

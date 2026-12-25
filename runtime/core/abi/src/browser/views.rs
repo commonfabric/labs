@@ -106,7 +106,8 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
 }
 
 /// Writes what one event left in its tab (CLIENT-54) as edits of a frame: the
-/// fields with tag 4 and the lists with tag 5. Each is one blob, so a reader of
+/// fields with tag 4, and with tag 5 the lists and the fields whose values the
+/// tab does not get. Each is one blob, so a reader of
 /// the other edits can skip it.
 pub(super) fn write_session(
     frame: &mut Writer,
@@ -130,9 +131,17 @@ pub(super) fn write_session(
         frame.byte(4)?;
         blob_out(frame, &body.finish())?;
     }
-    if let Some(lists) = &result.changes.lists {
+    if in_lists(&result.changes) {
         let mut body = start()?;
-        write_lists(&mut body, lists, expose)?;
+        body.byte(u8::from(result.changes.lists.is_some()))?;
+        if let Some(lists) = &result.changes.lists {
+            write_lists(&mut body, lists, expose)?;
+        }
+        count(&mut body, result.changes.kept.len())?;
+        for (slot, _) in &result.changes.kept {
+            body.u32(slot.relation.0)?;
+            body.u32(slot.field.0)?;
+        }
         frame.byte(5)?;
         blob_out(frame, &body.finish())?;
     }
@@ -142,7 +151,12 @@ pub(super) fn write_session(
 /// The number of edits that [`write_session`] writes.
 pub(super) fn session_edits(result: &SessionResult) -> usize {
     let changes = &result.changes;
-    usize::from(changes.fields.is_some()) + usize::from(changes.lists.is_some())
+    usize::from(changes.fields.is_some()) + usize::from(in_lists(changes))
+}
+
+/// Whether there is something to say with tag 5.
+fn in_lists(changes: &TabChanges) -> bool {
+    changes.lists.is_some() || !changes.kept.is_empty()
 }
 
 /// Writes a value of the tab with its labels.
@@ -217,16 +231,26 @@ pub(super) fn read_session(tag: u8, frame: &mut Reader) -> Result<SessionResult>
     let event = identifier(input)?.to_vec();
     let plan = PlanHash(input.fixed()?);
     let mut changes = TabChanges::default();
+    let slot = |input: &mut Reader| {
+        Ok::<_, Error>(FieldUse {
+            relation: RelationId(input.u32()?),
+            field: FieldId(input.u32()?),
+        })
+    };
     if tag == 4 {
         changes.fields = Some(ascending(input, 9, |input| {
-            let slot = FieldUse {
-                relation: RelationId(input.u32()?),
-                field: FieldId(input.u32()?),
-            };
-            Ok((slot, read_tab_value(input)?))
+            Ok((slot(input)?, read_tab_value(input)?))
         })?);
     } else {
-        changes.lists = Some(read_lists(input)?);
+        changes.lists = match input.byte()? {
+            0 => None,
+            1 => Some(read_lists(input)?),
+            _ => return Err(Error::Encoding),
+        };
+        changes.kept = ascending(input, 8, |input| Ok((slot(input)?, Label::default())))?;
+        if !in_lists(&changes) {
+            return Err(Error::Encoding);
+        }
     }
     body.finish()?;
     Ok(SessionResult {
@@ -487,7 +511,7 @@ fn a_session_result_keeps_its_values_and_labels() {
                     field(Some(schema::Value::Bool(true)), vec![secret], &[]),
                 ),
             ]),
-            lists: None,
+            ..Default::default()
         },
     };
     let bytes = encoded(&result);
@@ -582,6 +606,15 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
         plan: PlanHash([5; 32]),
         changes: TabChanges {
             fields: None,
+            kept: [(3, 9), (4, 1)]
+                .map(|(relation, field)| {
+                    let slot = FieldUse {
+                        relation: RelationId(relation),
+                        field: FieldId(field),
+                    };
+                    (slot, Label::default())
+                })
+                .into(),
             lists: Some(vec![
                 list(3, steps, None),
                 list(5, vec![], Some(Label::default())),
@@ -594,6 +627,12 @@ fn a_session_result_keeps_the_changes_of_the_lists_in_their_order() {
     let mut turned = result.clone();
     turned.changes.lists.as_mut().unwrap().reverse();
     assert!(matches!(decoded(&encoded(&turned)), Err(Error::Encoding)));
+    // The answer can leave out a value and state no lists, and has to say one.
+    let mut alone = result.clone();
+    alone.changes.lists = None;
+    assert_eq!(decoded(&encoded(&alone)).unwrap(), alone);
+    alone.changes.kept.reverse();
+    assert!(matches!(decoded(&encoded(&alone)), Err(Error::Encoding)));
     // A withheld list says nothing about its rows.
     let mut told = result.clone();
     told.changes.lists.as_mut().unwrap()[0].1.withheld = Some(private.clone());
