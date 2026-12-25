@@ -1030,7 +1030,9 @@ impl Live {
                     return None;
                 }
                 let own = peer.own_role(&head.roles);
-                let access = if peer.shares(&source.audience, host.session.clearance()) {
+                let access = if peer.verified.has_read_grant()
+                    && peer.shares(&source.audience, host.session.clearance())
+                {
                     peer.access_by(&address.space, &head.roles)
                 } else {
                     SpaceAccess::new(own, false)

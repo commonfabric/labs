@@ -393,14 +393,15 @@ impl Peer {
     }
 
     /// How a page with this clearance reads another space, whose readers have the
-    /// label `audience`.
+    /// label `audience`. The label decides only whether a grant to read for a person
+    /// counts, so a session without one doesn't compare it.
     pub(super) fn access_for(
         &self,
         live: &Live,
         audience: &commonfabric_core_kernel::Label,
         page: &commonfabric_core_kernel::Clearance,
     ) -> Option<SpaceAccess> {
-        if self.shares(audience, page) {
+        if self.verified.has_read_grant() && self.shares(audience, page) {
             self.space_access(live)
         } else {
             SpaceAccess::new(self.direct_read(live), false)
