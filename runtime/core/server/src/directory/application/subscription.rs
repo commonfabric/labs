@@ -611,11 +611,11 @@ impl Subscription {
             } else {
                 let result = evaluate()?;
                 // An image that lacks a source is not kept, because its next
-                // viewer would not learn that something is missing.
+                // viewer would not learn that something is missing. The
+                // dependencies do not name each such source: those of an
+                // instance that fails are not among them.
                 if let Some(image) = &result.0
-                    && result
-                        .2
-                        .is_disjoint(&live.application.busy_sources.borrow())
+                    && live.application.busy_sources.borrow().is_empty()
                 {
                     cache.images.insert(key, (image.clone(), result.2.clone()));
                 }
