@@ -30,6 +30,13 @@ const PRIVATE: (&str, &str) = (
     "Confidential<string,Owner>",
 );
 
+/// The types of a list that everyone may read except for the texts in it, and
+/// of a text for it. A person who may not read a text still sees the page.
+const PRIVATE_TEXTS: (&str, &str) = (
+    "Default<{text:Confidential<string,Owner>}[],[]>",
+    "Confidential<string,Owner>",
+);
+
 fn size(size: f64) -> Vec<(&'static str, Argument)> {
     vec![("size", Argument::Number(Number::new(size)))]
 }
@@ -144,10 +151,18 @@ impl Tab<'_> {
             .unwrap();
     }
 
+    async fn receive(&mut self) -> ServerMessage {
+        let message = socket::receive(&mut self.socket);
+        let limit = std::time::Duration::from_secs(30);
+        tokio::time::timeout(limit, message)
+            .await
+            .expect("a message")
+    }
+
     /// The next message that is no change of an open view.
     async fn reply(&mut self) -> ServerMessage {
         loop {
-            let message = socket::receive(&mut self.socket).await;
+            let message = self.receive().await;
             if !matches!(message, ServerMessage::Frame(_)) {
                 return message;
             }
@@ -196,8 +211,7 @@ async fn an_open_page_opens_again_when_its_data_is_within_the_limit() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    // A person who sees nothing of the list is told the limit.
-    let source = page(PRIVATE.0, PRIVATE.1).replace("<p>{s.notes.length}</p>", "");
+    let source = page(PRIVATE_TEXTS.0, PRIVATE_TEXTS.1);
     let pages = pages(&mut owner, &source).await;
     let [(page, _), (other, _)] = pages;
     let mut tabs = vec![];
@@ -233,7 +247,7 @@ async fn an_open_page_opens_again_when_its_data_is_within_the_limit() {
     // The other view of each session has stayed open.
     call(&mut owner, other, "resize", 52, size(4.0)).await;
     for tab in [&mut *first, &mut *second] {
-        let message = socket::receive(&mut tab.socket).await;
+        let message = tab.receive().await;
         let ServerMessage::Frame(frame) = message else {
             panic!("{message:?}")
         };
@@ -255,7 +269,7 @@ async fn a_refused_page_that_nobody_waits_for_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let mut owner = server.connect(1).await;
-    let source = page(PRIVATE.0, PRIVATE.1);
+    let source = page(PRIVATE_TEXTS.0, PRIVATE_TEXTS.1);
     let pages = pages(&mut owner, &source).await;
     let (page, _) = pages[0];
     let mut tabs = vec![];

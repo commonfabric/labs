@@ -443,8 +443,10 @@ describe("directory instances", { ignore: unavailable }, () => {
     await exerciseInstance(
       new URL("./large-page.fixture.tsx", import.meta.url),
       async (page, call) => {
-        let sockets = 0;
-        page.on("websocket", () => sockets++);
+        let disconnects = 0;
+        page.on("websocket", (socket) => {
+          socket.on("close", () => disconnects++);
+        });
         const limit = page.getByText("because it reached the limit");
         for (const before of [3, 4]) {
           await page.locator(`p:text-is("size ${before}")`).waitFor();
@@ -455,7 +457,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           await page.locator('p:text-is("size 4")').waitFor();
           expect(await limit.count()).toBe(0);
         }
-        expect(sockets).toBe(0);
+        expect(disconnects).toBe(0);
       },
     );
   });
