@@ -9394,6 +9394,22 @@ export const Page = pattern((s:PatternState<State>)=>({
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let mut writer = server.connect(2).await;
+        // A session can name only what the server has sent to it.
+        for (socket, instance, found) in [
+            (&mut owner, app, true),
+            (&mut owner, note, true),
+            (&mut writer, app, true),
+            (&mut writer, note, !protected),
+        ] {
+            let (space, row) = (did(&instance.0), hex::encode(instance.1));
+            let address = format!("cf://{}/{space}/cfrow1:{row}", server.addr);
+            let answer = lookup_address(socket, address).await;
+            assert_eq!(
+                matches!(answer, Resolved::Found { .. }),
+                found,
+                "{answer:?}"
+            );
+        }
         let exports = described(&mut owner, app).await.exports;
         let export = exports.iter().find(|e| e.name == "each").unwrap();
         let Some(Type::Record(fields)) = &export.event else {
