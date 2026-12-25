@@ -59,13 +59,15 @@ describe("ci capabilities", () => {
   const machine = (fails: boolean, dryRun = false) => {
     const ran: string[][] = [];
     const where: (string | undefined)[] = [];
+    const showing: (boolean | undefined)[] = [];
     const exec = (
       command: string,
       args: readonly string[],
-      options?: { cwd?: string },
+      options?: { cwd?: string; inheritOutput?: boolean },
     ) => {
       ran.push([command, ...args]);
       where.push(options?.cwd);
+      showing.push(options?.inheritOutput);
       return fails
         ? Promise.reject(new Error(`${command} failed`))
         : Promise.resolve("");
@@ -73,6 +75,7 @@ describe("ci capabilities", () => {
     return {
       ran,
       where,
+      showing,
       context: { root: ROOT, dryRun, workDir: "/none", exec },
     };
   };
@@ -191,44 +194,60 @@ describe("ci capabilities", () => {
       "sudo",
       ...bound,
       "env",
-      expect.stringMatching(/^PATH=/),
-      "npx",
-      "-y",
-      pinned,
-      "install-deps",
-      "webkit",
+      `PATH=${Deno.env.get("PATH")}`,
+      "sh",
+      "-c",
+      expect.stringMatching(
+        /^dpkg --configure -a && npx -y playwright-core@[0-9.]+ install-deps webkit$/,
+      ),
     ];
 
     /** How WebKit itself is installed. */
     const download = [...bound, "npx", "-y", pinned, "install", "webkit"];
 
-    it("installs the libraries and the WebKit of the Playwright the client pins", async () => {
-      const { context, ran, where } = machine(false);
-      const opened = await webkit.open(context);
-      expect(opened.env).toEqual({});
-      expect(ran).toEqual([libraries, download]);
-      const client = `${ROOT}/runtime/client`;
-      expect(where).toEqual([client, client]);
-    });
-
-    it("runs a command that fails again, and goes on once it succeeds", async () => {
-      const { context, ran } = machine(false);
-      let failures = 2;
-      await webkit.open({
+    /** Opens the capability where the first `failures` runs of `failing` fail. */
+    const openWith = (failing: string, failures: number) => {
+      const { context, ran, where, showing } = machine(false);
+      const opened = webkit.open({
         ...context,
         exec: async (command, args, options) => {
           await context.exec(command, args, options);
-          if (failures-- > 0) throw new Error("stalled");
+          if (command === failing && failures-- > 0) throw new Error("stalled");
           return "";
         },
       });
-      expect(ran).toEqual([libraries, libraries, libraries, download]);
+      return { opened, ran, where, showing };
+    };
+
+    it("installs the libraries and the WebKit of the Playwright the client pins, and shows their output", async () => {
+      const { opened, ran, where, showing } = openWith("none", 0);
+      expect((await opened).env).toEqual({});
+      expect(ran).toEqual([libraries, download]);
+      const client = `${ROOT}/runtime/client`;
+      expect(where).toEqual([client, client]);
+      expect(showing).toEqual([true, true]);
     });
 
-    it("throws where a command fails three times", async () => {
-      const { context, ran } = machine(true);
-      await expect(webkit.open(context)).rejects.toThrow("sudo failed");
-      expect(ran).toEqual([libraries, libraries, libraries]);
+    it("runs a command that fails again, and goes on once it succeeds", async () => {
+      const first = openWith("sudo", 2);
+      await first.opened;
+      expect(first.ran).toEqual([libraries, libraries, libraries, download]);
+      const second = openWith("timeout", 2);
+      await second.opened;
+      expect(second.ran).toEqual([libraries, download, download, download]);
+    });
+
+    it("throws where a command fails three times, and says what it could not install", async () => {
+      const first = openWith("sudo", 3);
+      await expect(first.opened).rejects.toThrow(
+        "could not install the libraries of WebKit: each of 3 tries failed " +
+          "or took more than 240s, and what they said is in the log above: " +
+          "stalled",
+      );
+      expect(first.ran).toEqual([libraries, libraries, libraries]);
+      const second = openWith("timeout", 3);
+      await expect(second.opened).rejects.toThrow("could not install WebKit:");
+      expect(second.ran).toEqual([libraries, download, download, download]);
     });
 
     it("installs nothing in a dry run", async () => {
