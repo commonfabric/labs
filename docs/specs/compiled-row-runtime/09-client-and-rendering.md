@@ -889,7 +889,10 @@ server's durable store (DATA-24).
   everybody may read each part of it that the message would state. The server
   refuses an event as `invalid` if its handler read a session-scope field or
   list that the message does not carry, or if it would store a reference to a
-  session-scope row. The values are bounded in bytes. An event over the bound is
+  session-scope row. The values can name a stored row that this session was
+  never sent, because the tab kept them from an earlier session. The handler
+  finds such a row only if the acting principal may read it. The values are
+  bounded in bytes. An event over the bound is
   refused as `budget` with the bound `event-bytes` (CALL-29).
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.

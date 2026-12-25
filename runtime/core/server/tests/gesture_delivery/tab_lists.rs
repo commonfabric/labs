@@ -439,6 +439,8 @@ const act =",
             committed(&app.fire(0, click("Act")).await);
             assert_eq!(texts(app.view(0), "p"), [count, "none, none"]);
             assert_eq!(shown(&app), "none", "{count}");
+            // The new connection was never sent the note that the tab names.
+            app.reconnect(0).await;
         }
         app.shutdown().await;
     }
