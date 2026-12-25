@@ -130,8 +130,9 @@ impl super::SpaceInstance {
     /// checked that the compiler is a later one.
     ///
     /// Temporary: LIFE-90 permits a looser label and a looser integrity floor
-    /// here. The comparison still refuses both, because it cannot tell yet
-    /// that only the compiler changed (#10988).
+    /// here. The comparison refuses both, because `recompiled` in `compiled`
+    /// stays empty. Before that can change, a value that a handler computed
+    /// from a field has to follow the field's new label (LIFE-96).
     pub fn install_recompiled(
         &mut self,
         running: Saved,

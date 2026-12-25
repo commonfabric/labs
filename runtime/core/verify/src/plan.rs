@@ -793,7 +793,7 @@ fn check_stored(
     schema.queries_and_views()?;
     schema.bindings()?;
     schema.policies_and_labels()?;
-    // A plan with a wrong flow can have written rows with too open a label.
+    // The comparison of labels relies on the flows of the stored plan.
     schema.static_flows().map(drop)
 }
 

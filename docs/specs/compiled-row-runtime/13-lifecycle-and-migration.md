@@ -217,13 +217,44 @@ source with the plan.
     and only while the follow would admit that release. The succession
     then records the follow and the release whose bundle was compiled.
     Such an upgrade loosens nothing, and LABEL-126 does not apply to it.
-  - **New source.** LIFE-12 judges what new source loosens for each
-    relation, with its fields, against the plan the space runs. Where that
-    refuses it, LIFE-12 judges the whole relation against the stored
-    bundle compiled by the same compiler, provided that the server could
-    install that result under this requirement and LIFE-91. A change that
-    only the compiler made is then no reason to refuse the new source.
+  - **New source.** LIFE-96 says how a save of new source is judged where
+    the server could install a runtime update of the plan it replaces.
 
+- **LIFE-96.** Where a save brings new source, LIFE-12 refuses what the
+  source loosens and not what only the compiler loosened. This covers
+  labels, writers, required gestures, and integrity floors. The new plan is
+  compared with the plan the space runs. Where a label differs between the
+  two, the server also compiles the stored bundle again with its stored
+  lock. A relation that is looser in the new plan, or has a looser field, is
+  then compared with that result, and is accepted where neither it nor a
+  field that both plans have is looser than there. One relation and its fields are always judged
+  against one plan, because a compiler may move a restriction from a field
+  to its relation, or replace a limit on readers by a limit on writers.
+
+  The second comparison applies only where the server could install that
+  result as a runtime update (LIFE-90, LIFE-91). The installed plan must be
+  known to come from the stored bundle, and the compiler's version must be
+  higher than the one that the plan's source record names (PLAN-96). An
+  older compiler, as after a rollback, would undo what the newer one
+  tightened. The result must also pass the other checks of LIFE-12. In
+  every other case the plan the space runs is the only basis. The refusal of
+  a looser label says so where the stored bundle no longer compiles, where a
+  newer compiler made the installed plan, and where that plan is not known
+  to come from the stored bundle. The server takes the bundle from its own
+  record and never from the client.
+
+  This holds for the saves that owners send. A server installs the patterns it
+  ships, the releases of a follow, and the plans that it compiles again
+  (LIFE-99) against the plan the space runs alone.
+
+  Which rows need work follows from the plan the space runs alone, so a
+  label that the compiler tightened still needs its rows rewritten. A
+  looser declaration applies to stored rows too, and no row is rewritten
+  for it. A label that a row stores with its value stays. A handler that
+  computes the field's next value from such a value is refused, because the
+  result has a label that the field no longer allows. A check, a rehearsal
+  on a branch, and a merge decide as the save does, and the report of a
+  check or a rehearsal marks each change of a label that the compiler made.
 - **LIFE-97.** A release brings its plan and its bundle separately, so its
   statement does not show that one came from the other. Where a space keeps
   the bundle of a release it installed (FOLLOW-26), the server compiles
@@ -275,11 +306,11 @@ source with the plan.
   built for refused and outdated plans (LIFE-99), without the points on stored
   rows and on statements about the old plan, without a looser label or
   integrity floor, and without the installation under a follow. The other three
-  are not built. LIFE-90 also needs a change in how an upgrade tightens a
-  label. It joins the new clauses into the labels that each row stores, and a
-  later correction cannot tell them there from labels of other data. The
-  upgrade has to keep the two apart, or a correction does not reach the rows
-  that a mistaken compiler tightened.
+  are not built. LIFE-96 and LIFE-97 are. LIFE-90 also needs a change in how an
+  upgrade tightens a label. It joins the new clauses into the labels that each
+  row stores, and a later correction cannot tell them there from labels of
+  other data. The upgrade has to keep the two apart, or a correction does not
+  reach the rows that a mistaken compiler tightened.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-98.** A space opens when it holds a plan that the core cannot run,
@@ -410,11 +441,12 @@ source with the plan.
   sets for an owner's save. A plan that does not decode is therefore not
   replaced.
 
-  The points of LIFE-90 on what may loosen and on stored rows are built only
-  in part. A result can change who may write and which gesture a write needs.
-  The comparison (LIFE-10) cannot tell yet that only the compiler changed, so
-  it still refuses a looser label and a looser integrity floor, as it does in
-  an owner's save. It also refuses a result that needs stored rows rewritten.
+  The points of LIFE-90 on what may loosen and on stored rows are built only in
+  part. A result can change who may write and which gesture a write needs. The
+  server compares its result only with the plan that the space runs, and not as
+  LIFE-96 compares an owner's save. It therefore still refuses a looser label
+  and a looser integrity floor. It also refuses a result that needs stored rows
+  rewritten.
 - **LIFE-62.** A space records, for each plan that an upgrade installed,
   the plan it replaced and whether the two have one bundle. The
   _succession_ of a lineage in a space is that chain, from the first plan
@@ -1197,7 +1229,21 @@ an outcome, a retry key, and a place in the batch log
   refused. So is an undo that writes rows of a lineage without an installed
   plan, while the space keeps a plan of it that does not decode. A call from
   another space ends as LIFE-98 says, whether it waited or was made later.
-- **T-LIFE-30. An installed plan is compiled again.** A space runs plans of an
+- **T-LIFE-30. A save after the compiler changed.** A space runs a plan
+  that another build of the compiler made from the stored bundle. Where
+  that build gave a stricter label, a save that leaves the label's source
+  alone is admitted, and its check, its rehearsal, and its merge agree. A
+  field of a row written before the save is then readable under the looser
+  declaration, and a field whose stored value carries a label of its own is
+  not. A save whose source loosens a label is refused, whether or not the
+  compiler also changed it. Where that build gave a looser label, a save
+  that would tighten it is refused until its rows can be rewritten. Where a
+  newer compiler gave a stricter label, a save by an older one keeps it. A
+  stored lock that numbers its requests (PLAN-12) changes none of this. A
+  release that an owner has taken over is judged in the same way once a
+  server got its plan from its bundle, and against the installed plan alone
+  before.
+- **T-LIFE-31. An installed plan is compiled again.** A space runs plans of an
   older compiler. A server whose verifier refuses one of them opens the space
   and compiles that plan's bundle. The instances then run with the rows they
   had, without an act of an owner. The bundle and the lock are the same, the

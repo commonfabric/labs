@@ -161,6 +161,7 @@ fn save_with_other_files(
         compiler_version: "1",
         lock: &lock,
         previous_lock: Some((running.bundle_id, &previous)),
+        recompiled: None,
         consumers: &[],
         diagnostics: vec![],
     };
