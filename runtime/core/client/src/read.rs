@@ -23,7 +23,7 @@ use commonfabric_core_protocol::{
 };
 
 use crate::{
-    Address, Client, Entity, Failure, Id, Json, Result, at, json,
+    Address, Client, Entity, Failure, Id, Json, Label, Result, at, json,
     retry::{BusyKind, busy_after},
     space, usage, values,
 };
@@ -237,6 +237,25 @@ impl Client {
     /// Returns the interface with the instance's portable `existence.label`.
     pub async fn describe_labeled(&mut self, address: &Address) -> Result<Described> {
         Ok(self.description(address).await?.2)
+    }
+
+    /// The label of what the space of `address` governs because it has no
+    /// label of its own: public where everyone may read the space, and
+    /// confidential to its readers otherwise (D38). Membership can change
+    /// under one plan, so this asks the server each time.
+    pub async fn space_label(&mut self, address: &Address) -> Result<Label> {
+        let base = at(address, Entity::SpaceInstance, vec![])?;
+        let described = self
+            .outage(BusyKind::Read)
+            .retrying(async || {
+                let (base, instance, _) = self.lookup(&base).await?;
+                self.interface(&base, instance, None).await
+            })
+            .await?;
+        Ok(described
+            .existence
+            .ok_or("The server does not state the label of the space")?
+            .label)
     }
 
     pub async fn describe(&mut self, address: &Address) -> Result<Json> {
