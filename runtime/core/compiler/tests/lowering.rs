@@ -3251,7 +3251,7 @@ fn row_snapshot_helpers_can_read_through_a_captured_reference() {
 }
 
 #[test]
-fn a_page_shows_an_instance_that_can_be_absent() {
+fn a_page_shows_a_child_or_the_compiler_says_what_to_write() {
     use commonfabric_core_ir::plan::TemplateNode;
     let source = |shown: &str| {
         request(&format!(
@@ -3263,6 +3263,7 @@ type Row = {{ name: string; notes?: Notes }};
 type State = {{
   notes: Notes; tasks: Tasks; maybe?: Notes; empty: Notes | null;
   rows: Default<Row[], []>; show: Default<boolean, false>; tags: Default<string[], []>;
+  marks?: (string | number)[]; gaps: (string | undefined)[]; bytes: Uint8Array;
 }};
 export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</main> }}));"#
         ))
@@ -3285,6 +3286,10 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
             1,
             1,
         ),
+        ("s.tags", 0, 0),
+        ("s.marks", 0, 0),
+        ("s.show ? s.tags : null", 0, 0),
+        ("s.rows.map((row) => row.name)", 0, 0),
     ] {
         let (_, plan) = accepted(&source(shown));
         let (mut places, mut conditions) = (0, 0);
@@ -3309,6 +3314,9 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
             "Write where each instance goes",
         ),
         ("new Set(s.tags)", "a `Map` or a `Set`"),
+        ("s.show && s.tags", "`{open ? tags : null}`"),
+        ("s.gaps", "xs.map((x) => x ?? \"\")"),
+        ("s.bytes", "Write a text, a number or an element"),
     ] {
         refused_with(&source(shown), message, shown);
     }

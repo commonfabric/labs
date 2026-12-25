@@ -476,8 +476,10 @@ only an absent value. `||` replaces `null` too. The two sides of a condition can
 be an instance and an element, as in
 `{state.open ? state.card : <p>Closed</p>}`, or instances of two patterns.
 
-A row, a record, a `Map` or a `Set` cannot stand in braces. Write the field to
-show, or a `map` that says what to show of each entry.
+A list of texts or numbers in braces shows them one after the other, with
+nothing between them. A row, a record, a `Map`, a `Set` or a list of instances
+cannot stand in braces. Write the field to show, or a `map` that says what to
+show of each entry.
 
 The instance can use any pattern that exports the declared fields and a
 `[UI]`. Its controls work as on its own page, except for shared editors and
