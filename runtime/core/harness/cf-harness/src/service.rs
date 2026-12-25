@@ -9,7 +9,7 @@
 //! holds no lock while it goes on.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -783,9 +783,11 @@ impl Service {
     //
 
     /// The session that started `session` as a child, where one did.
-    pub(crate) fn parent(&self, session: &SessionId) -> Option<SessionId> {
-        let stored = self.store.session(session).ok().flatten()?;
-        stored.snapshot.parent.map(|parent| parent.session)
+    pub(crate) fn parent(&self, session: &SessionId) -> Refused<Option<SessionId>> {
+        self.store.parent(session).map_err(|error| match error {
+            StoreError::UnknownSession(_) | StoreError::InvalidSessionId(_) => no_session(),
+            error => store_failed(error),
+        })
     }
 
     /// Only the worker may drive a request session, after checking the
@@ -1177,15 +1179,28 @@ impl Service {
         }))
     }
 
-    /// Every session of the store that `sees` admits.
-    pub(crate) fn list(&self, sees: impl Fn(&SessionId) -> bool) -> Refused<Vec<SessionSummary>> {
+    /// The sessions in `own` with their children, at any depth, or every
+    /// session where `own` is absent.
+    pub(crate) fn list(&self, own: Option<HashSet<SessionId>>) -> Refused<Vec<SessionSummary>> {
         let mut summaries = Vec::new();
+        let mut seen = own;
         for listed in self.store.sessions().map_err(store_failed)? {
-            if !sees(&listed.id) {
-                continue;
+            // A child is stored after its parent.
+            if let Some(seen) = &mut seen {
+                if listed.parent.is_some_and(|parent| seen.contains(&parent)) {
+                    seen.insert(listed.id.clone());
+                } else if !seen.contains(&listed.id) {
+                    continue;
+                }
             }
+            let profile = match self.store.profile_name(&listed.id) {
+                Ok(profile) => profile,
+                // It was removed in the meantime.
+                Err(StoreError::UnknownSession(_)) => continue,
+                Err(error) => return Err(store_failed(error)),
+            };
             summaries.push(SessionSummary {
-                profile: self.stored(&listed.id)?.snapshot.profile_name,
+                profile,
                 session: listed.id,
                 status: listed.status,
                 opened: listed.opened,
