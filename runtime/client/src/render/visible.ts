@@ -79,11 +79,8 @@ const FLAT: Plane = { a: 1, b: 0, c: 0, d: 1 };
 function planeOf(element: Element): Plane {
   let plane = FLAT;
   for (const at of [element, ...drawnAncestors(element)]) {
-    const { transform, display } = getComputedStyle(at);
-    // A transform has no effect on an inline box.
-    if (transform === "none" || (display === "inline" && !isDrawing(at))) {
-      continue;
-    }
+    const transform = transformOf(at);
+    if (transform === "none") continue;
     const { a, b, c, d } = new DOMMatrix(transform);
     plane = {
       a: a * plane.a + c * plane.b,
@@ -95,9 +92,13 @@ function planeOf(element: Element): Plane {
   return plane;
 }
 
-/** Whether an element is a part of a drawing, so that it has no layout. */
-function isDrawing(element: Element) {
-  return element instanceof SVGElement;
+/** The transform that has an effect: none on lines of text or without a box. */
+function transformOf(element: Element) {
+  const { transform, display } = getComputedStyle(element);
+  const isIgnored = display === "contents" ||
+    (display === "inline" && !element.matches(REPLACED) &&
+      !(element instanceof SVGElement));
+  return isIgnored ? "none" : transform;
 }
 
 function toWindow({ a, b, c, d }: Plane, [x, y]: Point): Point {
@@ -254,15 +255,19 @@ function imageOpacity(image: string, box: Box, x: number, y: number) {
   return colorOpacity(fade[2]) * (1 - way) + colorOpacity(fade[3]) * way;
 }
 
+/** The opacity that has an effect: none without a box. */
+function ownOpacity(element: Element) {
+  const { display, opacity } = getComputedStyle(element);
+  return display === "contents" ? 1 : Number(opacity);
+}
+
 /**
  * The opacity that an element has together with everything around it. The
  * pulse of a control that waits for the server hides nothing.
  */
 function opacity(element: Element) {
   return [element, ...drawnAncestors(element)].reduce(
-    (product, at) =>
-      product *
-      (opacityBeforePulse(at) ?? Number(getComputedStyle(at).opacity)),
+    (product, at) => product * (opacityBeforePulse(at) ?? ownOpacity(at)),
     1,
   );
 }
@@ -359,7 +364,7 @@ function reach({ at, plane, text }: Drawn, box: Box): "seen" | Unseen {
     if (outer !== at) {
       if (
         position === "absolute" && style.position === "static" &&
-        style.transform === "none"
+        transformOf(outer) === "none"
       ) continue;
       position = style.position;
     } else if (!text) continue;
@@ -601,6 +606,8 @@ function steps(element: Element) {
   let context = 0;
   for (const at of [...drawnAncestors(element)].reverse().concat(element)) {
     const style = getComputedStyle(at);
+    // Without a box, no style of the element places what is in it.
+    if (style.display === "contents") continue;
     const parent = drawnParent(at);
     const isItem = !!parent &&
       /flex|grid/.test(getComputedStyle(parent).display);
@@ -608,7 +615,7 @@ function steps(element: Element) {
     const level = isPositioned || isItem ? Number(style.zIndex) : NaN;
     if (
       !Number.isNaN(level) || /fixed|sticky/.test(style.position) ||
-      Number(style.opacity) < 1 || style.transform !== "none" ||
+      Number(style.opacity) < 1 || transformOf(at) !== "none" ||
       style.filter !== "none" || style.isolation === "isolate"
     ) {
       path.length = context;

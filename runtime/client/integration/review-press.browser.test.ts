@@ -306,6 +306,40 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.expect({ pressed: ["20 euros Ben"] });
   },
 
+  async "a wrapper without a box, whose style has no effect"(press, page) {
+    await page.locator("section").evaluate((section) => {
+      const wrapper = document.createElement("div");
+      wrapper.id = "wrapper";
+      section.before(wrapper);
+      wrapper.append(section);
+    });
+    for (const style of ["transform:scale(0.1)", "opacity:0.1"]) {
+      await press.style("#wrapper", "display:contents;" + style);
+      await press.wait(SETTLED);
+      await page.locator(share).press("Enter");
+      await press.expect(sent);
+    }
+    // It does not make a small text larger either.
+    await press.style("section", "transform:scale(0.2)");
+    await press.style("#wrapper", "display:contents;transform:scale(5)");
+    await press.wait(SETTLED);
+    await page.locator(share).press("Enter");
+    await press.expect(covered);
+    // Nor does it bring what is in it to the front.
+    await press.style("section", "");
+    await press.style(
+      "#wrapper",
+      "display:contents;position:relative;z-index:9",
+    );
+    await press.cover(
+      "p",
+      "pointer-events:none;height:0;box-shadow:0 0 0 400px #ffffff",
+    );
+    await press.wait(SETTLED);
+    await page.locator(share).press("Enter");
+    await press.expect(covered);
+  },
+
   async "a page that is scaled or turned"(press, page) {
     for (
       const transform of [
