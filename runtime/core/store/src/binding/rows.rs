@@ -1861,8 +1861,8 @@ impl Snapshot<'_> {
 
     /// Returns the first free position after the rows that `owner` holds in a
     /// partition of the relation, or `None` where one of them has no position
-    /// or can expire. Reads one row at each end of an index, so the length of
-    /// the list does not matter.
+    /// or can expire. Reads one row at each end of an index and looks for one
+    /// that expires in another, so the length of the list does not matter.
     pub fn append_position(
         &self,
         relation: RelationKey,

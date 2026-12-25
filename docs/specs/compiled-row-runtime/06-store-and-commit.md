@@ -100,6 +100,8 @@ CREATE INDEX r_4f2a_x1    ON r_4f2a (v_x1, f_12, id);   -- a declared index
 CREATE INDEX r_4f2a_in17  ON r_4f2a (v_in17, f_17, id); -- inverse index
 CREATE INDEX r_4f2a_owner ON r_4f2a (v_owner, owner, id);
 CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
+CREATE INDEX r_4f2a_positions ON r_4f2a (owner, part, occurrence);
+CREATE INDEX r_4f2a_expiring  ON r_4f2a (owner, part) WHERE expiry IS NOT NULL;
 ```
 
 - **STORE-4.** A table column that holds a field holds the field's _key
@@ -118,11 +120,18 @@ CREATE INDEX r_4f2a_exp   ON r_4f2a (expiry) WHERE expiry IS NOT NULL;
   then the order keys, one inverse index for each reference column, and one
   on the owner column. Each of these is led by a _visibility class_, so a
   viewer's read seeks once per class the viewer may read and never reads an
-  index entry of a class that is withheld from it. The partial index on
-  `expiry` is the one index with no label class. Only the engine's expiry
-  sweep reads it (VIEW-38), and no viewer's read does. A table has the
-  indexes that the installed plan declares. An instance that runs an earlier
-  plan reads without the ones that its table lacks (LIFE-15).
+  index entry of a class that is withheld from it. Three
+  indexes have no label class, and no viewer's read returns anything because
+  of them. The engine's expiry sweep reads the partial index on `expiry`
+  (VIEW-38). A commit that adds a row at the end of a list reads the other
+  two, `_positions` and `_expiring`: they give the last position that an owner
+  uses in a partition, and whether a row there can expire, at a cost that does
+  not grow with the list. Every table has these three, and also the indexes
+  that the installed plan declares. An instance that runs an earlier plan
+  reads without the ones that its table lacks (LIFE-15). A list that
+  an earlier server wrote can be too long for its `_positions` to be built in
+  one transaction. It stays without that index, and each added row then reads
+  the whole list.
 - **STORE-73.** An index's visibility class is the class of everything that
   decides whether a row may appear at a key of that index: the row's
   existence label, the label of each field in the key, and, for a key that
@@ -1239,8 +1248,8 @@ after the database is closed and reopened.
   one-event figure, a retry key that increases per client lets admission
   decide from memory.
 - **What a relation costs before it holds a row.** Each relation is one
-  table with an index on expiry, one on the owner, and one for each index
-  the plan declares (STORE-6). Each is a B-tree of at least one page. A
+  table with an index on expiry, one on the owner, two for the end of a
+  list, and one for each index the plan declares (STORE-6). Each is a B-tree of at least one page. A
   space holds one relation for each stored declaration of every plan
   installed in it, whatever the number of instances, so a space with many
   installed patterns holds many tables of few rows. SQLite reads the whole

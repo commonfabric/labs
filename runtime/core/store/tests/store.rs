@@ -1072,8 +1072,7 @@ fn an_append_position_costs_the_same_at_every_length() {
         let db = Connection::open(&path).unwrap();
         let table = relation_table(&db);
         db.execute_batch(&format!(
-            "DROP INDEX IF EXISTS {table}_positions; DROP INDEX IF EXISTS {table}_expiring;
-             UPDATE meta SET v = X'01' WHERE k = 'projection_indexes'"
+            "DROP INDEX IF EXISTS {table}_positions; DROP INDEX IF EXISTS {table}_expiring"
         ))
         .unwrap();
         drop(db);

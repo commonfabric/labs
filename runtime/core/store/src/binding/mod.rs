@@ -857,6 +857,7 @@ impl Store {
         };
         if store.checkpointer.is_some() {
             store.ensure_projection_indexes()?;
+            store.ensure_position_indexes(COMMIT_PAGES)?;
         }
         store.open_members()?;
         #[cfg(feature = "test-support")]
@@ -867,30 +868,69 @@ impl Store {
         Ok((store, head))
     }
 
+    /// Gives a list the indexes of `append_position()` if it lacks them. An
+    /// earlier server makes lists without them, also in a store that already
+    /// had them for its other lists. So this looks at the indexes themselves
+    /// and not at a mark in the store. A store that a reader promotes to a
+    /// writer gets them when it is next opened.
+    ///
+    /// A list whose index does not fit in a transaction of `pages` keeps
+    /// reading all its rows. The store notes that, so that a later opening does
+    /// not try again.
+    fn ensure_position_indexes(&mut self, pages: i32) -> Result<()> {
+        let done: BTreeSet<String> = self
+            .db
+            .query(
+                "SELECT name FROM sqlite_schema WHERE type = 'index'
+                 UNION ALL SELECT substr(k, 11) FROM meta WHERE k GLOB 'too_large/*'",
+                [],
+                |row| row.get(0),
+            )?
+            .into_iter()
+            .collect();
+        let tables = self.catalog.schemas.iter();
+        let missing: Vec<_> = tables
+            .flat_map(|(&key, schema)| crate::schema::position_indexes(&schema.table(key)))
+            .filter(|(name, _)| !done.contains(name))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // Most lists are short. One transaction for all of them saves a sync
+        // for each.
+        let together = self.transact_bounded(pages, |db, _| {
+            missing.iter().try_for_each(|(_, ddl)| db.batch(ddl))
+        });
+        match together {
+            Err(Error::WalBudgetExceeded) => {}
+            other => return other,
+        }
+        for (name, ddl) in missing {
+            match self.transact_bounded(pages, |db, _| db.batch(&ddl)) {
+                Err(Error::WalBudgetExceeded) => self.transact(|db, _| {
+                    let key = format!("too_large/{name}");
+                    db.execute("INSERT INTO meta (k, v) VALUES (?, X'01')", [key])?;
+                    Ok(())
+                })?,
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
     // Only mark the catalog ready once every index is durable. A restart
     // skips completed indexes. Each build gets its own bounded WAL turn.
     fn ensure_projection_indexes(&mut self) -> Result<()> {
         if !self
             .db
             .query(
-                "SELECT 1 FROM meta WHERE k='projection_indexes' AND v=X'02'",
+                "SELECT 1 FROM meta WHERE k='projection_indexes'",
                 [],
                 |_| Ok(()),
             )?
             .is_empty()
         {
             return Ok(());
-        }
-        let tables = self.catalog.schemas.iter();
-        let positions = tables
-            .flat_map(|(&key, schema)| crate::schema::position_indexes(&schema.table(key)))
-            .collect::<Vec<_>>();
-        for ddl in positions {
-            match self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl)) {
-                // Without the index, `append_position()` reads all rows.
-                Ok(()) | Err(Error::WalBudgetExceeded) => {}
-                Err(error) => return Err(error),
-            }
         }
         let indexes = self
             .catalog
@@ -903,7 +943,7 @@ impl Store {
         }
         self.transact(|db, _| {
             db.execute(
-                "INSERT OR REPLACE INTO meta (k,v) VALUES ('projection_indexes', X'02')",
+                "INSERT INTO meta (k,v) VALUES ('projection_indexes', X'01')",
                 [],
             )?;
             Ok(())
@@ -972,7 +1012,7 @@ impl Store {
                 .is_empty()
             {
                 db.execute(
-                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'02')",
+                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
                     [],
                 )?;
             }
@@ -3246,6 +3286,63 @@ mod tests {
                 .unwrap(),
             [2]
         );
+    }
+
+    #[test]
+    fn a_list_too_long_for_its_index_does_not_keep_others_from_theirs() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space"))?;
+        let mut catalog = Catalog::default();
+        // At about 90 bytes for each entry, 5,000 rows need about 100 pages.
+        let tables = [(1, 5_000), (2, 5)].map(|(id, rows)| {
+            let relation = RelationKey {
+                lineage: commonfabric_core_ir::plan::LineageId([1; 32]),
+                relation: commonfabric_core_ir::plan::RelationId(id),
+            };
+            let schema = Schema {
+                layout: 0,
+                generation: 0,
+                fields: Default::default(),
+                indexes: Default::default(),
+            };
+            let table = schema.table(relation);
+            catalog.schemas.insert(relation, schema.clone());
+            store
+                .transact(|db, _| {
+                    db.batch(&schema.create_table(&table))?;
+                    db.batch(&format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{rows})
+                         INSERT INTO {table} SELECT
+                         randomblob(32),0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,x'' FROM n"
+                    ))
+                })
+                .unwrap();
+            table
+        });
+        store.catalog = catalog;
+        store.ensure_position_indexes(40)?;
+        let indexes = |store: &Store| {
+            store.db.query(
+                "SELECT name FROM sqlite_schema WHERE type = 'index'
+                 AND (name GLOB 'r_*_positions' OR name GLOB 'r_*_expiring') ORDER BY name",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+        };
+        let [long, short] = tables;
+        let mut expected = vec![
+            format!("{long}_expiring"),
+            format!("{short}_expiring"),
+            format!("{short}_positions"),
+        ];
+        expected.sort();
+        assert_eq!(indexes(&store)?, expected);
+        // The long list is not tried again.
+        let rollbacks = store.wal_budget_rollbacks;
+        store.ensure_position_indexes(40)?;
+        assert_eq!(store.wal_budget_rollbacks, rollbacks);
+        assert_eq!(indexes(&store)?, expected);
+        Ok(())
     }
 
     #[test]
