@@ -252,9 +252,7 @@ CREATE TABLE search_stats (
 - **SEARCH-16.** The text index, `search_rows`, and `search_stats` are
   written in the batch's transaction (STORE-26), from the rows the batch
   changed. The work is proportional to the tokens of the changed fields,
-  and not to the size of the index. Entries that would take the batch past
-  the commit bound (STORE-83) are left out, and the index is filled again
-  (SEARCH-17). The entries of a changed or removed
+  and not to the size of the index. The entries of a changed or removed
   row are removed with FTS5's `delete` command, which takes the row's
   number and each field's text as it was. The store reads that text, and
   the part the row was in, before it overwrites the row. An undo (LIFE-18)
@@ -274,8 +272,7 @@ CREATE TABLE search_stats (
   The store keeps only the indexes of the plan the instance ran until the
   upgrade, because that plan's commits wrote their entries. It fills an index again after a
   release that writes the rows into another schema, after a change of the
-  index's format, and where the index lacks a row, as after a batch that
-  left its entries out (SEARCH-16). A search that runs
+  index's format, and where the index lacks a row. A search that runs
   without an index, because the store gave up maintaining it, still does so
   after an upgrade that keeps its fields. A batch that changes rows and does
   not write their entries unpublishes, in its own transaction, every text

@@ -9,7 +9,7 @@ use rusqlite::params;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    binding::{COMMIT_PAGES, Database, Error, Result, Store, Writer},
+    binding::{Database, Error, Result, Store, Writer},
     log::{
         BatchRecord, Header, LoggedEvent, PlaneRecord, RemoteBasisEntry, capture, head_batch, meta,
         read_batch_header, sql_position,
@@ -21,13 +21,6 @@ use super::{
     BatchMode, BatchReport, OutboxEntry, PlaneWriter, RuleFiring, SpacePositions, change_index,
     overlay::{BatchRows, RowChange},
 };
-
-/// The size of the changed values from which a batch measures its postings.
-const LARGE_VALUES: usize = 4 * 1024 * 1024;
-
-/// The new pages that a batch can add with its postings. The rest of the bound
-/// is for the pages that it changes and for what it writes after them.
-const INDEXED_PAGES: i64 = COMMIT_PAGES as i64 / 8 * 7;
 
 #[derive(Default)]
 pub(super) struct PreparedBatch {
@@ -122,16 +115,6 @@ impl PreparedBatch {
         let initial = (self.events.len() > 1 && matches!(plane, PlaneApplication::All(_)))
             .then(pages)
             .transpose()?;
-        // A value of any size can be copied, since `blobs` holds it once. Its
-        // postings are written for each row.
-        let values = self.rows.changes.values().filter_map(|c| c.after.as_ref());
-        let large = derive.is_some()
-            && values
-                .flat_map(|row| row.fields.values())
-                .map(crate::schema::Value::decoded_bytes)
-                .sum::<usize>()
-                >= LARGE_VALUES;
-        let used = large.then(|| used_pages(writer)).transpose()?;
         self.write_partitions(writer)?;
         let mut partition_positions = self.positions.partition_positions.clone();
         partition_positions.insert(0, self.positions.space_position);
@@ -225,16 +208,14 @@ impl PreparedBatch {
         write_outbox(writer, batch, &self.outbox)?;
 
         if let Some(before) = initial
-            && pages()? - before > i64::from(COMMIT_PAGES)
+            && pages()? - before > i64::from(crate::binding::COMMIT_PAGES)
         {
             return Err(Error::WalBudgetExceeded);
         }
-        let indexed = match derive {
-            Some(derive) => write_postings(writer, &mut **derive, used)?,
-            None => false,
-        };
-        if !indexed {
-            // The changed rows have no postings.
+        if let Some(derive) = derive {
+            derive.write_indexes(writer)?;
+        } else {
+            // No hook wrote the postings of the changed rows.
             unpublish_searches(writer, report.changed.iter().map(|&(key, _)| key))?;
         }
         writer.space_changes.replace(settlement);
@@ -438,40 +419,6 @@ pub(super) fn write_without_postings<T>(
     let changed = writer.changed_relations.take().unwrap_or_default();
     unpublish_searches(writer, changed)?;
     Ok(result)
-}
-
-/// The pages of the database that hold something, with those that this
-/// transaction added.
-fn used_pages(writer: &Writer<'_>) -> Result<i64> {
-    writer.db().run(|db| {
-        let count = |name| db.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
-        Ok(count("page_count")? - count("freelist_count")?)
-    })
-}
-
-/// Writes the postings of the changed rows. If `before` tells how many pages the
-/// batch found in use, and it adds too many with the postings, this removes them
-/// again and returns false.
-fn write_postings(
-    writer: &Writer<'_>,
-    derive: &mut dyn super::DeriveHook,
-    before: Option<i64>,
-) -> Result<bool> {
-    let Some(before) = before else {
-        derive.write_indexes(writer)?;
-        return Ok(true);
-    };
-    writer.write_op(|db| db.batch("SAVEPOINT postings"))?;
-    derive.write_indexes(writer)?;
-    writer.finish_text_appends()?;
-    let fits = used_pages(writer)? - before <= INDEXED_PAGES;
-    writer.write_op(|db| {
-        if !fits {
-            db.batch("ROLLBACK TO postings")?;
-        }
-        db.batch("RELEASE postings")
-    })?;
-    Ok(fits)
 }
 
 /// Unpublishes the text indexes over relations whose rows changed without

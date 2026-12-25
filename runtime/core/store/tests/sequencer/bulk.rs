@@ -360,66 +360,13 @@ fn check_rollback(with_hook: bool) {
     assert_eq!(record(&store, 0, 1).events[1].outcome, refusal);
 }
 
-/// The definition of the index, which names the lineage and an executable.
-fn definition() -> Vec<u8> {
-    [&LINEAGE.0[..], &[7; 32], &[0; 4]].concat()
-}
-
-fn publish(store: &mut Store, rows: &[Row]) {
-    let site = definition();
-    store.write(|w| w.prepare_text_site(TEXT, &site)).unwrap();
-    for row in rows {
-        let Value::Text(text) = &row.fields[&4] else {
-            unreachable!()
-        };
-        let key = search::RowKey {
-            relation: RELATION.relation.0,
-            id: row.id.to_vec(),
-        };
-        let document = search::Document {
-            key: &key,
-            position: 1,
-            existence: 2,
-            contribution: 2,
-            equality: &[],
-            fields: &[Text::from_index_key(text).unwrap()],
-            tested: &[],
-        };
-        store
-            .write(|w| w.change_text_index(TEXT, None, Some(&document)))
-            .unwrap();
-    }
-    store.write(|w| w.publish_text_site(TEXT, &site)).unwrap();
-}
-
-/// Commits rows with their postings in one event.
-fn commit(store: &mut Store, ingress: u64, rows: &[Row]) -> BatchReport {
-    let mut postings = Postings::default();
-    let mut overlay = accepted();
-    overlay
-        .upserts
-        .extend(rows.iter().map(|row| (RELATION, row.clone())));
-    Sequencer::open(store, BatchLimits::default())
-        .unwrap()
-        .submit(
-            vec![event(ingress)],
-            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone()),
-            BatchOptions {
-                derive: Some(&mut postings),
-                write_plane: Some(Box::new(|_, _| Ok(()))),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-}
-
 /// STORE-76. The copies hold more bytes than a commit can write.
 #[test]
 fn one_event_copies_stored_texts_of_any_size() {
     const TEXTS: u64 = 100;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("copies");
-    let mut store = installed(&path);
+    let mut store = indexed(&path);
     let mut copies = Vec::new();
     for n in 0..TEXTS {
         let mut original = row(n, 0, n as i64);
@@ -429,9 +376,22 @@ fn one_event_copies_stored_texts_of_any_size() {
         original.id = id(TEXTS + n);
         copies.push(original);
     }
-    publish(&mut store, &[]);
     store.take_work();
-    let report = commit(&mut store, 1, &copies);
+    let mut postings = Postings::default();
+    let mut overlay = accepted();
+    let written = copies.iter().map(|row| (RELATION, row.clone()));
+    overlay.upserts.extend(written);
+    let report = Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(1)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone()),
+            BatchOptions {
+                derive: Some(&mut postings),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert_eq!(report.accepted, 1, "{:?}", report.outcomes);
     let written = store.take_work().bytes_written;
     assert!(written < 4 << 20, "{written}");
@@ -444,41 +404,6 @@ fn one_event_copies_stored_texts_of_any_size() {
     let db = Connection::open(&path).unwrap();
     let twice = "blobs WHERE refs % (1 << 40) = 2";
     assert_eq!(count(&db, twice) as u64, TEXTS);
-}
-
-/// SEARCH-17. The rows fit in the commit, and the postings do not fit beside them.
-#[test]
-fn an_event_commits_without_the_postings_that_do_not_fit() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = installed(&dir.path().join("postings"));
-    publish(&mut store, &[]);
-    let mut seed = 1_u32;
-    let mut written = Vec::new();
-    for n in 0..42 {
-        let mut row = row(n, 0, n as i64);
-        let mut text = String::from("stored");
-        // Each word is new, so that its postings take more room than the word.
-        while n % 10 == 0 && text.len() < 1 << 20 {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            text.push_str(&format!(" {seed:x}"));
-        }
-        row.fields.insert(4, Value::text(&Text::from(&*text)));
-        if n % 10 != 0 {
-            row.fields
-                .insert(2, Value::Bytes(vec![n as u8; (1 << 20) + (1 << 16)]));
-        }
-        written.push(row);
-    }
-    let report = commit(&mut store, 1, &written);
-    assert_eq!(report.accepted, 1, "{:?}", report.outcomes);
-    assert_eq!(rows(&store)[&RELATION].len(), written.len());
-    assert_eq!(store.read(|s| s.text_site(&definition())).unwrap(), None);
-
-    // The next reader or writer builds the index again, a part at a time.
-    assert!(store.read(|s| s.text_site_reset_pending(TEXT.id)).unwrap());
-    store.clear_text_site(TEXT.id).unwrap();
-    publish(&mut store, &written);
-    assert_eq!(found(&store, "stored").len(), written.len());
 }
 
 /// STORE-76. A server that counts from zero can run on the store in between.
