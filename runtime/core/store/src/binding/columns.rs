@@ -4,10 +4,7 @@ use super::{Database, Error, Result, Row, Snapshot, from_bytes, rows, to_bytes};
 use crate::schema::{
     Column, Field, Index, RelationKey, Schema, Value, index_id, index_name, table,
 };
-use commonfabric_core_ir::plan::{
-    Constant, ExecutablePlan, FieldId, FieldUse, Literal, RelationDef, RelationId, RelationSource,
-    RowKind, StorageClass,
-};
+use commonfabric_core_ir::plan::{ExecutablePlan, RelationId};
 use rusqlite::params;
 use std::collections::BTreeMap;
 
@@ -15,10 +12,18 @@ use std::collections::BTreeMap;
 // leaves old rows in place and supplies that value on every read until a
 // write replaces it. The declaration survives later plan default changes.
 fn additive(previous: &Schema, schema: &Schema) -> bool {
-    previous.fields.iter().all(|(field, def)| {
-        let next = schema.fields.get(field);
-        next.is_some_and(|next| next.keeps_column(def))
-    }) && previous.indexes == schema.indexes
+    let retained = |(id, field): (&u32, &Field)| {
+        // A field that becomes optional keeps its column.
+        let next = schema.fields.get(id);
+        next.is_some_and(|next| {
+            next.keeps_values(field)
+                && (next.kind, next.column, next.reference)
+                    == (field.kind, field.column, field.reference)
+                && next.path == field.path
+        })
+    };
+    previous.fields.iter().all(retained)
+        && previous.indexes == schema.indexes
         && schema
             .fields
             .iter()
@@ -28,63 +33,57 @@ fn additive(previous: &Schema, schema: &Schema) -> bool {
 // LIFE-6. A public literal needs an explicit public class so it cannot
 // inherit writer evidence from the old row. Other labels, packed values
 // and external blob references require a migration.
-fn column_default(
-    def: &RelationDef,
-    plan: &ExecutablePlan,
-    id: u32,
-    field: &Field,
-) -> Option<Value> {
-    let slot = def.fields.get(&FieldId(id))?;
-    if def.source != RelationSource::Stored
-        || def.kind != RowKind::Record
-        || def.policies.declared_floor.is_some()
-        || slot.storage != StorageClass::Column
-        || slot.floor.is_some()
-        || slot.write_requirement(&def.policies).is_some()
-    {
-        return None;
-    }
-    let Constant::Value { ty, value } = plan.constants.get(slot.default?.0 as usize)? else {
-        return None;
-    };
-    if *ty != slot.ty.ty {
-        return None;
-    }
-    let value = match value {
-        Literal::String { value } => Value::text(value),
-        Literal::Bool { value } => Value::Bool(*value),
-        Literal::Number { value } => Value::Number(value.bits()),
-        Literal::Int { value } => Value::Int(*value),
-        Literal::Enum { tag } => Value::Enum(*tag),
-        _ => return None,
-    };
-    let large = || {
-        field.kind.external_column()
-            && (field.kind.store(&value)).map_or(true, |v| v.len() > rows::BLOB_THRESHOLD)
-    };
-    (field.accepts(&value) && !large()).then_some(value)
-}
-
-/// Finds the first value of each added field, or an added field without one.
 fn column_defaults(
     plan: &ExecutablePlan,
     relation: RelationId,
     previous: &Schema,
     schema: &Schema,
-) -> std::result::Result<BTreeMap<u32, Value>, u32> {
+) -> Option<BTreeMap<u32, Value>> {
+    use commonfabric_core_ir::plan::{
+        Constant, FieldId, Literal, RelationSource, RowKind, StorageClass,
+    };
+
+    let def = plan.relations.get(&relation)?;
     let mut defaults = BTreeMap::new();
     for (&id, field) in &schema.fields {
         if !field.requires_top_level_value() || previous.fields.contains_key(&id) {
             continue;
         }
-        let def = plan.relations.get(&relation).ok_or(id)?;
-        let value = column_default(def, plan, id, field).ok_or(id)?;
+        let slot = def.fields.get(&FieldId(id))?;
+        if def.source != RelationSource::Stored
+            || def.kind != RowKind::Record
+            || def.policies.declared_floor.is_some()
+            || slot.storage != StorageClass::Column
+            || slot.floor.is_some()
+            || slot.write_requirement(&def.policies).is_some()
+        {
+            return None;
+        }
+        let Constant::Value { ty, value } = plan.constants.get(slot.default?.0 as usize)? else {
+            return None;
+        };
+        if *ty != slot.ty.ty {
+            return None;
+        }
+        let value = match value {
+            Literal::String { value } => Value::text(value),
+            Literal::Bool { value } => Value::Bool(*value),
+            Literal::Number { value } => Value::Number(value.bits()),
+            Literal::Int { value } => Value::Int(*value),
+            Literal::Enum { tag } => Value::Enum(*tag),
+            _ => return None,
+        };
+        if !field.accepts(&value) {
+            return None;
+        }
+        if field.kind.external_column()
+            && field.kind.store(&value).ok()?.len() > rows::BLOB_THRESHOLD
+        {
+            return None;
+        }
         defaults.insert(id, value);
     }
-    match defaults.first_key_value() {
-        Some((&id, _)) if !additive(previous, schema) => Err(id),
-        _ => Ok(defaults),
-    }
+    (defaults.is_empty() || additive(previous, schema)).then_some(defaults)
 }
 
 /// Reports whether `add` completes the change without copying the rows.
@@ -94,7 +93,7 @@ pub(super) fn adds_in_place(
     previous: &Schema,
     schema: &Schema,
 ) -> bool {
-    additive(previous, schema) && column_defaults(plan, relation, previous, schema).is_ok()
+    additive(previous, schema) && column_defaults(plan, relation, previous, schema).is_some()
 }
 
 /// Reports whether populated rows lack a value that the schema requires.
@@ -104,35 +103,26 @@ pub(super) fn lacks_default(
     previous: &Schema,
     schema: &Schema,
 ) -> bool {
-    column_defaults(plan, relation, previous, schema).is_err()
+    column_defaults(plan, relation, previous, schema).is_none()
 }
 
 impl Snapshot<'_> {
-    /// Finds a field that keeps a source installation from accepting this plan,
-    /// by the same tests as the installing transaction. An empty table needs no
-    /// values for added fields.
-    pub fn needs_column_migration(&self, plan: &ExecutablePlan) -> Result<Option<FieldUse>> {
+    /// Tests the same required additions as the installing transaction.
+    /// An empty table needs no values for earlier rows.
+    pub fn needs_column_migration(&self, plan: &ExecutablePlan) -> Result<bool> {
         for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
             let key = RelationKey {
                 lineage: plan.header.lineage,
                 relation,
             };
-            let Some(previous) = self.catalog.schemas.get(&key) else {
-                continue;
-            };
-            let field = if let Some((id, _)) = super::unmapped_field(previous, &schema, true) {
-                id
-            } else if let Err(id) = column_defaults(plan, relation, previous, &schema)
+            if let Some(previous) = self.catalog.schemas.get(&key)
+                && column_defaults(plan, relation, previous, &schema).is_none()
                 && !self.relation_is_empty(key)?
             {
-                id
-            } else {
-                continue;
-            };
-            let field = FieldId(field);
-            return Ok(Some(FieldUse { relation, field }));
+                return Ok(true);
+            }
         }
-        Ok(None)
+        Ok(false)
     }
 }
 
@@ -145,21 +135,25 @@ pub(super) fn add(
 ) -> Result<bool> {
     let table = &schema.table(key);
     let defaults = match column_defaults(plan, key.relation, previous, schema) {
-        Ok(defaults) => defaults,
-        Err(_)
-            if db
-                .query(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |_| Ok(()))?
-                .is_empty() =>
+        Some(defaults) => defaults,
+        None if db
+            .query(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |_| Ok(()))?
+            .is_empty() =>
         {
             BTreeMap::new()
         }
-        Err(_) => {
+        None => {
             return Err(Error::Format(
                 "Adding a required field to a populated relation requires a lifecycle migration",
             ));
         }
     };
     if additive(previous, schema) {
+        if schema.fields.keys().eq(previous.fields.keys()) {
+            // Readers load the catalog again when SQLite's schema version has
+            // changed. A field that becomes optional changes no table.
+            db.batch("CREATE TABLE catalog_change (id); DROP TABLE catalog_change")?;
+        }
         let mut charge = 0;
         for (&field, def) in &schema.fields {
             if previous.fields.contains_key(&field) {
@@ -245,6 +239,7 @@ impl Snapshot<'_> {
             if through >= batch
                 && let Some(field) = schema.fields.get(&id)
             {
+                // A later save can have made the field optional.
                 if !field.accepts(&value) || field.path.is_some() {
                     return Err(Error::Format("Invalid column introduction"));
                 }

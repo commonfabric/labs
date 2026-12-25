@@ -59,8 +59,8 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    CodecError, ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
-    decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
+    CodecError, ExecutablePlan, FieldId, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef,
+    RelationId, decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -2672,9 +2672,7 @@ fn migrate(
 ) -> Result<()> {
     let previous = catalog.schema(key)?;
     let table = &schema.table(key);
-    if let Some((_, reason)) = unmapped_field(previous, schema, retirement) {
-        return Err(Error::Format(reason));
-    }
+    check_retained_fields(previous, schema, retirement)?;
     if columns::add(db, key, plan, previous, schema)? {
         return Ok(());
     }
@@ -2707,28 +2705,61 @@ fn migrate(
     crate::labels::retire_bindings(db, key, previous, schema)
 }
 
-/// Finds a stored field that a migration function has to map, because it has
-/// another type or path. A required field can become optional without one.
-fn unmapped_field(
-    previous: &Schema,
-    schema: &Schema,
-    retirement: bool,
-) -> Option<(u32, &'static str)> {
-    let next = |id: &u32| schema.fields.get(id);
-    let changed = |(id, field): &(&u32, &crate::schema::Field)| {
-        next(id).map_or(!retirement, |next| !next.retains(field))
-    };
-    let moved = |(id, field): &(&u32, &crate::schema::Field)| {
-        next(id).is_some_and(|next| next.path != field.path)
-    };
-    if let Some((&id, _)) = previous.fields.iter().find(changed) {
-        let reason =
-            "Removing fields or changing their semantic type requires a lifecycle migration";
-        return Some((id, reason));
+/// A stored field keeps its type and path until a migration function maps it. It
+/// can become optional without one.
+fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
+    if previous.fields.iter().any(|(id, field)| {
+        schema
+            .fields
+            .get(id)
+            .map_or(!retirement, |next| !next.keeps_values(field))
+    }) {
+        return Err(Error::Format(
+            "Removing fields or changing their semantic type requires a lifecycle migration",
+        ));
     }
-    let (&id, _) = previous.fields.iter().find(moved)?;
-    let reason = "Changing an existing field path requires a lifecycle migration";
-    Some((id, reason))
+    if changed_field(previous, schema).is_some() {
+        return Err(Error::Format(
+            "Changing an existing field path requires a lifecycle migration",
+        ));
+    }
+    Ok(())
+}
+
+/// The first field of both layouts whose stored values the next one cannot hold.
+fn changed_field(previous: &Schema, schema: &Schema) -> Option<FieldId> {
+    let mut fields = previous.fields.iter();
+    fields
+        .find(|(id, field)| {
+            let next = schema.fields.get(id);
+            next.is_some_and(|next| !next.keeps_values(field) || next.path != field.path)
+        })
+        .map(|(&id, _)| FieldId(id))
+}
+
+/// Finds a field whose stored values `plan` cannot hold without a migration.
+/// `prior` is the plan of a branch. Without it, the tables of the space count.
+pub fn changed_type(
+    snapshot: &Snapshot<'_>,
+    prior: Option<&ExecutablePlan>,
+    plan: &ExecutablePlan,
+) -> Result<Option<(RelationId, FieldId)>> {
+    let prior = prior.map(Schema::derive).transpose();
+    let prior = prior.map_err(Error::Format)?;
+    for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
+        let previous = match &prior {
+            Some(prior) => prior.get(&relation),
+            None => snapshot.catalog.schemas.get(&RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            }),
+        };
+        let field = previous.and_then(|previous| changed_field(previous, &schema));
+        if let Some(field) = field {
+            return Ok(Some((relation, field)));
+        }
+    }
+    Ok(None)
 }
 
 /// Fits a stored row to the next layout. Each value keeps its label, and only

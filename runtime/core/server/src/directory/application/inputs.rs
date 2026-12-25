@@ -2,7 +2,12 @@
 //! its compiler lock. Collection occurrences are minted inside the writer turn.
 
 use super::*;
-use crate::{exec_core, plans::verified::Declared, protocol::ReasonClass, resolve::Passed};
+use crate::{
+    exec_core::{self, columns},
+    plans::verified::Declared,
+    protocol::ReasonClass,
+    resolve::Passed,
+};
 use commonfabric_core_exec::space_instance::{
     AdminError, InitialState, PrincipalId, initial_occurrence, stored_value,
 };
@@ -896,8 +901,6 @@ pub(crate) fn reference(
     {
         return Ok(None);
     }
-    // Each person or session has its own value of such a field, and a link has
-    // one value for every reader.
     let column = FieldUse {
         relation: key.relation,
         field: FieldId(edge.field),
@@ -905,9 +908,6 @@ pub(crate) fn reference(
     let Some(plan) = plan(src.plan)? else {
         return Ok(None);
     };
-    if plan.interface.field_scopes.contains_key(&column) {
-        return Ok(None);
-    }
     let Some(rules) = reader_rules(&plan, &column) else {
         return Ok(None);
     };
@@ -919,19 +919,33 @@ pub(crate) fn reference(
     };
     let instance = snapshot.instance_label(source)?.unwrap_or(0);
     Ok((|| {
-        let value = stored.fields.get(&edge.field)?;
-        if has_reference(value) {
+        let mut label = labels.label(edge.label)?.clone();
+        label = labels.join(&label, &labels.label(instance)?.clone()).ok()?;
+        let mut integrity = vec![];
+        let value = if plan.interface.field_scopes.contains_key(&column) {
+            // Each person or session has its own value of such a field, and a
+            // link has one value for every reader. That is the default, whatever
+            // the row holds.
+            let field = plan
+                .relations
+                .get(&column.relation)?
+                .fields
+                .get(&column.field)?;
+            columns::default(&plan, field).ok()?
+        } else {
+            let field = if stored.field_labels.contains_key(&edge.field) {
+                LabelPosition::Field(edge.field)
+            } else {
+                LabelPosition::RowDerived
+            };
+            let own = labels.row_label(snapshot, key, &stored, field).ok()?;
+            integrity = labels.dictionary().resolve(&own).ok()?.integrity().to_vec();
+            label = labels.join(&label, &own).ok()?;
+            stored.fields.get(&edge.field)?.clone()
+        };
+        if value == columns::ABSENT || has_reference(&value) {
             return None;
         }
-        let link = labels.label(edge.label)?.clone();
-        let mut label = labels.join(&link, &labels.label(instance)?.clone()).ok()?;
-        let field = if stored.field_labels.contains_key(&edge.field) {
-            LabelPosition::Field(edge.field)
-        } else {
-            LabelPosition::RowDerived
-        };
-        let own = labels.row_label(snapshot, key, &stored, field).ok()?;
-        label = labels.join(&label, &own).ok()?;
         for position in [
             LabelPosition::RowDeclared,
             LabelPosition::RowExistence,
@@ -942,7 +956,7 @@ pub(crate) fn reference(
         }
         let evidence = Label {
             confidentiality: vec![],
-            integrity: labels.dictionary().resolve(&own).ok()?.integrity().to_vec(),
+            integrity,
         };
         let label = labels.dictionary().resolve(&label).ok()?.clone();
         if !label.exchange_units().is_empty() {
@@ -956,7 +970,7 @@ pub(crate) fn reference(
             None => None,
         };
         Some(Reference {
-            value: value.clone(),
+            value,
             stored: label,
             roles: resolve_roles(
                 policy_parameters(rules.iter()),

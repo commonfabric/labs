@@ -11,9 +11,9 @@ use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
     identity::Id,
     plan::{
-        ExecutablePlan, FieldId, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash,
-        RefKind, RelationId, SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource,
-        decode_executable, encode_executable, executable_hash,
+        ExecutablePlan, InputDef, InputId, InputKind, InterfaceId, LineageId, PlanHash, RefKind,
+        SiteId, SubPlanTarget, TypeDef, TypeId, VectorSource, decode_executable, encode_executable,
+        executable_hash,
     },
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary, trusted::SessionCrypto};
@@ -141,9 +141,7 @@ pub enum SaveRefusal {
         present_revision: Option<u64>,
     },
     Upgrade(UpgradeRejection),
-    /// The stored rows need a migration, with the field that needs it if the
-    /// store found it.
-    MigrationRequired(Option<(RelationId, FieldId)>),
+    MigrationRequired,
     /// The installation did not fit in one commit (STORE-83).
     TooLarge,
 }
@@ -1618,16 +1616,24 @@ impl SpaceInstance {
         if changes
             .iter()
             .any(|c| c.row_work() != RowWork::NoRowRewrite)
+            || (refusal.is_none()
+                && branch.is_none()
+                && changes
+                    .iter()
+                    .any(|c| matches!(c.change, SchemaEdit::AddedField { .. }))
+                && self.store.read(|s| s.needs_column_migration(root.plan))?)
         {
-            refusal = Some(SaveRefusal::MigrationRequired(None));
-        } else if refusal.is_none()
-            && branch.is_none()
-            && let Some(field) = self.store.read(|s| s.needs_column_migration(root.plan))?
-        {
-            refusal = Some(SaveRefusal::MigrationRequired(Some((
-                field.relation,
-                field.field,
-            ))));
+            refusal = Some(SaveRefusal::MigrationRequired);
+        }
+        // The comparison of the plans can accept what the tables cannot hold.
+        if refusal.is_none() && previous.is_some() {
+            use commonfabric_core_verify::upgrade::Target;
+            let earlier = branch.is_some().then(|| verified.executable());
+            let field = (self.store).read(|s| binding::changed_type(s, earlier, root.plan))?;
+            refusal = field.map(|(relation, field)| {
+                let target = Target::Field(relation, field);
+                SaveRefusal::Upgrade(UpgradeRejection::IncompatibleTypeWithoutMigration(target))
+            });
         }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {

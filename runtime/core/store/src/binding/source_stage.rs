@@ -84,7 +84,7 @@ impl Store {
             schema.generation = previous.generation;
             schema.layout = previous.layout;
             if self.catalog.aggregates.contains_key(&key)
-                || unmapped_field(previous, &schema, true).is_some()
+                || check_retained_fields(previous, &schema, true).is_err()
                 || columns::lacks_default(plan, relation, previous, &schema)
                 || columns::adds_in_place(plan, relation, previous, &schema) && *previous != schema
                 || *previous == schema
