@@ -29,8 +29,8 @@ use commonfabric_core_server::{
     http::serve_directory,
     lifecycle::{Features, Sessions},
     protocol::{
-        ClientMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage,
-        ViewWindow, WindowMessage,
+        ClientMessage, FirstMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage,
+        UnsubscribeMessage, ViewWindow, WindowMessage,
     },
     resolve::{Resolver, SessionIds, space_instance},
 };
@@ -493,6 +493,24 @@ async fn opening_an_engine_mounts_the_authorized_ui_in_session_order() {
     };
     assert_eq!((first.seq, first.request_id, first.sub_id), (3, 3, 65536));
     assert_ne!(first.dictionaries.plans, [0; 4]);
+    // The page can draw the screen before its core has started (CLIENT-59).
+    // The core renders the same screen, so its first changes are empty.
+    let drawn = first.changes.clone().expect("changes of the first screen");
+    // The host numbers the deliveries of a core from 1.
+    let accepts = |changes| {
+        let message = ServerMessage::First(FirstMessage {
+            seq: 1,
+            changes,
+            ..first.clone()
+        });
+        let reply = Core::default().deliver(&message.encode().unwrap());
+        reply.starts_with(b"CRAB\x01\x00")
+    };
+    assert!(accepts(Some(drawn.clone())));
+    assert!(accepts(None));
+    let mut other = drawn;
+    *other.last_mut().unwrap() ^= 1;
+    assert!(!accepts(Some(other)));
     let next = Described::decode(&exchange(&mut browser, server.describe()).await).unwrap();
     assert_eq!((next.seq, next.request_id), (4, 11));
     server.stop().await;
