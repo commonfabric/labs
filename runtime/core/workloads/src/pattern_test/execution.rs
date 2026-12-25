@@ -2058,7 +2058,8 @@ impl Runner<'_> {
                 let prior = prior.remove(&key);
                 let keeps = |field: FieldId| {
                     prior.as_ref().filter(|stored: &&binding::Row| {
-                        !written.contains(&(&key, field)) && stored.has_stored(field.0)
+                        !written.contains(&(&key, field))
+                            && stored.has_stored(field.0, def.fields[&field].ty.optional)
                     })
                 };
                 let mut fields = Map::new();

@@ -192,6 +192,9 @@ pub struct Delivery {
     pub submission: Submission,
     pub outcome: Option<Outcome>,
     pub broadcasts: usize,
+    /// What the server sent to the actor's page with the outcome.
+    #[allow(dead_code)]
+    pub answer: Option<FrameMessage>,
 }
 
 struct Renderer(Child);
@@ -811,6 +814,7 @@ impl Harness {
     pub async fn settle(&mut self, submission: Submission) -> Delivery {
         let mut broadcasts = 0;
         let mut outcome = None;
+        let mut answer = None;
         if let Some(event) = &submission.event {
             let viewer = &mut self.viewers[submission.actor];
             viewer.send(ClientMessage::Event(event.clone())).await;
@@ -820,6 +824,7 @@ impl Harness {
             };
             assert_eq!(receipt.client_event_id, event.client_event_id);
             outcome = Some(receipt.kind.clone());
+            answer = Some(frame);
             for (index, peer) in self.viewers.iter_mut().enumerate() {
                 if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
@@ -830,6 +835,7 @@ impl Harness {
             submission,
             outcome,
             broadcasts,
+            answer,
         }
     }
 
@@ -919,6 +925,16 @@ impl Harness {
     #[allow(dead_code)]
     pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> ServerMessage {
         let values = self.resumed_values(index);
+        self.reconnect_with(index, plans, values).await
+    }
+
+    /// Reconnects a page that brings these values of its tab.
+    pub async fn reconnect_with(
+        &mut self,
+        index: usize,
+        plans: Vec<[u8; 32]>,
+        values: Option<Vec<u8>>,
+    ) -> ServerMessage {
         if self.viewers[index].connected {
             self.disconnect(index).await;
         }

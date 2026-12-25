@@ -221,7 +221,9 @@ fn an_author_keeps_their_list_after_they_removed_their_own_row() {
     );
 }
 
-/// Others see the link and nothing of the row, also not that it is removed.
+/// Others see the link and nothing of the row, also not that it is removed. The
+/// optional field is not absent for the author either, because others can read
+/// the reference (DATA-15).
 #[test]
 fn a_shared_link_to_a_private_row_shows_others_nothing_of_the_row() {
     let shared = OWN
@@ -235,7 +237,7 @@ fn a_shared_link_to_a_private_row_shows_others_nothing_of_the_row() {
   ada.sees(control("note", "Link").all.textContent, ["A:AUnlink"]),
   lin.sees(control("note", "Link").all.textContent, ["gone:Unlink"]),
   ada.presses(button("Remove A", page)),
-  ada.sees(control("note", "Link").all.textContent, ["gone:noneUnlink"]),
+  ada.sees(control("note", "Link").all.textContent, ["gone:Unlink"]),
   lin.sees(control("note", "Link").all.textContent, ["gone:Unlink"]),"#,
     );
 }

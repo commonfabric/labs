@@ -460,9 +460,7 @@ impl Schema {
     }
 
     /// Validates the logical values and moves named paths into their own slots.
-    /// A field with a label and no value is stored as absent. The shared row of a
-    /// scoped field without a default has no value to give (DATA-23), whether or
-    /// not the field requires one.
+    /// `labels` are the row's field labels.
     pub(crate) fn normalize_values(
         &self,
         fields: &mut std::borrow::Cow<'_, BTreeMap<u32, Value>>,
@@ -512,7 +510,10 @@ impl Schema {
             .map_or(Ok(()), |(_, reason)| Err(reason))
     }
 
-    /// The first field whose value the table refuses.
+    /// The first field whose value the table refuses. A required field can have
+    /// a label without a value. Its value then comes from somewhere else, as
+    /// from a wish or from a field of another instance, or it is the value of
+    /// one person or session (DATA-23).
     fn invalid_value(
         &self,
         fields: &BTreeMap<u32, Value>,
@@ -526,8 +527,7 @@ impl Schema {
             if value.is_some_and(|value| !field.accepts(value)) {
                 return Some((id, "Row value differs from its stored semantic type"));
             }
-            let absent = value.is_none() && !labels.contains_key(&id);
-            (absent && field.requires_top_level_value())
+            (value.is_none() && field.requires_top_level_value() && !labels.contains_key(&id))
                 .then_some((id, "Row is missing a required top-level field"))
         })
     }
@@ -535,8 +535,8 @@ impl Schema {
     /// The field that keeps the table from holding the row, for a log line.
     pub(crate) fn unfit_field(&self, row: &crate::binding::Row) -> Option<u32> {
         self.foreign_field(row).or_else(|| {
-            self.invalid_value(&row.fields, &row.field_labels)
-                .map(|(id, _)| id)
+            let invalid = self.invalid_value(&row.fields, &row.field_labels);
+            invalid.map(|(id, _)| id)
         })
     }
 

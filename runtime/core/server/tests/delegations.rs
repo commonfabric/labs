@@ -526,8 +526,16 @@ fn t_ident_7_and_8_profile_isolation_and_stated_scope() {
         ..Scope::ALL
     };
     let person = verify_open(&key(99), &open(1, &[], Some(scope), b"c"), b"c", None, 1).unwrap();
-    assert!(visible(&person, 1));
+    // The home's only reader is its owner, which this bound does not name.
+    assert!(!visible(&person, 1));
     assert!(!visible(&person, 3));
+    let own = Scope {
+        role: Ceiling::Reader,
+        reads: Some(vec![did(1)]),
+        ..Scope::ALL
+    };
+    let own = verify_open(&key(99), &open(1, &[], Some(own), b"c"), b"c", None, 1).unwrap();
+    assert!(visible(&own, 1));
     let home = home(id(1));
     let secret = Label {
         confidentiality: vec![vec![Atom::User(did(1).to_string())]],
