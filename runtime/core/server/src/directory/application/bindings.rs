@@ -1422,7 +1422,7 @@ impl Subscription {
                     }
                 })
                 .ok()?;
-            windows.origins = projection.origins;
+            windows.add_origins(policy.instance, projection.origins);
             windows.position = positions.space;
             if browser && project {
                 // All mounted readers share one snapshot for this delivery. Only
