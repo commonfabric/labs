@@ -1864,8 +1864,10 @@ impl<'a> Lower<'a, '_> {
                     left
                 };
                 let place = expression.left.span();
-                if completes_left {
-                    self.complete(&mut keep, value, Some(&expression.left), ty, &mut vec![])
+                if completes_left || completes_right {
+                    // Without the expression, no field is added to the value.
+                    let from = completes_left.then_some(&expression.left);
+                    self.complete(&mut keep, value, from, ty, &mut vec![])
                         .map_err(|error| self.locate(&f.file, place, error))?
                 } else {
                     self.cast_value(&mut keep, value, ty, place)?

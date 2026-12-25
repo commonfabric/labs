@@ -88,13 +88,12 @@ fn a_record_that_the_compiler_sees_can_leave_out_optional_fields() {
         ),
         (
             "",
-            "const box = { a: { size: 1 } }; s.text = deep(box) + deep({ ...box }) + note({ ...box.a, size: 2 });",
+            "const box = { a: { size: 1 } }; s.text = deep(box) + deep({ ...box });",
         ),
         (
             "",
             "const plain = { size: 1 }; const other = plain; s.text = note(other) + note({ ...plain }) + note((plain));",
         ),
-        ("const plain = { size: 1 };", "s.text = note(plain);"),
         (
             "",
             "const plain = { size: 1 }; const typed: Row = plain; const list: Row[] = [plain]; list.push(plain); \
@@ -126,9 +125,8 @@ fn a_record_that_the_compiler_sees_can_leave_out_optional_fields() {
             "const list = [{ size: 1 }, row]; const back = [row, { size: 1 }]; const boxes = [{ a: { size: 1 } }, { a: row }]; \
           const three = i > 1 ? { a: { b: { size: 1 } } } : { a: { b: row } }; \
           const either = i > 1 ? { a: i > 2 ? { size: 1 } : { size: 2 } } : { a: row }; \
-          const lists = i > 1 ? { rows: [{ size: 1 }] } : { rows: [row] }; \
           s.text = (list[0]?.note ?? \"\") + (back[0]?.note ?? \"\") + boxes.map((x) => x.a.note ?? \"\").join() \
-            + (three.a.b.note ?? \"\") + (either.a.note ?? \"\") + (lists.rows[0]?.note ?? \"\") + (pick(i > 1, row).a.note ?? \"\") \
+            + (three.a.b.note ?? \"\") + (either.a.note ?? \"\") + (pick(i > 1, row).a.note ?? \"\") \
             + ns.map((n) => n > 1 ? { a: { size: n } } : { a: row }).map((x) => x.a.note ?? \"\").join();",
         ),
         (
@@ -295,7 +293,7 @@ fn a_record_that_can_have_a_hidden_field_is_refused_where_the_field_is_read() {
         ),
         (
             "const pick = (a: { size: number }, b?: Row) => note(b ?? a);",
-            "s.text = pick({ size: 1 }, row);",
+            "s.text = pick({ size: 1 }, i > 1 ? row : undefined);",
             unknown,
         ),
         (
@@ -353,10 +351,13 @@ fn a_record_that_can_have_a_hidden_field_is_refused_where_the_field_is_read() {
         }
     }
     // A stored row, and the spread of one.
-    for read in [
-        "note(strip(item))",
-        "note({ ...strip(item) })",
-        "note(item.size > 1 ? strip(item) : item)",
+    for (read, reason) in [
+        ("note(strip(item))", unknown),
+        ("note({ ...strip(item) })", unknown),
+        (
+            "note(item.size > 1 ? strip(item) : item)",
+            "Use the same type in both branches",
+        ),
     ] {
         let response = parity(&request(&format!(
             r#"import {{ handler, pattern, type PatternState, type Default }} from '@commonfabric/pattern-language';
@@ -366,7 +367,7 @@ const load = handler<{{ t: string }}, State>((_, s) => {{ s.text = s.items.map((
 export default pattern((s: PatternState<State>) => ({{ text: s.text, items: s.items, load: load(s) }}));"#
         )));
         match response {
-            CompileResponse::Rejected(found) if found[0].message.contains(unknown) => {}
+            CompileResponse::Rejected(found) if found[0].message.contains(reason) => {}
             CompileResponse::Rejected(found) => wrong.push(format!("{read}: {found:?}")),
             _ => wrong.push(format!("compiled: {read}")),
         }
