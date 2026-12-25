@@ -25,6 +25,9 @@ export interface Confirmed {
 
   /** For each disclosed value, the nodes that show it. */
   readonly values: readonly (readonly Node[])[];
+
+  /** The text of each disclosed value. */
+  readonly texts: readonly string[];
 }
 
 /** The part of a color that must reach the person for a text to be legible. */
@@ -761,15 +764,27 @@ function drawElement(at: Element): Drawn {
   return { at, plane, boxes: [boxOf(at, plane)], text: false };
 }
 
-/** Whether a shape, or one in a group, paints something in the drawing. */
-function isPainted(shape: SVGElement, drawing: SVGSVGElement): boolean {
+/**
+ * Whether a shape, or one in a group, shows a value in the drawing. The value 0
+ * can leave a shape without a size, as a bar of length 0.
+ */
+function isPainted(
+  shape: SVGElement,
+  drawing: SVGSVGElement,
+  value: string,
+): boolean {
   if (!(shape instanceof SVGGeometryElement)) {
     return [...shape.children].some((child) =>
-      child instanceof SVGElement && isPainted(child, drawing)
+      child instanceof SVGElement && isPainted(child, drawing, value)
     );
   }
   const style = getComputedStyle(shape);
-  if (style.visibility !== "visible") return false;
+  if (
+    style.visibility !== "visible" ||
+    [shape, ...drawnAncestors(shape)].some((at) =>
+      getComputedStyle(at).display === "none"
+    )
+  ) return false;
   const inside = shape.getBoundingClientRect();
   const outside = drawing.getBoundingClientRect();
   if (
@@ -777,7 +792,8 @@ function isPainted(shape: SVGElement, drawing: SVGSVGElement): boolean {
     inside.bottom < outside.top || inside.top > outside.bottom
   ) return false;
   const { width, height } = shape.getBBox();
-  const isFlat = width === 0 || height === 0;
+  const isZero = Number(value) === 0;
+  const isFlat = !isZero && (width === 0 || height === 0);
   // A line and a path can be flat. No other flat shape is painted.
   const isLine = shape instanceof SVGLineElement ||
     shape instanceof SVGPathElement || shape instanceof SVGPolylineElement ||
@@ -792,12 +808,12 @@ function isPainted(shape: SVGElement, drawing: SVGSVGElement): boolean {
       isSolid(style.stroke, style.strokeOpacity);
 }
 
-function drawValue(node: Node): Drawn | undefined {
+function drawValue(node: Node, value: string): Drawn | undefined {
   if (node instanceof SVGElement && node.ownerSVGElement) {
     // A shape does not fill its box, so the whole drawing has to show.
     let drawing = node.ownerSVGElement;
     while (drawing.ownerSVGElement) drawing = drawing.ownerSVGElement;
-    return isPainted(node, drawing) ? drawElement(drawing) : undefined;
+    return isPainted(node, drawing, value) ? drawElement(drawing) : undefined;
   }
   if (!(node instanceof Text)) {
     return node instanceof Element ? drawElement(node) : undefined;
@@ -941,7 +957,7 @@ export function unseen(confirmed: Confirmed): Unseen | undefined {
   for (const [value, nodes] of confirmed.values.entries()) {
     if (nodes.some(isBlank)) continue;
     const places = nodes.flatMap((node) => {
-      const part = drawValue(node);
+      const part = drawValue(node, confirmed.texts[value]);
       if (!part || !isLegible(part)) return [];
       return [
         holds(confirmed.control, node) ? findInView(part) : findAnywhere(part),

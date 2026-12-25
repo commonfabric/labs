@@ -331,15 +331,31 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
       "fill:none;stroke:#000;stroke-width:0",
       "r:0;stroke:#000",
       "transform:translate(200px,200px)",
+      "cx:10000px",
     ];
     for (const style of unpainted) {
       await press.style("circle", style);
       await pay.press("Enter");
       await press.expect(covered);
     }
-    await press.style("circle", "fill:none;stroke:#000");
+    // The second circle lies partly outside of the drawing.
+    for (const style of ["fill:none;stroke:#000", "cx:0px"]) {
+      await press.style("circle", style);
+      await pay.press("Enter");
+      await press.expect({ pressed: ["20"] });
+    }
+
+    // A shape has no size for the value 0, and that is what it shows.
+    await press.apply([setHole(9, 0, "0")]);
+    await press.style("circle", "");
+    await press.wait(SETTLED);
     await pay.press("Enter");
-    await press.expect({ pressed: ["20"] });
+    await press.expect({ pressed: ["0"] });
+    for (const style of ["display:none", "fill:none", "cx:10000px"]) {
+      await press.style("circle", style);
+      await pay.press("Enter");
+      await press.expect(covered);
+    }
   },
 
   async "a wrapper without a box, whose style has no effect"(press, page) {

@@ -378,6 +378,7 @@ export class ReviewPresses {
       control: control.element,
       pressed: this.#target(control, event),
       values: nodes,
+      texts,
     });
     if (!hidden) return;
     const { reason, value } = hidden;
