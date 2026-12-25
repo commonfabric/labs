@@ -1,0 +1,52 @@
+# Counts the work of pages for #11112 and #11166. This file is on a branch of its own and is not for main.
+name: Work of pages
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/page-counts.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  count:
+    name: count ${{ matrix.version.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - { name: main, ref: 7592a929f40b9b933f8cce636368ce49d929c2ce }
+          - { name: "11112", ref: f5dc1dda7d7533d248cdcc027bb0e1a66234fe63 }
+          - { name: "11166", ref: 49c3d6363d30a4c4dd9a06e78edc49458f2ed96e }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.version.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/deno-setup
+      - uses: ./.github/actions/deno-install
+      - working-directory: runtime/core
+        run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: compiled-row-release
+          cache-bin: "false"
+          save-if: "false"
+      - working-directory: runtime/client
+        run: |
+          deno run -A --frozen playwright-core --version
+          if ! test -x /opt/google/chrome/chrome; then
+            deno run -A --frozen playwright-core install --with-deps chrome
+          fi
+      - name: Count
+        run: deno task bench-pages --iterations 3 --check --output "$RUNNER_TEMP/pages.json"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pages-${{ matrix.version.name }}
+          path: ${{ runner.temp }}/pages.json
