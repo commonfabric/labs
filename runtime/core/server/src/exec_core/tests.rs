@@ -902,8 +902,11 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
     world::promote(dependencies, image, store, &plan, [REL].into())?;
     core.bindings.root = Some(image.sequenced().clone());
 
-    core.bindings.revisions.insert(relation, 1);
+    let mut revision = 0;
     let mut refresh = |worlds: &mut Worlds| -> HostResult<_> {
+        // A page is computed again only for a later revision of what it reads.
+        revision += 1;
+        core.bindings.revisions.insert(relation, revision);
         world::LOADS.set(0);
         store.take_work();
         core.bindings.refresh(
