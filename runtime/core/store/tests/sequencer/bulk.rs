@@ -370,7 +370,7 @@ fn one_event_copies_stored_texts_of_any_size() {
     let mut copies = Vec::new();
     for n in 0..TEXTS {
         let mut original = row(n, 0, n as i64);
-        let text = format!("{:1$}", format!("copied {n}"), 1 << 20);
+        let text = format!("copied {n}{}", " ".repeat(1 << 20));
         original.fields.insert(4, Value::text(&Text::from(&*text)));
         store.write(|w| w.upsert(RELATION, &original)).unwrap();
         original.id = id(TEXTS + n);
@@ -411,7 +411,7 @@ fn one_event_copies_stored_texts_of_any_size() {
 fn an_older_server_keeps_the_values_that_are_in_use() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("older");
-    let [kept, dropped, added] = [b'k', b'd', b'a'].map(|byte| vec![byte; 1 << 13]);
+    let [kept, dropped, added] = b"kda".map(|byte| vec![byte; 1 << 13]);
     let holding = |n, bytes: &Vec<u8>| {
         let mut row = row(n, 0, 1);
         row.fields.insert(2, Value::Bytes(bytes.clone()));
