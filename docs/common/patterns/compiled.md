@@ -364,8 +364,10 @@ If the patterns are in two files, export the `interface` from one and import it
 in the other.
 
 A child can take a single value of an `interface`, as in `item: Item`. If the
-page has a list of that `interface`, pass a row of the list. If it has none, pass
-a record, as in `<Card item={{ text: s.title }} />`.
+page has rows of that `interface`, in a list or as an input of its own, pass one
+of them. If it has none, pass a record, as in
+`<Card item={{ text: s.title }} />`. If nothing in the program gives the child
+this input, the child stores a row of its own there.
 
 A new instance starts with public data only:
 
