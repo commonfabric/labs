@@ -72,19 +72,25 @@ impl<'a> Open<'a> {
         }
     }
 
-    async fn show(&self, person: u8) -> (Socket, FirstMessage) {
-        let socket = socket::authenticate_url(format!("ws://{}/ws", self.server.addr), person);
-        let (space, instance) = (self.app.0.to_vec(), self.app.1.to_vec());
-        socket::subscription(socket.await, space, instance, false, self.view).await
+    /// A session of a browser that shows no page yet.
+    async fn browser(&self, person: u8) -> Socket {
+        socket::authenticate_url(format!("ws://{}/ws", self.server.addr), person).await
     }
 
-    /// The event of typing `text` into the control that `handler` listens to.
-    fn typed(&self, page: &Socket, handler: &str, text: &str, n: u8) -> ClientMessage {
+    async fn show(&self, person: u8) -> (Socket, FirstMessage) {
+        let socket = self.browser(person).await;
+        let (space, instance) = (self.app.0.to_vec(), self.app.1.to_vec());
+        socket::subscription(socket, space, instance, false, self.view).await
+    }
+
+    /// The event of typing `text` into the control that handler `number`
+    /// listens to.
+    fn typed(&self, page: &Socket, number: u32, text: &str, n: u8) -> ClientMessage {
         use commonfabric_core_exec::Value as V;
         let public = commonfabric_core_kernel::LabelDictionary::new().public();
         let mut input = socket::browser_event(page, 10, self.plan, &[n; 32]);
         input.instance = self.app.1.to_vec();
-        input.handler = HandlerId(self.lock.handlers.active[handler]);
+        input.handler = HandlerId(number);
         input.arguments = [(0, Datum::new(V::Text(text.into()), public))].into();
         let bytes = commonfabric_core_abi::Core::encode_event(&input).unwrap();
         let ClientMessage::Event(mut event) = ClientMessage::decode(&bytes).unwrap() else {
@@ -95,25 +101,32 @@ impl<'a> Open<'a> {
     }
 
     async fn send(&self, page: &mut Socket, handler: &str, text: &str, n: u8) {
-        let bytes = self.typed(page, handler, text, n).encode().unwrap();
+        let number = self.lock.handlers.active[handler];
+        let event = self.typed(page, number, text, n);
+        Self::submit(page, event, None).await;
+    }
+
+    async fn submit(page: &mut Socket, event: ClientMessage, branch: Option<u64>) {
+        let bytes = event.encode_scoped(branch).unwrap();
         page.send(Message::Binary(bytes.into())).await.unwrap();
     }
 
-    /// Waits for the outcomes of `count` events.
     async fn committed(page: &mut Socket, count: usize) {
+        for outcome in Self::outcomes(page, count).await {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+    }
+
+    /// Waits for the outcomes of `count` events.
+    async fn outcomes(page: &mut Socket, count: usize) -> Vec<Outcome> {
         let mut outcomes = vec![];
         while outcomes.len() < count {
             // An update of the page can arrive before the answer.
             if let ServerMessage::Frame(frame) = socket::receive(page).await {
-                outcomes.extend(frame.outcomes);
+                outcomes.extend(frame.outcomes.into_iter().map(|outcome| outcome.kind));
             }
         }
-        for outcome in outcomes {
-            assert!(
-                matches!(outcome.kind, Outcome::Committed { .. }),
-                "{outcome:?}"
-            );
-        }
+        outcomes
     }
 
     /// The page shows the address to `person`, and its link opens as `opens` says.
@@ -185,18 +198,52 @@ async fn t_label_42_an_address_typed_on_a_branch_is_stored_and_stays_closed_ther
     };
     let branch = Some(u64::from_le_bytes(branch.as_slice().try_into().unwrap()));
 
+    let mut page = open.browser(1).await;
+    let ClientMessage::Subscribe(shown) =
+        ClientMessage::decode(&subscription(space.0, open.app.1, open.view)).unwrap()
+    else {
+        panic!("Expected a subscription")
+    };
+    Open::submit(&mut page, ClientMessage::Subscribe(shown), branch).await;
+    let first = socket::receive(&mut page).await;
+    assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
     let url = "https://example.org/on-a-branch";
-    let typed = open.typed(&owner, "entry#share", url, 1);
-    let reply = exchange(&mut owner, typed.encode_scoped(branch).unwrap()).await;
-    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
-    assert_eq!(result(&reply), &Value::Unit);
+    let typed = open.typed(&page, open.lock.handlers.active["entry#share"], url, 1);
+    Open::submit(&mut page, typed, branch).await;
+    Open::committed(&mut page, 1).await;
     for (branch, stored) in [(branch, true), (None, false)] {
         let shown = read_bytes(&mut owner, open.app, open.view, vec![], branch).await;
         assert_eq!(contains_value(&shown, Value::text(&url.into())), stored);
         let link = Value::Opaque(url.as_bytes().to_vec());
         assert!(!contains_value(&shown, link));
     }
-    drop(owner);
+    drop((page, owner));
+    server.stop().await;
+}
+
+/// A program can send what a control sends. Without a page it has no control.
+#[tokio::test]
+async fn t_label_42_an_event_of_a_session_without_a_page_has_no_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let created = instantiate_page(&server).await;
+    let open = Open::new(&server, &created, "entry#Page.[UI]").await;
+    let mut session = open.browser(1).await;
+    let url = "https://example.org/sent-without-a-page";
+    let verb = open.lock.exports.active["verb:entry#Page.share"];
+    let event = open.typed(&session, verb, url, 1);
+    Open::submit(&mut session, event, None).await;
+    Open::committed(&mut session, 1).await;
+    open.check(1, url, false).await;
+
+    // Only a control of the page can name the handler of another control.
+    open.send(&mut session, "entry#note", url, 2).await;
+    let outcomes = Open::outcomes(&mut session, 1).await;
+    assert!(
+        !matches!(outcomes[..], [Outcome::Committed { .. }]),
+        "{outcomes:?}"
+    );
+    drop(session);
     server.stop().await;
 }
 
