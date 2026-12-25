@@ -2061,13 +2061,10 @@ confirmed result separate.
 ## Move a row by dragging it
 
 A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
-with `type`. A `cf-drop-zone` accepts that kind with `accept`. Bind the
-destination to the zone's `oncf-drop` handler. The handler receives the source
-row in `detail.sourceCell`. Check permission to move that row to the destination
-inside the handler, even when the source is disabled in the view.
-
-The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
-uses `board-card` for both `type` and `accept`.
+with `type`. A `cf-drop-zone` accepts that kind with `accept` and calls its
+`oncf-drop` handler. The event does not say which row was dropped, so the
+compiler refuses a handler that asks for it. Until it does, move a row with a
+button in that row, which passes the row to its handler.
 
 ## Describe a view to a screen reader
 

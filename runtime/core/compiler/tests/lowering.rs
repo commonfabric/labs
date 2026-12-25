@@ -5657,6 +5657,8 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div onPointerMove={moved
         r#"<input type={s.text} onChange={ticked(s)}/>"#,
         "<div onPointerMove={copy(s)}/>",
         "<div onPointerMove={windowed(s)}/>",
+        "<input onPointerDown={typed(s)}/>",
+        "<input onPointerUp={typed(s)}/>",
         "<div onInput={typed(s)}/>",
         "<cf-card onClick={copy(s)}/>",
         "<cf-button onClick={copy(s)}/>",
@@ -5681,8 +5683,8 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div onPointerMove={moved
         "onFocus",
         "onBlur",
         "onKeyDown",
-        "onPointerDown",
-        "onPointerUp",
+        "onPointerEnter",
+        "onPointerCancel",
     ] {
         let bad = source.replace("</div>", &format!("<input {name}={{typed(s)}}/></div>"));
         let diagnostic = refused(&request(&bad), "Type error");
