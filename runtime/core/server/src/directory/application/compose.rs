@@ -3359,7 +3359,6 @@ impl Live {
                         continue;
                     }
                     let passed = owner(&required.name)?;
-                    current.dependencies.extend(&passed.path);
                     if let Some((owner, installed)) = passed.owner {
                         groups
                             .entry(owner)
@@ -3373,7 +3372,6 @@ impl Live {
                 }
                 for (&export, required) in &contract.outputs {
                     let passed = owner(&required.name)?;
-                    current.dependencies.extend(&passed.path);
                     let Some((owner, installed)) = passed.owner else {
                         let slot = (id, interface, Some(export));
                         let audience = passed_on(&mut current.labels, existence, passed.label)?;
@@ -3396,7 +3394,6 @@ impl Live {
                     former: Default::default(),
                 };
                 let passed = owner(&view)?;
-                current.dependencies.extend(&passed.path);
                 let available = passed.owner.map(|(owner, installed)| {
                     current.dependencies.insert(owner);
                     crate::http::web_view(&installed.plan).is_some()
