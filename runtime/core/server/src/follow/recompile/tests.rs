@@ -24,8 +24,8 @@ type State = {title: Default<string, "">};
 export const Page = pattern((s: PatternState<State>) => ({title: s.title, greeting: "hello"}));
 "#;
 
-/// Saves `text` in `space` and publishes it as release `number`.
-async fn release(
+/// Saves `text` in `space` as version `number`.
+async fn save(
     host: &mut Host,
     space: SpaceId,
     text: &str,
@@ -48,7 +48,19 @@ async fn release(
         event_id: [20 + number; 32],
     };
     let address = host.address(space);
-    let saved = committed(host.client.send_save(&address, save).await.unwrap());
+    committed(host.client.send_save(&address, save).await.unwrap())
+}
+
+/// Saves `text` in `space` and publishes it as release `number`.
+async fn release(
+    host: &mut Host,
+    space: SpaceId,
+    text: &str,
+    lock: Option<&str>,
+    number: u8,
+) -> Value {
+    let saved = save(host, space, text, lock, number).await;
+    let address = host.address(space);
     let options = Publish {
         audience: (number == 1).then_some(Audience::Everyone),
         base: u64::from(number) - 1,
@@ -140,8 +152,25 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     std::fs::create_dir(root.path().join("public")).unwrap();
     let mut host = Host::start(root.path()).await;
     let source = host.create(None, 10).await;
-    let first = release(&mut host, source, PAGE, None, 1).await;
-    let lineage = first["lineage"].as_str().unwrap().to_owned();
+    let draft = host.create(None, 9).await;
+    let draft = save(&mut host, draft, PAGE, None, 1).await;
+    let lineage = draft["lineage"].as_str().unwrap().to_owned();
+    // An older compiler gives the plan of the release. It has another text, so
+    // that this build does not give the plan that it refuses.
+    other_compiler::select(&lineage, "1", |plan| {
+        for constant in &mut plan.constants {
+            if let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = constant
+                && *value == "hello".into()
+            {
+                *value = "good morning".into();
+            }
+        }
+    });
+    let first = release(&mut host, source, PAGE, draft["lock"].as_str(), 1).await;
+    assert_ne!(first["plan_hash"], draft["plan_hash"]);
     let (id, plan) = (digest(&first["lineage"]), digest(&first["plan_hash"]));
     let publisher = Source {
         address: host.address(source),
@@ -149,8 +178,6 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
         publisher: SigningKey::from_seed(&[1; 32]).did().clone(),
     };
 
-    // An older compiler gives the plan of the release.
-    other_compiler::select(&lineage, "1", |_| {});
     let mut followers = vec![];
     for n in [40, 50] {
         let space = host.create(Some(id), n).await;
@@ -167,7 +194,7 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
         let made = committed(made.await.unwrap());
         let instance = made["instance"].as_str().unwrap();
         let path = instance.rsplit('/').next().unwrap().to_owned();
-        shows(&mut host, space, &path, "hello").await;
+        shows(&mut host, space, &path, "good morning").await;
         host.wait_for_compiler(space, plan, "1").await;
         followers.push((space, path));
     }
@@ -183,24 +210,14 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
     // This build refuses the plan, and its compiler gives another one.
     let compiles = Arc::new(AtomicUsize::new(0));
     let count = compiles.clone();
-    other_compiler::select(&lineage, &VERSION.to_string(), move |plan| {
+    other_compiler::select(&lineage, &VERSION.to_string(), move |_| {
         count.fetch_add(1, Ordering::Relaxed);
-        for constant in &mut plan.constants {
-            if let Constant::Value {
-                value: Literal::String { value },
-                ..
-            } = constant
-                && *value == "hello".into()
-            {
-                *value = "good day".into();
-            }
-        }
     });
     REFUSED.lock().unwrap().insert(PlanHash(plan));
     let mut host = Host::start(root.path()).await;
     let mut replacement = None;
     for (space, path) in &followers {
-        shows(&mut host, *space, path, "good day").await;
+        shows(&mut host, *space, path, "hello").await;
         let (running, replaced) = versions(&host, *space, id).await;
         assert_eq!(running.actor, HOST);
         assert_eq!(replaced, [(plan, running.plan_hash.0, true)]);
