@@ -238,7 +238,9 @@ export const Page = pattern((s:PatternState<State>)=>({send:send(s),[UI]:<p>{s.c
         call(&mut room.owner, sender, "send", n, vec![]).await;
         assert_eq!(room.read("cards", [name]).await, [1]);
     }
-    assert_eq!(room.page(["Ann", "Bob"]).await, [2, 2]);
+    // The note of the second card has its name too.
+    assert_eq!(room.page(["Ann", "Bob"]).await, [4, 2]);
+    assert_eq!(room.page(["note of Ann", "no note"]).await, [2, 1]);
 }
 
 #[tokio::test]
