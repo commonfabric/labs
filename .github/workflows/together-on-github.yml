@@ -1,0 +1,60 @@
+# Runs Clippy on several commits merged together, as listed in
+# .github/checks-on-github/together.env. This file is on a branch of its own
+# and is not for main.
+name: Clippy on GitHub
+
+on:
+  push:
+    branches: [claude/checks-on-github]
+    paths: [.github/checks-on-github/together.env]
+
+permissions:
+  contents: read
+
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 📥 Check out the list
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 📥 Merge the commits in their order
+        run: |
+          cp -R .github/checks-on-github "$RUNNER_TEMP/checks"
+          . "$RUNNER_TEMP/checks/together.env"
+          echo "MAIN=$MAIN" >> "$GITHUB_ENV"
+          git checkout --quiet --detach "$MAIN"
+          for head in $HEADS; do
+            git fetch --quiet origin "$head"
+            git -c user.name=checks -c user.email=checks@localhost \
+              merge --quiet --no-edit "$head"
+            echo "- \`$head\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: 🦕 Set up Deno
+        timeout-minutes: 10
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - name: 🔧 Install the toolchain and the browser build tools
+        timeout-minutes: 10
+        working-directory: runtime/core
+        run: |
+          rustup show
+          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
+          echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: 🏗️ Build the browser assets
+        timeout-minutes: 30
+        run: deno task row-assets
+
+      - name: 🔎 Run Clippy
+        timeout-minutes: 40
+        run: |
+          "$RUNNER_TEMP/checks/clippy.sh" "$MAIN" && code=0 || code=$?
+          cat "$GITHUB_STEP_SUMMARY"; exit $code
