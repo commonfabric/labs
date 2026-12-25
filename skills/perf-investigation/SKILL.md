@@ -81,9 +81,13 @@ launcher builds a debug binary. For comparable timings use the release
 
 Each line names the request (`subscribe`, `window`, `event`, `other`), reader
 work (`rows_read`, `rows_decoded`, `pages_read`) and `writer` work (`rows_read`,
-`pages_read`, `bytes_read`, `bytes_written`, `syncs`, `transactions`). Wall time
-in `micros` starts with the space `Turn` already held and includes wake. Waiting
-for the space mutex and queueing in `lookup_pool` both precede it
+`pages_read`, `bytes_read`, `bytes_written`, `syncs`, `transactions`).
+`projections` counts the instances whose rows the server collected, once for
+each person. When it grows with the cards of a page, a press does work for cards
+that it does not touch. `runtime/core/server/tests/support/work_of_a_press.rs`
+compares such growth with accepted numbers. Wall time in `micros` starts with
+the space `Turn` already held and includes wake. Waiting for the space mutex and
+queueing in `lookup_pool` both precede it
 (`runtime/core/server/src/session/socket.rs`). Compare wire latency against
 `micros` at fixed RTT and payload size as concurrency rises. A growing gap
 exposes queueing alongside transport and client overhead. Compare one hot space

@@ -10,11 +10,15 @@
 //! held, to its outcome, which is a server figure's endpoint (TGT-2). It
 //! includes waking the space. `hydration_rows` counts the subset of
 //! `rows_decoded` used to load the shared image on each connection.
+//!
+//! `projections` is how often the server collected the rows of an instance of
+//! this space for one person. An instance that the page refers to counts too, so
+//! the number shows how many instances a request reached, even when their rows
+//! were in memory. Like the rows, it leaves out the instances of other spaces.
 
 use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::OnceLock, time::Duration};
 
-use commonfabric_core_store::binding::Work;
-
+use super::create::Live;
 use crate::{http::socket::Request, protocol::ClientMessage};
 
 fn path() -> Option<&'static PathBuf> {
@@ -34,20 +38,30 @@ pub(super) fn kind(request: &Request) -> Option<&'static str> {
     })
 }
 
-/// Appends one request's line. A failure to write it does not fail the
-/// request.
-pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
+/// Sets the counters of a space to zero before it serves a request.
+pub(super) fn begin(live: &Live) {
+    live.reader.borrow().take_work();
+    live.core.store().take_work();
+    live.application.projections.take();
+}
+
+/// Appends one request's line, with what the space counted since `begin()`. A
+/// failure to write it does not fail the request.
+pub(super) fn record(kind: &str, elapsed: Duration, live: &Live) {
     let Some(path) = path() else {
         return;
     };
+    let work = live.reader.borrow().take_work();
+    let writer = live.core.store().take_work();
     let line = format!(
         concat!(
-            "{{\"request\":\"{}\",\"micros\":{},\"rows_read\":{},\"rows_decoded\":{},\"hydration_rows\":{},\"pages_read\":{},",
+            "{{\"request\":\"{}\",\"micros\":{},\"projections\":{},\"rows_read\":{},\"rows_decoded\":{},\"hydration_rows\":{},\"pages_read\":{},",
             "\"writer\":{{\"rows_decoded\":{},\"hydration_rows\":{},\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
             "\"bytes_written\":{},\"syncs\":{},\"transactions\":{}}}}}\n"
         ),
         kind,
         elapsed.as_micros(),
+        live.application.projections.take(),
         work.rows_read,
         work.rows_decoded,
         work.hydration_rows,
