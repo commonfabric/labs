@@ -2079,19 +2079,109 @@ fn assert_expired(reply: &FrameMessage) {
     );
 }
 
+fn assert_refused(reply: &FrameMessage, class: ReasonClass) {
+    let reason = match &reply.replies[0].kind {
+        Outcome::Receipt(outcome) => match &outcome.disposition {
+            Disposition::Refused { reason } => reason,
+            _ => panic!("{reply:?}"),
+        },
+        Outcome::Refused { reason } | Outcome::Rejected { reason } => reason,
+        _ => panic!("{reply:?}"),
+    };
+    assert_eq!(reason.class(), class, "{reply:?}");
+}
+
 #[tokio::test]
 async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
     // The delivery that the press names proves when the page was drawn. A clock
     // on the device that is slow or fast by minutes proves nothing about it.
     for clock_ms in [0, -300_000, 50_000] {
-        assert_committed(&press_template(clock_ms).await);
+        let reply = press_template(Press {
+            clock_ms,
+            ..Default::default()
+        });
+        assert_committed(&reply.await.unwrap());
     }
     // A press gets no more lead than any other event (CALL-6).
-    assert_expired(&press_template(300_000).await);
+    let reply = press_template(Press {
+        clock_ms: 300_000,
+        ..Default::default()
+    });
+    assert_expired(&reply.await.unwrap());
 }
 
-/// Presses a reviewed control once, on a device whose clock is `clock_ms` off.
-async fn press_template(clock_ms: i64) -> FrameMessage {
+#[tokio::test]
+async fn t_client_24_a_press_commits_on_a_page_that_stood_longer_than_the_validity() {
+    let reply = press_template(Press {
+        validity_ms: 1,
+        ..Default::default()
+    });
+    assert_committed(&reply.await.unwrap());
+}
+
+#[tokio::test]
+async fn t_client_24_a_press_is_judged_by_what_is_true_when_it_commits() {
+    let after = |meanwhile| {
+        press_template(Press {
+            meanwhile,
+            ..Default::default()
+        })
+    };
+    let changed = after(&[Change::Title("Hall")]).await;
+    assert_refused(&changed.unwrap(), ReasonClass::Evidence);
+    // The button showed what is true again.
+    let returned = after(&[Change::Title("Hall"), Change::Title("Room")]).await;
+    assert_committed(&returned.unwrap());
+    let reader = after(&[Change::Role(Some(Role::Reader))]).await;
+    assert_refused(&reader.unwrap(), ReasonClass::Policy);
+    let removed = after(&[Change::Role(None)]).await;
+    assert_refused(&removed.unwrap(), ReasonClass::NotFound);
+}
+
+#[tokio::test]
+async fn t_client_24_a_press_cannot_name_a_delivery_replaced_before_the_validity() {
+    let reply = press_template(Press {
+        validity_ms: 1,
+        meanwhile: &[Change::Title("Hall"), Change::Title("Room")],
+        ..Default::default()
+    });
+    assert_eq!(reply.await.unwrap_err(), wire::Reason::StaleRender);
+}
+
+/// What another person does between the delivery and the press.
+enum Change {
+    /// Gives the disclosed title another text.
+    Title(&'static str),
+
+    /// Gives the person who presses another role in the space, or none.
+    Role(Option<Role>),
+}
+
+/// How a person presses a reviewed control.
+struct Press {
+    /// How far the clock of the device is ahead of the server's.
+    clock_ms: i64,
+
+    /// How long the server takes a press on a delivery that it replaced.
+    validity_ms: u64,
+
+    /// What happens before the press. The page still shows what it showed.
+    meanwhile: &'static [Change],
+}
+
+impl Default for Press {
+    fn default() -> Self {
+        Self {
+            clock_ms: 0,
+            validity_ms: 60_000,
+            meanwhile: &[],
+        }
+    }
+}
+
+/// Presses a reviewed control once, as a member who is not the owner, and
+/// returns the server's answer.
+async fn press_template(press: Press) -> Result<FrameMessage, wire::Reason> {
     use call::Value;
     use commonfabric_core_abi::{
         administration::{Condition, Options},
@@ -2099,7 +2189,7 @@ async fn press_template(clock_ms: i64) -> FrameMessage {
         space::arguments,
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
-    use commonfabric_core_ir::plan::{decode_executable, template_hash};
+    use commonfabric_core_ir::plan::{VerbId, decode_executable, template_hash};
     use commonfabric_core_kernel::trusted::interaction::{
         Binding, Review, discloses_digest, snapshot_digest,
     };
@@ -2114,8 +2204,11 @@ type State = {
 const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
   s.saved = detail.value;
 });
+const rename = handler<{ title: string }, State>(({ title }, s) => {
+  s.title = title;
+});
 export default pattern((s: PatternState<State>) => ({
-  save: save(s), saved: s.saved,
+  save: save(s), rename: rename(s), saved: s.saved,
   [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
 }));
 "#;
@@ -2144,13 +2237,19 @@ export default pattern((s: PatternState<State>) => ({
         lock: Some(compiled.updated_lock.to_json().unwrap().into_bytes()),
     };
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let (_, export) = plan.interface.verbs.first_key_value().unwrap();
+    let verb =
+        |name| compiled.updated_lock.exports.active[&format!("verb:{}.{name}", compiled.root)];
+    let export = &plan.interface.verbs[&VerbId(verb("save"))];
     let template = plan.templates.values().next().unwrap();
     let template_hash = template_hash(template).unwrap();
 
     let settings = json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]});
     fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
-    let server = Server::start(dir.path(), 99).await;
+    let config = SessionConfig {
+        render_validity_ms: press.validity_ms,
+        ..Default::default()
+    };
+    let server = Server::start_with(dir.path(), 99, config).await;
     let (mut owner, target) = setup(&server).await;
     let instance: [u8; 32] = {
         let save = SourceMessage::SavePattern {
@@ -2179,7 +2278,21 @@ export default pattern((s: PatternState<State>) => ({
         assert_eq!(plan_hash, hash);
         instantiate(&mut owner, target, &lock).await
     };
-    let (browser, session) = signed_socket(&server).await;
+    let rename = |n: u8, title: &str| EventMessage {
+        handler: verb("rename"),
+        instance: instance.to_vec(),
+        ..event(
+            target,
+            n,
+            SpaceVerbId::Grant,
+            arguments(&[(0, Value::text(&title.into()))].into()).unwrap(),
+            None,
+        )
+    };
+    assert_committed(&invoke(&mut owner, rename(40, "Room")).await);
+    let writer = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, target, 41, writer).await;
+    let (browser, session) = signed_socket_as(&server, 2).await;
     let (mut browser, first) = socket::subscription(
         browser,
         target.0.to_vec(),
@@ -2194,7 +2307,30 @@ export default pattern((s: PatternState<State>) => ({
         positions["user"] = json!(user);
         rendered_positions.extend(user.to_le_bytes());
     }
-    let created = now().saturating_add_signed(clock_ms);
+    let delivered = now();
+    // An unrelated membership change advances the space without changing the title.
+    let reader = SpaceVerb::Grant(person(3), Role::Reader);
+    commit(&mut owner, target, 45, reader).await;
+    for (n, change) in (46..).zip(press.meanwhile) {
+        match change {
+            Change::Title(title) => {
+                assert_committed(&invoke(&mut owner, rename(n, title)).await);
+            }
+            Change::Role(role) => {
+                let verb = match role {
+                    Some(role) => SpaceVerb::Grant(person(2), *role),
+                    None => SpaceVerb::Revoke(person(2)),
+                };
+                commit(&mut owner, target, n, verb).await;
+            }
+        }
+    }
+    let changed = now();
+    // With a validity of a minute the press comes at once.
+    while press.validity_ms < 1000 && now() <= changed.max(delivered) + press.validity_ms {
+        tokio::task::yield_now().await;
+    }
+    let created = now().saturating_add_signed(press.clock_ms);
     let payload = json!({
         "plan_hash":hex::encode(hash),"template_hash":hex::encode(template_hash),"action_node":"0",
         "instance":hex::encode(instance),"owning_row":hex::encode(instance),"positions":positions,
@@ -2233,14 +2369,6 @@ export default pattern((s: PatternState<State>) => ({
             _ => {}
         }
     }
-    // An unrelated membership change advances the space without changing the title.
-    commit(
-        &mut owner,
-        target,
-        45,
-        SpaceVerb::Grant(person(2), Role::Reader),
-    )
-    .await;
     let shown = [Binding {
         name: b"0",
         value: b"Room",
@@ -2294,7 +2422,7 @@ export default pattern((s: PatternState<State>) => ({
             })),
         }),
     };
-    signed.signature = key(1)
+    signed.signature = key(2)
         .try_sign_cose(
             &signed
                 .payload(session.session_anchor, None, sha256)
@@ -2302,12 +2430,19 @@ export default pattern((s: PatternState<State>) => ({
         )
         .unwrap()
         .to_vec();
-    let reply = exchange(&mut browser, signed.encode().unwrap()).await;
+    let mut reply = exchange(&mut browser, signed.encode().unwrap()).await;
+    let answer = loop {
+        if let Ok(failure) = wire::Failure::decode(&reply) {
+            break Err(failure.reason);
+        }
+        // The changes before the press reach the page before its answer.
+        match FrameMessage::decode_batch(&reply).unwrap() {
+            (frame, _) if !frame.replies.is_empty() => break Ok(frame),
+            _ => reply = receive(&mut browser).await,
+        }
+    };
     server.stop().await;
-    if let Ok(failure) = wire::Failure::decode(&reply) {
-        panic!("{clock_ms}: {:?}", failure.reason);
-    }
-    FrameMessage::decode_batch(&reply).unwrap().0
+    answer
 }
 
 #[tokio::test]

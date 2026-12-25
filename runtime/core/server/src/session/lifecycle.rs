@@ -57,6 +57,8 @@ pub struct SessionConfig {
     pub builds: Vec<Build>,
     pub server_build: String,
     pub events_per_second: u32,
+    /// How long a press can name a delivery after a later one replaced it.
+    pub render_validity_ms: u64,
     /// Allow large signed test frames to finish verification in debug builds.
     #[cfg(feature = "measure")]
     pub seal_deadline_ms: u32,
@@ -75,6 +77,7 @@ impl Default for SessionConfig {
             limits: Default::default(),
             builds: vec![],
             server_build: env!("CARGO_PKG_VERSION").into(),
+            render_validity_ms: 60_000,
             #[cfg(feature = "measure")]
             seal_deadline_ms: 1000,
             events_per_second: crate::queue::Limits::default()
@@ -469,7 +472,7 @@ impl Deployment {
                 seal_deadline_ms: 1000,
                 #[cfg(feature = "measure")]
                 seal_deadline_ms: self.config.seal_deadline_ms,
-                render_validity_ms: 60_000,
+                render_validity_ms: self.config.render_validity_ms,
             }),
         };
         let principal = verified.principal().digest();
