@@ -220,6 +220,14 @@ impl Field {
         self.shape == other.shape && self.collaborative == other.collaborative
     }
 
+    /// Whether each stored value of `earlier`, and its absence, is one of this
+    /// field too. An optional field stores a value as a required one does.
+    pub(crate) fn keeps_values(&self, earlier: &Self) -> bool {
+        self.shape.ty == earlier.shape.ty
+            && (self.shape.optional || !earlier.shape.optional)
+            && self.collaborative == earlier.collaborative
+    }
+
     pub(crate) fn accepts(&self, value: &Value) -> bool {
         self.shape.ty.accepts(value)
     }
