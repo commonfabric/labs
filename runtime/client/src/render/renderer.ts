@@ -417,7 +417,10 @@ export class Renderer {
     if (document === globalThis.document) options.components?.register?.();
     this.#document = document;
     this.#pendingDisplays = new PendingDisplays(document, root);
-    this.#pendingEdits = new PendingEdits(() => this.#writeDeferred());
+    this.#pendingEdits = new PendingEdits(
+      () => this.#writeDeferred(),
+      (element) => this.#text(element),
+    );
     this.#observeTransitions = observeTransitions(document);
     this.#root = root;
     this.#options = options;
@@ -1280,9 +1283,13 @@ export class Renderer {
   #displayed(mounted: Mounted, hole: HoleId, pressed: DomNode): unknown {
     const [edited] = this.#entries(mounted, [hole], pressed);
     if (!edited) return mounted.shown.get(hole);
-    const { node } = edited;
-    return this.#options.components?.readText?.(node as DomElement) ??
-      Reflect.get(node, "value");
+    return this.#text(edited.node as DomElement);
+  }
+
+  /** Reads the text or value that a control shows. */
+  #text(element: DomElement): unknown {
+    return this.#options.components?.readText?.(element) ??
+      Reflect.get(element, "value");
   }
 
   /** Writes the core's value into each control that shows a superseded one. */
@@ -1299,8 +1306,9 @@ export class Renderer {
 
   /** Returns whether a value could replace text that only the page knows. */
   #isOlder(writer: HoleWriter, gesture?: RenderEvent): boolean {
+    const waiting = this.#deferredWrites.has(writer);
     return writer.editingValue &&
-      this.#pendingEdits.holds(writer.node, gesture);
+      this.#pendingEdits.holds(writer.node, waiting, gesture);
   }
 
   /** Returns whether a write would replace text that a person composes. */
@@ -1501,6 +1509,7 @@ export class Renderer {
       if (event.type === "cf-submit") event.preventDefault();
       return;
     }
+    if (this.#pendingEdits.repeats(element, event.type)) return;
 
     const handles = Object.fromEntries(handleNames.map((name) => {
       const result = this.#options.components?.readHandle?.(

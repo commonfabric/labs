@@ -115,11 +115,18 @@ dedicated worker.
   reported yet, whoever caused the value: another person, a button, or the
   server's answer to an earlier edit. This holds for `cf-input`,
   `cf-textarea`, `textarea`, and an `input` in which people type. The value
-  waits until the field reports the text or the person leaves it. A native
+  waits until the field reports the text or the person leaves it. There are
+  two exceptions. A refused press can put the value into the field (CLIENT-65).
+  And if only a reviewed press submits the text, a value that another event
+  caused does not wait, because the press discloses the value that the field
+  showed. A native
   field with only `onChange` reports its text when the person leaves it, and
   an `input` also on Enter. A submit reports the text of a component too. If
   the person leaves a field that has nothing to report, for example because
-  they restored the text, the field shows the value. In these fields and in
+  they restored the text, the field shows the value. A browser also sends a
+  `change` when the person leaves a field whose text the core replaced after
+  their last edit. The client does not report that text, because the person did
+  not enter it. In these fields and in
   a `select`, a value does not replace newer text with older text either.
   The server's answer to an edit shows the field as that edit left it, and
   the person may have typed more. While an edit is unanswered, or a later

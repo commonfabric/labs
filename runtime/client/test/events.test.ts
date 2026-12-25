@@ -446,6 +446,36 @@ describe("events", () => {
         expect(f.inner.value).toBe("elsewhere");
       });
 
+      it("reports no text that the person did not edit", () => {
+        const { renderer, host, inner, events } = textField(tag, "cf-change");
+        const show = (value: string, gesture?: RenderEvent) =>
+          expect(renderer.apply([setHole(1, 0, value)], gesture)).toEqual([]);
+        const change = () =>
+          host.dispatch(
+            new CustomEvent("cf-change", { detail: { value: inner.value } }),
+          );
+        const type = (value: string) => {
+          inner.value = value;
+          host.dispatch(new Event("input"));
+          change();
+        };
+        type("mine");
+        show("mine", events[0]);
+        // The browser reports the change once more when the person leaves.
+        change();
+        show("theirs");
+        change();
+        expect(events).toHaveLength(1);
+        type("mine");
+        // The core has yet to show the last text.
+        type("theirs");
+        expect(events.map((event) => event.payload?.value)).toEqual([
+          "mine",
+          "mine",
+          "theirs",
+        ]);
+      });
+
       it("keeps a buffered edit when another property changes", () => {
         const { renderer, host, inner, events } = textField(tag, "cf-change", [
           "value",
@@ -734,6 +764,32 @@ describe("events", () => {
         expect(f.events.map((event) => event.handles)).toEqual([
           { value: "日本" },
         ]);
+      });
+
+      it("reports no change to a text that the person did not edit", () => {
+        const f = nativeField(tag, ["input", "change"]);
+        const change = () => {
+          f.field.dispatch(new Event("change", { bubbles: true }));
+          return f.events.map((event) => event.eventType);
+        };
+        f.type("mine");
+        f.show("theirs");
+        expect(change()).toEqual(["input"]);
+        f.type("mine");
+        expect(change()).toEqual(["input", "input", "change"]);
+      });
+
+      it("reports a change to a text that the core made of an edit", () => {
+        for (const made of ["mine", "Mine"]) {
+          const f = nativeField(tag, ["input", "change"]);
+          f.type("mine");
+          f.show(made, f.events[0]);
+          f.change();
+          expect(f.events.map((event) => event.handles.value)).toEqual([
+            "mine",
+            made,
+          ]);
+        }
       });
 
       it("shows later values after a canceled composition", () => {

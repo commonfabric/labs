@@ -213,9 +213,12 @@ function ownText(reported: boolean, submits = "cf-submit") {
   const input = new Event("input");
   input.composedPath = () => [new EventTarget()];
   field.dispatch(input);
-  field.dispatch(new Event("focusin"));
-  if (!target) throw new Error("The control has no target");
-  return { target, editor };
+  const press = () => {
+    field.dispatch(new Event("focusin"));
+    if (!target) throw new Error("The control has no target");
+    return target;
+  };
+  return { target: press(), editor, press, renderer };
 }
 
 const fields = [
@@ -310,6 +313,13 @@ describe("ReviewTarget", () => {
         expect(target.settled("0")).toBe(false);
         target.showCurrent();
         expect(editor.value).toBe("New title");
+      });
+
+      it(`shows another person's value at once before \`${submits}\``, () => {
+        const { press, editor, renderer } = ownText(false, submits);
+        expect(renderer.apply([setHole(1, 0, "Their title")])).toEqual([]);
+        expect(editor.value).toBe("Their title");
+        expect(press().disclosed).toEqual({ 0: "Their title" });
       });
 
       it(`discloses the text of \`${submits}\` if a handler receives the edits too`, () => {

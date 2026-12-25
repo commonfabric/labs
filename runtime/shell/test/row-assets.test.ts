@@ -2814,34 +2814,45 @@ it("shares Home's engine with two inline counters and retires only the removed v
     expect(clients).toEqual(["engine"]);
   }));
 
+/** Lets a test decide when the messages of the server reach a page. */
+async function holdAnswers(page: Page) {
+  let held: (() => void)[] | undefined;
+  await page.routeWebSocket("**/*", (socket) => {
+    const peer = socket.connectToServer();
+    socket.onMessage((bytes) => peer.send(bytes));
+    peer.onMessage((bytes) => {
+      const deliver = () => socket.send(bytes);
+      if (held) held.push(deliver);
+      else deliver();
+    });
+  });
+  return {
+    hold: () => held = [],
+    release() {
+      const late = held ?? [];
+      held = undefined;
+      for (const deliver of late) deliver();
+    },
+  };
+}
+
 it("keeps the text that a plain field has not reported yet", () =>
   withPatterns(async ({ page, install, open, writer, secondDevice }) => {
     const address = await install(plainFields, "root");
     await writer(address);
-    let held: (() => void)[] | undefined;
-    await page.routeWebSocket("**/*", (socket) => {
-      const peer = socket.connectToServer();
-      socket.onMessage((bytes) => peer.send(bytes));
-      peer.onMessage((bytes) => {
-        const deliver = () => socket.send(bytes);
-        if (held) held.push(deliver);
-        else deliver();
-      });
-    });
+    const answers = await holdAnswers(page);
     await open(address);
     const item = page.getByLabel("Item");
     const add = page.getByRole("button", { name: "Add" });
     const items = page.locator("main li");
     await item.fill("Bread");
-    held = [];
+    answers.hold();
     await add.click();
     // The person types on while the answer is on its way.
     await item.click();
     await item.selectText();
     await page.keyboard.type("Butter");
-    const late = held;
-    held = undefined;
-    for (const deliver of late) deliver();
+    answers.release();
     await items.getByText("Bread").waitFor();
     await settled(page);
     expect(await item.inputValue()).toBe("Butter");
@@ -2879,6 +2890,38 @@ it("keeps the text that a plain field has not reported yet", () =>
     await keys.send("Input.insertText", { text: "日本" });
     await page.locator('main p:text-is("日本")').waitFor();
     expect(await search.inputValue()).toBe("日本");
+  }));
+
+it("does not report the text of another person when the field is left", () =>
+  withPatterns(async ({ page, install, open, writer, secondDevice }) => {
+    const address = await install(plainFields, "root");
+    await writer(address);
+    const answers = await holdAnswers(page);
+    await open(address);
+    const place = page.locator('cf-input[aria-label="Place"] input');
+    await place.click();
+    await page.keyboard.type("Mine");
+    const other = await secondDevice(address);
+    await other.locator('h2:text-is("Mine")').waitFor();
+    const theirs = other.locator('cf-input[aria-label="Place"] input');
+    await theirs.fill("Theirs");
+    await page.locator('h2:text-is("Theirs")').waitFor();
+    expect(await place.inputValue()).toBe("Theirs");
+
+    // The page has yet to receive the next text when the person leaves.
+    answers.hold();
+    await theirs.fill("Newest");
+    await other.locator('h2:text-is("Newest")').waitFor();
+    await settled(other);
+    await page.keyboard.press("Tab");
+    await settled(other);
+    answers.release();
+    await page.locator('h2:text-is("Newest")').waitFor();
+    await settled(page);
+    await settled(other);
+    for (const each of [page, other]) {
+      expect(await each.locator('h2:text-is("Newest")').count()).toBe(1);
+    }
   }));
 
 const LETTER = "runtime/shell/test/message-press.fixture.tsx";

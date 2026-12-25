@@ -13,6 +13,7 @@ import {
 
 type State = {
   title: PerSpace<Default<string, "">>;
+  place: PerSpace<Default<string, "">>;
   items: PerSpace<Default<{ name: string }[], []>>;
   draft: PerSession<Default<string, "">>;
   search: PerSession<Default<string, "">>;
@@ -21,6 +22,12 @@ type State = {
 const editTitle = handler<{ value: string }, Pick<State, "title">>(
   ({ value }, s) => {
     s.title = value;
+  },
+);
+
+const editPlace = handler<{ value: string }, Pick<State, "place">>(
+  ({ value }, s) => {
+    s.place = value;
   },
 );
 
@@ -52,6 +59,12 @@ export default pattern((s: PatternState<State>) => {
           aria-label="Title"
           value={s.title}
           onChange={editTitle(s)}
+        />
+        <h2>{s.place}</h2>
+        <cf-input
+          aria-label="Place"
+          value={s.place}
+          oncf-change={editPlace(s)}
         />
         <input aria-label="Item" value={s.draft} onChange={editDraft(s)} />
         <button type="button" onClick={addItem}>Add</button>
