@@ -3554,6 +3554,10 @@ fn numeric_order(a: Option<f64>, b: Option<f64>, direction: &Direction) -> Order
     }
 }
 
+/// TEMPORARY: evaluations of long lists, first and repeated.
+pub static EVALUATIONS: [std::sync::atomic::AtomicUsize; 2] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3660,7 +3664,3 @@ mod tests {
         }
     }
 }
-
-/// TEMPORARY: evaluations of long lists, first and repeated.
-pub static EVALUATIONS: [std::sync::atomic::AtomicUsize; 2] =
-    [const { std::sync::atomic::AtomicUsize::new(0) }; 2];

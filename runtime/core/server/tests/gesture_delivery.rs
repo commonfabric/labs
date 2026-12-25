@@ -4600,9 +4600,21 @@ export const Note = pattern((s: PatternState<Marks>) => {
   </main> };
 });
 export const Poll"#;
+    // The handler says which contract the pattern fits. Nothing calls it.
+    const MAKER: &str = r#"interface Made { notes: Default<{ note: InstanceRef<Card> }[], []> }
+const make = handler<void, Made>((_, s) => {
+  const note: InstanceRef<Card> = Note({});
+  s.notes.push({ note });
+});
+export const Maker = pattern((s: PatternState<Made>) => ({ make: make(s) }));
+interface Reader {"#;
     let (before, rest) = MEMBERS.split_once("export const Note").unwrap();
     let (_, after) = rest.split_once("export const Poll").unwrap();
     let before = before.replace("import { handler,", "import { handler, once,");
+    let after = after
+        .replace("  const note = Note({});\n", "")
+        .replace("<Adapter item={note}/>", "")
+        .replace("interface Reader {", MAKER);
     let plan = compile(&format!("{before}{NOTE}{after}"));
     let mut app = Harness::members(plan.clone(), &[1, 2], None).await;
     let marked = |view: &View| view.one("b").text.clone();
@@ -5145,17 +5157,20 @@ async fn measure_a_page_with_a_list_that_waits_for_calls() {
         let used: String = (0..calls)
             .map(|n| format!("${{t{n}.result ?? \"\"}}"))
             .collect();
+        let done: String = (0..calls)
+            .map(|n| format!(" + (t{n}.pending ? 0 : 1)"))
+            .collect();
         let body = format!(
-            "<ul>{{s.rooms.filter((r) => r.name !== `${{s.count}}{used}`).map((r) => <li>{{r.name}}</li>)}}</ul><b>{{s.done}}</b>"
+            "<ul>{{s.rooms.filter((r) => r.name !== `${{s.count}}{used}`).map((r) => <li>{{r.name}}</li>)}}</ul><b>{{0{done}}}</b>"
         );
         let own: String = (0..calls)
             .map(|n| format!("  const t{n} = once<string>(telling, s.count > 5 ? {{ by: {n} }} : undefined);\n"))
             .collect();
         let rows: Vec<_> = (0..200).map(|n| format!("\"r{n}\"")).collect();
-        let source = page_with_call(&format!("{state} done: Default<number, 0>;"), &body, "")
+        let source = page_with_call(state, &body, "")
             .replace(
                 "const add =",
-                &format!("const tell = handler<{{ by: number }}, State>(({{ by }}, s) => {{ s.done += 1; return {result}; }});\nconst add ="),
+                &format!("const tell = handler<{{ by: number }}, State>(({{ by }}, s) => {{ return {result}; }});\nconst add ="),
             )
             .replace(
                 "s.count += 1; });",
@@ -5169,13 +5184,17 @@ async fn measure_a_page_with_a_list_that_waits_for_calls() {
         app.wait(1, |view| view.one("h1").text == "5").await;
         taken();
         app.fire(0, click("Add")).await;
-        for viewer in 0..2 {
+        // The other person reads the calls as pending where the list needs a
+        // private result.
+        for viewer in 0..2 - usize::from(private) {
             app.wait(viewer, |view| {
                 view.one("h1").text == "6" && view.one("b").text == calls.to_string()
             })
             .await;
         }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let [first, repeated] = taken();
+        eprintln!("MEASURED private {private}, {calls} calls: {first} {repeated}");
         lines.push(format!(
             "private {private}, rows 1000, {calls} calls: list computed {first} times, repeated {repeated}, 2 viewers, server and browser"
         ));
