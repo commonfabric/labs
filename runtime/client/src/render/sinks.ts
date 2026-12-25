@@ -31,8 +31,8 @@ export class TrustedValue {
   }
 }
 
-/** Words that a text position shows for a value that its reader may not see. */
-const WITHHELD_TEXT = "Not shown to you";
+/** Words that the page shows for a value that its reader may not see. */
+export const WITHHELD_TEXT = "Not shown to you";
 
 /**
  * Stands for a value that is unavailable. Decoders return it instead of a
