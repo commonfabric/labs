@@ -852,10 +852,10 @@ server's durable store (DATA-24).
   control, because they limit the fact that the event happened. A `subscribe`
   that returns session-scope values to the server states the same for them. The
   number of the delivery is valid on its connection only. A client that sends
-  the event again on another one leaves the number out. The server records the
-  statement in [the batch log](06-store-and-commit.md#the-batch-log) and decides
-  nothing with it. A statement is a claim of the client: a person who states
-  fewer limits gains only what they could do by typing the value themselves.
+  the event again on another one leaves the number out. The server decides
+  nothing with the statement. A statement is a claim of the client: a person
+  who states fewer limits gains only what they could do by typing the value
+  themselves.
 - **CLIENT-54.** A session-scope write by such a handler, such as clearing a
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the

@@ -4,18 +4,13 @@
 use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
-use commonfabric_core_exec::{Datum, cfc::ReviewTarget, space_instance::SpaceVerbId};
+use commonfabric_core_exec::{cfc::ReviewTarget, space_instance::SpaceVerbId};
 use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, PlanHash, VerbId, ViewId};
-use commonfabric_core_kernel::{
-    FactoredLabel, Label, LabelDictionary, Stated,
-    trusted::{
-        self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction,
-        Values,
-    },
+use commonfabric_core_kernel::trusted::{
+    self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
 };
-use commonfabric_core_protocol::statement::Statement;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 #[serde(rename_all = "lowercase")]
@@ -451,66 +446,6 @@ fn rendered(
         .ok()?
         .resolve(message, &review, now(), auth.validity)?;
     Some((review, render))
-}
-
-/// The number of the delivery that a signed review names.
-fn reviewed_delivery(message: &EventMessage) -> Option<u64> {
-    use commonfabric_core_protocol::interaction::{Action, Authority, Body, Signed};
-    match Signed::decode(message.evidence.as_deref()?).ok()?.body {
-        Body::Invoke(invocation) => match invocation.action {
-            Action::Event(event) => match event.authority {
-                Authority::Reviewed(review) => Some(review.render_seq),
-                _ => None,
-            },
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Checks in a debug build that the page of a reviewed press stated the limits
-/// of the columns that the server now reads for it. The caller has checked that
-/// the space did not change since the delivery that the signed review names. A
-/// page that shows another delivery can state other limits.
-pub(super) fn check_captures(
-    peer: &Peer,
-    message: &EventMessage,
-    captures: &BTreeMap<u32, Datum>,
-    labels: &LabelDictionary,
-) {
-    fn limits(value: &Datum, labels: &LabelDictionary, stated: &mut Stated) {
-        let label = labels.resolve(&value.label).expect("a label of the event");
-        stated.limit(label.confidentiality());
-        for child in value.children() {
-            limits(child, labels, stated);
-        }
-    }
-    let comparable = |limits| {
-        FactoredLabel::try_from(Label {
-            confidentiality: limits,
-            ..Default::default()
-        })
-        .expect("limits of a value")
-    };
-    let Ok(statement) = Statement::decode(&message.statement) else {
-        return;
-    };
-    let reviewed = reviewed_delivery(message);
-    if reviewed.is_none() || statement.delivery != reviewed {
-        return;
-    }
-    for (id, value) in captures {
-        let mut read = Stated::default();
-        limits(value, labels, &mut read);
-        let mut arguments = statement.provenance.arguments.iter();
-        let argument = arguments.find(|(argument, _)| argument == id);
-        let mut stated = argument.map_or_else(Vec::new, |(_, stated)| stated.limits.clone());
-        peer.verified.restore(&mut stated);
-        debug_assert!(
-            comparable(stated).confidentiality_equivalent(&comparable(read.limits)),
-            "the page stated other limits for argument {id} of a reviewed press"
-        );
-    }
 }
 
 /// Returns only a slice matching both signed digests, including the labels

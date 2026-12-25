@@ -92,7 +92,6 @@ use crate::{
     auth::did,
     directory::application::ProviderExpiry,
     http::PlanAssets,
-    lifecycle::origins,
     plans::verified::{Declared, SpacePlans, declared},
     protocol::{
         Disposition, EventMessage, FirstMessage, Outcome, Reason, ReasonClass, Refusal,
@@ -4494,30 +4493,6 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         {
             resources.worlds.batch.begin();
         }
-        // The log entries refer to the classes, so the classes come first.
-        let accepted = || {
-            events
-                .iter()
-                .filter(|e| !rejected.contains_key(&e.ingress()))
-        };
-        let unknown = accepted()
-            .filter_map(|event| event.origins.as_ref())
-            .flat_map(|origins| origins.unknown(resources.labels))
-            .collect::<Vec<_>>();
-        if !unknown.is_empty() {
-            resources
-                .sequencer
-                .write_labels(resources.labels, |tx| origins::add_classes(&unknown, tx))?;
-        }
-        let queued = accepted()
-            .map(|event| {
-                let origins = event.origins.as_ref();
-                QueuedEvent {
-                    provenance: origins.and_then(|o| o.logged(resources.labels)),
-                    ..event.queued()
-                }
-            })
-            .collect();
         let requests = events
             .iter()
             .map(|e| (e.ingress(), e))
@@ -4610,11 +4585,20 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             }
             Ok(result)
         };
+        let queued = events
+            .iter()
+            .filter(|event| !rejected.contains_key(&event.ingress()))
+            .map(AdmittedRequest::queued)
+            .collect();
         let mut options = BatchOptions {
-            signatures: accepted()
+            signatures: events
+                .iter()
+                .filter(|e| !rejected.contains_key(&e.ingress()))
                 .filter_map(|e| Some((e.ingress(), e.signature.clone()?)))
                 .collect(),
-            signer_keys: accepted()
+            signer_keys: events
+                .iter()
+                .filter(|e| !rejected.contains_key(&e.ingress()))
                 .filter_map(|e| Some((e.ingress(), e.signer.clone()?)))
                 .collect(),
             coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),

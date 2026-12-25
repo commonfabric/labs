@@ -76,12 +76,6 @@ impl Statement {
     /// Reads a statement. The error is [`Error::Limit`] if the limits take more
     /// than [`MAX_LIMITS`].
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::decode_measured(bytes).map(|(statement, _)| statement)
-    }
-
-    /// Reads a statement and returns with it how many bytes its limits take
-    /// when each value has its own copy of them.
-    pub fn decode_measured(bytes: &[u8]) -> Result<(Self, usize)> {
         let mut r = Reader::payload(bytes);
         let delivery = Some(r.u64()?).filter(|number| *number != 0);
         let control = match r.byte()? {
@@ -93,14 +87,13 @@ impl Statement {
             }),
             _ => return Err(Error::Encoding),
         };
-        let (provenance, limits) = Provenance::read(&mut r)?;
+        let provenance = Provenance::read(&mut r)?;
         r.finish()?;
-        let statement = Self {
+        Ok(Self {
             delivery,
             control,
             provenance,
-        };
-        Ok((statement, limits))
+        })
     }
 }
 
@@ -117,7 +110,7 @@ impl Provenance {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader::payload(bytes);
-        let (result, _) = Self::read(&mut r)?;
+        let result = Self::read(&mut r)?;
         r.finish()?;
         Ok(result)
     }
@@ -163,7 +156,7 @@ impl Provenance {
         Ok(())
     }
 
-    fn read(r: &mut Reader) -> Result<(Self, usize)> {
+    fn read(r: &mut Reader) -> Result<Self> {
         let clauses = entries(r, 8, |r| {
             let before = r.remaining().len();
             let clause = evidence::decode(r).map_err(|_| Error::Encoding)?;
@@ -179,12 +172,11 @@ impl Provenance {
             return Err(Error::Encoding);
         }
         let fields = entries(r, 1, |r| clauses.stated(r))?;
-        let provenance = Self {
+        Ok(Self {
             trigger,
             arguments,
             fields,
-        };
-        Ok((provenance, MAX_LIMITS - clauses.room))
+        })
     }
 }
 

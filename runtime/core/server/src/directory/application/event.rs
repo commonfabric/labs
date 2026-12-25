@@ -16,10 +16,7 @@ use crate::{
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
-    lifecycle::{
-        now,
-        origins::{self, Origins},
-    },
+    lifecycle::{now, statement},
     plans::verified::{SpacePlans, declared},
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, call},
     queue::rejected,
@@ -813,10 +810,9 @@ impl Live {
         {
             return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
         }
-        let origins = match Origins::read(&peer.verified, actor, &message.statement) {
-            Ok(origins) => origins,
-            Err(reason) => return Ok((self, Some(Outcome::Rejected { reason }), None)),
-        };
+        if let Err(reason) = statement::read(&message.statement) {
+            return Ok((self, Some(Outcome::Rejected { reason }), None));
+        }
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
             self.application
@@ -882,17 +878,6 @@ impl Live {
         if branch.is_none() && self.await_call(peer, message)? {
             return Ok((self, None, None));
         }
-        let mut provenance = None;
-        let mut unknown = Vec::new();
-        if let Some(origins) = &origins {
-            let labels = LabelStore::open(self.core.store())?;
-            provenance = origins.logged(&labels);
-            // The entry of an event on a branch names only classes that the
-            // space has.
-            if branch.is_none() {
-                unknown = origins.unknown(&labels);
-            }
-        }
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
@@ -925,11 +910,7 @@ impl Live {
         let mut argument_class = self.application.public;
         let mut capture_class = None;
         if branch.is_none()
-            && (home
-                || direct_prompt
-                || !certificates.is_empty()
-                || !unknown.is_empty()
-                || bound.is_some())
+            && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
         {
             let (mut store, resume) = self.core.pause_rows()?;
             if home {
@@ -955,10 +936,6 @@ impl Live {
             }
             if bound.is_some() || direct_prompt {
                 argument_class = ids.pop().ok_or("Missing argument label")?;
-            }
-            if let Some(origins) = origins.as_ref().filter(|_| !unknown.is_empty()) {
-                labels.write(&mut store, |tx| origins::add_classes(&unknown, tx))?;
-                provenance = origins.logged(&labels);
             }
             self.core = resume(store)?;
         }
@@ -1208,8 +1185,7 @@ impl Live {
                     entry.queued_len_with_retry_key(&arguments, evidence, Some(&[0; 32]))
                 } else {
                     entry.queued_len(&arguments, evidence)
-                }
-                .saturating_add(provenance.as_ref().map_or(0, |p| p.byte_len()));
+                };
                 if submission_len(queued_len, signed.as_ref()) > limits.max_bytes {
                     release(&mut self.application)?;
                     let reason = call::Reason::detailed(call::Detail::Limit {
@@ -1225,7 +1201,6 @@ impl Live {
                     time,
                     seed,
                 );
-                queued.provenance = provenance;
                 let missing_evidence = message.evidence.is_none()
                     && settings.requires_review(installed.hash, &installed.plan, handler);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
@@ -3170,14 +3145,7 @@ impl Execution<'_> {
                     &mut labels,
                 )
                 .ok_or(ReasonClass::Invalid)?;
-                if let Some((review, template)) = template {
-                    if cfg!(debug_assertions)
-                        && let Input::Verb(peer, message, ..) = input
-                        && review.positions == template.positions
-                    {
-                        let captures = &template.captures;
-                        crate::directory::gesture::check_captures(peer, message, captures, &labels);
-                    }
+                if let Some((_, template)) = template {
                     let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
                         return Err(ReasonClass::Invalid);
                     };

@@ -178,12 +178,9 @@ impl LoggedOrigin {
 impl LoggedProvenance {
     /// The size that it counts in the batch bound, with fixed-width numbers.
     pub fn byte_len(&self) -> usize {
-        Self::byte_len_of(self.arguments.len(), self.fields.len())
-    }
-
-    /// The size of a record with so many arguments and tab fields.
-    pub fn byte_len_of(arguments: usize, fields: usize) -> usize {
-        33 + 2 * 4 + (4 + LoggedOrigin::BYTES) * arguments + LoggedOrigin::BYTES * (1 + fields)
+        33 + 2 * 4
+            + (4 + LoggedOrigin::BYTES) * self.arguments.len()
+            + LoggedOrigin::BYTES * (1 + self.fields.len())
     }
 }
 
@@ -210,6 +207,9 @@ pub struct LoggedEvent {
     /// The session signature, as the log holds it.
     #[serde(default)]
     pub signature: Option<LoggedSignature>,
+    /// What the session stated about the origin of the inputs. A replay keeps
+    /// it. An event that runs now has none, because the server that runs after a
+    /// rollback has to read its entry.
     #[serde(default)]
     pub provenance: Option<Box<LoggedProvenance>>,
 }

@@ -13,7 +13,6 @@ use commonfabric_core_store::{
 
 use crate::{
     HostResult,
-    lifecycle::origins::Origins,
     protocol::{
         EventMessage, EventOutcome, FrameMessage, Identifier, Outcome, ReasonClass, ServerMessage,
     },
@@ -43,9 +42,6 @@ pub struct AdmittedRequest {
     pub(super) queued: QueuedEvent,
     pub(crate) signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     pub(crate) signature: Option<commonfabric_core_store::log::LoggedSignature>,
-    /// What the session stated about the origin of the inputs. The batch gives
-    /// it to the log, which needs classes that the space may not have yet.
-    pub(crate) origins: Option<Origins>,
     pub(super) byte_len: usize,
     fuel: NonZeroU64,
 }
@@ -77,7 +73,6 @@ impl AdmittedRequest {
             rule: None,
             signer: None,
             signature: None,
-            origins: None,
             session,
             message,
             target,

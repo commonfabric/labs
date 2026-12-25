@@ -19,8 +19,6 @@ mod bundle;
 mod gesture;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
-#[path = "support/statements.rs"]
-mod statements;
 
 use commonfabric_core_abi::event_arguments;
 use commonfabric_core_compiler::CompiledPlan;
@@ -1027,68 +1025,6 @@ export const Editor = pattern((s: PatternState<State>) => ({
     app.reload(0).await;
     assert_eq!(app.view(0).one("p").text, "hello");
     app.shutdown().await;
-}
-
-/// The page draws the button only because of a text that its person alone may
-/// read, so a press tells the server something about that text.
-#[tokio::test]
-async fn the_log_has_the_limits_that_a_page_states_with_an_event() {
-    use commonfabric_core_kernel::{Atom, IntegrityAtom};
-    let source = r#"
-import {
-  type Confidential, type CurrentPrincipal, type Default, handler, pattern,
-  type PatternState, type PerUser, UI,
-} from "@commonfabric/pattern-language";
-type Own<T> = PerUser<Confidential<T, readonly [{
-  type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
-}]>>;
-interface State { memo: Own<Default<string, "">>; presses: Default<number, 0> }
-const write = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
-  s.memo = detail.value;
-});
-const press = handler<void, State>((_, s) => { s.presses += 1; });
-export default pattern((s: PatternState<State>) => ({
-  [UI]: <div>
-    <cf-input oncf-input={write(s)} />
-    {s.memo === "Milk" ? <button onClick={press(s)}>Bought</button> : <i>Nothing</i>}
-    <p>{s.presses}</p>
-  </div>,
-}));
-"#;
-    let mut app = Harness::install(compile(source), &[1]).await;
-    for gesture in [edit("Milk"), click("Bought")] {
-        let sent = app.fire(0, gesture).await;
-        assert!(
-            matches!(sent.outcome, Some(Outcome::Committed { .. })),
-            "{:?}",
-            sent.outcome
-        );
-    }
-    assert_eq!(app.view(0).one("p").text, "1");
-    let dir = app.stop().await;
-    let (store, labels, stated) = statements::logged(&installed::path(dir.path(), 7));
-    let [written, pressed] = &stated[..] else {
-        panic!("the page states the origin of both events")
-    };
-    let class = |id| labels.class_shape(id).unwrap();
-    let person = socket::key(1).did().to_string();
-    let [(_, text)] = &written.arguments[..] else {
-        panic!("the field sends one text")
-    };
-    assert!(class(written.trigger.label).is_public());
-    assert!(class(text.label).is_public());
-    assert!(matches!(
-        class(text.label).integrity(),
-        [IntegrityAtom::AuthoredBy { sender, .. }] if *sender == person
-    ));
-    let own = vec![Atom::User(person)];
-    assert!(
-        class(pressed.trigger.label)
-            .confidentiality()
-            .contains(&own)
-    );
-    assert_eq!(pressed.arguments, []);
-    store.park().unwrap();
 }
 
 #[tokio::test]

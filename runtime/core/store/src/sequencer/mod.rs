@@ -71,7 +71,8 @@ pub struct QueuedEvent {
     pub evidence: Option<Vec<u8>>,
     pub admitted_at_ms: i64,
     pub random_seed: [u8; 32],
-    /// What the session stated about the origin of the inputs.
+    /// What the session stated about the origin of the inputs, if the event is
+    /// from the log.
     pub provenance: Option<Box<LoggedProvenance>>,
 }
 
