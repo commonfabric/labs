@@ -304,3 +304,75 @@ async fn trial_a_space_that_closed_opens_again() {
     server.stop().await;
     panic!("TRIAL finished");
 }
+
+/// Only for a trial: the processor time of a save in a space whose main page
+/// exports a list.
+#[tokio::test]
+async fn trial_cost_of_a_save() {
+    const LONG: &str = r#"
+import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface Item {text:string; at:number}
+type State = {open:Default<string,"nothing">; own:Default<string,"none">; count:Default<number,0>; items:Default<Item[],[]>};
+const add = handler<void,State>((_,s)=>{
+    const from = s.count;
+    for (let i = 1; i <= 100; i += 1) s.items.push({text:`Item ${from + i}`, at:from + i});
+    s.count = from + 100;
+});
+const bump = handler<void,State>((_,s)=>{s.open=`${s.open}`==="a" ? "b" : "a";});
+export const Page = pattern((s:PatternState<State>)=>({
+    open:s.open, own:s.own, items:s.items, add:add(s), bump:bump(s), [UI]:<p>{`${s.items.length} items`}</p>
+}));
+"#;
+    fn processor() -> u64 {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let rest = stat.rsplit(')').next().unwrap();
+        let ticks = rest.split_whitespace().skip(11).take(2);
+        ticks.map(|n| n.parse::<u64>().unwrap()).sum()
+    }
+    for size in [100, 10_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), 99).await;
+        let mut owner = server.connect(1).await;
+        let space = space_for_root(&mut owner).await;
+        commit(
+            &mut owner,
+            space,
+            20,
+            SpaceVerb::Grant(person(2), Role::Writer),
+        )
+        .await;
+        let lock = save_as(&mut owner, space, LONG, 31, true).await;
+        let main = instance(&mut owner, space, &lock, 32, &[]).await;
+        designate(&mut owner, main).await;
+        let mut number = 0u32;
+        let mut again = |event: &EventMessage| {
+            number += 1;
+            let mut event = event.clone();
+            event.client_event_id[..4].copy_from_slice(&number.to_le_bytes());
+            event
+        };
+        let add = unit_event(&mut owner, main, "add", 40).await;
+        for _ in 0..size / 100 {
+            result(&invoke(&mut owner, again(&add)).await);
+        }
+        let (_page, shown) = Tab::open(&server, "the main page", main, &lock).await;
+        assert!(paints(&shown, &format!("{size} items")));
+        let looks = pattern(&mut owner, space, LOOKS_UP, 41).await;
+        let app = instance(&mut owner, space, &looks, 42, &[]).await;
+        let _tabs = pages_that_look_up(&server, app, &looks).await;
+        let bump = unit_event(&mut owner, main, "bump", 43).await;
+        for round in 0..5 {
+            let (before, from) = (processor(), std::time::Instant::now());
+            for _ in 0..200 {
+                result(&invoke(&mut owner, again(&bump)).await);
+            }
+            eprintln!(
+                "TRIAL {size} items, round {round}: 200 saves, {} ms processor, {:?}",
+                (processor() - before) * 10,
+                from.elapsed()
+            );
+        }
+        server.stop().await;
+    }
+    panic!("TRIAL finished");
+}
