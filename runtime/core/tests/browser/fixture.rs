@@ -366,7 +366,8 @@ pub fn seek_plan() -> ExecutablePlan {
     plan
 }
 
-/// A plan whose query keeps the rows of the collection whose text is `text`.
+/// A plan whose query keeps the rows of the collection whose text is `text`. As
+/// in a compiled pattern, the filter gets references to the rows.
 #[allow(dead_code)]
 pub fn filter_plan(text: &str) -> ExecutablePlan {
     let mut plan = fixture();
@@ -380,7 +381,7 @@ pub fn filter_plan(text: &str) -> ExecutablePlan {
     let signature = TypeId(bool.0 + 1);
     plan.types.push(TypeDef::Bool);
     plan.types.push(TypeDef::Signature {
-        parameters: vec![ROW],
+        parameters: vec![REF],
         result: bool,
     });
     plan.constants = vec![Constant::Value {
@@ -389,12 +390,27 @@ pub fn filter_plan(text: &str) -> ExecutablePlan {
     }];
     let order = |op: BootstrapLibraryOp| Operation::Library {
         op: LibraryOpId(op as u32),
-        arguments: vec![ValueId(1), ValueId(2)],
+        arguments: vec![ValueId(2), ValueId(3)],
         regex: None,
     };
     let mut predicate = plan.functions[0].clone();
     predicate.signature = signature;
-    predicate.body.instructions.extend([
+    predicate.body.parameters = vec![REF];
+    predicate.body.instructions = vec![
+        instruction(
+            Some(REF),
+            Operation::RowResolve {
+                relation: REL,
+                row: ValueId(0),
+            },
+        ),
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(1),
+                field: KEY,
+            },
+        ),
         instruction(
             Some(INT),
             Operation::Constant {
@@ -407,19 +423,19 @@ pub fn filter_plan(text: &str) -> ExecutablePlan {
         instruction(
             Some(bool),
             Operation::BoolEq {
-                left: ValueId(3),
-                right: ValueId(4),
+                left: ValueId(4),
+                right: ValueId(5),
             },
         ),
-    ]);
+    ];
     predicate.body.exit = Exit::Return {
-        value: Some(ValueId(5)),
+        value: Some(ValueId(6)),
     };
     let function = FunctionId(plan.functions.len() as u32);
     plan.functions.push(predicate);
     let edge = |node| QueryEdge {
         node: NodeId(node),
-        row_type: ROW,
+        row_type: REF,
     };
     let mut query = point_query();
     query.parameters.clear();
@@ -431,7 +447,7 @@ pub fn filter_plan(text: &str) -> ExecutablePlan {
         },
     ]
     .map(|operator| QueryNode {
-        row_type: ROW,
+        row_type: REF,
         operator,
     })
     .into();
