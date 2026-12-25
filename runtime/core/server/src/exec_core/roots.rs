@@ -452,7 +452,7 @@ impl WishInputs {
                 {
                     // A handler does not run on an offer below its floor.
                     let optional = selected.is_some() && eval.optional_wish(input);
-                    let value = eval.as_view().looked_up(input, optional, labels);
+                    let value = checked(eval.as_view().looked_up(input, optional, labels))?;
                     values.insert(input, value);
                     if eval.optional_wish(input)
                         && let Some(label) = eval.withheld_wish(input, labels)

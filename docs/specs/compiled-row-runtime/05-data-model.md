@@ -425,12 +425,13 @@ core reads the wish from a _root instance_.
   (VIEW-79, VIEW-83). In a view neither reads as `undefined`, whatever the
   input's type. A handler, an effect, and a rule go on without an offer that the
   reader may not read: there the input is `undefined` if its type includes
-  that. That `undefined` has the label of everything that decided it and that
-  the reader may read. It does not have the label of what the reader may not
-  read. An offer without the integrity that the wish requires reads as
-  `undefined` in a view if the input's type includes that, and refuses an
-  event whose handler uses it. All of this ends when a commit changes the
-  source, with nothing done by the wisher.
+  that. An offer without the integrity that the wish requires reads as
+  `undefined` in a view and in a query if the input's type includes that, and
+  refuses an event whose handler uses it. Such an `undefined`, and the reason
+  that a guard reads, have the label of everything that decided them and that
+  the reader may read. They do not have the label of what the reader may not
+  read. All of this ends when a commit changes the source, with nothing done by
+  the wisher.
 - **DATA-95.** What a root offers may be a reference to a row or an
   instance in another space, as a home offers a profile that is kept in
   a space of its own. A reference that a handler takes from a wished

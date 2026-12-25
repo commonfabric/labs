@@ -414,10 +414,17 @@ impl Evaluator<'_> {
 
     /// The value of a wish as an expression reads it. A wish without a value
     /// reads as a reason, which only a guard can read (LANG-92). An `optional`
-    /// one whose offer is below its floor reads as absent.
-    pub fn looked_up(&self, id: InputId, optional: bool, labels: &mut LabelDictionary) -> Datum {
-        let value = match self.wish(id, labels) {
-            Ok(value) => return value,
+    /// one whose offer is below its floor reads as absent. Both have the label of
+    /// everything that decided them and that the reader may read (DATA-93).
+    pub fn looked_up(
+        &self,
+        id: InputId,
+        optional: bool,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        let (wish, trace) = labels.traced(|labels| self.wish(id, labels));
+        let value = match wish {
+            Ok(value) => return Ok(value),
             Err(Unavailable::Integrity) if optional => Value::Undefined,
             // Only a mismatch between the two plans is an error (VIEW-79). It
             // depends on no stored value, so every other cause reads as
@@ -427,7 +434,8 @@ impl Evaluator<'_> {
                 _ => UnavailableReason::Refused,
             }),
         };
-        Datum::new(value, labels.public())
+        let label = labels.met(&trace, self.session.clearance());
+        Ok(Datum::new(value, label.map_err(|_| Refusal::Refused)?))
     }
 
     fn wish_integrity<'a>(

@@ -741,8 +741,9 @@ fn read_lookups(
                 let optional = matches!(ty, TypeDef::Optional { .. });
                 let value = values
                     .entry((input, optional))
-                    .or_insert_with(|| eval.looked_up(input, optional, labels));
-                parameters.push((key, value.clone()));
+                    .or_insert_with(|| eval.looked_up(input, optional, labels).ok());
+                // Without the value, the query of the part reads it and is refused.
+                parameters.extend(value.clone().map(|value| (key, value)));
             }
         }
     }

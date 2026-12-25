@@ -3387,7 +3387,7 @@ impl Evaluator<'_> {
                     self.plan.types[parameter.ty.0 as usize],
                     TypeDef::Optional { .. }
                 );
-                Some(self.looked_up(input, optional, labels))
+                Some(self.looked_up(input, optional, labels)?)
             }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)
