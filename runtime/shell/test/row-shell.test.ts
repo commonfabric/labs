@@ -914,9 +914,6 @@ describe("LoadingNotice", () => {
           const line = {
             textContent: "",
             role: "",
-            setAttribute(name: "role", value: string) {
-              line[name] = value;
-            },
             remove: () => lines.delete(line),
           };
           return line;

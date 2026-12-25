@@ -255,7 +255,7 @@ export function mountJoinPage(client: InvitationClient, initialUrl?: string) {
   const preview = document.createElement("button");
   preview.textContent = "Preview invitation";
   const problem = document.createElement("p");
-  problem.setAttribute("role", "alert");
+  problem.role = "alert";
   const join = document.createElement("button");
   join.textContent = "Join";
   const cancel = document.createElement("button");
