@@ -19,6 +19,8 @@ mod asking;
 mod bundle;
 #[path = "support/gesture.rs"]
 mod gesture;
+#[path = "gesture_delivery/missed_changes.rs"]
+mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
 
