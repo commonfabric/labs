@@ -932,11 +932,14 @@ impl<'a> Evaluator<'a> {
         if self.isolated {
             let clearance = self.session.clearance();
             let refused = |_| Refusal::Refused;
-            if labels.can_access_id(clearance, binding).map_err(refused)?
-                && !(cfc::readable(&value, clearance, labels).map_err(refused)?
-                    && self.has_evidence((row.relation, field), &value, labels))
-            {
-                return cfc::withheld(binding, self.session, labels).map_err(refused);
+            if labels.can_access_id(clearance, binding).map_err(refused)? {
+                if !cfc::readable(&value, clearance, labels).map_err(refused)? {
+                    return cfc::withheld(binding, self.session, labels).map_err(refused);
+                }
+                if !self.has_evidence((row.relation, field), &value, labels) {
+                    let reason = Value::Reason(UnavailableReason::Refused);
+                    return Ok(Datum::new(reason, value.label));
+                }
             }
         }
         Ok(value)
