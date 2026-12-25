@@ -126,8 +126,7 @@ struct Lower<'a, 'b> {
     /// The function of each `return` lowered before the end of a pure function.
     /// Its value depends on what the earlier passes of a loop around it read.
     early_returns: Vec<FunctionId>,
-    /// The result of the handler that returns `open(...)` in several places.
-    /// Until the first of them is lowered, the type refers to itself.
+    /// The type of the first `open` that `Lower::opened_type` found.
     opened: Option<TypeId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,

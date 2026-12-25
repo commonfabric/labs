@@ -109,6 +109,9 @@ pub(super) struct Frame {
     /// turn. A view computes an output from the instructions that it needs.
     pub(super) in_turn: bool,
     pub returns: Option<TypeId>,
+    /// The function is a handler that returns `open(...)` in several places, or
+    /// before its end. The functions that it calls have their own frames.
+    pub(super) opens: bool,
     pub(super) return_trace: Trace,
     pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
@@ -170,6 +173,7 @@ impl Frame {
             pure,
             in_turn: !pure,
             returns: None,
+            opens: false,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: false,
@@ -988,22 +992,22 @@ impl<'a> Lower<'a, '_> {
                 _ => return Err(f.fail("unsupported handler context")),
             }
         }
-        let opens = self.graph.facts.opened_handlers.contains(key);
-        if opens {
-            self.plan.interface.opened_handlers.insert(id);
-        }
+        let mut opens = self.graph.facts.opened_handlers.contains(key);
         let several = self.graph.facts.handler_results.get(key).cloned();
         if let Some(result) = &several {
-            f.returns = Some(if opens {
-                // The first `open` gives the type of its row or instance, and
-                // a `return` without a value can come before it.
-                let ty = TypeId(self.plan.types.len() as u32);
-                self.plan.types.push(TypeDef::Optional { value: ty });
-                self.opened = Some(ty);
-                ty
+            f.returns = if opens {
+                let ty = self.opened_type(&mut f, body)?;
+                opens = ty.is_some();
+                ty.map(|ty| match result {
+                    Ty::Optional(_) => self.optional(ty),
+                    _ => ty,
+                })
             } else {
-                self.scalar(result)?
-            });
+                Some(self.scalar(result)?)
+            };
+        }
+        if opens {
+            self.plan.interface.opened_handlers.insert(id);
         }
         let result = match self.body(&mut f, body)? {
             Some(value) => value.ty,
@@ -1051,6 +1055,23 @@ impl<'a> Lower<'a, '_> {
         }
         self.plan.handlers.insert(id, handler);
         Ok(observations)
+    }
+
+    /// Finds the type of the row or instance that a handler opens. The checked
+    /// type does not name the list of a row, so this lowers the body as far as
+    /// the first `open` and drops what that added.
+    fn opened_type(&mut self, f: &mut Frame, body: Body<'a>) -> Result<Option<TypeId>> {
+        let before = self.checkpoint(f);
+        f.opens = true;
+        let mut first = f.clone_with_budget(self.graph.budget)?;
+        first.returns = Some(self.ty(TypeDef::Unit));
+        let lowered = self.body(&mut first, body);
+        self.loop_assignments = None;
+        self.restore(f, &before);
+        match self.opened.take() {
+            Some(ty) => Ok(Some(ty)),
+            None => lowered.map(|_| None),
+        }
     }
 
     pub(super) fn binding(&self, f: &Frame, e: &Expression) -> Option<Binding> {
@@ -2092,6 +2113,7 @@ impl<'a> Lower<'a, '_> {
             pure: f.pure,
             in_turn: f.in_turn,
             returns: f.returns,
+            opens: f.opens,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
@@ -3091,6 +3113,11 @@ impl<'a> Lower<'a, '_> {
             let last = last && index + 1 == statements.len();
             let result = match st {
                 Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
+                Statement::ReturnStatement(r) if f.returns.is_none() && self.no_value(f, r) => {
+                    self.run_returned(f, r)?;
+                    f.block.exit = Exit::Return { value: None };
+                    Some(None)
+                }
                 Statement::ReturnStatement(r) => Some(if let Some(e) = &r.argument {
                     let mut v = if let Some(ty) = f.returns {
                         self.returned(f, e, ty)?
@@ -3131,19 +3158,46 @@ impl<'a> Lower<'a, '_> {
 
     /// Lowers the value of a `return` in a function that returns a `ty`.
     fn returned(&mut self, f: &mut Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<Value> {
-        if self.opened != Some(ty) || self.undefined(f, e) {
+        if !f.opens {
             return self.expected(f, e, ty);
         }
+        if self.undefined(f, e) {
+            return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
+        }
         let value = self.expr(f, e)?;
-        let result = TypeDef::Optional { value: value.ty };
-        let found = &mut self.plan.types[ty.0 as usize];
-        if *found == (TypeDef::Optional { value: ty }) {
-            *found = result;
-        } else if *found != result {
+        let payload = match self.plan.types[ty.0 as usize] {
+            TypeDef::Unit => {
+                // `opened_type` needs no more than this.
+                self.opened = Some(value.ty);
+                return Err(f.fail("the type of the first `open` is found"));
+            }
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        if value.ty != payload {
             let message = crate::types::OPENS_ONE_TYPE;
             return Err(self.graph.error(&f.file, e.span(), "Type error", message));
         }
         self.cast_value(f, value, ty, e.span())
+    }
+
+    /// Whether a `return` gives no value. It can have `undefined`, or a call of
+    /// a function that returns nothing.
+    fn no_value(&self, f: &Frame, r: &ReturnStatement) -> bool {
+        let Some(e) = &r.argument else {
+            return true;
+        };
+        self.undefined(f, e)
+            || matches!(e.get_inner_expression(), Expression::CallExpression(call)
+                if matches!(self.graph.checked(&f.file, call.span), Ok(Ty::Void | Ty::Undefined)))
+    }
+
+    /// Lowers the call in a `return` that gives no value.
+    fn run_returned(&mut self, f: &mut Frame, r: &'a ReturnStatement<'a>) -> Result<()> {
+        match &r.argument {
+            Some(e) if !self.undefined(f, e) => self.action(f, e),
+            _ => Ok(()),
+        }
     }
 
     /// Ends a function where it returns no value. The type checker has found
@@ -3247,7 +3301,8 @@ impl<'a> Lower<'a, '_> {
             Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
             Statement::BlockStatement(b) => self.statements(f, &b.body),
-            Statement::ReturnStatement(r) if r.argument.is_none() && !f.path.is_empty() => {
+            Statement::ReturnStatement(r) if !f.path.is_empty() && self.no_value(f, r) => {
+                self.run_returned(f, r)?;
                 f.block.exit = Exit::Return { value: None };
                 Ok(())
             }
