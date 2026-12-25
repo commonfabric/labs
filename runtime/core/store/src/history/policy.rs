@@ -237,12 +237,13 @@ impl Policy {
             None,
             Action::Inspect,
         )?;
-        if !self.failures.is_empty() {
-            return Err(Error::Floors(std::mem::take(&mut self.failures)));
-        }
+        let failures = std::mem::take(&mut self.failures);
         let raised = FactoredLabel::new(std::mem::take(&mut self.raised), vec![])?;
         if !reader.allows(&raised) {
             return Err(Error::Unauthorized(actor));
+        }
+        if !failures.is_empty() {
+            return Err(Error::Floors(failures));
         }
         Ok(())
     }

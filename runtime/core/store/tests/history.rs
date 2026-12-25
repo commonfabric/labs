@@ -978,6 +978,24 @@ fn effect() -> OutboxEntry {
 }
 
 #[test]
+fn a_branch_names_a_failed_floor_only_to_a_reader() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = setup(&dir.path().join("test"));
+    submit(&mut s, 1, writes(vec![row(1, 10)], &[]));
+    let mut b = Branch::fork(&mut s, WRITER, 7, 1).unwrap();
+    let proposed = declaration(&["member"], Some("author"));
+    b.tighten(&mut s, OWNER, P, proposed).unwrap();
+    let read = |people: &[Atom]| {
+        let clearance = Clearance::new(&make_principal(10, people), &[], Default::default());
+        b.get(&s, WRITER, &clearance, R, &[1; 32]).map(|_| ())
+    };
+    assert!(matches!(read(&[]), Err(Error::Unauthorized(WRITER))));
+    let member = [Atom::User("member".into())];
+    assert!(matches!(read(&member), Err(Error::Floors(_))));
+}
+
+#[test]
 fn branch_snapshot_and_live_authority() {
     use commonfabric_core_kernel::{Clearance, make_principal};
     let dir = tempfile::tempdir().unwrap();
