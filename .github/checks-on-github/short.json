@@ -13,23 +13,5 @@
         "previous": [
             "0bb94ca639"
         ]
-    },
-    {
-        "pulls": [
-            10985
-        ],
-        "kinds": [
-            "rust 1/2",
-            "rust 2/2",
-            "clippy",
-            "previous deployment",
-            "own checks"
-        ],
-        "previous": [
-            "0bb94ca639"
-        ],
-        "extra": [
-            "patterns"
-        ]
     }
 ]
