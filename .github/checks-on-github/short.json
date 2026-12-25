@@ -1,22 +1,9 @@
 [
     {
         "pulls": [
-            11208
+            "three-compiler-changes"
         ],
-        "kinds": [
-            "previous deployment",
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
-        ],
-        "previous": [
-            "ada0fd8007"
-        ]
-    },
-    {
-        "pulls": [
-            11301
-        ],
+        "commit": "d768eebff7e7a096e9d96b4f838369ff2c22a3f5",
         "kinds": [
             "previous deployment",
             "rust 1/2",
@@ -33,7 +20,22 @@
     },
     {
         "pulls": [
-            11334
+            "text-editor-lookups"
+        ],
+        "commit": "a040e1a024fbadcba46998f494a966a984e0395f",
+        "kinds": [
+            "previous deployment",
+            "rust 1/2",
+            "rust 2/2",
+            "clippy"
+        ],
+        "previous": [
+            "ada0fd8007"
+        ]
+    },
+    {
+        "pulls": [
+            11251
         ],
         "kinds": [
             "previous deployment",
