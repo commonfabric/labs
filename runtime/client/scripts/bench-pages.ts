@@ -64,7 +64,10 @@ const callSchema = z.strictObject({
   /** How often each caller repeats the call. */
   times: z.int().positive().default(1),
 
-  /** The exported list for whose rows to repeat the call, instead of `times`. */
+  /**
+   * The exported list for whose rows to repeat the call, instead of `times`.
+   * `$sources` stands for the instances of the page's `sources`.
+   */
   rows: z.string().optional(),
 
   /** Who calls it: the person who opens the page, or each visitor in turn. */
@@ -73,42 +76,61 @@ const callSchema = z.strictObject({
 
 type Call = z.infer<typeof callSchema>;
 
-const listSchema = z.strictObject({
-  /** The directory of the entries, relative to the list. */
-  root: z.string(),
-  pages: z.array(z.strictObject({
-    name: z.string(),
-    entry: z.string(),
+/** An instance of an entry that the benchmark makes and fills. */
+const instanceSchema = z.strictObject({
+  entry: z.string(),
 
-    /** The compiler's root for this entry, relative to the list's root. */
-    root: z.string().optional(),
+  /** The compiler's root for this entry, relative to the list's root. */
+  root: z.string().optional(),
 
-    /** The arguments of the instance. `$me` stands for the person's DID. */
-    bindings: z.record(z.string(), z.json()).default({}),
+  /** The arguments of the instance. `$me` stands for the person's DID. */
+  bindings: z.record(z.string(), z.json()).default({}),
 
-    /** The exported verbs that fill the page before its first opening. */
-    calls: z.array(callSchema).default([]),
-
-    /** What is done on the page after its first opening. */
-    setup: z.array(stepSchema).default([]),
-
-    /**
-     * The accessible names of the controls to press in one round, which must
-     * lead back to where it began. A final `*` stands for any ending. A round
-     * can also fill in fields, which is not timed.
-     */
-    presses: z.array(z.union([z.string(), fillSchema])),
-
-    /**
-     * How many other people have the page open in a second series of rounds.
-     * They may write to the space.
-     */
-    visitors: z.int().min(0).default(0),
-  })),
+  /** The exported verbs that fill the instance before the first opening. */
+  calls: z.array(callSchema).default([]),
 });
 
-type List = z.infer<typeof listSchema>;
-type Listed = List["pages"][number];
+const pageSchema = instanceSchema.extend({
+  name: z.string(),
+
+  /**
+   * An instance that is made in each of `spaces` other spaces. A call with the
+   * rows `$sources` hands their addresses to the page.
+   */
+  sources: instanceSchema.extend({ spaces: z.int().positive() }).optional(),
+
+  /** What is done on the page after its first opening. */
+  setup: z.array(stepSchema).default([]),
+
+  /**
+   * The accessible names of the controls to press in one round, which must
+   * lead back to where it began. A final `*` stands for any ending. A round
+   * can also fill in fields, which is not timed.
+   */
+  presses: z.array(z.union([z.string(), fillSchema])),
+
+  /**
+   * How many other people have the page open in a second series of rounds.
+   * They may write to the space.
+   */
+  visitors: z.int().min(0).default(0),
+}).refine(
+  ({ calls, sources }) => sources || calls.every((c) => c.rows !== "$sources"),
+  { error: "A call names `$sources`, but the page has none" },
+).refine(
+  ({ sources }) =>
+    !sources?.calls.some((c) => c.by === "visitors" || c.rows === "$sources"),
+  { error: "A source has neither visitors nor sources" },
+);
+
+/** The file that names the pages, such as `runtime/client/bench/pages.json`. */
+export const listSchema = z.strictObject({
+  /** The directory of the entries, relative to the list. */
+  root: z.string(),
+  pages: z.array(pageSchema),
+});
+
+type Listed = z.infer<typeof pageSchema>;
 
 /** What the server did for a request, as `CF_WORK_LOG` reports it. */
 const workSchema = z.object({
@@ -186,7 +208,8 @@ export function sumWork(lines: string[]): Work {
  * Waits until the page and the server have been quiet for a while. A busy
  * machine makes longer pauses in the middle of the work, so the wait is twice the
  * longest pause so far, within limits. A page that never rests, such as one with a
- * clock, is taken as it is after some time.
+ * clock, is taken as it is after some time. After an input, `answered` also waits
+ * for the server's answer to it, and counts only the pause that follows the input.
  */
 async function quiet(page: Page, answered = false) {
   const from = await page.evaluate(() => performance.now());
@@ -199,7 +222,7 @@ async function quiet(page: Page, answered = false) {
           return false;
         }
       }
-      let last = document.pageBench.click ?? 0;
+      let last = document.pageBench.click ?? (answered ? from : 0);
       let longest = 0;
       const times = [...changes, ...messages].map(({ at }) => at)
         .filter((at) => at > last).sort((a, b) => a - b);
@@ -242,13 +265,15 @@ function control(page: Page, name: string) {
     .or(page.locator("summary", { hasText: exact })).first();
 }
 
-/** Types into the field with an accessible name. */
+/** Types into the field with an accessible name, and waits for the answer. */
 async function fill(page: Page, name: string, text: string) {
   const field = page.getByLabel(name, { exact: true }).first();
   await field.waitFor();
   // The `cf-` fields hold the native one in their shadow root.
   const native = field.locator("input, textarea");
+  await page.evaluate(() => document.pageBench.reset());
   await (await native.count() ? native.first() : field).fill(text);
+  await quiet(page, true);
 }
 
 /** Opens a page and returns when its parts appeared. */
@@ -382,7 +407,9 @@ export function regressions(accepted: Accepted, measured: Accepted): string[] {
   for (const [name, { load, presses }] of Object.entries(measured)) {
     const before = accepted[name];
     if (!before) {
-      found.push(name + ": no accepted work");
+      // With the counts, a run on another machine is enough to accept the page.
+      const work = JSON.stringify(measured[name]);
+      found.push(`${name}: no accepted work, measured ${work}`);
       continue;
     }
     compare(name, before.load, load);
@@ -504,10 +531,20 @@ export function fillIn(value: z.core.util.JSONType, n: number, row?: string) {
 /** Runs `cf` and returns its output. */
 type Cf = (...args: string[]) => Promise<string>;
 
-/** Calls a verb of an instance as often as the list says. */
-export async function callVerb(call: Call, instance: string, callers: Cf[]) {
+/**
+ * Calls a verb of an instance as often as the list says. `sources` holds the
+ * addresses that `$sources` stands for.
+ */
+export async function callVerb(
+  call: Call,
+  instance: string,
+  callers: Cf[],
+  sources: string[] = [],
+) {
   let rows: (string | undefined)[] = Array(call.times).fill(undefined);
-  if (call.rows !== undefined) {
+  if (call.rows === "$sources") {
+    rows = sources;
+  } else if (call.rows !== undefined) {
     const { edits } = parsed(
       z.object({
         edits: z.array(z.object({
@@ -563,32 +600,50 @@ interface Installed {
   instance: string;
 }
 
-/** Installs a pattern in a new space and fills it with data. */
+/** Makes an instance of a pattern in a new space and returns its address. */
+async function instantiate(
+  cf: Cf,
+  me: string,
+  root: string,
+  listed: z.infer<typeof instanceSchema>,
+): Promise<string> {
+  const { address: space } = parsed(
+    z.object({ address: z.string() }),
+    await cf("create"),
+  );
+  const base = join(root, listed.root ?? ".");
+  const { lineage } = parsed(
+    z.object({ lineage: z.string() }),
+    await cf(
+      ...["save", space, join(root, listed.entry), "--root", base, "--first"],
+    ),
+  );
+  const bindings = JSON.stringify(listed.bindings).replaceAll(
+    '"$me"',
+    () => JSON.stringify(me),
+  );
+  const { instance } = parsed(
+    z.object({ instance: z.string() }),
+    await cf("instantiate", space, lineage, "--bindings", bindings),
+  );
+  return instance;
+}
+
+/** Installs a page and its sources, and fills them with data. */
 async function install(
   { local, identity, person, others, cf }: Deployment,
   root: string,
   page: Listed,
 ): Promise<Installed> {
   const mine = cf(person);
-  const { address: space } = parsed(
-    z.object({ address: z.string() }),
-    await mine("create"),
-  );
-  const base = join(root, page.root ?? ".");
-  const { lineage } = parsed(
-    z.object({ lineage: z.string() }),
-    await mine(
-      ...["save", space, join(root, page.entry), "--root", base, "--first"],
-    ),
-  );
-  const bindings = JSON.stringify(page.bindings).replaceAll(
-    '"$me"',
-    () => JSON.stringify(person.key.did),
-  );
-  const { instance } = parsed(
-    z.object({ instance: z.string() }),
-    await mine("instantiate", space, lineage, "--bindings", bindings),
-  );
+  const sources: string[] = [];
+  for (let i = 0; page.sources && i < page.sources.spaces; i++) {
+    const { did } = person.key;
+    const source = await instantiate(mine, did, root, page.sources);
+    for (const call of page.sources.calls) await callVerb(call, source, [mine]);
+    sources.push(source);
+  }
+  const instance = await instantiate(mine, person.key.did, root, page);
   const address = parseAddressStrict(instance);
   if (!address.space || address.entity?.kind !== "row") {
     throw new Error("Unexpected address " + instance);
@@ -609,7 +664,7 @@ async function install(
   for (const call of page.calls) {
     const callers = call.by === "visitors" ? visitors : [person];
     if (!callers.length) throw new Error("The page has no visitors");
-    await callVerb(call, instance, callers.map(cf));
+    await callVerb(call, instance, callers.map(cf), sources);
   }
   return installed;
 }
@@ -672,12 +727,16 @@ async function main() {
     }
     const [person, ...others] = people;
     const home = join(temp, "server");
+    const spaces = pages.reduce(
+      (sum, { sources }) => sum + 1 + (sources?.spaces ?? 0),
+      0,
+    );
     const { deployment: identity } = parsed(
       z.object({ deployment: z.string() }),
       await output(binary, [
         ...["init", home, "--creator-key", person.file],
         ...["--listen", "127.0.0.1:0"],
-        ...["--creator-limit", String(pages.length + 10)],
+        ...["--creator-limit", String(spaces + 10)],
       ]),
     );
     const logPath = join(temp, "work.jsonl");
@@ -686,6 +745,9 @@ async function main() {
     const serve = (visit: (local: string) => Promise<void>) =>
       withServer(binary, ["serve", home, "--assets", assets], visit, {
         CF_WORK_LOG: logPath,
+        // One person saves a pattern in every space, which on a fast machine is
+        // more than the 30 that a server compiles for a person in a minute.
+        CF_COMPILE_PER_MINUTE: "1000",
       });
     const client = (local: string) => ({ file }: Person): Cf => (...args) =>
       output(binary, [
@@ -737,7 +799,6 @@ async function main() {
             for (const step of listed.setup) {
               if ("press" in step) await press(page, step.press);
               else await fill(page, step.fill, step.text);
-              await quiet(page, true);
             }
             const samples: Samples = { first, loads: [], presses: {} };
             for (let i = 0; i < iterations; i++) {
@@ -748,7 +809,6 @@ async function main() {
                 for (const step of listed.presses) {
                   if (typeof step === "object") {
                     await fill(page, step.fill, step.text);
-                    await quiet(page, true);
                     continue;
                   }
                   (samples.presses[step + label] ??= []).push(
