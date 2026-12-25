@@ -350,6 +350,10 @@ fn a_function_can_end_with_a_change() {
             "const act = ({state}) => {{ if (s.gate) return set(s); s.visible = 1; }}; const set = ({state}) => {{ s.visible = 3; }};"
         ),
         format!("const act = ({state}) => {{ return s.visible = 3; }};"),
+        format!("const act = function ({state}) {{ return s.visible = 3; }};"),
+        format!(
+            "const act = function ({state}) {{ return set(s, 3); }}; const set = function ({state}, n: number) {{ return s.visible = n; }};"
+        ),
         format!(
             "const act = ({state}) => {{ return set(s, 3); }}; const set = ({state}, n: number) => s.visible = n;"
         ),
@@ -365,8 +369,13 @@ fn a_function_can_end_with_a_change() {
         ));
     }
     let set = format!("const set = ({state}) => s.visible = 3;");
+    let stored = format!("const set = function ({state}) {{ return s.visible = 3; }};");
     let number = format!("const set = ({state}): number => s.visible = 3;");
-    for (helper, body) in [(&set, "const n = set(s);"), (&number, "set(s);")] {
+    for (helper, body) in [
+        (&set, "const n = set(s);"),
+        (&stored, "const n = set(s);"),
+        (&number, "set(s);"),
+    ] {
         let d = refused(&handler_with(helper, body), "PLAN-61");
         assert!(d.message.contains("gives no value here"), "{body} {d:?}");
     }
