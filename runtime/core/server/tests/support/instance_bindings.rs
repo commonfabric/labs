@@ -2664,7 +2664,7 @@ impl Wishing {
 
 /// Makes a branch at the last batch, which the history of the space lists. A
 /// reported position can be lower, because not every batch advances it.
-async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
+pub(super) async fn fork_now(owner: &mut Socket, space: Space, n: u8) -> u64 {
     let history = ids(&rows(owner, space, 10, None).await);
     let listed = |batch: &u64| history.contains(&content_hash(&batch.to_le_bytes()));
     let batch = (1..).take_while(listed).last().unwrap();
