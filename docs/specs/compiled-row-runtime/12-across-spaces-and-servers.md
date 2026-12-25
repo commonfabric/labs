@@ -427,11 +427,13 @@ over authenticated peer connections as follows:
   because an earlier delivery can have run.
 - **XSPACE-70.** The called space checks a delegated or narrowed session as it
   checks one that calls the verb directly: which spaces, role and verbs its
-  grant covers, and whether the grant still holds. The runtime does not store
-  the grant. If the session ends, the server restarts, or the calling space is
-  opened again after a failure, before the call runs, the call is refused as
-  `unavailable`. What the call changed can make an event of a rule due, in the
-  called space or in another one. An event that runs as the creator of its
+  grant covers. The server stores these limits with the call, and neither the
+  session's keys nor its chain. If the session or its grant ends, the server
+  restarts, or the calling space is opened again after a failure, before the
+  call runs, the call runs with the same limits (IDENT-20). The person's own
+  access is checked then. A call whose limits the server cannot read is refused
+  as `unavailable`. What the call changed can make an event of a rule due, in
+  the called space or in another one. An event that runs as the creator of its
   instance does not depend on that session (VIEW-90). An event that has the
   principal of the person, as that of an `agent` call has, has the limits of the
   same session, also after that session has ended. A session that has all of the

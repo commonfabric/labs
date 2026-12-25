@@ -17,6 +17,7 @@ use crate::{
     },
     exec_core::Retry,
     interconnect::GateRefusal,
+    lifecycle::chain::SessionLimits,
     persistence,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -56,9 +57,7 @@ pub(in crate::directory) struct Calls {
     /// The sessions to answer, by the sequence of the call. They are not
     /// durable. A client that reconnects sends its event or a query again.
     callers: BTreeMap<u64, Vec<Caller>>,
-    /// The sessions that made the calls, by the sequence of the call. A grant
-    /// is not durable, so a call that it limits is refused if its session has
-    /// ended or the server has restarted.
+    /// The sessions that made the calls, by the sequence of the call.
     makers: BTreeMap<u64, Weak<Peer>>,
 }
 
@@ -244,6 +243,8 @@ pub(in crate::directory) struct Delivery {
     /// the call ends without it.
     program: Result<super::super::compose::Program, Disposition>,
     maker: Option<Weak<Peer>>,
+    /// The server's own session with the limits of the one that made the call.
+    kept: Option<Arc<Peer>>,
 }
 
 impl Delivery {
@@ -251,10 +252,13 @@ impl Delivery {
         PrincipalId(self.call.principal)
     }
 
-    /// The session that made the call, while it is open.
+    /// The session that made the call. Once it has ended, the server's own
+    /// session with the same limits, because the server has accepted the call
+    /// (IDENT-20). None if the call has only its person.
     pub(in crate::directory) fn maker(&self) -> Option<Arc<Peer>> {
         let maker = self.maker.as_ref().and_then(Weak::upgrade);
-        maker.filter(|peer| peer.active())
+        let open = maker.filter(|peer| peer.active() && peer.verified.live(now()).is_ok());
+        open.or_else(|| self.kept.clone())
     }
 
     /// Whose authority a rule in a third space has if it reads what the call
@@ -262,7 +266,8 @@ impl Delivery {
     /// its grant limits the rule too.
     pub(in crate::directory) fn cause(&self, maker: Option<&Arc<Peer>>) -> RuleCause {
         match maker {
-            Some(peer) => RuleCause::session(peer),
+            Some(peer) if !peer.detached => RuleCause::session(peer),
+            Some(peer) => RuleCause::detached(RuleWriter::new(self.principal(), Some(peer))),
             None => RuleCause::detached(RuleWriter {
                 actor: self.principal(),
                 session: None,
@@ -1065,9 +1070,11 @@ impl Live {
             event: &record.event,
         };
         let space = call.to.space;
+        let limits = peer.verified.limits();
+        let limits = limits.map(|limits| (&limits.name, limits.bytes.as_slice()));
+        let review = record.review.as_ref();
         let (mut store, resume) = self.core.pause_rows()?;
-        let sequence =
-            store.write(|w| table::insert(w, cause, &space, &bytes, record.review.as_ref()))?;
+        let sequence = store.write(|w| table::insert(w, cause, &space, &bytes, review, limits))?;
         self.core = resume(store)?;
         if let Some(edits) = &mut edits {
             edits.wait(self.engine.as_mut(), peer, target.instance, sequence);
@@ -1122,8 +1129,14 @@ impl Live {
             let reason = call::Reason::new(ReasonClass::Unavailable);
             Disposition::Refused { reason }
         });
+        let kept = match pending.limits {
+            Some((name, bytes)) => SessionLimits::read(name, bytes),
+            None => None,
+        };
+        let kept = kept.map(|limits| Peer::limited(&limits)).transpose()?;
         Ok(Some(Delivery {
             sequence: pending.sequence,
+            kept,
             key,
             program,
             maker: self
@@ -1250,6 +1263,7 @@ impl Live {
         let required = verb_role(provider.plan.executable(), handler);
         let maker = delivery.maker();
         let session = maker.as_deref().filter(|_| call.limited);
+        // An earlier server did not store the limits.
         if call.limited && session.is_none() {
             return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
         }
@@ -1261,9 +1275,6 @@ impl Live {
             let plan = provider.plan.executable();
             if !follow::permits(Some(&self.core), &peer.verified, plan, verb) {
                 return Ok((self, Delivered::refused(ReasonClass::NotFound)));
-            }
-            if peer.verified.live(now()).is_err() {
-                return Ok((self, Delivered::refused(ReasonClass::Policy)));
             }
         }
         let installed = self.installation(id, actor, row.plan)?;

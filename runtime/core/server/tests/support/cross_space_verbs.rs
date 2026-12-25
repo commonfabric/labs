@@ -2161,28 +2161,34 @@ export const View = pattern((s:PatternState<State>)=>({
     spaces.stop().await;
 }
 
-/// The grant ends with the session, and the server does not store it.
+/// The session of the agent ends with the server. Its limits hold for the call,
+/// and nothing else that the person may do.
 #[tokio::test]
-async fn a_waiting_call_by_an_agent_is_refused_after_a_restart() {
-    let mut spaces = Spaces::new(VIEW).await;
-    let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
-    spaces.restart(broken).await;
-    let everything = || scope(&[10, 11], Covered::All, Ceiling::Writer);
-    spaces.tab = agent(&spaces, everything()).await;
-    let event = spaces.exported("addOne", []);
-    send(&mut spaces, &event).await;
-    assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
-    let repaired = |s: &Spaces| repair(&s.database(s.board));
-    spaces.restart(repaired).await;
-    let mut agent = agent(&spaces, everything()).await;
-    let called = reply(&mut agent, event).await;
-    assert_eq!(
-        refused(&called),
-        Some(ReasonClass::Unavailable),
-        "{called:?}"
-    );
-    spaces.count(0.0).await;
-    spaces.stop().await;
+async fn a_waiting_call_by_an_agent_keeps_its_limits_after_a_restart() {
+    let both = scope(&[10, 11], Covered::All, Ceiling::Writer);
+    let view = scope(&[11], Covered::All, Ceiling::Writer);
+    for (scope, refusal) in [(both, None), (view, Some(ReasonClass::NotFound))] {
+        let mut spaces = Spaces::new(VIEW).await;
+        let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+        spaces.restart(broken).await;
+        // An earlier call of the person keeps the agent's waiting in each case.
+        let first = spaces.exported("addOne", []);
+        send(&mut spaces, &first).await;
+        assert_eq!(settled(&mut spaces, &first).await, SettledState::Admitted);
+        spaces.tab = agent(&spaces, scope.clone()).await;
+        let event = spaces.exported("addOne", []);
+        send(&mut spaces, &event).await;
+        assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+        let repaired = |s: &Spaces| repair(&s.database(s.board));
+        spaces.restart(repaired).await;
+        let mut agent = agent(&spaces, scope.clone()).await;
+        let called = reply(&mut agent, event).await;
+        assert_eq!(refused(&called), refusal, "{scope:?} {called:?}");
+        spaces
+            .count(if refusal.is_none() { 4.0 } else { 2.0 })
+            .await;
+        spaces.stop().await;
+    }
 }
 
 #[tokio::test]
