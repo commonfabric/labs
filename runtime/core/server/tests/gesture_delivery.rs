@@ -5742,6 +5742,8 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
         for button in ["Edit", "Drop spare", "Drop linked"] {
             let mut times = Vec::new();
             for _ in 0..100 {
+                // A person can send 100 events a second.
+                tokio::time::sleep(std::time::Duration::from_millis(12)).await;
                 let began = std::time::Instant::now();
                 let done = app.fire(0, click(button)).await;
                 times.push(began.elapsed().as_secs_f64() * 1000.0);
