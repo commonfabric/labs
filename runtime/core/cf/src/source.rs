@@ -119,8 +119,28 @@ pub async fn save(client: &mut Client, address: &Address, mut save: Save) -> Res
     }
 
     let reply = client.send_save(address, save).await?;
+    check_lock(&reply)?;
+    Ok(reply)
+}
+
+/// Saves as the same save did that this client got no answer for, if there is
+/// one, and returns its result. Otherwise sends `save`.
+pub async fn save_again(client: &mut Client, address: &Address, save: Save) -> Result<Json> {
+    if let Some(id) = client.unanswered_save(address, &save)? {
+        let reply = client.replay(id).await?;
+        // The server no longer keeps what became of it. The revision that the
+        // new save names still protects a change that it cannot tell about.
+        if reply["status"] != "unknowable" {
+            check_lock(&reply)?;
+            return Ok(reply);
+        }
+    }
+    self::save(client, address, save).await
+}
+
+fn check_lock(reply: &Json) -> Result<()> {
     if let Some(text) = reply["lock"].as_str() {
         PlanLock::parse(text).map_err(|_| "Invalid returned lock")?;
     }
-    Ok(reply)
+    Ok(())
 }

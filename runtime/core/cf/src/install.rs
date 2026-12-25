@@ -152,19 +152,19 @@ pub async fn save(client: &mut Client, cli: &Cli, args: &Install) -> Result<Valu
             if args.watch {
                 previous = Some(bundle.modules.clone());
             }
-            let mut result = crate::source::save(
-                client,
-                &space,
-                Save {
-                    condition: revision.map_or(Condition::First, Condition::Revision),
-                    edits: args.rename.iter().chain(&args.retire).cloned().collect(),
-                    update_lock: lock.is_some() && (args.update_lock || args.watch),
-                    bundle,
-                    check,
-                    event_id: event_id(cli)?,
-                },
-            )
-            .await?;
+            let save = Save {
+                condition: revision.map_or(Condition::First, Condition::Revision),
+                edits: args.rename.iter().chain(&args.retire).cloned().collect(),
+                update_lock: lock.is_some() && (args.update_lock || args.watch),
+                bundle,
+                check,
+                event_id: event_id(cli)?,
+            };
+            // A caller that names the event decides itself what to send again.
+            let mut result = match cli.event_id {
+                Some(_) => crate::source::save(client, &space, save).await?,
+                None => crate::source::save_again(client, &space, save).await?,
+            };
             describe_refusal(&mut result, args.json);
             if result["status"] == "committed" && !check && (path.is_some() || args.watch) {
                 let text = result["lock"].as_str().ok_or("Missing committed lock")?;

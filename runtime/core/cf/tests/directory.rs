@@ -601,6 +601,71 @@ fn a_source_only_edit_invalidates_the_revision_for_check_and_save() {
     assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
 }
 
+#[test]
+fn a_save_that_got_no_answer_is_sent_again_and_gives_its_result() {
+    let s = Server::start();
+    let (space, first) = release_fixture(&s);
+    let dir = s.dir.path();
+    let path = dir.join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let saved = s.ok(&save);
+    assert_eq!(saved["revision"], 2);
+    // The answer did not arrive: nothing on this side knows of the save.
+    let receipt = dir
+        .join("journal")
+        .join(saved["client_event_id"].as_str().unwrap())
+        .with_extension("receipt");
+    let forget_files = || {
+        fs::write(dir.join("lock"), first["lock"].as_str().unwrap()).unwrap();
+        fs::remove_file(dir.join("lock.revisions")).unwrap();
+    };
+    fs::remove_file(&receipt).unwrap();
+    forget_files();
+    let again = s.ok(&save);
+    for field in ["client_event_id", "revision", "plan_hash", "lock"] {
+        assert_eq!(again[field], saved[field], "{field}");
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("lock")).unwrap(),
+        saved["lock"].as_str().unwrap()
+    );
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+
+    // With the answer known, the same command is a save of its own.
+    forget_files();
+    assert_eq!(s.run(1, &save, 26)["revision"], 2);
+
+    // Other source, another caller's event and another person do not get it.
+    fs::remove_file(&receipt).unwrap();
+    let id = "77".repeat(32);
+    let named = [&["--event-id", &id], &save[..]].concat();
+    assert_eq!(s.run(1, &named, 26)["revision"], 2);
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    assert_eq!(s.run(2, &save, 26)["revision"], 2);
+    fs::write(&path, format!("{original}\n// List of cakes.\n")).unwrap();
+    assert_eq!(s.run(1, &save, 26)["revision"], 2);
+    assert_eq!(field(&s.ok(&["lineages", &space]), "3"), 2);
+}
+
+#[test]
+fn a_save_refused_for_a_missing_right_succeeds_after_the_grant() {
+    let s = Server::start();
+    let (space, _) = release_fixture(&s);
+    let path = s.dir.path().join("main.tsx");
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("{original}\n// List of donuts.\n")).unwrap();
+    s.ok(&["grant", &space, &did(2), "reader", "--confirm-stdin"]);
+    let save = ["save", &space, "main.tsx", "--lock", "lock", "--revision"];
+    let save = [&save[..], &["1"]].concat();
+    let output = s.command(2, &save).output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    s.ok(&["grant", &space, &did(2), "owner", "--confirm-stdin"]);
+    assert_eq!(s.run(2, &save, 0)["revision"], 2);
+}
+
 /// Writes `main.tsx` in a working copy. `body` changes the handler and leaves
 /// every declaration, and so the lock, as it is.
 fn edit_handler(server: &Server, copy: &str, body: &str) {

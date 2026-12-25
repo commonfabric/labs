@@ -13,6 +13,7 @@ use commonfabric_core_protocol::outcome::{self, Disposition};
 use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage, Outcome};
 use commonfabric_core_protocol::{
     MAX_FRAME_BYTES,
+    administration::Options,
     outcome_query::{OutcomeQuery, Settled, SettledState, branch_target},
     payload::{blob, boolean, optional},
     source::SourceMessage,
@@ -493,12 +494,12 @@ impl Journal {
         Ok(removed)
     }
 
-    /// Lists receipts and pending requests without exposing arguments or proofs.
-    pub fn list(&self, pending_only: bool) -> Result<Vec<Json>> {
+    /// The event IDs of the requests, or only of those without a receipt.
+    fn ids(&self, pending_only: bool) -> Result<Vec<Id>> {
         if !self.0.try_exists()? {
             return Ok(vec![]);
         }
-        let mut entries = Vec::new();
+        let mut ids = Vec::new();
         for file in fs::read_dir(&self.0)? {
             let path = file?.path();
             if path.extension().is_none_or(|ext| ext != "entry") {
@@ -511,10 +512,19 @@ impl Journal {
             else {
                 continue;
             };
-            let receipt = self.0.join(format!("{}.receipt", hex::encode(id)));
-            if pending_only && receipt.try_exists()? {
+            if pending_only && path.with_extension("receipt").try_exists()? {
                 continue;
             }
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Lists receipts and pending requests without exposing arguments or proofs.
+    pub fn list(&self, pending_only: bool) -> Result<Vec<Json>> {
+        let mut entries = Vec::new();
+        for id in self.ids(pending_only)? {
+            let receipt = self.0.join(format!("{}.receipt", hex::encode(id)));
             let entry = self.load(id)?;
             let outcome: Json = if receipt.try_exists()? {
                 serde_json::from_reader(File::open(receipt)?)?
@@ -625,6 +635,51 @@ impl Client {
             Err(e) if matches!(e.downcast_ref(), Some(ClientError::JournalUnknown(_))) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Finds a journaled save without a receipt that is `request` under another
+    /// event and that the server still answers. Of several, returns the oldest,
+    /// because the others met the revision that it raised.
+    pub(crate) fn pending_save(
+        &self,
+        address: &Address,
+        request: &(SourceMessage, Options),
+    ) -> Result<Option<Id>> {
+        let mut found: Option<Entry> = None;
+        for id in self.journal.ids(true)? {
+            // Another process can clear an entry, and a damaged one is no save.
+            let Ok(entry) = self.entry(id) else { continue };
+            if entry.verb != "save"
+                || entry.target != address.to_string()
+                || entry.branch != self.branch
+                || now().saturating_sub(entry.timestamp) >= self.retry_window_ms
+                || found
+                    .as_ref()
+                    .is_some_and(|f| f.timestamp <= entry.timestamp)
+            {
+                continue;
+            }
+            let Some((mut message, mut options)) = SourceMessage::decode_with(&entry.request)
+            else {
+                continue;
+            };
+            if let (
+                SourceMessage::SavePattern { request_id, .. },
+                SourceMessage::SavePattern {
+                    request_id: other, ..
+                },
+            ) = (&mut message, &request.0)
+            {
+                *request_id = *other;
+            }
+            options
+                .client_event_id
+                .clone_from(&request.1.client_event_id);
+            if (&message, &options) == (&request.0, &request.1) {
+                found = Some(entry);
+            }
+        }
+        Ok(found.map(|entry| entry.client_event_id))
     }
 
     /// Returns the original creation time and arguments for recovery on
