@@ -3066,7 +3066,12 @@ impl Execution<'_> {
                     let value = Datum::new(value.clone(), owner.clone());
                     (slot, value)
                 });
-                Datum::new(Value::Record(values.collect()), owner.clone())
+                let argument = Datum::new(Value::Record(values.collect()), owner.clone());
+                // That the handler ran shows the request, even if it reads no
+                // argument.
+                trigger = owner;
+                evaluator.trigger = Some(&trigger);
+                argument
             }
             Input::Issue(peer, id, _, arg, source) => {
                 let rule = &plan.rules[&id];

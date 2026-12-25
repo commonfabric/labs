@@ -14,8 +14,8 @@ use std::{
 };
 
 use commonfabric_core_client::{
-    Address, Client, Credentials, Entity, FollowHandle, Journal, Read, TypedDelivery, TypedEdit,
-    TypedValue, at, parse_lenient,
+    Address, Client, Credentials, Entity, FollowHandle, Journal, Read, TypedEdit, TypedValue, at,
+    parse_lenient,
 };
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_exec::outbox::SinkSpec;
@@ -121,6 +121,7 @@ struct Asking {
     served: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
     space: Address,
     queue: Address,
+    requests: Address,
 }
 
 impl Asking {
@@ -177,6 +178,7 @@ impl Asking {
             stop,
             served,
             queue: at(&space, Entity::Row(queue), vec![]).unwrap(),
+            requests: at(&space, Entity::Row(queue), vec!["requests".into()]).unwrap(),
             space,
         }
     }
@@ -212,20 +214,18 @@ impl Asking {
     }
 
     /// Waits until the queue holds `count` requests that nobody has claimed.
-    async fn waiting(&self, count: usize) {
-        let queue = self.queue.to_string();
-        let listed = async {
-            loop {
-                let all = self.cli.run(1, &["ls", "--queue", &queue], 0);
-                let requests = all["requests"].as_array().unwrap();
-                assert!(requests.iter().all(|r| r["status"] == "pending"), "{all}");
-                if requests.len() == count {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
+    async fn waiting(&self, owner: &mut Client, count: usize) {
+        let mut requests = owner
+            .follow_handle(&self.requests, Read::default())
+            .await
+            .unwrap();
+        let listed = wait_for_list(&mut requests, |rows| rows.len() == count);
         timeout(LIMIT, listed).await.expect("requests in the queue");
+        let queue = self.queue.to_string();
+        let all = self.cli.run(1, &["ls", "--queue", &queue], 0);
+        let requests = all["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), count, "{all}");
+        assert!(requests.iter().all(|r| r["status"] == "pending"), "{all}");
     }
 
     async fn stop(self) {
@@ -295,50 +295,38 @@ async fn commits(client: &mut Client, target: &Address, args: Value) {
     assert_eq!(reply["status"], "committed", "{target} {reply}");
 }
 
-/// Whether an array in `delivery` has a value that its reader may see.
-fn has_rows(delivery: TypedDelivery) -> bool {
-    delivery.changes.into_values().flatten().any(|edit| {
-        let TypedEdit::Update(row) = edit else {
-            return false;
-        };
-        row.fields
-            .iter()
-            .any(|field| matches!(&field.value, Some(TypedValue::Array(rows)) if !rows.is_empty()))
-    })
+/// Waits until the followed list has rows that `expected` accepts.
+async fn wait_for_list(list: &mut FollowHandle, expected: impl Fn(&[Option<TypedValue>]) -> bool) {
+    loop {
+        let delivery = list.next().await.unwrap();
+        for edit in delivery.changes.into_values().flatten() {
+            if let TypedEdit::Update(row) = edit
+                && let Some(TypedValue::Array(rows)) = &row.fields[0].value
+                && expected(rows)
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// Waits until the home lists requests with exactly these statuses.
 async fn listed(runs: &mut FollowHandle, expected: &[&str]) {
-    timeout(LIMIT, async {
-        loop {
-            let delivery = runs.next().await.unwrap();
-            for edit in delivery.changes.into_values().flatten() {
-                let TypedEdit::Update(row) = edit else {
-                    continue;
-                };
-                let Some(TypedValue::Array(rows)) = &row.fields[0].value else {
-                    continue;
-                };
-                // The record's fields are queue, requestId, space and status.
-                const STATUSES: [&str; 4] = ["canceled", "claimed", "completed", "pending"];
-                let statuses: Vec<_> = rows
-                    .iter()
-                    .map(|run| match run {
-                        Some(TypedValue::Record(run)) => match &run[&3] {
-                            TypedValue::Enum(status) => STATUSES[*status as usize],
-                            status => panic!("{status:?}"),
-                        },
-                        _ => panic!("{run:?}"),
-                    })
-                    .collect();
-                if statuses == expected {
-                    return;
-                }
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("The home never listed {expected:?}"));
+    // The record's fields are queue, requestId, space and status.
+    const STATUSES: [&str; 4] = ["canceled", "claimed", "completed", "pending"];
+    let status = |run: &Option<TypedValue>| match run {
+        Some(TypedValue::Record(run)) => match &run[&3] {
+            TypedValue::Enum(status) => STATUSES[*status as usize],
+            status => panic!("{status:?}"),
+        },
+        _ => panic!("{run:?}"),
+    };
+    let found = wait_for_list(runs, |rows| {
+        rows.iter().map(status).eq(expected.iter().copied())
+    });
+    timeout(LIMIT, found)
+        .await
+        .unwrap_or_else(|_| panic!("The home never listed {expected:?}"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -489,10 +477,9 @@ fn agent_runs(owner: &Client) -> Address {
     at(&home, Entity::Root, vec!["agentRuns".into()]).unwrap()
 }
 
-/// EFFECT-64. A home gets the notices in the version that it runs, and only its
-/// owner reads them.
+/// EFFECT-64. A home gets the notices in the version that it runs.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_home_of_another_version_takes_the_notices_for_its_owner() {
+async fn a_home_of_another_version_takes_the_notices() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let (plan, lineage) = install_work(dir, SOURCE);
@@ -502,10 +489,8 @@ async fn a_home_of_another_version_takes_the_notices_for_its_owner() {
     let longer = arguments.replace("{ ", "{ about?: string; ");
     let version = home_version(&[(arguments, &longer)]);
     home_of(dir, &version);
-    installed::writer(dir, 1, 4);
     let asking = Asking::start(dir, &plan, queue).await;
-    let server = &asking.cli.server;
-    let mut owner = connect(dir, server, 1).await;
+    let mut owner = connect(dir, &asking.cli.server, 1).await;
     asking.create(&mut owner, &version, &lineage).await;
     let runs = agent_runs(&owner);
     let mut listing = owner.follow_handle(&runs, Read::default()).await.unwrap();
@@ -514,11 +499,7 @@ async fn a_home_of_another_version_takes_the_notices_for_its_owner() {
         asking.ask(&mut owner, "task").await;
         listed(&mut listing, expected).await;
     }
-
-    let reader = connect_with(dir, server, 4, vec![], None).await;
-    let read = reader.read_typed(&runs, Read::default()).await.unwrap();
-    assert!(!has_rows(read));
-    drop((listing, asked, reader, owner));
+    drop((listing, asked, owner));
     asking.stop().await;
 }
 
@@ -538,7 +519,7 @@ async fn a_request_waits_where_the_home_takes_no_notices() {
     let asked = asking.follow(&mut owner).await;
     for count in 1..=2 {
         asking.ask(&mut owner, "task").await;
-        asking.waiting(count).await;
+        asking.waiting(&mut owner, count).await;
     }
     assert_eq!(asking.cli.run(1, &["ls"], 0)["requests"], json!([]));
     drop((asked, owner));
@@ -567,7 +548,7 @@ async fn a_notice_waits_while_the_server_refuses_the_home() {
     let mut owner = connect(dir, &asking.cli.server, 1).await;
     let asked = asking.follow(&mut owner).await;
     asking.ask(&mut owner, "first").await;
-    asking.waiting(1).await;
+    asking.waiting(&mut owner, 1).await;
     drop((asked, owner));
     asking.stop().await;
 

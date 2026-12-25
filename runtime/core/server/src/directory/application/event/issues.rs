@@ -1254,6 +1254,13 @@ pub(in crate::directory) struct Notice {
     batch: u64,
 }
 
+fn is_notice(target: EventTarget) -> bool {
+    matches!(
+        target.handler,
+        crate::connectors::NOTICE | crate::connectors::CANCEL_NOTICE
+    )
+}
+
 /// Finds the verb of a home that takes notices, and gives `texts` the numbers
 /// that its arguments have. A home can run another version of the server's
 /// pattern, or a pattern of its owner's, so the installed plan and its lock
@@ -1268,9 +1275,7 @@ fn notice_event(
         .verbs
         .iter()
         .find(|(_, verb)| verb.name.current.index_key() == b"announceAgent")?;
-    if interface.trusted_actions.contains_key(&verb.handler)
-        || interface.reviewed_writers.contains(&verb.handler)
-    {
+    if plan.needs_gesture(verb) {
         return None;
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
@@ -1327,30 +1332,33 @@ impl Live {
     }
 
     /// The durable handoff names only the source row. Read its latest state
-    /// on redelivery so a delayed wake cannot revive a completed request.
+    /// on redelivery so a delayed wake cannot revive a completed request. That
+    /// state makes the earlier notices of the request superfluous.
     pub(in crate::directory) fn notices(&self) -> HostResult<Vec<Notice>> {
         use crate::directory::system::REQUESTS;
         let relation = crate::connectors::requests();
         let fields = &REQUESTS.compiled.updated_lock.fields[&relation.relation.0].active;
         let mut reader = self.reader.borrow_mut();
         let mut notices = vec![];
-        for pending in reader.read(pending_internal)? {
+        let mut newer = BTreeSet::new();
+        for pending in reader.read(pending_internal)?.into_iter().rev() {
             let e = pending.event;
             let target = e.target();
-            if !matches!(
-                target.handler,
-                crate::connectors::NOTICE | crate::connectors::CANCEL_NOTICE
-            ) || self
-                .application
-                .effects
-                .harness_target(target.instance)
-                .is_none()
+            if !is_notice(target)
+                || self
+                    .application
+                    .effects
+                    .harness_target(target.instance)
+                    .is_none()
             {
                 continue;
             }
             let Some(request) = target.owning_row else {
                 continue;
             };
+            if !newer.insert((target.instance, request)) {
+                continue;
+            }
             let batch = pending.causing_batch.ok_or("Missing notice batch")?;
             let notice = |status: String| Notice {
                 requester: e.principal().0,
@@ -1387,34 +1395,36 @@ impl Live {
                 },
             ));
         }
+        notices.reverse();
         Ok(notices)
     }
 
+    /// Completes the notice and the earlier ones of its request.
     pub(in crate::directory) fn acknowledge_notice(
         mut self,
         notice: &Notice,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        if !self
-            .reader
-            .borrow_mut()
-            .read(pending_internal)?
-            .iter()
-            .any(|record| {
-                record.event.ingress() == notice.ingress
-                    && record.causing_batch == Some(notice.batch)
-            })
-        {
+        let mut delivered = self.reader.borrow_mut().read(pending_internal)?;
+        delivered.retain(|record| {
+            let target = record.event.target();
+            is_notice(target)
+                && target.instance == notice.queue
+                && target.owning_row == Some(notice.request)
+                && record.event.ingress() <= notice.ingress
+        });
+        if delivered.is_empty() {
             return Ok(self);
         }
         let mut store = self.core.into_store()?;
         store.write(|w| {
-            commonfabric_core_store::events::complete_internal(
-                w,
-                notice.ingress,
-                notice.batch,
-                b"delivered",
-            )
+            for record in &delivered {
+                let batch = record.causing_batch.unwrap_or(notice.batch);
+                let ingress = record.event.ingress();
+                let outcome = b"delivered";
+                commonfabric_core_store::events::complete_internal(w, ingress, batch, outcome)?;
+            }
+            Ok(())
         })?;
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
@@ -1422,7 +1432,7 @@ impl Live {
     }
 
     /// EFFECT-64. Sends the notice to the home's pattern. Clears `delivered`
-    /// where the home can take the notice later.
+    /// where the notice stays and is sent again.
     pub(in crate::directory) fn announce(
         mut self,
         n: &Notice,
@@ -1452,10 +1462,13 @@ impl Live {
             ("status", n.status.clone()),
         ];
         let lock = installed.lock.as_deref();
-        let Some((verb, handler, values)) = notice_event(&installed.plan, lock, texts) else {
+        let event = notice_event(&installed.plan, lock, texts).filter(|(_, handler, _)| {
+            !settings.requires_review(installed.hash, &installed.plan, *handler)
+        });
+        let Some((verb, handler, values)) = event else {
             log_error(
                 &format!("No agent notice for {}", redacted_space(&n.requester)),
-                "Its home has no verb announceAgent that takes one",
+                "Its home has no verb announceAgent that the server can send one to",
             );
             return Ok(self);
         };
@@ -1470,15 +1483,19 @@ impl Live {
         let retry = commonfabric_core_ir::bundle::content_hash(
             &[n.source.as_slice(), &n.request, &n.ingress.to_be_bytes()].concat(),
         );
-        let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+        let entry = match self.application.reserved()?.admit(
             actor,
             target,
             Some(retry.to_vec()),
             now() as i64,
             now() as i64,
-        )?
-        else {
-            return Ok(self);
+        )? {
+            Some(Admission::New(entry)) => entry,
+            Some(Admission::Redelivery { .. }) => return Ok(self),
+            _ => {
+                *delivered = false;
+                return Ok(self);
+            }
         };
         let queued = entry.queue(root.plan.0, vec![], None, time, retry);
         let prepared = self.execution().run(
@@ -1489,13 +1506,21 @@ impl Live {
             &queued,
             &self.application.effects,
         );
+        let prepared = prepared.and_then(|value| {
+            if value.0.commit_decision.applied() {
+                Ok(value)
+            } else {
+                Err(value.2.issue_failure.unwrap_or(ReasonClass::Policy))
+            }
+        });
         let prepared = match prepared {
-            Ok(value) if value.0.commit_decision.applied() => value,
-            refused => {
-                let reason = refused.err().unwrap_or(ReasonClass::Policy);
+            Ok(value) => value,
+            Err(reason) => {
+                // The same event is admitted again at the next delivery.
+                self.application.reserved()?.release(&entry);
                 log_error(
                     &format!("An agent notice waits for {}", redacted_space(&n.requester)),
-                    format!("Its home refused it as {reason:?}"),
+                    format!("Its home refused it as {}", reason.name()),
                 );
                 *delivered = false;
                 return Ok(self);
@@ -1511,7 +1536,10 @@ impl Live {
             prepared,
             None,
         )?;
-        let store = Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
+        self.application.pending |= !report.outbox.is_empty();
+        let mut store =
+            Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
+        self.application.replenish(&mut store)?;
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
         if !report.changed.is_empty() {
@@ -1763,10 +1791,17 @@ fn a_notice_fits_the_verb_of_the_installed_home() {
     }
     let without = home(&[("    announceAgent: announceAgent(state),\n", "")]);
     assert_eq!(event(&without, true), None);
+    let mut reviewed = home(&[]);
+    let mut verbs = reviewed.plan.interface.verbs.values();
+    let verb = verbs.find(|v| v.name.current.index_key() == b"announceAgent");
+    let handler = verb.unwrap().handler;
+    reviewed.plan.interface.reviewed_writers.insert(handler);
+    assert_eq!(event(&reviewed, true), None);
 }
 
-/// EFFECT-64, PLAN-87. The values of a notice are private to the requester, so
-/// a list that other people may read does not take it, and it waits.
+/// EFFECT-64, PLAN-87. A notice is private to the requester, and so is the fact
+/// that there is one. A list that other people may read takes neither, and the
+/// notice waits.
 #[cfg(test)]
 #[tokio::test]
 async fn a_notice_waits_where_other_people_may_read_its_list() -> HostResult<()> {
@@ -1782,22 +1817,30 @@ async fn a_notice_waits_where_other_people_may_read_its_list() -> HostResult<()>
     let dir = tempfile::tempdir()?;
     let directory = Directory::open(dir.path(), policy)?;
     let shared = &directory.shared;
-    for (seed, ty, taken) in [
-        (3, "Private<Default<{id:string}[],[]>>", true),
-        (4, "Default<{id:string}[],[]>", false),
+    let public = "MaxConfidentiality<Default<{id:string}[],[]>,readonly []>";
+    for (seed, ty, value, taken) in [
+        (
+            3,
+            "Private<Default<{id:string}[],[]>>",
+            "notice.requestId",
+            true,
+        ),
+        (4, public, "notice.requestId", false),
+        (5, public, r#""one""#, false),
     ] {
         let code = r#"
-import {pattern,handler,type Confidential,type CurrentPrincipal,type Default,type PatternState} from "@commonfabric/pattern-language";
+import {pattern,handler,type Confidential,type CurrentPrincipal,type Default,type MaxConfidentiality,type PatternState} from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
 interface State {asked:LIST}
 const announceAgent = handler<{requestId:string;space:string;queue:string;status:string},State>((notice,s)=>{
-    s.asked.push({id:notice.requestId});
+    s.asked.push({id:VALUE});
 });
 export const Home = pattern((s:PatternState<State>)=>({
     announceAgent:announceAgent(s),asked:s.asked.map((row)=>({id:row.id}))
 }));
 "#
-        .replace("LIST", ty);
+        .replace("LIST", ty)
+        .replace("VALUE", value);
         let pattern =
             Pattern::compile(&[("main.tsx", &code)], Some([seed; 32]), Default::default());
         let lineage = pattern.plan.header.lineage;
@@ -1844,10 +1887,13 @@ export const Home = pattern((s:PatternState<State>)=>({
         };
         let mut turn = shared.turn(id).await?;
         turn.slot.wake(shared, id)?;
-        let mut delivered = true;
-        turn.slot
-            .update(|live| live.announce(&notice, &mut delivered, &shared.policy))?;
-        assert_eq!(delivered, taken, "{ty}");
+        // The second attempt gives the same answer and adds nothing.
+        for _ in 0..2 {
+            let mut delivered = true;
+            turn.slot
+                .update(|live| live.announce(&notice, &mut delivered, &shared.policy))?;
+            assert_eq!(delivered, taken, "{ty} {value}");
+        }
         let mut fields = pattern.compiled.updated_lock.fields.iter();
         let (&list, _) = fields.find(|(_, f)| f.active.contains_key("id")).unwrap();
         let rows = RelationKey {
