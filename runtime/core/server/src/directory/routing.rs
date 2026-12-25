@@ -18706,11 +18706,13 @@ export const Reader=pattern((s:PatternState<State>)=>{
     async fn a_rule_asks_a_model_about_a_card_from_before_a_save() -> HostResult<()> {
         let page = |field: &str| {
             r#"
-import {pattern,handler,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type JSX,UI} from "@commonfabric/pattern-language";
 interface Bare {}
 interface Line {text:string FIELD}
 type CardInput={lines:Line[]};
-export const Card=pattern<CardInput,{n:number}>((s:PatternState<CardInput>)=>({n:s.lines.length}));
+export const Card=pattern<CardInput,{n:number; [UI]:JSX.Element}>((s:PatternState<CardInput>)=>({
+    n:s.lines.length, [UI]:<p>card</p>
+}));
 type State={lines:Line[]; cards:Default<{piece:InstanceRef<Bare>}[],[]>};
 const make=handler<void,State>((_,s)=>{
     const piece:InstanceRef<Bare>=Card({lines:[{text:"first"}]});
@@ -18720,7 +18722,9 @@ const lend=handler<void,State>((_,s)=>{
     const piece:InstanceRef<Bare>=Card({lines:s.lines});
     s.cards.push({piece});
 });
-export const Page=pattern((s:PatternState<State>)=>({make:make(s),lend:lend(s)}));"#
+export const Page=pattern((s:PatternState<State>)=>({
+    make:make(s), lend:lend(s), [UI]:<p>page</p>
+}));"#
                 .replace("FIELD", field)
         };
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
