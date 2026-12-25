@@ -3515,13 +3515,17 @@ async fn rows_over_the_rate_are_asked_for_when_the_next_interval_starts() {
 }
 
 /// Both pages are computed before either request is sent. The request that is
-/// sent second counts the first one.
+/// sent second counts the first one, because visitors count as one person.
 #[tokio::test]
-async fn the_requests_of_all_viewers_count_toward_the_rate() {
+async fn the_requests_of_all_visitors_count_toward_one_rate() {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::protocol::ServerMessage;
-    use commonfabric_core_store::{binding::Store, schema::Value};
+    use commonfabric_core_store::{
+        binding::Store,
+        members::{Role, Subject},
+        schema::Value,
+    };
     use futures_util::SinkExt;
     use std::collections::BTreeSet;
     use tokio_tungstenite::tungstenite::Message;
@@ -3551,7 +3555,10 @@ export default pattern((s: PatternState<State>) => {
     let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     install_source(dir.path(), source, &compiled);
-    installed::writer(dir.path(), 7, 2);
+    Store::open(installed::path(dir.path(), 7))
+        .unwrap()
+        .set_member(Subject::Everyone, Some(Role::Writer))
+        .unwrap();
     let server = serve_requests(dir.path(), &compiled, "model").await;
     let prompts = Default::default();
     let service = tokio::spawn(answer_prompts(server.service, prompts, Default::default()));
@@ -3559,7 +3566,7 @@ export default pattern((s: PatternState<State>) => {
     let lock = &compiled.updated_lock;
     let ui = lock.views.active[&format!("{}.[UI]", compiled.root)];
     let mut browsers = vec![];
-    for signer in [1, 2] {
+    for signer in [2, 3] {
         let address = server.ready.address;
         let (browser, _) = socket::connect_view(address, 7, hash, signer, false, ui).await;
         browsers.push(browser);
