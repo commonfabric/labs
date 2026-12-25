@@ -165,10 +165,15 @@ impl<S: Recipient> Relay<S> {
         }
     }
 
-    /// Rechecks every member before assembling any sibling list so that
-    /// an expired sender cannot appear in another session's next delivery.
-    pub(crate) fn refresh_with(
+    /// Checks the selected streams, and sends each what it lacks. The rooms
+    /// whose members or carets differ are then in `dirty`.
+    fn check(
         &mut self,
+        selected: impl Fn(
+            &(S::Key, Editor),
+            &Subscription<S>,
+            &std::collections::BTreeSet<Room>,
+        ) -> bool,
         mut read: impl FnMut(
             &S,
             Editor,
@@ -176,6 +181,9 @@ impl<S: Recipient> Relay<S> {
         ) -> Option<crate::exec_core::Stream>,
     ) {
         self.streams.retain(|&(id, editor), s| {
+            if !selected(&(id, editor), s, &self.dirty) {
+                return true;
+            }
             let Some(session) = s.session.upgrade().filter(|c| !c.closed()) else {
                 if s.joined {
                     self.dirty.extend(s.field);
@@ -238,6 +246,32 @@ impl<S: Recipient> Relay<S> {
             }
             true
         });
+    }
+
+    /// Rechecks every member before assembling any sibling list so that
+    /// an expired sender cannot appear in another session's next delivery.
+    ///
+    /// `only` names the stream whose request this serves. Besides that one, the
+    /// request can concern the others at the same text, and no other stream of
+    /// the space.
+    pub(crate) fn refresh_with(
+        &mut self,
+        only: Option<(S::Key, Editor)>,
+        mut read: impl FnMut(
+            &S,
+            Editor,
+            crate::exec_core::Cursor<'_>,
+        ) -> Option<crate::exec_core::Stream>,
+    ) {
+        self.check(|key, _, _| only.is_none_or(|only| *key == only), &mut read);
+        if only.is_some() && !self.dirty.is_empty() {
+            self.check(
+                |key, s, dirty| {
+                    Some(*key) != only && s.field.is_some_and(|field| dirty.contains(&field))
+                },
+                &mut read,
+            );
+        }
         if self.dirty.is_empty() {
             return;
         }
@@ -283,13 +317,14 @@ impl Relay {
         &mut self,
         core: &ExecSpaceCore,
         read: CoreRead,
+        only: Option<(SessionId, Editor)>,
         events: &[AdmittedRequest],
         outcomes: &[Outcome],
     ) {
         for (event, outcome) in events.iter().zip(outcomes) {
             self.settle(event.session.id, &event.message, outcome);
         }
-        self.refresh_with(|session, editor, cursor| {
+        self.refresh_with(only, |session, editor, cursor| {
             core.editor_stream(
                 CoreRead {
                     worlds: read.worlds,
@@ -318,6 +353,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     labels: self.labels,
                     sequencer: self.sequencer,
                 },
+                None,
                 events,
                 outcomes,
             );
@@ -344,6 +380,7 @@ impl Running {
                 labels: &mut self.labels,
                 sequencer: &sequencer,
             },
+            Some(key),
             &[],
             &[],
         );

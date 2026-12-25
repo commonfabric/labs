@@ -66,6 +66,7 @@ impl BrowserBindings {
 }
 
 /// The current address and permitted steps for one subscriber.
+#[derive(Debug, PartialEq)]
 pub(crate) struct Stream {
     pub field: Field,
     pub version: u64,
@@ -73,6 +74,7 @@ pub(crate) struct Stream {
     pub updates: Vec<Update>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Cursor<'a> {
     pub streaming: bool,
     pub base: Option<u64>,
@@ -117,50 +119,69 @@ impl ExecSpaceCore {
         {
             return Err("Text unavailable".into());
         }
-        let projection = &mut *read.worlds.project(
-            &verified,
-            host.viewer(
-                actor,
-                policy.instance,
-                columns::Source::Store(read.sequencer.store()),
-            ),
-            &policy,
-            read.labels,
-            host.root.as_ref().ok_or("Missing image")?,
-            None,
-        )?;
-        host.roots
-            .check_local(actor, read.labels, projection.classes.keys().copied())?;
-        let dictionary = &mut projection.dictionary;
-        let (_, viewer) =
-            checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
-        let mut reader = read.sequencer.store().reader()?;
-        EditorProjection {
-            labels: read.labels,
-            world: &projection.world,
-            dictionary,
-            viewer: &viewer,
-            plan,
-            instance: policy.instance,
-            hash,
-            principal: actor.principal,
-            generation: read.sequencer.durable().generation,
-            auth: host.roots.sessions.get(&actor.id),
+        let stream = |worlds: &mut Worlds, only| -> HostResult<Stream> {
+            let projection = &mut *worlds.project_only(
+                &verified,
+                host.viewer(
+                    actor,
+                    policy.instance,
+                    columns::Source::Store(read.sequencer.store()),
+                ),
+                &policy,
+                read.labels,
+                host.root.as_ref().ok_or("Missing image")?,
+                None,
+                only,
+            )?;
+            host.roots
+                .check_local(actor, read.labels, projection.classes.keys().copied())?;
+            let dictionary = &mut projection.dictionary;
+            let (_, viewer) =
+                checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+            let mut reader = read.sequencer.store().reader()?;
+            EditorProjection {
+                labels: read.labels,
+                world: &projection.world,
+                dictionary,
+                viewer: &viewer,
+                plan,
+                instance: policy.instance,
+                hash,
+                principal: actor.principal,
+                generation: read.sequencer.durable().generation,
+                auth: host.roots.sessions.get(&actor.id),
+            }
+            .read(
+                &mut reader,
+                input,
+                editor,
+                cursor,
+                |s, generation, retry| {
+                    let mut owner = self.receipts.handle.lock().expect("receipt reader");
+                    let mut local = ReceiptIndex::default();
+                    owner
+                        .as_mut()
+                        .map_or(&mut local, |r| &mut r.index)
+                        .lookup(s, generation, retry)
+                },
+            )
+        };
+        if read.worlds.holds(plan, policy.instance, actor) {
+            return stream(read.worlds, None);
         }
-        .read(
-            &mut reader,
-            input,
-            editor,
-            cursor,
-            |s, generation, retry| {
-                let mut owner = self.receipts.handle.lock().expect("receipt reader");
-                let mut local = ReceiptIndex::default();
-                owner
-                    .as_mut()
-                    .map_or(&mut local, |r| &mut r.index)
-                    .lookup(s, generation, retry)
-            },
-        )
+        // Without the rows of the page, read only those that decide about this
+        // text. A caret moves many times a second, and a list can be long.
+        let bound = policy.inputs.get(&input).ok_or("Unknown editor")?;
+        let found = stream(&mut Worlds::default(), Some((bound.relation, bound.field)));
+        if cursor::check_loads() {
+            let full = stream(&mut Worlds::default(), None);
+            assert_eq!(
+                found.as_ref().ok(),
+                full.as_ref().ok(),
+                "CF_CHECK_LOADS: editor {editor:?}"
+            );
+        }
+        found
     }
 }
 
