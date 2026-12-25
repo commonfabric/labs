@@ -447,7 +447,9 @@ fn check_existence(
 }
 
 /// Checks a stored field together with the readers and the integrity that the plan
-/// declares for it. `None` is the absence of the field.
+/// declares for it. `None` is the absence of the field. That has readers and no
+/// value that needs evidence, so a page accepts it too. A handler that reads such a
+/// field without the evidence is refused, here as on the server.
 fn check_field(
     world: &World,
     plan: &ExecutablePlan,

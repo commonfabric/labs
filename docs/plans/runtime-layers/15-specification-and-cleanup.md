@@ -34,7 +34,11 @@ in it withholds the whole page without a reason (`bindings.rs:1589`, `:1661`).
 **One function chooses the rows for prediction**, `Admission::admits`
 (`exec/src/client/release.rs`). A row goes to the browser only if the viewer and
 the display may read its existence and each of its fields, with the label that
-the plan declares, and also if the row lacks the field.
+the plan declares, and also if the row lacks the field. Each kind of page first
+chooses which rows it needs. On the page of a space's root, those are the rows
+whose values the page shows. On a branch, they are the rows of the page's own
+inputs and those that they refer to, without the ones that lead to a withheld
+row.
 
 Three places send rows that the page itself needs. `reader_rows` sends the
 single rows that the inputs of the page are bound to, and `Demand::support` the
