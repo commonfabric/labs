@@ -73,8 +73,9 @@ export function startDrag(state: DragState): void {
 
 /**
  * End the current drag operation.
- * First notifies listeners with the final state (so drop zones can emit drop events),
- * then cleans up the preview element and notifies with null.
+ * If the person let go, first notifies the listeners of the end with the final
+ * state, so that drop zones can emit drop events. Then cleans up the preview
+ * element and notifies with null.
  *
  * @param dropped - Whether the person let go. A canceled drag drops nothing.
  */

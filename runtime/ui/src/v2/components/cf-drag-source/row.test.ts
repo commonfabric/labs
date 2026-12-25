@@ -47,7 +47,11 @@ async function mountRoom(content = "<span>Lamp</span>") {
 }
 
 /** Presses on the source's content, which happy-dom does not route itself. */
-function press(source: RowCFDragSource, pointerType = "mouse") {
+function press(
+  source: RowCFDragSource,
+  pointerType = "mouse",
+  pointerId = 1,
+) {
   boundHandler<
     Pick<
       PointerEvent,
@@ -57,7 +61,7 @@ function press(source: RowCFDragSource, pointerType = "mouse") {
     target: source.firstElementChild!,
     clientX: 10,
     clientY: 10,
-    pointerId: 1,
+    pointerId,
     pointerType,
   });
 }
@@ -189,6 +193,37 @@ describe("cf-drag-source", () => {
       await landed();
       expect(events).toEqual([]);
       expect(dropped).toEqual([]);
+    });
+
+    it("starts one drag when a second finger rests on it too", async () => {
+      const { source, events, dropped } = await mountRoom();
+      {
+        using time = new FakeTime();
+        press(source, "touch");
+        time.tick(100);
+        press(source, "touch", 2);
+        time.tick(300);
+      }
+      expect(events).toEqual(["cf-drag-start"]);
+      const { preview } = getCurrentDrag()!;
+      pointer("pointermove", 300, 300, 2);
+      pointer("pointermove", 150, 150);
+      pointer("pointerup", 150, 150);
+      await landed();
+      expect(dropped).toEqual([LAMP]);
+      expect(preview.isConnected).toBe(false);
+    });
+
+    it("starts no drag when it is disabled before the finger has rested", async () => {
+      const { source, events } = await mountRoom();
+      using time = new FakeTime();
+      press(source, "touch");
+      source.disabled = true;
+      time.tick(300);
+      source.disabled = false;
+      pointer("pointermove", 150, 150);
+      expect(events).toEqual([]);
+      expect(getCurrentDrag()).toBe(null);
     });
 
     it("drops nothing after a long press that does not move", async () => {

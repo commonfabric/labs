@@ -1325,6 +1325,8 @@ impl<'a> Checker<'a, '_> {
                 (T::Available(x), T::Available(y))
                 | (T::Optional(x), T::Optional(y))
                 | (T::Nullable(x), T::Nullable(y)) => c.assignable(x, y)?,
+                // The host sends the row itself, so a choice of types has no use.
+                (T::Dropped, T::Nullable(_) | T::Union(_)) => false,
                 (_, T::Optional(y) | T::Nullable(y) | T::Available(y)) => c.assignable(a, y)?,
                 (T::Union(xs), _) => {
                     for x in xs.iter() {

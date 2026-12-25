@@ -107,6 +107,10 @@ impl<'a> Checker<'a, '_> {
                 let message = format!("the event {}", not_always(name));
                 return Err(self.error(span, &message));
             }
+            if source.ty == T::Dropped {
+                self.require(&source.ty, &field.ty, span)?;
+                continue;
+            }
             self.event_data(&source.ty.present(), &field.ty.present(), span)?;
         }
         Ok(())

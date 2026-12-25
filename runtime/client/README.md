@@ -412,6 +412,9 @@ requests it.
   with the keyboard, by a screen reader or through a label has no place. An
   optional field of the handler is then absent. Clicking or focusing a control
   supplies none of its contents.
+- `cf-drop` of a `cf-drop-zone` supplies `sourceCell`, the handle of the dropped
+  row, on its own or in `detail`. It also supplies `fractionX` and `fractionY`,
+  the place in the zone where the person let go.
 - A component supplies only its own event's fields listed in `EVENT_DATA` in
   [the renderer](src/render/renderer.ts). Other tags, events and fields supply
   no scalar detail. The renderer ignores a nested control's edits and custom

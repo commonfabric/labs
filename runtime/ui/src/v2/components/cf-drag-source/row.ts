@@ -156,6 +156,12 @@ export class RowCFDragSource extends BaseElement {
       return;
     }
 
+    if (this._isTracking) {
+      // The first of two fingers stays the one that drags.
+      if (e.pointerId !== this._pointerId) return;
+      this.#stopTracking();
+    }
+
     // Don't preventDefault or setPointerCapture here - wait until we confirm
     // it's a drag. This allows clicks to work on non-interactive content.
 
@@ -218,7 +224,10 @@ export class RowCFDragSource extends BaseElement {
   }
 
   #beginDrag(e: PointerEvent): void {
-    if (!this.cell) return;
+    if (!this.cell || this.disabled) {
+      this.#stopTracking();
+      return;
+    }
     this.#draggedCell = this.cell;
     this._startDrag(e, this.#draggedCell, this.#pressedCell);
   }

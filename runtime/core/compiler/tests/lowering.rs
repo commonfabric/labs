@@ -6441,6 +6441,10 @@ interface Thing {name:string;at:Default<number,0>}
 interface State {things:Default<Thing[],[]>;name:Default<string,"">}
 const plain=handler<{sourceCell:Thing},State>((e,_)=>{e.sourceCell.at=1;});
 const inside=handler<{detail:{sourceCell:Thing}},State>(({detail},_)=>{detail.sourceCell.at=1;});
+const maybe=handler<{detail:{sourceCell?:Thing}},State>((e,s)=>{if(e.detail.sourceCell===undefined)s.name="";});
+const nothing=handler<{sourceCell:Thing|null},State>((_,s)=>{s.name="";});
+const hidden=handler<{detail:{sourceCell:Thing|null}},State>((_,s)=>{s.name="";});
+const kept=handler<{thing:Thing|null},State>((_,s)=>{s.name="";});
 const placed=handler<{detail:{sourceCell:Thing};fractionX?:number},State>((e,_)=>{e.detail.sourceCell.at=e.fractionX??0;});
 const put=handler<{to:number;thing:Thing;x?:number},State>((e,_)=>{e.thing.at=e.to+(e.x??0);});
 const named=handler<{name:string},State>((e,s)=>{s.name=e.name;});
@@ -6448,6 +6452,7 @@ const typed=handler<{detail:{sourceCell:Thing;type:string}},State>((e,_)=>{e.det
 export default pattern((s:PatternState<State>)=>{
   const a=put(s);
   const b=named(s);
+  const c=kept(s);
   return {[UI]:<main>
     {s.things.map((thing)=><cf-drag-source $cell={thing}>{thing.name}</cf-drag-source>)}
     <cf-drop-zone oncf-drop={EVENT}>Here</cf-drop-zone>
@@ -6456,6 +6461,7 @@ export default pattern((s:PatternState<State>)=>{
     for (event, sent) in [
         ("plain(s)", &["sourceCell"][..]),
         ("inside(s)", &["sourceCell"]),
+        ("maybe(s)", &["sourceCell"]),
         ("placed(s)", &["fractionX", "sourceCell"]),
         ("(e)=>a({to:1,thing:e.sourceCell})", &["sourceCell"]),
         (
@@ -6472,6 +6478,12 @@ export default pattern((s:PatternState<State>)=>{
         // The row is no text and no number.
         ("(e)=>b({name:e.sourceCell})", "not assignable to String"),
         ("typed(s)", "the event sends no type"),
+        ("nothing(s)", "Dropped row is not assignable to"),
+        ("hidden(s)", "Dropped row is not assignable to"),
+        (
+            "(e)=>c({thing:e.sourceCell})",
+            "Dropped row is not assignable to",
+        ),
         ("(e)=>a({to:1,thing:e.row})", "`e.sourceCell`"),
     ] {
         refused_with(&request(&source.replace("EVENT", event)), message, event);

@@ -2494,16 +2494,22 @@ impl Schema<'_> {
             EventArgument::Constant { value } => self.value_constant(*value)?,
             EventArgument::GuestRow { .. } => return Err(InvalidEventBinding),
             EventArgument::Handle { name } => {
-                let mut ty = self.ty(expected.ty)?;
-                // A handler can take the row in the event's `detail`.
-                if let TypeDef::Record { fields } = ty
-                    && let [field] = fields.values().collect::<Vec<_>>()[..]
-                    && !field.optional
-                {
-                    ty = self.ty(field.ty)?;
-                }
+                let reference = match self.ty(expected.ty)? {
+                    TypeDef::Reference { .. } => true,
+                    // A handler can take a dropped row in the event's `detail`.
+                    TypeDef::Record { fields } if fields.len() == 1 => {
+                        let field = fields.values().next().expect("one field");
+                        matches!(
+                            self.ty(field.ty)?,
+                            TypeDef::Reference {
+                                kind: RefKind::RowRef { .. }
+                            }
+                        )
+                    }
+                    _ => false,
+                };
                 require(
-                    !name.index_key().is_empty() && matches!(ty, TypeDef::Reference { .. }),
+                    !name.index_key().is_empty() && reference,
                     InvalidReferenceOrigin,
                 )?;
                 expected.ty
