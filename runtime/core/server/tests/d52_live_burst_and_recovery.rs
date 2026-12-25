@@ -2170,28 +2170,31 @@ async fn t_client_24_a_press_cannot_name_a_delivery_replaced_before_the_validity
 }
 
 /// The page of a person whom a handler takes off the list of a role shows the
-/// same as before, so its view stays the latest one and has no end.
+/// same as before, and the server sends it a new view. A press on the old one is
+/// refused after the validity, and before that because the person has left.
 #[tokio::test]
 async fn t_client_24_a_press_is_refused_after_a_handler_took_the_role_away() {
-    for validity_ms in [60_000, 1] {
-        let after = |meanwhile| {
-            press_template(Press {
-                source: FOR_A_ROLE,
-                validity_ms,
-                meanwhile,
-                ..Default::default()
-            })
-        };
-        let baker = after(&[]).await;
-        assert_committed(&baker.unwrap());
-        // The answer does not tell a person who may not read the value why.
-        let removed = after(&[Meanwhile::Alone]).await.unwrap();
-        let Outcome::Receipt(receipt) = &removed.replies[0].kind else {
-            panic!("{removed:?}")
-        };
-        let undisclosed = matches!(receipt.disposition, Disposition::Undisclosed);
-        assert!(undisclosed, "{validity_ms}: {removed:?}");
+    let press = |validity_ms, meanwhile| {
+        press_template(Press {
+            source: FOR_A_ROLE,
+            validity_ms,
+            meanwhile,
+            ..Default::default()
+        })
+    };
+    for validity_ms in [1, 60_000] {
+        assert_committed(&press(validity_ms, &[]).await.unwrap());
     }
+    let late = press(1, &[Meanwhile::Alone]).await;
+    assert_eq!(late.unwrap_err(), wire::Reason::StaleRender);
+
+    // The answer does not tell a person who may not read the value why.
+    let soon = press(60_000, &[Meanwhile::Alone]).await.unwrap();
+    let Outcome::Receipt(receipt) = &soon.replies[0].kind else {
+        panic!("{soon:?}")
+    };
+    let undisclosed = matches!(receipt.disposition, Disposition::Undisclosed);
+    assert!(undisclosed, "{soon:?}");
 }
 
 /// A refused press is recorded with the state that its delivery showed.
