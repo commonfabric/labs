@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 env:
-  COMMIT: 396e1eb0dfad200b561e2b4d76ebf8cf859399c4
+  COMMIT: 2396f86b149d8b80db3a7547981c916b5beaac77
 
 jobs:
   check:
@@ -43,12 +43,16 @@ jobs:
           git apply "$RUNNER_TEMP/retry.patch"
           cd runtime/core
           run() { cargo test --locked -p commonfabric-core-server --lib -- "$@"; }
-          echo "WITH THE RETRY"
-          run could_not_be_opened cannot_read_the_queue reopening_waits_longer always_fails ends_with_either try_again_at_once
-          echo "WITHOUT THE RETRY"
-          if NEG_RETRY=1 timeout 300 cargo test --locked -p commonfabric-core-server --lib -- could_not_be_opened; then
-            echo "RESULT: passed without the retry"; exit 1
-          else echo "RESULT: failed without the retry"; fi
+          echo "WITH THE CHANGES"
+          run could_not_be_opened cannot_read_the_queue reopening_waits_longer always_fails ends_with_either try_again_at_once holds_up_no_other waits_for_one_space
+          without() {
+            echo "WITHOUT $1"
+            if env "$1=1" timeout 300 cargo test --locked -p commonfabric-core-server --lib -- "$2"; then
+              echo "RESULT: $2 passed with $1"; exit 1
+            else echo "RESULT: $2 failed with $1"; fi
+          }
+          without NEG_RETRY could_not_be_opened
+          without NEG_PLACE holds_up_no_other
       - name: 🧪 Run all unit tests of the server
         working-directory: runtime/core
         run: cargo test --locked -p commonfabric-core-server --lib
