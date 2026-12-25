@@ -1,0 +1,50 @@
+# Runs the test of labs#11510 with and without the change. This file is on a branch of its own and is not for main.
+name: Rule check both orders 6
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/workflows/rule-check-6.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: both orders 6
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: bb6b00d5a6c5ce7d7f4d1bcbf59ccf27006f9088
+          persist-credentials: false
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🦕 Set up Deno
+        uses: ./.github/actions/deno-setup
+      - name: 🧪 Run
+        working-directory: runtime/core
+        run: |
+          f=server/src/directory/application/event/issues.rs
+          t() { cargo test --locked -q -p commonfabric-core-server --lib -- the_load_check_allows > out 2>&1 && echo "CASE $1 passed" || { echo "CASE $1 failed"; grep -a "^error\|panicked\|left:\|right:\|CF_CHECK\|test result" -A2 out | cut -c1-300; }; }
+          t change
+          cp $f keep
+          python3 - $f <<'PY'
+          import sys
+          s = open(sys.argv[1]).read()
+          first, second = "(!unreadable()).then(", ".filter(|_| !unreadable())"
+          assert s.count(first) == 1 and s.count(second) == 1
+          s = s.replace(second, "")
+          open("early", "w").write(s)
+          open("without", "w").write(s.replace(first, "(!unreadable() || true).then("))
+          PY
+          cp without $f; t without
+          cp early $f; t only-before
+          cp keep $f; for i in $(seq 20); do CF_CHECK_LOADS=1 cargo test --locked -q -p commonfabric-core-server --lib -- the_load_check_allows > out 2>&1 && echo REPEAT passed || echo REPEAT failed; done | sort | uniq -c
