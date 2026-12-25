@@ -11082,7 +11082,8 @@ export const Page = pattern((s:PatternState<State>)=>({
                 let start = Instant::now();
                 let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
                 let time = start.elapsed().as_secs_f64() * 1000.;
-                assert!(gives(&reply, &format!("card {}", cards - 1)));
+                let last = format!("card {}", cards - 1);
+                assert!(gives(&reply, &last), "{cards} cards: {reply:?}");
                 if n >= 5 {
                     opened.push(time);
                 }
@@ -11090,16 +11091,20 @@ export const Page = pattern((s:PatternState<State>)=>({
             let url = format!("ws://{}/ws", server.addr);
             let mut tab = socket::authenticate_url(url, 1).await;
             let reply = open_view(&mut tab, subscription(app.0, app.1, view)).await;
-            assert!(matches!(reply, ServerMessage::First(_)));
+            assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
             let mut pressed = vec![];
             for n in 0..45 {
                 let mut event = unit_event(&mut owner, app, "press", 0).await;
                 event.client_event_id = [[n; 16], [7; 16]].concat();
                 let start = Instant::now();
                 let reply = invoke_when_free(&mut owner, event).await;
-                assert!(matches!(reply.outcomes[0].kind, Outcome::Committed { .. }));
+                let done = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+                assert!(done, "press {n}: {reply:?}");
                 loop {
-                    let reply = ServerMessage::decode(&receive(&mut tab).await).unwrap();
+                    let time = std::time::Duration::from_secs(30);
+                    let shown = tokio::time::timeout(time, receive(&mut tab)).await;
+                    let shown = shown.unwrap_or_else(|_| panic!("press {n} is not shown"));
+                    let reply = ServerMessage::decode(&shown).unwrap();
                     if matches!(&reply, ServerMessage::Frame(frame) if !frame.deltas.is_empty()) {
                         break;
                     }
