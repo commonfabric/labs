@@ -950,8 +950,8 @@ fn the_restore_journal_gives_a_request_its_attempts_again() -> Result<()> {
         w.write_op(|db| {
             db.execute(
                 "INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,
-                    principal,expires_at_ms,state,binding)
-                 VALUES(?,1,?,?,?,0,?,9000,0,?)",
+                    principal,enqueued_at_ms,expires_at_ms,repeatable,state,binding)
+                 VALUES(?,1,?,?,?,0,?,500,9000,0,0,?)",
                 params![
                     id,
                     [5u8; 32],
