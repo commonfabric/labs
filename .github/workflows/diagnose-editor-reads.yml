@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 env:
-  HEAD: 386e1568dfd72214c19b8a09280c004a383d887d
-  MAIN: 314a2cb28d67a8be0f228cb266a213d809b0e452
+  HEAD: 47f4848c33ad1a6b88d718bf2c9acbb8ea9b5849
+  MAIN: a9e73e4a3070bcc21acb1290029f855ec3c4974e
 jobs:
   diagnose:
     name: "diagnose ${{ matrix.sources }}"
@@ -28,12 +28,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: git apply "$RUNNER_TEMP/tests.patch"
-      - if: matrix.sources == 'change'
-        run: git apply "$RUNNER_TEMP/diagnose.patch"
       - if: matrix.sources == 'main'
         run: git checkout "$MAIN" -- runtime/core/server/src runtime/core/exec/src runtime/core/ir/src
       - name: Run the tests
         working-directory: runtime/core
         run: |
           cargo test --locked --no-run -p commonfabric-core-server --test space_admin_wire
-          cargo test --locked -p commonfabric-core-server --test space_admin_wire -- --nocapture --test-threads=1 diagnose_drawing || true
+          cargo test --locked -p commonfabric-core-server --test space_admin_wire -- --nocapture --test-threads=2 withholds_a_method_as_any a_page_stays_when leads_back leads_to || true

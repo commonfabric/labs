@@ -1,86 +1,20 @@
 diff --git a/runtime/core/server/tests/support/instance_bindings.rs b/runtime/core/server/tests/support/instance_bindings.rs
-index e616b22923..44c171f4e0 100644
+index 3d81e08cfa..98f73ee762 100644
 --- a/runtime/core/server/tests/support/instance_bindings.rs
 +++ b/runtime/core/server/tests/support/instance_bindings.rs
-@@ -10787,3 +10787,44 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
-     assert!(wrong.is_empty(), "{wrong:#?}");
-     server.stop().await;
- }
-+
-+#[tokio::test]
-+async fn diagnose_drawing() {
-+    for editing in [false, true] {
-+        for (what, body) in [
-+            ("draws", "<div>{s.shown}</div>"),
-+            ("both", "<div>{s.shown.title}{s.shown}</div>"),
-+        ] {
-+            let source = front_page(editing).replace("<p>{s.shown.title}</p>", body);
-+            each_front(move |rooted, elsewhere| {
-+                let source = source.clone();
-+                async move {
-+                    let dir = tempfile::tempdir().unwrap();
-+                    let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
-+                    front.show_note(20).await;
-+                    eprintln!(
-+                        "DRAW start {what} editor={editing} root={rooted} elsewhere={elsewhere}"
-+                    );
-+                    let result = match front.open(1).await {
-+                        ServerMessage::First(first) => {
-+                            let table = &first.dictionaries.identifiers;
-+                            let drawn =
-+                                commonfabric_core_abi::resolve::mount_delivery(table, false)
-+                                    .map(|d| d.ids.contains(&front.note.1));
-+                            format!(
-+                                "opens, mounted {drawn:?} title {}",
-+                                contains_value(table, text("first"))
-+                                    || contains_value(&first.rows, text("first"))
-+                            )
-+                        }
-+                        other => format!("{other:?}"),
-+                    };
-+                    eprintln!(
-+                        "DRAW {what} editor={editing} root={rooted} elsewhere={elsewhere}: {result}"
-+                    );
-+                }
-+            })
-+            .await;
-+        }
-+    }
-+}
-diff --git a/runtime/core/server/tests/support/wished_instances.rs b/runtime/core/server/tests/support/wished_instances.rs
-index 2eabf9f121..6c90a44e5c 100644
---- a/runtime/core/server/tests/support/wished_instances.rs
-+++ b/runtime/core/server/tests/support/wished_instances.rs
-@@ -335,3 +335,32 @@ async fn reads_what_a_card_finds(editing: bool, rooted: bool, elsewhere: bool) {
-         assert_eq!(times(&first, "Hopper"), 0);
+@@ -8396,10 +8396,11 @@ export const Page = pattern((s:PatternState<State>)=>({
+         call_connect(&link.server, dir.path(), link.target, app, link.consumer).await;
+         shows(open(&link.server, 1, app, &page).await, "marked");
+         let withheld = open(&link.server, 2, app, &page).await;
+-        assert!(
+-            matches!(withheld, ServerMessage::Refusal(_)),
+-            "{withheld:?}"
+-        );
++        let shown = match &withheld {
++            ServerMessage::First(first) => format!("open, gone={}", contains_value(&first.rows, text("gone"))),
++            other => format!("{other:?}").chars().take(200).collect(),
++        };
++        eprintln!("DIAGNOSE page {n}: {shown}");
      }
+     link.server.stop().await;
  }
-+
-+/// An ordinary page finds a card of its own space through a home in another one.
-+#[tokio::test]
-+async fn diagnose_drawing_home_card() {
-+    let mut cards = Cards::new(&[]).await;
-+    let place = space_for_root(&mut cards.owner).await;
-+    let lock = pattern(&mut cards.owner, place, &card("c0"), 30).await;
-+    let near = instance(
-+        &mut cards.owner,
-+        place,
-+        &lock,
-+        31,
-+        &[("title", Value::text(&"Ada".into()))],
-+    )
-+    .await;
-+    let found = instance(
-+        &mut cards.owner,
-+        place,
-+        &lock,
-+        32,
-+        &[("title", Value::text(&"Grace".into()))],
-+    )
-+    .await;
-+    cards.offer(found, 33).await;
-+    eprintln!(
-+        "DRAW home card {:?}",
-+        shown(&Tab::open(&cards.server, "a card", near, &lock).await.1)
-+    );
-+}
