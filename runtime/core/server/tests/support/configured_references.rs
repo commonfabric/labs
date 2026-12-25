@@ -478,6 +478,38 @@ async fn an_offer_hides_the_private_name_of_its_team() {
     }
 }
 
+/// The team of an opened form is for the person who opened it. Everybody else
+/// gets the chat without the title that comes from the team.
+#[tokio::test]
+async fn an_opened_form_keeps_its_team_for_the_person_who_opened_it() {
+    let mut room = Room::new().await;
+    let n = room.next();
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut room.owner, room.space, n, grant).await;
+    let types = TYPES.replace(
+        "type Verb}",
+        "type Verb,type Confidential,type CurrentPrincipal}",
+    ) + "type Me = readonly [{type:\"https://commonfabric.org/cfc/atom/User\";subject:CurrentPrincipal}];\n";
+    let source = changed(
+        &format!("{types}{INSTALLER}"),
+        &[(
+            "{team:InstanceRef<Team>;done",
+            "{team:Confidential<InstanceRef<Team>,Me>;done",
+        )],
+    );
+    room.installers(&source).await;
+    let installer = room.installer(room.teams).await;
+    room.offer(installer, "one", false).await;
+    room.open("one").await;
+    assert_eq!(room.export("titles", &["Reds"]).await, [1]);
+    let (app, lock) = &room.chat;
+    let view = lock.views.active["entry#Page.titles"];
+    let mut reader = room.server.connect(2).await;
+    let reply = read_bytes(&mut reader, *app, view, vec![], None).await;
+    assert_eq!(times(&reply, "Reds"), 0);
+    assert_eq!(room.page_of(2, &["one", "Reds"]).await, [1, 1]);
+}
+
 /// A chat whose own source has the patterns that a second instance of it offers.
 /// A source whose patterns another source keeps cannot be saved again.
 struct OwnOffer {

@@ -2,7 +2,7 @@
 //! belongs to that person, also when their agent stores it.
 
 use super::cross_space_verbs::holds;
-use super::instance_bindings::{bind_input, instance, pattern, text};
+use super::instance_bindings::{bind_input, instance, pattern, press_button, text};
 use super::part_lookups::{Tab, paints};
 use super::*;
 use commonfabric_core_compiler::PlanLock;
@@ -275,6 +275,57 @@ export const Page = pattern((s: PatternState<State>) => ({
     server.stop().await;
 }
 
+/// A press in an open page can store a value for readers that the space has not
+/// seen together before. Here the note is for the baker alone, in a row that is
+/// for its customer and the baker.
+#[tokio::test]
+async fn a_press_in_a_page_stores_a_value_with_new_readers() {
+    let source = r#"
+import {handler, listWithSkip, pattern, UI, type AllowListingSkip, type AnyOf, type Confidential,
+    type CurrentPrincipal, type Default, type PatternState} from "@commonfabric/pattern-language";
+type Person = {type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal};
+type Baker = {type: "https://commonfabric.org/cfc/atom/User"; subject: "BAKER"};
+type Readers = readonly [AnyOf<readonly [Person, Baker]>];
+interface Review { text: string; note: Confidential<Default<string, "">, readonly [Person]> }
+interface State { reviews: AllowListingSkip<Confidential<Default<Review[], []>, Readers>> }
+const add = handler<{text: string}, State>(({text}, s) => { s.reviews.push({text}); });
+const mark = handler<{}, State>((_, s) => {
+    for (const review of s.reviews) review.note = review.note + "Regular";
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s), mark: mark(s),
+    [UI]: <main>
+        <ul>{listWithSkip(s.reviews).map(review => <li>{review.text}</li>)}</ul>
+        <ul>{listWithSkip(s.reviews).map(review => <li>{review.note}</li>)}</ul>
+    </main>
+}));
+"#
+    .replace("BAKER", &did(&id(BAKER)));
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = Server::start(dir.path(), 99).await;
+    let (mut baker, space) = setup(&server).await;
+    let grant = SpaceVerb::Grant(person(ADA), Role::Writer);
+    commit(&mut baker, space, 10, grant).await;
+    let lock = pattern(&mut baker, space, &source, 20).await;
+    let app = instance(&mut baker, space, &lock, 21, &[]).await;
+    send(&server, app, ADA, "add", "Too salty", 30).await;
+    // The space has the readers of the note after the first press.
+    for (nonce, note) in [(31, "Regular"), (32, "RegularRegular")] {
+        press_button(&server, app, &lock, "mark", nonce).await;
+        if nonce == 32 {
+            server.stop().await;
+            server = Server::start(dir.path(), 99).await;
+        }
+        for (who, expected) in [(BAKER, true), (ADA, false)] {
+            let shown = found(&server, (app, &lock), who, "[UI]/list/1", [note]).await;
+            assert_eq!(shown, [expected], "{who} {note}");
+        }
+        let text = found(&server, (app, &lock), ADA, "[UI]/list/0", ["Too salty"]).await;
+        assert_eq!(text, [true]);
+    }
+    server.stop().await;
+}
+
 /// The person who installs a pattern stores the values that they give it.
 #[tokio::test]
 async fn a_value_given_at_the_installation_belongs_to_the_installer() {
@@ -348,6 +399,9 @@ export const Page = pattern((s: PatternState<State>) => ({
         for (who, expected) in [(BAKER, true), (BEN, false)] {
             let shown = found(&server, (app, &lock), who, "title", [title]).await;
             assert_eq!(shown, [expected], "{who} {title}");
+            // The rest of the page is open to all.
+            let page = found(&server, (app, &lock), who, "[UI]", ["Board"]).await;
+            assert_eq!(page, [true], "{who} {title}");
         }
     }
     server.stop().await;

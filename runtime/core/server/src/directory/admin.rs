@@ -12,7 +12,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::space_instance::{AdminError, MergeVerdict, PrincipalId, Replay};
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{ExecutablePlan, InputId, LineageId, RefKind, TypeDef},
+    plan::{ExecutablePlan, InputId, LineageId},
 };
 use commonfabric_core_store::{
     binding::Error,
@@ -95,16 +95,7 @@ impl Live {
         input: InputId,
         actor: PrincipalId,
     ) -> Result<()> {
-        // Whoever may use a list that is passed along is checked in the instance
-        // that has the list, and the passing itself has no label.
-        let slot = plan.inputs.get(&input).ok_or_else(invalid)?;
-        let passes_list = matches!(
-            plan.types[slot.ty.0 as usize],
-            TypeDef::Reference {
-                kind: RefKind::Collection { .. }
-            }
-        );
-        let value = !passes_list
+        let value = !super::application::passes_list(plan, input)
             && matches!(
                 bindings.get(&input).map(|binding| &binding.source),
                 Some(Source::Value(_) | Source::Reference(_) | Source::Instance(_))

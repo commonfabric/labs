@@ -3403,11 +3403,14 @@ impl Child {
     ) -> HostResult<crate::exec_core::composition::State> {
         let mut stored = BTreeMap::new();
         for &input in self.places.keys() {
-            if let Source::Value(value) = &self.bindings[&input].source {
-                let shape = classes.class_shape(value.label);
-                let label = labels.intern(shape.ok_or("Unknown child label")?.clone())?;
-                stored.insert(input, label);
-            }
+            let class = match &self.bindings[&input].source {
+                Source::Value(value) => value.label,
+                Source::Instance(edge) if !inputs::passes_list(&self.plan, input) => edge.label,
+                _ => continue,
+            };
+            let shape = classes.class_shape(class);
+            let label = labels.intern(shape.ok_or("Unknown child label")?.clone())?;
+            stored.insert(input, label);
         }
         Ok(state.with_stored_labels(stored))
     }

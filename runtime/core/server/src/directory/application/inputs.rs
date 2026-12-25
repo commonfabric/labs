@@ -649,11 +649,15 @@ pub(super) fn keep_readers(
     actor: PrincipalId,
 ) -> Result<()> {
     for (input, place) in places {
+        if passes_list(plan, *input) {
+            continue;
+        }
         let mut classes = LabelStore::open(store).map_err(refusal(ReasonClass::Invalid))?;
         let field = Some(place.field);
         let readers = stored_readers(plan, place.relation, field, actor)?;
         let class = match bindings.get_mut(input).map(|binding| &mut binding.source) {
             Some(Source::Value(value)) => &mut value.label,
+            Some(Source::Instance(edge)) => &mut edge.label,
             _ => continue,
         };
         let given = classes.class_shape(*class).ok_or_else(invalid)?;
@@ -668,6 +672,19 @@ pub(super) fn keep_readers(
         *class = stored_class(store, &mut classes, &label)?;
     }
     Ok(())
+}
+
+/// Whether an input takes a list that another instance has. That instance
+/// checks who may use the list, and the passing itself has no label.
+pub(crate) fn passes_list(plan: &ExecutablePlan, input: InputId) -> bool {
+    let slot = plan.inputs.get(&input);
+    let ty = slot.and_then(|slot| plan.types.get(slot.ty.0 as usize));
+    matches!(
+        ty,
+        Some(TypeDef::Reference {
+            kind: RefKind::Collection { .. }
+        })
+    )
 }
 
 /// The class of a label, which the store gets if it has none.
@@ -1061,6 +1078,8 @@ pub(crate) fn apply_references(
     Some(())
 }
 
+/// Whether an instance can be read with this binding. An instance reference
+/// keeps its label in the input, so it withholds only itself.
 pub(crate) fn readable(
     binding: &Binding,
     labels: &LabelStore,
@@ -1068,7 +1087,7 @@ pub(crate) fn readable(
 ) -> Option<()> {
     let class = match &binding.source {
         Source::Value(value) => value.label,
-        Source::Instance(edge) => edge.label,
+        Source::Instance(_) => return Some(()),
         Source::Verb(edge) => edge.target.label,
         _ => return None,
     };
