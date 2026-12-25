@@ -88,6 +88,11 @@ impl LocalScan {
         let own = |key: &&Vec<u8>| key.starts_with(&handler);
         self.deferred.extend(self.held.iter().filter(own).cloned());
     }
+
+    /// Whether the commit has events that only its own scan can send.
+    fn owes(&self) -> bool {
+        self.due.is_some() || !self.deferred.is_empty() || !self.held.is_empty()
+    }
 }
 
 /// The principal that a rule's events run as (VIEW-90).
@@ -355,12 +360,12 @@ impl Live {
                     "delivered"
                 };
                 let writer = cause.clone().unwrap_or(writer);
-                let owed = !scan.deferred.is_empty() || scan.due.is_some();
-                let deferred = if !owed && self.scan_repeats(&scans, ingress, target, &writer)? {
-                    None
-                } else {
-                    deferred
-                };
+                let deferred =
+                    if !scan.owes() && self.scan_repeats(&scans, ingress, target, &writer)? {
+                        None
+                    } else {
+                        deferred
+                    };
                 if let Some(deadline) = deferred {
                     restore::defer_scan(
                         self.core.store().path(),
@@ -1811,5 +1816,41 @@ impl Response {
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         overlay.upserts.push((relation, row));
         Ok((overlay, vec![], effects))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scan_that_waits_for_a_home_still_owes_the_events_it_holds() {
+        let (instance, handler) = ([1; 32], HandlerId(7));
+        let event = EventTarget {
+            instance,
+            handler: handler.0,
+            owning_row: Some([2; 32]),
+        };
+        let homes = [([3; 32], 250)].into();
+        // Whether the scan runs as a whole, or only for the events it was kept for.
+        for retained in [None, Some(BTreeSet::new())] {
+            let scan = |held: &[Vec<u8>]| {
+                let mut scan = LocalScan {
+                    batch: 1,
+                    retained: retained.clone(),
+                    held: held.iter().cloned().collect(),
+                    unseen: Default::default(),
+                    deferred: Default::default(),
+                    failed: Default::default(),
+                    again: false,
+                    homes: Default::default(),
+                    due: None,
+                };
+                scan.wait_for(&homes, instance, handler);
+                scan
+            };
+            assert!(scan(&[event.encode()]).owes(), "{retained:?}");
+            assert!(!scan(&[]).owes(), "{retained:?}");
+        }
     }
 }

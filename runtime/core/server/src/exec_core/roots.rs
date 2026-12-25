@@ -336,6 +336,12 @@ impl std::fmt::Display for WishRefused {
 impl std::error::Error for WishRefused {}
 
 impl WishInputs {
+    /// The person whose Home the session reads. There is none while that Home
+    /// cannot be opened, because its labels are not known then.
+    pub fn reader(&self) -> Option<PrincipalId> {
+        self.root.as_ref().and(self.person)
+    }
+
     /// Uses exactly the roots pinned during attachment, including a profile
     /// override of a delegated home. An explicit binding shadows the wish.
     pub(super) fn track(

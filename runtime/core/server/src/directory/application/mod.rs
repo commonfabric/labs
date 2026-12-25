@@ -2080,7 +2080,7 @@ impl Execution<'_> {
                     dependencies.insert(*root.as_bytes());
                 }
             }
-            if let Some(person) = delegated.or(fallback.person) {
+            if let Some(person) = delegated.or_else(|| fallback.reader()) {
                 let permitted = crate::describe::clearance_at(person, &store, time);
                 let auth = &peer?.verified;
                 let direct = self.core.is_some_and(|core| {
