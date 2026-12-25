@@ -1,0 +1,80 @@
+//! Pages that leave out optional inputs of the parts that they name.
+
+use super::{
+    instance_bindings::{instance, pattern},
+    part_lookups::{Tab, times},
+    *,
+};
+
+/// Each part reads an input that the page does not give it.
+const PAGE: &str = r#"
+import {pattern,UI,type JSX,type PatternState,type PatternRef,type Default,type InstanceRef,type RequiresIntegrity,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Author = readonly [{kind:"authored-by";subject:CurrentPrincipal}];
+type Kind = PatternRef<{},{[UI]:JSX.Element}>;
+type State = {title:Default<string,"Rye">;kinds:Default<{kind:Kind}[],[]>};
+const Stored = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>{s.title}<i>{s.note ?? "no note"}</i></p>}));
+const Literal = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>{s.title}<i>{s.note ?? "no note"}</i></p>}));
+const Given = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>{s.title}<i>{s.note ?? "no note"}</i></p>}));
+const Inner = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>{s.title}<i>{s.note ?? "no note"}</i></p>}));
+const Listed = pattern((s:PatternState<{title:string;note?:string}>)=>({[UI]:<p>{s.title}<i>{s.note ?? "no note"}</i></p>}));
+const Alone = pattern((s:PatternState<{note?:string}>)=>({[UI]:<p>{s.note ?? "alone"}</p>}));
+const Linked = pattern((s:PatternState<{item?:InstanceRef<{title:string}>}>)=>({[UI]:<p>{s.item?.title ?? "no item"}</p>}));
+const Words = pattern((s:PatternState<{words?:string[]}>)=>({[UI]:<p>{s.words===undefined ? "no words" : "words"}</p>}));
+const Outer = pattern((s:PatternState<{note?:string}>)=>({[UI]:<section><Inner title="inner" note={s.note}/></section>}));
+const Unread = pattern((s:PatternState<{title:string;proven?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`unread ${s.title}`}</p>}));
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<main><h1>page</h1><Stored title={s.title}/><Literal title="literal"/><Given title="given" note="a note"/><Alone/><Linked/><Words/><Outer/><Unread title={s.title}/>{["one","two"].map(name=><Listed title={name}/>)}ADDED</main>
+}));
+export default Page;
+"#;
+
+/// The browser composes the parts of the first page, and the server those of the
+/// second.
+#[tokio::test]
+async fn a_part_reads_undefined_for_an_input_that_its_page_leaves_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    for (n, added) in [(1, ""), (11, "{s.kinds.map(row=><row.kind/>)}")] {
+        let source = PAGE.replace("ADDED", added);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        let (_, render) = Tab::open(&server, "Page", app, &lock).await;
+        let texts = [
+            "page",
+            "literal",
+            "a note",
+            "alone",
+            "no item",
+            "no words",
+            "inner",
+            "unread Rye",
+            "one",
+            "two",
+        ];
+        assert_eq!(texts.map(|text| times(&render, text)), [1; 10], "{added}");
+        // The first two cards, the inner one and the two of the list.
+        assert_eq!(times(&render, "no note"), 5, "{added}");
+    }
+}
+
+/// `undefined` has no author. TRIAL
+#[tokio::test]
+async fn trial_required_and_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    for (n, added) in [(1, ""), (11, "{s.kinds.map(row=><row.kind/>)}")] {
+        let source = PAGE
+            .replace("ADDED", added)
+            .replace("`unread ${s.title}`", r#"`read ${s.proven ?? "nothing"}`"#);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        let (_, render) = Tab::open(&server, "Page", app, &lock).await;
+        let texts = ["page", "alone", "read nothing", "Not shown"];
+        println!(
+            "TRIAL {added:?} {:?}",
+            texts.map(|text| times(&render, text))
+        );
+    }
+}
