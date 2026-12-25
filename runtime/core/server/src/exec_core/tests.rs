@@ -1367,16 +1367,8 @@ fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed
 /// (CALL-31), so a receiver who may not learn the outcome does not learn that.
 #[test]
 fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> {
-    let plan = fixture::fixture();
     let dir = tempfile::tempdir()?;
-    let hash = write(dir.path(), &plan);
-    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[])?);
-    let actor = PrincipalId([1; 32]);
-    let mut core = ExecSpaceCore::new(plans, vec![actor], Default::default());
-    let mut store = Store::open(dir.path().join("db"))?;
-    let member = commonfabric_core_store::members::Subject::Principal(actor);
-    store.set_member(member, Some(Role::Owner))?;
-    core.open(&mut store)?;
+    let (mut core, store, _, actor, request) = prepared_scan(dir.path());
     let target = |instance| {
         commonfabric_core_store::events::EventTarget {
             instance,
@@ -1385,7 +1377,7 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
         }
         .encode()
     };
-    let instance = *store.configured_instance(plan.header.lineage)?.as_bytes();
+    let instance = request.instance.as_slice().try_into()?;
     let deliver = |core: &ExecSpaceCore, target: &[u8]| -> HostResult<call::Outcome> {
         let mut receipt = call::Outcome {
             event: Some(vec![1; 32]),
@@ -1399,7 +1391,12 @@ fn a_withheld_outcome_does_not_say_that_a_value_is_not_kept() -> HostResult<()> 
             not_kept: true,
             observation: None,
         };
-        Receipts::detached(&store, core)?.deliver_to(&store, actor, target, &mut receipt)?;
+        Receipts::detached(&store, core)?.deliver_to(
+            &store,
+            actor.principal,
+            target,
+            &mut receipt,
+        )?;
         Ok(receipt)
     };
     assert!(deliver(&core, &target(instance))?.not_kept);
