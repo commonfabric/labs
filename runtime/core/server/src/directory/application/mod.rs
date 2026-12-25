@@ -993,7 +993,9 @@ impl Execution<'_> {
                     .filter(whole)
                     .collect());
             }
-            let scan = || {
+            let scan = || -> commonfabric_core_store::binding::Result<
+                Vec<commonfabric_core_store::image::Row>,
+            > {
                 Ok(snapshot
                     .scan_relation(key)?
                     .into_iter()
