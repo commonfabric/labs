@@ -995,14 +995,12 @@ impl Read<'_> {
                     demand,
                     worlds,
                     applied: &mut applied,
-                    places: mounts::Places {
-                        names_parts: self
-                            .roots
+                    places: mounts::Places::naming_parts(
+                        self.roots
                             .sessions
                             .get(&self.actor.id)
                             .is_none_or(|verified| verified.failed_parts),
-                        ..Default::default()
-                    },
+                    ),
                 };
                 mounts::collect(
                     &mut children,

@@ -154,6 +154,13 @@ pub(crate) struct Places {
 }
 
 impl Places {
+    pub(crate) fn naming_parts(names_parts: bool) -> Self {
+        Self {
+            names_parts,
+            ..Self::default()
+        }
+    }
+
     /// Whether the subscription has used all the places that it can draw.
     fn full(&self) -> bool {
         self.made >= MAX_WINDOWS
