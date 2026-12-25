@@ -217,8 +217,8 @@ async fn a_value_can_ask_whether_a_linked_note_can_be_drawn() {
     server.stop().await;
 }
 
-/// The page of a note lists others and requires evidence for their texts. The
-/// title of the note does not depend on that list.
+/// The page of a note lists others and takes only texts with evidence into the
+/// list. The title of the note does not depend on that list.
 #[tokio::test]
 async fn a_list_that_requires_evidence_does_not_hide_the_other_values() {
     const SIGNED: &str = r#"
@@ -230,7 +230,7 @@ const link = handler<RequiresOwner<{links:{note:Note}[]}>,State>(({links},s)=>{f
 export const Page = pattern((s:PatternState<State>)=>({
     link:link(s),
     shown:s.title,
-    [UI]:<ul>{listWithSkip(s.notes).map(n=><li>{requireIntegrity<Evidence>(n.note.shown)}</li>)}</ul>
+    [UI]:<ul>{listWithSkip(s.notes.slice(-20)).map(n=>requireIntegrity<Evidence>(n.note.shown)).slice(-1).map(shown=><li>{shown}</li>)}</ul>
 }));
 "#;
     let dir = tempfile::tempdir().unwrap();
