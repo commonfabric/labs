@@ -2012,6 +2012,11 @@ impl Execution<'_> {
         };
         let outputs = installed.plan.interface.outputs.iter();
         let views = outputs.filter(|(_, output)| taken(&output.name));
+        eprintln!(
+            "DEBUG compose {} outputs {}",
+            hex::encode(&id[..3]),
+            installed.plan.interface.outputs.len()
+        );
         below.alone = !installed
             .plan
             .reads_through_references(views.map(|(&view, _)| view));
@@ -2928,6 +2933,13 @@ impl Live {
             .map(|(id, p)| (*id, p.declaration()))
             .collect::<BTreeMap<_, _>>();
         for &query in d.plan.interface.listing_reads.keys() {
+            eprintln!(
+                "DEBUG listing alone={} skip={skip} floors={} exports={} rows={}",
+                trail.alone,
+                commonfabric_core_exec::eval::composition::map_floors(&d.plan, query).len(),
+                exports.len(),
+                current.handles.len()
+            );
             if !skip
                 || commonfabric_core_exec::eval::composition::map_floors(&d.plan, query).is_empty()
             {

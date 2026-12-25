@@ -5793,6 +5793,33 @@ impl Live {
                     if branch.is_some() && branch != demand.branch {
                         return true;
                     }
+                    if let Some(read) = &demand.application {
+                        let kind = match &publication {
+                            Publication::Home(_) => "home".to_string(),
+                            Publication::Clock(_) => "clock".into(),
+                            Publication::Application(i, ..) => {
+                                format!("application {}", hex::encode(&i[..3]))
+                            }
+                            Publication::Session(i, _) => {
+                                format!("session {}", hex::encode(&i[..3]))
+                            }
+                            Publication::Rebind(i) => format!("rebind {}", hex::encode(&i[..3])),
+                            Publication::Removed(_) => "removed".into(),
+                            Publication::Space => "space".into(),
+                            Publication::Private => "private".into(),
+                            Publication::Merge => "merge".into(),
+                            _ => "other".into(),
+                        };
+                        let of: Vec<_> = read
+                            .dependencies
+                            .iter()
+                            .map(|d| hex::encode(&d[..3]))
+                            .collect();
+                        eprintln!(
+                            "DEBUG publish {kind} page {} of {of:?}",
+                            hex::encode(&read.instance()[..3])
+                        );
+                    }
                     // A membership or plan change can end an application read
                     // without changing any of its rows.
                     match (&demand.application, &publication) {

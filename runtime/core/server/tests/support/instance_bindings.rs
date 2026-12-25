@@ -6147,6 +6147,9 @@ async fn a_page_follows_every_instance_that_passes_its_values_on() {
     let page = [("page", Value::Ref(chain[3].1))];
     let app = instance(&mut owner, space, &list, 10, &page).await;
     let mut tab = watch(&server, 1, app, &list, "first").await;
+    for (n, link) in chain.iter().enumerate() {
+        eprintln!("DEBUG chain {n} {}", hex::encode(&link.1[..3]));
+    }
     let input = wrapper.exports.active["input:entry#Page.page"];
     for (n, link, next, title) in [(11, 1, 1, "second"), (12, 2, 2, "third")] {
         let next = Value::Ref(cards[next].1);
