@@ -443,7 +443,12 @@ impl Machine<'_, '_, '_> {
             .transpose()?
             .and_then(|verb| verb.caller_requirements);
         if let Some(id) = requirement {
-            self.check_integrity(Some(id), event.ok_or_else(Failure::invalid_value)?)?;
+            // This asks who calls. An event without a value is no evidence of that.
+            let event = self.tested(event.ok_or_else(Failure::invalid_value)?)?;
+            self.branch_on()?;
+            if !self.carries(id, &event)? {
+                return Err(Failure::read_refused());
+            }
         }
         let Some(TypeDef::Row { fields }) =
             self.plan.types.get(handler.argument_row_type.0 as usize)
@@ -549,7 +554,8 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Withholds a required-integrity argument or field at the read boundary.
+    /// Withholds a required-integrity argument or field at the read boundary. An
+    /// absent value needs no evidence (`cfc::meets`).
     pub(super) fn check_integrity(
         &mut self,
         requirement: Option<PolicyId>,
@@ -558,7 +564,7 @@ impl Machine<'_, '_, '_> {
         if let Some(requirement) = requirement {
             let tested = self.tested(value)?;
             self.branch_on()?;
-            if !self.meets_requirement(requirement, &tested)? {
+            if !crate::cfc::absent(&tested) && !self.carries(requirement, &tested)? {
                 return Err(Failure::read_refused());
             }
         }
@@ -592,7 +598,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
-    pub(super) fn meets_requirement(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
+    pub(super) fn carries(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
         if let Some(policy) = self.plan.policies.get(&id)
             && let Some(met) =
                 self.matches_claim(&policy.integrity, &crate::cfc::tested(value).label)?
@@ -605,7 +611,7 @@ impl Machine<'_, '_, '_> {
             .integrity
             .get(&id)
             .ok_or_else(Failure::policy_unavailable)?;
-        Ok(crate::cfc::meets(self.labels, floor, value)?)
+        Ok(crate::cfc::carries(self.labels, floor, value)?)
     }
 
     fn matches_claim(&mut self, expr: &IntegrityExpr, label: &TimedLabel) -> Step<Option<bool>> {

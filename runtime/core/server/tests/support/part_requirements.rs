@@ -40,6 +40,17 @@ const plainUnion = handler<void,State>((_,s)=>{s.twoChecked=s.twoPlain;});
 export default pattern((s:PatternState<State>)=>({approve:approve(s),copyNumber:copyNumber(s),approveNumber:approveNumber(s),approveOptional:approveOptional(s),approveUnion:approveUnion(s),copyOptional:copyOptional(s),copyUnion:copyUnion(s),plainOptional:plainOptional(s),plainUnion:plainUnion(s),[UI]:<p>Copies</p>}));
 "#;
 
+/// The field `checked` holds only what `approve` certified, or nothing.
+const EMPTIED: &str = r#"
+import {pattern,handler,UI,type PatternState,type AddIntegrity,type RequiresIntegrity} from "@commonfabric/pattern-language";
+type State = {given?:AddIntegrity<string,"approved">;checked?:RequiresIntegrity<string,["approved"]>};
+const approve = handler<void,State>((_,s)=>{s.given="yes";});
+const copy = handler<void,State>((_,s)=>{s.checked=s.given;});
+const clear = handler<void,State>((_,s)=>{s.checked=undefined;});
+export const Page = pattern((s:PatternState<State>)=>({approve:approve(s),copy:copy(s),clear:clear(s),[UI]:<p>{`checked ${s.checked ?? "nothing"}`}</p>}));
+export default Page;
+"#;
+
 /// The page of `parts`, which also shows each part that another program adds.
 fn page(parts: &str, added: &str) -> String {
     format!(
@@ -196,6 +207,7 @@ const Chosen = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>
 const Present = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`present ${s.text ?? "nothing"}`}</p>}));
 const Changed = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`changed ${s.text ?? "nothing"}`}</p>}));
 const Absent = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`absent ${s.text ?? "nothing"}`}</p>}));
+const Computed = pattern((s:PatternState<{lines?:RequiresIntegrity<string[],Author>}>)=>({[UI]:<p>{`computed ${s.lines===undefined ? "nothing" : s.lines.length}`}</p>}));
 const Union = pattern((s:PatternState<{shape:RequiresIntegrity<Shape,Author>}>)=>({[UI]:<p>{s.shape.kind==="named" ? `union ${s.shape.name}` : "counted"}</p>}));
 const Lines = pattern((s:PatternState<{lines?:RequiresIntegrity<string[],Author>}>)=>({[UI]:<p>{`lines ${s.lines===undefined ? "nothing" : s.lines.join(" ")}`}</p>}));
 type State = {
@@ -216,6 +228,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         <Changed text={s.flag ? `${s.text}!` : undefined}/>
         <Absent text={s.flag ? undefined : s.text}/>
         <Lines lines={s.flag ? s.lines : undefined}/>
+        <Computed lines={s.flag ? [] : s.lines}/>
         {s.shape===undefined ? null : <Union shape={s.shape}/>}
         {s.kinds.map(row=><row.kind text={s.text} secret={s.secret}/>)}
     </main>
@@ -244,12 +257,35 @@ async fn a_part_shows_an_optional_value_or_a_union_that_has_its_required_author(
             "present written",
             "lines written",
             "union written",
+            "absent nothing",
         ];
-        assert_eq!(texts.map(|text| paints(&shown, text)), [true; 5], "{n}");
-        // No one wrote the changed text or the absent one.
-        let others = ["changed", "absent"];
+        assert_eq!(texts.map(|text| paints(&shown, text)), [true; 6], "{n}");
+        // No one wrote the changed text or the empty list. Both are values, so
+        // the part does not take them for absent ones.
+        let others = ["changed", "computed"];
         assert_eq!(others.map(|text| paints(&shown, text)), [false; 2], "{n}");
     }
+}
+
+/// A field of the page itself, before it has a value, with one, and after a
+/// handler removed it.
+#[tokio::test]
+async fn a_stored_field_without_a_value_needs_no_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let lock = save_with(&mut owner, space, EMPTIED, 1, lineage(1)).await;
+    let app = instance(&mut owner, space, &lock, 2, &[]).await;
+    let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+    assert!(paints(&shown, "checked nothing"));
+    for (n, verb) in [(3, "approve"), (4, "copy")] {
+        assert_eq!(send(&mut owner, app, verb, n, vec![]).await, None, "{verb}");
+    }
+    let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+    assert!(paints(&shown, "checked yes"));
+    assert_eq!(send(&mut owner, app, "clear", 5, vec![]).await, None);
+    let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+    assert!(paints(&shown, "checked nothing"));
 }
 
 /// A copy of a whole field keeps its certificate, also if the field is optional

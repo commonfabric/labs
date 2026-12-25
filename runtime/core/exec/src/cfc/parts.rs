@@ -97,15 +97,36 @@ pub fn tested(value: &Datum) -> &Datum {
     layers(value).last().unwrap_or(value)
 }
 
-/// Whether `value` meets a requirement for integrity. `undefined` has no evidence
-/// unless its own label has it. `Machine::meets_requirement` decides it inside a
-/// function, for a required value and for `label.meets` alike.
-pub fn meets(
+/// Whether `value` has the evidence that `floor` asks for. `undefined` has none
+/// unless its own label has it. This is the answer of `label.meets`.
+pub fn carries(
     labels: &LabelDictionary,
     floor: &Clearance,
     value: &Datum,
 ) -> Result<bool, KernelFault> {
     labels.satisfies_integrity_id(floor, &tested(value).label)
+}
+
+/// Whether there is no value, also inside an optional value or a union. An empty
+/// list or text is a value.
+pub fn absent(value: &Datum) -> bool {
+    matches!(*tested(value).value, Value::Undefined)
+}
+
+/// Whether `value` meets a requirement for integrity. Where there is no value,
+/// there is nothing to prove, so an absent value meets every requirement. A value
+/// without the evidence is withheld, and never becomes an absent one.
+///
+/// This is about evidence only. Whether a reader may know that a value is absent
+/// depends on the confidentiality of its label, which each caller checks apart
+/// from this.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/65
+pub fn meets(
+    labels: &LabelDictionary,
+    floor: &Clearance,
+    value: &Datum,
+) -> Result<bool, KernelFault> {
+    Ok(absent(value) || carries(labels, floor, value)?)
 }
 
 /// Gives the values inside an optional value or a union the label of the whole.

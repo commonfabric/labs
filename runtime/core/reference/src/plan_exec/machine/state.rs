@@ -175,7 +175,12 @@ impl Machine<'_, '_, '_> {
             .transpose()?
             .and_then(|verb| verb.caller_requirements);
         if let Some(id) = requirement {
-            self.check_integrity(Some(id), event.ok_or(RunFault::InvalidValue)?)?;
+            // This asks who calls. An event without a value is no evidence of that.
+            let event = self.tested(event.ok_or(RunFault::InvalidValue)?)?;
+            self.branch_on()?;
+            if !self.carries(id, &event)? {
+                return Err(RunFault::ReadRefused.into());
+            }
         }
         let Some(TypeDef::Row { fields }) =
             self.plan.types.get(handler.argument_row_type.0 as usize)
@@ -239,6 +244,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Withholds a required-integrity argument or field at the read boundary.
+    /// Where there is no value, there is nothing to prove.
     pub(super) fn check_integrity(
         &mut self,
         requirement: Option<PolicyId>,
@@ -247,7 +253,7 @@ impl Machine<'_, '_, '_> {
         if let Some(requirement) = requirement {
             let tested = self.tested(value)?;
             self.branch_on()?;
-            if !self.meets_requirement(requirement, &tested)? {
+            if !matches!(*tested.value, Value::Undefined) && !self.carries(requirement, &tested)? {
                 return Err(RunFault::ReadRefused.into());
             }
         }
@@ -282,7 +288,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
-    pub(super) fn meets_requirement(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
+    pub(super) fn carries(&mut self, id: PolicyId, value: &Datum) -> Step<bool> {
         if let Some(policy) = self.plan.policies.get(&id)
             && let Some(met) = self.matches_claim(&policy.integrity, &value.tested().label)?
         {

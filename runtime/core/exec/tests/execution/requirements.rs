@@ -236,6 +236,86 @@ fn a_part_accepts_the_evidence_inside_an_optional_value_or_a_union() {
     }
 }
 
+/// Who may know what the part with the input `value` gives for a viewer, as a
+/// result or as a refusal.
+fn outcome(
+    wrapper: Wrapper,
+    name: &str,
+    value: impl FnOnce(&mut LabelDictionary) -> Datum,
+) -> Result<Vec<Vec<Atom>>, Vec<Vec<Atom>>> {
+    let (plan, query, reader) = part(wrapper);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, name, 0);
+    let identity = SpaceIdentity::new(&[44; 32]);
+    let mut world = certified_world(&labels);
+    let value = value(&mut labels);
+    let position = (query, ParameterId(1));
+    world.query_parameters.insert(position, value);
+    let (bindings, writers) = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let run = evaluator.function(reader, vec![], &mut labels, 1_000_000);
+    let found = run.unwrap().result.map(|value| value.label);
+    let expected = oracle_run(&evaluator, reader, &[], &mut labels);
+    let expected = expected.result.map(|value| value.label);
+    let readers = |label: &TimedLabel| {
+        let label = labels.resolve(label).unwrap();
+        label.confidentiality().to_vec()
+    };
+    let found = found
+        .map(|label| readers(&label))
+        .map_err(|failure| readers(&failure.label));
+    let expected = expected
+        .map(|label| readers(&label))
+        .map_err(|failure| readers(&failure.label));
+    assert_eq!(found, expected, "{wrapper:?} {name}");
+    found
+}
+
+/// Where there is no value, there is nothing to prove. That is not evidence: a
+/// test of the same floor is false.
+#[test]
+fn an_absent_value_meets_a_requirement_and_has_no_evidence() {
+    for wrapper in [Wrapper::Optional, Wrapper::Both] {
+        let (plan, query, reader) = part(wrapper);
+        let verified = verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let viewer = session(&labels, "reader", 0);
+        let identity = SpaceIdentity::new(&[44; 32]);
+        let mut world = certified_world(&labels);
+        let value = Datum::new(Value::Undefined, private(&mut labels, false));
+        let position = (query, ParameterId(1));
+        world.query_parameters.insert(position, value);
+        let (bindings, writers) = Default::default();
+        let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+        let output = assert_query_matches(&evaluator, query, reader, &[], &mut labels);
+        assert_eq!(output.len(), 1, "{wrapper:?}");
+        assert_eq!(*output[0].field(KEY).unwrap().value, Value::Undefined);
+        let met = output[0].field(COUNT).unwrap();
+        assert_eq!(*met.value, Value::Bool(false), "{wrapper:?}");
+    }
+}
+
+/// Somebody who may not read an input does not learn that it is absent.
+#[test]
+fn the_absence_of_a_private_value_stays_private() {
+    let secret = vec![vec![Atom::User("reader".into())]];
+    for wrapper in [Wrapper::Optional, Wrapper::Both] {
+        for name in ["reader", "outsider"] {
+            let absent = outcome(wrapper, name, |labels| {
+                Datum::new(Value::Undefined, private(labels, false))
+            });
+            let present = outcome(wrapper, name, |labels| {
+                let inner = Datum::new(Value::Int(17), private(labels, true));
+                wrapper.wrap(inner, private(labels, false))
+            });
+            assert_eq!(absent, present, "{wrapper:?} {name}");
+            let (Ok(readers) | Err(readers)) = absent;
+            assert_eq!(readers, secret, "{wrapper:?} {name}");
+        }
+    }
+}
+
 /// The refusal of a private value is as private as the value, whether or not
 /// a public wrapper is around it. Evidence of the wrapper does not change it.
 #[test]
@@ -247,35 +327,10 @@ fn a_wrapper_does_not_make_the_refusal_of_a_private_value_public() {
         (false, "reader", true),
     ] {
         let refusals = WRAPPERS.map(|wrapper| {
-            let (plan, query, reader) = part(wrapper);
-            let verified = verify_plan(&plan).unwrap();
-            let mut labels = LabelDictionary::new();
-            let viewer = session(&labels, name, 0);
-            let identity = SpaceIdentity::new(&[44; 32]);
-            let mut world = certified_world(&labels);
-            let inner = Datum::new(Value::Int(17), private(&mut labels, certified));
-            let value = wrapper.wrap(inner, public(&mut labels, around));
-            let position = (query, ParameterId(1));
-            world.query_parameters.insert(position, value);
-            let (bindings, writers) = Default::default();
-            let evaluator =
-                Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
-            let run = evaluator.function(reader, vec![], &mut labels, 1_000_000);
-            let found = run.unwrap().result.map(|value| value.label);
-            let expected = oracle_run(&evaluator, reader, &[], &mut labels);
-            let expected = expected.result.map(|value| value.label);
-            let readers = |label: &TimedLabel| {
-                let label = labels.resolve(label).unwrap();
-                label.confidentiality().to_vec()
-            };
-            let found = found
-                .map(|label| readers(&label))
-                .map_err(|failure| readers(&failure.label));
-            let expected = expected
-                .map(|label| readers(&label))
-                .map_err(|failure| readers(&failure.label));
-            assert_eq!(found, expected, "{wrapper:?} {certified} {name}");
-            found
+            outcome(wrapper, name, |labels| {
+                let inner = Datum::new(Value::Int(17), private(labels, certified));
+                wrapper.wrap(inner, public(labels, around))
+            })
         });
         let private = vec![vec![Atom::User("reader".into())]];
         if !certified {

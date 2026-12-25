@@ -376,7 +376,7 @@ impl Machine<'_, '_, '_> {
             }
             LabelMeets { requirement, .. } => {
                 let tested = self.tested(&value)?;
-                Value::Bool(self.meets_requirement(*requirement, &tested)?)
+                Value::Bool(self.carries(*requirement, &tested)?)
             }
             BlobType { .. } | BlobSize { .. } => {
                 let Value::Blob(file) = &*value.value else {
