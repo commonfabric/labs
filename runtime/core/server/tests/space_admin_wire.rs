@@ -3757,7 +3757,7 @@ async fn mixed_merge(interrupt_replay: bool) {
 }
 
 #[tokio::test]
-async fn branch_refuses_an_uninstalled_index_visibility_join() {
+async fn a_branch_stores_an_index_visibility_that_is_new_to_the_space() {
     use commonfabric_core_ir::plan::{LineageId, RelationId};
     use commonfabric_core_kernel::{Atom, Clearance, IntegrityAtom, Label, make_principal};
     use commonfabric_core_store::{
@@ -3879,12 +3879,20 @@ export const List = pattern((s: PatternState<State>) => ({
     let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
         panic!("{reply:?}")
     };
-    assert_eq!(
-        receipt.disposition,
-        Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::Policy)
-        }
+    assert!(
+        matches!(receipt.disposition, Disposition::Committed { .. }),
+        "{receipt:?}"
     );
+    drop(owner);
+    server.stop().await;
+    let store = Store::open(&database).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    assert!(labels.find_class(&joined).is_some());
+    drop(store);
+
+    // The same event has the same outcome on the main line.
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
     assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
     server.stop().await;
 
