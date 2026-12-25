@@ -155,10 +155,49 @@ impl Bakery {
 
     fn profile(&self, tools: &[&str]) -> Value {
         let p = self.dir.path();
-        json!({"providers":[{"name":"bakery","trust":"mediator","mediator":"server","required":true,"tools":tools,
+        // The home is private to its owner, so a session there names them.
+        json!({"ceiling":{"confidentiality":[[{"user":self.person()}]],"integrity":[]},"providers":[{"name":"bakery","trust":"mediator","mediator":"server","required":true,"tools":tools,
             "source":{"built_in":{"provider":"fabric","settings":{
                 "target":self.app,"identity":p.join("agent"),"delegation":[p.join("link")],
                 "deployment":self.deployment,"journal":p.join("agent-journal")}}}}]})
+    }
+
+    fn person(&self) -> &str {
+        self.home.split('/').next_back().unwrap()
+    }
+
+    /// Moves the bakery to a space that everyone can read, which the owner
+    /// confirms at a terminal. A home stays private to its owner.
+    fn open_to_everyone(&mut self) {
+        let created = self.owner(&["create"]);
+        let space = created["address"].as_str().unwrap();
+        let mut child = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/terminal_input.py"
+            ))
+            .arg(cf())
+            .args(["grant", space, "everyone", "reader", "--confirm-stdin"])
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("CF_SERVER", &self.origin)
+            .env("CF_DEPLOYMENT", &self.deployment)
+            .env("CF_KEY_FILE", "owner")
+            .env("CF_JOURNAL", "owner-journal")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut input, b"yes\n").unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let saved = self.owner(&["save", space, "bakery.tsx", "--first"]);
+        let lineage = saved["lineage"].as_str().unwrap();
+        self.app = self.owner(&["instantiate", space, lineage])["instance"]
+            .as_str()
+            .unwrap()
+            .into();
     }
 
     fn orders(&self) -> usize {
@@ -250,11 +289,11 @@ fn t_tool_4_5_6_16_and_t_run_13_delegated_bakery_then_revocation() {
 #[test]
 #[ignore = "requires a separately built cf executable"]
 fn t_agent_6_10_and_t_tool_16_a_child_starts_with_its_own_write_floor() {
-    let b = Bakery::start();
+    let mut b = Bakery::start();
+    // Where everyone can read, what the parent's session writes has a floor
+    // that the shared list refuses, and what the public child writes has none.
+    b.open_to_everyone();
     let mut parent = b.profile(&["order"]);
-    parent["ceiling"]["confidentiality"] =
-        json!([[{"user":b.home.split('/').next_back().unwrap()}]]);
-    parent["ceiling"]["integrity"] = json!([]);
     parent["child_profiles"] = json!(["helper"]);
     parent["loop_tools"] = json!(["delegate"]);
     let world = World::new(

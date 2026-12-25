@@ -45,7 +45,13 @@ pub const RENEW: u32 = 2;
 pub const RESULT: u32 = 3;
 pub const PROGRESS: u32 = 4;
 pub const PROMPT: &str = "Order two loaves.";
+/// The reason that ends a request whose profile may not see its space.
+pub const PRIVATE_SPACE: &str = "Your agent did not run. Not everyone can read this space, and \
+    your agent's settings admit only what everyone can read. To let it work here, name yourself \
+    in the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness \
+    config person` does both.";
 const INSTANCE: [u8; 32] = [9; 32];
+const SPACE: [u8; 32] = [8; 32];
 const PLAN: PlanHash = PlanHash([7; 32]);
 
 fn key(n: u8) -> SigningKey {
@@ -66,6 +72,8 @@ pub struct Pattern {
     pub author: Option<u8>,
     pub response: Option<Label>,
     trigger: Option<Label>,
+    /// The label the server states for the space of the queue.
+    pub space: Label,
     pub progress: bool,
     pub history: Vec<(u8, u64)>,
     pub until: u64,
@@ -86,6 +94,7 @@ impl Pattern {
             author: Some(1),
             response: None,
             trigger: None,
+            space: Label::default(),
             progress: false,
             history: vec![],
             until: 0,
@@ -186,9 +195,10 @@ impl Pattern {
             anchor,
             seq: 0,
             sub: 0,
+            space: self.space.clone(),
         };
         worker.subscribe(self);
-        if self.trigger.is_some() {
+        if self.trigger.is_some() || !self.space.confidentiality.is_empty() {
             // Keep the subscription alive while the worker uses its
             // response-bound session for the result.
             let (ws, elevated, anchor) = self.open(signer);
@@ -546,6 +556,7 @@ pub struct Worker {
     anchor: [u8; 32],
     seq: u64,
     sub: u32,
+    space: Label,
 }
 
 impl Drop for Worker {
@@ -630,7 +641,11 @@ impl Worker {
                             plan: PLAN,
                         },
                         space: key(1).did().digest(),
-                        entity: INSTANCE,
+                        entity: if r.address.ends_with("/~space") {
+                            SPACE
+                        } else {
+                            INSTANCE
+                        },
                         canonical: r.address,
                     },
                 }
@@ -647,7 +662,11 @@ impl Worker {
                     exports: exports(),
                     existence: Some(ObservationLabel {
                         id: 1,
-                        label: Default::default(),
+                        label: if d.instance == SPACE {
+                            self.space.clone()
+                        } else {
+                            Default::default()
+                        },
                     }),
                     indexes: vec![],
                 }

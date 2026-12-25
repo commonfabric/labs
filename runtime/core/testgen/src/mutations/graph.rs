@@ -164,11 +164,14 @@ pub const MUTATIONS: &[Mutation] = &[
         Some(PlanRejection::InvalidEventBinding)
     }),
     ("an argument the reviewed control does not show", |m| {
-        let EventBindingTarget::Reviewed { discloses, .. } = &mut event(m, 2)?.target else {
+        let EventBindingTarget::Reviewed {
+            node, discloses, ..
+        } = &mut event(m, 2)?.target
+        else {
             return None;
         };
         discloses.clear();
-        Some(PlanRejection::InvalidEventBinding)
+        Some(PlanRejection::UndisclosedArgument(FRAME, *node))
     }),
     ("a reviewed handler on an ordinary control", |m| {
         let binding = event(m, 1)?;

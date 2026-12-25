@@ -75,7 +75,7 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 
 | Field         | Starts as                                                                                      |
 | ------------- | ---------------------------------------------------------------------------------------------- |
-| `ceiling`     | Public. The gateway's `service` label is public too, and a ceiling has to be within it         |
+| `ceiling`     | The person of the `--fabric` entry, or public without one. The gateway's `service` is the same |
 | `enforcement` | `enforce-strict`                                                                               |
 | `limits`      | 20 model requests, 40 tool calls, ten minutes, 1 MiB of output, three attempts at each request |
 | `loop_tools`  | `finish`                                                                                       |
@@ -86,8 +86,18 @@ The profile starts with these restrictions. Edit `profiles.json` to change them.
 `--fabric FILE` adds an entry of the built-in `fabric` provider to the profile.
 The file holds that one object, as a profile's `providers` lists it. The command
 refuses an entry of any other kind, because the entry of a tool endpoint holds a
-secret. The public ceiling still applies, so a session reads public rows alone
-until you raise both labels.
+secret. The issuer of the entry's first delegation link is the person the agent
+acts for. The command names them in the profile's `ceiling` and in the gateway's
+`service` label. The agent then works with what that person can read, and **what
+it reads goes to the gateway's model provider**. A label in the data that
+excludes the provider still holds.
+
+A session under a public ceiling is shown nothing of a space that not everyone
+can read, and the provider refuses to open there. `cf-harness config person`
+names the person in both labels of files that exist, for the profile `main` or
+the one of `--profile`. It takes the person from the profile's Fabric entry and
+from the request queues that list the profile. `serve --requests` prints this
+command for each listed profile with a public ceiling.
 
 ## The harness's home
 
@@ -195,10 +205,17 @@ exposes `claim`, `renew`, `reportProgress` and `recordResult` to workers. For a
 request with progress enabled, the worker sends the latest `report_progress`
 message in each interval. A refused progress write leaves the run in flight. The
 worker intersects the profile's read bound with the request's `readCeiling`
-before opening the run and writing to the queue. A structured request supplies
-the schema that `submit_result` must satisfy. The schema is the pattern's text,
-so the model reads it in a part of the prompt. That part has the response label
-of the request, or none where the response label is public.
+before opening the run and writing to the queue. In a space that not everyone
+can read, the worker reads the queue as the requester, and every part of the
+prompt and the inputs carry the space's readers. A profile with a public ceiling
+then ends each request before the first model request. A request that the
+harness ends for such a reason has that reason as its result. It is plain text
+and no JSON, so the page of a structured request reads it as the `error`, and a
+request of the direct protocol gets it as its answer. A structured request
+supplies the schema that `submit_result` must satisfy. The schema is the
+pattern's text, so the model reads it in a part of the prompt. That part has the
+response label of the request, or none where the response label is public and
+everyone can read the space.
 
 The requester can stop a request with the pattern's `cancel` verb or
 [`cf agent cancel`](../../../../docs/development/cf.md#agent-requests). The
@@ -242,9 +259,10 @@ and it goes in the profile's `providers`:
 ```
 
 `delegation` holds the link files in issuer order. The profile's `ceiling`
-bounds what the session reads. To read the person's own data, its
-confidentiality names that person. The entry can also allow the target's own
-exports by name. The harness reads these settings from the profile alone.
+bounds what the session reads. To read the person's own data, or anything in a
+space that not everyone can read, its confidentiality names that person. The
+local home is such a space. The entry can also allow the target's own exports by
+name. The harness reads these settings from the profile alone.
 
 ## Who may give a command
 

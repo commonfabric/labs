@@ -275,7 +275,7 @@ fn matches(
         ) => {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(v) = world.and_then(|w| w.configured.get(&(*interface, *use_id))) {
-                return v == value;
+                return v.value == value.value;
             }
             let _ = (world, interface);
             plan.sub_plans.contains_key(use_id)

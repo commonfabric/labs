@@ -13,6 +13,7 @@ mod host;
 #[path = "support/places.rs"]
 mod places;
 
+use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_ir::plan::UnavailableReason;
 use commonfabric_core_server::protocol::ReasonClass;
 use places::*;
@@ -79,17 +80,15 @@ async fn a_verb_answers_alike_in_every_place() {
             Refused(ReasonClass::NotFound),
             "1.5",
         ),
-        // An instance beside the pattern refuses the call of an agent.
-        beside(far_call(call(Agent, "add", by(3))), "5.4a"),
+        far_call(call(Agent, "add", by(3))),
         read(Agent, "total", json!(5)),
-        // It also hides why the called handler failed.
+        // An instance beside the pattern hides why the called handler failed.
         beside(
             far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
             "1.3",
         ),
-        // A person who may only read does not learn whether the verb exists.
-        call(Reader, "add", by(1)).refused(ReasonClass::NotFound),
-        far_call(call(Writer, "reset", json!({})).refused(ReasonClass::Policy)),
+        call(Reader, "add", by(1)).refused(ReasonClass::Role(Role::Writer)),
+        far_call(call(Writer, "reset", json!({})).refused(ReasonClass::Role(Role::Owner))),
         read(Writer, "total", json!(5)),
         far_call(call(Owner, "reset", json!({}))),
         read(Writer, "total", json!(100)),
@@ -110,7 +109,7 @@ async fn an_output_reads_alike_in_every_place() {
             "write",
             json!({ "notes": [{ "text": "one" }] }),
         )),
-        far_call(call(Agent, "write", more)).except(OneSpace, Refused(ReasonClass::Policy), "5.4a"),
+        far_call(call(Agent, "write", more)),
         read(Reader, "notes", json!(["one", "**two**", "three"])).except(
             TwoServers,
             Refused(ReasonClass::NotFound),
@@ -127,21 +126,17 @@ async fn an_output_reads_alike_in_every_place() {
 /// The rule reads the pattern and stores each new total. It runs as the person
 /// who created its instance.
 ///
-/// In another space, labs#11112 wakes the rule. Its write is still refused: what it
-/// read is limited to the readers of the other space, and a field without
-/// declared readers counts as public. Change 2.5, which needs 2.3a, lets it store
-/// the total, because both spaces have the same readers. A rule does not read
-/// another server at all before change 9.8.
+/// In another space, the rule runs, and its write is refused: what it read is
+/// limited to the readers of the other space, and a field without declared
+/// readers counts as public. That exception stays until change 2.5, which needs
+/// 2.3a and lets the rule store the total, because both spaces have the same
+/// readers. A rule does not read another server at all before change 9.8.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_runs_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
     let gaps = |step: Step| {
         step.except(OneSpace, Shown(json!(null)), "9.12")
-            .except(
-                TwoSpaces,
-                Refused(ReasonClass::Policy),
-                "labs#11112 and 2.5",
-            )
+            .except(TwoSpaces, Refused(ReasonClass::Policy), "2.5")
             .except(TwoServers, Shown(json!(null)), "9.8 and 9.9")
     };
     let steps = [

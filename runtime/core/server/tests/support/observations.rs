@@ -193,6 +193,23 @@ async fn t_call_15() {
     }
     .encode()
     .unwrap();
+    // The space has no `everyone` entry, so a public bound is told no more than
+    // that the outcome exists.
+    for query in [&committed, &query] {
+        let bytes = exchange(&mut viewer, query.clone()).await;
+        let SettledState::Found(hidden) = Settled::decode(&bytes).unwrap().state else {
+            panic!()
+        };
+        assert!(hidden.observation.is_none());
+        assert!(matches!(hidden.disposition, Disposition::Undisclosed));
+    }
+    commit(
+        &mut owner,
+        target,
+        13,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
     let bytes = exchange(&mut viewer, committed).await;
     assert!(!bytes.windows(atom.len()).any(|b| b == atom));
     let SettledState::Found(hidden) = Settled::decode(&bytes).unwrap().state else {
@@ -759,6 +776,16 @@ async fn t_ident_16_and_life_25_bounded_agent_instance_lifecycle() {
             lookup_address(&mut other, address).await,
             Resolved::NotFound
         ));
+    }
+    // A public bound may name a target it was not sent (IDENT-17), and gets
+    // one answer for a private instance and for one that does not exist.
+    let mut open = stated(&server, 1, &[]).await;
+    for instance in [child, [9; 32]] {
+        let mut verb = remove(30, instance);
+        verb.instance = instance.to_vec();
+        verb.plan = Some([9; 32]);
+        let reply = invoke(&mut open, verb).await;
+        assert!(not_found(&reply), "{reply:?}");
     }
     // A private name neither occupies the public slot nor authorizes
     // deletion of that slot after the private binding is released.
@@ -1460,6 +1487,14 @@ export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),c
         result(&invoke(&mut owner, count).await),
         &Value::Number(2f64.to_bits())
     );
+    // A public bound is sent only what everyone may read.
+    commit(
+        &mut owner,
+        target,
+        11,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
     let (mut bounded, _) = server
         .scoped(
             1,
@@ -1589,5 +1624,449 @@ export const List=pattern((s:PatternState<State>)=>{
     let page = rows(&mut server.connect(1).await, app, view("recent"), None).await;
     assert_eq!(ids(&page).len(), 1);
     assert_value(&page, Value::text(&"first".into()));
+    server.stop().await;
+}
+
+async fn stated(server: &Server, signer: u8, reads: &[u8]) -> Socket {
+    let scope = Scope {
+        reads: Some(reads.iter().map(|&n| key(n).did().clone()).collect()),
+        ..Scope::ALL
+    };
+    let (socket, welcome) = server
+        .scoped(signer, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(welcome, Control::Welcome { .. }), "{welcome:?}");
+    socket
+}
+
+/// D38, IDENT-17 and CALL-16. Data written with no label is governed by its
+/// space, so a session's bound has to admit the space's readers.
+#[tokio::test]
+async fn a_bound_below_the_spaces_readers_is_sent_nothing_the_space_governs() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,searchText,type PatternState,type Default,type AdmitsSender}
+    from "@commonfabric/pattern-language";
+type State={notes:Default<{text:string}[],[]>};
+const add=handler<AdmitsSender<void>,State>((_,s)=>{s.notes.push({text:"note"});});
+const count=handler<void,State>((_,s)=>s.notes.length);
+export const Notes=pattern((s:PatternState<State>)=>({
+    add:add(s),count:count(s),notes:s.notes.map(n=>n.text),
+    hits:searchText(s.notes,"note",{fields:n=>[n.text]}).map(hit=>hit.score)
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let notes = lock.views.active["entry#Notes.notes"];
+    let hits = lock.views.active["entry#Notes.hits"];
+    let mut owner = server.connect(1).await;
+    let add = unit_event(&mut owner, app, "add", 0).await;
+    let count = unit_event(&mut owner, app, "count", 0).await;
+    let call = |m: &EventMessage, n: u8| EventMessage {
+        client_event_id: vec![n; 32],
+        ..m.clone()
+    };
+    let lookup = |m: &EventMessage, n: u8| {
+        OutcomeQuery {
+            request_id: 10,
+            space_id: app.0,
+            target: m.outcome_target().unwrap(),
+            client_event_id: [n; 32],
+        }
+        .encode()
+        .unwrap()
+    };
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let mut expected = 0;
+
+    // Person 1 owns the space and person 2 writes to it. Person 7 has no role.
+    for (n, bound, admitted) in [
+        (20, &[][..], false),
+        (30, &[7][..], false),
+        (40, &[1][..], true),
+        (50, &[2][..], true),
+        (60, &[7, 2][..], true),
+    ] {
+        let mut s = stated(&server, 1, bound).await;
+        let described = Described::decode(&exchange(&mut s, describe.clone()).await);
+        assert_eq!(described.is_some(), admitted, "{bound:?}");
+        for (at, view) in [(app, notes), (app, hits), (target, 1), (target, 2)] {
+            if admitted {
+                subscribe(&mut s, at, view).await;
+            } else {
+                assert_hidden(&mut s, at, view).await;
+            }
+        }
+
+        // The write is accepted under every bound. Its outcome is data of the
+        // space, both in the reply and in a later lookup.
+        let frame = invoke(&mut s, call(&add, n)).await;
+        expected += 1;
+        let reply = invoke(&mut s, call(&count, n + 1)).await;
+        let found = Settled::decode(&exchange(&mut s, lookup(&add, n)).await);
+        let state = found.unwrap().state;
+        let SettledState::Found(found) = state else {
+            panic!("{bound:?} {state:?} {frame:?}")
+        };
+        for outcome in [receipt(&frame), receipt(&reply), &found] {
+            assert_eq!(
+                matches!(outcome.disposition, Disposition::Undisclosed),
+                !admitted,
+                "{bound:?} {outcome:?}"
+            );
+        }
+        assert_eq!(
+            ids(&rows(&mut owner, app, notes, None).await).len(),
+            expected
+        );
+    }
+
+    // A read delegation has a bound of its own. Person 2 holds it, and would
+    // read the space directly while still its writer.
+    commit(&mut owner, target, 69, SpaceVerb::Revoke(person(2))).await;
+    for restricted in [false, true] {
+        // Its live updates stay off the connection the other steps use.
+        let mut carrier = server.connect(1).await;
+        let session = read_session(&server, &mut carrier, 10, restricted).await;
+        let bytes = subscription(app.0, app.1, notes);
+        let reply = multiplex::routed(&mut carrier, session, bytes).await;
+        match ServerMessage::decode(&reply).unwrap() {
+            ServerMessage::First(_) => assert!(!restricted),
+            ServerMessage::Refusal(_) => assert!(restricted),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // A `sender` is no reader, and is still shown its own outcome (SHARE-15).
+    let sender = SpaceVerb::Grant(person(3), Role::Sender);
+    commit(&mut owner, target, 70, sender).await;
+    let mut s = stated(&server, 3, &[3]).await;
+    let frame = invoke(&mut s, call(&add, 71)).await;
+    assert_eq!(result(&frame), &Value::Unit);
+    let mut s = stated(&server, 3, &[]).await;
+    let frame = invoke(&mut s, call(&add, 72)).await;
+    assert!(matches!(
+        receipt(&frame).disposition,
+        Disposition::Undisclosed
+    ));
+
+    // A public bound follows the `everyone` entry, on a held subscription too.
+    let everyone = |role| match role {
+        Some(role) => SpaceVerb::Grant(Subject::Everyone, role),
+        None => SpaceVerb::Revoke(Subject::Everyone),
+    };
+    commit(&mut owner, target, 80, everyone(Some(Role::Reader))).await;
+    let mut held = stated(&server, 1, &[]).await;
+    assert!(Described::decode(&exchange(&mut held, describe).await).is_some());
+    let first = subscribe(&mut held, app, notes).await;
+    assert_value(&first.rows, Value::text(&"note".into()));
+    commit(&mut owner, target, 81, everyone(None)).await;
+    assert_eq!(
+        result(&invoke(&mut owner, call(&add, 82)).await),
+        &Value::Unit
+    );
+    // The refusal of this request ends what the session was sent before it.
+    let marker = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 99,
+    }
+    .encode()
+    .unwrap();
+    held.send(Message::Binary(marker.into())).await.unwrap();
+    loop {
+        let bytes = receive(&mut held).await;
+        assert!(!contains_value(&bytes, Value::text(&"note".into())));
+        if let Ok(ServerMessage::Refusal(r)) = ServerMessage::decode(&bytes)
+            && r.request_id == 99
+        {
+            break;
+        }
+    }
+    server.stop().await;
+}
+
+/// Whether the reply to an event says that its target was not found.
+fn not_found(frame: &FrameMessage) -> bool {
+    matches!(
+        &frame.outcomes[0].kind,
+        Outcome::Refused { reason } | Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::NotFound
+    )
+}
+
+/// The root is no exception to what a bounded session may write to. A person
+/// with no role is refused as before.
+#[tokio::test]
+async fn a_public_bound_writes_to_the_root_of_a_private_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={notes:Default<{text:string}[],[]>};
+const add=handler<void,State>((_,s)=>{s.notes.push({text:"note"});});
+export const Notes=pattern((s:PatternState<State>)=>({add:add(s),notes:s.notes.map(n=>n.text)}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let notes = lock.views.active["entry#Notes.notes"];
+    let mut owner = server.connect(1).await;
+    let add = unit_event(&mut owner, app, "add", 90).await;
+    let mut open = stated(&server, 1, &[]).await;
+    assert_hidden(&mut open, app, notes).await;
+    let frame = invoke(&mut open, add.clone()).await;
+    assert!(matches!(
+        receipt(&frame).disposition,
+        Disposition::Undisclosed
+    ));
+    assert_eq!(ids(&rows(&mut owner, app, notes, None).await).len(), 1);
+
+    // The verbs of the space itself still need a bound that names the person.
+    let mut name = unit_event(&mut owner, target, "leave", 91).await;
+    name.handler = SpaceVerbId::Name as u32;
+    let notebook = Value::text(&"notebook".into());
+    name.arguments = arguments(&[(1, notebook), (2, Value::Bytes(app.1.to_vec()))].into()).unwrap();
+    assert!(not_found(&invoke(&mut open, name).await));
+
+    let mut stranger = stated(&server, 7, &[]).await;
+    assert!(not_found(&invoke(&mut stranger, add).await));
+    server.stop().await;
+}
+
+/// A verb can send an event to the instance that an input names. Whether the
+/// input names one, and whether that instance is there, is data of the space.
+#[tokio::test]
+async fn a_bound_below_the_spaces_readers_hides_where_a_verb_sends_its_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef,type Verb,UI}
+    from "@commonfabric/pattern-language";
+interface Counter {n:number;put:Verb<{by:number}>}
+type CountState={n:Default<number,0>};
+const put=handler<{by:number},CountState>(({by},s)=>{s.n=s.n+by;});
+export const Count=pattern<CountState,Counter>((s:PatternState<CountState>)=>({
+    n:s.n,put:put(s),[UI]:<p>{s.n}</p>
+}));
+type State={count?:InstanceRef<Counter>};
+const start=handler<void,State>((_,s)=>{
+    const count: InstanceRef<Counter> = Count({n:0});
+    s.count=count;
+});
+const add=handler<void,State>((_,{count})=>{
+    if (count===undefined) throw new Error("Not started.");
+    count.put({by:1});
+});
+export const Board=pattern((s:PatternState<State>)=>({
+    n:s.count?.n??0,start:start(s),add:add(s)
+}));
+"#;
+    let (frame, _, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    let instances = || -> std::collections::BTreeSet<[u8; 32]> {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut query = db.prepare("SELECT id FROM instances").unwrap();
+        let ids = query.query_map([], |row| row.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    };
+    let before = instances();
+    let mut owner = server.connect(1).await;
+    let add = unit_event(&mut owner, app, "add", 0).await;
+    let call = |n: u8| EventMessage {
+        client_event_id: vec![n; 32],
+        ..add.clone()
+    };
+    let hidden = async |server: &Server, n: u8| {
+        let mut open = stated(server, 1, &[]).await;
+        let frame = invoke(&mut open, call(n)).await;
+        assert!(
+            matches!(receipt(&frame).disposition, Disposition::Undisclosed),
+            "{frame:?}"
+        );
+    };
+
+    hidden(&server, 20).await;
+    invoke_unit(&mut owner, app, "start", 21).await;
+    hidden(&server, 22).await;
+    assert_eq!(result(&invoke(&mut owner, call(23)).await), &Value::Unit);
+    let made: Vec<_> = instances().difference(&before).copied().collect();
+    let [counter] = made[..] else {
+        panic!("{made:?}")
+    };
+    server.stop().await;
+
+    // Only person 2 may know of the counter now.
+    {
+        let mut store = Store::open(&path).unwrap();
+        let label = Label {
+            confidentiality: vec![vec![Atom::User(did(&id(2)))]],
+            ..Default::default()
+        };
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| tx.intern_class(label))
+            .unwrap();
+        let counter = commonfabric_core_ir::identity::Id::from_bytes(counter);
+        store.write(|w| w.label_instance(counter, class)).unwrap();
+    }
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    // The session learns the instance's address again before it names it.
+    unit_event(&mut owner, app, "add", 0).await;
+    assert!(not_found(&invoke(&mut owner, call(24)).await));
+    hidden(&server, 25).await;
+    server.stop().await;
+}
+
+/// A file is fetched over HTTP through a view the session was sent. The fetch
+/// tests the session's bound again.
+#[tokio::test]
+async fn a_public_bound_loses_a_delivered_file_when_the_space_becomes_private() {
+    use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn post(addr: SocketAddr, token: &[u8], path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /api/{path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\nX-CF-Space: {}\r\nContent-Type: image/png\r\nConnection: close\r\n\r\n",
+            body.len(),
+            hex::encode(token),
+            hex::encode(id(10)),
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        let end = bytes.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
+        let status = std::str::from_utf8(&bytes[9..12]).unwrap();
+        (status.parse().unwrap(), bytes[end..].to_vec())
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let policy = serde_json::json!({
+        "creators": {(did(&id(1))): 2},
+        "max_file_bytes": 16,
+        "max_pending_file_bytes": 16,
+        "upload_lifetime_ms": 60_000,
+    });
+    fs::write(dir.path().join("creation.json"), policy.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type BlobRef,type PatternState,type Default}
+    from "@commonfabric/pattern-language";
+type State={files:Default<{file:BlobRef}[],[]>};
+const add=handler<{file:BlobRef},State>(({file},s)=>{s.files.push({file});});
+export const Files=pattern((s:PatternState<State>)=>({
+    add:add(s),files:s.files.map(f=>({file:f.file}))
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let view = lock.views.active["entry#Files.files"];
+    let (mut owner, welcome) = server.open(1, vec![]).await;
+    let Control::Welcome { token, .. } = welcome else {
+        panic!("{welcome:?}")
+    };
+    let (status, reply) = post(server.addr, token.as_ref(), "upload", b"picture").await;
+    assert_eq!(status, 200);
+    let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+    let file = BlobRef {
+        space: id(10),
+        hash: content_hash(b"picture"),
+        size: 7,
+        media_type: "image/png".into(),
+        upload: None,
+    };
+    let code = hex::decode(reply["receipt"].as_str().unwrap()).unwrap();
+    let mut add = unit_event(&mut owner, app, "add", 7).await;
+    add.arguments = encode_arguments(&[(0, Argument::Blob(Box::new(file), code))].into()).unwrap();
+    assert_eq!(result(&invoke(&mut owner, add).await), &Value::Unit);
+
+    let everyone = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+    commit(&mut owner, target, 8, everyone).await;
+    let scope = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let (mut bounded, welcome) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    let Control::Welcome { token, .. } = welcome else {
+        panic!("{welcome:?}")
+    };
+    let first = subscribe(&mut bounded, app, view).await;
+    let edits = commonfabric_core_abi::decode_projection(&first.rows, false).unwrap();
+    let (row, column, path) = edits
+        .values()
+        .flatten()
+        .find_map(|edit| {
+            let Edit::Update { id, fields, .. } = edit else {
+                return None;
+            };
+            fields
+                .iter()
+                .find_map(|(column, field)| match field.as_ref()?.value.as_ref()? {
+                    Value::Blob(_) => Some((*id, *column, vec![])),
+                    Value::Record(_) => Some((*id, *column, vec![0])),
+                    _ => None,
+                })
+        })
+        .unwrap();
+    let at = serde_json::json!({
+        "space": hex::encode(app.0),
+        "instance": hex::encode(app.1),
+        "view": view,
+        "row": hex::encode(row.as_bytes()),
+        "column": column,
+        "path": path,
+    })
+    .to_string();
+    let fetched = post(server.addr, token.as_ref(), "fetch", at.as_bytes()).await;
+    assert_eq!(fetched, (200, b"picture".to_vec()));
+
+    commit(&mut owner, target, 9, SpaceVerb::Revoke(Subject::Everyone)).await;
+    let (status, body) = post(server.addr, token.as_ref(), "fetch", at.as_bytes()).await;
+    assert_eq!(status, 404);
+    assert!(!body.windows(7).any(|w| w == b"picture"));
     server.stop().await;
 }
