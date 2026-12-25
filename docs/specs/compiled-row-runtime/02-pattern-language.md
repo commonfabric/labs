@@ -1013,7 +1013,14 @@ ends.
   an optional wish whose offer the caller may not read is `undefined` there
   (DATA-93). An offer that the root passes on from another instance, by the
   name of a member, in a derived value, or by a spread, is read as that
-  member of a reference to the root is.
+  member of a reference to the root is: with the same label, the same
+  reason where it has no value, and the same names, former ones included.
+  Three things differ. An optional wish without a value reads as
+  `undefined` in a handler. A reference to an instance that such an offer
+  from a home holds is unavailable in another space, unless the home's root
+  holds that reference itself. An instance that refers to others refuses
+  an event if an earlier event of the same batch changed that instance
+  and the offer comes from it or from a root that it is.
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home

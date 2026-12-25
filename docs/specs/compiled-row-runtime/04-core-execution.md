@@ -227,8 +227,11 @@ that `abi` defines.
   finds the source space, that space's root instance, and the export,
   checks the match (DATA-93), and reads through the reference. If the
   root passes the export on from another instance, the match is checked
-  against the plan that declares the export. A read that comes back to an
-  instance on its own path is refused (XSPACE-59). For
+  against the plan that declares the export. Such a read goes to one
+  instance at most once on its path. A read that comes back to it, or that
+  goes past the limit of levels or of instances for one read, is
+  unavailable with reason `Error`, and the log names the limit
+  (XSPACE-59). For
   `home` it takes the home space from the principal the host attached
   to the session (CORE-26, DATA-90). It takes no space identifier for a
   home from an event, a subscription, or a plan, and no entry point

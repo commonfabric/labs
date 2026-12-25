@@ -565,7 +565,9 @@ timing the engine reports, and an audit record.
   label that a member of a reference to the root carries: that of each
   reference on the way and that of the export behind them. A reader who
   may not read one of them is refused, and does not learn whether there
-  is an export behind it. The supplier of a wished reference (LABEL-46,
+  is an export behind it. Where there is no value, the `undefined` or the
+  reason that stands for it carries the label of the path to that point,
+  so a handler cannot publish that there is none. The supplier of a wished reference (LABEL-46,
   LABEL-48) is the root instance that exports it. A requirement the
   wisher states on the input, such as that a profile represent the
   acting principal, is checked against what the value carries

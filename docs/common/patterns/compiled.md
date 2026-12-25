@@ -1132,6 +1132,10 @@ computes from both. A wish finds each of these, on a page, in a part and in a
 handler. It reads a value that the root passes on as `root.name` does through a
 reference to the root. So a person who may not read the board may not read the
 name through the wish either, and an open page follows a new name of the board.
+If the board is in another space, or the root is that of a home, the name is
+labeled with the people who may read that space. A handler can then store it only
+in a field that is limited to them. The answer that there is no name is labeled
+too if only some people may read which board the root refers to.
 
 In a handler, an optional wish also reads as `undefined` if the caller may not
 read the offer. For example, an agent that may use only this space cannot read
