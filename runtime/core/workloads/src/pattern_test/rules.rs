@@ -611,7 +611,7 @@ impl Runner<'_> {
             let result = if depth > HOP_LIMIT {
                 refused(ReasonClass::Budget)
             } else if !allowed {
-                refused(ReasonClass::Policy)
+                refused(ReasonClass::Evidence)
             } else {
                 self.execute(
                     actor,

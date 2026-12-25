@@ -131,7 +131,7 @@ export const access =
     return [
       a.sends(fixed.replaceSpend, { spend: [] }).refused("handler"),
       b.sends(app.replaceSpend, { spend: [] }).refused("handler"),
-      r.sends(app.replaceSpend, { spend: [] }).refused("policy"),
+      r.sends(app.replaceSpend, { spend: [] }).refused("role"),
       r.sees(app.rows, []),
       r.sees(app.unmatchedBudgets, ["groceries"]),
       r.sees(app.unmatchedSpend, ["FOOD_AND_DRINK"]),
