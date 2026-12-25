@@ -2336,10 +2336,10 @@ fn verb_access(
         })
         .ok_or(ReasonClass::NotFound)?;
     if !crate::directory::follow::permits(core, &peer.verified, plan, verb) {
-        // Only a person who can read learns which verbs there are (DATA-61).
+        // Only a session that can read learns which verbs there are (DATA-61).
         let reads = core.is_none_or(|core| {
             core.role(peer.session.principal)
-                .is_some_and(Role::can_read)
+                .is_some_and(|role| role.min(peer.verified.cap()).can_read())
         });
         return Err(if reads {
             ReasonClass::SCOPE
@@ -3117,8 +3117,10 @@ impl Execution<'_> {
                     return Err(ReasonClass::Role(Role::Writer));
                 }
                 if !live.core.admits_verb(actor, Some(required)) {
-                    let person = live.core.role(actor);
-                    return Err(ReasonClass::missing_role(person, required));
+                    return Err(match peer {
+                        Some(peer) => peer.missing_role(live, required),
+                        None => ReasonClass::missing_role(live.core.role(actor), required),
+                    });
                 }
                 if plan.interface.trusted_actions.contains_key(&handler)
                     || plan.interface.reviewed_writers.contains(&handler)

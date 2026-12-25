@@ -160,16 +160,16 @@ export const access =
       r.lacks(button("Remove expense 1")),
       r.lacks(button("Remove budget Other")),
       r.sends(app.addExpense, { description: "Tea", amount: 1 }).refused(
-        "policy",
+        "role",
       ),
       r.sends(app.setBudget, { category: "Other", limit: 100 }).refused(
-        "policy",
+        "role",
       ),
       r.sends(
         app.removeExpense,
         ({ read }) => ({ expense: read(app.expenseRows)[0] }),
-      ).refused("policy"),
-      r.sends(app.removeBudget, { category: "Other" }).refused("policy"),
+      ).refused("role"),
+      r.sends(app.removeBudget, { category: "Other" }).refused("role"),
       x.sends(app.addExpense, { description: "Milk", amount: 1 }).refused(
         "not-found",
       ),

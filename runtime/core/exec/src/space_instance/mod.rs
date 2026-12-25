@@ -240,7 +240,7 @@ impl SpaceInstance {
     ) -> std::result::Result<Role, ReasonClass> {
         let role = self.require_role(principal)?;
         if role < needed {
-            return Err(ReasonClass::Role(needed));
+            return Err(ReasonClass::missing_role(Some(role), needed));
         }
         Ok(role)
     }

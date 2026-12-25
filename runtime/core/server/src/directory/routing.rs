@@ -5023,12 +5023,14 @@ impl Shared {
                     peer.refuse(&request);
                     return Ok(());
                 };
-                if matches!(
+                let elsewhere = matches!(
                     verb,
                     SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
-                ) && (actor.0 != id || branch.is_some())
+                ) && (actor.0 != id || branch.is_some());
+                let required = views::required_role(verb);
+                if elsewhere
                     || !peer.permits(verb)
-                    || access < views::required_role(verb)
+                    || access < required
                     || (peer.session.acts_for && m.evidence.is_some())
                 {
                     if invitation {
@@ -5038,8 +5040,10 @@ impl Shared {
                             && (m.evidence.is_some() || reviewed_verb(m.handler).is_some())
                         {
                             ReasonClass::Evidence
-                        } else {
+                        } else if elsewhere {
                             ReasonClass::NotFound
+                        } else {
+                            peer.missing_role(live, required)
                         };
                         live.publish(
                             peer,

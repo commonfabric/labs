@@ -247,7 +247,8 @@ enum Shown<T> { Value(T), Withheld }
   A detail is an observation and is delivered as CALL-15 says. The details
   of `role`, `session` and `unsupported` follow from the plan, the session
   and the server's build, so they are delivered without a label. A client
-  shows a class it does not know as a refusal with no detail. The log keeps
+  shows a class it does not know as a refusal with no detail, and `session`
+  or `unsupported` with an entry it does not know as that class. The log keeps
   `policy` without a detail in place of these three classes, because the
   release before does not open a space whose log has a class that it does
   not know. An event that is sent again gets its answer from the log.

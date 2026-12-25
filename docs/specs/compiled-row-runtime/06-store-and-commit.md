@@ -300,7 +300,8 @@ runs.
   is compared only with keys of the same principal and the same target. An
   event whose principal, target, and retry key match a recorded event is a
   redelivery: the handler does not run, and the sender receives the recorded
-  outcome. The same key from another principal or for another target is a
+  outcome. Its reason can be less exact than that of the first answer
+  (CALL-14). The same key from another principal or for another target is a
   new action.
 - **STORE-16.** An event with no matching record is a new action, whatever
   its content. Two events with identical arguments are two actions.

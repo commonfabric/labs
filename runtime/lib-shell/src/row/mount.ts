@@ -70,6 +70,12 @@ const holders = {
   owner: "Only an owner of this space can do this.",
 };
 
+/** Says why a session cannot do something, whoever its person is. */
+const sessions = {
+  ended: "You were signed out. Sign in to continue.",
+  scope: "The access that this session was given does not cover this action.",
+};
+
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
   switch (reason.class) {
@@ -78,11 +84,13 @@ export function refusalMessage(reason: Reason): string {
     case "policy":
       return "This action is not allowed by the space’s policy.";
     case "role":
-      return holders[reason.case ?? "sender"];
+      return reason.case
+        ? holders[reason.case]
+        : "Your role in this space does not allow this.";
     case "session":
-      return reason.case === "ended"
-        ? "You were signed out. Sign in to continue."
-        : "The access that this session was given does not cover this action.";
+      return reason.case
+        ? sessions[reason.case]
+        : "This session cannot do this.";
     case "unsupported":
       return "This action is not supported yet.";
     case "not-found":

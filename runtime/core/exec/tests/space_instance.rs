@@ -214,9 +214,9 @@ fn t_space_3_leave_keeps_everyone_and_views_observe_authority() {
     committed(reviewed(&mut s, A, 1, Grant(Principal(B), Sender)));
     assert_eq!(s.me(B).unwrap().role, Sender);
     let birth = s.me(B).unwrap().entry_id.unwrap();
-    assert_eq!(s.space(B), Err(ReasonClass::Role(Reader)));
-    assert_eq!(s.members(B), Err(ReasonClass::Role(Reader)));
-    assert_eq!(s.changes(B), Err(ReasonClass::Role(Owner)));
+    assert_eq!(s.space(B), Err(NotFound));
+    assert_eq!(s.members(B), Err(NotFound));
+    assert_eq!(s.changes(B), Err(NotFound));
     drop(s);
     let mut s = dir.open();
     assert_eq!(s.me(B), Err(NotFound));

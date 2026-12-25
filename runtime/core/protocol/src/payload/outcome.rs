@@ -274,8 +274,8 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
     Ok((Reason::detailed(detail), true))
 }
 
-/// Reads a class that states a case beside its name. A case that this client
-/// does not know leaves the class unknown to it.
+/// Reads a class that states a case beside its name. A class with a case that
+/// this client does not know stays the class that it is. There is no other role.
 fn stated(code: u8, bytes: &[u8]) -> Option<ReasonClass> {
     let &[case] = bytes else {
         return None;
@@ -283,14 +283,14 @@ fn stated(code: u8, bytes: &[u8]) -> Option<ReasonClass> {
     let case = usize::from(case);
     match code {
         11 => Role::ALL.get(case).copied().map(ReasonClass::Role),
-        12 => SessionReason::ALL
-            .get(case)
-            .copied()
-            .map(ReasonClass::Session),
-        13 => Unsupported::ALL
-            .get(case)
-            .copied()
-            .map(ReasonClass::Unsupported),
+        12 => {
+            let reason = SessionReason::ALL.get(case).copied();
+            Some(ReasonClass::Session(reason.unwrap_or(SessionReason::Other)))
+        }
+        13 => {
+            let act = Unsupported::ALL.get(case).copied();
+            Some(ReasonClass::Unsupported(act.unwrap_or(Unsupported::Other)))
+        }
         _ => None,
     }
 }

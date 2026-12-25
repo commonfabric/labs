@@ -235,7 +235,7 @@ export const addsItem = test("a reader sees an added item", (t) => {
     owner.presses(button("Add", menu)),
     reader.sees(menu.items, including([{ name: "Plum tart" }])),
     wait({ minutes: 5 }),
-    reader.sends(menu.clear, {}).refused("policy"),
+    reader.sends(menu.clear, {}).refused("role"),
   ];
 });
 ```

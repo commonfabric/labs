@@ -81,6 +81,9 @@ pub enum SessionReason {
     Ended = 0,
     /// The access that the session was given does not cover the act.
     Scope = 1,
+    /// A reason of a later server, which this client does not know. No server
+    /// states it.
+    Other = 255,
 }
 
 impl SessionReason {
@@ -91,6 +94,7 @@ impl SessionReason {
         match self {
             Self::Ended => "ended",
             Self::Scope => "scope",
+            Self::Other => "other",
         }
     }
 }
@@ -136,6 +140,9 @@ pub enum Unsupported {
     AgentQueue = 9,
     /// An event that only the pattern for proposals takes (plan 7).
     Proposal = 10,
+    /// An entry of a later server, which this client does not know. No server
+    /// states it.
+    Other = 255,
 }
 
 impl Unsupported {
@@ -167,6 +174,7 @@ impl Unsupported {
             Self::Service => "service",
             Self::AgentQueue => "agent-queue",
             Self::Proposal => "proposal",
+            Self::Other => "other",
         }
     }
 }
@@ -248,6 +256,7 @@ impl ReasonClass {
     /// What the class states beside its name, as a static identifier.
     pub fn case(self) -> Option<&'static str> {
         match self {
+            Self::Session(SessionReason::Other) | Self::Unsupported(Unsupported::Other) => None,
             Self::Role(role) => Some(role.name()),
             Self::Session(reason) => Some(reason.name()),
             Self::Unsupported(act) => Some(act.name()),

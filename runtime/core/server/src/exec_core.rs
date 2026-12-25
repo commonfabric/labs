@@ -1150,7 +1150,11 @@ impl BrowserBindings {
         let required = if refresh { Role::Reader } else { Role::Writer };
         let person = role(actor.principal, &self.roots.roles);
         if person.is_none_or(|r| r < required) {
-            return decline(missing_role(person, required, plan, request.target.handler));
+            let handler = match request.rule {
+                Some(id) => plan.rules[&id].handler.0,
+                None => request.target.handler,
+            };
+            return decline(missing_role(person, required, plan, handler));
         }
         if request.rule.is_none()
             && !refresh

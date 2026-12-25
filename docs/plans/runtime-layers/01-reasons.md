@@ -251,7 +251,7 @@ Plan 2 needs 5 before it stores a private field in a shared row.
 
 - The log, the receipts and `error` of a rule's call store the class by name.
   Read `policy` in the log as `label` without detail. From before 1b it can also
-  stand for `role`, `session` or `unsupported`. 131 assertions in 42 files
+  stand for `role`, `session` or `unsupported`. 46 assertions in 5 files
   of `patterns/` expect `.refused("policy")`. They change in 3.
 - An open page reads an unknown class as `unavailable`. 6 changes the encoding
   of a view, so the server requires a new name in `Features`

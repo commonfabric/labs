@@ -478,11 +478,12 @@ function writeReason(
   w.u8(classes.indexOf(reason.class));
   const d = new FrameWriter("payload");
   if (
-    (reason.class === "role" || reason.class === "session" ||
-      reason.class === "unsupported") && reason.case !== undefined
+    reason.class === "role" || reason.class === "session" ||
+    reason.class === "unsupported"
   ) {
     const known: readonly string[] = cases[reason.class];
-    d.u8(known.indexOf(reason.case));
+    // A case that this client does not know stays unknown to the next reader.
+    d.u8(reason.case === undefined ? 255 : known.indexOf(reason.case));
   } else if (reason.detail !== undefined) {
     switch (reason.class) {
       case "handler":

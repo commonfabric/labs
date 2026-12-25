@@ -31,7 +31,7 @@ export const home =
         note: "Join us",
         title: "Garden",
       }),
-      sender.sends(home.pruneOffers, undefined).refused("policy"),
+      sender.sends(home.pruneOffers, undefined).refused("not-found"),
       owner.sends(home.pruneOffers, undefined),
       owner.sees(home.blockedSenders, []),
     ];
@@ -350,7 +350,7 @@ export const pruned =
       owner.sends(inbox.blockSender, ({ read }) => ({
         who: read(inbox.listed)[0].fromPrincipal,
       })),
-      blocked.sends(inbox.pruneOffers, undefined).refused("policy"),
+      blocked.sends(inbox.pruneOffers, undefined).refused("not-found"),
       owner.sends(inbox.pruneOffers, undefined),
       owner.sends(inbox.unblockSender, ({ read }) => ({
         who: read(inbox.blockedSenders)[0].who,

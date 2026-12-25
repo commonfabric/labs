@@ -2089,7 +2089,7 @@ export const shares = test("shares a count", (t) => {
     owner.sees(app.count, 0),
     writer.presses(button("Add batch")),
     reader.sees(app.count, 1),
-    reader.sends(app.add, undefined).refused("policy"),
+    reader.sends(app.add, undefined).refused("role"),
     reader.sees(app.count, 1),
   ];
 });

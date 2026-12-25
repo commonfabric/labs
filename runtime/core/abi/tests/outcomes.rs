@@ -123,23 +123,33 @@ fn unknown_class_skips_the_complete_detail() {
 }
 
 #[test]
-fn an_unknown_case_leaves_the_class_unknown() {
-    for class in [
-        ReasonClass::Role(schema::Role::Sender),
-        ReasonClass::ENDED,
-        ReasonClass::Unsupported(schema::outcome::Unsupported::Branch),
+fn an_unknown_case_keeps_its_class() {
+    use schema::outcome::{SessionReason, Unsupported};
+    for (class, shown) in [
+        (
+            ReasonClass::Role(schema::Role::Sender),
+            ReasonClass::Unavailable,
+        ),
+        (
+            ReasonClass::ENDED,
+            ReasonClass::Session(SessionReason::Other),
+        ),
+        (
+            ReasonClass::Unsupported(Unsupported::Branch),
+            ReasonClass::Unsupported(Unsupported::Other),
+        ),
     ] {
         let reason = Reason::new(class);
         let mut bytes = Response::Rejected { reason }.encode().unwrap();
         // Tag, class and the length of the case, which is one byte.
         assert_eq!(bytes[2..7], [1, 0, 0, 0, 0]);
         bytes[6] = 255;
+        let reason = Reason::new(shown);
         assert_eq!(
             Response::decode(None, &bytes),
-            Some(Response::Rejected {
-                reason: Reason::new(ReasonClass::Unavailable)
-            })
+            Some(Response::Rejected { reason })
         );
+        assert_eq!(shown.case(), None);
     }
 }
 

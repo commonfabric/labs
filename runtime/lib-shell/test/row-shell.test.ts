@@ -370,6 +370,13 @@ describe("Compiled-row shell", () => {
     expect(refusalMessage({ class: "unsupported", case: "branch" })).toBe(
       "This action is not supported yet.",
     );
+    // A later server can state something that this page does not know.
+    expect(refusalMessage({ class: "role" })).toBe(
+      "Your role in this space does not allow this.",
+    );
+    expect(refusalMessage({ class: "session" })).toBe(
+      "This session cannot do this.",
+    );
   });
 
   it("selects each presentation independently of data exports and declaration order", () => {

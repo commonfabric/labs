@@ -5783,6 +5783,26 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
         result(&invoke(&mut owner, book.call("copy", 8, book.external())).await),
         &Value::Unit
     );
+    // A session that may only send has the same answer for each verb that it may
+    // not send, also if there is no such verb (DATA-61).
+    let scope = Scope {
+        role: Ceiling::Sender,
+        ..Scope::ALL
+    };
+    let (mut sender, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    let exported = book.call("copy", 9, book.external());
+    let mut missing = book.call("copy", 10, book.external());
+    missing.handler ^= 1 << 20;
+    for event in [exported, missing] {
+        let denied = invoke(&mut sender, event).await;
+        assert!(
+            matches!(&denied.outcomes[0].kind, Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound),
+            "{denied:?}"
+        );
+    }
     server.stop().await;
 }
 

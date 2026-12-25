@@ -1268,18 +1268,18 @@ impl Live {
         if session.is_some_and(|peer| self.readable_instance(peer, id, None).is_none()) {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
         }
+        if let Some(peer) = session
+            && let Err(class) =
+                verb_access(peer, verb.0, provider.plan.executable(), Some(&self.core))
+        {
+            return Ok((self, Delivered::refused(class)));
+        }
         if role.is_none_or(|role| role < required) || !self.core.admits_verb(actor, Some(required))
         {
             let class = match session {
                 Some(peer) => peer.missing_role(&self, required),
                 None => ReasonClass::missing_role(role, required),
             };
-            return Ok((self, Delivered::refused(class)));
-        }
-        if let Some(peer) = session
-            && let Err(class) =
-                verb_access(peer, verb.0, provider.plan.executable(), Some(&self.core))
-        {
             return Ok((self, Delivered::refused(class)));
         }
         let cap = session.map_or(Role::Owner, |peer| peer.verified.cap());

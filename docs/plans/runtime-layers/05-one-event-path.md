@@ -164,8 +164,8 @@ created waits, and is sent after its creator becomes a writer; a session with
 the limit `sender` calls a verb that admits senders, and no other. *A person
 notices:* unfolding and filtering work in a list that they may only read.
 
-These pattern tests change. The other steps with `refused("policy")` write
-shared values, declare a role or ask for evidence, and stay.
+These pattern tests change. The other steps with `refused("role")` write shared
+values or declare a role, and stay.
 
 | Test in `patterns/` | Reader's step | After | Right for people |
 | --- | --- | --- | --- |
