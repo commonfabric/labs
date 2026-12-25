@@ -12,7 +12,7 @@ use commonfabric_core_verify::{REFUSED, UNDECLARED};
 
 // The session field makes the engine evaluate the page. Without one, an index
 // serves a list this short.
-const PAGE: &str = r#"
+pub(super) const PAGE: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
 type State = {items:Default<{title:string}[],[]>; draft:PerSession<Default<string,"">>};
 const add = handler<void,State>((_,s)=>{s.items.push({title:"added"});});
@@ -49,16 +49,16 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 /// An instance with its plan and the identifiers of its views.
-struct App {
-    address: Space,
-    lock: PlanLock,
-    plan: PlanHash,
-    count: u32,
-    page: u32,
+pub(super) struct App {
+    pub(super) address: Space,
+    pub(super) lock: PlanLock,
+    pub(super) plan: PlanHash,
+    pub(super) count: u32,
+    pub(super) page: u32,
 }
 
 impl App {
-    async fn new(socket: &mut Socket, address: Space, lock: PlanLock) -> Self {
+    pub(super) async fn new(socket: &mut Socket, address: Space, lock: PlanLock) -> Self {
         let verb = unit_event(socket, address, "add", 0).await;
         Self {
             address,
@@ -71,17 +71,17 @@ impl App {
 }
 
 /// An owner at work in one space, across restarts of its server.
-struct Desk {
-    dir: tempfile::TempDir,
-    server: Server,
-    owner: Socket,
-    space: Space,
-    events: u8,
+pub(super) struct Desk {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) server: Server,
+    pub(super) owner: Socket,
+    pub(super) space: Space,
+    pub(super) events: u8,
 }
 
 impl Desk {
     /// Opens a space whose root runs `source`.
-    async fn rooted(source: &str) -> (Self, App) {
+    pub(super) async fn rooted(source: &str) -> (Self, App) {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), 99).await;
         let modules = [("main.tsx", source)];
@@ -110,12 +110,12 @@ impl Desk {
         (desk, root)
     }
 
-    fn next(&mut self) -> u8 {
+    pub(super) fn next(&mut self) -> u8 {
         self.events += 1;
         self.events
     }
 
-    async fn install(&mut self, source: &str) -> App {
+    pub(super) async fn install(&mut self, source: &str) -> App {
         let n = self.next();
         let lock = pattern(&mut self.owner, self.space, source, n).await;
         let n = self.next();
@@ -127,11 +127,11 @@ impl Desk {
         sharded_path(&self.dir.path().join("directory/data"), self.space.0).join("space.sqlite")
     }
 
-    fn database(&self) -> rusqlite::Connection {
+    pub(super) fn database(&self) -> rusqlite::Connection {
         rusqlite::Connection::open(self.file()).unwrap()
     }
 
-    async fn restart(self) -> Self {
+    pub(super) async fn restart(self) -> Self {
         drop(self.owner);
         self.server.stop().await;
         let server = Server::start(self.dir.path(), 99).await;
@@ -155,12 +155,12 @@ impl Desk {
         self.restart().await
     }
 
-    async fn add(&mut self, app: &App) {
+    pub(super) async fn add(&mut self, app: &App) {
         let n = self.next();
         invoke_unit(&mut self.owner, app.address, "add", n).await;
     }
 
-    async fn outcome(&mut self, event: &EventMessage) -> Outcome {
+    pub(super) async fn outcome(&mut self, event: &EventMessage) -> Outcome {
         let mut reply = invoke(&mut self.owner, event.clone()).await;
         reply.outcomes.remove(0).kind
     }
@@ -247,7 +247,7 @@ impl Desk {
     }
 
     /// Makes a branch that starts at the last batch.
-    async fn branch(&mut self) -> u64 {
+    pub(super) async fn branch(&mut self) -> u64 {
         let read = commonfabric_core_store::binding::ParkedRead::open(self.file()).unwrap();
         let at = one(read.head().batch.to_le_bytes());
         let n = self.next();
@@ -260,12 +260,12 @@ impl Desk {
     }
 
     /// Opens the page of an instance on a branch.
-    async fn on_branch(&mut self, app: &App, branch: u64) -> ServerMessage {
+    pub(super) async fn on_branch(&mut self, app: &App, branch: u64) -> ServerMessage {
         read(&mut self.owner, app.address, app.page, vec![], Some(branch)).await
     }
 
     /// Undoes event `n` of the owner.
-    async fn undo(&mut self, n: u8) -> Outcome {
+    pub(super) async fn undo(&mut self, n: u8) -> Outcome {
         let undo = event(
             self.space,
             self.next(),
@@ -609,8 +609,20 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
         }
     }
     // Nothing can show what a new version would change.
-    let saved = replace(&mut desk, &old, &PAGE.replace("NAME", "new f")).await;
-    assert_unavailable(&saved);
+    // The answer is the same where an older compiler made the plan (LIFE-96).
+    let current = commonfabric_core_compiler::VERSION.to_string();
+    for version in ["0.0.0", current.as_str()] {
+        let changed = desk
+            .database()
+            .execute(
+                "UPDATE plans SET compiler_version = ?1 WHERE hash = ?2",
+                (version, old.plan.0.as_slice()),
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let saved = replace(&mut desk, &old, &PAGE.replace("NAME", "new f")).await;
+        assert_unavailable(&saved);
+    }
     // The compiler needs a part that it can read, so the part changes as well.
     let source = PARENT
         .replace("NAME", "new parent f")
