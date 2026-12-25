@@ -950,11 +950,12 @@ impl Live {
             return Ok(None);
         }
         let (interface, verb) = (InterfaceId(call.interface), VerbId(call.verb));
-        let export = delivery.program.as_ref().ok().and_then(|source| {
-            let export = provider.receiver(&source.declaration(), interface, verb);
-            export.ok()
-        });
-        let handler = export.and_then(|export| plan.handlers.get(&export.handler));
+        let source = delivery.program.as_ref().ok();
+        let receiver = source
+            .and_then(|source| provider.receiver(&source.declaration(), interface, verb))
+            // A verb that does not take the arguments does not run.
+            .filter(|receiver| receiver.fits);
+        let handler = receiver.and_then(|receiver| plan.handlers.get(&receiver.export.handler));
         Ok(Some(handler.is_some_and(|handler| {
             super::super::root::handler_reads_home(plan, handler)
         })))
