@@ -642,10 +642,15 @@ async function browserRuntime(
   async function register(statement: unknown) {
     if (statement instanceof Uint8Array) {
       let repeated = false;
-      await statements.update(sentKey, (sent) => {
-        repeated = sent instanceof Uint8Array && sameStatement(sent, statement);
-        return statement;
-      });
+      try {
+        await statements.update(sentKey, (sent) => {
+          repeated = sent instanceof Uint8Array &&
+            sameStatement(sent, statement);
+          return statement;
+        });
+      } catch {
+        // Without the note, a later page only sends the delegation again.
+      }
       await recordFor(
         rootDevice,
         "record-delegation",
