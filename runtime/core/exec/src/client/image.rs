@@ -406,7 +406,7 @@ impl Referring {
         {
             return previous.clone();
         }
-        let now = |key: &&RowKey| world.rows.get(*key).is_some_and(refers);
+        let now = |key: &&RowKey| world.rows.get(key).is_some_and(refers);
         let rows = if let Some(previous) = previous {
             let kept = previous.rows.iter().filter(|key| !changed.contains(*key));
             kept.chain(changed.iter().filter(now)).cloned().collect()
@@ -892,7 +892,7 @@ pub(super) fn settle_removed(
         // A row can have expired since. The rows of the tab are not confirmed.
         let confirmed = referring.rows.iter();
         let mut rows: Vec<_> = confirmed
-            .filter(|key| world.rows.contains_key(*key))
+            .filter(|key| world.rows.contains_key(key))
             .cloned()
             .collect();
         for (&relation, definition) in &plan.relations {
