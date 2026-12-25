@@ -1,0 +1,1 @@
+A drop sends the row that the person dropped, and its place in the zone.
