@@ -455,13 +455,12 @@ that space's queue.
   has an identifier of the other's inputs, views, verbs or tables, and among
   several the one with the same name. An instance of a pattern that nothing
   continues keeps the last plan that named it, with its rows and its own
-  page. The lock retires the identifiers of that pattern, and a pattern that
-  later takes its name is another pattern with its own tables (LIFE-2). The
-  lists of several patterns can be one table, which has the name of a list in
-  one of them. If the lock retires that name, the instances of the others keep
-  their plan too, because their rows are in the retired table. The
-  engine runs the installed plan and the plans it names, so another
-  instance's page does not run such a plan.
+  page, and the pages that refer to it show it (LIFE-56). The lock retires the
+  identifiers of that pattern, and a pattern that later takes its name is
+  another pattern with its own tables (LIFE-2). The lists of several patterns
+  can be one table, which has the name of a list in one of them. If the lock
+  retires that name, the instances of the others keep their plan too, because
+  their rows are in the retired table.
   A space can hold instances that an earlier version of the server or a
   followed release left on an older plan. A save moves them where LIFE-12
   allows it. Where it does not, the save leaves them on their plan and tells
