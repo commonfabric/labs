@@ -518,9 +518,9 @@ anything in this section.
   on the main line does. It reads the rows that the page reads there, the
   members of the space, the creator of the instance, and a file while its
   upload is valid. A field that belongs to a session has its default, because
-  the session that merges is not the one that pressed. A branch takes no
-  evidence of a reviewed press, so a verb that needs one (CLIENT-70) is refused
-  on the branch and again at the merge.
+  the session that merges is not the one that pressed. A merge has no
+  evidence of a reviewed press, so it refuses a verb that needs one, whether
+  a field or the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations

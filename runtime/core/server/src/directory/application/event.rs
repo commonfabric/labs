@@ -5597,8 +5597,8 @@ impl super::Worker {
             generation,
         };
         // A branch accepts no evidence of a review, so a merge has none either.
-        let reviewed = !settings.requires_review(installed.hash, &installed.plan, handler);
-        let prepared = reviewed
+        let needs_review = settings.requires_review(installed.hash, &installed.plan, handler);
+        let prepared = (!needs_review)
             .then_some(())
             .ok_or(ReasonClass::Evidence)
             .and_then(|()| {
