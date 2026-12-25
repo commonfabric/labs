@@ -509,7 +509,9 @@ impl Live {
                             super::source::replay(save, compiled, peer, &mut previous)
                         }
                         Replay::Event(store, e) => {
-                            self.application.replay(store, peer, e, id, self.generation)
+                            let policy = &directory.policy;
+                            self.application
+                                .replay(store, peer, e, id, self.generation, policy)
                         }
                     },
                 );
