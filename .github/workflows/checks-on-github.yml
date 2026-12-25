@@ -34,17 +34,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: 🗺️ Make two jobs of each entry
+      # An entry without a commit stands for the head of its pull request now.
+      - name: 🗺️ Make the jobs of each entry
         id: plan
         run: |
-          main=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)
-          echo "main=$main" >> "$GITHUB_OUTPUT"
-          jobs=$(jq -c '[.[] | . + {kind: "previous deployment"}, . + {kind: "tests"}
-            | .previous |= join(" ")]' .github/checks-on-github/entries.json)
+          remote="https://github.com/$GITHUB_REPOSITORY"
+          echo "main=$(git ls-remote "$remote" refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
+          list=.github/checks-on-github/entries.json
+          heads=$(jq -r '.[] | "refs/pull/\(.pull)/head"' "$list" | xargs git ls-remote "$remote" |
+            jq -cRn '[inputs | split("\t") | {key: (.[1] | split("/")[2]), value: .[0]}] | from_entries')
+          jobs=$(jq -c --argjson heads "$heads" '[.[]
+            | .commit //= $heads[.pull | tostring]
+            | . + {kind: (.kinds // ["previous deployment", "tests"])[], previous: (.previous | join(" "))}
+            ]' "$list")
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 
   check:
-    name: "${{ matrix.entry.name }}: ${{ matrix.entry.kind }}"
+    name: "#${{ matrix.entry.pull }}: ${{ matrix.entry.kind }}"
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: *job-timeout
@@ -60,7 +66,7 @@ jobs:
         entry: ${{ fromJSON(needs.plan.outputs.jobs) }}
     env:
       MAIN: ${{ needs.plan.outputs.main }}
-      NAME: ${{ matrix.entry.name }}
+      NAME: "#${{ matrix.entry.pull }}"
       COMMIT: ${{ matrix.entry.commit }}
       PREVIOUS: ${{ matrix.entry.previous }}
       SECONDS_OF_TESTS: ${{ matrix.entry.seconds }}
@@ -123,6 +129,15 @@ jobs:
           # The commits are a list of words, and splitting them is the point.
           # shellcheck disable=SC2086
           "$CHECKS/previous.sh" "$GITHUB_WORKSPACE/runtime/core/target/release/cf" $PREVIOUS
+
+      - name: 🧪 Read the evidence of a press
+        if: ${{ !cancelled() && matrix.entry.kind == 'previous deployment' && matrix.entry.extra == 'press' }}
+        timeout-minutes: *build-timeout
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/tools"
+          "$CHECKS/press.sh" "$GITHUB_WORKSPACE/runtime/core/target/release/cf" "${PREVIOUS%% *}"
 
       # It reports a finding and does not fail the job.
       - name: 🔎 Run Clippy
