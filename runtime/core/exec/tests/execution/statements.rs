@@ -357,6 +357,10 @@ fn a_handler_keeps_what_it_wrote_before_a_return() {
         let body = format!("s.out = '1'; {body}");
         handler_returns("", &body, [("1", "-"), ("1", "b"), ("12", "c")]);
     }
+    // A `return` can run a function that writes and returns nothing.
+    let body = "const put = (value: string): void => { s.out += value; }; \
+                if (text === 'a') return put('1'); put(text === 'b' ? '1' : '12'); return text;";
+    handler_returns("", body, [("1", "-"), ("1", "b"), ("12", "c")]);
     // A pass of the loop that ended before the `return` keeps its writes too.
     let body =
         "for (const c of ['a', 'b', 'c']) { s.out += c; if (c === text) return c; s.out += '.'; }";

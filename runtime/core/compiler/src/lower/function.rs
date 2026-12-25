@@ -3115,7 +3115,9 @@ impl<'a> Lower<'a, '_> {
             let result = match st {
                 Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
                 Statement::ReturnStatement(r) if f.returns.is_none() && self.no_value(f, r) => {
-                    self.run_returned(f, r)?;
+                    if let Some(e) = &r.argument {
+                        self.run_returned(f, e)?;
+                    }
                     f.block.exit = Exit::Return { value: None };
                     Some(None)
                 }
@@ -3159,11 +3161,13 @@ impl<'a> Lower<'a, '_> {
 
     /// Lowers the value of a `return` in a function that returns a `ty`.
     fn returned(&mut self, f: &mut Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<Value> {
+        let optional = matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. });
+        if (f.opens || optional && !self.undefined(f, e)) && self.gives_nothing(f, e) {
+            self.run_returned(f, e)?;
+            return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
+        }
         if !f.opens {
             return self.expected(f, e, ty);
-        }
-        if self.undefined(f, e) {
-            return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
         }
         let value = self.expr(f, e)?;
         let payload = match self.plan.types[ty.0 as usize] {
@@ -3182,23 +3186,25 @@ impl<'a> Lower<'a, '_> {
         self.cast_value(f, value, ty, e.span())
     }
 
-    /// Whether a `return` gives no value. It can have `undefined`, or a call of
-    /// a function that returns nothing.
+    /// Whether a `return` gives no value.
     fn no_value(&self, f: &Frame, r: &ReturnStatement) -> bool {
-        let Some(e) = &r.argument else {
-            return true;
-        };
+        r.argument.as_ref().is_none_or(|e| self.gives_nothing(f, e))
+    }
+
+    /// Whether an expression is `undefined`, or a call of a function that
+    /// returns nothing.
+    fn gives_nothing(&self, f: &Frame, e: &Expression) -> bool {
         self.undefined(f, e)
             || matches!(e.get_inner_expression(), Expression::CallExpression(call)
                 if matches!(self.graph.checked(&f.file, call.span), Ok(Ty::Void | Ty::Undefined)))
     }
 
-    /// Lowers the call in a `return` that gives no value.
-    fn run_returned(&mut self, f: &mut Frame, r: &'a ReturnStatement<'a>) -> Result<()> {
-        match &r.argument {
-            Some(e) if !self.undefined(f, e) => self.action(f, e),
-            _ => Ok(()),
+    /// Lowers what a `return` runs if it [`gives nothing`](Self::gives_nothing).
+    fn run_returned(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
+        if self.undefined(f, e) {
+            return Ok(());
         }
+        self.action(f, e)
     }
 
     /// Ends a function where it returns no value. The type checker has found
@@ -3303,7 +3309,9 @@ impl<'a> Lower<'a, '_> {
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
             Statement::BlockStatement(b) => self.statements(f, &b.body),
             Statement::ReturnStatement(r) if !f.path.is_empty() && self.no_value(f, r) => {
-                self.run_returned(f, r)?;
+                if let Some(e) = &r.argument {
+                    self.run_returned(f, e)?;
+                }
                 f.block.exit = Exit::Return { value: None };
                 Ok(())
             }

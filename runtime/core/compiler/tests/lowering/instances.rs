@@ -211,3 +211,47 @@ export default pattern((s: PatternState<State>) => ({{ add: add(s), [UI]: <ul>{{
         assert!(found.message.contains(reason), "{found:?}");
     }
 }
+
+/// A reference to a pattern takes the inputs that its type names.
+#[test]
+fn a_pattern_that_does_not_fit_its_reference_names_the_input() {
+    let source = |passes: &str, takes: &str| {
+        request(&format!(
+            r#"import {{ type Default, handler, pattern, type PatternRef, type PatternState }} from "@commonfabric/pattern-language";
+type Maker = PatternRef<{{ {passes} }}, {{ title: string }}>;
+type State = {{ make: Maker }};
+export const Card = pattern((s: PatternState<{{ {takes} }}>) => ({{ title: 'card' }}));
+const set = handler<void, State>((_, s) => {{
+  s.make = Card.bind({{}});
+}});
+export default pattern((s: PatternState<State>) => ({{ set: set(s) }}));"#
+        ))
+    };
+    linked(&source(
+        "name: string",
+        "name: string; count: Default<number, 0>",
+    ));
+    for (passes, takes, reason) in [
+        ("name: string", "count: Default<number, 0>", "no such input"),
+        (
+            "name: string",
+            "name: string; count: number",
+            "needs `count`",
+        ),
+        (
+            "name: string",
+            "name: number",
+            "input `name` does not have the type that this interface passes: String is not \
+             assignable to Number",
+        ),
+        (
+            "name: Default<string, ''>",
+            "name: string",
+            "can leave it out",
+        ),
+    ] {
+        let found = refused(&source(passes, takes), "Type error");
+        assert_eq!(found.line, 6, "{found:?}");
+        assert!(found.message.contains(reason), "{found:?}");
+    }
+}
