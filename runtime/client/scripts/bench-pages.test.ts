@@ -6,6 +6,7 @@ import {
   type Accepted,
   callVerb,
   fillIn,
+  listSchema,
   regressions,
   sumWork,
 } from "./bench-pages.ts";
@@ -89,6 +90,41 @@ describe("bench-pages", () => {
     });
   });
 
+  describe("listSchema", () => {
+    const entry = "counter.tsx";
+    const add = { verb: "add", rows: "$sources" };
+    const parse = (page: object) =>
+      listSchema.parse({
+        root: ".",
+        pages: [{ name: "list", entry, presses: [], ...page }],
+      }).pages[0];
+
+    it("accepts a page that is given its sources", () => {
+      const page = parse({ calls: [add], sources: { entry, spaces: 3 } });
+      expect(page.sources)
+        .toEqual({ entry, spaces: 3, bindings: {}, calls: [] });
+    });
+
+    it("refuses a call for the sources of a page that has none", () => {
+      expect(() => parse({ calls: [add] })).toThrow("the page has none");
+    });
+
+    it("refuses a call by visitors in a source", () => {
+      const calls = [{ verb: "add", by: "visitors" }];
+      expect(() => parse({ sources: { entry, spaces: 3, calls } }))
+        .toThrow("neither visitors nor sources");
+    });
+
+    it("refuses a call for the sources in a source", () => {
+      expect(() => parse({ sources: { entry, spaces: 3, calls: [add] } }))
+        .toThrow("neither visitors nor sources");
+    });
+
+    it("refuses sources in no space", () => {
+      expect(() => parse({ sources: { entry, spaces: 0 } })).toThrow("spaces");
+    });
+  });
+
   describe("fillIn()", () => {
     it("puts the number into every string", () => {
       expect(fillIn({ title: "Page $n of $n", pages: ["$n", 1] }, 3))
@@ -151,6 +187,25 @@ describe("bench-pages", () => {
         'ann call cf://page/vote {"on":"cf://b"}',
       ]);
     });
+
+    it("calls the verb once for each source, without a read", async () => {
+      const calls: string[] = [];
+      await callVerb(
+        {
+          ...call,
+          verb: "add",
+          arguments: { label: "Source $n", source: "$row" },
+          rows: "$sources",
+        },
+        "cf://page",
+        [caller("ann", calls)],
+        ["cf://c", "cf://d"],
+      );
+      expect(calls).toEqual([
+        'ann call cf://page/add {"label":"Source 1","source":"cf://c"}',
+        'ann call cf://page/add {"label":"Source 2","source":"cf://d"}',
+      ]);
+    });
   });
 
   describe("sumWork()", () => {
@@ -202,8 +257,12 @@ describe("bench-pages", () => {
       ]);
     });
 
-    it("reports a page without accepted work", () => {
-      expect(regressions({}, page({}))).toEqual(["counter: no accepted work"]);
+    it("reports the counts of a page without accepted work", () => {
+      const measured = page({});
+      expect(regressions({}, measured)).toEqual([
+        "counter: no accepted work, measured " +
+        JSON.stringify(measured.counter),
+      ]);
     });
   });
 });

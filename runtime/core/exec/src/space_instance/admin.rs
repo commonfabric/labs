@@ -28,7 +28,7 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        outcome::{Disposition, ReasonClass},
+        outcome::{Disposition, ReasonClass, Unsupported},
     },
     sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
@@ -529,6 +529,12 @@ impl SaveIdentity {
             ingress,
         })
     }
+}
+
+/// The role that changes something in a space. A writer changes what is their
+/// own.
+fn role_over(own: bool) -> Role {
+    if own { Role::Writer } else { Role::Owner }
 }
 
 fn principal(value: &Value) -> binding::Result<PrincipalId> {
@@ -1448,7 +1454,7 @@ impl SpaceInstance {
             lineage,
             &candidate,
         ) {
-            return Err(ReasonClass::Policy.into());
+            return Err(ReasonClass::Role(Role::Owner).into());
         }
         let source = compiled.files.record(compiled.compiler_version)?;
         let claim = request
@@ -1656,7 +1662,7 @@ impl SpaceInstance {
             refusal = Some(SaveRefusal::Condition { present_revision });
         }
         if !(authority.current)() {
-            return Err(ReasonClass::Policy.into());
+            return Err(ReasonClass::ENDED.into());
         }
         let merger = authority.merger;
         if request.check {
@@ -2230,9 +2236,7 @@ impl SpaceInstance {
         actor: PrincipalId,
         lineage: LineageId,
     ) -> Result<(PlanHash, ExecutablePlan)> {
-        if !self.require_role(actor)?.can_write() {
-            return Err(ReasonClass::Policy.into());
-        }
+        self.require(actor, Role::Writer)?;
         let hash = self
             .admin
             .current(lineage)
@@ -2279,10 +2283,7 @@ impl SpaceInstance {
             operation,
         } = creation;
         let actor = session.principal;
-        let role = self.require_role(actor)?;
-        if !role.can_write() || is_root && !role.is_owner() {
-            return Err(ReasonClass::Policy.into());
-        }
+        self.require(actor, if is_root { Role::Owner } else { Role::Writer })?;
         if let Some((event, _)) = operation
             && let Some((instance, _)) = self.creation_receipt(actor, event)
         {
@@ -2473,10 +2474,10 @@ impl SpaceInstance {
 
     fn editable(&self, actor: PrincipalId, id: Id) -> Result<InstanceView> {
         let role = self.require_role(actor)?;
-        let instance = *self.admin.instances.get(&id).ok_or(ReasonClass::NotFound)?;
-        if !role.is_owner() && (instance.created_by != actor || !role.can_write()) {
-            return Err(ReasonClass::Policy.into());
-        }
+        // A sender does not learn which instances there are (DATA-61).
+        let instance = self.admin.instances.get(&id).filter(|_| role.can_read());
+        let instance = *instance.ok_or(ReasonClass::NotFound)?;
+        self.require(actor, role_over(instance.created_by == actor))?;
         Ok(instance)
     }
 
@@ -2717,9 +2718,7 @@ impl SpaceInstance {
     }
 
     fn open_branch(&self, actor: PrincipalId, id: u64) -> Result<Branch> {
-        if !self.require_role(actor)?.can_read() {
-            return Err(ReasonClass::Policy.into());
-        }
+        self.require(actor, Role::Reader)?;
         if !self.admin.branches.contains_key(&id) {
             return Err(ReasonClass::NotFound.into());
         }
@@ -2849,15 +2848,16 @@ impl SpaceInstance {
         )
     }
 
-    /// Records a trusted executor decision. Only the executor may build
-    /// the overlay, and the event principal must be the session principal.
+    /// Records a trusted executor decision and returns the outcome for the
+    /// sender. Only the executor may build the overlay, and the event
+    /// principal must be the session principal.
     pub fn branch_event(
         &mut self,
         session: Session,
         id: u64,
         event: QueuedEvent,
         overlay: EventOverlay,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let proof = self.call.as_ref().and(self.signer.as_deref()).cloned();
         let provenance = self.call.as_ref().and_then(|call| call.provenance.clone());
         self.branch_event_with_signer(session, id, event, overlay, proof, provenance)
@@ -2872,18 +2872,17 @@ impl SpaceInstance {
         overlay: EventOverlay,
         signed: Option<SignedBy>,
         provenance: Option<Provenance>,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let actor = session.principal;
-        if !self.require_role(actor)?.can_write()
-            || session.acts_for != provenance.is_some()
+        self.require(actor, Role::Writer)?;
+        if session.acts_for != provenance.is_some()
             || actor.0 != event.principal
             || event.target == REHEARSAL
         {
-            return Err(ReasonClass::Policy.into());
+            return Err(ReasonClass::Invalid.into());
         }
         let mut branch = self.open_branch(actor, id)?;
-        branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?;
-        Ok(())
+        Ok(branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?)
     }
 
     /// Replays inputs in order through the host's ordinary admission path.
@@ -2937,7 +2936,7 @@ impl SpaceInstance {
                     if self.role(PrincipalId(event.principal)) == Some(Role::Owner) {
                         execute(Replay::Apply(self, event))
                     } else {
-                        Err(ReasonClass::Policy.into())
+                        Err(ReasonClass::Role(Role::Owner).into())
                     }
                 } else {
                     self.replay_input(
@@ -2988,15 +2987,17 @@ impl SpaceInstance {
         execute: &mut impl FnMut(Replay<'_>) -> Result<EventOutcome>,
     ) -> Result<EventOutcome> {
         let sender = PrincipalId(event.principal);
-        let role = self.role(sender);
-        if !role.is_some_and(Role::can_write)
-            || (event.target == REHEARSAL && role != Some(Role::Owner))
-        {
-            return Err(ReasonClass::Policy.into());
+        let needed = if event.target == REHEARSAL {
+            Role::Owner
+        } else {
+            Role::Writer
+        };
+        if self.role(sender).is_none_or(|role| role < needed) {
+            return Err(ReasonClass::Role(needed).into());
         }
         if event.target == b"cf-space/remove" {
             if sender != session.principal {
-                return Err(ReasonClass::Policy.into());
+                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
             }
             let [arg] = event.arguments.as_slice() else {
                 return Err(ReasonClass::Invalid.into());
@@ -3118,10 +3119,7 @@ impl SpaceInstance {
         derive: Option<&mut dyn DeriveHook>,
     ) -> Result<UndoReport> {
         let actor = session.principal;
-        let role = self.require_role(actor)?;
-        if !role.is_owner() && (sender != actor || !role.can_write()) {
-            return Err(ReasonClass::Policy.into());
-        }
+        self.require(actor, role_over(sender == actor))?;
         let target=self.store.read(|s|{
             let head=s.image_positions()?;
             for position in (log::history_floor(s)?.max(1)..=head.batch).rev() {

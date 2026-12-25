@@ -45,6 +45,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
+    space_instance::SpaceInstance,
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
@@ -59,7 +60,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::{RuleRetry, Setter};
+pub(super) use event::{RuleKey, RuleRetry, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -93,6 +94,13 @@ pub(super) struct Worker {
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
+    /// After this server time the oldest history can be old enough to remove.
+    trim_after: i64,
+    #[cfg(test)]
+    pub(super) trim_time: Option<i64>,
+    /// Runs once after a trigger query has read, before the catalog knows it.
+    #[cfg(test)]
+    pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
@@ -101,8 +109,14 @@ pub(super) struct Worker {
     /// The fields for which the operator was told that an instance on an
     /// earlier plan cannot write a row, or that its value was dropped.
     unmatched: RefCell<std::collections::BTreeSet<(RelationKey, FieldId)>>,
+    /// The instances for which the operator was told that others cannot read
+    /// them, with their plans.
+    unreadable: RefCell<std::collections::BTreeSet<(Id, PlanHash)>>,
     /// The rules that have no event left to send, and what can change that.
-    pub(super) settled_rules: BTreeMap<event::RuleKey, event::Settled>,
+    pub(super) settled_rules: BTreeMap<RuleKey, event::Settled>,
+    /// The spaces that each trigger query reads, as the catalog has them.
+    /// `None` until a rule is evaluated.
+    pub(super) rule_sources: Option<super::catalog::RuleSources>,
     /// Who caused the changes of a commit that no connected session makes, for
     /// the spaces that read this one.
     pub(super) response_writer: Option<super::routing::RuleWriter>,
@@ -136,6 +150,8 @@ pub(super) struct Worker {
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The number of edges on the longest path the current read followed.
     pub height: std::cell::Cell<usize>,
+    /// How often `project_with()` ran since the work log last took the number.
+    pub projections: std::cell::Cell<u64>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -330,6 +346,56 @@ impl Worker {
         self.next_sweep = (!more).then(|| Instant::now() + DAY);
     }
 
+    fn trim_time(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(time) = self.trim_time {
+            return time;
+        }
+        now() as i64
+    }
+
+    /// Whether the space can hold history that no retry needs any more. The end of
+    /// each turn asks, so this does not read the store, which can be busy.
+    pub(super) fn has_old_history(&self) -> bool {
+        self.trim_time() > self.trim_after
+    }
+
+    /// Finds out when the next history is old enough. A space that keeps only its
+    /// newest batch has none before a later one is as old as that.
+    pub(super) fn schedule_trim(&mut self, core: &SpaceInstance) -> HostResult<()> {
+        let window = AdmissionConfig::default()
+            .retry_window_ms
+            .saturating_add(self.receipts.clock_lead_ms);
+        let oldest = core.oldest_history_ms()?;
+        self.trim_after = oldest
+            .unwrap_or_else(|| self.trim_time())
+            .saturating_add_unsigned(window);
+        Ok(())
+    }
+
+    /// Removes old history (STORE-64), for a short time because the turn makes
+    /// writers wait. If old history is left, this returns how long the next trim
+    /// waits: not at all if the time was up, and longer if something still needs
+    /// the oldest batch.
+    pub(super) fn trim_history(
+        &mut self,
+        core: &mut SpaceInstance,
+    ) -> HostResult<Option<Duration>> {
+        const PASS: Duration = Duration::from_millis(25);
+        let started = Instant::now();
+        let time = self.trim_time();
+        let wait = loop {
+            if !core.retain_outcomes(time, self.receipts.clock_lead_ms)? {
+                break super::create::TRIM_RETRY;
+            }
+            if started.elapsed() >= PASS {
+                break Duration::ZERO;
+            }
+        };
+        self.schedule_trim(core)?;
+        Ok(self.has_old_history().then_some(wait))
+    }
+
     pub(super) fn needs_maintenance(&self) -> bool {
         self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
     }
@@ -399,9 +465,16 @@ impl Worker {
             creators: Default::default(),
             failed_triggers: Default::default(),
             unmatched: Default::default(),
+            unreadable: Default::default(),
             settled_rules: Default::default(),
+            rule_sources: None,
             #[cfg(test)]
             issue_time: None,
+            trim_after: i64::MAX,
+            #[cfg(test)]
+            trim_time: None,
+            #[cfg(test)]
+            after_rule_read: None,
             changed: None,
 
             plans: Default::default(),
@@ -421,6 +494,7 @@ impl Worker {
             remote: Default::default(),
             cuts: Default::default(),
             height: Default::default(),
+            projections: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,
@@ -547,7 +621,7 @@ struct Projection {
     search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
-    origins: BTreeMap<SubPlanUseId, pattern::Origin>,
+    origins: pattern::Origins,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
@@ -861,11 +935,18 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
+        let count = &self.application.projections;
+        count.set(count.get() + 1);
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
             let person = p.verified.reader(&core.space_id())?;
-            core.role(person)?.can_read().then_some(person)
+            (core.role(person)?.can_read()
+                && p.verified
+                    .admits_read_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                        core.store().members(),
+                    )))
+            .then_some(person)
         });
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
@@ -1742,6 +1823,12 @@ impl Execution<'_> {
                         && cursor::local_fields(plan, entry.relation)
                 })
                 .cloned()
+                .map(|mut entry| {
+                    // A read through an index has the classes of its indexes.
+                    // No browser gets them, and a read of all rows omits them.
+                    entry.row.visibility.clear();
+                    entry
+                })
                 .collect()
         } else {
             vec![]
@@ -1821,7 +1908,7 @@ impl Execution<'_> {
         let patterns = if let Some(live) = self.live
             && installed.branch.is_none()
         {
-            pattern::extract(live.core.store(), &live.application.plans, plan, &mut rows)?
+            pattern::extract(live.core.store(), plan, &mut rows)?
         } else {
             vec![]
         };
@@ -1952,7 +2039,7 @@ impl Execution<'_> {
                     classes: std::mem::take(&mut classes),
                 }),
                 World::default(),
-                BTreeMap::new(),
+                Default::default(),
                 BTreeMap::new(),
             )
         } else {
@@ -1976,9 +2063,9 @@ impl Execution<'_> {
             }
             *world.omitted = withheld.into_iter().collect();
             world.append_positions = append_positions.into_iter().collect();
-            let mut origins = BTreeMap::new();
+            let mut origins = pattern::Origins::default();
             for item in patterns {
-                item.restore(self.live?, &mut world, &mut origins, &store, labels)?;
+                item.restore(plan, &mut world, &mut origins, &store, labels)?;
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
@@ -2122,6 +2209,9 @@ impl Execution<'_> {
                 let auth = &peer?.verified;
                 let direct = self.core.is_some_and(|core| {
                     core.role(actor).is_some_and(|r| r.can_read())
+                        && auth.admits_space(&commonfabric_core_exec::roles::SpaceRoles::new(
+                            core.store().members(),
+                        ))
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
@@ -2285,6 +2375,53 @@ pub(crate) fn input_columns(
     Some(columns)
 }
 
+/// Labels each required field without a value that has its value `elsewhere`,
+/// and removes the label of the others. The store takes a row without a
+/// required value only if it has a label for it (STORE-23).
+pub(crate) fn label_absent(
+    def: &RelationDef,
+    row: &mut commonfabric_core_store::binding::Row,
+    elsewhere: impl Fn(FieldId) -> bool,
+) {
+    for (field, column) in &def.fields {
+        if column.ty.optional || row.fields.contains_key(&field.0) {
+            continue;
+        }
+        if elsewhere(*field) {
+            // That the row has no value tells no more than the row.
+            row.field_labels.insert(field.0, row.labels.existence);
+        } else {
+            row.field_labels.remove(&field.0);
+        }
+    }
+}
+
+/// The columns of the inputs that a wish supplies. [`input_columns`] leaves
+/// them out.
+pub(crate) fn wish_columns(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+) -> std::collections::BTreeSet<FieldUse> {
+    let wishes = |id: &InputId| plan.inputs.get(id).is_some_and(|i| i.wish.is_some());
+    let mut columns = std::collections::BTreeSet::new();
+    let lock = lock
+        .filter(|_| plan.inputs.keys().any(wishes))
+        .and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok());
+    let Some(lock) = lock else {
+        return columns;
+    };
+    for (root, number, relation, def) in cursor::singletons(plan, &lock) {
+        for (name, &field) in lock.fields.get(&number).iter().flat_map(|f| &f.active) {
+            let field = FieldId(field);
+            let input = cursor::singleton_inputs(plan, &lock, root, name, def, field);
+            if input.is_some_and(|(input, _)| wishes(&input)) {
+                columns.insert(FieldUse { relation, field });
+            }
+        }
+    }
+    columns
+}
+
 fn bind_columns(
     plan: &ExecutablePlan,
     lock: &PlanLock,
@@ -2330,18 +2467,22 @@ fn bind_columns(
             }
         }
         if let Some(existing) = rows.iter_mut().find(|r| r.relation == relation) {
-            // A labeled absence is a committed write too. Only a missing
-            // column takes its initial value and provenance from the seed.
+            // The labeled absence of an optional value is a committed write
+            // too. A required field has one if a wish or a link supplied its
+            // value when the row was written. That field and a missing column
+            // take their initial value and provenance from the seed.
             for (id, value) in seed.fields {
-                if !existing.row.field_labels.contains_key(&id)
-                    && let std::collections::btree_map::Entry::Vacant(slot) =
-                        existing.row.fields.entry(id)
+                let row = &mut existing.row;
+                if row.fields.contains_key(&id)
+                    || row.field_labels.contains_key(&id) && def.fields[&FieldId(id)].ty.optional
                 {
-                    slot.insert(value);
-                    if let Some(label) = seed.field_labels.get(&id) {
-                        existing.row.field_labels.insert(id, *label);
-                    }
+                    continue;
                 }
+                row.fields.insert(id, value);
+                match seed.field_labels.get(&id) {
+                    Some(label) => row.field_labels.insert(id, *label),
+                    None => row.field_labels.remove(&id),
+                };
             }
         } else {
             seed.partition = if def.scope == Scope::PerSpace {

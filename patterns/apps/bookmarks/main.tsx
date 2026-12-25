@@ -70,8 +70,7 @@ export const Bookmarks = pattern((s: PatternState<BookmarksInput>) => {
           placeholder="Add a URL..."
           aria-label="Add a URL..."
           buttonText="Add"
-          oncf-send={(event: { detail: { message: string } }) =>
-            submit(event.detail)}
+          oncf-send={submit}
         />
         <cf-input
           aria-label="Search bookmarks..."

@@ -425,7 +425,7 @@ async function withPatterns(
                   expect(JSON.parse(new TextDecoder().decode(result.stdout)))
                     .toMatchObject({
                       status: "rejected",
-                      class: "policy",
+                      class: "role",
                     });
                 },
               };
@@ -1354,7 +1354,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           "root",
           JSON.stringify({
             root: source,
-            titleInput: inputId("title"),
+            titleInput: inputId("firstTitle"),
             directInput: inputId("direct"),
           }),
         );
@@ -2240,10 +2240,11 @@ describe("row-assets", () => {
       const heading = page.getByRole("heading", { name: /no root instance/i });
       await heading.or(page.getByText(/Device registration failed/)).waitFor();
       expect(await heading.isVisible()).toBe(true);
-      expect(submissions).toBe(2);
+      // Home holds the delegation already, so no page sends it again.
+      expect(submissions).toBe(1);
       await page.reload();
       await heading.waitFor();
-      expect(submissions).toBe(2);
+      expect(submissions).toBe(1);
     }));
 
   it("files the full title at zero key delay in a rootless Topics instance", () =>
@@ -2398,7 +2399,7 @@ describe("row-assets", () => {
 
   for (const mode of ["root", "rootless"] as const) {
     it(`uses the Home profile for FabriChat and Lunch Poll and clears a submitted draft (${mode})`, () =>
-      withPatterns(async ({ page, cli, install, open }) => {
+      withPatterns(async ({ page, cli, install, open, secondDevice }) => {
         const chat = await install(
           chatRoom,
           mode,
@@ -2510,6 +2511,16 @@ describe("row-assets", () => {
         expect(await pending.count()).toBe(0);
         expect(await posted.count()).toBe(1);
         expect(await composer.inputValue()).toBe("Next draft");
+
+        // The open room follows a name that the person changes in Home.
+        const other = await secondDevice(home.instance);
+        await other.getByRole("button", { name: "Profile", exact: true })
+          .click();
+        await input(other, "Profile name").fill("Samira");
+        await settled(other);
+        await other.getByRole("button", { name: "Save name", exact: true })
+          .click();
+        await page.getByText("Samira", { exact: true }).first().waitFor();
       }));
   }
 
@@ -3031,4 +3042,42 @@ it("refuses a reviewed press whose disclosed value changes, until the next press
     },
     false,
     [LETTER],
+  ));
+
+const ORDER = "runtime/shell/test/order-press.fixture.tsx";
+
+it("refuses a reviewed press if a value that it sends has changed", () =>
+  withPatterns(
+    async ({ page, install, open, writer, secondDevice }) => {
+      const hold = await holdGestures(page);
+      const address = await install(ORDER, "root");
+      await writer(address);
+      await open(address);
+      await page.getByRole("button", { name: "Add", exact: true }).click();
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await send.waitFor();
+      await settled(page);
+      const other = await secondDevice(address);
+      const more = other.getByRole("button", { name: "More", exact: true });
+      await more.waitFor();
+      await settled(other);
+      const sent = page.getByLabel("Sent", { exact: true });
+      const alert = page.getByRole("alert");
+
+      // The button discloses only the name, which stays the same.
+      await hold(() => send.click(), async () => {
+        await more.click();
+        await settled(other);
+        await page.getByText("2 Tea", { exact: true }).waitFor();
+      });
+      await alert.waitFor();
+      expect(await sent.innerText()).toBe("");
+
+      await send.click();
+      await settled(page);
+      expect(await sent.innerText()).toBe("2 Tea");
+      expect(await alert.count()).toBe(0);
+    },
+    false,
+    [ORDER],
   ));

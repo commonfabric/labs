@@ -8,7 +8,11 @@ import { dirname, join } from "@std/path";
 import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
+  decodeControl,
   decodeServerMessage,
+  encodeControl,
+  encodeMessage,
+  type EndSession,
   FrameReader,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -24,7 +28,12 @@ import {
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
-import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
+import {
+  decodeDelegation,
+  didFromPublicKey,
+  SigningKey,
+} from "../../client/src/identity/mod.ts";
+import { decodeSigned } from "../../client/src/trusted/interaction.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
   installBuild,
@@ -117,14 +126,15 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
             }));
           const saved = await storage();
           const device = await page.evaluate(readBrowserDevice);
-          expect(new SigningKey(Uint8Array.fromHex(device.deviceSeed)).did)
+          expect(didFromPublicKey(Uint8Array.fromHex(device.publicKey!)))
             .toBe(delegation.delegate);
           expect(Object.keys(saved.local)).toEqual([]);
           expect(saved.session).toEqual({});
           expect(saved.databases.map((d) => d.name)).toContain("cf.row");
           expect(device).toEqual({
             principal,
-            deviceSeed: device.deviceSeed,
+            version: 1,
+            publicKey: device.publicKey,
             chain: records,
           });
           for (
@@ -199,10 +209,34 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
-/** Saves source with its imported siblings and opens a new instance in a fresh space or beside the installed root. */
+/** Counts the parts that a frame names by their place in the one before it. */
+function reusedParts({ identifiers }: { identifiers: Uint8Array }) {
+  const { buffer, byteOffset, byteLength } = identifiers;
+  const view = new DataView(buffer, byteOffset, byteLength);
+  let marks = 0;
+  for (let at = 0; at + 8 <= byteLength; at++) {
+    if (
+      view.getUint32(at, true) !== 0xffffffff ||
+      view.getUint32(at + 4, true) > 100
+    ) continue;
+    marks++;
+    at += 7;
+  }
+  // The list starts with the same mark, followed by its length.
+  return Math.max(0, marks - 1);
+}
+
+/**
+ * Saves source with its imported siblings and opens a new instance in a fresh
+ * space or beside the installed root. `update` saves a changed entry module.
+ */
 async function exerciseInstance(
   source: URL,
-  visit: (page: Page) => Promise<void>,
+  visit: (
+    page: Page,
+    key: string,
+    update: (edit: (text: string) => string) => Promise<void>,
+  ) => Promise<void>,
   standalone = false,
   imports: readonly string[] = [],
 ) {
@@ -225,7 +259,7 @@ async function exerciseInstance(
       );
       try {
         const entry = "main.tsx";
-        const { result } = await driver.save(
+        const { result, revision } = await driver.save(
           {
             entry,
             modules: new Map([
@@ -245,10 +279,27 @@ async function exerciseInstance(
           },
         );
         if (
-          result.kind !== "accepted" || result.outcome.kind !== "committed"
+          result.kind !== "accepted" || result.outcome.kind !== "committed" ||
+          revision === undefined
         ) throw new Error("Save failed");
         const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
         const instance = await instantiate(driver, lineage, false);
+        const update = async (edit: (text: string) => string) => {
+          const text = edit(await Deno.readTextFile(source));
+          const saved = await driver.save(
+            {
+              entry,
+              modules: new Map([[entry, new TextEncoder().encode(text)]]),
+              lock: result.lock,
+            },
+            "update",
+            undefined,
+            { condition: { kind: "expectedRevision", revision } },
+          );
+          expect(saved, Deno.inspect(saved, { depth: 6 })).toMatchObject({
+            result: { kind: "accepted", outcome: { kind: "committed" } },
+          });
+        };
         const base = new URL(url);
         const did = didFromDigest(Uint8Array.fromHex(space));
         const route = rowLocation(base, {
@@ -270,7 +321,7 @@ async function exerciseInstance(
           });
           await page.goto(route.href);
           await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page);
+          await visit(page, key, update);
           expect(closed).toEqual([]);
           if (await page.locator("cf-code-editor").count()) {
             expect(admitted).toBe(true);
@@ -288,6 +339,494 @@ async function exerciseInstance(
     standalone ? 3 : 2,
   );
 }
+
+/** Where a test ends or stalls a connection, and the message that ends it. */
+type Cut =
+  /** The transport closes before the server has answered the device. */
+  | { before: "welcome"; message?: Extract<EndSession, { kind: "refused" }> }
+  /**
+   * The server ends the session that it has just opened. Without a message it
+   * keeps the connection and sends nothing more.
+   */
+  | { after: "welcome"; message?: Extract<EndSession, { kind: "closing" }> };
+
+/** Removes the server's drawing of the first screen from a message. */
+function withoutDrawing(bytes: string | Buffer) {
+  if (typeof bytes === "string") return bytes;
+  const message = decodeServerMessage(new Uint8Array(bytes));
+  return message.kind === "first" && message.changes
+    ? Buffer.from(encodeMessage({ ...message, changes: undefined }))
+    : bytes;
+}
+
+/**
+ * Ends the page's connections one after the other as `cuts` says, and passes
+ * the later ones to the server. `edit` can change what the server sends. The
+ * lists that this returns get the time at which each connection opened, its
+ * socket, and the identifier and the target instance of each action that the
+ * page sent on any of them.
+ */
+async function cutConnections(
+  page: Page,
+  cuts: Iterable<Cut> = [],
+  edit = (bytes: string | Buffer) => bytes,
+) {
+  const next = cuts[Symbol.iterator]();
+  const opened: number[] = [];
+  const sockets: WebSocketRoute[] = [];
+  const actions: { id: string; instance: string }[] = [];
+  await page.routeWebSocket(/\/ws$/, (socket) => {
+    opened.push(performance.now());
+    sockets.push(socket);
+    const { value: cut } = next.next();
+    const server = socket.connectToServer();
+    let ended = false;
+    socket.onMessage((bytes) => {
+      if (ended) return;
+      if (typeof bytes !== "string" && bytes[5] === 41) {
+        const event = decodeSigned(new Uint8Array(bytes));
+        if (event.kind === "event") {
+          actions.push({
+            id: event.clientEventId.toHex(),
+            instance: event.target.instance.toHex(),
+          });
+        }
+      }
+      server.send(bytes);
+    });
+    server.onMessage((bytes) => {
+      if (ended) return;
+      const reply = !cut || typeof bytes === "string"
+        ? undefined
+        : decodeControl(new Uint8Array(bytes));
+      if (!cut || reply?.kind !== "welcome") {
+        return socket.send(edit(bytes));
+      }
+      ended = true;
+      if ("after" in cut) socket.send(bytes);
+      if (cut.message) socket.send(Buffer.from(encodeControl(cut.message)));
+      if (cut.message || "before" in cut) socket.close();
+    });
+  });
+  return { opened, sockets, actions };
+}
+
+/**
+ * Records what the page shows from its next navigation on: `shell` for the
+ * shell's own page, `interrupted` for the notice of a lost connection, and
+ * both where a person can see both. `loading` stands for the loading line, and
+ * is recorded only beside that notice. The returned function reads the record.
+ */
+async function recordPage(page: Page) {
+  await page.addInitScript(() => {
+    const shown: string[] = [];
+    Object.assign(globalThis, { shown });
+    new MutationObserver(() => {
+      const text = document.body?.innerText ?? "";
+      const interrupted = text.includes("Connection interrupted.");
+      const visible = [
+        document.querySelector(".row-shell")?.checkVisibility() && "shell",
+        interrupted && "interrupted",
+        interrupted && text.includes("Loading…") && "loading",
+      ].filter(Boolean).join(" ");
+      if (visible && visible !== shown.at(-1)) shown.push(visible);
+    }).observe(document, { childList: true, subtree: true });
+  });
+  return () =>
+    page.evaluate(() => Reflect.get(globalThis, "shown") as string[]);
+}
+
+/** The time between each connection and the one before it, in milliseconds. */
+function gaps(opened: number[]) {
+  return opened.slice(1).map((time, i) => time - opened[i]);
+}
+
+describe("a page without its first content", { ignore: unavailable }, () => {
+  const draft = new URL("./optional-draft.fixture.tsx", import.meta.url);
+
+  it("opens by itself after `restart` and `expired`, once the time that the server names has passed", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      const shown = await recordPage(page);
+      for (const reason of ["restart", "expired"] as const) {
+        const { opened } = await cutConnections(page, [{
+          after: "welcome",
+          message: { kind: "closing", reason, retryAfterMs: 700 },
+        }]);
+        await page.reload();
+        await input.waitFor();
+        expect(gaps(opened)).toHaveLength(1);
+        expect(gaps(opened)[0]).toBeGreaterThanOrEqual(700);
+        expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
+        expect(await page.getByText("Connection interrupted.").count())
+          .toBe(0);
+      }
+      await input.pressSequentially("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+    });
+  });
+
+  it("opens by itself when the server is back after several attempts", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      const shown = await recordPage(page);
+      const { opened } = await cutConnections(page, [
+        { before: "welcome" },
+        {
+          before: "welcome",
+          message: { kind: "refused", reason: "unavailable", features: [] },
+        },
+        { before: "welcome" },
+      ]);
+      let discoveries = 0;
+      await page.route("**/.well-known/cf-server", (route) => {
+        // The page itself needs the first one.
+        discoveries++;
+        return discoveries === 2 || discoveries === 3
+          ? route.fulfill({ status: 503 })
+          : route.continue();
+      });
+      await page.reload();
+      await input.waitFor();
+      expect(opened).toHaveLength(4);
+      expect(discoveries).toBe(6);
+      expect(await shown()).toEqual(["interrupted", "shell"]);
+    });
+  });
+
+  it("uses the worker that it started early, and no second one, after its first connection is cut", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      let workers = 0;
+      page.on("worker", () => workers++);
+      const { opened } = await cutConnections(page, [{ before: "welcome" }]);
+      const back = Promise.withResolvers<void>();
+      let discoveries = 0;
+      await page.route("**/.well-known/cf-server", async (route) => {
+        // The page itself needs the first one.
+        if (++discoveries === 2) await back.promise;
+        await route.continue();
+      });
+      await page.reload();
+      await page.getByText("Connection interrupted.").waitFor();
+      expect([opened.length, workers]).toEqual([1, 1]);
+      back.resolve();
+      await input.waitFor();
+      expect([opened.length, workers]).toEqual([2, 1]);
+      await input.pressSequentially("Milk");
+      await page.getByRole("button", { name: "Save draft" }).click();
+      await page.locator('p:text-is("Milk")').waitFor();
+    });
+  });
+
+  it("waits longer before each attempt while the server ends every session, and keeps saying so", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      await input.waitFor();
+      const shown = await recordPage(page);
+      const { opened } = await cutConnections(
+        page,
+        Array.from({ length: 5 }, () => ({
+          after: "welcome" as const,
+          message: {
+            kind: "closing" as const,
+            reason: "restart" as const,
+            retryAfterMs: 1,
+          },
+        })),
+      );
+      await page.reload();
+      await input.waitFor();
+      const waits = gaps(opened);
+      expect(waits).toHaveLength(5);
+      [1, 250, 500, 1000, 2000].forEach((least, i) =>
+        expect(waits[i]).toBeGreaterThanOrEqual(least)
+      );
+      expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
+    });
+  });
+
+  it("says only that the connection is interrupted on a page that said it is loading", async () => {
+    await exerciseInstance(draft, async (page) => {
+      const input = page.locator("cf-input input");
+      const loading = page.locator('[role=status]:text-is("Loading…")');
+      await input.waitFor();
+      const shown = await recordPage(page);
+
+      // The server stops answering before it has described the pattern.
+      const silent = await cutConnections(page, [
+        { after: "welcome" },
+        { after: "welcome" },
+      ]);
+      await page.reload();
+      await loading.waitFor();
+      await silent.sockets[0].close();
+      await page.getByText("Connection interrupted.").waitFor();
+      await loading.waitFor({ state: "attached" });
+      await silent.sockets[1].close();
+      await input.waitFor();
+      expect(await shown()).toEqual(["shell", "interrupted", "shell"]);
+
+      // The rows are there without a drawing, and the page cannot draw them
+      // yet.
+      const { sockets } = await cutConnections(page, [], withoutDrawing);
+      const core = Promise.withResolvers<void>();
+      await page.route("**/*.wasm", async (route) => {
+        await core.promise;
+        await route.continue();
+      });
+      await page.reload();
+      await loading.waitFor();
+      await sockets[0].close();
+      await page.getByText("Connection interrupted.").waitFor();
+      core.resolve();
+      await input.waitFor();
+      await page.getByText("Connection interrupted.").waitFor({
+        state: "detached",
+      });
+      expect((await shown()).filter((s) => s.includes("loading"))).toEqual([]);
+    });
+  });
+
+  for (const first of ["connection", "worker"]) {
+    it(`keeps the server's drawing when the connection is cut before the worker is ready, and the ${first} is there first`, async () => {
+      await exerciseInstance(draft, async (page) => {
+        const input = page.locator("cf-input input");
+        const interruption = page.getByText("Connection interrupted.");
+        await input.waitFor();
+        const shown = await recordPage(page);
+        let workers = 0;
+        page.on("worker", () => workers++);
+        let redrawn = 0;
+        page.on("console", (message) => {
+          if (message.text().includes("was drawn again")) redrawn++;
+        });
+        const core = Promise.withResolvers<void>();
+        await page.route("**/*.wasm", async (route) => {
+          await core.promise;
+          await route.continue();
+        });
+        const back = Promise.withResolvers<void>();
+        let discoveries = 0;
+        await page.route("**/.well-known/cf-server", async (route) => {
+          // The page itself needs the first one.
+          if (++discoveries === 2) await back.promise;
+          await route.continue();
+        });
+        const { opened, sockets } = await cutConnections(page);
+        await page.reload();
+
+        // Only the server can have drawn this, since the core has not loaded.
+        await input.waitFor();
+        await page.locator("section:has(cf-input) > span").evaluate((span) =>
+          span.dataset.drawn = "once"
+        );
+        const kept = page.locator("span[data-drawn=once]");
+        await sockets[0].close();
+        await interruption.waitFor();
+        expect(await input.isVisible()).toBe(true);
+        expect([opened.length, workers]).toEqual([1, 1]);
+
+        if (first === "connection") {
+          back.resolve();
+          await interruption.waitFor({ state: "detached" });
+        }
+        core.resolve();
+        // The session has no draft yet, so only the server can apply this one.
+        await input.pressSequentially("Milk");
+        await page.waitForFunction(() =>
+          performance.getEntriesByName("row-tick").length > 0
+        );
+        if (first === "worker") {
+          expect(await input.inputValue()).toBe("Milk");
+          expect(await interruption.count()).toBe(1);
+          expect(await page.getByText("Reload to try again.").count()).toBe(0);
+          back.resolve();
+          await interruption.waitFor({ state: "detached" });
+        }
+        await kept.and(page.locator('span:text-is("Milk")')).waitFor();
+        expect(await input.inputValue()).toBe("Milk");
+
+        await page.getByRole("button", { name: "Save draft" }).click();
+        await page.locator('p:text-is("Milk")').waitFor();
+        expect(await kept.count()).toBe(1);
+        expect([opened.length, workers, redrawn]).toEqual([2, 1, 0]);
+        expect(await page.getByText("Reload to try again.").count()).toBe(0);
+        expect(await shown()).toEqual(["shell", "shell interrupted", "shell"]);
+      });
+    });
+  }
+
+  for (const [name, next] of [["Send", ""], ["Post", ""], ["Post", "Bread"]]) {
+    const press = name === "Post" ? "a reviewed press" : "a press";
+    const rest = next ? "keeps the next one" : "leaves the field empty";
+    it(`shows the text of ${press} before the worker is ready, stores it once and ${rest}`, async () => {
+      const source = new URL("./waiting-text.fixture.tsx", import.meta.url);
+      await exerciseInstance(source, async (page) => {
+        const input = page.locator("cf-input input");
+        const send = page.getByRole("button", { name });
+        const waiting = page.locator('span[aria-busy=true]:text-is("Milk")');
+        const stored = page.locator("p");
+        await input.waitFor();
+        const core = Promise.withResolvers<void>();
+        await page.route("**/*.wasm", async (route) => {
+          await core.promise;
+          await route.continue();
+        });
+        const answers = Promise.withResolvers<void>();
+        await page.routeWebSocket(/\/ws$/, (socket) => {
+          const server = socket.connectToServer();
+          socket.onMessage(async (bytes) => {
+            // The server gets the letters and the press later.
+            if (typeof bytes !== "string" && bytes[5] === 41) {
+              await answers.promise;
+            }
+            server.send(bytes);
+          });
+        });
+        await page.reload();
+
+        // Only the server can have drawn this, since the core has not loaded.
+        await input.waitFor();
+        await input.fill("Milk");
+        await send.click();
+        if (next) await input.fill(next);
+        await send.and(page.locator("[aria-busy=true]")).waitFor();
+        expect(await waiting.count()).toBe(0);
+        core.resolve();
+        await waiting.waitFor();
+        await send.and(page.locator(":not([aria-busy])")).waitFor();
+        expect(await stored.count()).toBe(0);
+
+        answers.resolve();
+        await waiting.waitFor({ state: "detached" });
+        await stored.waitFor();
+        expect(await stored.allInnerTexts()).toEqual(["Milk"]);
+        // The core empties the field at the latest with the server's answer.
+        await page.waitForFunction(
+          ({ field, next }) => (field as HTMLInputElement).value === next,
+          { field: await input.elementHandle(), next },
+        );
+        await page.reload();
+        await stored.waitFor();
+        expect(await stored.allInnerTexts()).toEqual(["Milk"]);
+      });
+    });
+  }
+
+  it("asks for the key again when the first sign-in on a device is cut", async () => {
+    await exerciseInstance(draft, async (page, key) => {
+      const context = await page.context().browser()!.newContext();
+      const guest = await context.newPage();
+      const { opened } = await cutConnections(guest, [{ before: "welcome" }]);
+      await guest.goto(page.url());
+      const file = guest.getByLabel("Identity key file");
+      await file.setInputFiles(key);
+      await file.waitFor({ state: "detached" });
+      await file.setInputFiles(key);
+      await guest.locator("cf-input input").waitFor();
+      expect(await guest.getByText("Connection interrupted.").count()).toBe(0);
+      expect(opened.length).toBeGreaterThan(1);
+      await context.close();
+    });
+  });
+
+  it("ends on `authority`, and waits for the person", async () => {
+    await exerciseInstance(draft, async (page) => {
+      await page.locator("cf-input input").waitFor();
+      const { opened } = await cutConnections(page, [{
+        after: "welcome",
+        message: { kind: "closing", reason: "authority" },
+      }]);
+      await page.reload();
+      await page.getByText("Session ended (authority).").waitFor();
+      expect(opened).toHaveLength(1);
+      await page.getByRole("button", { name: "Reconnect" }).click();
+      await page.locator("cf-input input").waitFor();
+    });
+  });
+
+  it("stops when the page goes away between two attempts", async () => {
+    await exerciseInstance(draft, async (page) => {
+      await page.locator("cf-input input").waitFor();
+      const { opened } = await cutConnections(page, [{
+        after: "welcome",
+        message: { kind: "closing", reason: "restart", retryAfterMs: 60_000 },
+      }]);
+      let discoveries = 0;
+      await page.route("**/.well-known/cf-server", (route) => {
+        discoveries++;
+        return route.continue();
+      });
+      await page.clock.install();
+      await page.reload();
+      await page.getByText("Connection interrupted.").waitFor();
+      await page.evaluate(() => dispatchEvent(new Event("pagehide")));
+      await page.clock.runFor(120_000);
+      expect([opened.length, discoveries]).toEqual([1, 1]);
+    });
+  });
+
+  it("sends an action of the earlier visit once after a restart", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const earlier = await cutConnections(page);
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+
+        // The action waits for a connection. A new build then replaces the
+        // page, which saves the action for the next visit.
+        const back = Promise.withResolvers<void>();
+        await page.route("**/.well-known/cf-server", async (route) => {
+          await back.promise;
+          await route.continue();
+        });
+        const later = await cutConnections(page, [
+          {
+            before: "welcome",
+            message: {
+              kind: "refused",
+              reason: "update-required",
+              features: [],
+            },
+          },
+          {
+            after: "welcome",
+            message: { kind: "closing", reason: "restart", retryAfterMs: 1 },
+          },
+        ]);
+        await Promise.all(earlier.sockets.map((socket) => socket.close()));
+        await page.getByText("Connection interrupted.").waitFor();
+        await page.getByRole("button", { name: "Add item" }).click();
+        const reloaded = page.waitForEvent("load");
+        back.resolve();
+        await reloaded;
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        expect(await item.count()).toBe(1);
+        expect(later.opened).toHaveLength(3);
+        // The letters go out again too if their answers had not arrived. Only
+        // the press is new, and nothing goes out twice.
+        const instance = new URL(page.url()).pathname.split("cfrow1:")[1];
+        const sent = (actions: typeof later.actions) =>
+          actions.filter((action) => action.instance === instance)
+            .map((action) => action.id);
+        const ids = sent(later.actions);
+        expect(new Set(ids).size).toBe(ids.length);
+        expect(new Set(ids).difference(new Set(sent(earlier.actions))).size)
+          .toBe(1);
+      },
+    );
+  });
+});
 
 describe("directory instances", { ignore: unavailable }, () => {
   for (const standalone of [true, false]) {
@@ -432,6 +971,122 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  it("shows what a fresh page shows while the server leaves out unchanged parts", async () => {
+    await exerciseInstance(
+      new URL("./reused-parts.fixture.tsx", import.meta.url),
+      async (page, _key, update) => {
+        await page.getByRole("button", { name: "Fill" }).waitFor();
+        const errors: string[] = [];
+        page.on("pageerror", (error) => errors.push(error.message));
+        const sockets: WebSocketRoute[] = [];
+        let online = Promise.resolve();
+        let held: (() => void)[] | undefined;
+        // The most parts that one frame since the last press left out.
+        let reused = 0;
+        await page.routeWebSocket(/\/ws$/, async (route) => {
+          await online;
+          const server = route.connectToServer();
+          sockets.push(route);
+          server.onMessage((data) => {
+            if (typeof data !== "string") {
+              const message = decodeServerMessage(new Uint8Array(data));
+              // The page also gets frames that only answer its own requests.
+              if (message.kind === "frame") {
+                reused = Math.max(reused, reusedParts(message));
+              }
+            }
+            const deliver = () => route.send(data);
+            if (held) held.push(deliver);
+            else deliver();
+          });
+        });
+        await page.reload();
+        const peer = await page.context().newPage();
+        await peer.goto(page.url());
+
+        let presses = 0;
+        const shows = (at: Page) =>
+          at.locator(`section > i:text-is("${presses} presses")`).waitFor();
+        const press = async (from: Page, name: string, seen = [page, peer]) => {
+          presses++;
+          reused = 0;
+          await from.getByRole("button", { name, exact: true }).click();
+          await Promise.all(seen.map(shows));
+        };
+        const text = async (at: Page) => {
+          await shows(at);
+          await at.evaluate(() =>
+            (globalThis as typeof globalThis & {
+              commonfabric: { viewSettled(): Promise<void> };
+            }).commonfabric.viewSettled()
+          );
+          return await at.locator("section:has(> i)").innerText();
+        };
+        const matchesFresh = async (...contents: string[]) => {
+          const fresh = await page.context().newPage();
+          await fresh.goto(page.url());
+          await fresh.getByRole("button", { name: "Count Card 12" }).waitFor();
+          const expected = await text(fresh);
+          for (const content of contents) expect(expected).toContain(content);
+          expect(await text(page)).toBe(expected);
+          expect(await text(peer)).toBe(expected);
+          await fresh.close();
+        };
+
+        await press(page, "Fill");
+        await press(peer, "Count Card 3");
+        await press(peer, "Count Card 3");
+        // The other eleven parts are the same as in the frame before.
+        expect(reused).toBe(11);
+        await press(page, "Count Card 4");
+        await matchesFresh("Card 3 has 2", "Card 4 has 1");
+
+        // A part goes, another one changes, and the first one comes back.
+        await press(peer, "Turn Card 5");
+        await press(peer, "Count Card 6");
+        await press(peer, "Turn Card 5");
+        await matchesFresh("Card 5 has 0", "Card 6 has 1");
+
+        await press(peer, "Reverse");
+        await press(peer, "Count Card 3");
+        await matchesFresh("Card 3 has 3");
+
+        // Several frames wait on the way and arrive together.
+        held = [];
+        await press(peer, "Count Card 1", [peer]);
+        await press(peer, "Turn Card 2", [peer]);
+        await press(peer, "Count Card 3", [peer]);
+        const waiting = held;
+        held = undefined;
+        for (const deliver of waiting) deliver();
+        await matchesFresh("Card 1 has 1", "Closed", "Card 3 has 4");
+
+        // The page misses changes while it has no connection.
+        const back = Promise.withResolvers<void>();
+        online = back.promise;
+        await Promise.all(sockets.splice(0).map((socket) => socket.close()));
+        await page.getByText("Connection interrupted.").waitFor();
+        await press(peer, "Turn Card 2", [peer]);
+        await press(peer, "Count Card 7", [peer]);
+        back.resolve();
+        await shows(page);
+        await press(peer, "Count Card 8");
+        await press(peer, "Count Card 8");
+        expect(reused).toBe(11);
+        await matchesFresh("Card 2 has 0", "Card 7 has 1", "Card 8 has 2");
+
+        await update((source) => source.replace("} has {", "} holds {"));
+        const changed = 'b:text-is("Card 8 holds 2")';
+        await Promise.all(
+          [page, peer].map((at) => at.locator(changed).waitFor()),
+        );
+        await press(peer, "Count Card 9");
+        await press(page, "Reverse");
+        await matchesFresh("Card 8 holds 2", "Card 9 holds 1");
+        expect(errors).toEqual([]);
+      },
+    );
+  });
   it("keeps every letter that a person types before the server answers", async () => {
     await exerciseInstance(
       new URL("./optional-draft.fixture.tsx", import.meta.url),
@@ -487,6 +1142,54 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(await page.locator("cf-input input").inputValue()).toBe("");
         await page.reload();
         await item.waitFor();
+      },
+    );
+  });
+  it("shows its own message and navigation over a view that tries to cover them", async () => {
+    await exerciseInstance(
+      new URL("./covering-view.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.getByRole("button", { name: "grant…" }).press("Enter");
+        const messages = page.locator(".row-messages");
+        const message = messages.getByRole("alert").locator("p");
+        await message.waitFor();
+        const inSight = async () => {
+          for (const own of [message, page.locator("nav a").first()]) {
+            expect(
+              await own.evaluate((element) => {
+                const { x, y, width, height } = element.getBoundingClientRect();
+                const top = document.elementFromPoint(
+                  x + width / 2,
+                  y + height / 2,
+                );
+                return element.contains(top);
+              }),
+            ).toBe(true);
+          }
+        };
+        await inSight();
+        expect(await page.evaluate(() => scrollY)).toBe(0);
+        const scrolled = await page.evaluate(() => {
+          document.querySelector<HTMLElement>(".row-shell > main")!.style
+            .minHeight = "3000px";
+          scrollTo(0, 1000);
+          return scrollY;
+        });
+        expect(scrolled).toBe(1000);
+        await inSight();
+        // While a notice hides the page, a message stands beside it.
+        const hidden = await page.evaluate(() => {
+          const notice = document.createElement("section");
+          notice.className = "row-interruption";
+          document.body.append(notice);
+          const selector = ".row-shell:not(:has(~ .row-interruption)) > nav";
+          const found = document.body.querySelector(selector);
+          notice.remove();
+          return !found && !!document.body.querySelector(selector);
+        });
+        expect(hidden).toBe(true);
+        await messages.getByRole("button", { name: "Dismiss" }).click();
+        await message.waitFor({ state: "detached" });
       },
     );
   });

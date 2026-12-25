@@ -259,6 +259,53 @@
         "Reset Game",
         "I'm Player 1 - Ready!"
       ]
+    },
+    {
+      "name": "many-spaces",
+      "entry": "examples/counter/list.tsx",
+      "sources": {
+        "spaces": 20,
+        "entry": "examples/counter/main.tsx",
+        "calls": [
+          {
+            "verb": "increment"
+          }
+        ]
+      },
+      "calls": [
+        {
+          "verb": "add",
+          "rows": "$sources",
+          "arguments": {
+            "label": "Counter $n",
+            "counter": "$row"
+          }
+        }
+      ],
+      "presses": [
+        "Star Counter 3",
+        "Unstar Counter 3",
+        "Increment Counter 3",
+        "Decrement Counter 3"
+      ]
+    },
+    {
+      "name": "long-list",
+      "entry": "dev/benchmark/long-list.tsx",
+      "visitors": 10,
+      "calls": [
+        {
+          "verb": "addHundred",
+          "times": 20,
+          "arguments": {
+            "prefix": "$n"
+          }
+        }
+      ],
+      "presses": [
+        "Mark 1.3",
+        "Count for me"
+      ]
     }
   ]
 }

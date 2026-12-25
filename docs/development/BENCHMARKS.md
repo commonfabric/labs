@@ -145,11 +145,15 @@ delay. A `!` in its table marks an opening that takes longer than 300 ms, and a
 press whose first change takes longer than 50 ms.
 
 To add a page, add it to the list. `calls` names the exported verbs that fill it
-with data before its first opening. A call can repeat (`times`, with `$n` for its
-number), run once for each row of an exported list (`rows`, with `$row` for the
-row), or be made by each visitor (`"by": "visitors"`). `setup` holds steps on the
-page itself, after its first opening. `presses` holds one round, which must lead
-back to where it began. A round can fill in fields. That is not timed.
+with data before its first opening. A call can repeat (`times`, with `$n` for
+its number), run once for each row of an exported list (`rows`, with `$row` for
+the row), or be made by each visitor (`"by": "visitors"`). `sources` makes an
+instance of a second entry in each of `spaces` new spaces, fills it with `calls`
+of its own, and a call of the page with `"rows": "$sources"` gives the page each
+address as `$row`. The page `many-spaces` lists 20 counters this way. `setup`
+holds steps on the page itself, after its first opening. `presses` holds one
+round, which must lead back to where it began. A round can fill in fields. That
+is not timed.
 
 - "Shown" is the drawing with nine tenths of the finished page's text. For a
   press, it is the drawing of the first change. A mark that a control is waiting,
@@ -167,14 +171,25 @@ page, not the shell's own ones, and costs the server about as much as an open
 tab. The table lists these presses again, with the number of visitors.
 "Visitors" is the time from the click until the last visitor received the
 change. Compare "server" and "rows" with those of the same press without
-visitors: they show what a change costs the server for each open page.
+visitors: they show what a change costs the server for each open page. The page
+`long-list` shows 20 of 2,000 rows. Its press "Count for me" changes nothing on
+the pages of the visitors, and they receive no update. The server still computes
+each visitor's page again to find that out, so this press costs more with
+visitors than without them. The difference is the cost of pages that do not
+change.
 
 "Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
-covers the time and the store reads from the start of the request until the server
-has computed and queued the change for every subscriber of that space, not only
-for the person who pressed. It leaves out the wait for the space's turn, the
-sending over the network, the work in other spaces, and calls to outside services
-that the event starts. Rows count only what is read from the store, so a page that
+covers the time and the store reads from the start of the request until the
+server has computed and queued the change for every subscriber of that space,
+not only for the person who pressed. It leaves out the wait for the space's
+turn, the sending over the network, the work in other spaces, and calls to
+outside services that the event starts. The line of an opening covers the time
+that the server takes to open and read other spaces, but not the rows that it
+reads there. So the line "first" of `many-spaces` shows the cost of opening 20
+spaces in its times only, and `--check`, which compares counts, does not notice
+when that cost grows. For a press that changes a source, "server" and "rows" are
+those of the source's space. Only "shown" and "finished" include the change of
+the page's own view. Rows count only what is read from the store, so a page that
 is computed again from rows in memory adds to the time and not to the rows.
 
 `--output` also writes counts that are the same on a slow or busy machine: the
@@ -186,10 +201,62 @@ page's first view.
 when bytes or rows grow by more than 10%, when a page or press needs another
 transaction or sync, or when a press that did not wait for the server now does.
 After an intended change, or after a gain, write the new counts with `--accept`
-and commit the file.
+and commit the file. A page without accepted counts also fails the check, which
+prints the page's counts.
 
 `--pages FILE` times patterns outside the repository. The accepted counts are
 then in `FILE` with `.work.json` in place of `.json`.
+
+## How the work of a press grows
+
+`deno task bench-pages` counts at one size of the data. The server test
+[`work_of_a_press.rs`](../../runtime/core/server/tests/support/work_of_a_press.rs)
+shows whether a press does more work because the page lists more or because more
+people have it open. It starts the real server, opens a page on a socket, sends
+the same press at two sizes, and divides the difference between the counts by the
+number of added items. A press that does not depend on the size has a growth of 0.
+The counts are the same on a busy machine, so the comparison is exact. It needs at
+least four processors: with fewer, the server computes the pages of several people
+in more groups, which changes `writer_rows_read`.
+
+| Page | Presses | Grows with |
+| --- | --- | --- |
+| Lists cards and shows only their titles, which the page holds itself. Each card is an instance with rows of its own. | Adds 1 to a number of the page (`hit`), adds a plain row (`note`), makes a card (`add`) | The cards, 10 and 100 |
+| Lists the same cards and shows a number that each card holds | The three above, and one that adds 1 to the number of one card (`like`) | The cards, 10 and 100 |
+| Lists plain rows | Adds 1 to a number of the page (`hit`), adds a row (`add`) | The rows, 10 and 100 |
+| Lists ten plain rows | Adds 1 to a number of the page (`hit`) | The other people who have the page open, 1 and 4 |
+
+The first page shows the work that a press does for cards which its handler does
+not read. The second adds the work of showing the page again. `hit` on the page of
+plain rows shows that the measurement itself adds nothing.
+
+The counts come from the line that `CF_WORK_LOG` holds for the press:
+
+- `projections`: how often `project_with()` collected the rows of an instance. It
+  also grows when those rows were in memory and nothing was read. It does not
+  grow with the people who have the page open. The two counts of rows do.
+- `rows_read`: the rows that the server read to compute pages.
+- `writer_rows_read`, `transactions` and `syncs`: the work of saving the change.
+  `writer_rows_read` also grows with the people who have the page open.
+
+The test needs no browser. It is part of the server's tests, so it runs on `main`
+and in `deno task test-gap`. A pull request runs it only if it changes the test,
+or if the test is among those that its lanes choose.
+
+```bash
+cd runtime/core
+cargo test --locked --workspace --test space_admin_wire work_of_a_press
+```
+
+[`work_of_a_press.json`](../../runtime/core/server/tests/support/work_of_a_press.json)
+holds the accepted growth. The test fails when a number is higher. When a number
+is lower, the test passes and prints that the accepted number can be lowered.
+CI does not show what a passing test prints, so run the test locally after a
+change that should lower a number. Both messages name the press with its old and
+new number. After an intended change, run the test with `CF_ACCEPT_WORK=1`, which
+writes the new numbers, and commit the file. A press whose growth is not 0 needs a
+`reason` in the file, which says why it grows or what will repair it. A change
+that repairs a press lowers its numbers in the same pull request.
 
 ## The nightly comparison of the Topics page
 

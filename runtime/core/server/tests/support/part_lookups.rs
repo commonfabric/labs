@@ -146,7 +146,7 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with named arguments to an exported verb.
+/// Sends an event with named arguments to an exported verb, which accepts it.
 pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
@@ -154,6 +154,18 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
+    assert_eq!(send(caller, target, verb, n, arguments).await, None);
+}
+
+/// Sends an event with named arguments to an exported verb. Returns the class of
+/// the refusal, if there is one.
+pub(super) async fn send(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Option<ReasonClass> {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -174,11 +186,13 @@ pub(super) async fn call(
     message.plan = Some(described.plan_hash.0);
     loop {
         let reply = invoke(caller, message.clone()).await;
-        match reply.outcomes[0].kind {
+        match &reply.outcomes[0].kind {
             Outcome::Busy { retry_after_ms } => {
-                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+                let time = std::time::Duration::from_millis((*retry_after_ms).into());
+                tokio::time::sleep(time).await;
             }
-            Outcome::Committed { .. } => return,
+            Outcome::Committed { .. } => return None,
+            Outcome::Refused { reason } => return Some(reason.class()),
             _ => panic!("{reply:?}"),
         }
     }
@@ -371,6 +385,8 @@ impl Page {
 pub(super) struct Tab {
     socket: Socket,
     browser: commonfabric_core_abi::Core,
+    /// The message that opened the page.
+    pub(super) first: Vec<u8>,
 }
 
 impl Tab {
@@ -396,6 +412,7 @@ impl Tab {
         let mut tab = Self {
             socket,
             browser: Default::default(),
+            first: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
@@ -403,7 +420,8 @@ impl Tab {
             matches!(reply, ServerMessage::First(_)),
             "{page}: {reply:?}"
         );
-        let render = tab.paint(&reply.encode().unwrap());
+        tab.first = reply.encode().unwrap();
+        let render = tab.paint(&tab.first.clone());
         (tab, render)
     }
 
@@ -698,4 +716,47 @@ export default Page;"
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The root of a Home, which offers a value of the person who looks at it.
+const COUNTER: &str = r#"
+import {pattern,handler,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {mine:PerUser<Default<number,0>>};
+const count = handler<void,State>((_,s)=>{s.mine += 1;});
+export const Page = pattern((s:PatternState<State>)=>({count:count(s), shown:`mine ${s.mine}`}));
+"#;
+
+/// Looks the value up from another instance in the Home. The instance that can
+/// be absent makes the directory compute the page.
+const LOOKUP: &str = r#"
+import {pattern,isUnavailable,UI,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type State = {topic?:InstanceRef<{title:string}>; shown?:Wish<string,"home","shown">};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<main><b>{s.shown===undefined||isUnavailable(s.shown)?"nothing":`home ${s.shown}`}</b>
+        <p>{s.topic===undefined||isUnavailable(s.topic.title)?"no topic":s.topic.title}</p></main>
+}));
+"#;
+
+#[tokio::test]
+async fn an_open_page_in_a_home_follows_what_it_looks_up_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", COUNTER)];
+    let made = install_instance(&server, 1, "main.tsx", &modules, |_| [].into(), true);
+    let (frame, _, space) = made.await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let lock = pattern(&mut owner, space, LOOKUP, 21).await;
+    let app = instance(&mut owner, space, &lock, 22, &[]).await;
+    let page = "a page in the Home";
+    let (mut tab, first) = Tab::open(&server, page, app, &lock).await;
+    assert!(paints(&first, "home mine 0"));
+    for n in 1..=2 {
+        invoke_unit(&mut owner, root, "count", 30 + n).await;
+        tab.follow(page, vec![&format!("home mine {n}")]).await;
+    }
+    server.stop().await;
 }

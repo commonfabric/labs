@@ -33,13 +33,18 @@ import {
   type RowClientHostOptions,
   type RowTransport,
   type RowTransportListener,
+  type SignedGesture,
   type SubmitResult,
   type SubscribeMessage,
   type UnsubscribeTarget,
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import { EVENT_WINDOW } from "../src/host/pending-events.ts";
-import { baselineMode, readEnvelope } from "../src/protocol/binary.ts";
+import {
+  baselineMode,
+  readCoreReply,
+  readEnvelope,
+} from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
   decodeSpaceMessage,
@@ -48,6 +53,7 @@ import {
 } from "../src/protocol/space.ts";
 import { ReviewLabels, templateEvidence } from "../src/trusted/interaction.ts";
 import { testDom } from "./dom.ts";
+import { refusingCore } from "./refusing-core.fixture.ts";
 import {
   binding,
   element,
@@ -306,7 +312,7 @@ function fixture(
     const group = { kind: "Constant", value: 0 } as const;
     const button = element("button", [], [
       ["data-pending-group", group],
-      ["data-pending-text", { kind: "Constant", value: 1 }],
+      ["data-pending-text", { kind: "Hole", hole: 1 }],
     ], [["click", binding()]]);
     const output = element("span", [{ kind: "Hole", hole: 0 }], [
       ["data-pending-output", group],
@@ -316,8 +322,8 @@ function fixture(
       definition: template({
         kind: "Fragment",
         children: [button, output],
-      }, [{ kind: "Text" }]),
-      constants: new Map([[0, "choice"], [1, "pending"]]),
+      }, [{ kind: "Text" }, { kind: "Attribute" }]),
+      constants: new Map([[0, "choice"]]),
     };
   }
   if (editor) {
@@ -345,12 +351,13 @@ function fixture(
     };
   }
   if (options?.confirmReview) {
-    const definition = structuredClone(rootTemplate);
+    const { definition } = structuredClone(templates[0]!);
     if (definition.root.kind !== "Fragment") throw new Error();
     const button = definition.root.children[0]!;
     if (button.kind !== "Element") throw new Error();
     Object.assign(button, {
       attributes: new Map([
+        ...button.attributes,
         ["data-ui-pattern", { kind: "Constant", value: 0 }],
         ["data-ui-event-integrity", { kind: "Constant", value: 0 }],
         ["data-ui-action", { kind: "Constant", value: 1 }],
@@ -373,10 +380,11 @@ function fixture(
   }
   let heldPlanHashes = [oldHash];
   let releases = 0;
+  let redrawn = 0;
   const resumed = new Map<number, Bytes>();
   let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
-  let onTick = (): void => {};
+  let onTick = (): void | Promise<void> => {};
 
   function reply(batch: RenderBatch | SubmitResult): Bytes {
     batches.set(++nextBatch, batch);
@@ -388,7 +396,8 @@ function fixture(
       0,
       true,
     );
-    const batch = batches.get(id)!;
+    const batch = batches.get(id);
+    if (!batch) return browserCoreCodec.decodeChanges(payload);
     batches.delete(id);
     return batch;
   }
@@ -469,12 +478,14 @@ function fixture(
     },
     tick(now) {
       times.push({ entry: "tick", now });
-      onTick();
-      const bytes = reply({ templates, changes, deadlineMs });
-      deadlineMs = undefined;
-      changes = [];
-      templates = [];
-      return bytes;
+      const paint = () => {
+        const bytes = reply({ templates, changes, deadlineMs });
+        deadlineMs = undefined;
+        changes = [];
+        templates = [];
+        return bytes;
+      };
+      return onTick()?.then(paint) ?? paint();
     },
     unsubscribe(target) {
       targets.push(target);
@@ -516,6 +527,7 @@ function fixture(
       for (const issue of batch) issues.push(issue);
     },
     onError: (error) => errors.push(error),
+    onRedrawn: () => redrawn++,
     ...limits,
     releaseCore: callerOwnedCore ? undefined : () => {
       releases++;
@@ -538,6 +550,7 @@ function fixture(
   function show(): void {
     open();
     changes = [mountScreen, setHole(1, 0, "confirmed")];
+    if (pendingDisplay && !editor) changes.push(setHole(1, 1, "pending"));
     transport.receive(first(transport.subscriptions()[0]!));
     scheduler.paint();
   }
@@ -597,6 +610,9 @@ function fixture(
     get releases() {
       return releases;
     },
+    get redrawn() {
+      return redrawn;
+    },
     stage(batch: Change[]) {
       for (const change of batch) changes.push(change);
     },
@@ -613,7 +629,7 @@ function fixture(
     onSessionUnsubscribe(handler: () => CoreReply) {
       onSessionUnsubscribe = handler;
     },
-    onTick(handler: () => void) {
+    onTick(handler: typeof onTick) {
       onTick = handler;
     },
     /** Lets the next tick name the time of the one after it. */
@@ -627,6 +643,14 @@ function fixture(
         definition: rootTemplate,
         constants: new Map(),
       });
+    },
+    /** Sends a first view that carries the changes it leads to. */
+    paint(changes: Change[]) {
+      transport.receive({
+        ...first(transport.subscriptions()[0]!),
+        changes: readCoreReply(reply({ templates, changes })),
+      });
+      templates = [];
     },
     text: () => root.elements("span")[0]?.textContent,
   };
@@ -648,6 +672,126 @@ describe("host", () => {
       expect(f.text()).toBe("confirmed");
       await f.host.close();
     });
+
+    it("marks a press on the server's drawing, and then shows what it sends", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+      const busy = () =>
+        f.root.elements("button")[0]!.getAttribute("aria-busy");
+      const worker = Promise.withResolvers<void>();
+      f.onTick(() => worker.promise);
+      f.submit({ event: event("choice"), changes: [] });
+      f.scheduler.advance(150);
+      expect(busy()).toBe("true");
+      expect(f.text()).toBe("confirmed");
+      // The letters that the person typed before the press.
+      f.stage([setHole(1, 1, "typed")]);
+      worker.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.submissions).toHaveLength(1);
+      expect(busy()).toBe(null);
+      expect(f.text()).toBe("typed");
+      f.committedReply.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      f.scheduler.advance(150);
+      expect(busy()).toBe(null);
+      expect(f.text()).toBe("typed");
+      expect(f.transport.events()).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps the sign of a press on the server's drawing whose text is not shown", async () => {
+      const settle = () => new Promise<void>((done) => setTimeout(done));
+      const pressed = (...ids: string[]) => {
+        const f = fixture(undefined, { pendingDisplay: true });
+        f.open();
+        f.paint([mountScreen, setHole(1, 0, "confirmed"), setHole(1, 1, "")]);
+        const worker = Promise.withResolvers<void>();
+        f.onTick(() => worker.promise);
+        for (const id of ids) f.submit({ event: event(id), changes: [] });
+        f.scheduler.advance(150);
+        const [button] = f.root.elements("button");
+        return {
+          ...f,
+          busy: () => button!.getAttribute("aria-busy"),
+          async start() {
+            worker.resolve();
+            f.committedReply.resolve();
+            await settle();
+          },
+        };
+      };
+      // Two presses overlap on one output, which then shows confirmed values.
+      const twice = pressed("one", "two");
+      await twice.start();
+      expect(twice.transport.events()).toHaveLength(2);
+      expect(twice.text()).toBe("confirmed");
+      expect(twice.busy()).toBe("true");
+      twice.transport.receive(frame(2n, [committed("one"), committed("two")]));
+      twice.scheduler.paint();
+      expect(twice.busy()).toBe(null);
+      await twice.host.close();
+
+      const cut = pressed("one");
+      cut.transport.setConnected(false);
+      await cut.start();
+      expect(cut.submissions).toHaveLength(1);
+      expect(cut.text()).toBe("confirmed");
+      expect(cut.busy()).toBe("true");
+      await cut.host.close();
+    });
+
+    for (const changes of [false, true]) {
+      const name = changes
+        ? "does not show a text that changed after the person confirmed another"
+        : "shows the text that a person confirmed, and no sign";
+      it(name, async () => {
+        const opened = Promise.withResolvers<void>();
+        const confirmation = Promise.withResolvers<SignedGesture>();
+        const f = fixture(undefined, {
+          pendingDisplay: true,
+          confirmReview: () => {
+            opened.resolve();
+            return confirmation.promise;
+          },
+        });
+        f.show();
+        f.root.elements("button")[0]!.dispatch(new Event("focusin"));
+        f.transport.listener!.receive(encodeSpaceMessage({
+          kind: "nonce",
+          requestId: 2,
+          seq: 2n,
+          nonce: oldHash,
+          expiresAtMs: 60000n,
+        }));
+        f.submit({ event: event("press"), changes: [] });
+        await opened.promise;
+        if (changes) {
+          f.stage([setHole(1, 1, "later")]);
+          f.transport.receive(frame(3n));
+          f.scheduler.paint();
+        }
+        confirmation.resolve({
+          payload: "approval",
+          key: new Uint8Array(1952),
+          signature: new Uint8Array(3309),
+        });
+        await new Promise<void>((done) => setTimeout(done));
+        const text = changes ? "confirmed" : "pending";
+        expect(f.submissions).toEqual(["commit"]);
+        expect(f.text()).toBe(text);
+        f.committedReply.resolve();
+        await new Promise<void>((done) => setTimeout(done));
+        expect(f.transport.events()).toHaveLength(1);
+        expect(f.text()).toBe(text);
+        f.scheduler.advance(150);
+        expect(f.root.elements("button")[0]!.getAttribute("aria-busy"))
+          .toBe(changes ? "true" : null);
+        await f.host.close();
+      });
+    }
 
     it("clears a retiring view before the worker replies", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
@@ -1420,6 +1564,53 @@ describe("host", () => {
   });
 
   describe("gestures and frames", () => {
+    it("draws a first view that carries its changes before the worker replies", async () => {
+      const delivered = Promise.withResolvers<void>();
+      const f = fixture(undefined, {
+        paired: true,
+        onLoadingChange: (_, loading) => loading || delivered.resolve(),
+      });
+      const worker = Promise.withResolvers<Bytes>();
+      f.onDeliver(() => worker.promise);
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "sent")]);
+      expect(f.text()).toBe("sent");
+      // Unchanged state gives the worker nothing to draw again.
+      const drawn = f.root.elements("span")[0];
+      worker.resolve(success());
+      await delivered.promise;
+      f.scheduler.paint();
+      expect(f.text()).toBe("sent");
+      expect(f.root.elements("span")[0]).toBe(drawn);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("lets the core draw a first view whose changes it cannot read", async () => {
+      const f = fixture();
+      f.open();
+      const list = new FrameWriter("payload");
+      list.u32(0);
+      list.u32(2);
+      list.u8(13);
+      list.u8(0xff);
+      f.stage([mountScreen, setHole(1, 0, "rendered"), { kind: "Baseline" }]);
+      f.transport.receive({
+        ...first(f.transport.subscriptions()[0]!),
+        changes: list.finish(),
+      });
+      expect(f.root.elements()).toEqual([]);
+      expect(f.deliveries).toEqual([
+        expect.not.objectContaining({ changes: expect.anything() }),
+      ]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("rendered");
+      expect(f.redrawn).toBe(0);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("renders an isolated worker delivery before the next animation frame", async () => {
       const painted = Promise.withResolvers<void>();
       const f = fixture(undefined, {
@@ -1439,6 +1630,48 @@ describe("host", () => {
       expect(f.times.at(-1)).toEqual({ entry: "tick", now: 1005 });
       f.scheduler.paint();
       expect(f.entries).toEqual(["deliver", "tick"]);
+      await f.host.close();
+    });
+
+    it("replaces the server's first view if the worker renders another one", async () => {
+      const f = fixture();
+      f.open();
+      f.paint([mountScreen, setHole(1, 0, "sent"), { kind: "Baseline" }]);
+      expect(f.text()).toBe("sent");
+      f.install(oldHash);
+      f.stage([
+        { kind: "Unmount", instance: 0 },
+        mountScreen,
+        setHole(1, 0, "rendered"),
+        { kind: "Baseline" },
+      ]);
+      f.scheduler.paint();
+      expect(f.root.elements("span")).toHaveLength(1);
+      expect(f.text()).toBe("rendered");
+      expect(f.redrawn).toBe(1);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("keeps the server's first view if a later delivery removes a part of it", async () => {
+      const f = fixture();
+      f.open();
+      f.paint([
+        mountScreen,
+        setHole(1, 0, "sent"),
+        ...item("a", 2, "row"),
+        { kind: "Baseline" },
+      ]);
+      const shown = f.root.textContent;
+      // The delivery arrives before the core has painted for the first time.
+      f.stage([{ kind: "Unmount", instance: 2 }]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("sent");
+      expect(f.root.textContent).toBe(shown.replace("row", ""));
+      expect(f.redrawn).toBe(0);
+      expect(f.issues).toEqual([]);
+      expect(f.errors).toEqual([]);
       await f.host.close();
     });
 
@@ -3030,6 +3263,18 @@ describe("host", () => {
         } finally {
           worker.close();
         }
+      }
+    });
+
+    it("tells the host why the core refused a delivery", async () => {
+      const worker = openWorkerCore(refusingCore("invalid_plan"));
+      try {
+        await expect(
+          worker.core.deliverAndTick!(Uint8Array.of(67, 82, 65, 66, 1), 1),
+        )
+          .rejects.toMatchObject({ cause: "invalid_plan" });
+      } finally {
+        worker.close();
       }
     });
 
