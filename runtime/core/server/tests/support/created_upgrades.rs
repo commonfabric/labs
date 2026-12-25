@@ -934,6 +934,37 @@ async fn an_earlier_instance_creates_instances_after_a_save() {
     board.server.stop().await;
 }
 
+/// The rows of a list belong to an `interface`. With another one, the comment
+/// has a new list, and the lines that it holds would no longer appear.
+#[tokio::test]
+async fn a_list_of_a_created_pattern_keeps_its_row_interface() {
+    let source = THREAD.replace(
+        "Comment({lines:s.lines})",
+        r#"Comment({lines:[{text:"first line", rank:7}]})"#,
+    );
+    let other = edit(
+        &source,
+        &[(
+            "type CommentInput = {lines:Line[]};",
+            "interface Row {text:string; rank:number}\ntype CommentInput = {lines:Row[]};",
+        )],
+    );
+    let mut board = Board::new(&source).await;
+    let note = board.make(60).await;
+    let comment = board.create(note, "reply", 61).await;
+    let result = board.save(&other).await;
+    let SaveResult::Rejected { diagnostics } = &result else {
+        panic!("{result:?}")
+    };
+    let told = &diagnostics[0].message;
+    for part in ["`Comment`", "the change of `lines` needs a migration"] {
+        assert!(told.contains(part), "{told}");
+    }
+    let texts = board.view("Comment.texts");
+    Board::holds(board.shown(1, comment, texts).await, "first line");
+    board.server.stop().await;
+}
+
 /// The author says that the new name continues the old pattern.
 #[tokio::test]
 async fn created_instances_move_to_the_name_that_continues_their_pattern() {
