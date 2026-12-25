@@ -3389,3 +3389,152 @@ export const check = test("mixed chain", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+/// A value that a handler gives a new row needs the press or the writer that the
+/// field names. The author's own default needs neither.
+#[test]
+fn first_values_of_a_row_pass_the_checks_of_their_field() {
+    let dir = scenario(
+        r#"import {
+  type Default, handler, pattern, type PatternState,
+  type TrustedActionUiContract, type WriteAuthorizedBy,
+} from "@commonfabric/pattern-language";
+type Card = {
+  title: string;
+  level: TrustedActionUiContract<Default<number, 3>, "Raise", "Card">;
+  note: WriteAuthorizedBy<Default<string, "none">, typeof sign>;
+};
+type State = { cards: Default<Card[], []> };
+const sign = handler<void, State>((_, s) => {
+  for (const card of s.cards) card.note = "signed";
+});
+const plain = handler<void, State>((_, s) => { s.cards.push({ title: "plain" }); });
+const levelled = handler<void, State>((_, s) => { s.cards.push({ title: "a", level: 7 }); });
+const noted = handler<void, State>((_, s) => { s.cards.push({ title: "b", note: "forged" }); });
+const later = handler<void, State>((_, s) => {
+  s.cards.push({ title: "c" });
+  for (const card of s.cards) card.level = 7;
+});
+export default pattern((s: PatternState<State>) => ({
+  cards: s.cards, sign: sign(s), plain: plain(s), levelled: levelled(s), noted: noted(s),
+  later: later(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const press = test("a press", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.levelled, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
+export const writer = test("a writer", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.noted, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
+export const after = test("a write after the creation", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [ada.sends(page.later, undefined).refused("policy"), ada.sees(page.cards, [])];
+});
+export const declared = test("the declared default", (t) => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.sends(page.plain, undefined),
+    ada.sees(page.cards, [{ title: "plain", level: 3, note: "none" }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS a press\nPASS a writer\nPASS a write after the creation\nPASS the declared default\n"
+    );
+}
+
+/// The author's name on a field needs the press that it declares, also when the
+/// new row takes the default.
+#[test]
+fn a_default_in_a_new_row_names_no_author() {
+    let dir = scenario(
+        r#"import {
+  type AuthoredByCurrentUser, type Default, handler, pattern,
+  type PatternState, type TrustedActionUiContract,
+} from "@commonfabric/pattern-language";
+type Note = {
+  title: string;
+  text: AuthoredByCurrentUser<TrustedActionUiContract<Default<string, "">, "Post", "Desk">>;
+};
+type State = { notes: Default<Note[], []> };
+const note = handler<void, State>((_, s) => { s.notes.push({ title: "plain" }); });
+export default pattern((s: PatternState<State>) => ({ notes: s.notes, note: note(s) }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const author = test("no author", (t) => {
+  const ada = t.owner("Ada");
+  const bea = t.writer("Bea");
+  const page = Page({});
+  return [
+    bea.sends(page.note, undefined).refused("policy"),
+    ada.sees(page.notes, []),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS no author\n"
+    );
+}
+
+/// A field that only one person may write stays with that person when somebody
+/// else adds the row.
+#[test]
+fn a_default_leaves_the_field_to_its_owner() {
+    let dir = scenario(
+        r#"import {
+  type Cfc, type CurrentPrincipal, type Default, handler, pattern,
+  type PatternState,
+} from "@commonfabric/pattern-language";
+type Item = {
+  title: string;
+  approval: Cfc<Default<string, "nobody yet">, { ownerPrincipal: CurrentPrincipal }>;
+};
+type State = { items: Default<Item[], []> };
+const add = handler<void, State>((_, s) => { s.items.push({ title: "plain" }); });
+const forge = handler<{ approval: string }, State>(({ approval }, s) => {
+  s.items.push({ title: "forged", approval });
+});
+const approve = handler<void, State>((_, s) => {
+  for (const item of s.items) item.approval = "approved";
+});
+const both = handler<void, State>((_, s) => {
+  s.items.push({ title: "both" });
+  for (const item of s.items) item.approval = "approved";
+});
+export default pattern((s: PatternState<State>) => ({
+  items: s.items, add: add(s), forge: forge(s), approve: approve(s), both: both(s),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const owner = test("the owner", (t) => {
+  const ada = t.owner("Ada");
+  const bea = t.writer("Bea");
+  const page = Page({});
+  return [
+    bea.sends(page.forge, { approval: "approved" }).refused("policy"),
+    bea.sends(page.forge, { approval: "nobody yet" }).refused("policy"),
+    bea.sends(page.both, undefined).refused("policy"),
+    ada.sees(page.items, []),
+    bea.sends(page.add, undefined),
+    ada.sees(page.items, [{ title: "plain", approval: "nobody yet" }]),
+    bea.sends(page.approve, undefined).refused("policy"),
+    ada.sees(page.items, [{ approval: "nobody yet" }]),
+    ada.sends(page.approve, undefined),
+    bea.sees(page.items, [{ title: "plain", approval: "approved" }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS the owner\n"
+    );
+}

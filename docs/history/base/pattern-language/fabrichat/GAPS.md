@@ -1,3 +1,10 @@
+---
+status: historical
+created: 2026-12-20
+archived: 2026-12-25
+reason: "Record of an early port; the pattern in patterns/ and its tests replaced it."
+---
+
 # FabriChat on the runtime
 
 ## Polymorphism scorecard
@@ -76,7 +83,7 @@ independent provider roots.
 
 - **Installation.** `members.rs` seeds the ordered public collection with
   occurrence IDs as handles.
-  [The browser driver](../../../runtime/client/integration/fabrichat-browser.ts)
+  [The browser driver](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/runtime/client/integration/fabrichat-browser.ts)
   replays the compiler lock with a separate lineage per provider and registers
   its native plan and inputs. The stock shell generates all identifiers. The
   test checks the three instance and hash pairs on initial delivery and every
@@ -98,7 +105,7 @@ independent provider roots.
   the providers, independently of the picker.
 - **Headless coverage.** The directory bootstrap advertises only the designated
   chat root. The
-  [gesture tests](../../../runtime/core/server/tests/gesture_delivery.rs) also
+  [gesture tests](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/runtime/core/server/tests/gesture_delivery.rs) also
   subscribe directly to the installed Note provider, compare its state with both
   reader views, and reopen a reader with the picker hidden. Separate cases check
   per-user state and a direct edit whose provider instance is visible to only
@@ -118,7 +125,7 @@ values after selection.
 
 ## Reproduction
 
-The [linked home demo](../profile/README.md) exercises two independent home
+The [linked home demo](https://github.com/commonfabric/labs/blob/e588b854da296abc45cdb14a04e92af3c2687687/base/pattern-language/profile/README.md) exercises two independent home
 profiles. The standalone checks bind the same display name for both principals.
 
 From this directory use the checkout's Deno and Rust toolchains, cached locked
