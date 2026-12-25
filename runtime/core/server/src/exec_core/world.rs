@@ -2506,7 +2506,7 @@ mod tests {
             let projection = &mut *projected;
             let session = fixture::baseline(&source).session;
             let (session, _) = policy
-                .session(&session, 0, &mut projection.dictionary)
+                .session(&session, 0, &projection.dictionary)
                 .unwrap();
             let mut counts = EvalCounters::default();
             let output = Evaluator::new(

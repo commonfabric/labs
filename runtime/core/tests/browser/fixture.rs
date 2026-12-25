@@ -373,6 +373,8 @@ pub fn filter_plan(text: &str) -> ExecutablePlan {
     plan.templates.clear();
     plan.views.clear();
     plan.functions.truncate(2);
+    // The template held the only binding of the handler.
+    plan.handlers.get_mut(&HANDLER).unwrap().bound = false;
     plan.types[INT.0 as usize] = TypeDef::String;
     let bool = TypeId(plan.types.len() as u32);
     let signature = TypeId(bool.0 + 1);
