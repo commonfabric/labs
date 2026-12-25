@@ -259,8 +259,8 @@ An ordinary pattern needs only these declarations:
       what decided a write has to fit the declared label of every path that the
       write changes. Whether there is a value is the `shape` of the path
       (§4.6.3). That rule 1 compares with `shape` where a value appears or is
-      cleared is not in specs#173 yet, and is asked for there. Until it merges, a
-      `SPEC-PENDING` marker names it.
+      cleared is not in specs#173 yet, and is asked for there. Until it merges,
+      a `SPEC-PENDING` marker names it.
     - _What the author sees:_ `cf check` and saving give the notice of change 2
       with the field and the private value that decides. The refusal of the
       press names both too, to whoever may read that value.
