@@ -253,7 +253,7 @@ fn fill(
     }
     let mut reader = store.reader()?;
     let mut batches = Batches::default();
-    if let Some(mut numbers) = reader.read(|s| s.text_numbers(relation))? {
+    if let Some(mut numbers) = reader.read(|s| s.text_numbering(relation))? {
         while let Some((last, rows)) = reader.read(|s| s.text_backfill(relation, numbers))? {
             numbers.after = last;
             batches.write(store, &rows, |w, row| change(w, site, None, Some(row)))?;

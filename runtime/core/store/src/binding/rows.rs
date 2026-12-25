@@ -249,7 +249,7 @@ impl Snapshot<'_> {
     }
 
     /// The entry numbers (SEARCH-46) of a relation's rows.
-    pub fn text_numbers(&self, relation: RelationKey) -> Result<Option<TextNumbers>> {
+    pub fn text_numbering(&self, relation: RelationKey) -> Result<Option<TextNumbers>> {
         let range = self.db.query(
             "SELECT min(n), max(n), count(*) FROM search_rows WHERE relation = ?",
             [relation.relation.0],
@@ -2224,7 +2224,7 @@ mod tests {
             combined: None,
         };
         db.take_work();
-        let range = snapshot.text_numbers(relation)?.expect("numbers");
+        let range = snapshot.text_numbering(relation)?.expect("numbers");
         assert_eq!((range.after, range.last, range.few), (75, 98, true));
         // A long list looks at the numbers from 76 to 98, a short one at its own.
         // Neither reads a row that follows the bound.

@@ -867,13 +867,13 @@ fn a_store_without_search_tables_does_not_answer_that_no_row_has_a_number() {
         last: 10,
         few,
     };
-    assert!(store.read(|s| s.text_numbers(NOTES)).is_err());
+    assert!(store.read(|s| s.text_numbering(NOTES)).is_err());
     for few in [false, true] {
         let rows = store.read(|s| s.text_backfill(NOTES, numbers(few)));
         assert!(rows.is_err());
     }
     create(&mut store, FIRST);
-    assert_eq!(store.read(|s| s.text_numbers(NOTES)).unwrap(), None);
+    assert_eq!(store.read(|s| s.text_numbering(NOTES)).unwrap(), None);
     for few in [false, true] {
         let rows = store.read(|s| s.text_backfill(NOTES, numbers(few)));
         assert!(rows.unwrap().is_none());
