@@ -4,7 +4,7 @@ import { join } from "@std/path";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { compilerPath } from "./check-row-patterns.ts";
-import { fault, refusals, urgentDifferences } from "./check-system-patterns.ts";
+import { fault, results, urgentDifferences } from "./check-system-patterns.ts";
 
 /** A pattern whose stored text has the type `note`. */
 const source = (note: string) => `
@@ -45,21 +45,34 @@ async function compared(earlier: string, later: string) {
 }
 
 describe("check-system-patterns", () => {
-  it("reads each refusal from the output of the server's test", () => {
+  it("reads each result from the output of the server's test", () => {
     const output = `
 running 1 test
 Home was not updated and keeps its installed version: [upgrade] A(B(1), C(2))
 
-refused Home: [upgrade] A(B(1), C(2))
+home Home refused: [upgrade] A(B(1), C(2))
 
-refused Profile: [compile] main.tsx:3:4 [D18] text
+proposals Proposals updated
+
+profile Profile unchecked: Cannot install the earlier version: text
 test the_versions_of_the_base_commit_are_updated ... FAILED
 `;
-    expect(refusals(output)).toEqual([
-      { pattern: "Home", reason: "[upgrade] A(B(1), C(2))" },
-      { pattern: "Profile", reason: "[compile] main.tsx:3:4 [D18] text" },
+    expect(results(output)).toEqual([
+      {
+        directory: "home",
+        pattern: "Home",
+        outcome: "refused",
+        reason: "[upgrade] A(B(1), C(2))",
+      },
+      { directory: "proposals", pattern: "Proposals", outcome: "updated" },
+      {
+        directory: "profile",
+        pattern: "Profile",
+        outcome: "unchecked",
+        reason: "Cannot install the earlier version: text",
+      },
     ]);
-    expect(refusals("test the_versions_of_the_base_commit_are_updated ... ok"))
+    expect(results("test the_versions_of_the_base_commit_are_updated ... ok"))
       .toEqual([]);
   });
 
@@ -68,7 +81,12 @@ test the_versions_of_the_base_commit_are_updated ... FAILED
       source("Private<string>"),
       source("string"),
     );
-    const refusal = { pattern: "Home", reason: "[upgrade] Loosened" };
+    const refusal = {
+      directory: "home",
+      pattern: "Home",
+      outcome: "refused" as const,
+      reason: "[upgrade] Loosened",
+    };
     const text = fault([{ refusal, differences }], "0123456789");
     expect(text).toContain("the version of 0123456789 of these patterns");
     expect(text).toContain("- Home: [upgrade] Loosened\n");
@@ -78,7 +96,7 @@ test the_versions_of_the_base_commit_are_updated ... FAILED
   });
 
   it("finds nothing where the later version has no such difference", async () => {
-    expect(await compared(source("string"), source("string"))).toEqual([]);
+    expect(await compared(source("string"), source("number"))).toEqual([]);
   });
 
   it("finds nothing where the later version does not compile", async () => {

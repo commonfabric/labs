@@ -30,44 +30,30 @@ use crate::{
     lifecycle::now,
 };
 
-pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()> {
-    publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT]).map(drop)
+/// The patterns that a start publishes.
+pub fn published() -> [&'static Pattern; 3] {
+    [&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT]
 }
 
-/// Installs `earlier` versions of the server's patterns in an empty deployment
-/// at `root`, and updates them as the start of this server does. Returns why
-/// each pattern that keeps its earlier version was not updated, by its name.
+pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()> {
+    publish_patterns(directory, key, &published()).map(drop)
+}
+
+/// Starts the deployment at `root` with `patterns` in place of the server's
+/// own. Returns why a pattern keeps its installed version, by its name.
 #[cfg(feature = "measure")]
 #[doc(hidden)]
-pub fn update_from(
+pub fn publish_at(
     root: &std::path::Path,
-    earlier: Vec<(
-        commonfabric_core_compiler::CompileRequest,
-        commonfabric_core_compiler::CompiledPlan,
-    )>,
+    key: &SigningKey,
+    patterns: &[&Pattern],
 ) -> HostResult<BTreeMap<String, String>> {
-    let key = SigningKey::generate()?;
-    let mut versions = Vec::new();
-    for (request, compiled) in earlier {
-        versions.push(Pattern {
-            plan: commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?,
-            request,
-            compiled,
-            lock_edits: BTreeMap::new(),
-        });
-    }
-    let start = |patterns: &[&Pattern]| -> HostResult<_> {
-        let policy = crate::directory::CreationPolicy {
-            creators: [(key.did().to_string(), 1)].into(),
-            ..Default::default()
-        };
-        publish_patterns(&Directory::open(root, policy)?, &key, patterns)
+    let policy = crate::directory::CreationPolicy {
+        creators: [(key.did().to_string(), 1)].into(),
+        ..Default::default()
     };
-    start(&versions.iter().collect::<Vec<_>>())?;
-    let refused = start(&[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT])?;
-    let reasons = refused
-        .iter()
-        .map(|(name, r)| (name.clone(), r.to_string()));
+    let refused = publish_patterns(&Directory::open(root, policy)?, key, patterns)?;
+    let reasons = refused.into_iter().map(|(name, r)| (name, r.to_string()));
     Ok(reasons.collect())
 }
 

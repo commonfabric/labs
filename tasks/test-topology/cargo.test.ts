@@ -89,7 +89,7 @@ describe("cargo", () => {
       for (
         const file of [
           "patterns/system/home/model.ts",
-          "runtime/core/server/src/lib.rs",
+          "runtime/core/server/src/directory/system/publication.rs",
           "runtime/core/compiler/src/lib.rs",
         ]
       ) {
@@ -97,8 +97,16 @@ describe("cargo", () => {
           "check-system-patterns",
         );
       }
-      expect(reached("cargo-checks", "patterns/apps/topics/main.ts"))
-        .not.toContain("check-system-patterns");
+      for (
+        const file of [
+          "patterns/apps/topics/main.ts",
+          "runtime/core/server/src/lib.rs",
+        ]
+      ) {
+        expect(reached("cargo-checks", file)).not.toContain(
+          "check-system-patterns",
+        );
+      }
       expect(reached("cargo-checks", "tasks/test-topology/cargo.ts"))
         .toContain("compare-row-plans");
       // A source file changes no lockfile, and a crate's manifest can.

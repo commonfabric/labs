@@ -4,9 +4,9 @@
  * checkout. A server saves them at its start. Where that is refused, it keeps
  * the earlier version, and only its log and `/health` say so.
  *
- * The task compiles the base commit's sources with that commit's compiler. A
- * test in `runtime/core/server/tests/system_update.rs` installs the plans and
- * then updates them with the code of the server's start.
+ * A test in `runtime/core/server/tests/system_update.rs` compiles the base
+ * commit's sources with that commit's compiler, installs the plans, and then
+ * updates them with the code of the server's start.
  *
  *   deno task check-system-patterns [BASE]
  *
@@ -32,18 +32,29 @@ import {
 /** Where the server's own patterns are, each in a directory of its name. */
 const SYSTEM = "patterns/system";
 
-/** An update that the server refused. */
-export interface Refusal {
+/** What came of the update of one pattern. */
+export interface Result {
+  /** Its directory in {@link SYSTEM}. */
+  directory: string;
   /** The name that the pattern declares. */
   pattern: string;
-  reason: string;
+  /** Nothing is saved where the two commits have the same plan. */
+  outcome: "updated" | "unchanged" | "refused" | "unchecked";
+  /** Why the update was refused, or why there was none to check. */
+  reason?: string;
 }
 
-/** Reads the refusals that the server's test prints, one on each line. */
-export function refusals(output: string): Refusal[] {
-  return [...output.matchAll(/^refused (\w+): (.*)$/gm)].map(
-    ([, pattern, reason]) => ({ pattern, reason }),
+/** Reads the results that the server's test prints, one on each line. */
+export function results(output: string): Result[] {
+  const lines = output.matchAll(
+    /^(\w[\w-]*) (\w+) (updated|unchanged|refused|unchecked)(?:: (.*))?$/gm,
   );
+  return [...lines].map(([, directory, pattern, outcome, reason]) => ({
+    directory,
+    pattern,
+    outcome: outcome as Result["outcome"],
+    ...(reason === undefined ? {} : { reason }),
+  }));
 }
 
 /**
@@ -51,7 +62,7 @@ export function refusals(output: string): Refusal[] {
  * between the two versions that a refusal can come from.
  */
 export function fault(
-  refused: { refusal: Refusal; differences: Difference[] }[],
+  refused: { refusal: Result; differences: Difference[] }[],
   base: string,
 ): string {
   const entries = refused.flatMap(({ refusal, differences }) => [
@@ -97,8 +108,8 @@ export async function urgentDifferences(
   }
 }
 
-/** Runs the server's test and returns the updates that it refused. */
-async function update(compiler: string, patterns: string): Promise<Refusal[]> {
+/** Runs the server's test and returns its results. */
+async function update(compiler: string, patterns: string): Promise<Result[]> {
   const result = await new Deno.Command("cargo", {
     args: [
       "test",
@@ -116,11 +127,12 @@ async function update(compiler: string, patterns: string): Promise<Refusal[]> {
   }).output();
   const output = new TextDecoder().decode(result.stdout);
   console.log(output);
-  const refused = refusals(output);
-  if (!result.success && refused.length === 0) {
+  const found = results(output);
+  const refused = found.some(({ outcome }) => outcome === "refused");
+  if (found.length === 0 || result.success === refused) {
     throw new Error("Cannot update the patterns of the base commit");
   }
-  return refused;
+  return found;
 }
 
 async function main() {
@@ -129,8 +141,9 @@ async function main() {
   const name = base.slice(0, 10);
   const changed = async (sources: string[]) =>
     (await git("diff", "--name-only", base, "--", ...sources)) !== "";
-  if (!await changed(await systemPatternSources(REPO_ROOT))) {
-    console.log(`The server and its patterns are those of ${name}.`);
+  const sources = await systemPatternSources(REPO_ROOT);
+  if (!await changed(sources)) {
+    console.log(`The server's patterns are those of ${name}.`);
     return;
   }
   const other = await changed(await compilerSources(REPO_ROOT));
@@ -138,19 +151,27 @@ async function main() {
   await withBaseTree(base, async (tree) => {
     const after = await compilerPath();
     const before = other ? await baseCompiler(base, tree) : after;
-    for (const refusal of await update(before, join(tree, SYSTEM))) {
+    for (const result of await update(before, join(tree, SYSTEM))) {
+      const { directory, pattern, outcome, reason } = result;
+      if (!sources.includes(`${SYSTEM}/${directory}/`)) {
+        throw new Error(`Add ${directory} to systemPatternInputs()`);
+      }
+      console.log(`${pattern}, from the version of ${name}: ${outcome}`);
+      if (outcome === "unchecked" && Deno.env.get("GITHUB_ACTIONS")) {
+        console.log(`::warning title=Update of ${pattern}::${reason}`);
+      }
+      if (outcome !== "refused") continue;
       const directories = [tree, REPO_ROOT].map((root) =>
-        join(root, SYSTEM, refusal.pattern.toLowerCase())
+        join(root, SYSTEM, directory)
       ) as [string, string];
       const differences = await urgentDifferences(directories, [before, after]);
-      refused.push({ refusal, differences });
+      refused.push({ refusal: result, differences });
     }
   });
   if (refused.length > 0) {
     console.error(fault(refused, name));
     Deno.exit(1);
   }
-  console.log(`A server that runs the patterns of ${name} updates them.`);
 }
 
 if (import.meta.main) await main();

@@ -59,13 +59,17 @@ because the base is then the commit itself.
 `deno task check-system-patterns` checks that a server can update its own
 patterns: Home, Proposals and Profile. A server saves them at its start. Where
 the save is refused, it keeps the earlier version, and only its log and
-`/health` say so. The task compiles the versions of the base commit with that
-commit's compiler. A test in `runtime/core/server/tests/system_update.rs`
-installs them in an empty deployment, and then updates them with the code that
-the start of the changed server runs. The task fails where an update is refused.
-It prints the pattern, the reason, and the fields and numbers that differ. It
-runs where a change reaches the server, the compiler or one of these patterns,
+`/health` say so. A test in `runtime/core/server/tests/system_update.rs`
+compiles the versions of the base commit with that commit's compiler, installs
+each in an empty deployment, and then updates it with the code that the start of
+the changed server runs. The task fails where an update is refused. It prints
+the pattern, the reason, and the fields and numbers that differ. It runs where a
+change reaches the compiler, one of these patterns or the code that saves them,
 and like the comparison it finds nothing to do on `main`.
+
+A pattern with the same plan in both commits is `unchanged`, and nothing is
+saved. A pattern is `unchecked`, with a warning, where the base commit does not
+have it or the changed server refuses to install the earlier plan.
 
 Two cases are not covered. A deployment can run a version from before the base
 commit, for example where its last releases failed. It then skips the versions

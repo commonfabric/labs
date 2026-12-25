@@ -4,21 +4,26 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, env, fs, path::Path, time::Duration};
+use std::{collections::BTreeMap, env, fs, path::Path, process::Command};
 
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, CompiledPlan, LockMode, SubprocessCompiler, compile_in_process,
+    CompileRequest, CompileResponse, CompiledPlan, LinkedPlan, LockMode, PlanLock,
+    compile_in_process,
 };
+use commonfabric_core_identity::SigningKey;
+use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_server::directory::system::{
-    HOME_ROOT, PROFILE_ROOT, PROPOSALS, Pattern, update_from,
+    HOME_ROOT, PROPOSALS, Pattern, publish_at, published,
 };
 
-/// The server's own patterns with their directories in `patterns/system/`.
+/// The patterns that a start publishes, with their directories in
+/// `patterns/system/`.
 fn patterns() -> [(&'static str, &'static Pattern); 3] {
+    let [home, proposals, profile] = published();
     [
-        ("home", &HOME_ROOT),
-        ("proposals", &PROPOSALS),
-        ("profile", &PROFILE_ROOT),
+        ("home", home),
+        ("proposals", proposals),
+        ("profile", profile),
     ]
 }
 
@@ -37,24 +42,68 @@ fn modules(dir: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Compiles another version of `pattern`.
-fn version(
-    pattern: &Pattern,
-    modules: BTreeMap<String, String>,
-    compile: impl Fn(&CompileRequest) -> CompileResponse,
-) -> (CompileRequest, CompiledPlan) {
+/// Compiles another version of `pattern` with the compiler of this server.
+fn version(pattern: &Pattern, modules: BTreeMap<String, String>) -> Pattern {
     let request = CompileRequest {
         modules,
         lock_mode: LockMode::InitWithLineage(pattern.plan.header.lineage.0),
         ..pattern.request.clone()
     };
-    match compile(&request) {
+    match compile_in_process(&request) {
         CompileResponse::Analyzed {
             executable: Some(compiled),
             ..
-        } => (request, *compiled),
+        } => Pattern::version(request, *compiled).unwrap(),
         other => panic!("{other:?}"),
     }
+}
+
+/// Compiles the version of `pattern` in `dir` with another compiler. That one
+/// writes files, which this server can read as it reads what a deployment has
+/// stored. The messages between a server and its own compiler can change.
+fn earlier_version(compiler: &str, dir: &Path, pattern: &Pattern) -> Pattern {
+    let out = tempfile::tempdir().unwrap();
+    let file = |name: &str| out.path().join(name);
+    let lineage = pattern.compiled.updated_lock.lineage.clone();
+    let empty = PlanLock::new(lineage).unwrap().to_json().unwrap();
+    fs::write(file("earlier.lock"), empty).unwrap();
+    let mut compile = Command::new(compiler);
+    compile.arg("--compile").arg(dir.join("main.tsx"));
+    compile.arg("--lock").arg(file("earlier.lock"));
+    let made = compile.arg("--out-dir").arg(out.path()).status().unwrap();
+    assert!(made.success(), "Cannot compile {}", dir.display());
+
+    let manifest = fs::read(file("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    let artifact = |of: &serde_json::Value| {
+        let text = |key: &str| of[key].as_str().unwrap().to_string();
+        LinkedPlan {
+            root: text("root"),
+            plan_bytes: fs::read(file(&text("plan"))).unwrap(),
+            plan_hash: hex::decode(text("planHash")).unwrap().try_into().unwrap(),
+            debug_frame: fs::read(file(&text("debug"))).unwrap(),
+            diagnostics: vec![],
+            flows: vec![],
+        }
+    };
+    let root = artifact(&manifest["root"]);
+    let links = manifest["links"].as_array().unwrap();
+    let compiled = CompiledPlan {
+        root: root.root,
+        links: links.iter().map(artifact).collect(),
+        plan_bytes: root.plan_bytes,
+        plan_hash: root.plan_hash,
+        debug_frame: root.debug_frame,
+        updated_lock: PlanLock::parse(&fs::read_to_string(file("root.lock")).unwrap()).unwrap(),
+        diagnostics: vec![],
+        flows: vec![],
+    };
+    let request = CompileRequest {
+        modules: modules(dir),
+        ..pattern.request.clone()
+    };
+    let version = Pattern::version(request, compiled);
+    version.unwrap_or_else(|e| panic!("Cannot read the plan of {}: {e}", dir.display()))
 }
 
 /// The version of the base commit is read from the directory of the pattern, so
@@ -65,6 +114,20 @@ fn the_directory_of_a_pattern_has_the_modules_of_the_server() {
     for (dir, pattern) in patterns() {
         assert_eq!(modules(&system.join(dir)), pattern.request.modules, "{dir}");
     }
+}
+
+/// An installed pattern gets the updates of its lineage. With another one, the
+/// installed instances would get none, and no update would be refused.
+#[test]
+fn the_lineages_of_the_patterns_stay() {
+    let lineages = patterns().map(|(dir, pattern)| (dir, pattern.plan.header.lineage.0));
+    let home = "b1f06a474ed64b956247e810e0c85637f6eb01e874eac315f823ff19aed58166";
+    let expected = [
+        ("home", hex::decode(home).unwrap().try_into().unwrap()),
+        ("proposals", content_hash(br#"["Proposals"]"#)),
+        ("profile", content_hash(br#"["Profile"]"#)),
+    ];
+    assert_eq!(lineages, expected);
 }
 
 #[test]
@@ -90,37 +153,55 @@ fn an_update_names_only_the_pattern_that_was_refused() {
     let source = home.values_mut().find(|source| source.contains("14px"));
     let source = source.unwrap();
     *source = source.replace("14px", "13px");
-    let earlier = vec![
-        version(&HOME_ROOT, home, compile_in_process),
-        version(&PROPOSALS, stricter, compile_in_process),
-    ];
+    let earlier = [version(&HOME_ROOT, home), version(&PROPOSALS, stricter)];
     let root = tempfile::tempdir().unwrap();
-    let refused = update_from(root.path(), earlier).unwrap();
+    let key = SigningKey::generate().unwrap();
+    let first = publish_at(root.path(), &key, &earlier.each_ref()).unwrap();
+    assert_eq!(first, BTreeMap::new());
+    let refused = publish_at(root.path(), &key, &published()).unwrap();
     assert_eq!(refused.len(), 1, "{refused:?}");
     let reason = &refused["Proposals"];
     let expected = "[upgrade] LoosenedConfidentiality(";
     assert!(reason.starts_with(expected), "{reason}");
 }
 
-/// The task sets both variables. It reads the lines that this prints.
+/// The task sets both variables. It reads the line that this prints for each
+/// pattern.
 #[test]
 #[ignore = "started by deno task check-system-patterns"]
 fn the_versions_of_the_base_commit_are_updated() {
     let setting = |name| env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-    let compiler = SubprocessCompiler::new(setting("CF_BASE_COMPILER"));
+    let compiler = setting("CF_BASE_COMPILER");
     let system = setting("CF_BASE_PATTERNS");
-    let compile = |request: &CompileRequest| {
-        let compiled = compiler.compile_isolated(request, Duration::from_secs(120), 1 << 30);
-        compiled.unwrap_or_else(|e| panic!("The compiler of the base commit failed: {e}"))
-    };
-    let earlier = patterns().map(|(dir, pattern)| {
-        let modules = modules(&Path::new(&system).join(dir));
-        version(pattern, modules, compile)
-    });
-    let root = tempfile::tempdir().unwrap();
-    let refused = update_from(root.path(), earlier.into()).unwrap();
-    for (name, reason) in &refused {
-        println!("\nrefused {name}: {reason}");
+    let mut complete = true;
+    for (dir, pattern) in patterns() {
+        let source = Path::new(&system).join(dir);
+        let result = if source.exists() {
+            update(&earlier_version(&compiler, &source, pattern), pattern)
+        } else {
+            "unchecked: The base commit has no such directory".into()
+        };
+        complete &= !result.starts_with("refused");
+        println!("\n{dir} {} {result}", pattern.name());
     }
-    assert!(refused.is_empty(), "{refused:?}");
+    assert!(complete);
+}
+
+/// Updates a deployment that has the earlier version, and says what came of it.
+fn update(earlier: &Pattern, pattern: &Pattern) -> String {
+    if earlier.hash() == pattern.hash() {
+        return "unchanged".into();
+    }
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::generate().unwrap();
+    // A server replaces an installed plan that its verifier refuses, but a new
+    // deployment cannot get such a plan.
+    if let Err(error) = publish_at(root.path(), &key, &[earlier]) {
+        return format!("unchecked: Cannot install the earlier version: {error}");
+    }
+    let refused = publish_at(root.path(), &key, &[pattern]).unwrap();
+    match refused.get(pattern.name()) {
+        Some(reason) => format!("refused: {reason}"),
+        None => "updated".into(),
+    }
 }

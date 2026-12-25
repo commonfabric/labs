@@ -511,7 +511,11 @@ export async function baseCompiler(
   const kept = join(REPO_ROOT, ".ci-cache/build/row-compiler-base");
   const program = join(kept, key, "commonfabric-compiler");
   if (await exists(program)) return program;
-  const built = await buildCompiler(tree, join(tree, "target"));
+  const built = await buildCompiler(tree, join(tree, "target")).catch(
+    (error) => {
+      throw new Error(`Cannot build the compiler of ${base}`, { cause: error });
+    },
+  );
   if (await exists(kept)) await Deno.remove(kept, { recursive: true });
   await Deno.mkdir(dirname(program), { recursive: true });
   // An interrupted copy must not be taken for the program.
@@ -530,9 +534,7 @@ async function main() {
   }
   await withBaseTree(base, async (tree) => {
     const after = await compilerPath();
-    const before = await baseCompiler(base, tree).catch((error) => {
-      throw new Error(`Cannot build the compiler of ${base}`, { cause: error });
-    });
+    const before = await baseCompiler(base, tree);
     const compared = await compareRowPlans(tree, {
       before,
       after,

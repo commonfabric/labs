@@ -329,7 +329,7 @@ function cargoChecks(built: Built): Check[] {
         "tasks/check-row-patterns.ts",
         "tasks/check-system-patterns.ts",
         "tasks/compare-row-plans.ts",
-        "tasks/test-topology/cargo.ts", // Names the server's sources.
+        "tasks/test-topology/cargo.ts", // Names the patterns' sources.
       ],
       ".",
     ),
@@ -402,18 +402,19 @@ function compilerInputs(built: Built): string[] {
 }
 
 /**
- * What decides whether the server can update its own patterns at its start:
- * the patterns, the compiler, and the server, which saves them.
+ * What decides whether a server saves its own patterns again at its start: the
+ * patterns, the compiler, and the code that saves them. Where these are the
+ * same, the plans are the installed ones, and the start saves nothing.
  */
 function systemPatternInputs(built: Built): string[] {
   return [
-    ...new Set([
-      ...built("commonfabric-core-server"),
-      ...compilerInputs(built),
-      "patterns/system/home/",
-      "patterns/system/profile/",
-      "patterns/system/proposals/",
-    ]),
+    ...compilerInputs(built),
+    `${CORE}/server/src/directory/system.rs`,
+    `${CORE}/server/src/directory/system/`,
+    `${CORE}/server/tests/system_update.rs`,
+    "patterns/system/home/",
+    "patterns/system/profile/",
+    "patterns/system/proposals/",
   ];
 }
 

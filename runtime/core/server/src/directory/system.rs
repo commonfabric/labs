@@ -66,6 +66,18 @@ impl Pattern {
         }
     }
 
+    /// Another version of a pattern, which some compiler made of `request`.
+    #[cfg(feature = "measure")]
+    #[doc(hidden)]
+    pub fn version(request: CompileRequest, compiled: CompiledPlan) -> HostResult<Self> {
+        Ok(Self {
+            plan: decode_executable(&compiled.plan_bytes)?,
+            request,
+            compiled,
+            lock_edits: BTreeMap::new(),
+        })
+    }
+
     /// Selects only the declared lock edits whose targets remain active in `lock`.
     pub(super) fn edits_for(&self, lock: &PlanLock) -> BTreeMap<String, LockEdits> {
         let mut applicable = BTreeMap::new();
@@ -106,7 +118,7 @@ impl Pattern {
     }
 
     /// The name that the pattern's source declares.
-    pub(super) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         // The lock names the declaration `entry#Name`.
         let root = &self.compiled.root;
         root.rsplit('#').next().unwrap_or(root)
@@ -180,7 +192,7 @@ mod publication;
 pub(crate) use publication::publish;
 #[cfg(feature = "measure")]
 #[doc(hidden)]
-pub use publication::update_from;
+pub use publication::{publish_at, published};
 
 /// Whether an installation without a directory runs `plan` as an instance of
 /// its own beside the root.
