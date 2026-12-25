@@ -338,12 +338,10 @@ impl Shared {
                     #[cfg(test)]
                     self.rest(key, false);
                 }
-                Settled::Deferred(at) => {
-                    let delay = at.saturating_sub(crate::lifecycle::now());
-                    let delay = std::time::Duration::from_millis(delay);
+                Settled::Deferred(at, limits) => {
                     tokio::select! {
                         _ = self.stop.cancelled() => return,
-                        _ = tokio::time::sleep(delay) => (),
+                        () = self.time_or_word(at, limits.as_ref()) => (),
                         _ = changed.notified() => (),
                     }
                 }
@@ -534,7 +532,8 @@ impl Shared {
             }
             (_, Some(error), _) => Settled::Failed(error),
             (Some(last), None, Some((id, _, retry))) if last.id == id => match retry {
-                RuleRetry::At(at) => Settled::Deferred(at),
+                RuleRetry::At(at) => Settled::Deferred(Some(at), None),
+                RuleRetry::Undecided(at) => Settled::Deferred(at, last.writer.limits.clone()),
                 RuleRetry::Reopened => {
                     let error = "This server refuses the plan of an instance";
                     crate::auth::log_error(&format!("{} wait", rules_of(key)), error);
@@ -557,8 +556,9 @@ pub(super) enum Settled {
     /// Why the rules could not run, or why the queue could not be read or
     /// written. The changes stay there, and the rules run again after a delay.
     Failed(String),
-    /// The last change waits until this time for the allowance of a rule.
-    Deferred(u64),
+    /// The last change waits until this time for the allowance of a rule, or for
+    /// word about the session with these limits.
+    Deferred(Option<u64>, Option<Arc<SessionLimits>>),
 }
 
 #[cfg(test)]

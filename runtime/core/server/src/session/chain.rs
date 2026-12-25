@@ -259,6 +259,12 @@ impl SessionLimits {
         self.stored.links.iter().filter(|link| link.acts_for)
     }
 
+    /// Whether `person` has delegated to the session, so that their space knows of
+    /// a revocation.
+    pub(crate) fn delegated_by(&self, person: &[u8; 32]) -> bool {
+        self.delegations().any(|link| link.issuer.0 == *person)
+    }
+
     fn expired(&self, time: u64) -> bool {
         self.delegations()
             .any(|link| link.expires.is_some_and(|end| time >= end))

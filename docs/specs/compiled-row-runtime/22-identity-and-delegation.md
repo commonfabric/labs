@@ -544,6 +544,10 @@ to enter on a device, and IDENT-10 alone would let them link none.
   limits that the chain had (VIEW-90). It is refused once an `acts-for` link of
   that chain has expired or was revoked, with class `session` and the case
   `ended`. While the server cannot tell whether one was revoked, the work waits.
+  The server looks again after 30 seconds, then after 1, 2 and 4 minutes, and
+  then every 10 minutes. When the space of a person who delegated comes to the
+  server, it looks at once and starts again with the short pauses. A lookup
+  opens no space that waits and evaluates no rule.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes
