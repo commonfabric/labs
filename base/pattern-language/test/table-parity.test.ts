@@ -515,6 +515,73 @@ describe("T-LANG-20", () => {
   });
 });
 
+/** Drawn by the binding of its value, into an element without a class. */
+const boundAlone = ["cf-code-editor"];
+
+/**
+ * Names that the verifier admits and that show nothing but their own content.
+ * Take a name out once the browser has a component for it, or once the
+ * verifier no longer admits it.
+ */
+const undrawn = [
+  "cf-cfc-authorship",
+  "cf-cfc-label",
+  "cf-cfc-render-boundary",
+  "cf-custody-answer",
+  "cf-fab",
+  "cf-image-input",
+  "cf-link-preview",
+  "cf-pattern-install",
+  "cf-render",
+  "cf-tags",
+];
+
+/** Registered for the parts that an iframe pattern compiles to. */
+const inserted = ["cf-iframe"];
+
+// The unit lane reads only this package.
+const readable =
+  (await Deno.permissions.query({ name: "read", path: root })).state ===
+    "granted";
+describe("component names", () => {
+  it(
+    "are registered in the browser when the verifier admits them, apart from the listed ones",
+    {
+      ignore: !readable,
+    },
+    () => {
+      /** Returns the names in the part of a source file that `part` matches. */
+      const namesIn = (file: string, part: RegExp) => {
+        const [text] = part.exec(Deno.readTextFileSync(path(file))) ?? [];
+        if (!text) throw new Error("Missing component names in " + file);
+        return text.match(/cf-[a-z-]+/g)!;
+      };
+      const admitted = namesIn(
+        "runtime/core/verify/src/plan/sections.rs",
+        /const COMPONENTS: &str = "[^"]+"/,
+      );
+      const registered = [
+        ...namesIn(
+          "runtime/ui/src/v2/row-components.ts",
+          /\n {2}register\(\{[^}]+\}/,
+        ),
+        ...namesIn(
+          "runtime/client/src/bindings/controls.ts",
+          /const ROW_CONTROLS = \[[^\]]+\]/,
+        ),
+        ...namesIn(
+          "runtime/client/src/bindings/tabs.ts",
+          /const tags = \[[^\]]+\]/,
+        ),
+      ];
+      expect(admitted.filter((name) => !registered.includes(name)).sort())
+        .toEqual([...boundAlone, ...undrawn].sort());
+      expect(registered.filter((name) => !admitted.includes(name)))
+        .toEqual(inserted);
+    },
+  );
+});
+
 describe("T-LANG-3", () => {
   it("checks the JavaScript results for emoji and Unicode set operations", () => {
     const emoji = /^\p{RGI_Emoji}$/v;
