@@ -469,6 +469,58 @@ async fn a_private_choice_reaches_the_rooms_inside_a_part() {
     pair.stop().await;
 }
 
+/// Waits for an update of the open page that holds `part`.
+async fn updated(tab: &mut socket::Socket, (opening, instance): (Opening, &Address)) {
+    let wanted = path(&instance.to_string());
+    let holds = |delta: &[u8]| {
+        (1..delta.len()).any(|at| {
+            let text = delta[at..].strip_prefix(b"cf://");
+            // The flag is before the address, and the authority is its start.
+            let path = text.and_then(|text| text.splitn(2, |b| *b == b'/').nth(1));
+            delta[at - 1] == opening as u8
+                && path.is_some_and(|path| path.starts_with(wanted.as_bytes()))
+        })
+    };
+    let arrived = async {
+        loop {
+            let Message::Binary(bytes) = tab.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            // The tab also hears of its instances, which it did not ask for.
+            let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&bytes) else {
+                continue;
+            };
+            if frame.deltas.iter().any(|d| holds(&d.delta)) {
+                return;
+            }
+        }
+    };
+    timeout(LIMIT, arrived).await.unwrap();
+}
+
+/// A change of the members of a room reaches a page that shows the room, also
+/// if nothing in the space of the page changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_page_learns_who_can_see_who_opens_a_room() {
+    for source in [PRIVATE, &editing(PRIVATE)] {
+        let mut pair = Pair::start_with("source", DRAWING, DRAWN).await;
+        let mut owner = pair.consumer.client(OWNER).await;
+        pair.replace_home(&mut owner, 40, source).await;
+        let room = pair.consumer.install(&mut owner, 46, ROOM).await;
+        show(&mut owner, &pair.home.instance, &room.instance, 52).await;
+        let mut tab = tab(&pair.consumer, OWNER, &["base", PARTS]).await;
+        let at = (pair.home.space(), pair.home.row());
+        let page = first(subscribe(&mut tab, at, Ok(pair.page())).await);
+        let private = marked([(Opening::Private, &room.instance)]);
+        assert_eq!(parts(&page), private, "{source}");
+
+        grant(&mut owner, &room, READER, Role::Reader, 60).await;
+        updated(&mut tab, (Opening::Asks, &room.instance)).await;
+        drop(owner);
+        pair.stop().await;
+    }
+}
+
 /// An open page gets the address of an instance that is added later.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_page_gets_the_address_of_a_new_instance() {
@@ -482,26 +534,7 @@ async fn an_open_page_gets_the_address_of_a_new_instance() {
         let at = (pair.home.space(), pair.home.row());
         first(subscribe(&mut tab, at, Ok(pair.page())).await);
         show(&mut owner, &pair.home.instance, &near, n + 6).await;
-        let wanted = path(&near.to_string());
-        let arrived = async {
-            loop {
-                let Message::Binary(bytes) = tab.next().await.unwrap().unwrap() else {
-                    continue;
-                };
-                // The tab also hears of its instances, which it did not ask for.
-                let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&bytes) else {
-                    continue;
-                };
-                let mut deltas = frame.deltas.iter();
-                if deltas.any(|d| {
-                    let text = String::from_utf8_lossy(&d.delta);
-                    text.contains(&wanted)
-                }) {
-                    return;
-                }
-            }
-        };
-        timeout(LIMIT, arrived).await.unwrap();
+        updated(&mut tab, (Opening::Public, &near)).await;
     }
     drop(owner);
     pair.stop().await;
