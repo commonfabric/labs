@@ -622,7 +622,7 @@ async function browserRuntime(
   const registerPending = () =>
     registrationStatus(
       statements.read(statementKey).then(register),
-      () => !primary || primary.socket.readyState === WebSocket.OPEN,
+      () => primary,
     );
 
   /** Persists a pending grant and prepares Home for the sidebar. */

@@ -33,7 +33,7 @@
     "presses": {
       "Toggle Read": {
         "local": false,
-        "bytes": 6258,
+        "bytes": 6163.5,
         "rows": 23,
         "syncs": 1,
         "transactions": 1
@@ -50,28 +50,28 @@
     "presses": {
       "#1 First topic*": {
         "local": false,
-        "bytes": 8703,
+        "bytes": 8564,
         "rows": 28,
         "syncs": 1,
         "transactions": 1
       },
       "#2 Second topic*": {
         "local": false,
-        "bytes": 8705,
+        "bytes": 8566,
         "rows": 28,
         "syncs": 1,
         "transactions": 1
       },
       "Words": {
         "local": false,
-        "bytes": 6862,
+        "bytes": 6723,
         "rows": 28,
         "syncs": 1,
         "transactions": 1
       },
       "Activity": {
         "local": false,
-        "bytes": 6862,
+        "bytes": 6723,
         "rows": 28,
         "syncs": 1,
         "transactions": 1
@@ -88,28 +88,28 @@
     "presses": {
       "green": {
         "local": true,
-        "bytes": 6482,
+        "bytes": 6343,
         "rows": 308,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote": {
         "local": true,
-        "bytes": 6399,
+        "bytes": 6260,
         "rows": 311,
         "syncs": 1,
         "transactions": 1
       },
       "green, 10 visitors": {
         "local": true,
-        "bytes": 6482,
+        "bytes": 6343,
         "rows": 1728,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote, 10 visitors": {
         "local": true,
-        "bytes": 6399,
+        "bytes": 6260,
         "rows": 1731,
         "syncs": 1,
         "transactions": 1

@@ -351,14 +351,16 @@ export interface Panels {
  * Report enrollment separately from the panel mount.
  * A queued retry can still use Home. A rejected enrollment cannot.
  *
- * @param connected Whether the page still has the connection that `recording`
- *   used. Without it there is no notice, because the page registers again on
- *   the next connection.
+ * @param connection Returns the page's connection. If the one that the page has
+ *   when the registration starts ends before it fails, there is no notice,
+ *   because the page registers again on the next connection.
  */
 export async function registrationStatus(
   recording: Promise<boolean>,
-  connected = () => true,
+  connection: () => Pick<DeviceConnection, "socket"> | undefined = () =>
+    undefined,
 ) {
+  const socket = connection()?.socket;
   try {
     if (await recording) {
       return {
@@ -368,7 +370,7 @@ export async function registrationStatus(
     }
     return { ready: true };
   } catch {
-    if (!connected()) return { ready: false };
+    if (socket && socket.readyState !== WebSocket.OPEN) return { ready: false };
     return {
       ready: false,
       notice: "Device registration failed. Reload to try again.",
