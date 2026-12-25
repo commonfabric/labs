@@ -31,7 +31,7 @@ struct Page {
     shows: &'static [&'static str],
 }
 
-const PAGES: [Page; 7] = [
+const PAGES: [Page; 8] = [
     Page {
         lookup: r#"tags:Wish<Tag[],"SOURCE","records">"#,
         item: "tag.text",
@@ -60,6 +60,11 @@ const PAGES: [Page; 7] = [
     Page {
         lookup: r#"tags:Wish<{name:string}[],"SOURCE","records">"#,
         item: "tag.name",
+        shows: &["unavailable"],
+    },
+    Page {
+        lookup: r#"tags:Wish<{text:string;size:string}[],"SOURCE","records">"#,
+        item: "tag.text",
         shows: &["unavailable"],
     },
     Page {
@@ -102,7 +107,7 @@ type State = {{own:Default<Tag[],[{{text:"Own";size:1}}]>;note:Default<string,""
 const copy = handler<{{}},State>((_,s)=>{{s.note=`copied ${{{count}}}`;}});
 export const Page = pattern((s:PatternState<State>)=>({{
     copy:copy(s),
-    [UI]:<main><b>{{s.note}}</b>{{isUnavailable(s.tags) ? <i>unavailable</i> : {absent}<div>
+    [UI]:<main><h1>Tags</h1><b>{{s.note}}</b>{{isUnavailable(s.tags) ? <i>unavailable</i> : {absent}<div>
         <p>{{s.tags.length===0 ? "empty" : "some"}}</p>
         <ul>{{s.tags.map(tag=><li>{{{item}}}</li>)}}</ul>
     </div>}}</main>
@@ -142,6 +147,7 @@ async fn check(server: &Server, owner: &mut Socket, root: Space, space: Space, f
     for (page, app, lock) in pages {
         let (tab, first) = Tab::open(server, page.lookup, app, &lock).await;
         assert_eq!(shown(&first), page.shows, "{from}: {}", page.lookup);
+        assert_eq!(times(&first, "Tags"), 1, "{from}: {}", page.lookup);
         tabs.push((page, app, tab));
     }
     add(owner, root, 92, "Green", 3.0).await;
