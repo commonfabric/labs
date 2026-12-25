@@ -517,7 +517,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   The space instance of a home space has a verb `record-delegation` and a
   view `delegations`, readable by the person, and a client this repository
   ships records each delegation it issues, so a person can list devices
-  and agents and revoke one.
+  and agents and revoke one. The verb answers `rejected` with class `guard`
+  if the home already records a delegation with that identifier, and leaves no
+  record ([CALL-14](20-invocation-and-outcomes.md)). A client that lost the
+  answer to this verb looks for the delegation in the view before it sends it
+  again.
 - **IDENT-20.** The server checks a chain when a session opens and at each
   use of what it conveys (SERVER-15): when an event is admitted, when it
   commits, and when a read or a subscription is evaluated. A use after
