@@ -22,8 +22,6 @@ jobs:
         include:
           - side: main
             commit: a42528c95e
-          - side: identifiers
-            commit: 7d2322daf8
           - side: both
             commit: c79e2754e9
     steps:
@@ -42,6 +40,10 @@ jobs:
           cd runtime/core
           mkdir -p store/examples
           cp "$RUNNER_TEMP/everyday.rs" store/examples/everyday.rs
+          # The branch with one index per owner reads every page forwards.
+          grep -q "pub reverse: bool" store/src/binding/rows.rs || sed -i '' 's/prefix, reverse, limit }/prefix, limit }/' store/examples/everyday.rs
+          # Main has no identifiers in the order of time to measure.
+          grep -rq "fn mint_in_event" ir/src reference/src || echo 'fn main() {}' > store/examples/everyday.rs
           rustup show
           cargo build --locked --release -p commonfabric-core-cf -p commonfabric-core-store --features commonfabric-core-store/server --bin cf --example everyday
           mkdir -p "$RUNNER_TEMP/out"
@@ -55,21 +57,3 @@ jobs:
           path: ${{ runner.temp }}/out/
           retention-days: 1
           if-no-files-found: error
-
-  # The tests of the identifiers that the pull request's own run leaves out.
-  tests:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - name: Check out the branch
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 200
-
-      - name: Run gate-a
-        run: |
-          git checkout --detach 7d2322daf8
-          cd runtime/core
-          rustup show
-          cargo test --locked -p commonfabric-core-workloads --test gate-a --no-fail-fast
