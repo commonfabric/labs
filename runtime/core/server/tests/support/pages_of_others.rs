@@ -21,7 +21,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}))
 const POLL: &str = r#"
 import {pattern,handler,isUnavailable,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
 type State = {
-    topic:InstanceRef<{title:string}>; votes:Default<{text:string}[],[]>;
+    topic?:InstanceRef<{title:string}>; votes:Default<{text:string}[],[]>;
     mine:PerUser<Default<number,0>>; own:PerUser<Default<{text:string}[],[]>>;
 };
 const vote = handler<void,State>((_,s)=>{s.votes.push({text:"yes"});});
@@ -30,7 +30,7 @@ const keep = handler<void,State>((_,s)=>{s.own.push({text:"kept"});});
 const both = handler<void,State>((_,s)=>{s.mine += 1; s.votes.push({text:"no"});});
 export const Page = pattern((s:PatternState<State>)=>({
     vote:vote(s), count:count(s), keep:keep(s), both:both(s), shown:`mine ${s.mine}`,
-    [UI]:<main><p>{isUnavailable(s.topic.title)?"no topic":s.topic.title}</p><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
+    [UI]:<main><p>{s.topic===undefined||isUnavailable(s.topic.title)?"no topic":s.topic.title}</p><b>{`${s.votes.length} votes`}</b><i>{`mine ${s.mine}`}</i>
         <i>{`own ${s.own.length}`}</i></main>
 }));
 "#;
@@ -38,8 +38,8 @@ export const Page = pattern((s:PatternState<State>)=>({
 /// Shows what another instance offers to the person who looks at the page.
 const READER: &str = r#"
 import {pattern,isUnavailable,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{poll:InstanceRef<{shown:string}>}>)=>({
-    [UI]:<b>{isUnavailable(s.poll.shown)?"gone":`reads ${s.poll.shown}`}</b>
+export const Page = pattern((s:PatternState<{poll?:InstanceRef<{shown:string}>}>)=>({
+    [UI]:<b>{s.poll===undefined||isUnavailable(s.poll.shown)?"gone":`reads ${s.poll.shown}`}</b>
 }));
 "#;
 
