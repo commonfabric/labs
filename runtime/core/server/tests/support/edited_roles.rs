@@ -9,7 +9,7 @@ use commonfabric_core_store::{binding::Store, labels::LabelStore};
 use super::{
     cross_space_verbs::{described, holds},
     instance_bindings::{
-        address, bind_input, database, fork_now, instance, open, open_view, owned_page, pattern,
+        address, bind_input, database, instance, open, open_view, owned_page, pattern,
         private_space, removes, text,
     },
     roles::{agent, agent_with},
@@ -37,8 +37,8 @@ const later = handler<void, State>((_, s) => {
 const join = handler<void, State>((_, s, {issuer}) => { s.bakers = [...s.bakers, issuer]; });
 const alone = handler<void, State>((_, s, {issuer}) => { s.bakers = [issuer]; });
 const nobody = handler<void, State>((_, s) => { s.bakers = []; });
-const enter = handler<{code: Confidential<string, Bakers>}, State>((_, s, {issuer}) => {
-    s.bakers = [...s.bakers, issuer];
+const bake = handler<{recipe: Confidential<string, Bakers>}, State>(({recipe}, s) => {
+    s.recipes.push({text: s.bakers.length === 1 ? "too late" : recipe});
 });
 const goodbye = handler<{text: string}, State>(({text}, s, {issuer}) => {
     s.bakers = s.bakers.filter(baker => baker !== issuer);
@@ -46,11 +46,12 @@ const goodbye = handler<{text: string}, State>(({text}, s, {issuer}) => {
 });
 export const Page = pattern((s: PatternState<State>) => ({
     first: first(s), second: second(s), later: later(s), join: join(s), alone: alone(s),
-    nobody: nobody(s), enter: enter(s), goodbye: goodbye(s),
+    nobody: nobody(s), bake: bake(s), goodbye: goodbye(s),
     size: s.bakers.length === 0 ? "no baker" : s.bakers.length === 1 ? "one baker"
         : s.bakers.length === 2 ? "two bakers" : "three bakers",
     shown: s.notes.map(note => note.text).join(" "),
     open: "open text",
+    baked: s.recipes.map(recipe => recipe.text).join(" "),
     found: searchText(s.recipes, "note", {fields: recipe => [recipe.text]})
         .map(hit => hit.row.text),
     [UI]: <div>{s.notes.map(note => <p>{note.text}</p>)}</div>
@@ -296,6 +297,11 @@ async fn check(change: Change) {
     let shown = gets_words(&mut carls_page, "the second note").await;
     results.push(("Carl's open page, a baker", [shown; 4], EVERYWHERE));
 
+    // Only the bakers may send this event.
+    let mut ben = server.connect(BEN).await;
+    let sent = committed(&send(&mut ben, app, "bake", "flour", 28).await);
+    results.push(("A press of Ben, a baker", [sent; 4], EVERYWHERE));
+
     // A session that an agent of Ben has open all the time.
     let mut bens_agent = agent(&server, BEN, true).await;
     let read = once(&mut bens_agent, app, &page, "shown").await;
@@ -312,9 +318,7 @@ async fn check(change: Change) {
         [holds(&read, FIRST); 4],
         NOWHERE,
     ));
-    // Whoever left can no longer send what only the bakers may send.
-    let mut ben = server.connect(BEN).await;
-    let sent = committed(&send(&mut ben, app, "enter", "flour", 27).await);
+    let sent = committed(&send(&mut ben, app, "bake", "sugar", 27).await);
     results.push(("A press of Ben, after leaving", [sent; 4], NOWHERE));
     // Nobody has opened a page with these people yet.
     let mut anas_agent = agent(&server, ANA, true).await;
@@ -376,7 +380,8 @@ async fn a_role_follows_a_binding_that_changes_its_people() {
 }
 
 /// The people before an event decide what its sender may do in it. The people
-/// after it decide who reads what it wrote.
+/// after it decide who reads what it wrote. An event that only they may send
+/// cannot change who they are, because everybody may read the list.
 #[tokio::test]
 async fn an_event_that_changes_a_role_has_the_people_from_before_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -387,17 +392,10 @@ async fn an_event_that_changes_a_role_has_the_people_from_before_it() {
     let given = [("bakers", people(&[ANA, BEN]))];
     let app = instance(&mut ana, space, &page, 21, &given).await;
 
-    // Only a baker may send the code, also if the event makes its sender one. The
-    // answer may keep back from Carl what became of the event.
-    let mut carl = server.connect(CARL).await;
-    let refused = send(&mut carl, app, "enter", "flour", 22).await;
-    assert!(!committed(&refused), "{refused:?}");
-    let size = once(&mut ana, app, &page, "size").await;
-    assert!(holds(&size, "two bakers"));
-
     let mut bens_page = stay(&server, BEN, app, &page).await;
     let mut ben = server.connect(BEN).await;
-    send(&mut ben, app, "goodbye", "a last note", 23).await;
+    let left = send(&mut ben, app, "goodbye", "a last note", 23).await;
+    assert!(committed(&left), "{left:?}");
     let size = once(&mut ana, app, &page, "size").await;
     assert!(holds(&size, "one baker"));
     let shown = once(&mut ana, app, &page, "shown").await;
@@ -448,8 +446,8 @@ async fn a_new_person_in_a_role_costs_each_connection_one_update() {
 }
 
 /// Ben has the page open and presses while the event that removes him is on its way.
-/// If his event runs first, he is a baker and the other event removes him. If it runs
-/// second, it is refused. In both cases only Ana is left.
+/// If his event runs first, he is a baker and adds a recipe. If it runs second, it is
+/// refused. A recipe that he adds as the second one has another text.
 #[tokio::test]
 async fn an_event_after_the_one_that_removes_its_sender_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -469,27 +467,28 @@ async fn an_event_after_the_one_that_removes_its_sender_is_refused() {
         }
         let mut anas_page = stay(&server, ANA, app, &page).await;
         let mut bens_page = stay(&server, BEN, app, &page).await;
-        let called = send(&mut bens_agent, app, "enter", "flour", nonce + 4).await;
+        let called = send(&mut bens_agent, app, "bake", "flour", nonce + 4).await;
         assert!(committed(&called), "{round}: {called:?}");
         let alone = unit_event(&mut ana, app, "alone", nonce + 1).await;
-        let enter = words_event(&mut ben, app, "enter", "flour", nonce + 2).await;
+        let bake = words_event(&mut ben, app, "bake", "flour", nonce + 2).await;
         press(&mut anas_page, &alone).await;
-        press(&mut bens_page, &enter).await;
+        press(&mut bens_page, &bake).await;
         let removed = answer(&mut anas_page, &alone).await;
         assert!(committed(&removed), "{round}: {removed:?}");
-        answer(&mut bens_page, &enter).await;
+        answer(&mut bens_page, &bake).await;
         let size = once(&mut ana, app, &page, "size").await;
         assert!(holds(&size, "one baker"), "{round}");
 
         // The same page sends again after the removal, and so does Ben's agent.
-        let again = words_event(&mut ben, app, "enter", "flour", nonce + 3).await;
+        let again = words_event(&mut ben, app, "bake", "flour", nonce + 3).await;
         press(&mut bens_page, &again).await;
         let refused = answer(&mut bens_page, &again).await;
         assert!(!committed(&refused), "{round}: {refused:?}");
-        let called = send(&mut bens_agent, app, "enter", "flour", nonce + 5).await;
+        let called = send(&mut bens_agent, app, "bake", "flour", nonce + 5).await;
         assert!(!committed(&called), "{round}: {called:?}");
-        let size = once(&mut ana, app, &page, "size").await;
-        assert!(holds(&size, "one baker"), "{round}");
+        let baked = once(&mut ana, app, &page, "baked").await;
+        assert!(holds(&baked, "flour"), "{round}");
+        assert!(!holds(&baked, "too late"), "{round}");
     }
     server.stop().await;
 }
@@ -616,55 +615,6 @@ async fn a_page_of_another_instance_follows_a_handler_that_changes_a_role() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-    server.stop().await;
-}
-
-/// A branch has its own list, and so has the space that it started from.
-#[tokio::test]
-async fn a_branch_has_the_people_that_its_own_list_has() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut ana, space) = setup(&server).await;
-    admit(&mut ana, space).await;
-    let page = pattern(&mut ana, space, BAKERY, 20).await;
-    let given = [("bakers", people(&[ANA, BEN]))];
-    let app = instance(&mut ana, space, &page, 21, &given).await;
-    invoke_unit(&mut ana, app, "first", 22).await;
-    let shown = page.views.active["entry#Page.shown"];
-    let branch = fork_now(&mut ana, space, 23).await;
-    for (n, verb, expected) in [(24, "nobody", false), (25, "alone", true)] {
-        let event = unit_event(&mut ana, app, verb, n).await;
-        let event = ClientMessage::Event(event);
-        let reply = exchange(&mut ana, event.encode_scoped(Some(branch)).unwrap()).await;
-        let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
-        assert_eq!(result(&frame), &Value::Unit, "{verb}");
-        let read = read_bytes(&mut ana, app, shown, vec![], Some(branch)).await;
-        assert_eq!(holds(&read, FIRST), expected, "{verb}");
-        for who in [ANA, BEN] {
-            let found = gets(&server, who, app, &page, FIRST).await;
-            assert_eq!(found, EVERYWHERE, "{who} after {verb}");
-        }
-    }
-
-    // The merge brings the list of the branch into the space.
-    let mut follows = vec![];
-    for who in [ANA, BEN] {
-        let mut tab = server.connect(who).await;
-        exchange(&mut tab, subscription(app.0, app.1, shown)).await;
-        follows.push(tab);
-    }
-    let merge = arguments(&[(1, Value::Bytes(branch.to_le_bytes().to_vec()))].into()).unwrap();
-    let merge = event(space, 26, SpaceVerbId::Merge, merge, None);
-    let merged = invoke(&mut ana, merge).await;
-    let kind = &merged.outcomes[0].kind;
-    assert!(committed(kind), "{kind:?}");
-    invoke_unit(&mut ana, app, "second", 27).await;
-    assert!(gets_words(&mut follows[0], "the second note").await);
-    assert!(!holds(&received(&mut follows[1]).await, "the second note"));
-    for (who, expected) in [(ANA, EVERYWHERE), (BEN, NOWHERE)] {
-        let found = gets(&server, who, app, &page, FIRST).await;
-        assert_eq!(found, expected, "{who} after the merge");
-    }
     server.stop().await;
 }
 

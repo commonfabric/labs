@@ -2184,8 +2184,13 @@ async fn t_client_24_a_press_is_refused_after_a_handler_took_the_role_away() {
         };
         let baker = after(&[]).await;
         assert_committed(&baker.unwrap());
-        let removed = after(&[Meanwhile::Alone]).await;
-        assert_refused(&removed.unwrap(), ReasonClass::Policy);
+        // The answer does not tell a person who may not read the value why.
+        let removed = after(&[Meanwhile::Alone]).await.unwrap();
+        let Outcome::Receipt(receipt) = &removed.replies[0].kind else {
+            panic!("{removed:?}")
+        };
+        let undisclosed = matches!(receipt.disposition, Disposition::Undisclosed);
+        assert!(undisclosed, "{validity_ms}: {removed:?}");
     }
 }
 
@@ -2266,18 +2271,18 @@ export default pattern((s: PatternState<State>) => ({
 }));
 "#;
 
-/// The same page, but only the bakers may send its event. A handler can change
-/// who they are, and the page does not show it.
+/// The same page, but only the bakers may send its event and read what it saves.
+/// A handler can change who they are, and the page shows neither.
 const FOR_A_ROLE: &str = r#"
 import { pattern, handler, UI, type Confidential, type PatternState, type Default, type Principal, type TrustedActionWrite, type UserRole } from "@commonfabric/pattern-language";
+type Bakers = readonly [UserRole<"bakers">];
 type State = {
   bakers: Principal[];
   title: Default<string, "Room">;
-  saved: TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">;
+  saved: Confidential<TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">, Bakers>;
 };
-type Entered = Confidential<{ value: string }, readonly [UserRole<"bakers">]>;
-const save = handler<{ detail: Entered }, State>((_, s) => {
-  s.saved = "committed";
+const save = handler<{ detail: Confidential<{ value: string }, Bakers> }, State>(({ detail }, s) => {
+  s.saved = detail.value;
 });
 const rename = handler<{ title: string }, State>(({ title }, s) => {
   s.title = title;
@@ -2287,7 +2292,7 @@ const alone = handler<void, State>((_, s, { issuer }) => {
 });
 export default pattern((s: PatternState<State>) => ({
   save: save(s), rename: rename(s), alone: alone(s), saved: s.saved,
-  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
+  [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} /></div>
 }));
 "#;
 
@@ -2584,8 +2589,8 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
             _ => reply = receive(&mut browser).await,
         }
     };
-    // Whatever the answer says, the page of the owner shows what was written.
-    let view = template.view.0;
+    // Whatever the answer says, the owner reads what was written.
+    let view = compiled.updated_lock.views.active[&format!("{}.saved", compiled.root)];
     let (_, shown) =
         socket::subscription(owner, target.0.to_vec(), instance.to_vec(), false, view).await;
     let written: Vec<u8> = "committed"
