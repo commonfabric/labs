@@ -447,19 +447,27 @@ Test patterns: [`cases/7-position`](cases/7-position).
 ```
 
 - `onClick`, `onPointerDown`, `onPointerUp` and `onPointerMove` on native elements send `fractionX` and `fractionY`: the place
-  inside the element *that has the handler*, from 0 to 1, limited to that range; and `width` and `height` of that element in
-  CSS pixels. `onPointerMove` keeps its `x` and `y`.
-- All four are optional. A press with the keyboard or by a screen reader has no place, and then they are absent. They are
+  inside the element *that has the handler*, from 0 to 1, limited to that range.
+- They do not send the size of the element, because the size follows from the text that the element shows, and that can be
+  private. For the same reason `onPointerMove` no longer sends `x` and `y`: with the fractions, two of them give the size. No
+  showcase and no pattern in the repository uses them.
+- Both are optional. A press with the keyboard or by a screen reader has no place, and then they are absent. They are
   never invented. The handler takes `x?: number` and handles a press without a place, for example with `e.x ?? 0.5`. The
   arrow computes nothing (item 6). If the handler's field is not optional, the compiler refuses the arrow and says to write
   `x?: number`.
 - They are right when the person pressed a child of the element, when the page is scrolled or zoomed, and when the element is
   turned or scaled (item 5).
-- `cf-drop-zone`'s `oncf-drop` sends the same four values and the row that was dropped, as `compiled.md` already describes
+- `cf-drop-zone`'s `oncf-drop` sends the same two values and the row that was dropped, as `compiled.md` already describes
   under "Move a row by dragging it".
 - New names, because `offsetX` in the DOM is measured from the element that was hit, and `x` is already the window's.
 - `cf test` can press at a place: `presses(button("The bakery"), { at: [0.25, 0.8] })`, and without one the values are absent.
 - The guide says that a place needs a second way for people who do not use a pointer.
+
+**Open problem.** The fractions alone still say something about the layout, and they carry no label. If a press on a button
+also reaches a handler of the element around it, two presses give the width of the button relative to that element, and so
+roughly the length of a private name on it. The person who presses may read the name, but does not see that its length is
+stored. This follows from the calculation; nobody has tried it. A full repair gives a place the label of everything that the
+element shows. It does not hold up this item. The pull request names it.
 
 **Not in this item.** Holding a pointer that leaves the element, two fingers, the wheel, and strokes (item 11).
 
