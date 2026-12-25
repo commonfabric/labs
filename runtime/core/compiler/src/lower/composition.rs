@@ -689,7 +689,7 @@ pub(super) fn declarations<'a>(
                 _ => continue,
             };
             let (prefix, number) = match name.as_str() {
-                "requireIntegrity" => (sites::INTEGRITY, counted.len()),
+                "requireIntegrity" | "hasIntegrity" => (sites::INTEGRITY, counted.len()),
                 "searchText" => (sites::SEARCH, counted.len()),
                 "nearest" => (sites::NEAREST, counted.len()),
                 request if REQUESTS.contains(&request) => {
@@ -815,6 +815,7 @@ pub(super) fn declarations<'a>(
             };
             let mut instances = Vec::new();
             let mut fetches = Vec::new();
+            let mut tests = Vec::new();
             for (key, (site, ty, _)) in graph.facts.calls.range(
                 (module.clone(), callback.body.span.start, 0)
                     ..(module.clone(), callback.body.span.end, 0),
@@ -917,6 +918,17 @@ pub(super) fn declarations<'a>(
                         },
                     );
                 }
+                if let Ty::Author(n) = ty
+                    && n == "hasIntegrity"
+                {
+                    tests.push(Site {
+                        start: key.1,
+                        prefix: sites::INTEGRITY,
+                        number: counted.len(),
+                        target: sites::call_target(graph, &owner, site, n),
+                    });
+                    counted.insert((module.clone(), key.1));
+                }
                 if matches!(ty, Ty::Author(n) if n == "fetch") {
                     fetches.push((key.1, *site));
                     counted.insert((module.clone(), key.1));
@@ -957,6 +969,14 @@ pub(super) fn declarations<'a>(
                 // Another pattern can run the same handler.
                 if !decl.derived_sites.contains(&path) {
                     decl.derived_sites.push(path.clone());
+                }
+                sites.insert((module.clone(), site.start), path);
+            }
+            let paths = sites::paths(graph, &owner, &tests, decl)?;
+            for (site, path) in tests.into_iter().zip(paths) {
+                let policy = format!("{path}:requirement");
+                if !decl.policies.contains(&policy) {
+                    decl.policies.push(policy);
                 }
                 sites.insert((module.clone(), site.start), path);
             }

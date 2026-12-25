@@ -344,7 +344,12 @@ type IntegrityEvidence<Requirement extends readonly unknown[]> = {
 };
 
 // Ruling needed (LABEL-92): An integrity a reader requires.
-/** Tests whether the read value carries the requested integrity. */
+/**
+ * Tests whether the read value carries the requested integrity. A row or a
+ * record carries it if each of its fields does. An optional field without a
+ * value does not count, but a row in which every field is empty does not carry
+ * it, and neither does an empty value that is tested itself.
+ */
 export declare function hasIntegrity<
   Requirement extends readonly unknown[],
 >(value: unknown): value is IntegrityEvidence<Requirement>;

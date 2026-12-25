@@ -1,6 +1,6 @@
-//! Checks that a request, a search, required integrity, a `fetch` and a `push`
-//! in a handler, and a child or an instance made through a reference keep their
-//! identifiers when other sites are added, removed or moved (PLAN-12).
+//! Checks that a request, a search, required or tested integrity, a `fetch` and
+//! a `push` in a handler, and a child or an instance made through a reference
+//! keep their identifiers when other sites are added, removed or moved (PLAN-12).
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_compiler::*;
@@ -586,7 +586,7 @@ export default pattern((s: PatternState<{left: Editor; right: Editor; log: strin
     assert_eq!(old, named);
 }
 
-const CALLS: &str = r#"import {handler, nearest, once, pattern, requireIntegrity, searchText, UI, type CurrentPrincipal, type Default, type InstanceRef, type PatternRef, type PatternState, type Vector} from "@commonfabric/pattern-language";
+const CALLS: &str = r#"import {handler, hasIntegrity, nearest, once, pattern, requireIntegrity, searchText, UI, type CurrentPrincipal, type Default, type InstanceRef, type PatternRef, type PatternState, type Vector} from "@commonfabric/pattern-language";
 interface Card {title: string}
 interface Made {card: InstanceRef<Card>}
 interface Copied {card: InstanceRef<Card>}
@@ -632,6 +632,8 @@ const NEAREST: &str = "const closest = nearest(s.items, (row) => row.x, s.target
 const SIGNED: &str = "const signed = s.items.map((row) => requireIntegrity<Evidence>(row.title));";
 const SIGNED_NOTES: &str =
     "const signedNotes = s.items.map((row) => requireIntegrity<Evidence>(row.note));";
+const TESTED: &str = "const tested = s.items.map((row) => hasIntegrity<Evidence>(row.title) ? row.title : row.note);";
+const TESTED_NOTES: &str = "const testedNotes = s.items.map((row) => hasIntegrity<Evidence>(row.note) ? row.note : row.title);";
 const LATEST: &str = "const latest = s.items.slice(-3).map((row) => row.title);";
 const MAKE: &str = "s.cards.push({card: s.make({title})});";
 const MAKE_MORE: &str = "s.more.push({card: s.make({title})});";
@@ -639,6 +641,7 @@ const MAKE_MORE: &str = "s.more.push({card: s.make({title})});";
 const TITLES_SITE: &str = "entry#default/const:titles/searchText:items";
 const NEAR_SITE: &str = "entry#default/const:near/nearest:items";
 const SIGNED_SITE: &str = "entry#default/const:signed/map:items/requireIntegrity:row.title";
+const TESTED_SITE: &str = "entry#default/const:tested/map:items/hasIntegrity:row.title";
 const MAKE_SITE: &str = "entry#add/push:cards/key:card/call:make";
 
 #[test]
@@ -647,6 +650,7 @@ fn a_call_keeps_its_number_when_a_request_or_a_child_is_added() {
         (TITLES, TITLES_SITE),
         (NEAR, NEAR_SITE),
         (SIGNED, SIGNED_SITE),
+        (TESTED, TESTED_SITE),
         (LATEST, MAKE_SITE),
     ] {
         let base = first(&calls(MAKE, &[statement])).updated_lock;
@@ -675,6 +679,7 @@ fn calls_that_change_places_keep_their_numbers() {
         (TITLES, NOTES_FOUND),
         (NEAR, NEAREST),
         (SIGNED, SIGNED_NOTES),
+        (TESTED, TESTED_NOTES),
     ] {
         let source = calls(&made, &[one, two]);
         let base = first(&source).updated_lock;

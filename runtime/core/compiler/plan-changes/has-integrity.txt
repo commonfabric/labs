@@ -1,0 +1,1 @@
+`hasIntegrity` tests what the label of a value carries.

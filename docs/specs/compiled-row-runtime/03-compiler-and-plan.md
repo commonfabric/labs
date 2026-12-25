@@ -179,11 +179,12 @@ with it.
   moving another site in the same declaration changes no site's identifier
   (DATA-64). Where two sites of one declaration cannot be told apart, the
   compiler reports them, and the author says which entry each continues.
-  A request, a search, a call of `requireIntegrity`, and a child or an instance
-  that is made through a reference are named by the pattern or the handler, by
-  every constant, property and attribute whose value contains them, by the lists
-  whose `map` contains them, and by what they call. In a handler, the name also
-  has the field that is set to the value and the list whose `push` takes it.
+  A request, a search, a call of `requireIntegrity` or `hasIntegrity`, and a
+  child or an instance that is made through a reference are named by the pattern
+  or the handler, by every constant, property and attribute whose value contains
+  them, by the lists whose `map` contains them, and by what they call. In a
+  handler, the name also has the field that is set to the value and the list
+  whose `push` takes it.
   These are the names that the source uses, such as `room.editor`, without the
   parameter that holds the state. A constant that binds a handler, as in
   `const speak = say(s)`, is named by the handler. Any other constant is named
@@ -477,7 +478,8 @@ an `Apply`.
 | `rows.map((row) => <row.kind ... />)`, where `row.kind` is a pattern reference | `PerRowRef`, with the site's interface (LANG-89) |
 | `<state.editor ... />` outside a `map`, and a call of a pattern reference in a pattern function | `ApplyRef`, with the site's interface (LANG-89) |
 | A read of rows typed `RequiresIntegrity<T, R>` | The read's row mode, with `label.meets` deciding which rows are withheld (LANG-91, LABEL-92) |
-| A guard such as `isPending(x)` or `hasIntegrity<R>(x)` | A guarded input of the computation (VIEW-81) |
+| A guard such as `isPending(x)` | A guarded input of the computation (VIEW-81) |
+| `hasIntegrity<R>(x)` | `label.meets` on `x`, or on each field of a row or a record until one does not meet `R` (LANG-91) |
 | `rows.flatMap(f)`, where `f` reads only its row | `Map` that gives one row per element of `f`'s result, each with a sub-key (DATA-41) |
 | `const name: Kept<T> = expression` | The expression's query, with a kept derived relation that holds its result (VIEW-19, LANG-83) |
 | `searchText(rows, query, options)`, and a `slice` of it | `TextSearch` over the call site's text index, then a `Window`. Over a map or a filter of a collection, the index is the collection's, with the map composed into the fields and the filter's comparisons as parts ([Search](15-search.md#computed-collections)) |

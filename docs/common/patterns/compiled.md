@@ -2047,12 +2047,12 @@ A pattern can have several requests, such as `once`, `agent` or `fetchJson`. An
 update recognizes each one by the constants, properties, attributes and mapped
 lists around it, and by the operation and the handler that it calls. It
 recognizes a pattern reference in the same way, by the name that you apply, such
-as `room.editor`. The same holds for a call of `searchText`, `nearest` or
-`requireIntegrity`, and for an instance that a handler makes through a
-reference. The name of such an instance also has the field that the handler sets
-or the list that it adds to. Adding, removing or moving one of these leaves the
-others with their stored state. After a new name for one, the save asks whether
-it is still the same one.
+as `room.editor`. The same holds for a call of `searchText`, `nearest`,
+`requireIntegrity` or `hasIntegrity`, and for an instance that a handler makes
+through a reference. The name of such an instance also has the field that the
+handler sets or the list that it adds to. Adding, removing or moving one of
+these leaves the others with their stored state. After a new name for one, the
+save asks whether it is still the same one.
 
 An update recognizes a `fetch` in a handler by its method, the function that it
 is in, and its address as you wrote it. After you change one of them, the save
@@ -2124,6 +2124,24 @@ the compiled language has no rule that releases the copy to everyone on
 a signed click. A [module policy](../../../runtime/core/compiler/README.md#module-exchange-declarations)
 can satisfy its own clause. It cannot remove the bakers' clause.
 Making the draft public and hiding it in the view leaves it unprotected.
+
+`hasIntegrity<Author>(value)` tells whether a value has a claim, so that a
+pattern can treat other values differently instead of losing them. With
+`type Author = readonly [{ kind: "authored-by"; subject: CurrentPrincipal }]`, a
+page shows who wrote a text:
+`{hasIntegrity<Author>(note.text) ? "You wrote this" : "From somebody else"}`.
+Call it in the body of a pattern or a handler. A row or a record has the claim
+if each of its fields does. An optional field without a value does not count, so
+`s.notes.filter((note) => hasIntegrity<Author>(note))` finds a note with an empty
+field too. If somebody else may edit a note and empties such a field, the note
+still counts as yours. A row in which every field is empty has no claim, because
+nobody wrote anything in it. An empty field that you test itself, as in
+`hasIntegrity<Author>(note.tag)`, has none either.
+
+`hasIntegrity` does not support a list of rows or a record with a row in a field
+yet. Their references tell who chose the row and not who wrote it. Test the row
+itself. The answer is as private as the value, so a handler cannot store the
+answer about a private text in a public field.
 
 The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path
