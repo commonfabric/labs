@@ -589,13 +589,14 @@ impl<'p> Machine<'p, '_, '_> {
         target: &mut Option<TimedLabel>,
         label: &TimedLabel,
     ) -> Step<()> {
-        *target = Some(match target {
-            Some(left) => Self::join(labels, left, label)?,
+        match target {
+            Some(left) if labels.absorbs(left, label) => {}
+            Some(left) => *left = Self::join(labels, left, label)?,
             None => {
                 labels.resolve(label)?;
-                label.clone()
+                *target = Some(label.clone());
             }
-        });
+        }
         Ok(())
     }
 
@@ -654,7 +655,12 @@ impl<'p> Machine<'p, '_, '_> {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn branch_on(&mut self) -> Step<()> {
-        if self.operands.is_some() {
+        let settled = match (&self.branch, &self.operands) {
+            (_, None) => true,
+            (Some(branch), Some(operands)) => self.labels.absorbs(branch, operands),
+            (None, Some(_)) => false,
+        };
+        if !settled {
             self.branch = Some(self.operation_label()?);
         }
         Ok(())
