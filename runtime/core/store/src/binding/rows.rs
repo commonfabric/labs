@@ -180,6 +180,16 @@ impl super::Reader {
     }
 }
 
+/// The entry numbers (SEARCH-46) of a relation's rows that a build has yet to
+/// read: those after `after`, up to `last`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextNumbers {
+    pub after: i64,
+    pub last: i64,
+    /// Whether one batch can hold all numbers of the relation.
+    pub few: bool,
+}
+
 impl Snapshot<'_> {
     /// The generation and the number of the last batch in the log.
     pub fn log_head(&self) -> Result<(u64, u64)> {
@@ -238,33 +248,56 @@ impl Snapshot<'_> {
             .is_empty())
     }
 
-    /// The first and the last entry number (SEARCH-46) of a relation's rows.
-    pub fn text_number_range(&self, relation: RelationKey) -> Result<Option<(i64, i64)>> {
+    /// The entry numbers (SEARCH-46) of a relation's rows.
+    pub fn text_numbers(&self, relation: RelationKey) -> Result<Option<TextNumbers>> {
         let range = self.db.query(
-            "SELECT min(n), max(n) FROM search_rows WHERE relation = ?",
+            "SELECT min(n), max(n), count(*) FROM search_rows WHERE relation = ?",
             [relation.relation.0],
-            |raw| Ok(raw.get::<_, Option<i64>>(0)?.zip(raw.get(1)?)),
+            |raw| {
+                let range = raw.get::<_, Option<i64>>(0)?.zip(raw.get(1)?);
+                Ok((range, raw.get::<_, i64>(2)?))
+            },
         )?;
-        Ok(range.into_iter().flatten().next())
+        let (range, count) = range.into_iter().next().unwrap_or_default();
+        Ok(range.map(|(first, last)| TextNumbers {
+            after: first - 1,
+            last,
+            few: count <= Self::NUMBERS,
+        }))
     }
 
-    /// Reads a bounded batch of the rows whose entry numbers (SEARCH-46) follow
-    /// `after` and do not exceed `end`, in the order of the numbers, with the
-    /// last number that it looked at. Returns `None` if no number is left. An
-    /// index appends entries in this order, while the identifiers of its rows
-    /// are in no order of their own.
+    /// How many entry numbers a batch reads.
+    const NUMBERS: i64 = 1024;
+
+    /// Reads a bounded batch of the rows with these entry numbers, in the order of
+    /// the numbers, with the last number that it looked at. Returns `None` if no
+    /// number is left. An index appends entries in this order, while the
+    /// identifiers of its rows are in no order of their own.
     pub fn text_backfill(
         &self,
         relation: RelationKey,
-        after: i64,
-        end: i64,
+        numbers: TextNumbers,
     ) -> Result<Option<(i64, Vec<Row>)>> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
-        let numbers = self.db.query(
+        // The numbers of all relations are one sequence. A long list reads those
+        // between its first and its last one and passes over the others. The few
+        // numbers of a short list can lie far apart, so it looks up its own.
+        let sql = if numbers.few {
             "SELECT n, relation, id FROM search_rows
-             WHERE n > ? AND n <= ? ORDER BY n LIMIT 1024",
-            [after, end],
+             WHERE relation = ?1 AND +n > ?2 AND +n <= ?3 ORDER BY +n LIMIT ?4"
+        } else {
+            "SELECT n, relation, id FROM search_rows
+             WHERE n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
+        };
+        let numbers = self.db.query(
+            sql,
+            params![
+                relation.relation.0,
+                numbers.after,
+                numbers.last,
+                Self::NUMBERS
+            ],
             |raw| {
                 Ok((
                     raw.get::<_, i64>(0)?,
@@ -283,7 +316,6 @@ impl Snapshot<'_> {
         let mut rows = Vec::new();
         let mut bytes = 0;
         for (number, numbered, id) in numbers {
-            // The numbers of all relations are one sequence.
             if numbered != relation.relation.0 {
                 continue;
             }
@@ -2192,19 +2224,29 @@ mod tests {
             combined: None,
         };
         db.take_work();
-        let (first, end) = snapshot.text_number_range(relation)?.expect("numbers");
-        assert_eq!((first, end), (76, 98));
-        db.take_work();
-        let batch = |after| snapshot.text_backfill(relation, after, end);
-        let (through, page) = batch(first - 1)?.expect("a batch");
-        assert_eq!((through, page.len()), (90, 8));
-        assert_eq!(page[0].id, [12; 32]);
-        // The numbers from 76 to 98, and no row that follows the bound.
-        assert_eq!(db.take_work().rows_read, 23 + 8);
-        let (through, rest) = batch(through)?.expect("a batch");
-        assert_eq!((through, rest.len()), (98, 4));
-        assert_eq!(rest[0].id, [4; 32]);
-        assert!(batch(through)?.is_none());
+        let range = snapshot.text_numbers(relation)?.expect("numbers");
+        assert_eq!((range.after, range.last, range.few), (75, 98, true));
+        // A long list looks at the numbers from 76 to 98, a short one at its own.
+        // Neither reads a row that follows the bound.
+        for (few, looked) in [(false, 23), (true, 12)] {
+            let batch = |after| {
+                let numbers = TextNumbers {
+                    after,
+                    few,
+                    ..range
+                };
+                snapshot.text_backfill(relation, numbers)
+            };
+            db.take_work();
+            let (through, page) = batch(range.after)?.expect("a batch");
+            assert_eq!((through, page.len()), (90, 8));
+            assert_eq!(page[0].id, [12; 32]);
+            assert_eq!(db.take_work().rows_read, looked + 8);
+            let (through, rest) = batch(through)?.expect("a batch");
+            assert_eq!((through, rest.len()), (98, 4));
+            assert_eq!(rest[0].id, [4; 32]);
+            assert!(batch(through)?.is_none());
+        }
         Ok(())
     }
 

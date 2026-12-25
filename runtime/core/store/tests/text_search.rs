@@ -13,7 +13,7 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_kernel::{Atom, FactoredLabel, Label, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{Fuel, search as reference, text::Text};
 use commonfabric_core_store::{
-    binding::{self, Reader, Row, RowLabels, Snapshot, Store, Writer},
+    binding::{self, Reader, Row, RowLabels, Snapshot, Store, TextNumbers, Writer},
     log::EventOutcome,
     schema::{RelationKey, Value},
     search::{
@@ -862,12 +862,22 @@ fn file_backed_backfill_stays_within_the_wal_budget() {
 fn a_store_without_search_tables_does_not_answer_that_no_row_has_a_number() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = store(&dir.path().join("space"));
-    assert!(store.read(|s| s.text_number_range(NOTES)).is_err());
-    assert!(store.read(|s| s.text_backfill(NOTES, 0, 10)).is_err());
+    let numbers = |few| TextNumbers {
+        after: 0,
+        last: 10,
+        few,
+    };
+    assert!(store.read(|s| s.text_numbers(NOTES)).is_err());
+    for few in [false, true] {
+        let rows = store.read(|s| s.text_backfill(NOTES, numbers(few)));
+        assert!(rows.is_err());
+    }
     create(&mut store, FIRST);
-    assert_eq!(store.read(|s| s.text_number_range(NOTES)).unwrap(), None);
-    let none = store.read(|s| s.text_backfill(NOTES, 0, 10)).unwrap();
-    assert!(none.is_none());
+    assert_eq!(store.read(|s| s.text_numbers(NOTES)).unwrap(), None);
+    for few in [false, true] {
+        let rows = store.read(|s| s.text_backfill(NOTES, numbers(few)));
+        assert!(rows.unwrap().is_none());
+    }
 }
 
 #[test]

@@ -84,7 +84,7 @@ pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
     release_blob, retain_blob,
 };
-pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, Window};
+pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, TextNumbers, Window};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 pub use source_event::SourceInstall;
 

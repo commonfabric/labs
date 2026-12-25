@@ -253,11 +253,11 @@ fn fill(
     }
     let mut reader = store.reader()?;
     let mut batches = Batches::default();
-    let range = reader.read(|s| s.text_number_range(relation))?;
-    let (mut through, end) = range.map_or((0, 0), |(first, end)| (first - 1, end));
-    while let Some((last, rows)) = reader.read(|s| s.text_backfill(relation, through, end))? {
-        through = last;
-        batches.write(store, &rows, |w, row| change(w, site, None, Some(row)))?;
+    if let Some(mut numbers) = reader.read(|s| s.text_numbers(relation))? {
+        while let Some((last, rows)) = reader.read(|s| s.text_backfill(relation, numbers))? {
+            numbers.after = last;
+            batches.write(store, &rows, |w, row| change(w, site, None, Some(row)))?;
+        }
     }
     store.write(|w| w.publish_text_site(site.index, definition))
 }
