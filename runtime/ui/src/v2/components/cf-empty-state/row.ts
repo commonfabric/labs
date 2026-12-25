@@ -14,6 +14,7 @@ export class RowCFEmptyState extends BaseElement {
     css`
       :host {
         display: flex;
+        box-sizing: border-box;
         flex-direction: column;
         align-items: center;
         gap: var(--cf-spacing-3, 0.75rem);

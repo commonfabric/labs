@@ -554,7 +554,7 @@ describe("component names", () => {
       const namesIn = (file: string, part: RegExp) => {
         const [text] = part.exec(Deno.readTextFileSync(path(file))) ?? [];
         if (!text) throw new Error("Missing component names in " + file);
-        return text.match(/cf-[a-z-]+/g)!;
+        return text.replace(/^\s*\/\/.*/gm, "").match(/cf-[a-z0-9-]+/g)!;
       };
       const admitted = namesIn(
         "runtime/core/verify/src/plan/sections.rs",
