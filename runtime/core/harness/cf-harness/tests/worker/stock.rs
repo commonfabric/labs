@@ -1709,7 +1709,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let pressed = call(&mut tab, set, json!({"text":"0"}), 20).await;
     assert_eq!(pressed["status"], "committed", "{pressed}");
 
-    let worker = connect(dir, addr, 2, 1, &[1]).await;
+    let mut worker = connect(dir, addr, 2, 1, &[1]).await;
     let queue = worker.read(&requests, Read::default()).await.unwrap();
     let inputs: Json = serde_json::from_str(fields(&queue)["3"].as_str().unwrap()).unwrap();
     let app = commonfabric_core_client::fixed(inputs["list"]["instance"].as_str().unwrap());
