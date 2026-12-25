@@ -145,6 +145,8 @@ pub(super) struct Worker {
     /// The edges the current read did not complete, because of `held` or
     /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// How often `project_with()` ran since the work log last took the number.
+    pub projections: std::cell::Cell<u64>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -433,6 +435,7 @@ impl Worker {
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),
+            projections: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,
@@ -873,6 +876,8 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
+        let count = &self.application.projections;
+        count.set(count.get() + 1);
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
