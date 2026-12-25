@@ -1211,7 +1211,7 @@ export default pattern((s: PatternState<State>) => ({
     take: take(s), [UI]: <p>{s.card.bakers.length}</p>
 }));
 "#;
-    refused_with(&request(other), "field is not writable", "another instance");
+    refused_with(&request(other), "expected a stored row", "another instance");
 }
 
 #[test]

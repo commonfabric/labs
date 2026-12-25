@@ -2370,7 +2370,9 @@ impl BrowserBindings {
                 }
                 let policy_changed = role_changed
                     || peer.recipient.policy(sub).is_none_or(|prior| {
-                        prior.mounts != policy.mounts || prior.undrawn != policy.undrawn
+                        prior.mounts != policy.mounts
+                            || prior.undrawn != policy.undrawn
+                            || prior.bindings != policy.bindings
                     })
                     || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;

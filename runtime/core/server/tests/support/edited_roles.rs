@@ -243,6 +243,10 @@ async fn check(change: Change) {
         [holds(&read, FIRST); 4],
         NOWHERE,
     ));
+    // Whoever left can no longer send what only the bakers may send.
+    let mut ben = server.connect(BEN).await;
+    let sent = committed(&send(&mut ben, app, "enter", "flour", 27).await);
+    results.push(("A press of Ben, after leaving", [sent; 4], NOWHERE));
     // Nobody has opened a page with these people yet.
     let mut anas_agent = agent(&server, ANA, true).await;
     let read = once(&mut anas_agent, app, &page, "shown").await;
@@ -370,7 +374,7 @@ async fn a_handler_that_empties_a_role_hides_only_what_the_role_protects() {
     server.stop().await;
 }
 
-/// A list that not everybody may read names nobody, until a handler stores one
+/// A list that not everybody may read names nobody, until the instance gets one
 /// that everybody may read.
 #[tokio::test]
 async fn a_private_list_names_nobody() {
@@ -391,7 +395,7 @@ async fn a_private_list_names_nobody() {
         let found = gets(&server, who, app, &page, FIRST).await;
         assert_eq!(found, NOWHERE, "{who}");
     }
-    invoke_unit(&mut ana, app, "alone", 24).await;
+    bind_input(&mut ana, space, app.1, bakers, 24, people(&[ANA])).await;
     for (who, expected) in [(ANA, EVERYWHERE), (BEN, NOWHERE)] {
         let found = gets(&server, who, app, &page, FIRST).await;
         assert_eq!(found, expected, "{who}");
@@ -513,7 +517,10 @@ async fn a_branch_has_the_people_that_its_own_list_has() {
 const CARDS: &str = r#"
 import {handler, pattern, UI, type Confidential, type PatternState, type Principal, type UserRole}
     from "@commonfabric/pattern-language";
-type State = {bakers: Principal[]; notes: {text: Confidential<string, readonly [UserRole<"bakers">]>}[]};
+type State = {
+    bakers: Principal[];
+    notes: Confidential<{text: string}[], readonly [UserRole<"bakers">]>;
+};
 const join = handler<void, State>((_, s, {issuer}) => { s.bakers = [...s.bakers, issuer]; });
 const alone = handler<void, State>((_, s, {issuer}) => { s.bakers = [issuer]; });
 export const Page = pattern((s: PatternState<State>) => ({
