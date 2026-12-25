@@ -276,11 +276,20 @@ the columns, as in `state.drafts.map((draft) => ({ text: draft.text }))`.
 
 To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
-rows, also the ones that you add later. Only the instance that owns the
-collection can change them. The server refuses a change from the new instance
-with `policy`. Neither pattern may give that collection a default, and both
-declare it as a list of the same `interface`. The creating pattern can have only
-one list of that `interface`.
+rows, also the ones that you add later. A handler of either instance can add,
+change and remove a row. The rows stay with the instance that owns the
+collection: its rules run for each change, and what it declares about writers
+and readers holds for both. Neither pattern may give that collection a default,
+and both declare it as a list of the same `interface`. The creating pattern can
+have only one list of that `interface`.
+
+The server refuses these changes from the new instance with `policy`:
+
+- The collection names its writers, as in
+  `WriteAuthorizedBy<Review[], typeof addReview>`. The server's log names the
+  missing writer. Give the new instance a reference to the one that owns the
+  collection, and call its verb.
+- The change comes from a `once` rule, or is made on a branch.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same

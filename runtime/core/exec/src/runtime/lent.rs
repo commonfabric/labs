@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
-use commonfabric_core_verify::plan::InstalledPlan;
+use commonfabric_core_verify::InstalledPlan;
 
 use super::World;
 use crate::{Refusal, client::BrowserPolicy};
