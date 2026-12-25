@@ -1273,12 +1273,12 @@ pub fn accepts_arguments(
     received: Arguments<'_>,
 ) -> bool {
     accepts_arguments_with(old, sent, next, received, |other, ty| {
-        accepts_field(next, other, old, ty)
+        presence_and_evidence(next, other, old, ty) && next.accepts_argument(other.ty, old, ty.ty)
     })
 }
 
-/// Matches the arguments and their presence requirements. Dispatch resolves
-/// instance and pattern types through the two installed locks.
+/// Matches the arguments and their presence requirements. `accepts` compares the
+/// type that an argument of the handler has with the one that is sent.
 pub fn accepts_arguments_with(
     old: &PlanSchema<'_>,
     sent: Arguments<'_>,
@@ -1307,6 +1307,21 @@ pub fn accepts_arguments_with(
     })
 }
 
+/// Checks that an exported verb still admits the same callers.
+pub fn same_callers(old: &PlanSchema<'_>, next: &PlanSchema<'_>, id: VerbId) -> bool {
+    let (Some(a), Some(b)) = (old.interface.verbs.get(&id), next.interface.verbs.get(&id)) else {
+        return false;
+    };
+    let limited = |plan: &PlanSchema<'_>, handler| {
+        (
+            plan.interface.owner_handlers.contains(&handler),
+            plan.interface.sender_handlers.contains(&handler),
+        )
+    };
+    limited(old, a.handler) == limited(next, b.handler)
+        && policy(old, a.caller_requirements) == policy(next, b.caller_requirements)
+}
+
 impl ConsumerContract<'_> {
     /// Checks the recorded provider-side identifiers after binding (XSPACE-37).
     pub fn accepts(&self, next: &PlanSchema<'_>) -> bool {
@@ -1326,11 +1341,7 @@ impl ConsumerContract<'_> {
                 };
                 keeps_arguments(old, sent, next, received)
                     && old.accepts_export(a.result, next, b.result)
-                    && old.interface.owner_handlers.contains(&a.handler)
-                        == next.interface.owner_handlers.contains(&b.handler)
-                    && old.interface.sender_handlers.contains(&a.handler)
-                        == next.interface.sender_handlers.contains(&b.handler)
-                    && policy(old, a.caller_requirements) == policy(next, b.caller_requirements)
+                    && same_callers(old, next, *id)
             })
             && self.views.iter().all(|(id, columns)| {
                 let (Some(a), Some(b)) = (

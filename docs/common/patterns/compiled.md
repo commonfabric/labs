@@ -427,13 +427,14 @@ exported value and none for the fields inside it, so `--rename` cannot name
 such a field. `cf check` and `cf save` refuse such an update when a reader in
 the same space was bound with `instantiate` or `cf bind`. They do not see a
 reader in another space, or one whose reference a handler stored. Once the
-field is gone, that reader gets none of the provider's fields and queries until
-the provider has the field again. What shows them stays empty, and the rest of
-the page stays. A list whose filter, order or number of rows needs one of them
-shows "This list is not available." Use `isUnavailable` to show something else
-in either place. A handler that reads one of them is refused, and the
-message names the field or query. When the reader declares the exported value as
-optional, it reads `undefined` instead.
+field is gone, it is unavailable to that reader until the provider has it
+again. What shows it stays empty, and the rest of the page stays, with the
+other fields and queries of the provider and the provider's own view. A list
+whose filter, order or number of rows needs the field shows "This list is not
+available." Use `isUnavailable` to show something else in either place. A
+handler that reads the field is refused, and the message names it. A query that
+is gone acts in the same way. If the reader declares the field as optional and
+the provider has none of that name, it reads `undefined` instead.
 Tuples and the members of a tagged union are matched whole, so adding a field
 to one member stops its readers in the same way. A wish also matches whole
 records. Keep the order and the tags of a union's members when you change it: a
@@ -2551,12 +2552,8 @@ Repeat the same flags with `cf save` after reviewing the changes. Only a
 successful save updates the lock. See [Spaces and source](../../development/cf.md#spaces-and-source)
 for revision guards and examples.
 
-An entry with `interface:` in its name is what the pattern declares of another
-one, such as the type in `InstanceRef<Board>`. The rest of the name changes with
-that type. If an update changes one such entry, it keeps its ID and there is
-nothing to confirm. If it changes several at once, confirm which new entry
-continues which earlier one with `--rename exports:OLD=NEW`. That can happen with
-one type too, because the entry of a type also changes with each such type inside
-it. The entries of the type's verbs and policies follow by their names, so a verb
-with a new name gets a new ID. An existing connection has the ID of the type, so
-after `--retire` the save is refused while an instance is connected.
+You can change what the source asks of the instances that its rows refer to, as
+the `Shown` in `InstanceRef<Shown>`. If a stored instance does not give one of
+these fields, the field is unavailable to the source, as described in
+[Read another instance's rows](#read-another-instances-rows). An instance that is
+bound to an input still has to give all fields, or the save is refused.

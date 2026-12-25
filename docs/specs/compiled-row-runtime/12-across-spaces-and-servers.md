@@ -648,16 +648,25 @@ fields may carry.
   consumer's plan expects fails the binding. If a provider passes on the
   exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
   the space, or that the check cannot follow for another reason, an upgrade
-  is checked against what the provider declares for that input. A verb whose
-  arguments fit at an upgrade by their numbers alone, and not by name
-  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of
-  that verb has the outcome `plan-changed` until one of the two plans has the
-  names of the other. A call has the same outcome wherever its verb no longer
-  takes its arguments or returns what the caller expects. A caller without the
-  role for the verb gets the same refusal as before the upgrade. The save, and
-  a check of it, have a notice for each binding of an input in the same space,
+  is checked against what the provider declares for that input. A save or a
+  release does not check a binding if either of its two instances has been
+  removed, except that an input which the plan keeps stays of its kind. A verb
+  whose arguments fit at an upgrade by their numbers alone, and not by name
+  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of that
+  verb has the outcome `plan-changed` until one of the two plans has the names
+  of the other. A call has the same outcome wherever its verb no longer takes
+  its arguments or returns what the caller expects. A caller without the role
+  for the verb gets the same refusal as before the upgrade. The save, and a
+  check of it, have a notice for each binding of an input in the same space,
   which names both patterns and the verb. There is no notice for a caller in
-  another space, for a reference in a row, or for a save on a branch.
+  another space, for a reference in a row, or for a save on a branch. A
+  reference that a row or an event holds is no binding. Neither an upgrade nor
+  the event checks its interface. A field that the plan asks for and that such
+  an instance does not give is unavailable where the plan reads it (VIEW-79),
+  also if the plan calls the field optional and the instance has it with another
+  type. The type of a field that is itself a reference to an instance includes
+  that instance's interface. The other fields of the instance and its view are
+  not affected.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never

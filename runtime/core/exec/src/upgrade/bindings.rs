@@ -18,23 +18,29 @@ pub struct UnmatchedCall {
 /// Finds the calls that end as `plan-changed` after an update that
 /// [`broken_binding`] accepts (XSPACE-37).
 pub fn unmatched_calls(
-    store: &Store,
+    space: &SpaceInstance,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<BTreeSet<UnmatchedCall>> {
     let mut calls = BTreeSet::new();
     let version = |instance: Instance| (instance.plan, None);
-    check_bindings(store, View::Home, old, new, version, &mut calls)?;
+    let removed = &|id| space.removed_instance(id);
+    let view = View::Home { removed };
+    check_bindings(space.store(), view, old, new, version, &mut calls)?;
     Ok(calls)
 }
 
+/// `removed` tells which instances an event has removed. Their records and their
+/// links stay in the store.
 pub(crate) fn broken_binding(
     store: &Store,
+    removed: &dyn Fn(Id) -> bool,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<Option<UpgradeRejection>> {
     let version = |instance: Instance| (instance.plan, None);
-    check_bindings(store, View::Home, old, new, version, &mut BTreeSet::new())
+    let view = View::Home { removed };
+    check_bindings(store, view, old, new, version, &mut BTreeSet::new())
 }
 
 pub(super) fn require_generation_bindings(
@@ -127,7 +133,9 @@ pub(crate) fn broken_branch_binding<'a>(
 }
 
 enum View<'a> {
-    Home,
+    Home {
+        removed: &'a dyn Fn(Id) -> bool,
+    },
     Cutover {
         snapshot: Option<&'a binding::Snapshot<'a>>,
         moving: &'a BTreeSet<Id>,
@@ -185,6 +193,16 @@ fn check_bindings<'a>(
             let external = edge.consumer_moves && !edge.provider_moves
                 && matches!(edge.binding.source,Source::Instance(_))
                 && view.find(home, |s| s.external_instance(edge.provider))?.is_some();
+            // A removed instance has nothing left that an update can break. Of an
+            // input that is bound to one, only the kind counts, if the plan keeps it.
+            if let View::Home { removed } = view
+                && (removed(edge.child.id) || removed(edge.provider))
+            {
+                return Ok(removed(edge.child.id)
+                    || !edge.consumer_moves
+                    || !new.inputs.contains_key(&edge.input)
+                    || input_fits(old, new, &edge));
+            }
             if let View::Branch {
                 space,
                 base,
@@ -355,7 +373,7 @@ fn check_bindings<'a>(
                 },
                 accepts,
             ),
-            View::Home => home.retained_bindings_fit(old.header.lineage, accepts),
+            View::Home { .. } => home.retained_bindings_fit(old.header.lineage, accepts),
         }
     })?;
     Ok((!fits).then_some(UpgradeRejection::ConsumerContractBroken(consumer)))
@@ -605,9 +623,26 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
                 && crate::space_instance::compatible(new, b, binding)
                 && old.accepts_export(a.ty, new, b.ty)
         }
-        Source::Instance(_) | Source::Verb(_) => old.accepts_export(a.ty, new, b.ty),
+        // `handle_fits` compares the new type with what is bound, which can give
+        // more than the old type asked for.
+        Source::Instance(_) | Source::Verb(_) => handle_kind(old, a.ty) == handle_kind(new, b.ty),
         Source::Value(_) => true,
     }
+}
+
+/// The kind of handle that an input takes, and whether it can be absent.
+fn handle_kind(
+    plan: &PlanSchema<'_>,
+    ty: TypeId,
+) -> Option<(std::mem::Discriminant<RefKind>, bool)> {
+    let (ty, optional) = match plan.types[ty.0 as usize] {
+        TypeDef::Optional { value } => (value, true),
+        _ => (ty, false),
+    };
+    let TypeDef::Reference { kind } = &plan.types[ty.0 as usize] else {
+        return None;
+    };
+    Some((std::mem::discriminant(kind), optional))
 }
 
 fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
@@ -713,9 +748,8 @@ fn handle_fits(
                         || scope == own_scope(bound, *id, field))
                 });
         }
-        (Source::Instance(t), RefKind::Instance { interface }) if t.interface == interface.0 => {
-            interface
-        }
+        // The number of the contract belongs to the plan that made the binding.
+        (Source::Instance(_), RefKind::Instance { interface }) => interface,
         _ => return false,
     };
     let id = *id;
@@ -859,6 +893,8 @@ fn minimum_fits(
         let Some(v) = provider.interface.verbs.get(&key) else {
             return false;
         };
+        // The provider can then take less or give more than it did, since only
+        // what this reader sends and expects counts.
         let sent = Arguments::required(reader, interface, id);
         let received = Arguments::exported(provider, key);
         let Some((sent, received)) = sent.zip(received) else {
@@ -866,6 +902,7 @@ fn minimum_fits(
         };
         if !keeps_arguments(reader, sent, provider, received)
             || !reader.accepts_export(verb.result, provider, v.result)
+            || !same_callers(bound, provider, key)
         {
             return false;
         }
@@ -876,7 +913,6 @@ fn minimum_fits(
                 verb: verb.name.current.clone(),
             });
         }
-        contract.verbs.insert(key);
     }
     for query in minimum.queries.values() {
         if let Some(binding) = reader.member_query(query, provider) {
@@ -967,11 +1003,12 @@ fn verb_fits(old: &PlanSchema<'_>, new: &PlanSchema<'_>, v: &VerbSource) -> bool
             || (captures(old)
                 && captures(new)
                 && a.state == b.state
+                // The handler reads the captured row from its own space.
                 && old
                     .inputs
                     .get(&InputId(v.captured_input))
                     .zip(new.inputs.get(&InputId(v.captured_input)))
-                    .is_some_and(|(input, next)| old.accepts_export(input.ty, new, next.ty))))
+                    .is_some_and(|(input, next)| old.keeps_stored(input.ty, new, next.ty))))
         && old.interface.owner_handlers.contains(&id) == new.interface.owner_handlers.contains(&id)
         && old.interface.sender_handlers.contains(&id)
             == new.interface.sender_handlers.contains(&id)

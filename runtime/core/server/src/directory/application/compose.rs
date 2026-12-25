@@ -11,7 +11,6 @@ use crate::{
 use commonfabric_core_exec::{Reference, Value};
 
 use crate::directory::remote::{ExportImage, ImageKey, RemoteLookup, SourceCut};
-use crate::exec_core::composition::Unfit;
 use crate::exec_core::{
     Handles, PublishedSpaceHead, columns::flag_key, readable_field, wished_handles,
 };
@@ -1108,15 +1107,17 @@ impl Live {
                 return Some(Ok(source.expiry));
             }
             if elsewhere {
-                return self.project_remote(
-                    &directory,
-                    peer,
-                    host,
-                    reader,
-                    (handle, interface, known),
-                    address,
-                    labels,
-                );
+                return self
+                    .project_remote(
+                        &directory,
+                        peer,
+                        host,
+                        reader,
+                        (handle, interface, known),
+                        address,
+                        labels,
+                    )
+                    .map(Ok);
             }
             let remote = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
@@ -1147,8 +1148,8 @@ impl Live {
     }
 
     /// Returns the image that shows `peer` a remote instance an event names,
-    /// or `None` while one can still arrive. A refusal and a mismatched
-    /// interface look like an absent instance.
+    /// or `None` while one can still arrive. A refusal looks like an absent
+    /// instance.
     pub(super) fn argument_image(
         &self,
         directory: &crate::directory::Shared,
@@ -1166,11 +1167,7 @@ impl Live {
             ImageKey::new(peer, target, reader, interface, self.remote_path()).ok_or(NotFound)?;
         let mut remote = worker.remote.borrow_mut();
         match remote.read(directory.remote.as_ref(), &key) {
-            RemoteLookup::Ready(image)
-                if image.visible() && reader.accepts_slot(interface, &image.plan.verified()) =>
-            {
-                Ok(Some(image))
-            }
+            RemoteLookup::Ready(image) if image.visible() => Ok(Some(image)),
             RemoteLookup::Pending => Ok(None),
             RemoteLookup::Ready(_) | RemoteLookup::Refused => {
                 // No other image can change this answer.
@@ -1240,12 +1237,12 @@ impl Live {
         (handle, interface, known): (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         address: commonfabric_core_store::instances::ExternalInstance,
         labels: &mut LabelDictionary,
-    ) -> Option<HostResult<ProviderExpiry>> {
+    ) -> Option<ProviderExpiry> {
         let worker = &self.application;
         if !worker.remote.borrow().display {
             worker.remote.borrow_mut().touched.insert(address.space);
             host.world.withheld.instance(handle, address.space);
-            return Some(Ok(ProviderExpiry(None)));
+            return Some(ProviderExpiry(None));
         }
         let key = ImageKey::new(peer, address, reader, interface, self.remote_path())?;
         let lookup = worker
@@ -1278,7 +1275,7 @@ impl Live {
         }
         worker.rise(image.hops);
         worker.record_image(address.space, &image)?;
-        let projected = image.project(
+        image.project(
             peer,
             reader,
             &mut host.world,
@@ -1286,7 +1283,7 @@ impl Live {
             (handle, interface, known),
             labels,
         )?;
-        Some(projected.map(|()| ProviderExpiry(None)))
+        Some(ProviderExpiry(None))
     }
 
     // A wrapper keeps its handle while each field is evaluated by the
@@ -1453,9 +1450,6 @@ impl Live {
         }
         let provider = Program::load(self, &target)?;
         let pd = provider.declaration();
-        if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return Some(Err(Unfit::new(reader, &pd.plan).into()));
-        }
         let mut execution = self.execution();
         execution.capture = Some(Capture::Provider);
         let current = execution.project_with(
@@ -1574,9 +1568,6 @@ impl Live {
         }
         let provider = Program::load(live, &target)?;
         let pd = provider.declaration();
-        if target.plan.interface.delegate.is_none() && !reader.accepts_slot(interface, &pd.plan) {
-            return Some(Err(Unfit::new(reader, &pd.plan).into()));
-        }
         let trail = if external.is_some() {
             trail.leave(*id.as_bytes())?
         } else {
@@ -2084,32 +2075,31 @@ struct Composed {
         crate::exec_core::composition::Projection,
     >,
     counters: commonfabric_core_exec::eval::EvalCounters,
+    /// The outputs that the reader asks for and an instance of the plan does not give.
+    missing: BTreeMap<
+        (InterfaceId, PlanHash),
+        std::collections::BTreeSet<commonfabric_core_ir::plan::ExportFieldId>,
+    >,
 }
 
 impl Live {
     /// A provider that fails is unavailable to its reader (VIEW-80). The next
-    /// read tries it again, because the failure can belong to the host. One
-    /// that does not fit its reader stays unavailable until either changes.
+    /// read tries it again, because the failure can belong to the host.
     fn available<T>(
         &self,
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         projected: Option<HostResult<T>>,
-    ) -> Result<T, UnavailableReason> {
-        match projected {
-            Some(Ok(value)) => return Ok(value),
-            Some(Err(error)) => {
-                if let Some(unfit) = error.downcast_ref() {
-                    crate::exec_core::diagnostics::unfit(unfit);
-                    return Err(UnavailableReason::Error);
-                }
+    ) -> Option<T> {
+        match projected? {
+            Ok(value) => Some(value),
+            Err(error) => {
                 crate::exec_core::diagnostics::provider(&*error);
                 if let Some(address) = external {
                     self.application.cuts.borrow_mut().insert(address.space);
                 }
+                None
             }
-            None => {}
         }
-        Err(self.absence(external))
     }
 
     /// Projects the instances that wishes of `reader` return into its world.
@@ -2164,19 +2154,12 @@ impl Live {
                     (&mut *labels, &mut *dependencies),
                     trail,
                 );
-                match self.available(external, projected) {
-                    Ok(expiry) => expires.include(expiry),
-                    Err(reason) => {
-                        unavailable_instance(
-                            &mut host.world,
-                            reader,
-                            id,
-                            interface,
-                            audience,
-                            reason,
-                        );
-                        self.withhold_busy(&mut host.world, id, external);
-                    }
+                if let Some(expiry) = self.available(external, projected) {
+                    expires.include(expiry);
+                } else {
+                    let reason = self.absence(external);
+                    unavailable_instance(&mut host.world, reader, id, interface, audience, reason);
+                    self.withhold_busy(&mut host.world, id, external);
                 }
             }
             if let Some(address) = external {
@@ -2356,6 +2339,7 @@ impl Live {
             providers: BTreeMap::new(),
             exports: BTreeMap::new(),
             counters: Default::default(),
+            missing: BTreeMap::new(),
         };
         for (id, edges) in targets {
             // Nothing on the page may tell where a reference leads that this
@@ -2388,15 +2372,15 @@ impl Live {
                         (&mut current.labels, &mut current.dependencies),
                         trail,
                     );
-                    match self.available(external, projected) {
-                        Ok(expiry) => current.provider_expiry.include(expiry),
-                        Err(reason) => {
-                            let world = &mut members.host.world;
-                            unavailable_instance(world, &d.plan, id, interface, audience, reason);
-                            // This comes before `external_arguments`, which also
-                            // withholds the arguments of a withheld instance.
-                            self.withhold_busy(world, id, external);
-                        }
+                    if let Some(expiry) = self.available(external, projected) {
+                        current.provider_expiry.include(expiry);
+                    } else {
+                        let reason = self.absence(external);
+                        let world = &mut members.host.world;
+                        unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                        // This comes before `external_arguments`, which also withholds
+                        // the arguments of a withheld instance.
+                        self.withhold_busy(world, id, external);
                     }
                     current.home_inputs.extend(
                         program
@@ -2487,20 +2471,6 @@ impl Live {
                     continue;
                 }
             };
-            let delegated = target.plan.interface.delegate.is_some();
-            let (edges, unfit): (Vec<_>, Vec<_>) = {
-                let pd = provider.declaration();
-                let fits = |edge: &Edge| delegated || d.plan.accepts_slot(edge.2, &pd.plan);
-                edges.into_iter().partition(fits)
-            };
-            if !unfit.is_empty() {
-                let given = provider.declaration();
-                crate::exec_core::diagnostics::unfit(&Unfit::new(&d.plan, &given.plan));
-                withdraw(&unfit, current, &mut members.host.world, false)?;
-            }
-            if edges.is_empty() {
-                continue;
-            }
             let nested = trail.enter(*id.as_bytes()).and_then(|trail| {
                 execution.composed(peer, &target, true, &mut current.labels, &trail)
             });
@@ -2594,6 +2564,7 @@ impl Live {
             providers,
             exports,
             counters,
+            missing,
         } = members;
         let pd = provider.declaration();
         let frame = nested.frame(target.hash);
@@ -2716,7 +2687,11 @@ impl Live {
                     };
                     if input.is_none() && skip && !d.plan.interface.listing_reads.is_empty() {
                         for &export in &fields.fields {
-                            let name = &contract.outputs[&export].name;
+                            let required = &contract.outputs[&export];
+                            if !d.plan.gives_field(required, &declaration.plan) {
+                                continue;
+                            }
+                            let name = &required.name;
                             let Some(output) = declaration
                                 .plan
                                 .interface
@@ -2745,7 +2720,7 @@ impl Live {
                             }
                         }
                     }
-                    let projected = owner_frame.project_reference(
+                    owner_frame.project_reference(
                         &d.plan,
                         crate::exec_core::composition::ReferenceSite {
                             selected: Some(fields),
@@ -2762,22 +2737,7 @@ impl Live {
                         None,
                         &mut host.world,
                         &host.session,
-                    );
-                    if let Err(error) = projected {
-                        let Some(unfit) = error.downcast_ref() else {
-                            return Err(error);
-                        };
-                        crate::exec_core::diagnostics::unfit(unfit);
-                        exports.retain(|(handle, contract, _), _| {
-                            (*handle, *contract) != (id, interface)
-                        });
-                        let reason = UnavailableReason::Error;
-                        let world = &mut host.world;
-                        unavailable_instance(world, &d.plan, id, interface, audience, reason);
-                        let labels = &mut current.labels;
-                        program.external_arguments(id, interface, labels, world)?;
-                        continue 'edges;
-                    }
+                    )?;
                     providers.insert(Id::from_bytes(owner), selected);
                 }
                 if let Some((input, mark)) = &input {
@@ -2859,6 +2819,10 @@ impl Live {
             }
             let has_view = crate::http::web_view(&target.plan).is_some();
             let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), existence.clone());
+            let lacking = || {
+                let reason = Value::Reason(UnavailableReason::Error);
+                commonfabric_core_exec::Datum::new(reason, existence.clone())
+            };
             host.world
                 .member_unavailable
                 .insert((id, interface, None), flag(false));
@@ -2873,7 +2837,26 @@ impl Live {
                     existence.clone(),
                 ),
             );
+            // What the instance does not give, as in `project_exports`.
+            let missing = missing.entry((interface, target.hash)).or_insert_with(|| {
+                let fields = contract.outputs.iter();
+                fields
+                    .filter(|(_, required)| !d.plan.gives_field(required, &pd.plan))
+                    .map(|(&export, _)| export)
+                    .inspect(|&export| {
+                        let export = commonfabric_core_exec::eval::member::Member::Window(export);
+                        let reader = d.plan.hash();
+                        crate::exec_core::diagnostics::ungiven(reader, target.hash, export)
+                    })
+                    .collect()
+            });
             for (&export, required) in &contract.outputs {
+                if missing.contains(&export) {
+                    let slot = (id, interface, Some(export));
+                    host.world.member_values.remove(&slot);
+                    host.world.member_unavailable.insert(slot, lacking());
+                    continue;
+                }
                 let Some(name) = pd.projection_name(&d.plan, required)? else {
                     let slot = (id, interface, Some(export));
                     host.world.member_values.insert(
@@ -2911,6 +2894,15 @@ impl Live {
                         );
                         continue;
                     }
+                    Err(Unreadable::Missing(label)) => {
+                        let label = current.labels.join_ids(existence, &label)?;
+                        let reason = Value::Reason(UnavailableReason::Error);
+                        host.world.member_unavailable.insert(
+                            (id, interface, Some(export)),
+                            commonfabric_core_exec::Datum::new(reason, label),
+                        );
+                        continue;
+                    }
                     Err(Unreadable::Withheld(source)) => {
                         let slot = (id, interface, Some(export));
                         host.world.member_values.remove(&slot);
@@ -2930,16 +2922,21 @@ impl Live {
                             || matches!(
                                 d.plan.types[required.ty.ty.0 as usize],
                                 TypeDef::Optional { .. }
-                            ) => {}
+                            ) =>
+                    {
+                        let slot = (id, interface, Some(export));
+                        host.world.member_values.remove(&slot);
+                        host.world.member_unavailable.insert(slot, lacking());
+                    }
                     // The other values of the instance can still be read.
                     Err(_) => {
                         let slot = (id, interface, Some(export));
-                        let missing = commonfabric_core_exec::Datum::new(
+                        let failed = commonfabric_core_exec::Datum::new(
                             Value::Bool(true),
                             value.datum.label,
                         );
                         host.world.member_values.remove(&slot);
-                        host.world.member_unavailable.insert(slot, missing);
+                        host.world.member_unavailable.insert(slot, failed);
                     }
                 }
             }

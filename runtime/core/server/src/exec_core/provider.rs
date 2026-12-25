@@ -1156,7 +1156,6 @@ impl BrowserBindings {
             } else {
                 sources.insert(edge.instance, (edge, Label::default(), None));
             }
-            let mut supplied = BTreeMap::new();
             for (edge, path, selected) in sources.into_values() {
                 let unavailable = |parent: &mut world::Projection| {
                     if let Some(members) = &selected {
@@ -1258,7 +1257,7 @@ impl BrowserBindings {
                     interface,
                     selected,
                     audience: audience.clone(),
-                    path: path.clone(),
+                    path,
                     role: nested.viewer_role.ok_or("Missing reader role")?,
                 };
                 // A query may run after this projection returns. Its dictionary
@@ -1272,7 +1271,7 @@ impl BrowserBindings {
                 } else {
                     &mut guard.dictionary
                 };
-                let projected = reader.project_input(
+                arguments.extend(reader.project_input(
                     name,
                     &mark,
                     site,
@@ -1283,30 +1282,8 @@ impl BrowserBindings {
                     Some(dictionary),
                     &mut parent.world,
                     &caller,
-                );
-                match projected {
-                    Ok(projected) => supplied.extend(projected),
-                    Err(error) => {
-                        let Some(unfit) = error.downcast_ref() else {
-                            return Err(error);
-                        };
-                        // The other providers of a spread do not count then.
-                        supplied.clear();
-                        diagnostics::unfit(unfit);
-                        let known = passed_on(&mut parent.dictionary, &audience, path)?;
-                        crate::directory::application::unavailable_instance(
-                            &mut parent.world,
-                            &consumer,
-                            id,
-                            interface,
-                            known,
-                            UnavailableReason::Error,
-                        );
-                        break;
-                    }
-                }
+                )?);
             }
-            arguments.extend(supplied);
             // Members withheld above still need their reasons.
             reader.declaration().input_arguments(
                 name,

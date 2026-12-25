@@ -155,7 +155,7 @@ impl Read {
             .member_queries
             .entry((store, interface))
             .or_default()
-            .insert(method, Rc::new(source));
+            .insert(method, Ok(Rc::new(source)));
         for (&relation, definition) in &verified.relations {
             world.existence.insert(relation, public.clone());
             for &field in definition.fields.keys() {

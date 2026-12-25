@@ -245,7 +245,12 @@ impl SpaceInstance {
         &mut self,
         input: &'a commonfabric_core_verify::upgrade::UpgradeCheckInput<'a>,
     ) -> crate::upgrade::Result<Option<crate::upgrade::follow::Migration<'a>>> {
-        crate::upgrade::follow::Migration::begin(&mut self.store, input)
+        let admin = &self.admin;
+        crate::upgrade::follow::Migration::begin(
+            &mut self.store,
+            &|id| admin.has_removed(id),
+            input,
+        )
     }
 
     pub fn migrate_release(
@@ -558,8 +563,13 @@ impl SpaceInstance {
             (None, None) => [0; 32],
             (Some(saved), Some(previous))
                 if saved.plan_hash == previous.hash()
-                    && crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
-                        .is_none() =>
+                    && crate::upgrade::broken_binding(
+                        &self.store,
+                        &|id| self.removed_instance(id),
+                        previous,
+                        offer.plan,
+                    )?
+                    .is_none() =>
             {
                 saved.plan_hash.0
             }

@@ -451,7 +451,7 @@ fn renamed(name: &str, from: &str, to: &str) -> Option<String> {
 /// of an `InstanceRef`, and for the name of what the contract declares. The
 /// name has a hash of the contract's fields, so it changes with them and tells
 /// an author nothing.
-pub(crate) fn is_contract(name: &str) -> bool {
+fn is_contract(name: &str) -> bool {
     let name = name.strip_prefix("provide:").unwrap_or(name);
     let hash = name.strip_prefix("interface:").unwrap_or_default();
     hash.bytes().take_while(u8::is_ascii_hexdigit).count() == 64
@@ -835,27 +835,26 @@ impl Reconcile<'_> {
                 "invalid retirement",
             )?;
         }
+        // The compiler makes the names of a contract, of its members and of what it
+        // declares. A save writes their numbers anew wherever they are stored, so the
+        // author decides nothing about them.
+        let made = |name: &str| {
+            !key.starts_with("fields/")
+                && (is_contract(name) || key == "exports" && name.starts_with("member:"))
+        };
         if !self.mode.keeps_numbers() {
-            // What a contract declares follows the contract, so the author
-            // decides only about the contract.
-            let fields = key.starts_with("fields/");
-            for contract in [false, true] {
-                if contract && key != "exports" {
-                    continue;
-                }
-                let asked = |n: &&String| !label(n) && (!fields && is_contract(n)) == contract;
-                let kept = |n: &String| declared.contains(n) || confirmed.contains(n);
-                let names = scope.active.keys().filter(asked);
-                let missing: Vec<_> = names.filter(|n| !is_slice(key, n) && !kept(n)).collect();
-                let names = declared.iter().filter(asked);
-                let added: Vec<_> = names.filter(|n| !scope.active.contains_key(*n)).collect();
-                if !missing.is_empty() && !added.is_empty() {
-                    return Err(LockError::Ambiguous {
-                        section: key.into(),
-                        missing: missing.into_iter().cloned().collect(),
-                        added: added.into_iter().cloned().collect(),
-                    });
-                }
+            let asked = |n: &&String| !label(n) && !made(n);
+            let kept = |n: &String| declared.contains(n) || confirmed.contains(n);
+            let names = scope.active.keys().filter(asked);
+            let missing: Vec<_> = names.filter(|n| !is_slice(key, n) && !kept(n)).collect();
+            let names = declared.iter().filter(asked);
+            let added: Vec<_> = names.filter(|n| !scope.active.contains_key(*n)).collect();
+            if !missing.is_empty() && !added.is_empty() {
+                return Err(LockError::Ambiguous {
+                    section: key.into(),
+                    missing: missing.into_iter().cloned().collect(),
+                    added: added.into_iter().cloned().collect(),
+                });
             }
         }
         for (name, id) in std::mem::take(&mut scope.active) {

@@ -6500,7 +6500,7 @@ pub(super) async fn upgrade(
 }
 
 /// Saves the next version of a pattern, with the changes to its lock that `options` confirm.
-async fn save_next(
+pub(super) async fn save_next(
     owner: &mut Socket,
     target: Space,
     source: &str,
@@ -6588,8 +6588,9 @@ async fn verb_reply(
 }
 
 // VIEW-80, VIEW-84. A provider that no longer has what a reader declares is
-// unavailable to it, in the same space and in another one. The rest of the
-// page stays, no handler that uses the provider runs, and the page recovers.
+// not available there, in the same space and in another one. The rest of the page
+// stays, with what the provider still gives. No handler that uses the missing value
+// runs, and the page recovers.
 #[tokio::test]
 async fn a_page_stays_when_its_provider_drops_an_export() {
     drops_an_export(Provider::Direct).await;
@@ -6630,10 +6631,10 @@ async fn follows(server: &Server, live: &mut Socket, app: Space, page: &PlanLock
 }
 
 // VIEW-84. A rule and a handler do not take a missing value for one that is
-// there. Both ask whether an optional value is present, and the provider lacks
-// another one that the reader requires.
+// there. Both ask whether an optional value is present, and the provider has it
+// with another type.
 #[tokio::test]
-async fn nothing_runs_on_the_value_of_a_provider_that_drops_an_export() {
+async fn nothing_runs_on_a_value_that_its_provider_gives_another_type() {
     let (dir, server, mut owner, [near, _, far]) = three_spaces().await;
     let task = r#"
 import {handler,pattern,type PatternState} from "@commonfabric/pattern-language";
@@ -6667,8 +6668,8 @@ export const Page = pattern((s:PatternState<State>)=>{
         call_connect(&server, dir.path(), space, reader, app).await;
         lists.push(((space, reader.1), reader, lock));
     }
-    let without = task.replace("name:s.title, ", "");
-    let updated = upgrade(&mut owner, near, &without, &tasks, 7, 1).await;
+    let other = task.replace("ended:s.ended,", "ended:7,");
+    let updated = upgrade(&mut owner, near, &other, &tasks, 7, 1).await;
     let SaveResult::Accepted { lock, .. } = updated else {
         panic!("{updated:?}")
     };
@@ -6826,7 +6827,7 @@ export const Page = pattern((s:PatternState<State>)=>{
         let live = watch(&server, 1, page, &lock, "Tea").await;
         pages.push((live, page, lock));
     }
-    let without = topic.replace(", name:s.title", "");
+    let without = topic.replace("heading:s.title, ", "");
     let updated = upgrade(&mut owner, near, &without, &topics, 20, 1).await;
     assert!(
         matches!(updated, SaveResult::Accepted { .. }),
@@ -6951,20 +6952,20 @@ type Seen = {seen:string};
 type State = {title:string;page?:InstanceRef<Seen>};
 const connect = handler<{card:InstanceRef<Seen>},Pick<State,"page">>(({card},s)=>{s.page=card;});
 export const Page = pattern((s:PatternState<State>)=>({
-    connect:connect(s), heading:s.title, name:s.title, detail:(q:{prefix:string})=>q.prefix+s.title,
+    connect:connect(s), heading:s.title, name:"kept "+s.title, detail:(q:{prefix:string})=>q.prefix+s.title,
     [UI]: <p>{s.page===undefined || isUnavailable(s.page.seen) ? s.title : s.page.seen}</p>
 }));
 "#;
     let named = ("{heading:string;name:string}", "s.card.heading");
     let queried = (
-        "{heading:string;detail:(q:{prefix:string})=>string}",
+        "{name:string;detail:(q:{prefix:string})=>string}",
         r#"s.card.detail({prefix:""})"#,
     );
     let query = "detail:(q:{prefix:string})=>q.prefix+s.title,";
     let mut wrong = vec![];
     for ((contract, value), old, new) in [
-        (named, "name:s.title,", ""),
-        (named, "name:s.title,", "name:7,"),
+        (named, "heading:s.title,", ""),
+        (named, "heading:s.title,", "heading:7,"),
         (queried, query, ""),
         (queried, query, "detail:(q:{prefix:string})=>7,"),
     ] {
@@ -6973,15 +6974,17 @@ import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} fro
 type Card = CONTRACT;
 type State = {card?:InstanceRef<Card>;note:string};
 const connect = handler<{card:InstanceRef<Card>},Pick<State,"card">>(({card},s)=>{s.card=card;});
-const take = handler<void,State>((_,s)=>{s.note=s.card===undefined ? "none" : s.card.heading;});
+const take = handler<void,State>((_,s)=>{s.note=s.card===undefined ? "none" : s.card.TAKEN;});
 export const Page = pattern((s:PatternState<State>)=>({
     connect:connect(s), take:take(s), seen:s.note, [UI]: <div>
         <p>{s.card===undefined ? "none" : isUnavailable(VALUE) ? "gone" : VALUE}</p><i>{s.note}</i>
-        <b>{s.card===undefined ? "none" : VALUE}</b>
+        <b>{s.card===undefined ? "none" : VALUE}</b><em>{s.card===undefined ? "" : s.card.name}</em>
     </div>
 }));
 "#
         .replace("CONTRACT", contract)
+        // A handler cannot ask a query.
+        .replace("TAKEN", if value == named.1 { "heading" } else { "name" })
         .replace("VALUE", value);
         let mut cards = pattern(&mut owner, near, provider, next()).await;
         let card = instance(&mut owner, near, &cards, next(), &[("title", text("Tea"))]).await;
@@ -6989,7 +6992,7 @@ export const Page = pattern((s:PatternState<State>)=>({
         let shown = if kind == Provider::PassedOn {
             let wrapper = r#"
 import {pattern,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:string}>}>)=>({...page}));
+export const Page = pattern(({page}:PatternState<{page:InstanceRef<{name:string}>}>)=>({...page}));
 "#;
             let wrapper = pattern(&mut owner, near, wrapper, next()).await;
             let inputs = [("page", Value::Ref(card.1))];
@@ -7034,12 +7037,14 @@ export const Page = pattern(({page}:PatternState<{page:InstanceRef<{heading:stri
                     continue;
                 };
                 let table = [first.rows, first.dictionaries.identifiers].concat();
-                for (part, shown) in [("here", true), (present, true), (absent, false)] {
+                // What the provider still gives stays too.
+                let kept = [("here", true), ("kept Tea", true)];
+                for (part, shown) in kept.into_iter().chain([(present, true), (absent, false)]) {
                     if contains_value(&table, text(part)) != shown {
                         wrong.push((place, part.into()));
                     }
                 }
-                if present == "gone" {
+                if present == "gone" && value == named.1 {
                     let event = [100 + next(); 32];
                     let space = if app.0 == near.0 { near } else { far };
                     let argument = serde_json::json!({});
@@ -9131,6 +9136,65 @@ pub(super) fn protect(dir: &Path, instance: Space) {
     let mut store = Store::open(database(dir, instance.0)).unwrap();
     let id = Id::from_bytes(instance.1);
     store.write(|w| w.label_instance(id, class)).unwrap();
+}
+
+// LABEL-38. An event can name an instance that lacks a value which its handler reads.
+// Only a person who may know of the instance is told so. Anybody else gets the answer
+// for an instance that does not exist. SIDE-326: today a person who may know of the
+// instance gets that answer too, because no argument can name an instance with a label.
+#[tokio::test]
+async fn an_event_does_not_tell_that_a_protected_instance_exists() {
+    use super::part_lookups::send;
+    use commonfabric_core_protocol::argument::Argument;
+    let source = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Noted = {title:string;note:string};
+type State = {log:Default<string,"none">};
+const read = handler<{card:InstanceRef<Noted>},State>(({card},s)=>{s.log=card.note;});
+export const Page = pattern((s:PatternState<State>)=>({read:read(s),log:s.log}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let writer = SpaceVerb::Grant(person(2), Role::Writer);
+    commit(&mut owner, space, 10, writer).await;
+    let lock = pattern(&mut owner, space, TITLED, 11).await;
+    let title = [("title", text("first"))];
+    let shared = instance(&mut owner, space, &lock, 12, &title).await;
+    let private = instance(&mut owner, space, &lock, 13, &title).await;
+    let lock = pattern(&mut owner, space, source, 14).await;
+    let page = instance(&mut owner, space, &lock, 15, &[]).await;
+    drop(owner);
+    server.stop().await;
+    protect(dir.path(), private);
+
+    let server = Server::start(dir.path(), 99).await;
+    let absent = (space.0, [9; 32]);
+    let (lacking, unknown) = (ReasonClass::Handler, ReasonClass::NotFound);
+    let mut n = 20;
+    for (who, answers) in [
+        (1, [(true, lacking), (true, unknown), (false, unknown)]),
+        (2, [(true, lacking), (false, unknown), (false, unknown)]),
+    ] {
+        let mut caller = server.connect(who).await;
+        for (card, (known, answer)) in [shared, private, absent].into_iter().zip(answers) {
+            n += 1;
+            let address = format!(
+                "cf://{}/{}/cfrow1:{}",
+                server.addr,
+                did(&card.0),
+                hex::encode(card.1)
+            );
+            let found = lookup_address(&mut caller, address).await;
+            let shown = matches!(found, Resolved::Found { .. });
+            assert_eq!(shown, known, "event {n}: {found:?}");
+            let card = vec![("card", Argument::Handle(card.1))];
+            let refusal = send(&mut caller, page, "read", n, card).await;
+            assert_eq!(refusal, Some(answer), "event {n}");
+        }
+    }
+    server.stop().await;
 }
 
 // LABEL-32. A public field and a wish can name an instance that only one person may
