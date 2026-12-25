@@ -7,9 +7,9 @@ shown to them. This carries out statements 1 to 4 of the guide.
 
 **Assumes:**
 
-- Somebody who joins a space later may find out that something from another
-  space, which they may not read, was written there ([Target](#target)). Not
-  confirmed by the owner. If not, only a declared limit lets such a write fit.
+- Decided by the owner: somebody who joins a space later may find out that
+  something from another space, which they may not read, was written there, and
+  not what ([Target](#target)).
 - A field that declares no readers stores a private value, and the value keeps
   its limits (statement 3). If not, leave out change 5.
 - What decides _whether_ or _where_ something is written must be readable by the
@@ -91,6 +91,10 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   learns that something from a space that they may not read was written there,
   and never what. An author who wants to hide this too declares the orders as a
   limit of the list. Then Carl reads "Not shown to you" with and without orders.
+  Of these three declarations an author can write only `AllowListingSkip` today.
+  The compiler accepts a release only to the readers of the space that the
+  policy is in (`compiler/src/types/exchange.rs`), and no space as a limit in
+  `Confidential`. The other two need a form in the language.
 
 ## Changes
 

@@ -8,6 +8,12 @@ statements 2, 3 and 11 of the guide and its row "Engine and compiler".
 
 **Decided by the owner:**
 
+- In a list or field whose readers name `CurrentPrincipal`, a row belongs to
+  whoever added it, with everything that others write into it later. A single
+  field that everybody shares belongs to whoever wrote it last.
+- Such a place accepts anything that this person stores, and the value keeps its
+  own limits too. The same press may also change something shared, such as a
+  counter, unless something private decided the press.
 - A pattern that might show somebody a value which they may not read compiles.
   The compiler refuses a write only if every path is refused for every person.
   It reports what it can see without a refusal, and `cf test` finds the rest.
@@ -77,7 +83,12 @@ An ordinary pattern needs only these declarations:
 | A field for some | `Confidential<T, Readers>` | "Not shown to you" in its place |
 
 - What a person stores in a place whose readers name `CurrentPrincipal` belongs
-  to the person who stores it.
+  to the person who stores it. What somebody writes into a row that is there
+  already belongs to whoever added the row. Example: Ana adds a review for
+  herself and the baker, and can read the reply that the baker writes into it.
+- A default comes from the source of the pattern, and everybody may read it.
+  Only a value that somebody stored has a limit, and that there is one is not
+  hidden.
 - A declaration of readers on a collection says that its rows may be hidden, and
   adding a row is never refused because of it. Without one, plan 2 refuses a row
   whose adding depends on something that some reader may not read.
