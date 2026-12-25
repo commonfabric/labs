@@ -1182,40 +1182,127 @@ fn migration_label(
     }
 }
 
+/// The arguments of one verb in one plan.
+#[derive(Clone, Copy, Debug)]
+pub struct Arguments<'a> {
+    pub row: TypeId,
+
+    /// The names in the order of the numbers. `None` stands for a plan that
+    /// was compiled before plans stated them, and for a verb without arguments
+    /// the list is empty.
+    pub names: Option<&'a [Text]>,
+}
+
+impl<'a> Arguments<'a> {
+    /// The arguments of a row for which the plan states no names.
+    pub fn unnamed(row: TypeId) -> Self {
+        Self { row, names: None }
+    }
+
+    /// The arguments of a verb that `plan` exports.
+    pub fn exported(plan: &'a ExecutablePlan, verb: VerbId) -> Option<Self> {
+        let interface = &plan.interface;
+        let row = interface.verbs.get(&verb)?.argument_row_type;
+        Some(Self::stated(plan, row, interface.verb_arguments.get(&verb)))
+    }
+
+    fn stated(plan: &'a ExecutablePlan, row: TypeId, names: Option<&'a Vec<Text>>) -> Self {
+        // A plan states no names for a verb without arguments.
+        let none = matches!(
+            plan.types.get(row.0 as usize),
+            Some(TypeDef::Row { fields }) if fields.is_empty()
+        );
+        let names = names.map(Vec::as_slice);
+        Self {
+            row,
+            names: names.or(none.then(Default::default)),
+        }
+    }
+
+    /// The arguments of a handler, with their names where it is a verb.
+    pub fn received(plan: &'a ExecutablePlan, handler: HandlerId) -> Option<Self> {
+        let handler = plan.handlers.get(&handler)?;
+        let exported = handler.exported_verb;
+        let exported = exported.and_then(|verb| Self::exported(plan, verb));
+        Some(exported.unwrap_or(Self::unnamed(handler.argument_row_type)))
+    }
+
+    /// The arguments of a verb in an interface that `plan` requires.
+    pub fn required(plan: &'a ExecutablePlan, id: InterfaceId, verb: VerbId) -> Option<Self> {
+        let interface = &plan.interface;
+        let row = interface.requires.get(&id)?.verbs.get(&verb)?;
+        let names = interface.member_arguments.get(&id);
+        let names = names.and_then(|verbs| verbs.get(&verb));
+        Some(Self::stated(plan, row.argument_row_type, names))
+    }
+
+    /// Returns the number in `received` of the argument that `self` calls
+    /// `id`. A number belongs to one plan, so the two plans match by name
+    /// (XSPACE-38). Where one of them states no names, both have to use one
+    /// number, because nothing else says which argument is meant.
+    pub fn slot(&self, id: FieldId, received: &Arguments<'_>) -> Option<FieldId> {
+        let (Some(names), Some(others)) = (self.names, received.names) else {
+            return Some(id);
+        };
+        let name = names.get(id.0 as usize)?;
+        let slot = others.iter().position(|other| other == name)?;
+        Some(FieldId(slot as u32))
+    }
+}
+
+/// Checks a connection when either plan is updated (XSPACE-37). One that fits
+/// by numbers alone stays, although a call through it that does not fit by name
+/// is refused. A save would otherwise fail because of another pattern.
+pub fn keeps_arguments(
+    old: &PlanSchema<'_>,
+    sent: Arguments<'_>,
+    next: &PlanSchema<'_>,
+    received: Arguments<'_>,
+) -> bool {
+    let [from, to] = [sent, received].map(|side| Arguments::unnamed(side.row));
+    accepts_arguments(old, sent, next, received) || accepts_arguments(old, from, next, to)
+}
+
 /// Checks that a handler accepts every argument the caller can supply.
 pub fn accepts_arguments(
     old: &PlanSchema<'_>,
-    sent: TypeId,
+    sent: Arguments<'_>,
     next: &PlanSchema<'_>,
-    received: TypeId,
+    received: Arguments<'_>,
 ) -> bool {
     accepts_arguments_with(old, sent, next, received, |other, ty| {
         accepts_field(next, other, old, ty)
     })
 }
 
-/// Matches the permanent argument IDs and presence requirements. Dispatch
-/// resolves instance and pattern types through the two installed locks.
+/// Matches the arguments and their presence requirements. Dispatch resolves
+/// instance and pattern types through the two installed locks.
 pub fn accepts_arguments_with(
     old: &PlanSchema<'_>,
-    sent: TypeId,
+    sent: Arguments<'_>,
     next: &PlanSchema<'_>,
-    received: TypeId,
+    received: Arguments<'_>,
     accepts: impl Fn(&FieldType, &FieldType) -> bool,
 ) -> bool {
     let (TypeDef::Row { fields: args }, TypeDef::Row { fields: accepted }) = (
-        &old.types[sent.0 as usize],
-        &next.types[received.0 as usize],
+        &old.types[sent.row.0 as usize],
+        &next.types[received.row.0 as usize],
     ) else {
         return false;
     };
-    args.iter().all(|(id, ty)| {
-        accepted
-            .get(id)
-            .is_some_and(|other| (other.optional || !ty.optional) && accepts(other, ty))
-    }) && accepted
+    let supplied: Option<BTreeSet<_>> = args
         .iter()
-        .all(|(id, ty)| ty.optional || args.contains_key(id))
+        .map(|(&id, ty)| {
+            let slot = sent.slot(id, &received)?;
+            let other = accepted.get(&slot)?;
+            ((other.optional || !ty.optional) && accepts(other, ty)).then_some(slot)
+        })
+        .collect();
+    supplied.is_some_and(|supplied| {
+        accepted
+            .iter()
+            .all(|(id, ty)| ty.optional || supplied.contains(id))
+    })
 }
 
 impl ConsumerContract<'_> {
@@ -1229,7 +1316,13 @@ impl ConsumerContract<'_> {
                 else {
                     return false;
                 };
-                accepts_arguments(old, a.argument_row_type, next, b.argument_row_type)
+                let (Some(sent), Some(received)) = (
+                    Arguments::exported(old, *id),
+                    Arguments::exported(next, *id),
+                ) else {
+                    return false;
+                };
+                keeps_arguments(old, sent, next, received)
                     && old.accepts_export(a.result, next, b.result)
                     && old.interface.owner_handlers.contains(&a.handler)
                         == next.interface.owner_handlers.contains(&b.handler)

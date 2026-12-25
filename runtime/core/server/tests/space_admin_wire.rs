@@ -6292,6 +6292,8 @@ mod instance_bindings;
 mod optional_fields;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
+#[path = "support/part_requirements.rs"]
+mod part_requirements;
 #[path = "support/plan_loads.rs"]
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
