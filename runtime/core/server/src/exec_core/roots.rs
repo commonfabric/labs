@@ -1096,7 +1096,7 @@ impl wish::Root for Snapshot {
                 .apply_references(&self.plan(), reader.principal, &mut world, labels)
                 .map_err(|_| Refusal::Refused)?;
         }
-        world.unread_states = self.unread.clone();
+        world.unread_states = self.unread.clone().into();
         Ok(world)
     }
 }
@@ -1225,7 +1225,7 @@ impl Roots {
                     .is_err()
             })
             .collect();
-        projection.world.unread_states = calls::unread(projection.states.iter(), &outside);
+        projection.world.unread_states = calls::unread(projection.states.iter(), &outside).into();
         Ok(())
     }
 

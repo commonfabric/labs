@@ -257,6 +257,7 @@ pub(super) fn evaluate(
         && let Some(outcome) = &read.counts.unavailable
         && matches!(outcome.reason, crate::availability::Reason::Error { .. })
     {
+        read.counts.limit = None;
         return evaluate(
             &Evaluator {
                 unread_as_pending: true,
@@ -2324,11 +2325,30 @@ impl Read<'_, '_> {
         let mut fields = PlanTable::new();
         for (field, column) in &definition.fields {
             self.charge(1)?;
+            let stored = row.fields.get(field);
+            let place = FieldUse {
+                relation: key.relation,
+                field: *field,
+            };
+            if self.evaluator.isolated && cfc::lost(self.evaluator.plan(), place, stored) {
+                let slot = (key.relation, *field);
+                let label = self.evaluator.world.field_labels.get(&slot);
+                let mut label = label.ok_or(Refusal::Refused)?.clone();
+                if let Some(absence) = stored {
+                    let joined = self.labels.join_ids(&label, &absence.label);
+                    label = joined.map_err(|_| Refusal::Refused)?;
+                }
+                fields.insert(
+                    field.0,
+                    Datum::new(Value::Reason(UnavailableReason::Error), label),
+                );
+                continue;
+            }
             let value = cfc::project_field(
                 self.evaluator.world,
                 (key.relation, *field),
                 &column.ty,
-                row.fields.get(field),
+                stored,
                 self.labels,
             )?;
             let mut remaining = self.fuel.remaining();

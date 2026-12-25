@@ -86,12 +86,14 @@ pub(super) fn unread<'a>(
 /// the fact that the reader has a role in the space out of the policy that the
 /// page keeps.
 pub(super) fn same_access(a: &BrowserPolicy, b: &BrowserPolicy) -> bool {
-    let facts = |policy: &BrowserPolicy| {
-        let facts = policy.access.facts.iter();
-        let facts = facts.filter(|fact| !matches!(fact, Atom::SpaceReader { .. }));
-        facts.cloned().collect::<Vec<_>>()
+    let same = |a: &[Atom], b: &[Atom]| {
+        let kept = |fact: &&Atom| !matches!(fact, Atom::SpaceReader { .. });
+        a.iter().filter(kept).eq(b.iter().filter(kept))
     };
-    a.viewer_role == b.viewer_role && facts(a) == facts(b) && a.access.required == b.access.required
+    a.viewer_role == b.viewer_role
+        && same(&a.access.facts, &b.access.facts)
+        && same(&a.access.display, &b.access.display)
+        && a.access.required == b.access.required
 }
 
 /// Where the call whose states `relation` holds is made, and in which scope.

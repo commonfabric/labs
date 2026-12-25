@@ -210,11 +210,18 @@ of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The same happens
-when its view starts to need another index, for example for the first five rows
-of a list in another order. The server's log names the pattern or the list whose
-fields or indexes changed. Creation works again when you save the earlier
-version. A new list is no problem, because it gets a table of its own.
+event that creates an instance is refused with `unavailable`. The instances that
+exist keep their version of the pattern and go on working. A row that one of
+them adds has the default of each field that its version lacks. What a person
+enters there for a field that you removed is not kept. Two things can fail in
+them. They cannot add a row if a field that their version lacks has no default,
+or one whose readers depend on the person. A value that they show from a field
+that you removed is not available if that field had no such default. Creation is
+also refused when its view starts to need another index, for example for the
+first five rows of a list in another order. The server's log names the pattern
+or the list whose fields or indexes changed. Creation works again when you save
+the earlier version. A new list is no problem, because it gets a table of its
+own.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -1675,8 +1682,8 @@ when the call finishes. A third argument is a key, as in
 key.
 
 On some pages a press has no immediate result. It takes effect on the page when
-the server has answered. These are pages that show a call with a key, also one
-of `agent`, because only the server can find the state for the current key, and
+the server has answered. These are pages that show a call of `once` or `agent`
+with a key, because only the server can find the state for the current key, and
 pages that show a call whose result is a reference. The same holds for a page
 that embeds an instance whose page or returned values read a call, and for one
 that lists instances with `Members` when a pattern in the space that fits the

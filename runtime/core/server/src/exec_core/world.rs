@@ -685,7 +685,9 @@ impl Projected<'_> {
                     fallback.insert(r);
                     continue;
                 }
-                s.projection_admitted(k, &owner, |id| {
+                let fields = &self.plan.relations[&r].fields;
+                let reads = |id| fields.contains_key(&FieldId(id));
+                s.projection_admitted(k, &owner, reads, |id| {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
@@ -893,6 +895,7 @@ impl Worlds {
             + projection.expired.len() * size_of::<RelationId>()
             + projection.classes.len() * 128
             + projection.states.len() * size_of::<(RowKey, calls::Classes)>()
+            + projection.others.len() * 16
             + projection.local_classes.len() * 128;
         let mut bytes = projection.retained_bytes;
         if rows > MAX_CACHED_PROJECTION_ROWS || bytes > MAX_CACHED_PROJECTION_BYTES {
