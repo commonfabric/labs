@@ -110,16 +110,16 @@ and a fixed length, if every field of the row is already on the page.
 | Only fields of the page | 25 | Step 2, if their part of the page is not a long list |
 | The row of the click, a new row, a removed row | 71 | Step 2 for a short list, step 5 for a long one |
 | One of these two, and the time | 12 | Step 3 |
-| A row that a field's value finds (`find`, `some`) | 45 | Step 4 for a short list, otherwise the answer |
-| A whole list (`filter`, `length`, `for`) | 39 | Step 4 for a short list, otherwise the answer |
+| A row that is found by the value of a field | 45 | Step 4 for a short list, otherwise the answer |
+| A whole list in another way, such as `length` or `for` | 39 | Step 4 for a short list, otherwise the answer |
 | Trusted, only for the owner, a file, a random number | 51 | Never. They keep the sign of step 0 |
 
 The other 199 controls have a predicted handler, for example for typed text.
 
 Of all 442 controls, 177 change only views that the browser can compute once it
-has the rows. For the others, at least one of the changed views needs the
-server, mostly for an address, for a private field, or because it shows a value
-of another space. 28 of them change nothing that a view of their page reads.
+has the rows. For 237, at least one of the changed views needs the server,
+mostly for an address, for a private field, or because it shows a value of
+another space. The other 28 change nothing that a view of their page reads.
 
 The plans have 112 lists. 86 of them need nothing but rows. The source gives a
 bound for only 10, and it is 200 or less for 8 of these. So whether a list is
@@ -153,17 +153,22 @@ server has to do these things:
   is not the root then makes only those views finished views that need it. Each
   reason in `projected_only` is examined before it is narrowed. For example, a
   row can contain the source of a link that the person may not see.
-  "Not the root of its space" protects values that are not in the instance's
-  own rows. The pattern that creates an instance passes inputs to it, and a
-  field can be linked to a value of another instance. For each reader the
-  server puts the current value and its label in the place of the stored one
-  (`DirectoryInputs::bind` and `apply_references` in `exec_core/install.rs`),
-  and an instance can lend a list in the same way. With the stored row of its
-  fields alone, the browser would compute from another value or from none. If
-  such a value is no longer available, the server empties the views and keeps
-  the subscription. So the rule stays for the page's own fields and for lent
-  lists. It is not needed for the rows of a list that the instance stores
-  itself.
+  "Not the root of its space" protects values that are not in the instance's own
+  rows. The pattern that creates an instance passes inputs to it, and a field
+  can be linked to a value of another instance. The server adds an input where
+  the stored row has no value (`DirectoryInputs::bind`), and puts the linked
+  value with its label for this reader in the place of the stored one
+  (`apply_references`, both in `exec_core/install.rs`). An instance can also
+  lend a list. With the stored row of its fields alone, the browser would
+  compute from another value or from none. So the rule stays for the page's own
+  fields and for lent lists.
+  A list that the instance stores itself holds no such value, but the rule
+  protects it in another way. If the person may no longer read one of the
+  inputs, the server empties the whole page and keeps the subscription, and it
+  can do that only for finished views (`reader_policy` in `exec_core.rs`). So
+  the server sends rows of such a list only while the person may read every
+  input, and it takes them back together with the views. A test covers that
+  change.
 - **Send the rows of a list** if all of this holds:
   - The person and the display may read every row of the list and all of its
     fields, also a field that a row lacks. `Admission::admits` decides this, as
@@ -372,3 +377,5 @@ reads them. Its first lines have the command. It uses the server's own
   the page that embeds it.
 - A control counts as changing a view if the view reads the list that the
   handler writes, also if the handler writes another field.
+- A handler that reads the time and also a list is counted for the list. It
+  needs step 3 as well.

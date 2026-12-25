@@ -7,7 +7,7 @@ use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, comp
 /// `body` is what it draws.
 fn page_of(body: &str) -> Page {
     let source = r#"
-import {type Default, type BlobRef, handler, type InstanceRef, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+import {type Default, type BlobRef, handler, type InstanceRef, members, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
 interface Item { title: string; done: Default<boolean, false>; counter?: InstanceRef<{ value: number }>; }
 interface State {
   items: Default<Item[], []>;
@@ -75,6 +75,9 @@ fn only_slices_with_literals_bound_a_list() {
         ("s.items.slice(0, 3)", Some(3)),
         ("s.items.slice(10, 15)", Some(5)),
         ("s.items.slice(0, 9).slice(2, 4)", Some(2)),
+        ("s.items.slice(-4)", Some(4)),
+        ("s.items.slice(-5, -2)", Some(3)),
+        ("s.items.slice(0, -1)", None),
         ("s.items.slice(4)", None),
         ("[...s.items.slice(0, 3), ...s.items]", None),
         ("[...s.items.slice(0, 3), ...s.items.slice(0, 2)]", Some(5)),
@@ -125,6 +128,12 @@ fn a_value_of_another_instance_does_not_follow_from_the_row_that_names_it() {
     let list = &page.views[&page.lists[0].view];
     assert_eq!(list.needs, [Need::Instances].into());
     assert!(!list.follows_from_rows());
+}
+
+#[test]
+fn the_members_of_the_own_space_need_no_other_instance() {
+    let page = page_of("<p>{members().length}</p>");
+    assert!(page.views.values().all(View::follows_from_rows));
 }
 
 #[test]

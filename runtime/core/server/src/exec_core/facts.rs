@@ -26,6 +26,8 @@ pub enum Need {
     Wish,
     /// It shows or reads other instances.
     Instances,
+    /// It embeds a pattern, and the page has [`Finished::Parts`].
+    Parts,
     /// It searches a text or by similarity.
     Search,
     /// It reads the answer to a request.
@@ -79,9 +81,11 @@ pub enum Step {
     /// One of these two, and the handler reads the time.
     Time,
     /// The handler looks for rows of a list by the value of a field. That there
-    /// is none follows only from the whole list or from an index.
+    /// is none follows only from the whole list or from an index. The handler can
+    /// also read the time.
     Lookup,
-    /// The handler reads a whole list.
+    /// The handler reads a whole list. It can also look for rows or read the
+    /// time.
     WholeList,
     /// The control calls a handler that the parent pattern passes in.
     Passed,
@@ -298,9 +302,12 @@ impl Facts<'_> {
             }
         }
         for template in plan.templates.values().filter(|t| t.view == id) {
-            let mut sites = client::projected::sites(&template.root).into_iter();
-            if sites.any(|site| matches!(site, TemplateNode::MemberView { .. })) {
-                needs.insert(Need::Instances);
+            for site in client::projected::sites(&template.root) {
+                if matches!(site, TemplateNode::MemberView { .. }) {
+                    needs.insert(Need::Instances);
+                } else if self.demand.project_children {
+                    needs.insert(Need::Parts);
+                }
             }
             let checked = |hole: &Hole| {
                 matches!(
@@ -351,10 +358,12 @@ impl Facts<'_> {
             // reference names.
             let elsewhere = match operation {
                 Operation::MyRole { reference, .. } => reference.is_some(),
-                Operation::Library { op, arguments, .. } => {
-                    let members = [LibraryOpId::SPACE_MEMBERS, LibraryOpId::VIEWER_MEMBERS];
-                    op.member_parts().is_some() || members.contains(op) && !arguments.is_empty()
-                }
+                // The first argument of `VIEWER_MEMBERS` is the viewer.
+                Operation::Library { op, arguments, .. } => match *op {
+                    LibraryOpId::SPACE_MEMBERS => !arguments.is_empty(),
+                    LibraryOpId::VIEWER_MEMBERS => arguments.len() > 1,
+                    op => op.member_parts().is_some(),
+                },
                 _ => false,
             };
             if elsewhere {
