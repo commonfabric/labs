@@ -264,8 +264,9 @@ the server withholds may follow only from the plan, which names the fields that
 a handler can read, and from the stored labels. It never follows from a value
 that the person may not read: not from its kind, a `null`, its length, or the
 branch that the handler would take. Then a person learns only that there is
-something that they may not read. A proposed rule of the CFC specification
-accepts that. It is not ruled yet, and step 5 waits for it.
+something that they may not read. The owner accepted that on December 25, 2026
+([Decisions](#decisions)). The CFC specification does not state it yet. Step 5
+still needs its own design with measurements.
 
 Steps 1 and 5 each get a test with two states that differ only in the hidden
 value. The person's page receives the same bytes in both, and the same controls
@@ -305,7 +306,7 @@ page's script may have 750,000 bytes before compression, and has about 740,000.
 
 ## Decisions
 
-The owner decided the first three on December 25, 2026.
+The owner decided these on December 25, 2026.
 
 1. A new row looks like every other row before it is confirmed. If the server
    refuses it, it goes away and the reason appears. For example, a new item
@@ -314,11 +315,14 @@ The owner decided the first three on December 25, 2026.
    that are sorted by time can then change places once. Step 3 uses this.
 3. The server may change from the rows of a list to finished views without a
    further rule. Step 1 uses this.
+4. In a long list, such as a chat or Topics, a press may show at once on some
+   rows while others wait for the server. A row that waits can reveal that it
+   contains something that the person may not read, but not what. Step 5 uses
+   this.
 
-One is open:
-
-4. May a control wait on one row and not on another, as described under "What
-   may reach the page"? Step 5 waits for this ruling of the CFC specification.
+The limit under [What may reach the page](#what-may-reach-the-page) applies to
+the fourth: what the server withholds follows from the plan and the stored
+labels, and never from the hidden value.
 
 ## How the counts were made
 
