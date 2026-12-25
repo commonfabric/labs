@@ -5,13 +5,13 @@ import type { JSXElement } from "@commonfabric/api";
 
 import type {
   BlobRef,
-  BoundReading,
   InstanceRef,
   Presence,
   Principal,
   RowRef,
   Text,
   TextRange,
+  Verb,
   Wish,
 } from "./authoring.ts";
 
@@ -111,6 +111,13 @@ type ShapeProps = NativeProps<{
   "stroke-opacity"?: string | number;
   transform?: string;
 }>;
+
+/**
+ * A bound handler that reads no more than `Event`. It has the properties of a
+ * `Verb` without its call signature. So a control that accepts one can still
+ * say what an inline arrow's parameter is.
+ */
+type BoundReading<Event> = Omit<Verb<Event>, never>;
 
 /**
  * A control's event handler: one that reads data the control sends, or one

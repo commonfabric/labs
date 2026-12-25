@@ -270,17 +270,9 @@ export interface HandlerContext {
 }
 
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> =
-  & ((event: Event) => void)
-  & { readonly [verb]: true }
-  & BoundReading<Event>;
-
-/**
- * A bound handler that reads no more than `Event`. Unlike a `Verb` it has no
- * call signature, so a control that accepts one can still say what an inline
- * arrow's parameter is.
- */
-export type BoundReading<Event> = {
+export type Verb<Event> = ((event: Event) => void) & {
+  readonly [verb]: true;
+  /** What the handler reads, for a type that has no call signature. */
   readonly [reads]: (event: Event) => void;
 };
 
