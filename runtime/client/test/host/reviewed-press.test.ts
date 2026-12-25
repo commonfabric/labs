@@ -1,0 +1,1295 @@
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+import { forwardActivation } from "@commonfabric/ui-handles";
+
+import {
+  type Attribute,
+  type Bytes,
+  type Change,
+  componentBindings,
+  decodeClientMessage,
+  encodeMessage,
+  type EventArgument,
+  type EventMessage,
+  type EventOutcome,
+  FrameReader,
+  FrameWriter,
+  type Reason,
+  RowClientHost,
+  type TemplateNode,
+  type TemplateRegistration,
+} from "../../src/mod.ts";
+import type { RenderBatch, SubmitResult } from "../../src/host/core-codec.ts";
+import type { RowTransportListener } from "../../src/host/transport.ts";
+import { readEnvelope } from "../../src/protocol/binary.ts";
+import { ReviewLabels, snapshotDigest } from "../../src/trusted/interaction.ts";
+import { gesturePayload } from "../../src/trusted/review.ts";
+import type { DomElement } from "../../src/render/dom.ts";
+import { testDom } from "../dom.ts";
+import {
+  binding,
+  element,
+  key,
+  listNode,
+  setHole,
+  template,
+} from "../fixtures.ts";
+
+const none = new Uint8Array();
+const plan = "a".repeat(64);
+const row = "b".repeat(64);
+
+/** Key of a list row, as the server names it. */
+const listRow = "c".repeat(64);
+const list = { instance: 1, list: 0 };
+
+/** Kind of the message with which the host ends the core's session. */
+const endSession = 0x47;
+
+/** Column of the text field, and of a text beside it. */
+type Values = Record<number, string>;
+
+const hex = (text: string) => new TextEncoder().encode(text).toHex();
+const eventId = (n: number) => hex("event-" + n);
+
+/**
+ * The labeled values of one row, as a first view or as a change of it. They
+ * belong to the view itself, or to a row of its list.
+ */
+function rows(
+  values: Values,
+  label: number,
+  change: boolean,
+  inList = false,
+): Bytes {
+  const w = new FrameWriter("payload");
+  w.u32(change ? 1 : 0);
+  if (change) w.u8(3);
+  for (const n of [1, 1, inList ? listNode.windowId : 0, 2]) w.u32(n);
+  w.u8(3);
+  w.u32(0);
+  w.blob(Uint8Array.of(label));
+  w.u8(2);
+  w.bytes(Uint8Array.fromHex(inList ? listRow : row));
+  w.bool(true);
+  w.u32(0);
+  const fields = Object.entries(values);
+  w.u32(fields.length);
+  for (const [column, value] of fields) {
+    w.u32(Number(column));
+    w.bool(true);
+    w.bool(false);
+    w.bool(true);
+    w.u8(4);
+    w.text(value);
+    for (const n of [1, 0, 0]) w.u32(n);
+  }
+  return w.finish();
+}
+
+/** What the evidence of a press says about the page that it was made on. */
+function readEvidence(evidence: Bytes) {
+  const r = new FrameReader(evidence, "payload");
+  r.u8();
+  const time = Number(r.u64());
+  r.u8();
+  r.bytes(32);
+  r.u32();
+  r.blob();
+  r.blob();
+  const owningRow = r.blob().toHex();
+  const positions = new FrameReader(r.blob(), "payload");
+  return {
+    time,
+    owningRow,
+    positions: { space: positions.u64(), user: positions.u64() },
+    seq: r.u64(),
+    digest: r.bytes(32).toHex(),
+  };
+}
+
+/** Stands in for the browser globals that a direct press reaches. */
+function browser(document: unknown) {
+  class Localized {
+    static readonly tag: string | undefined = undefined;
+    static [Symbol.hasInstance](value: unknown) {
+      return typeof value === "object" && value !== null &&
+        "localName" in value &&
+        (this.tag === undefined || value.localName === this.tag);
+    }
+  }
+  class MouseInput extends Event {
+    readonly button = 0;
+    readonly detail: number;
+    constructor(type: string, detail = 1) {
+      super(type, { bubbles: true, cancelable: true });
+      this.detail = detail;
+    }
+  }
+  class PointerInput extends MouseInput {
+    readonly isPrimary = true;
+    readonly pointerId = 1;
+    readonly pointerType = "mouse";
+  }
+  const values = {
+    document,
+    Element: Localized,
+    HTMLButtonElement: class extends Localized {
+      static override readonly tag = "button";
+    },
+    KeyboardEvent: class extends Event {},
+    MouseEvent: MouseInput,
+    PointerEvent: PointerInput,
+    navigator: { userActivation: { isActive: true } },
+  };
+  const before = Object.keys(values).map((name) =>
+    [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const
+  );
+  for (const [name, value] of Object.entries(values)) {
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+  }
+  return {
+    PointerInput,
+    [Symbol.dispose]() {
+      for (const [name, descriptor] of before) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else Reflect.deleteProperty(globalThis, name);
+      }
+    },
+  };
+}
+
+/** One delivery of the view. */
+interface Held {
+  readonly seq: bigint;
+  readonly positions: { readonly space: bigint; readonly user: bigint };
+}
+
+/** An event as the browser marks one that a person made. */
+function trusted(event: Event, target: DomElement | EventTarget): Event {
+  return new Proxy(event, {
+    get(source, name) {
+      if (name === "isTrusted") return true;
+      if (name === "eventPhase") return Event.AT_TARGET;
+      if (name === "composedPath") return () => [target];
+      const value = Reflect.get(source, name, source);
+      return typeof value === "function" ? value.bind(source) : value;
+    },
+  });
+}
+
+interface PageOptions {
+  /** The core answers later. */
+  readonly inWorker?: boolean;
+
+  /** A trusted surface confirms each press. */
+  readonly confirmed?: boolean;
+
+  /** The page also has a list, whose rows have two reviewed buttons. */
+  readonly withList?: boolean;
+
+  /** The handler of the field writes to another space than the page's. */
+  readonly elsewhere?: boolean;
+
+  /** The page also has a field that names what stands beside the first one. */
+  readonly withName?: boolean;
+}
+
+/**
+ * Mounts a page with a text field, a text beside it and a reviewed button that
+ * discloses the given columns. The test decides what the core and the server
+ * answer.
+ */
+async function page(
+  discloses: readonly number[] = [0],
+  reports: "change" | "input" = "input",
+  { inWorker, confirmed, withList, elsewhere, withName }: PageOptions = {},
+) {
+  const { document, root } = testDom();
+  const globals = browser(confirmed ? undefined : document);
+
+  /** What the trusted surface showed for each press. */
+  const confirmations: Record<string, unknown>[] = [];
+  const sent: EventMessage[] = [];
+  const refusals: Reason[] = [];
+  const errors: unknown[] = [];
+  const made = new Map<string, number>();
+  const frames = new Set<() => void>();
+
+  /** What the page does 150 ms after a press, as long as it waits. */
+  const signs = new Set<() => void>();
+  let listener: RowTransportListener | undefined;
+  let request = 0;
+  let now = 1000;
+
+  // The scripted core. A reply names its batch, which the codec looks up.
+  const batches: (RenderBatch | SubmitResult)[] = [];
+  const reply = (batch?: RenderBatch | SubmitResult) => {
+    const w = new FrameWriter();
+    w.u8(0);
+    if (batch) w.u32(batches.push(batch) - 1);
+    const bytes = w.finish();
+    return inWorker ? Promise.resolve(bytes) : bytes;
+  };
+  const batch = (payload: Bytes) =>
+    batches[new FrameReader(payload, "payload").u32()];
+  const constant = (value: number): Attribute => ({ kind: "Constant", value });
+  const edit = {
+    ...binding(),
+    arguments: new Map<number, EventArgument>([
+      [0, { kind: "Payload", name: "value" }],
+    ]),
+  };
+  const surface: [string, Attribute][] = [
+    ["data-ui-pattern", constant(0)],
+    ["data-ui-event-integrity", constant(0)],
+    ["data-ui-action", constant(1)],
+  ];
+  const target = (node: number, discloses: readonly number[]) =>
+    ({
+      kind: "Reviewed",
+      handler: 1,
+      node,
+      templateHash: row,
+      discloses,
+    }) as const;
+  const reviewed = (node: number, holes: readonly number[]) =>
+    element("button", [], surface, [
+      ["click", { ...binding(), target: target(node, holes) }],
+    ]);
+  const name: TemplateNode = {
+    kind: "Component",
+    component: "cf-input",
+    properties: new Map(surface),
+    events: new Map([["cf-submit", { ...edit, target: target(7, [1]) }]]),
+    children: [],
+  };
+  const constants = new Map([[0, "Letter"], [1, "Send"]]);
+  let templates: TemplateRegistration[] = [{
+    key: key(1, plan),
+    definition: template({
+      kind: "Fragment",
+      children: [
+        element("input", [], [["value", { kind: "Hole", hole: 0 }]], [
+          [reports, edit],
+        ]),
+        element("b", [{ kind: "Hole", hole: 1 }]),
+        reviewed(3, discloses),
+        ...withList ? [listNode] : [],
+        ...withName ? [name] : [],
+      ],
+    }, [{ kind: "ComponentProperty", property: "value" }, { kind: "Text" }]),
+    constants,
+  }, {
+    key: key(2, plan),
+    definition: template({
+      kind: "Fragment",
+      children: [
+        element("i", [{ kind: "Hole", hole: 0 }]),
+        reviewed(5, [0]),
+        reviewed(6, [0]),
+      ],
+    }, [{ kind: "Text" }]),
+    constants,
+  }];
+  let changes: Change[] = [{
+    kind: "Mount",
+    instance: 1,
+    templateKey: key(1, plan),
+    parent: { kind: "root" },
+  }];
+  const take = () => {
+    const taken = { templates, changes };
+    templates = [];
+    changes = [];
+    return taken;
+  };
+  /** What the core shows at once for the next events, before any answer. */
+  const predictions: Change[][] = [];
+  let events = 0;
+
+  /** The gestures that the core has taken, in order. */
+  const taken: unknown[] = [];
+
+  /** Events that the next delivery shows as failed. */
+  const failed = new Set<string>();
+
+  /** The newest delivery of the view when each event was sent. */
+  const heldAt = new Map<string, Held>();
+  let held: Held = { seq: 0n, positions: { space: 10n, user: 1n } };
+
+  const host = new RowClientHost({
+    document,
+    root,
+    sessionId: hex("session"),
+    transport: {
+      welcome: {
+        kind: "welcome",
+        principal: "viewer",
+        interaction: Uint8Array.of(1),
+        expires: 1000n,
+        retryWindowMs: 100n,
+        token: none,
+        renewalNonce: none,
+        limits: { message: 100_000, window: 100, eventsPerSecond: 10 },
+        serverSignature: none,
+      },
+      listen(next) {
+        listener = next;
+        next.connected(true);
+        return () => {};
+      },
+      send(bytes) {
+        const message = decodeClientMessage(bytes);
+        if (message.kind === "event") {
+          sent.push(message);
+          heldAt.set(message.clientEventId, held);
+        }
+        if (message.kind === "subscribe") request = message.requestId;
+        return true;
+      },
+      close() {},
+    },
+    core: {
+      deliver: (bytes) =>
+        // A new session has no values of its own to return.
+        reply(
+          readEnvelope(bytes).kind === endSession ? undefined : { changes: [] },
+        ),
+      submit: (_bytes, createdAtMs) =>
+        reply({
+          subId: 1,
+          event: {
+            kind: "event",
+            clientEventId: eventId(++events),
+            space: elsewhere ? row : plan,
+            instance: row,
+            handler: 1,
+            arguments: none,
+            sessionValues: none,
+            createdAtMs,
+            dependencies: [],
+          },
+          changes: [...take().changes, ...predictions.shift() ?? []],
+        }),
+      tick: () => reply(take()),
+      unsubscribe: () => reply({ changes: [] }),
+    },
+    codec: {
+      encodeGesture({ payload }) {
+        taken.push(payload?.value ?? "press");
+        return none;
+      },
+      decodeSubmit: batch,
+      decodeChanges: batch,
+      encodeDelivery: (bytes) => bytes,
+      decodeDelivery(_payload, _ordinal, cancel) {
+        for (const id of failed) {
+          failed.delete(id);
+          cancel?.(id);
+        }
+        return [plan];
+      },
+    },
+    entryCounter: { count() {} },
+    clock: { now: () => now },
+    scheduler: {
+      requestFrame(run) {
+        frames.add(run);
+        return () => frames.delete(run);
+      },
+      delay(run, ms) {
+        if (ms === 150) {
+          signs.add(run);
+          return () => signs.delete(run);
+        }
+        // Nothing that these tests expect waits for a real delay.
+        const timer = ms ? undefined : setTimeout(run);
+        return () => clearTimeout(timer);
+      },
+    },
+    renderer: {
+      components: { ...componentBindings, register: undefined },
+      onRefused: ({ reason }) => refusals.push(reason),
+    },
+    ...confirmed
+      ? {
+        confirmReview(review) {
+          confirmations.push(review.disclosed_bindings);
+          return Promise.resolve({
+            payload: gesturePayload(review, {}, now),
+            key: none,
+            signature: none,
+          });
+        },
+      }
+      : {},
+    onInvocation: made.set.bind(made),
+    onError: (error) => errors.push(error),
+    onRenderIssues: (issues) => issues.length && errors.push(issues),
+  });
+  host.subscribe({
+    subId: 1,
+    space: plan,
+    instance: row,
+    view: 1,
+    window: { cursor: none, count: 50 },
+    parameters: none,
+    includeChanges: false,
+  });
+
+  /** Lets every reply of the core arrive. */
+  const settled = () => new Promise<void>((resolve) => setTimeout(resolve));
+
+  const labels = new ReviewLabels();
+  let seq = 0n;
+  const tables = { plans: none, identifiers: none, labels: none };
+  const known = new Map<string, string>();
+  /** The core sends a value to the page only when it changes. */
+  const show = (values: Values) => {
+    for (const [hole, value] of Object.entries(values)) {
+      if (known.get(hole) === value) continue;
+      known.set(hole, value);
+      changes.push(setHole(1, Number(hole), value));
+    }
+  };
+  const paint = () => {
+    for (const run of frames) {
+      frames.delete(run);
+      run();
+    }
+  };
+  /** Delivers the whole view, as at the start of a connection. */
+  const first = (values: Values) => {
+    const view = rows(values, 7, false);
+    labels.apply(view, false);
+    show(values);
+    held = { ...held, seq: ++seq };
+    listener!.receive(encodeMessage({
+      kind: "first",
+      seq,
+      subId: 1,
+      requestId: request,
+      positions: held.positions,
+      rows: view,
+      supportRows: none,
+      ...tables,
+    }));
+    paint();
+  };
+  first({ 0: "", 1: "$10" });
+  await settled();
+  paint();
+  await settled();
+  const [field] = root.elements("input");
+  const [text] = root.elements("b");
+  const pointer = (type: string, target: typeof field, detail?: number) =>
+    target.dispatch(trusted(new globals.PointerInput(type, detail), target));
+
+  return {
+    host,
+    sent,
+    taken,
+    refusals,
+    made,
+    predictions,
+    confirmations,
+    change: (next: Change) => changes.push(next),
+
+    /** Lets the next event show a new row, under a key of the core's own. */
+    addRow(text: string) {
+      predictions.push([
+        {
+          kind: "Mount",
+          instance: 2,
+          templateKey: key(2, plan),
+          parent: { kind: "list-item", list },
+        },
+        { kind: "ListInsert", list, key: "draft", item: 2 },
+        setHole(2, 0, text),
+      ]);
+    },
+
+    field,
+    text,
+    settled,
+    paint,
+    connected: (value: boolean) => listener!.connected(value),
+
+    /** Gets the view again on a new connection. */
+    async reconnect(values: Values) {
+      listener!.connected(true);
+      await settled();
+      seq = 0n;
+      first(values);
+      await settled();
+    },
+    later: () => now += 1000,
+
+    /** Whether a button has the sign of a press that waits, 150 ms later. */
+    marked(index = 0) {
+      for (const run of signs) if (signs.delete(run)) run();
+      return root.elements("button")[index].getAttribute("aria-busy") ===
+        "true";
+    },
+
+    /** Types into the field. One that reports `input` does so at once. */
+    type(value: string) {
+      field.value = value;
+      field.dispatch(new Event("input"));
+    },
+
+    /** Makes a gesture that has nothing to do with the field. */
+    unrelated() {
+      host.submit({
+        instance: 1,
+        bindingIndex: 0,
+        eventType: "click",
+        handles: {},
+        payload: { value: "Unrelated" },
+      });
+    },
+
+    /** Leaves the field, which then reports `change`. */
+    leave: () => field.dispatch(new Event("change")),
+
+    /** Enters a name, which is the input of a press that shows the old one. */
+    async enter(value: string) {
+      const [target] = root.elements("cf-input");
+      const component = Object.assign(new EventTarget(), {
+        dispatchEvent: (event: Event) => target.dispatch(event),
+      });
+      const down = Object.assign(new Event("keydown", { cancelable: true }), {
+        key: "Enter",
+        repeat: false,
+        isComposing: false,
+      });
+      const submit = new CustomEvent("cf-submit", { detail: { value } });
+      Object.defineProperty(submit, "currentTarget", { value: component });
+      forwardActivation(component, trusted(down, component), submit);
+      await settled();
+    },
+
+    /**
+     * Presses the button, or a later one of the page, with what happens before
+     * the person lets go.
+     */
+    async press(meanwhile = () => {}, index = 0) {
+      const target = root.elements("button")[index];
+      pointer("pointerdown", target);
+      meanwhile();
+      pointer("click", target);
+      await settled();
+    },
+
+    /** Delivers values and outcomes, and paints them unless told not to. */
+    deliver(
+      values: Values,
+      outcomes: EventOutcome[] = [],
+      { label = 7, painted = true, inList = false, user = 1n } = {},
+    ) {
+      const change = Object.keys(values).length > 0;
+      const delta = rows(values, label, true, inList);
+      if (change) labels.apply(delta, true);
+      if (!inList) show(values);
+      seq++;
+      if (change) held = { seq, positions: { space: 10n + seq, user } };
+      for (const { kind, clientEventId } of outcomes) {
+        if (kind !== "committed") failed.add(clientEventId);
+      }
+      listener!.receive(encodeMessage({
+        kind: "frame",
+        seq,
+        deltas: change ? [{ subId: 1, positions: held.positions, delta }] : [],
+        outcomes,
+        ...tables,
+      }));
+      if (painted) paint();
+    },
+
+    /**
+     * Expects the evidence of an event to cover exactly these texts, as the
+     * newest delivery held them when the event was sent.
+     */
+    expectSigned(
+      event: EventMessage | undefined,
+      disclosed: Record<string, string>,
+      { time = 1000, inList = false } = {},
+    ) {
+      const bindings = labels.bindings({
+        view: 1,
+        template: inList ? listNode.windowId : 0,
+        owningRow: inList ? listRow : undefined,
+        planHash: plan,
+        columns: new Map(Object.keys(disclosed).map((n) => [n, Number(n)])),
+        disclosed,
+      }, "confirmed");
+      if (!bindings || !event?.evidence) throw new Error("Nothing is signed");
+      expect(readEvidence(event.evidence)).toEqual({
+        time,
+        owningRow: inList ? listRow : row,
+        ...heldAt.get(event.clientEventId),
+        digest: snapshotDigest(bindings).toHex(),
+      });
+    },
+
+    [Symbol.asyncDispose]: async () => {
+      await host.close();
+      globals[Symbol.dispose]();
+      expect(errors).toEqual([]);
+    },
+  };
+}
+
+/** The outcome of an event that the server committed at these positions. */
+const committed = (n: number, positions = { space: 1n }): EventOutcome => ({
+  kind: "committed",
+  clientEventId: eventId(n),
+  generation: 1n,
+  positions,
+  minted: [],
+  result: { kind: "value", value: { kind: "unit" } },
+});
+
+const refused = (n: number): EventOutcome => ({
+  kind: "refused",
+  clientEventId: eventId(n),
+  generation: 1n,
+  reason: { class: "policy" },
+});
+
+describe("a press on a reviewed control", () => {
+  it("is sent at once when the server holds what the control shows", async () => {
+    await using f = await page([1]);
+    await f.press();
+    expect(f.sent).toHaveLength(1);
+    f.expectSigned(f.sent[0], { 1: "$10" });
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("waits for the answer to typed text, with the later letters", async () => {
+    await using f = await page();
+    f.type("Hello");
+    await f.press();
+    f.type("Hello!");
+    expect(f.sent).toHaveLength(1);
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    expect(f.sent).toHaveLength(3);
+    f.expectSigned(f.sent[1], { 0: "Hello" });
+    expect(f.sent[2].evidence).toBeUndefined();
+    expect(f.field.value).toBe("Hello!");
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("waits in the same way for a core in a worker", async () => {
+    await using f = await page([0], "input", { inWorker: true });
+    f.type("Hello");
+    await f.press();
+    f.type("Hello!");
+    await f.settled();
+    expect(f.sent).toHaveLength(1);
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    await f.settled();
+    await f.settled();
+    expect(f.sent).toHaveLength(3);
+    f.type("Hello!!");
+    await f.settled();
+    expect(f.taken).toEqual(["Hello", "press", "Hello!", "Hello!!"]);
+    f.expectSigned(f.sent[1], { 0: "Hello" });
+    expect(f.sent[2].evidence).toBeUndefined();
+    expect(f.refusals).toEqual([]);
+  });
+
+  for (const inWorker of [false, true]) {
+    const where = inWorker ? " with a core in a worker" : "";
+    it(`marks the button until the answer${where}`, async () => {
+      await using f = await page([0], "input", { inWorker });
+      f.type("Hello");
+      await f.press();
+      expect(f.sent).toHaveLength(1);
+      expect(f.marked()).toBe(true);
+      f.deliver({ 0: "Hello" }, [committed(1)]);
+      await f.settled();
+      await f.settled();
+      expect(f.sent).toHaveLength(2);
+      expect(f.marked()).toBe(true);
+      f.deliver({}, [committed(2)]);
+      await f.settled();
+      expect(f.marked()).toBe(false);
+    });
+
+    it(`ends the sign of a press that it refuses${where}`, async () => {
+      await using f = await page([0], "input", { inWorker });
+      f.type("Hello");
+      await f.press();
+      expect(f.marked()).toBe(true);
+      // The page has to paint this before it can refuse the press.
+      f.deliver({ 1: "$20" }, [], { painted: false });
+      f.connected(false);
+      await f.settled();
+      await f.settled();
+      expect(f.refusals).toHaveLength(1);
+      expect(f.marked()).toBe(false);
+    });
+  }
+
+  it("marks the button of a gesture that waits behind another", async () => {
+    await using f = await page([0], "input", { withList: true });
+    f.addRow("Bread");
+    f.unrelated();
+    f.deliver({}, [committed(1)]);
+    f.type("Hello");
+    await f.press();
+    await f.press(undefined, 1);
+    expect(f.sent).toHaveLength(2);
+    expect([f.marked(0), f.marked(1)]).toEqual([true, true]);
+  });
+
+  it("shows nothing that a waiting press would do", async () => {
+    await using f = await page();
+    f.type("Hello");
+    f.predictions.push([setHole(1, 1, "Sent")]);
+    await f.press();
+    f.paint();
+    expect(f.text.textContent).toBe("$10");
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    expect(f.text.textContent).toBe("Sent");
+    expect(f.sent).toHaveLength(2);
+  });
+
+  it("is refused when another text took the place of the typed one", async () => {
+    await using f = await page();
+    f.type("Hello");
+    await f.press();
+    f.deliver({ 0: "Goodbye" }, [committed(1)]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("Goodbye");
+    await f.press();
+    f.expectSigned(f.sent[1], { 0: "Goodbye" });
+  });
+
+  for (const painted of [true, false]) {
+    const when = painted ? "after" : "before";
+    it(`shows what the core kept of a text when pressed ${when} its paint`, async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliver({ 0: "Hello" }, [committed(1)]);
+      f.type("Hello ");
+      f.deliver({ 0: "Hello" }, [committed(2)], { painted });
+      await f.press();
+      f.paint();
+      expect(f.sent).toHaveLength(2);
+      expect(f.refusals).toHaveLength(1);
+      expect(f.field.value).toBe("Hello");
+      await f.press();
+      f.expectSigned(f.sent[2], { 0: "Hello" });
+      expect(f.refusals).toHaveLength(1);
+    });
+  }
+
+  it("is refused without replacing a text that the server refused", async () => {
+    await using f = await page();
+    f.type("Hello");
+    await f.press();
+    f.deliver({}, [refused(1)]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("Hello");
+  });
+
+  it("counts a text that the field reports only because of the press", async () => {
+    await using f = await page([0], "change");
+    f.type("Hello");
+    await f.press(f.leave);
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    expect(f.sent).toHaveLength(2);
+    f.expectSigned(f.sent[1], { 0: "Hello" });
+    expect(f.refusals).toEqual([]);
+  });
+
+  for (const predicted of [true, false]) {
+    const by = predicted ? "the core's prediction" : "the server's answer";
+    describe(`that makes a field report its text, with ${by}`, () => {
+      it("is refused when that changes another disclosed value", async () => {
+        await using f = await page([1], "change");
+        if (predicted) f.predictions.push([setHole(1, 1, "$1000")]);
+        f.type("2");
+        await f.press(() => {
+          f.leave();
+          if (!predicted) {
+            f.deliver({ 0: "2", 1: "$1000" }, [committed(1)]);
+          }
+        });
+        expect(f.text.textContent).toBe("$1000");
+        expect(f.sent).toHaveLength(1);
+        expect(f.refusals).toHaveLength(1);
+      });
+
+      it("is refused when that changes the text", async () => {
+        await using f = await page([0], "change");
+        if (predicted) f.predictions.push([setHole(1, 0, "I pay 1000")]);
+        f.type("I pay 10");
+        await f.press(f.leave);
+        f.deliver({ 0: "I pay 1000" }, [committed(1)]);
+        expect(f.field.value).toBe("I pay 1000");
+        expect(f.sent).toHaveLength(1);
+        expect(f.refusals).toHaveLength(1);
+      });
+    });
+  }
+
+  it("does not disclose a text that the field has not reported", async () => {
+    await using f = await page([0], "change");
+    f.type("Do not pay");
+    await f.press();
+    expect(f.sent).toEqual([]);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("Do not pay");
+  });
+
+  it("is refused when the label behind the same text changes", async () => {
+    await using f = await page([0, 1]);
+    f.type("Hello");
+    await f.press();
+    f.deliver({ 1: "$10" }, [], { label: 8 });
+    f.deliver({ 0: "Hello" }, [committed(1)], { label: 8 });
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toHaveLength(1);
+  });
+
+  it("is refused when that label changes before the host takes the press", async () => {
+    await using f = await page([1], "input", { inWorker: true });
+    f.deliver({ 1: "$10" }, [], { label: 8 });
+    await f.press();
+    await f.settled();
+    expect(f.sent).toEqual([]);
+    expect(f.refusals).toHaveLength(1);
+  });
+
+  it("is refused when the connection breaks while it waits", async () => {
+    await using f = await page();
+    f.type("Hello");
+    await f.press();
+    f.connected(false);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("Hello");
+  });
+
+  it("ends without a message when the person leaves the view", async () => {
+    await using f = await page();
+    f.type("Hello");
+    await f.press();
+    f.host.unmount(1);
+    f.paint();
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("ends a second press without a message when the first removes the control", async () => {
+    await using f = await page();
+    f.type("Hello");
+    await f.press();
+    await f.press();
+    f.predictions.push([{ kind: "Unmount", instance: 1 }]);
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    expect(f.sent).toHaveLength(2);
+    expect(f.refusals).toEqual([]);
+  });
+
+  for (const typed of [true, false]) {
+    const first = typed ? "waited itself" : "was sent at once";
+    describe(`made again before the first one's answer, when that ${first}`, () => {
+      /** Presses twice, and returns the number of the first press's event. */
+      async function twice(f: Awaited<ReturnType<typeof page>>) {
+        if (typed) f.type("Hello");
+        await f.press();
+        await f.press();
+        if (typed) f.deliver({ 0: "Hello" }, [committed(1)]);
+        return typed ? 2 : 1;
+      }
+      const shown = { 0: typed ? "Hello" : "" };
+
+      it("is sent once the answer leaves it possible", async () => {
+        await using f = await page();
+        const n = await twice(f);
+        expect(f.sent).toHaveLength(n);
+        f.deliver({ 1: "$10" }, [committed(n)]);
+        expect(f.sent).toHaveLength(n + 1);
+        f.expectSigned(f.sent[n], shown);
+      });
+
+      it("ends without a message when the first changed what it shows", async () => {
+        await using f = await page();
+        const n = await twice(f);
+        f.deliver({ 0: "Another" }, [committed(n)]);
+        expect(f.sent).toHaveLength(n);
+        expect(f.refusals).toEqual([]);
+        await f.press();
+        f.expectSigned(f.sent[n], { 0: "Another" });
+      });
+
+      it("ends the third in the same way", async () => {
+        await using f = await page();
+        const n = await twice(f);
+        await f.press();
+        f.deliver({ 0: "Another" }, [committed(n)]);
+        expect(f.sent).toHaveLength(n);
+        expect(f.refusals).toEqual([]);
+      });
+
+      it("is sent at once after another gesture between the two", async () => {
+        await using f = await page();
+        if (typed) f.type("Hello");
+        await f.press();
+        f.unrelated();
+        await f.press();
+        if (typed) f.deliver({ 0: "Hello" }, [committed(1)]);
+        const n = typed ? 4 : 3;
+        expect(f.sent).toHaveLength(n);
+        f.expectSigned(f.sent[n - 1], shown);
+      });
+
+      it("is refused when the connection breaks before the answer", async () => {
+        await using f = await page();
+        const n = await twice(f);
+        f.type("Later");
+        const before = f.taken.length;
+        f.connected(false);
+        expect(f.sent).toHaveLength(n);
+        expect(f.refusals).toHaveLength(1);
+        expect(f.taken.slice(before)).toEqual(["Later"]);
+      });
+    });
+  }
+
+  it("waits for a first one that the worker has yet to answer", async () => {
+    await using f = await page([0], "input", { inWorker: true });
+    await Promise.all([f.press(), f.press()]);
+    f.paint();
+    await f.settled();
+    f.paint();
+    await f.settled();
+    expect(f.sent).toHaveLength(1);
+    f.deliver({ 0: "Another" }, [committed(1)]);
+    f.paint();
+    await f.settled();
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("ends without a message after a first one that the server refused", async () => {
+    await using f = await page([1]);
+    await f.press();
+    await f.press();
+    f.deliver({ 1: "$20" }, [refused(1)]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("is refused after a first one whose failure has no message", async () => {
+    await using f = await page([1]);
+    await f.press();
+    await f.press();
+    f.deliver({ 1: "$20" }, [
+      { kind: "fault", clientEventId: eventId(1), generation: 1n },
+    ]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toHaveLength(1);
+  });
+
+  it("does not wait for an earlier one that showed something else", async () => {
+    await using f = await page([1]);
+    await f.press();
+    f.deliver({ 1: "$20" });
+    await f.press();
+    expect(f.sent).toHaveLength(2);
+    f.expectSigned(f.sent[1], { 1: "$20" });
+  });
+
+  it("does not wait for an earlier one with another input", async () => {
+    await using f = await page([0], "input", { withName: true });
+    await f.enter("New");
+    await f.enter("Newer");
+    expect(f.sent).toHaveLength(2);
+    f.expectSigned(f.sent[1], { 1: "$10" });
+  });
+
+  it("follows that one when both waited", async () => {
+    await using f = await page([0], "input", { withName: true });
+    f.type("Hello");
+    f.predictions.push([setHole(1, 1, "$20")]);
+    f.unrelated();
+    f.paint();
+    await f.enter("New");
+    await f.enter("Newer");
+    expect(f.sent).toHaveLength(2);
+    f.deliver({ 1: "$20" }, [committed(1), committed(2)]);
+    expect(f.sent).toHaveLength(4);
+    f.expectSigned(f.sent[2], { 1: "$20" });
+    f.expectSigned(f.sent[3], { 1: "$20" });
+  });
+
+  it("ends without a message after an earlier one with the same input", async () => {
+    await using f = await page([0], "input", { withName: true });
+    await f.enter("New");
+    await f.enter("New");
+    f.deliver({ 1: "New" }, [committed(1)]);
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toEqual([]);
+  });
+
+  it("waits for another value beside a text that is confirmed", async () => {
+    await using f = await page([0, 1]);
+    f.type("Pay");
+    f.deliver({ 0: "Pay" }, [committed(1)]);
+    f.type("Pay ");
+    f.type("Pay");
+    f.deliver({}, [committed(2), committed(3)]);
+    f.predictions.push([setHole(1, 1, "$20")]);
+    f.unrelated();
+    f.paint();
+    await f.press();
+    expect(f.sent).toHaveLength(4);
+    expect(f.refusals).toEqual([]);
+    f.deliver({ 1: "$20" }, [committed(4)]);
+    expect(f.refusals).toEqual([]);
+    f.expectSigned(f.sent[4], { 0: "Pay", 1: "$20" });
+  });
+
+  it("does not wait for those of other controls with the same text", async () => {
+    await using f = await page([0], "input", { withList: true });
+    f.addRow("Bob");
+    f.type("Bob");
+    f.deliver({ 0: "Bob" }, [committed(1)]);
+    f.change({ kind: "Rekey", list, from: "draft", to: listRow });
+    f.deliver({ 0: "Bob" }, [], { inList: true });
+    await f.press();
+    await f.press(undefined, 2);
+    await f.press(undefined, 1);
+    f.expectSigned(f.sent[1], { 0: "Bob" });
+    f.expectSigned(f.sent[2], { 0: "Bob" }, { inList: true });
+    f.expectSigned(f.sent[3], { 0: "Bob" }, { inList: true });
+  });
+
+  it("goes before a letter that the core had yet to take", async () => {
+    await using f = await page([0], "input", { inWorker: true });
+    f.type("Hello");
+    await f.press();
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    f.type("Hello!");
+    for (let i = 0; i < 3; i++) {
+      await f.settled();
+      f.paint();
+    }
+    await f.settled();
+    expect(f.taken).toEqual(["Hello", "press", "Hello!"]);
+  });
+
+  it("is refused with a message directly after an answered one", async () => {
+    await using f = await page();
+    await f.press();
+    f.deliver({ 1: "$20" }, [committed(1)]);
+    const second = f.press();
+    f.deliver({ 0: "Goodbye" });
+    await second;
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toHaveLength(1);
+  });
+
+  it("is refused with a message although an answered one showed the same", async () => {
+    await using f = await page();
+    f.type("Hello");
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    await f.press();
+    f.deliver({ 1: "$10" }, [committed(2)]);
+    f.type("Hell");
+    f.type("Hello");
+    f.deliver({ 0: "Hell" }, [committed(3)]);
+    await f.press();
+    f.deliver({ 0: "Goodbye" }, [committed(4)]);
+    expect(f.sent).toHaveLength(4);
+    expect(f.refusals).toHaveLength(1);
+  });
+
+  it("is refused after an earlier one that showed something else", async () => {
+    await using f = await page();
+    f.type("Hello");
+    await f.press();
+    f.type("Hello ");
+    await f.press();
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    f.deliver({}, [committed(2), committed(3)]);
+    expect(f.sent).toHaveLength(3);
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("Hello");
+  });
+
+  it("is refused at once when no answer can confirm the text", async () => {
+    await using f = await page();
+    f.type("Hello");
+    f.deliver({}, [committed(1)]);
+    f.unrelated();
+    await f.press();
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("");
+  });
+
+  describe("when the rows of a letter come after its answer", () => {
+    for (const late of [{ space: 13n }, { space: 1n, user: 2n }]) {
+      const where = "user" in late ? "person's own state" : "space";
+      it(`keeps the text until the ${where} arrives`, async () => {
+        await using f = await page();
+        f.type("Hello");
+        f.deliver({}, [committed(1, late)]);
+        await f.press();
+        expect(f.sent).toHaveLength(1);
+        expect(f.refusals).toHaveLength(1);
+        expect(f.field.value).toBe("Hello");
+        f.deliver({ 0: "Hello" }, [], { user: 2n });
+        await f.press();
+        f.expectSigned(f.sent[1], { 0: "Hello" });
+      });
+    }
+
+    it("gives the text up at the second refusal", async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliver({}, [committed(1, { space: 13n })]);
+      await f.press();
+      expect(f.field.value).toBe("Hello");
+      await f.press();
+      expect(f.refusals).toHaveLength(2);
+      expect(f.field.value).toBe("");
+      await f.press();
+      f.expectSigned(f.sent[1], { 0: "" });
+    });
+
+    it("shows what the core has after a later gesture", async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliver({ 0: "Hello" }, [committed(1)]);
+      f.type("Hello!");
+      f.deliver({}, [committed(2, { space: 13n })]);
+      f.predictions.push([setHole(1, 0, "")]);
+      f.unrelated();
+      expect(f.field.value).toBe("");
+      f.change(setHole(1, 0, "Hello"));
+      f.deliver({}, [refused(3)]);
+      expect(f.field.value).toBe("Hello");
+    });
+
+    it("gives the text up once they arrive without it", async () => {
+      await using f = await page();
+      f.type("Hello");
+      f.deliver({}, [committed(1, { space: 13n })]);
+      f.deliver({ 1: "$20" });
+      await f.press();
+      expect(f.refusals).toHaveLength(1);
+      expect(f.field.value).toBe("");
+    });
+  });
+
+  it("gives up a text that the view of a new connection does not have", async () => {
+    await using f = await page();
+    f.type("Hello");
+    f.deliver({}, [committed(1, { space: 100n })]);
+    f.connected(false);
+    await f.reconnect({ 0: "", 1: "$10" });
+    await f.press();
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("");
+  });
+
+  it("gives up a text whose answer tells of another space", async () => {
+    await using f = await page([0], "input", { elsewhere: true });
+    f.type("Hello");
+    f.deliver({}, [committed(1, { space: 100n })]);
+    await f.press();
+    expect(f.refusals).toHaveLength(1);
+    expect(f.field.value).toBe("");
+  });
+
+  it("names a new row as the server does", async () => {
+    await using f = await page([0], "input", { withList: true });
+    f.addRow("Bob");
+    f.host.submit({
+      instance: 1,
+      bindingIndex: 0,
+      eventType: "click",
+      handles: {},
+    });
+    await f.press(undefined, 1);
+    expect(f.sent).toHaveLength(1);
+    f.change({ kind: "Rekey", list, from: "draft", to: listRow });
+    f.deliver({ 0: "Bob" }, [committed(1)], { inList: true, painted: false });
+    expect(f.refusals).toEqual([]);
+    f.expectSigned(f.sent[1], { 0: "Bob" }, { inList: true });
+  });
+
+  it("works again on the connection after the one it was refused on", async () => {
+    await using f = await page([1]);
+    await f.press(() => f.connected(false));
+    expect(f.sent).toEqual([]);
+    expect(f.refusals).toHaveLength(1);
+    await f.reconnect({ 0: "", 1: "$10" });
+    await f.press();
+    f.expectSigned(f.sent[0], { 1: "$10" });
+  });
+
+  it("is refused when the connection breaks before the core takes it", async () => {
+    await using f = await page([1], "input", { inWorker: true });
+    f.type("Hello");
+    await f.press(() => queueMicrotask(() => f.connected(false)));
+    await f.settled();
+    expect(f.sent).toHaveLength(1);
+    expect(f.refusals).toHaveLength(1);
+  });
+
+  it("names the time at which the person pressed", async () => {
+    await using f = await page();
+    f.type("Hello");
+    await f.press();
+    f.later();
+    f.deliver({ 0: "Hello" }, [committed(1)]);
+    f.expectSigned(f.sent[1], { 0: "Hello" }, { time: 1000 });
+    expect([...f.made]).toEqual([[eventId(1), 1000], [eventId(2), 1000]]);
+  });
+
+  describe("that a trusted surface confirms", () => {
+    it("discloses the typed text", async () => {
+      await using f = await page([0], "input", { confirmed: true });
+      f.type("Hello");
+      f.deliver({ 0: "Hello" }, [committed(1)]);
+      await f.press();
+      expect(f.confirmations).toEqual([{ 0: "Hello" }]);
+      f.expectSigned(f.sent[1], { 0: "Hello" });
+    });
+
+    it("opens it for a text that the person typed again", async () => {
+      await using f = await page([0], "input", { confirmed: true });
+      f.type("Hello");
+      f.deliver({ 0: "Hello" }, [committed(1)]);
+      f.type("Hell");
+      f.type("Hello");
+      f.deliver({}, [committed(2), committed(3)]);
+      await f.press();
+      expect(f.confirmations).toEqual([{ 0: "Hello" }]);
+      expect(f.refusals).toEqual([]);
+    });
+
+    it("is refused before that when the server does not hold the text", async () => {
+      await using f = await page([0], "input", { confirmed: true });
+      f.type("Hello");
+      f.deliver({}, [committed(1)]);
+      await f.press();
+      expect(f.confirmations).toEqual([]);
+      expect(f.refusals).toHaveLength(1);
+      expect(f.field.value).toBe("");
+      await f.press();
+      expect(f.confirmations).toEqual([{ 0: "" }]);
+    });
+  });
+});
