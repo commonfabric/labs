@@ -6,14 +6,35 @@ use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
 use commonfabric_core_verify::{PlanSchema, StoredPlan};
 
+/// A verb that a pattern calls under other argument names than the plan of the
+/// provider has.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct UnmatchedCall {
+    pub caller: LineageId,
+    pub provider: LineageId,
+    pub verb: Text,
+}
+
+/// Finds the calls that end as `plan-changed` after an update that
+/// [`broken_binding`] accepts (XSPACE-37).
+pub fn unmatched_calls(
+    store: &Store,
+    old: &PlanSchema<'_>,
+    new: &VerifiedPlan<'_>,
+) -> binding::Result<BTreeSet<UnmatchedCall>> {
+    let mut calls = BTreeSet::new();
+    let version = |instance: Instance| (instance.plan, None);
+    check_bindings(store, View::Home, old, new, version, &mut calls)?;
+    Ok(calls)
+}
+
 pub(crate) fn broken_binding(
     store: &Store,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<Option<UpgradeRejection>> {
-    check_bindings(store, View::Home, old, new, |instance| {
-        (instance.plan, None)
-    })
+    let version = |instance: Instance| (instance.plan, None);
+    check_bindings(store, View::Home, old, new, version, &mut BTreeSet::new())
 }
 
 pub(super) fn require_generation_bindings(
@@ -49,6 +70,7 @@ pub(super) fn require_generation_bindings(
                     None,
                 )
             },
+            &mut BTreeSet::new(),
         )
     };
     if let Some(reason) = check(None)? {
@@ -100,6 +122,7 @@ pub(crate) fn broken_branch_binding<'a>(
         old,
         new,
         |instance| version(instance.lineage).unwrap_or((instance.plan, None)),
+        &mut BTreeSet::new(),
     )
 }
 
@@ -151,6 +174,7 @@ fn check_bindings<'a>(
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
     version: impl Fn(Instance) -> (PlanHash, Option<PrivatePlan<'a>>),
+    calls: &mut BTreeSet<UnmatchedCall>,
 ) -> binding::Result<Option<UpgradeRejection>> {
     let mut plans = BTreeMap::new();
     let mut delegates = BTreeMap::new();
@@ -299,7 +323,9 @@ fn check_bindings<'a>(
                     }
                 }
                 let inherited = chain.iter().map(|h| delegates[h].schema()).collect::<Vec<_>>();
-                return Ok(handle_fits(reader, provider, bound, &edge, &inherited, ends));
+                return Ok(handle_fits(
+                    reader, provider, bound, &edge, &inherited, ends, calls,
+                ));
             }
             if edge.consumer_moves
                 && let Source::Reference(link) = &edge.binding.source
@@ -612,6 +638,7 @@ fn handle_fits(
     edge: &RetainedBinding,
     inherited: &[PlanSchema<'_>],
     ends: bool,
+    calls: &mut BTreeSet<UnmatchedCall>,
 ) -> bool {
     let Some(slot) = reader.inputs.get(&edge.input) else {
         return false;
@@ -629,11 +656,20 @@ fn handle_fits(
             else {
                 return false;
             };
-            let Some(h) = provider.handlers.get(&HandlerId(v.handler)) else {
+            let id = HandlerId(v.handler);
+            let Some((h, received)) = provider
+                .handlers
+                .get(&id)
+                .zip(Arguments::received(provider, id))
+            else {
                 return false;
             };
-            return accepts_arguments(reader, parameters[0], provider, h.argument_row_type)
-                && reader.accepts_export(*result, provider, h.result)
+            return keeps_arguments(
+                reader,
+                Arguments::unnamed(parameters[0]),
+                provider,
+                received,
+            ) && reader.accepts_export(*result, provider, h.result)
                 && verb_fits(bound, provider, v);
         }
         (Source::Instance(t), RefKind::Collection { row_type }) => {
@@ -658,7 +694,13 @@ fn handle_fits(
             return expected.scope == Scope::PerSpace
                 && actual.scope == expected.scope
                 && expected.kind == actual.kind
-                && expected.fields.len() == actual.fields.len()
+                // The child does not see a field that only the list has. A
+                // required one needs a default (LIFE-12).
+                && actual.fields.iter().all(|(field, column)| {
+                    expected.fields.contains_key(field)
+                        || column.ty.optional
+                        || column.default.is_some()
+                })
                 && expected.fields.iter().all(|(&field, declared)| {
                     // The child reads the field in the scope of its own plan. A
                     // child whose plan already differs does not stop other updates.
@@ -676,7 +718,8 @@ fn handle_fits(
         }
         _ => return false,
     };
-    let Some(minimum) = reader.interface.requires.get(id) else {
+    let id = *id;
+    let Some(minimum) = reader.interface.requires.get(&id) else {
         return false;
     };
     // A local declaration reserves its name across kinds. Compare stable
@@ -686,17 +729,18 @@ fn handle_fits(
     let mut prior = bound;
     for next in inherited {
         let local = take_declared(&mut remaining, prior, current);
-        if !minimum_fits(reader, current, prior, &local) {
+        if !minimum_fits(reader, current, prior, id, &local, calls) {
             return false;
         }
         prior = next;
         current = next;
     }
     if !ends {
-        return minimum_fits(reader, current, prior, &remaining);
+        return minimum_fits(reader, current, prior, id, &remaining, calls);
     }
     let local = take_declared(&mut remaining, prior, current);
-    minimum_fits(reader, current, prior, &local) && reader.accepts_inherited(&remaining, current)
+    minimum_fits(reader, current, prior, id, &local, calls)
+        && reader.accepts_inherited(&remaining, current)
 }
 
 /// Moves the members that either version of a wrapper declares itself out of a contract.
@@ -726,7 +770,9 @@ fn minimum_fits(
     reader: &PlanSchema<'_>,
     provider: &PlanSchema<'_>,
     bound: &PlanSchema<'_>,
+    interface: InterfaceId,
     minimum: &MinimumInterface,
+    calls: &mut BTreeSet<UnmatchedCall>,
 ) -> bool {
     if !reader.accepts_minimum(minimum, provider) {
         return false;
@@ -801,7 +847,7 @@ fn minimum_fits(
             }
         }
     }
-    for verb in minimum.verbs.values() {
+    for (&id, verb) in &minimum.verbs {
         let Some((&key, _)) = bound
             .interface
             .verbs
@@ -813,14 +859,22 @@ fn minimum_fits(
         let Some(v) = provider.interface.verbs.get(&key) else {
             return false;
         };
-        if !accepts_arguments(
-            reader,
-            verb.argument_row_type,
-            provider,
-            v.argument_row_type,
-        ) || !reader.accepts_export(verb.result, provider, v.result)
+        let sent = Arguments::required(reader, interface, id);
+        let received = Arguments::exported(provider, key);
+        let Some((sent, received)) = sent.zip(received) else {
+            return false;
+        };
+        if !keeps_arguments(reader, sent, provider, received)
+            || !reader.accepts_export(verb.result, provider, v.result)
         {
             return false;
+        }
+        if !accepts_arguments(reader, sent, provider, received) {
+            calls.insert(UnmatchedCall {
+                caller: reader.header.lineage,
+                provider: provider.header.lineage,
+                verb: verb.name.current.clone(),
+            });
         }
         contract.verbs.insert(key);
     }
@@ -902,7 +956,9 @@ fn verb_fits(old: &PlanSchema<'_>, new: &PlanSchema<'_>, v: &VerbSource) -> bool
         queries: Default::default(),
     };
     contract.accepts(new)
-        && accepts_arguments(old, a.argument_row_type, new, b.argument_row_type)
+        && Arguments::received(old, id)
+            .zip(Arguments::received(new, id))
+            .is_some_and(|(sent, received)| keeps_arguments(old, sent, new, received))
         && old.accepts_export(a.result, new, b.result)
         && a.bound == b.bound
         && a.exported_verb == b.exported_verb
