@@ -13,7 +13,7 @@ export const results = test("runs a body of one expression", (t) => {
     owner.sends(subject.add, { by: 3 }),
     owner.sends(subject.add, { by: 2 }),
     owner.sees(subject.count, 5),
-    owner.sends(subject.add, { by: 0 }),
+    owner.sends(subject.add, { by: -1 }),
     owner.sees(subject.count, 0),
     owner.sees(subject.open, false),
     owner.sends(subject.show),

@@ -176,8 +176,9 @@ A `for` loop can update two variables:
 
 An assignment is a statement and not a value. Write `i++` on a line of its own
 instead of inside `items.at(i++)`. An arrow function can consist of one
-assignment or one call: `const open = handler<void, State>((_, s) => s.open = true)`.
-Such a function gives no value. To use the new value, return it in a statement
+assignment: `const open = handler<void, State>((_, s) => s.open = true)`. A
+function that ends with an assignment, or with a call that changes stored data, a
+`Map` or a `Set`, gives no value. To use the new value, return it in a statement
 after the change.
 
 Labels are not supported. To leave two loops at once, move the inner loops to a

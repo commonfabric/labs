@@ -2979,10 +2979,7 @@ impl<'a> Lower<'a, '_> {
                 + flow::TRACE_ENTRY_WORK * inner.branch.len(),
         )?;
         if let Ty::Function(_, ret, _) = signature
-            && !matches!(
-                ret.as_ref(),
-                Ty::Void | Ty::Undefined | Ty::Map(..) | Ty::Set(_)
-            )
+            && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
         {
             inner.returns = Some(self.scalar(ret)?);
         }
@@ -3057,12 +3054,13 @@ impl<'a> Lower<'a, '_> {
         if body.expression
             && let [Statement::ExpressionStatement(st)] = body.body.statements.as_slice()
         {
-            let v = if let Some(ty) = f.returns
-                && self.returns_null(ty, &st.expression)
-            {
-                Some(self.expected(f, &st.expression, ty)?)
-            } else {
-                self.last_value(f, &st.expression)?
+            let e = &st.expression;
+            let v = match f.returns {
+                Some(ty) if self.returns_null(ty, e) || self.only_acts(f, e) => {
+                    Some(self.returned(f, e, ty)?)
+                }
+                Some(_) => Some(self.expr(f, e)?),
+                None => self.last_value(f, e)?,
             };
             if let Some(v) = &v {
                 f.block.exit = Exit::Return { value: Some(v.id) };
@@ -3075,53 +3073,31 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    /// Lowers the expression that a function without a declared result ends
-    /// with. Gives no value where the expression only acts, as in
-    /// `(_, s) => reset(s)`.
+    /// Lowers what a function without a result type ends with. Gives no value
+    /// where the expression only acts, as in `(_, s) => reset(s)`.
     fn last_value(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Option<Value>> {
-        if self.only_acts(f, e)? {
-            self.action(f, e)?;
-            return Ok(None);
+        if !self.only_acts(f, e) {
+            return self.expr(f, e).map(Some);
         }
-        if let Expression::CallExpression(c) = e.get_inner_expression()
-            && let Ty::Function(..) | Ty::Generic(..) = self.graph.operation(&f.file, c)?
-        {
-            // The last expression of the callee can be one that only acts.
-            return self.call(f, c);
-        }
-        self.expr(f, e).map(Some)
+        self.action(f, e)
+            .map_err(|error| self.locate(&f.file, e.span(), error))?;
+        Ok(None)
     }
 
-    /// Whether `e` acts and has no value here: an assignment, a change of stored
-    /// data, a `Map` or a `Set`, an event, or a call of a function without a
-    /// result.
-    fn only_acts(&self, f: &Frame, e: &Expression) -> Result<bool> {
-        Ok(match e.get_inner_expression() {
-            Expression::AssignmentExpression(_) | Expression::UpdateExpression(_) => true,
-            Expression::SequenceExpression(steps) => match steps.expressions.last() {
-                Some(last) => self.only_acts(f, last)?,
-                None => false,
-            },
-            Expression::CallExpression(c) => match self.graph.operation(&f.file, c)? {
-                Ty::Verb(_) => true,
-                Ty::Author(name) if name == "fetch" => true,
-                Ty::Function(_, result, _) => matches!(**result, Ty::Void | Ty::Undefined),
-                Ty::Generic(_) => matches!(
-                    self.graph.checked(&f.file, c.span)?,
-                    Ty::Void | Ty::Undefined
-                ),
-                // These give a value, such as the length after a `push`.
-                Ty::Method(of, _) if matches!(**of, Ty::Array(_, crate::types::Mode::Mutable)) => {
-                    false
-                }
-                Ty::Method(of, name) => match (&**of, name.as_str()) {
-                    (Ty::Map(..), "set") | (Ty::Set(_), "add") | (Ty::Array(..), "forEach") => true,
-                    _ => self.graph.writes(&f.file, c),
-                },
-                _ => self.graph.writes(&f.file, c),
-            },
-            _ => false,
-        })
+    /// Lowers a value that a function returns as `ty`.
+    fn returned(&mut self, f: &mut Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<Value> {
+        if self.only_acts(f, e) {
+            return Err(self.plan_error(&f.file, e.span(), NO_VALUE));
+        }
+        self.expected(f, e, ty)
+    }
+
+    /// Whether `e` acts and has no value here: a change, an event, or a call of
+    /// a function without a result.
+    fn only_acts(&self, f: &Frame, e: &Expression) -> bool {
+        self.graph.facts.only_changes(&f.file, e)
+            || matches!(e.get_inner_expression(), Expression::CallExpression(c)
+                if matches!(self.graph.checked(&f.file, c.span), Ok(Ty::Void | Ty::Undefined)))
     }
 
     /// Lowers statements of a function outside its branches. Gives the result
@@ -3139,7 +3115,7 @@ impl<'a> Lower<'a, '_> {
                 Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
                 Statement::ReturnStatement(r) => Some(if let Some(e) = &r.argument {
                     let v = if let Some(ty) = f.returns {
-                        Some(self.expected(f, e, ty)?)
+                        Some(self.returned(f, e, ty)?)
                     } else {
                         self.last_value(f, e)?
                     };
@@ -3260,7 +3236,7 @@ impl<'a> Lower<'a, '_> {
             Statement::ReturnStatement(r) if f.returns.is_some() => {
                 let ty = f.returns.unwrap();
                 let v = if let Some(value) = &r.argument {
-                    self.expected(f, value, ty)?
+                    self.returned(f, value, ty)?
                 } else {
                     f.push(ty, Operation::OptionalNone, Trace::new())
                 };
@@ -3280,7 +3256,7 @@ impl<'a> Lower<'a, '_> {
             Statement::BlockStatement(b) => self.statements(f, &b.body),
             Statement::ReturnStatement(r) if !f.path.is_empty() => {
                 if let Some(e) = &r.argument {
-                    if !self.only_acts(f, e)? {
+                    if !self.only_acts(f, e) {
                         return Err(self.plan_error(&f.file, r.span, VALUE_AND_STOP));
                     }
                     self.action(f, e)?;

@@ -3,7 +3,10 @@
 /** @jsxImportSource @commonfabric/pattern-language */
 /** @jsxImportSourceTypes @commonfabric/pattern-language */
 
-/** Handlers and functions whose body is one call or one assignment. */
+/**
+ * Handlers and functions whose body is one call or one assignment. A handler
+ * that returns such a call does not run the statements after it.
+ */
 
 import {
   type Default,
@@ -27,7 +30,7 @@ const step = (s: PatternState<State>, by: number) => s.count += by;
 const open = handler<void, State>((_, s) => s.open = true);
 const reset = handler<void, State>((_, s) => clear(s));
 const add = handler<{ by: number }, State>(({ by }, s) => {
-  if (by === 0) return clear(s);
+  if (by < 0) return clear(s);
   step(s, by);
 });
 

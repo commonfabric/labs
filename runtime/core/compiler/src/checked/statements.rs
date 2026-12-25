@@ -59,6 +59,24 @@ impl<'a> Builder<'_, 'a, '_> {
         Ok(())
     }
 
+    /// Lowers what a function returns. A change gives no value (LANG-35).
+    pub(super) fn returned(
+        &mut self,
+        file: &str,
+        e: &'a Expression<'a>,
+        out: &mut Block,
+    ) -> Result<()> {
+        if !self.graph.facts.only_changes(file, e) {
+            return self.expr(file, e, out);
+        }
+        self.action(file, e, out)?;
+        out.push(Step {
+            span: e.span(),
+            op: Op::Absent,
+        });
+        Ok(())
+    }
+
     fn action(&mut self, file: &str, e: &'a Expression<'a>, out: &mut Block) -> Result<()> {
         let e = e.get_inner_expression();
         let span = e.span();
@@ -208,7 +226,7 @@ impl<'a> Builder<'_, 'a, '_> {
             }
             Statement::ReturnStatement(r) => {
                 if let Some(e) = &r.argument {
-                    self.expr(file, e, out)?;
+                    self.returned(file, e, out)?;
                 } else {
                     out.push(Step {
                         span,

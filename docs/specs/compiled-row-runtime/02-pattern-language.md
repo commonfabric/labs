@@ -540,9 +540,12 @@ ends.
   of a `for` can hold several steps with a comma between them. An
   assignment, `i++` included, is a statement and not a value, so
   `a.at(i++)` is refused. It can be the whole body of an arrow function, as
-  in `(_, s) => s.open = true`. A function that ends with an assignment, or
-  with a call that gives no value, gives none itself, and a caller that
-  uses its result is refused. A `switch` compares its value with `===` with
+  in `(_, s) => s.open = true`. A function without a declared result that
+  ends with an assignment, or with a call that changes stored data, a `Map`
+  or a `Set`, gives no value, and a caller that uses its result is refused.
+  This covers `return s.items.push(row)` in a handler, which does not answer
+  with the length. A callback whose result is used, as in `map`, returns
+  what JavaScript returns. A `switch` compares its value with `===` with
   each case in the order they are written, and `default` runs where none is
   equal. Cases without statements share those of the next case, and every
   other case but the last ends with `break`, `continue`, `return`, or
