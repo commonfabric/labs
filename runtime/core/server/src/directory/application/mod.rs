@@ -4,7 +4,7 @@
 mod compose;
 pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, Trail, unavailable_instance};
+pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -25,7 +25,6 @@ pub(crate) use cursor::prediction_windows;
 mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
-pub(crate) use windows::review_path;
 
 pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
 
@@ -121,7 +120,7 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The providers that a space behind them blocked in the current turn.
+    /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
     /// outermost first. Empty while this space reads for itself.
@@ -1450,7 +1449,15 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                if !reference.readable(&clearance, policy.time) {
+                // The session reads with its own access or with that of the
+                // person it reads for (IDENT-24), as it reads a row.
+                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
+                    reference.readable(&did(&actor.0), clearance, policy.time)
+                };
+                if !readable(&clearance)
+                    && !delegated
+                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
+                {
                     return None;
                 }
                 dependencies.insert(edge.instance);
@@ -1912,7 +1919,7 @@ impl Execution<'_> {
             let missing = client::MissingTarget::Gone(&|r| complete.contains(&r));
             let mut world =
                 client::materialize_with(&policy, plan, rows, labels, &classes, missing).ok()?;
-            inputs::apply_references(plan, &references, &mut world, labels)?;
+            inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -2080,16 +2087,19 @@ impl Execution<'_> {
                         && auth.covers(&core.space_id())
                         && auth.cap().can_read()
                 });
-                for value in classes.values() {
-                    let shape = labels.resolve(value).ok()?;
+                let admitted = |shape: &commonfabric_core_kernel::FactoredLabel| {
                     let label = bindings::portable(shape)?;
                     let own = direct && clearance.allows(shape) && auth.admits_label(&label);
                     let via_person = delegated == Some(person)
                         && permitted.allows(shape)
                         && auth.admits_read_label(&label);
-                    if !own && !via_person {
-                        return None;
-                    }
+                    (own || via_person).then_some(())
+                };
+                for value in classes.values() {
+                    admitted(labels.resolve(value).ok()?)?;
+                }
+                for reference in references.values() {
+                    admitted(&reference.label(&did(&actor.0))?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());

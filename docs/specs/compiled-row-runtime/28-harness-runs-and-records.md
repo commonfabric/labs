@@ -322,8 +322,11 @@ and this section is built on its proposal.
   AUD clauses listed below, and requirements of modules 26 to 28 that an
   export can show, each under its own number. It verifies the seal against
   the files it read, and against the signer a caller names where one is
-  named. A failure names the first clause that does not hold. The audit
-  links no crate of the harness other than the records crate.
+  named. A failure names the first clause that does not hold. The result
+  counts the gaps that `observe` recorded (AGENT-33) in the session and its
+  children, by check, by the kind of subject, and by tool where the subject
+  is a call. The audit links no crate of the harness other than the records
+  crate.
 
   - **AUD-1.** The snapshot, its profile and each terminal report state
     one model, one set of providers, one enforcement mode and one list of
@@ -513,10 +516,12 @@ Each test runs through
   schemas. The generated schemas equal the committed ones.
 - **T-RUN-9. The audit.** The audit passes on the export of each scenario
   of the kit, and reports the expected clause for each of a set of exports
-  with one defect introduced. An export holds everything AH-ART-1 and
-  AH-CFC-16 list, and writing one creates no file outside its directory.
-  With `export` killed partway, no file under a final name is
-  incomplete.
+  with one defect introduced. For a prompt from a caller and for a request
+  of a pattern, the gaps it counts in a run under `observe` are the calls
+  that the same run is refused under `enforce-explicit`. An export holds
+  everything AH-ART-1 and AH-CFC-16 list, and writing one creates no file
+  outside its directory. With `export` killed partway, no file under a
+  final name is incomplete.
   A closed session older than the configured age is removed with its
   files, after an export where the configuration asks for one (RUN-20).
 - **T-RUN-10. The console.** The console's pages, loaded from the binary,

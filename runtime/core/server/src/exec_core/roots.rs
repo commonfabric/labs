@@ -700,8 +700,12 @@ impl Snapshot {
         if let SnapshotRows::Resident { reader, .. } = &self.rows
             && let Some(directory) = &reader.selection.directory
             && !directory
-                .reference_labels()
-                .all(|shape| portable_shape(shape).is_ok_and(|l| allows(&l)))
+                .reference_labels(reader.principal)
+                .iter()
+                .all(|shape| {
+                    let label = shape.as_ref().and_then(|s| portable_shape(s).ok());
+                    label.is_some_and(|l| allows(&l))
+                })
         {
             return false;
         }
@@ -1011,7 +1015,7 @@ impl wish::Root for Snapshot {
             && let Some(directory) = &reader.selection.directory
         {
             directory
-                .apply_references(&self.plan(), &mut world, labels)
+                .apply_references(&self.plan(), reader.principal, &mut world, labels)
                 .map_err(|_| Refusal::Refused)?;
         }
         Ok(world)
@@ -1041,9 +1045,19 @@ impl Roots {
         })
     }
 
-    fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
+    /// The person whom the session reads for, if the person may read the space.
+    pub(super) fn reader(&self, actor: ActingSession) -> Option<PrincipalId> {
         let person = self.sessions.get(&actor.id)?.reader(&self.space)?;
         role(person, &self.roles)?.can_read().then_some(person)
+    }
+
+    /// The person whom a policy names as the current one: the actor, or the person
+    /// that the session reads for if the actor may not read here.
+    pub(super) fn current_person(&self, actor: ActingSession) -> PrincipalId {
+        if role(actor.principal, &self.roles).is_some_and(Role::can_read) {
+            return actor.principal;
+        }
+        self.reader(actor).unwrap_or(actor.principal)
     }
 
     pub(super) fn can_read(&self, actor: ActingSession) -> bool {
@@ -1102,6 +1116,12 @@ impl Roots {
                 .filter(|&id| id != 0)
                 .map(|id| labels.class_shape(id)),
         )
+    }
+
+    /// Whether this session also reads for another person.
+    pub(super) fn has_read_grant(&self, actor: ActingSession) -> bool {
+        let auth = self.sessions.get(&actor.id);
+        auth.is_some_and(|auth| auth.has_read_grant())
     }
 
     pub(super) fn check_shapes<'a>(

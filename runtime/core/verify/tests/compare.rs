@@ -1426,6 +1426,25 @@ fn every_kind_of_change_is_listed_at_its_number() {
         changed(|plan| handler(plan).effects.effects = [REQUEST].into()),
         [(Sends, "handler", Some(5))]
     );
+    // A press on "Order" now leaves its evidence in a text.
+    let command = |plan: &mut ExecutablePlan| {
+        let (relation, field) = (RELATION, FIELD);
+        let columns = PlanKeys::from([FieldUse { relation, field }]);
+        let order = CommandControl {
+            handler: HANDLER,
+            action: "Order".into(),
+            surface: "Bakery".into(),
+            integrity: vec!["Bakery".into()],
+        };
+        plan.interface.commands.insert(order, columns);
+    };
+    assert_eq!(changed(command), [(Sends, "command", Some(5))]);
+    // A command that stays is no change.
+    let (mut old, mut new) = (plan(), plan());
+    command(&mut old);
+    command(&mut new);
+    request(&mut new).sink = "mail".into();
+    assert_eq!(between(&old, &new), [(Sends, "sink", Some(9))]);
     assert_eq!(
         changed(|plan| {
             template(plan).holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Url;
@@ -1511,6 +1530,40 @@ fn every_kind_of_change_is_listed_at_its_number() {
         }),
         [(Interface, "exports", None)]
     );
+    // The report tells names that a later compiler adds from names that an
+    // author changes.
+    let [unnamed, named, renamed] = [None, Some("count"), Some("total")].map(|name| {
+        let mut plan = plan();
+        let verb = *plan.interface.verbs.first_key_value().unwrap().0;
+        let names = name.map(|name| (verb, vec![name.into()]));
+        plan.interface.verb_arguments = names.into_iter().collect();
+        plan
+    });
+    for (old, new, part) in [
+        (&unnamed, &named, "argument names added"),
+        (&named, &renamed, "argument names"),
+    ] {
+        let changes = between(old, new);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!((changes[0].0, changes[0].1), (Interface, part));
+    }
+    // The same for a verb that the plan calls.
+    let [unnamed, named, renamed] = [None, Some("from"), Some("sender")].map(|name| {
+        let mut plan = plan();
+        let called = name.map(|name| {
+            let verbs = [(VERB, vec![name.into()])].into_iter().collect();
+            (InterfaceId(14), verbs)
+        });
+        plan.interface.member_arguments = called.into_iter().collect();
+        plan
+    });
+    for (old, new, part) in [
+        (&unnamed, &named, "argument names added"),
+        (&named, &renamed, "argument names"),
+        (&named, &unnamed, "argument names"),
+    ] {
+        assert_eq!(between(old, new), [(Interface, part, Some(6))]);
+    }
     // Two fields of one type change places. A stored record has no names, so
     // the new code reads the first value as the second.
     let [old, new] = [["width", "height"], ["height", "width"]].map(|names| {
