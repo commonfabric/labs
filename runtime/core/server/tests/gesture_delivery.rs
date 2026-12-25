@@ -5292,9 +5292,8 @@ export default"#;
     }
 }
 
-/// A condition can have readers of its own. The control shows the text to a
-/// person who may read both the text and the condition. For somebody else it is
-/// blank, and the rest of the page stays.
+/// A condition can have readers of its own. The control shows each of them their
+/// own text, because they may read both the text and the condition.
 #[tokio::test]
 async fn a_control_shows_its_private_text_to_a_reader_of_its_condition() {
     let reader = |signer| socket::key(signer).did().to_string();
@@ -5321,8 +5320,8 @@ interface State"#,
                 .replacen("title:", &open, 1)
                 .replace("VALUE", value)
                 .replace("ANSWER", "");
-            let mut app = Harness::install(compile(&source), &[1, 2]).await;
-            for (viewer, text, expected) in [(0, "Milk", "Milk"), (1, "Bread", "")] {
+            let mut app = Harness::install(compile(&source), &[1, 3]).await;
+            for (viewer, text) in [(0, "Milk"), (1, "Bread")] {
                 app.fire(viewer, edit(text)).await;
                 for again in [false, true] {
                     if again {
@@ -5331,9 +5330,10 @@ interface State"#,
                     let page = app.view(viewer);
                     assert!(!page.refused, "{form}");
                     assert_eq!(page.one("p").text, "Notes", "{form}");
-                    assert_eq!(page.one("cf-input").value, expected, "{form} {viewer}");
+                    assert_eq!(page.one("cf-input").value, text, "{form} {viewer}");
                 }
             }
+            assert!(!app.received(1, "Milk"), "{form}");
             app.shutdown().await;
         }
     }

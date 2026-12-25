@@ -103,6 +103,20 @@ fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictio
     labels.declare(declared, text).as_ref() == Ok(declared)
 }
 
+/// The label of an optional value and of its wrappers.
+pub(crate) fn wrapped_label(
+    datum: &Datum,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let mut value = datum;
+    let mut label = datum.label.clone();
+    while let Value::Some(child) = &*value.value {
+        label = crate::cfc::join(labels, &label, &child.label)?;
+        value = child;
+    }
+    Ok(label)
+}
+
 /// The intersection of the destinations declared for a hole.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Target {

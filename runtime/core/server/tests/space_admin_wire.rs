@@ -2081,12 +2081,16 @@ export const Profile = pattern((s: PatternState<State>) => ({
             // The two answers differ in their place in the connection, and in
             // the positions, which count the writes.
             let answer = |bytes: &[u8]| {
-                let ServerMessage::First(mut first) = ServerMessage::decode(bytes).unwrap() else {
-                    panic!("{scope} {value}")
-                };
-                first.seq = 1;
-                first.positions = Default::default();
-                ServerMessage::First(first).encode().unwrap()
+                let mut message = ServerMessage::decode(bytes).unwrap();
+                match &mut message {
+                    ServerMessage::First(first) => {
+                        first.seq = 1;
+                        first.positions = Default::default();
+                    }
+                    ServerMessage::Refusal(refusal) => refusal.seq = 1,
+                    _ => panic!("{message:?}"),
+                }
+                message.encode().unwrap()
             };
             assert_eq!(answer(&before), answer(&after), "{scope} {value}");
             assert!(!contains_value(&after, Value::text(&"unpublished".into())));
