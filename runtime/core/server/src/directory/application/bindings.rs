@@ -305,6 +305,35 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
+/// Whether a configured root stores `InstanceRef` handles in storage-backed
+/// relations and reads exports, `[UI]`, or part lookups through them, so it
+/// must be served on the live directory projection path rather than the
+/// single-space queue engine.
+pub(in crate::directory) fn has_stored_instance_reads(installed: &InstancePlan) -> bool {
+    installed.branch.is_none()
+        && installed.lock.is_some()
+        && (installed.plan.reads_member_exports()
+            || installed
+                .plan
+                .parts
+                .composed()
+                .iter()
+                .any(|lookup| lookup.instance)
+            || installed.plan.interface.requires.values().any(|contract| {
+                contract
+                    .queries
+                    .values()
+                    .any(|query| query.name.current.index_key() == b"[UI]")
+            }))
+        && installed.plan.relations.values().any(|relation| {
+            matches!(
+                relation.source,
+                commonfabric_core_ir::plan::RelationSource::Stored
+            ) && crate::exec_core::demand::carries_instances(&installed.plan, relation)
+                == Some(true)
+        })
+}
+
 /// Outside links require a checked projection even on a branch. Local
 /// composition could send the source row alongside a withheld destination.
 fn project_windows(
@@ -312,6 +341,7 @@ fn project_windows(
     assets: Option<&crate::http::PlanAssets>,
 ) -> Option<bool> {
     if is_directory(installed)
+        || has_stored_instance_reads(installed)
         || !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
         || installed.plan.templates.values().any(|template| {
@@ -1539,7 +1569,7 @@ impl Subscription {
             session,
             policy: &projection.policy,
         };
-        let mut admission = if projection.local.is_empty() {
+        let mut admission = if projection.local.is_empty() && projection.user_rows.is_empty() {
             None
         } else {
             let (viewer, display) = release.policy.session(session, 0, labels).ok()?;
@@ -1567,11 +1597,64 @@ impl Subscription {
             });
             rows
         } else {
+            // A PerUser text editor needs its stored value for the browser to
+            // verify the binding. Keep only direct copies already shown in the
+            // checked window.
+            let mut user_editors: BTreeMap<InputId, (FieldUse, BTreeSet<(ViewId, FieldId)>)> =
+                BTreeMap::new();
+            for (&template_id, template) in &plan.templates {
+                for (&hole_id, hole) in &template.holes {
+                    if let Some(editor) = verified.text_editor(template_id, hole_id)
+                        && let Some(field) = policy.inputs.get(&editor.input)
+                        && field.field == editor.field
+                        && plan.relations[&field.relation].scope == Scope::PerUser
+                    {
+                        user_editors
+                            .entry(editor.input)
+                            .or_insert_with(|| (field.clone(), BTreeSet::new()))
+                            .1
+                            .insert((template.view, hole.field));
+                    }
+                }
+            }
+            let mut confirmed = Vec::new();
+            if !user_editors.is_empty() {
+                for mut entry in projection.user_rows {
+                    // A sibling write must not change the browser's editor version.
+                    entry.row.version = 0;
+                    entry.row.fields.retain(|id, value| {
+                        user_editors.values().any(|(field, copies)| {
+                            field.relation == entry.relation
+                                && field.field.0 == *id
+                                && image.iter().any(|((view, _), output)| {
+                                    output.rows.iter().any(|row| {
+                                        row.fields.iter().any(|(&column, copy)| {
+                                            copies.contains(&(*view, FieldId(column)))
+                                                && copy.value.as_ref() == Some(value)
+                                        })
+                                    })
+                                })
+                        })
+                    });
+                    entry
+                        .row
+                        .field_labels
+                        .retain(|id, _| entry.row.fields.contains_key(id));
+                    if !entry.row.fields.is_empty() && admits(&entry) {
+                        confirmed.push(entry);
+                    }
+                }
+            }
             // The checked view already contains the selected fields. Shipping
             // entire singleton rows would require access to unrelated columns.
-            policy
-                .inputs
-                .retain(|_, field| plan.relations[&field.relation].scope == Scope::PerSession);
+            policy.inputs.retain(|id, field| {
+                plan.relations[&field.relation].scope == Scope::PerSession
+                    || (user_editors.contains_key(id)
+                        && confirmed.iter().any(|entry| {
+                            entry.relation == field.relation
+                                && entry.row.fields.contains_key(&field.field.0)
+                        }))
+            });
             // A mapped window can rename columns. Keep the storage key
             // only when the checked row released every stored value.
             let mut candidates = projection
@@ -1579,7 +1662,6 @@ impl Subscription {
                 .into_iter()
                 .map(|entry| (entry.row.id, entry))
                 .collect::<BTreeMap<_, _>>();
-            let mut confirmed = Vec::new();
             for (slot, output) in &image {
                 for shown in &output.rows {
                     if let Some(entry) = candidates.remove(shown.id.as_bytes())
@@ -1852,13 +1934,10 @@ impl Browser {
                 release.first_views(&first, &[], classes, false, image.clone())
             }
             .ok()?;
-            let ServerMessage::First(first) = ServerMessage::decode(
-                &commonfabric_core_abi::encode_first_for(&checked, &|label| {
-                    peer.verified.redact(label.clone())
-                })?,
-            )
-            .ok()?
-            else {
+            let encoded = commonfabric_core_abi::encode_first_for(&checked, &|label| {
+                peer.verified.redact(label.clone())
+            })?;
+            let ServerMessage::First(first) = ServerMessage::decode(&encoded).ok()? else {
                 return None;
             };
             recipient.admit(&checked).ok()?;
