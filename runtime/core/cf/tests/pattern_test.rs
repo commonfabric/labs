@@ -3361,53 +3361,53 @@ export const declared = test("the declared default", (t) => {
     );
 }
 
-/// Only the owner may write the field, but anybody may add a row that leaves it
-/// at its default. That default carries no evidence of the owner.
+/// A default that nobody wrote carries no certificate of its writer, and the
+/// runtime claims no author for it.
 #[test]
-fn a_second_person_adds_a_row_with_a_default_that_only_the_owner_may_change() {
+fn a_default_in_a_new_row_gives_no_evidence() {
     let dir = scenario(
         r#"import {
-  type AddIntegrity, type Cfc, type CurrentPrincipal, type Default, handler,
-  pattern, type PatternState, type RequiresIntegrity, type WriteAuthorizedBy,
+  type AddIntegrity, type AuthoredByCurrentUser, type Default, handler,
+  pattern, type PatternState, type RequiresIntegrity,
+  type TrustedActionUiContract, type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 type Item = {
   title: string;
-  done: Cfc<Default<string, "no">, { ownerPrincipal: CurrentPrincipal }>;
-  seal: Cfc<
-    WriteAuthorizedBy<AddIntegrity<Default<string, "open">, "desk">, typeof settle>,
-    { ownerPrincipal: CurrentPrincipal }
-  >;
+  seal: WriteAuthorizedBy<AddIntegrity<Default<string, "open">, "desk">, typeof settle>;
+};
+type Note = {
+  title: string;
+  text: AuthoredByCurrentUser<TrustedActionUiContract<Default<string, "">, "Post", "Desk">>;
 };
 type State = {
   items: Default<Item[], []>;
+  notes: Default<Note[], []>;
   sealed: RequiresIntegrity<Default<string, "">, ["desk"]>;
 };
 const settle = handler<void, State>((_, s) => {
   for (const item of s.items) item.seal = "closed";
 });
 const add = handler<void, State>((_, s) => { s.items.push({ title: "plain" }); });
-const finish = handler<void, State>((_, s) => {
-  s.items.push({ title: "finished", done: "yes" });
-});
+const note = handler<void, State>((_, s) => { s.notes.push({ title: "plain" }); });
 const read = handler<void, State>((_, s) => {
   for (const item of s.items) s.sealed = item.seal;
 });
 export default pattern((s: PatternState<State>) => ({
-  items: s.items, sealed: s.sealed,
-  settle: settle(s), add: add(s), finish: finish(s), read: read(s),
+  items: s.items, notes: s.notes, sealed: s.sealed,
+  settle: settle(s), add: add(s), note: note(s), read: read(s),
 }));"#,
         r#"import { test } from "@commonfabric/pattern-language/test";
 import Page from "./main.tsx";
-export const second = test("a second owner", (t) => {
+export const evidence = test("no evidence", (t) => {
   const ada = t.owner("Ada");
-  const bea = t.owner("Bea");
+  const bea = t.writer("Bea");
   const page = Page({});
   return [
     bea.sends(page.add, undefined),
-    ada.sees(page.items, [{ title: "plain", done: "no", seal: "open" }]),
-    bea.sends(page.finish, undefined).refused("policy"),
+    ada.sees(page.items, [{ title: "plain", seal: "open" }]),
     ada.sends(page.read, undefined).refused("policy"),
-    bea.sends(page.settle, undefined).refused("policy"),
+    bea.sends(page.note, undefined).refused("policy"),
+    ada.sees(page.notes, []),
     ada.sends(page.settle, undefined),
     ada.sends(page.read, undefined),
     ada.sees(page.sealed, "closed"),
@@ -3416,6 +3416,6 @@ export const second = test("a second owner", (t) => {
     );
     assert_eq!(
         run(dir.path(), &["main.test.ts"], 0),
-        "seed 0\nPASS a second owner\n"
+        "seed 0\nPASS no evidence\n"
     );
 }

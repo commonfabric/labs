@@ -665,12 +665,7 @@ impl Machine<'_, '_, '_> {
             return Ok(vec![]);
         };
         let mut evidence = vec![];
-        if let Some(owner) = policy.condition(atom_kind::OWNER_PRINCIPAL) {
-            let subject = self.subject(owner)?;
-            if !self.environment.session.owns(&subject.as_str().into()) {
-                return Err(Failure::policy_unavailable());
-            }
-        }
+        self.owner_condition(policy)?;
         if let Some(action) = policy.condition(atom_kind::UI_ACTION) {
             #[cfg(target_arch = "wasm32")]
             {
@@ -713,35 +708,49 @@ impl Machine<'_, '_, '_> {
             .collect())
     }
 
+    fn owner_condition(&mut self, policy: &PolicyDef) -> Step<()> {
+        if let Some(owner) = policy.condition(atom_kind::OWNER_PRINCIPAL) {
+            let subject = self.subject(owner)?;
+            if !self.environment.session.owns(&subject.as_str().into()) {
+                return Err(Failure::policy_unavailable());
+            }
+        }
+        Ok(())
+    }
+
     /// The evidence that the write conditions of a field give a value. A new row
     /// starts with the declared default of a field that the handler left out.
     /// Nobody writes that value, so it needs neither the named writer nor the
-    /// press (§8.15.4). It gets their evidence only from an event that meets
-    /// every condition.
+    /// press (§8.15.4). `None` is such a default in an event that lacks one of
+    /// them. The requirement of an owner applies to a default too.
     fn write_evidence(
         &mut self,
         key: &RowKey,
         field: FieldId,
         ceiling: Option<PolicyId>,
-    ) -> Step<Vec<IntegrityAtom>> {
-        let default = self.is_default(key, field);
-        // An owner requirement also names who may write.
-        // SPEC-PENDING https://github.com/commonfabric/specs/pull/176
-        let evidence = match self.conditions(key, ceiling) {
-            Err(Failure(kind))
-                if default && matches!(*kind, FailureKind::Run(RunFault::PolicyUnavailable)) =>
-            {
-                return Ok(vec![]);
+    ) -> Step<Option<Vec<IntegrityAtom>>> {
+        let writer = self.writer_allowed(&Destination::Field(key.relation, field));
+        if self.is_default(key, field) {
+            if let Some(id) = ceiling {
+                self.owner_condition(&self.plan.policies[&id])?;
             }
-            evidence => evidence?,
-        };
-        if evidence.is_empty() || self.writer_allowed(&Destination::Field(key.relation, field)) {
-            return Ok(evidence);
+            if !writer {
+                return Ok(None);
+            }
+            return match self.conditions(key, ceiling) {
+                Err(Failure(kind))
+                    if matches!(*kind, FailureKind::Run(RunFault::PolicyUnavailable)) =>
+                {
+                    Ok(None)
+                }
+                evidence => evidence.map(Some),
+            };
         }
-        if default {
-            return Ok(vec![]);
+        let evidence = self.conditions(key, ceiling)?;
+        if !evidence.is_empty() && !writer {
+            return Err(Failure::policy_unavailable());
         }
-        Err(Failure::policy_unavailable())
+        Ok(Some(evidence))
     }
 
     fn is_default(&self, key: &RowKey, field: FieldId) -> bool {
@@ -758,7 +767,9 @@ impl Machine<'_, '_, '_> {
         site: Option<&InstructionSite>,
     ) -> Step<()> {
         let column = &self.plan.relations[&key.relation].fields[&field];
-        let mut evidence = self.write_evidence(key, field, column.write_ceiling)?;
+        let written = self.write_evidence(key, field, column.write_ceiling)?;
+        let unwritten = written.is_none();
+        let mut evidence = written.unwrap_or_default();
         if column.ty.requires_integrity.is_some()
             && let Some(site) = site
         {
@@ -785,6 +796,10 @@ impl Machine<'_, '_, '_> {
                     .map(|a| (a, atom_kind::REPRESENTS_PRINCIPAL)),
             )
         {
+            // Nobody made this claim about a default that nobody wrote.
+            if unwritten {
+                return Err(Failure::policy_unavailable());
+            }
             if atom.kind != kind
                 || !matches!(
                     atom.parameters.as_slice(),
