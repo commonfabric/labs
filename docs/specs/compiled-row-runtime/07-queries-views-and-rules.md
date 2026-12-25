@@ -887,7 +887,6 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   that faults, or that reaches a bound sends nothing. This is the same where the
   page leaves out such a row (LABEL-40). Every other row sends its event all the
   same, in a first run, after a change of a single value, and in a retry.
-<<<<<<< HEAD
   Each row has the whole fuel of the rule's budget, however many rows the
   collection has. So whether a row sends its event depends on no other row.
   The rows take turns. One evaluation stops once the rows that it took have used
@@ -900,17 +899,6 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   times as long for other work as the last turn took. A commit whose rows did not
   all have their turn stays recorded until they had it. After a restart, its turns
   cover the whole list again. An event that was sent is not sent again.
-=======
-  A row has the whole fuel of the rule's budget, and all rows together have the
-  fuel of eight, so that the time of one evaluation has a limit. The rows of a
-  collection with more than eight rows divide this equally. The common rows,
-  whose existence everyone who may read the collection may know, divide it among
-  themselves and are evaluated first. For any other row, the share counts the common rows and those with the
-  same readers. So neither the number nor the cost of rows with fewer readers
-  decides whether a common row sends its event. Rows with different readers can
-  together ask for more than the common rows have left. The last of them then
-  send nothing, which shows their readers that other such rows exist.
->>>>>>> origin/claude/short-rounds
   A retry (VIEW-69) that evaluates a row and gets no event for it no longer
   holds the row's event, whether the row failed or has no event to send. The
   next commit after which the row has an event sends it, as after a failure in a
@@ -1287,24 +1275,18 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   A commit that writes one row, or that stores the answer to one request,
   evaluates one row, and a commit that changes a single value evaluates all. A
   held event whose row fails or no longer sends it is not held after the retry,
-<<<<<<< HEAD
   and a later commit sends it once the row is mended. Where each row also uses the
   length of a list or a text made from one, this is computed once, a private entry
   in it makes all events private, and an entry that the writer may not read stops
   them all. A list that is sorted and shortened, or whose callback reads the
   index, the array, or a list in a way that depends on the row, sends all of its
   events or none, each with the label of the whole list.
-=======
-  and a later commit sends it once the row is mended. A list that is sorted and shortened, or whose callback reads the
-  index, the array or another list, sends all of its events or none, each with
-  the label of the whole list.
 - **T-VIEW-31. Rounds of events.** A change in another space makes two instances
   send an event for each of their rows, and a round sends only one. After every
   round both spaces answer, and neither instance waits for the other one to
   finish. The server stops between two rounds. After its next start every row has
   sent its event once. A commit whose events take longer than the interval sends
   one allowance, and the events that it leaves are sent in rounds too.
->>>>>>> origin/claude/short-rounds
 
 ## Interfaces to other modules
 

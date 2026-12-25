@@ -29,11 +29,8 @@ use std::{
 
 mod round;
 mod settled;
-<<<<<<< HEAD
-use settled::{Cause, Due, Taken};
-=======
 use round::Round;
->>>>>>> origin/claude/short-rounds
+use settled::{Cause, Due, Taken};
 pub(in crate::directory::application) use settled::{RuleKey, Settled};
 
 /// The identity, row, argument and label of each event, and the rows that failed,
@@ -888,20 +885,17 @@ impl Live {
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
         let mut batches = settled::Batches::default();
-<<<<<<< HEAD
         // The rules that take the rows of a list one at a time, with the rows that
         // wait for an allowance or for a later pass, and whether they had a turn.
         let mut lists: BTreeMap<RuleId, Option<Listed>> = BTreeMap::new();
-        let round = |actor| match (source, cause) {
+        let cause_for = |actor| match (source, cause) {
             (Some(batch), _) => Cause::Commit(batch),
             (None, Some(id)) => Cause::Rule(id),
             (None, None) => Cause::Read(actor),
         };
-=======
         // The passes can last longer than an interval, and all of them hold the
         // space. So a rule has one allowance for all of them.
         let mut allowances = BTreeMap::new();
->>>>>>> origin/claude/short-rounds
         let mut passes = if checking_withdrawal {
             Passes::retry(plan)
         } else {
@@ -929,7 +923,7 @@ impl Live {
                 let writer = RuleWriter::new(actor, peer);
                 // Some inputs load only for a session that acts as the person alone.
                 let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
-                let round = round(actor);
+                let turn_of = cause_for(actor);
                 let listed = lists.entry(id);
                 let listed = listed.or_insert_with(|| RowSteps::new(plan, id).map(Listed::new));
                 if listed.is_some() && passes.depth() == 0 {
@@ -966,7 +960,7 @@ impl Live {
                             }
                             (None, None) => None,
                         };
-                        let cause = (&writer, round);
+                        let cause = (&writer, turn_of);
                         self.rule_due(place, id, cause, (first, resumes), later, &mut batches)?
                     }
                 };
@@ -1109,7 +1103,7 @@ impl Live {
                         elapsed,
                     };
                     let rule = (id, listed.list);
-                    self.settle_turn(place, rule, (&writer, round), state, taken, &projected)?;
+                    self.settle_turn(place, rule, (&writer, turn_of), state, taken, &projected)?;
                 }
                 let settles = settles && missing.is_empty();
                 // Nothing is asked for a creator who has lost access.
@@ -1217,6 +1211,9 @@ impl Live {
                     if !urgent && round.holds(place) {
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
+                        }
+                        if let Some(listed) = listed {
+                            listed.held.extend(row_owner);
                         }
                         retry = Some(now());
                         continue;
@@ -1471,7 +1468,7 @@ impl Live {
             let Some(Runner { actor, .. }) = runner(&rule.principal, creator, person) else {
                 continue;
             };
-            let cause = (actor, round(actor));
+            let cause = (actor, cause_for(actor));
             let Some((after, at)) = self.end_turn(instance, id, cause, listed) else {
                 incomplete.entry(handler).or_insert(0);
                 continue;
