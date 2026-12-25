@@ -731,7 +731,9 @@ interface Generation extends DemandOptions {
   maxTokens?: number;
 
   /**
-   * A new value asks again, also with the same prompt. The model does not get it.
+   * A value that was not used before asks again, also with the same prompt. An
+   * earlier value shows the answer that was stored for it. The model does not
+   * get the key.
    */
   key?: IssueKey;
 }

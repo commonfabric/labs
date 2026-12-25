@@ -385,7 +385,8 @@ impl Runner<'_> {
         // Replies are given in this order.
         let order = row_order(&snap.world);
         let place = |row: &Option<_>| row.map(|row| order.get(&row).copied());
-        // Rows with equal prompts share a request, which has the first one's place.
+        // Rows with equal prompts and keys share a request, which has the first
+        // one's place.
         // Requests outside a list have the order of their rules.
         asked.sort_by_cached_key(|(_, request)| {
             let first = request.owners.iter().map(place).min();

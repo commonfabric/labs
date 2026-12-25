@@ -316,8 +316,9 @@ result on every target
     author can limit how long an answer stays fresh (EFFECT-27). To ask again on
     demand, as a "Try again" button does, `generateText` and `generateObject`
     accept an optional `key` (EFFECT-86), as in `generateText({ prompt:
-    review.text, key: review.attempt })`, with the types of key that `once`
-    takes (LANG-136). A change of the prompt or of the key asks again. This
+    review.text, key: { of: review, attempt: review.attempt } })`, with the
+    types of key that `once` takes (LANG-136). A change of the prompt or of the
+    key asks again. This
     differs from `once` and `agent`, where a change under the same key sends
     nothing. The key is not sent to the model, and its label joins the request's
     label.

@@ -1249,8 +1249,9 @@ export default pattern((s: PatternState<State>) => {
 });
 ```
 
-- Adding a review sends one request. Rows with equal prompts share one
-  request and its answer if the same people can read them.
+- Adding a review sends one request. Rows with equal prompts, and equal keys if
+  you pass one, share one request and its answer if the same people can read
+  them.
 - Editing the text sends a new request. The third argument of `once` lets the
   new answer replace the stored topic. Without it, only the first answer is
   stored. An answer to the old text that arrives later is not stored.
@@ -1262,12 +1263,16 @@ export default pattern((s: PatternState<State>) => {
   many others waited in front of it, or if an update of the pattern replaced the
   request before its answer was stored.
 - To ask again with the same text, pass a `key` and change it:
-  `generateText({ prompt: review.text, key: review.attempt })`, where the handler
-  of a "Try again" button adds one to `review.attempt`. Only that review asks
-  again. Pass the attempt also in the third argument of `once`, as
-  `` `${review.attempt} ${review.text}` ``, so that the new answer is stored. The
-  key can be a text, a number, a boolean, a person, a row or a record of these.
-  The model does not get it.
+  `generateText({ prompt: review.text, key: { of: review, attempt:
+  review.attempt } })`, where the handler of a "Try again" button adds one to
+  `review.attempt`. Only that review asks again. Without the row in the key, two
+  reviews with the same text and the same attempt share one answer. Always use a
+  value that the key did not have before: with an earlier key, the call shows
+  the answer that was stored for it and asks nobody. Pass the attempt also in the
+  third argument of `once`, as `` `${review.attempt} ${review.text}` ``, so that
+  the new answer is stored. The key can be a text, a number, a boolean, a
+  person, a row or a record of these. If the value can be missing, write what to
+  use then, as in `review.attempt ?? 0`. The model does not get the key.
 - Each call site sends at most 64 requests per second for one person, or
   `maxRequests` if you set it. The rest follow in the next seconds. The server
   can also have a limit for all requests of a person to a service. Visitors who

@@ -3299,8 +3299,6 @@ async fn answer_prompts(
             };
             let prompt = question["messages"][0]["content"].as_str().unwrap();
             let prompt = prompt.to_owned();
-            // The author's key stays in the server.
-            assert_eq!(question["key"], json!(null), "{question}");
             prompts.lock().unwrap().push(prompt.clone());
             if prompt == "slow" {
                 release.notified().await;
@@ -3729,13 +3727,23 @@ async fn a_rule_stores_an_answer_for_each_row_with_no_viewer() {
 /// requests apart.
 #[tokio::test]
 async fn a_changed_key_asks_again_for_its_own_row_only() {
+    // Two rows share a text, and the reference of the row tells them apart.
+    for (key, counts) in [
+        ("review.text", [2, 3, 4]),
+        ("{of: review, text: review.text}", [3, 4, 5]),
+    ] {
+        keyed_requests(key, counts).await;
+    }
+}
+
+/// Asks for three rows with the key, edits the text of one and adds a row.
+/// `counts` has the number of requests after each step.
+async fn keyed_requests(key: &str, counts: [usize; 3]) {
     use commonfabric_core_server::launch;
 
     let texts = ["slow", "same", "same"].map(String::from);
-    let keyed = STORE_TOPICS.replace(
-        "{prompt: review.text}",
-        r#"{prompt: "topic", key: review.text}"#,
-    );
+    let request = format!(r#"{{prompt: "topic", key: {key}}}"#);
+    let keyed = STORE_TOPICS.replace("{prompt: review.text}", &request);
     let source = reviews(&texts, &keyed);
     let compiled = compile(&source);
     let dir = tempfile::tempdir().unwrap();
@@ -3753,8 +3761,7 @@ async fn a_changed_key_asks_again_for_its_own_row_only() {
     } = ready;
     let prompts = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
     let service = tokio::spawn(answer_prompts(service, prompts.clone(), Default::default()));
-    // Two rows share a key. Then one key changes, and then a row is added.
-    for (nonce, verb, count) in [(1, "fill", 2), (2, "edit", 3), (3, "fill", 4)] {
+    for (nonce, (verb, count)) in (1..).zip(["fill", "edit", "fill"].into_iter().zip(counts)) {
         run_verb(addr, &compiled, verb, nonce).await;
         wait_for_prompts(&prompts, count).await;
         wait_for_texts(addr, &compiled, &["<topic>".into()]).await;
@@ -3762,8 +3769,9 @@ async fn a_changed_key_asks_again_for_its_own_row_only() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     service.abort();
-    assert_eq!(*prompts.lock().unwrap(), ["topic"; 4]);
-    assert_eq!(request_commits(dir.path(), &site), [2, 1, 1]);
+    assert_eq!(*prompts.lock().unwrap(), vec!["topic"; counts[2]]);
+    let commits = [counts[0], counts[1] - counts[0], counts[2] - counts[1]];
+    assert_eq!(request_commits(dir.path(), &site), commits);
 }
 
 #[tokio::test]

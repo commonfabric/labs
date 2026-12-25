@@ -1528,7 +1528,7 @@ impl Machine<'_, '_, '_> {
             Reply::Idle
         } else if let Some(mut request) = Request::encode(payload, self.labels) {
             request.label = label.clone();
-            self.charge(request.bytes.len() as u64)?;
+            self.charge((request.bytes.len() + request.key.len()) as u64)?;
             match host.key(rule, &request, self.labels) {
                 Err(error) => Reply::Settled(Err(error.into())),
                 Ok(key) => {

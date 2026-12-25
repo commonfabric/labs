@@ -177,6 +177,7 @@ fn a_freshness_interval_has_at_least_one_minute() {
 fn only_a_model_call_takes_a_key_and_not_a_list() {
     let call = |call: &str, name: &str| {
         SOURCE
+            .replace("<string> }", "<string>; again?: PerSpace<number> }")
             .replace("embed({ sink: \"encoder\", text: s.query })", call)
             .replace("embed", name)
     };
@@ -193,6 +194,13 @@ fn only_a_model_call_takes_a_key_and_not_a_list() {
                 "generateText",
             ),
             "Use a scalar",
+        ),
+        (
+            call(
+                "generateText({ prompt: \"a\", key: s.again })",
+                "generateText",
+            ),
+            "?? 0",
         ),
         (
             call("fetchText({ url: \"/a\", key: s.query })", "fetchText"),
