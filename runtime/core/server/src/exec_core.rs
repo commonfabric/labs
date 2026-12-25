@@ -235,7 +235,7 @@ pub struct BrowserBindings {
     opening_actor: Option<PrincipalId>,
     directory_instances: Option<BTreeSet<Id>>,
     removed_instances: BTreeSet<Id>,
-    programs: BTreeMap<PlanHash, crate::directory::application::Program>,
+    programs: provider::Programs,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
@@ -1183,6 +1183,7 @@ impl BrowserBindings {
             },
             None,
             0,
+            None,
         )?;
         let projection = &mut *guard;
         self.roots
@@ -2142,7 +2143,7 @@ impl BrowserBindings {
                             .ok_or("Missing previous policy")?;
                         let mut empty =
                             self.base_policy(instance, labels, peer.actor, delivery_time);
-                        demand.begin(empty.time);
+                        demand.begin(empty.instance, empty.time);
                         empty.bindings.clone_from(&prior.bindings);
                         empty.floors.clone_from(&prior.floors);
                         empty.policy_space = prior.policy_space;
@@ -2828,6 +2829,7 @@ impl Bindings for BrowserBindings {
                 .is_some(),
         )?;
         self.promote_instances(image, store, policy.instance)?;
+        self.promote_neighbors(image, store, &demand)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
         if !plan.interface.text_contracts.is_empty()

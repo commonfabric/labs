@@ -380,8 +380,9 @@ impl Read<'_> {
             self.root,
             None,
         )?;
-        demand.begin(self.policy.time);
+        demand.begin(self.policy.instance, self.policy.time);
         if self.host.has_instances(self.policy.instance) {
+            let read = demand.shows_exports.then_some(self);
             demand.cache.park();
             self.host.compose_inputs(
                 &mut projection,
@@ -393,6 +394,7 @@ impl Read<'_> {
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
                 Some(demand),
                 0,
+                read,
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -431,7 +433,7 @@ impl Read<'_> {
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
-        demand.begin(self.policy.time);
+        demand.begin(self.policy.instance, self.policy.time);
         self.evaluate_at(
             verified,
             demand,
@@ -550,21 +552,17 @@ impl Read<'_> {
             // reads an instance. Any other page here needs only the instances
             // that its own views look up.
             let has_editor = !plan.interface.text_editors.is_empty();
-            let externals = provider::resolve_external_handles(
+            let wishes = demand.wishes.clone();
+            let externals = self.resolve_handles(
                 verified,
                 &supplied,
                 world,
                 &session,
-                self.identity,
                 dictionary,
-                &self.roots.homes,
-                self.host
-                    .directory_links
-                    .get(&self.actor.id)
-                    .map(Arc::as_ref),
-                &|id| Ok(self.store.read(|s| s.external_instance(id))?),
-                &|wish| has_editor || demand.wishes.contains(&wish),
-                Some((&mut demand.targets_read, &mut demand.expiry)),
+                worlds,
+                demand,
+                &|wish| has_editor || wishes.contains(&wish),
+                0,
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -917,7 +915,7 @@ impl Read<'_> {
             if matches!(
                 walk,
                 Err(Refusal::Refused | Refusal::InvalidInput | Refusal::Missing)
-            ) && (self.host.has_instances(self.policy.instance)
+            ) && ((self.host.has_instances(self.policy.instance) || demand.reads_members)
                 && world
                     .member_unavailable
                     .values()
@@ -1310,6 +1308,7 @@ impl ExecSpaceCore {
         // reader sees the difference and may have no access to the input.
         if collaborative::enabled(plan)
             || provider::declares_instances(plan)
+            || demand.reads_members
             || plan.reads_membership()
             || demand.project_children
             || demand.join_responses
