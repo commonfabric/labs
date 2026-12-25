@@ -2895,7 +2895,7 @@ pub(super) fn instruction_site<'a>(
 
 /// Accepts a finite CSS number. A browser ignores one with a dot that no digit
 /// follows.
-fn is_svg_number(text: &str) -> bool {
+pub(crate) fn is_svg_number(text: &str) -> bool {
     let digit_follows = |(_, after): (&str, &str)| after.starts_with(|c: char| c.is_ascii_digit());
     is_finite_decimal(text) && text.split_once('.').is_none_or(digit_follows)
 }
@@ -2957,6 +2957,24 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
     }
 }
 
+/// Accepts calls in the notation of SVG, whose numbers have no unit.
+fn drawing_transform(text: &str) -> bool {
+    let separator = |c: char| c.is_ascii_whitespace() || c == ',';
+    crate::css::calls(text, separator, |name, values| {
+        let mut count = 0;
+        values
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|v| !v.is_empty())
+            .inspect(|_| count += 1)
+            .all(is_svg_number)
+            && match name {
+                "translate" | "scale" => matches!(count, 1 | 2),
+                "rotate" => matches!(count, 1 | 3),
+                _ => false,
+            }
+    })
+}
+
 /// Whether an element belongs to a drawing. None of them is an HTML element.
 pub fn drawing_element(tag: &Text) -> bool {
     matches!(
@@ -3015,6 +3033,7 @@ pub fn drawing_attribute(name: &Text, value: &Literal) -> Option<bool> {
                 n > 0 && n.is_multiple_of(2)
             }) && values.all(is_svg_number)
         }
+        b"transform" => drawing_transform(text),
         b"d" => {
             text.starts_with(['M', 'm'])
                 && text.bytes().all(|b| {
