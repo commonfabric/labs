@@ -132,6 +132,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           expect(saved.databases.map((d) => d.name)).toContain("cf.row");
           expect(device).toEqual({
             principal,
+            version: 1,
             publicKey: device.publicKey,
             chain: records,
           });
