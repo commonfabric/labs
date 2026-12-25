@@ -99,6 +99,8 @@ for name in "$@"; do
       run=(patterns "$cf" "$old") ;;
     spaces) what="The time to open 1,000 spaces"
       run=(python3 -I "$here/rows/spaces.py" "$cf" 1000 --services) ;;
+    branch-refusal) what="A refused event in the log of a branch, with $commit as the release before"
+      run=(python3 -I "$here/rows/branch_refusal.py" "$old" "$cf") ;;
     open-tab) what="A tab that stays open while the program changes, with $commit as the release before"
       run=(deno run -A "$here/open-tab/open_tab.ts" "$old" "$cf" "$out") ;;
     open-tab-frames | open-tab-text) what="The same with a damaged tab (${name#open-tab-})"

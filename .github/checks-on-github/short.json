@@ -1,28 +1,17 @@
 [
     {
         "pulls": [
-            11381,
-            11378
+            11374
         ],
         "kinds": [
-            "rust 1/2",
-            "rust 2/2",
-            "clippy",
-            "previous deployment"
+            "own checks"
         ],
         "previous": [
             "0bb94ca639"
-        ]
-    },
-    {
-        "pulls": [
-            "queue-two-together"
         ],
-        "commit": "e984442390cc097d12f5ec93f42081c5d02f39a0",
-        "kinds": [
-            "rust 1/2",
-            "rust 2/2",
-            "clippy"
+        "extra": [
+            "branch-refusal",
+            "branch-refusal@ada0fd8007"
         ]
     }
 ]
