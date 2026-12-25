@@ -149,8 +149,8 @@ async fn a_row_of_a_loop_cannot_be_named_before_the_answer() {
 
 /// The server adds rows, and the connection is lost with its answer. Another
 /// person then closes the list, so the page predicts other rows than the server
-/// added. The stored answer has no session values (CLIENT-54), so the page
-/// keeps its own choice. It must not become a row that the page did not choose.
+/// added. The stored answer has no session values (CLIENT-54), so the choice
+/// is the page's own. It must not become a row that the page did not choose.
 #[tokio::test]
 async fn a_choice_becomes_no_other_row_when_the_stored_answer_comes() {
     let looped =
@@ -175,8 +175,8 @@ async fn a_choice_becomes_no_other_row_when_the_stored_answer_comes() {
             let shown = texts(app.view(1), "p");
             let right = match list {
                 List::Kept => shown == kept,
-                // The page may forget its choice.
-                List::Closed => shown.first().is_some_and(|line| line == "other:"),
+                // The page cannot tell which row it chose, so it chose none.
+                List::Closed => !shown.iter().any(|line| line.contains("struck")),
             };
             if !right {
                 wrong.push(format!("{list:?} {add}: {shown:?}"));
@@ -185,6 +185,183 @@ async fn a_choice_becomes_no_other_row_when_the_stored_answer_comes() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Shows what the tab holds after a press that creates rows. `ADD` is the body
+/// of the handler that the root calls, and a child calls as well.
+const CHOICES: &str = r#"
+import { type Confidential, type Default, handler, pattern, type PatternState, type PerSession, type PerSpace, UI, type Verb } from "@commonfabric/pattern-language";
+type Owner = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER" }];
+interface Line { text: string; about?: Line; secret?: Confidential<string, Owner> }
+interface Mark { line: Line }
+interface State {
+  open: Default<boolean, true>;
+  lines: PerSpace<Default<Line[], []>>;
+  chosen?: PerSession<Line>;
+  picked: PerSession<Default<Line | null, null>>;
+  marks: PerSession<Default<Mark[], []>>;
+  draft: PerSession<Default<string, "typed">>;
+  mode?: PerSession<string>;
+}
+const close = handler<void, State>((_, s) => { s.open = false; });
+const rename = handler<void, State>((_, s) => { for (const line of s.lines) line.text = line.text + "!"; });
+const first = handler<void, State>((_, s) => { s.lines.push({ text: "first" }); s.chosen = s.lines.at(-1); });
+const add = handler<void, State>((_, s) => { ADD });
+const Bar = pattern((s: PatternState<{ press: Verb<void> }>) => ({
+  [UI]: <nav><button onClick={s.press}>Child</button></nav>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main>
+    <button onClick={add(s)}>Add</button><button onClick={close(s)}>Close</button>
+    <button onClick={rename(s)}>Rename</button><button onClick={first(s)}>First</button>
+    <Bar press={add(s)} />
+    <i>{s.open ? "open" : "closed"}</i>{s.lines.map((line) => <p>{line.text}</p>)}
+    <b>{s.chosen?.text ?? "none"}</b><em>{s.picked?.text ?? "none"}</em>
+    <q>{s.mode ?? "view"}</q><u>{s.draft}</u>
+    <ul>{s.marks.map((mark) => <li>{mark.line.text}</li>)}</ul>
+  </main>,
+}));"#;
+
+fn choices(add: &str) -> CompiledPlan {
+    let owner = socket::key(1).did().to_string();
+    compile(&CHOICES.replace("OWNER", &owner).replace("ADD", add))
+}
+
+/// Chooses the last row in each way in which a tab can hold one.
+const HOLD: &str = r#"
+  const line = s.lines.at(-1);
+  if (line !== undefined) { s.chosen = line; s.picked = line; s.marks.push({ line }); }
+  s.mode = "edit"; s.draft = "";"#;
+
+/// The chosen row, the picked one, the marked ones, the mode and the draft.
+fn held(view: &View) -> [String; 5] {
+    let one = |tag| view.one(tag).text.clone();
+    [
+        one("b"),
+        one("em"),
+        texts(view, "li").join(","),
+        one("q"),
+        one("u"),
+    ]
+}
+
+/// Loses the answer to a press that creates rows, lets another person press
+/// `other`, and gives what the tab holds once the stored answer has come.
+async fn held_after(plan: CompiledPlan, earlier: bool, other: Option<(&str, &str)>) -> [String; 5] {
+    let mut app = Harness::install(plan, &[1, 2]).await;
+    if earlier {
+        app.fire(1, click("First")).await;
+        assert_eq!(app.view(1).one("b").text, "first");
+    }
+    let added = app.submit(1, click("Add"));
+    app.lose_reply(&added).await;
+    if let Some((button, shown)) = other {
+        app.fire(0, click(button)).await;
+        app.shows(1, shown).await;
+    }
+    let answer = app.settle(added).await;
+    assert!(matches!(answer.outcome, Some(Outcome::Committed { .. })));
+    let held = held(app.view(1));
+    app.shutdown().await;
+    held
+}
+
+/// Every way of holding a row forgets it. The other values of the press stay,
+/// and the row from before the press does not come back beside them.
+#[tokio::test]
+async fn a_tab_forgets_a_new_row_that_it_cannot_find_again() {
+    let add = format!(
+        r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") s.lines.push({{ text }}); {HOLD}"#
+    );
+    for earlier in [false, true] {
+        let kept = held_after(choices(&add), earlier, None).await;
+        assert_eq!(kept, ["mine", "mine", "mine", "edit", ""], "{earlier}");
+        let lost = held_after(choices(&add), earlier, Some(("Close", "closed"))).await;
+        assert_eq!(lost, ["none", "none", "", "edit", ""], "{earlier}");
+    }
+}
+
+#[tokio::test]
+async fn a_tab_forgets_a_new_row_that_somebody_changed_before_the_answer() {
+    let add = format!(r#"s.lines.push({{ text: "mine" }}); {HOLD}"#);
+    let held = held_after(choices(&add), false, Some(("Rename", "mine!"))).await;
+    assert_eq!(held, ["none", "none", "", "edit", ""]);
+}
+
+/// The rows look alike, and what they refer to tells them apart.
+#[tokio::test]
+async fn a_tab_compares_the_rows_that_new_rows_refer_to() {
+    let add = format!(
+        r#"const all = s.lines.slice(0, 2);
+  for (const about of all) if (s.open || about.text !== "a") s.lines.push({{ text: "note", about }});
+  if (all.length === 0) {{ s.lines.push({{ text: "a" }}); s.lines.push({{ text: "b" }}); }}
+  else {{ {HOLD} }}"#
+    );
+    for (other, chosen) in [(None, "note"), (Some(("Close", "closed")), "none")] {
+        let mut app = Harness::install(choices(&add), &[1, 2]).await;
+        app.fire(1, click("Add")).await;
+        let added = app.submit(1, click("Add"));
+        app.lose_reply(&added).await;
+        if let Some((button, shown)) = other {
+            app.fire(0, click(button)).await;
+            app.shows(1, shown).await;
+        }
+        app.settle(added).await;
+        assert_eq!(app.view(1).one("b").text, chosen);
+        app.shutdown().await;
+    }
+}
+
+/// The page does not get a row with a field that its reader may not see.
+#[tokio::test]
+async fn a_tab_forgets_new_rows_that_differ_in_a_withheld_field() {
+    let add = format!(
+        r#"for (const secret of ["a", "b"]) if (s.open || secret !== "a") s.lines.push({{ text: "same", secret }}); {HOLD}"#
+    );
+    let held = held_after(choices(&add), false, Some(("Close", "closed"))).await;
+    assert_eq!(held, ["none", "none", "", "edit", ""]);
+}
+
+/// An ordinary press, from the page itself and from a pattern within it.
+#[tokio::test]
+async fn a_tab_keeps_the_new_row_that_an_ordinary_press_chose() {
+    let add = format!(r#"s.lines.push({{ text: "mine" }}); {HOLD}"#);
+    let mut app = Harness::install(choices(&add), &[1, 2]).await;
+    for button in ["Add", "Child"] {
+        app.fire(1, click(button)).await;
+        let held = held(app.view(1));
+        assert_eq!(held[0], "mine", "{button}");
+        assert_eq!(held[1], "mine", "{button}");
+        assert_eq!(held[3..], ["edit", ""], "{button}");
+    }
+    assert_eq!(texts(app.view(1), "li"), ["mine", "mine"]);
+    app.shutdown().await;
+}
+
+/// The second press waits for the answer that the connection lost.
+#[tokio::test]
+async fn a_waiting_press_strikes_no_row_that_it_did_not_choose() {
+    let looped =
+        r#"for (const text of ["other", "mine"]) if (s.open || text !== "other") put(text);"#;
+    let skipped = r#"if (s.open) put("other"); put("mine");"#;
+    for add in [looped, skipped] {
+        let source = lines("PerSpace", &format!("{add} {CHOOSE}"));
+        let mut app = Harness::install(compile(&source), &[1, 2]).await;
+        let added = app.submit(1, click("Add"));
+        let pressed = app.submit(1, click("Strike"));
+        app.lose_reply(&added).await;
+        app.shows(0, "other:").await;
+        app.fire(0, click("Close")).await;
+        app.settle(added).await;
+        let other = |app: &Harness| texts(app.view(1), "p").first().cloned();
+        assert_eq!(other(&app).as_deref(), Some("other:"), "{add}");
+        let answer = app.settle(pressed).await;
+        assert_eq!(other(&app).as_deref(), Some("other:"), "{add}");
+        if add == looped {
+            refused(&app, &answer, ReasonClass::Evidence, add);
+        }
+        app.shutdown().await;
+    }
 }
 
 #[tokio::test]

@@ -17,6 +17,7 @@ use crate::{
 mod image;
 #[cfg(test)]
 mod local_model;
+pub mod matching;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod member;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1003,7 +1004,11 @@ impl BrowserCore {
         let mut completed = PlanSet::new();
         let mut undisclosed = PlanSet::new();
         let mut recovered = PlanMap::new();
+        // The rows that take the place of predicted ones in the scene, and those
+        // of them that are the same rows.
+        let mut replaced = PlanMap::new();
         let mut rekeys = PlanMap::new();
+        let mut differing = PlanSet::new();
         let mut finalized = Vec::new();
         let mut seen = PlanSet::new();
         for settlement in frame.settlements {
@@ -1049,10 +1054,40 @@ impl BrowserCore {
                         .map_or(&self.pending[index].allocations, |run| {
                             &run.observations.allocations
                         });
+                    let edits = replay
+                        .as_ref()
+                        .map_or(&self.pending[index].edits, |run| &run.changes);
+                    let event = &self.pending[index];
+                    let snapshot = &self.snapshots[&event.subscription];
+                    let next = replacement.get(&event.subscription);
+                    let same = (event.plan == snapshot.request.plan)
+                        .then(|| {
+                            let decoded = next.map_or(&snapshot.decoded, |next| &next.decoded);
+                            let edits_of = next.map_or(&[][..], |next| &next.delta.edits);
+                            matching::same_rows(
+                                self.plans[&event.plan].verified().executable(),
+                                edits,
+                                allocations,
+                                &mapped,
+                                &rekeys,
+                                |key| {
+                                    decoded
+                                        .row(key)
+                                        .filter(|_| snapshot.confirmed.whole(key, edits_of))
+                                },
+                            )
+                        })
+                        .flatten();
                     for (&id, made) in allocations {
                         if let Some(&new) = mapped.get(&(made.site, made.ordinal)) {
-                            rekeys.insert(id, new);
+                            replaced.insert(id, new);
                         }
+                    }
+                    let same_rows = same.is_some();
+                    if let Some(same) = same {
+                        rekeys.extend(same);
+                    } else {
+                        differing.insert(settlement.id.clone());
                     }
                     let replay = replay.map(|run| run.changes);
                     let event = &self.pending[index];
@@ -1077,7 +1112,10 @@ impl BrowserCore {
                             if origin.event == settlement.id
                                 && let Some(&new) = mapped.get(&(made.site, made.ordinal))
                             {
-                                rekeys.insert(id, new);
+                                replaced.insert(id, new);
+                                if same_rows {
+                                    rekeys.insert(id, new);
+                                }
                             }
                         }
                     }
@@ -1137,6 +1175,11 @@ impl BrowserCore {
                     for overlay in &mut self.session_local {
                         overlay.doubt(&entry);
                     }
+                }
+                if differing.contains(&entry.id) {
+                    let plan = plans[&entry.plan].verified();
+                    let public = self.labels.public();
+                    matching::forget_rows(plan.executable(), &mut entry.edits, &public);
                 }
                 for (&old, &new) in &rekeys {
                     for edit in &mut entry.edits {
@@ -1260,7 +1303,7 @@ impl BrowserCore {
         for overlay in finalized {
             self.finalize(overlay);
         }
-        for (old, new) in rekeys {
+        for (old, new) in replaced {
             for &subscription in self.snapshots.keys() {
                 // Child keys depend on their owning rows. Only standalone
                 // subscriptions can rekey the root without remounting children.

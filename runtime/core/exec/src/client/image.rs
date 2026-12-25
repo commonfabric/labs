@@ -167,6 +167,29 @@ fn row_edits(edits: &[RowEdit]) -> PlanMap<(RelationId, [u8; 32]), Option<&Confi
 }
 
 impl Confirmed {
+    /// Whether the page holds every field of a row once `edits` are applied.
+    /// The server sends the row of an editor with that editor's fields only,
+    /// and gives it no version.
+    pub fn whole(&self, key: &RowKey, edits: &[RowEdit]) -> bool {
+        let id = key.id.as_bytes();
+        let changed = edits.iter().rev().find_map(|edit| match edit {
+            RowEdit::Put(row) | RowEdit::PutSupport(row)
+                if row.relation == key.relation && row.row.id == *id =>
+            {
+                Some(row.row.version)
+            }
+            _ => None,
+        });
+        let version = changed.or_else(|| {
+            let image = self.image.relation(RelationKey {
+                relation: key.relation,
+                lineage: self.lineage,
+            })?;
+            Some(image.row(image.slot(id)?)?.version)
+        });
+        version.is_some_and(|version| version != 0)
+    }
+
     pub fn new(
         plan: &ExecutablePlan,
         rows: impl IntoIterator<Item = ConfirmedRow>,
@@ -410,6 +433,10 @@ pub(super) struct Refresh<'a> {
 }
 
 impl Decoded {
+    pub fn row(&self, key: &RowKey) -> Option<&Row> {
+        self.rows.get(key)
+    }
+
     pub fn refresh(
         &self,
         confirmed: &Confirmed,
