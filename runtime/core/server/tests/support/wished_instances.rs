@@ -72,6 +72,12 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 }
 
+/// A [`card`] whose note is for everybody who may read the card.
+fn public_card(finds: &str) -> String {
+    let note = r#"Default<string,"no note">"#;
+    card(finds).replace(&format!("Confidential<{note},Owner>"), note)
+}
+
 const TEXTS: [&str; 10] = [
     "Ada",
     "Grace",
@@ -354,7 +360,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
 /// A session that reads for a person finds what that person's home offers.
 #[tokio::test]
 async fn a_reader_for_a_person_opens_a_card_that_finds_itself() {
-    let cards = Cards::new(&[(1, "Ada", "c0")]).await;
+    let cards = Cards::of(&[(1, "Ada", "c0")], public_card).await;
     let (app, lock) = &cards.cards[0];
     let url = format!("ws://{}/ws", cards.server.addr);
     let grant = observations::read_grant(1, false);
@@ -760,7 +766,7 @@ impl Cards {
 /// person sees them (IDENT-24), also where only the person may know of the card.
 #[tokio::test]
 async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
-    let cards = Cards::new(&[(1, "Ada", "c1"), (1, "Grace", "")]).await;
+    let cards = Cards::of(&[(1, "Ada", "c1"), (1, "Grace", "")], public_card).await;
     let grant = observations::read_grant(1, false);
     for (n, page) in cards.cards.iter().enumerate() {
         let own = cards.look(page, 1, None).await;
@@ -772,7 +778,7 @@ async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
         if card.is_empty() {
             PLAIN.into()
         } else {
-            self::card(card)
+            public_card(card)
         }
     };
     let list = [(1, "Grace", "c9"), (1, "Ada", ""), (1, "Ada", "c0")];
@@ -798,9 +804,9 @@ async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
 /// gives no role in the card's space (LANG-125).
 #[tokio::test]
 async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
-    let mut cards = Cards::new(&[(1, "Grace", "c9")]).await;
+    let mut cards = Cards::of(&[(1, "Grace", "c9")], public_card).await;
     let kept = cards.cards[0].0;
-    let other = cards.shared(12, "Grace", &card("c9"), None).await.0;
+    let other = cards.shared(12, "Grace", &public_card("c9"), None).await.0;
     cards.find(other).await;
     // Because of the lookup, a session that reads the home for its owner may show the
     // owner's values on this page.
@@ -818,7 +824,7 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
         ("the same beside a lookup", 16, beside, Some(kept)),
         ("a card of a space", 17, SHELF.into(), Some(other)),
         ("one card of a space", 18, SINGLE.into(), Some(other)),
-        ("a lookup", 19, card("c0"), None),
+        ("a lookup", 19, public_card("c0"), None),
     ];
     let mut seen = vec![];
     for (name, number, source, card) in pages {
@@ -838,9 +844,6 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
     // The owner of the home, another reader of the page, and that reader's sessions
     // that read for the owner: in the home, there with a bound that names nobody, in
     // the home and on the page, and there with this bound.
-    //
-    // The home keeps the card of the lookup in its own space, and a page of another
-    // space has no address for it yet (SIDE-224). No rule asks for this.
     let expected = [
         "no card: Ada | Ada | Ada | Ada | Ada | Ada",
         "a card of the home: Ada, Grace | Ada, unavailable | Ada, unavailable \
@@ -857,9 +860,9 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
         "one card of a space: Ada, Grace, role: owner | Ada, Grace, role: reader \
          | Ada, Grace, role: reader | Ada, Grace, role: reader \
          | Ada, Grace, role: reader | Ada, Grace, role: reader",
-        "a lookup: Ada, unavailable, unavailable, no note | Ada, nothing, nothing, no note \
-         | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note \
-         | Ada, unavailable, unavailable, no note | Ada, unavailable, unavailable, no note",
+        "a lookup: Ada, Grace, nothing, no note | Ada, nothing, nothing, no note \
+         | Ada, Grace, nothing, no note | Ada, unavailable, unavailable, no note \
+         | Ada, Grace, nothing, no note | Ada, unavailable, unavailable, no note",
     ];
     assert_eq!(seen, expected);
 }
@@ -868,7 +871,7 @@ async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
 /// owner does, until the grant is revoked.
 #[tokio::test]
 async fn a_revoked_grant_ends_the_session_that_shows_a_card() {
-    let mut cards = Cards::new(&[(1, "Grace", "c9")]).await;
+    let mut cards = Cards::of(&[(1, "Grace", "c9")], public_card).await;
     let page = cards.cards[0].clone();
     assert_eq!(cards.look(&page, 2, None).await, "NotFound");
 
