@@ -1620,6 +1620,10 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
     );
     finish(&mut space, check(&private, &next_private, &l, &l), event(1)).unwrap();
     assert_eq!(rows(&space), before);
+    drop(space);
+    drop(store);
+    // The next fixture has the same directory.
+    drop(fixture);
 
     // The evidence is for the value that was stored, not for a computed one.
     let mut negate = plan();
