@@ -151,7 +151,7 @@ async fn find(server: &Server, socket: &mut Socket, (space, instance): Space) {
     assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
 }
 
-async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
+pub(super) async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
     let describe = Describe {
         request_id: 1,
         space,
