@@ -1,0 +1,48 @@
+# Measures a page that shows values of other instances, with main's sources and
+# with those of #11140. This file is on a branch of its own and is not for main.
+name: Measure editor reads
+
+on:
+  push:
+    branches: [claude/measure-editor-reads]
+    paths: [.github/measure-editor-reads/**, .github/workflows/measure-editor-reads.yml]
+
+permissions:
+  contents: read
+
+env:
+  HEAD: 26e3fc03eab6c4b930dd438ac90409584f4cc13a
+  MAIN: 3a36037329b6e108098f839c2df79778710dd9b3
+
+jobs:
+  measure:
+    name: "measure ${{ matrix.sources }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        sources: [main, change]
+    steps:
+      - name: 📥 Check out the measurement
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/measure-editor-reads
+          persist-credentials: false
+      - run: cp .github/measure-editor-reads/measure.rs "$RUNNER_TEMP/"
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Take main's sources
+        if: matrix.sources == 'main'
+        run: git checkout "$MAIN" -- runtime/core/server/src runtime/core/exec/src runtime/core/ir/src
+      - run: cat "$RUNNER_TEMP/measure.rs" >> runtime/core/server/tests/support/instance_bindings.rs
+      - name: 🏗️ Build
+        working-directory: runtime/core
+        run: cargo test --release --locked --no-run -p commonfabric-core-server --test space_admin_wire
+      - name: ⏱️ Measure
+        working-directory: runtime/core
+        run: cargo test --release --locked -p commonfabric-core-server --test space_admin_wire measure_a_page -- --nocapture --test-threads=1
