@@ -496,10 +496,15 @@ the meaning. In summary:
     a block of the instruction assigns. If the instruction can change a
     collection, directly, through another name, in a function that it calls, or
     inside another container, it joins the label of every collection that the
-    later expressions can reach. It does so whether or not anything changed.
+    run made so far, in whichever block it is. It does so whether or not
+    anything changed. A change branches on the value that leads to the
+    collection, so what chose the collection earlier is part of this.
   - The executor reads from the plan, and not from the course of the run, what
-    an instruction can assign and change. What it cannot rule out counts as
-    changed.
+    an instruction can assign and change. It goes by types: a value that is
+    absent in this run counts like the list that it could have been. What it
+    cannot rule out counts as changed.
+  - A failure that makes collections unavailable (VIEW-79) has the label of
+    what led to them, since which ones those are depends on it.
   - The branch label keeps growing where later expressions can depend on the
     instruction in another way: if a block of it can leave the block that the
     instruction is in, as with an early `return`, and if it has no result, since

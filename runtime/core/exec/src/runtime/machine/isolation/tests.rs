@@ -6,6 +6,10 @@ use commonfabric_core_kernel::{Atom, Clearance, MemoPosition, make_principal};
 
 /// Compiles the functions of a pattern that shows `whole(state.text)`.
 fn compiled(functions: &str) -> ExecutablePlan {
+    compile(functions).unwrap_or_else(|response| panic!("{response:?}"))
+}
+
+fn compile(functions: &str) -> Result<ExecutablePlan, CompileResponse> {
     let source = format!(
         r#"
 import {{pattern, isUnavailable, type Available, type PatternState}} from "@commonfabric/pattern-language";
@@ -31,9 +35,9 @@ export const Work = pattern((s: PatternState<{{ text: string }}>) => ({{ shown: 
         ..
     } = response
     else {
-        panic!("{response:?}")
+        return Err(response);
     };
-    decode_executable(&compiled.plan_bytes).unwrap()
+    Ok(decode_executable(&compiled.plan_bytes).unwrap())
 }
 
 /// Runs `whole` as the expression of a view, where a failure stays within the
@@ -53,14 +57,27 @@ fn shown(
     let mut plan = compiled(&format!(
         "const whole = (text: string): number => {{ {body} }};"
     ));
-    let (whole, _) = plan
-        .functions
-        .iter()
-        .enumerate()
-        .find(|(_, function)| !function.locals.is_empty())
-        .unwrap();
-    edit(&mut plan.functions[whole].body);
-    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let whole = whole(&plan);
+    edit(&mut plan.functions[whole.0 as usize].body);
+    evaluated(&plan, whole, text, confidentiality, |result, public| {
+        ((*result.value).clone(), result.label == *public)
+    })
+}
+
+/// The function `whole`, which is the only one with variables.
+fn whole(plan: &ExecutablePlan) -> FunctionId {
+    let whole = plan.functions.iter().position(|f| !f.locals.is_empty());
+    FunctionId(whole.unwrap() as u32)
+}
+
+fn evaluated<T>(
+    plan: &ExecutablePlan,
+    function: FunctionId,
+    text: &str,
+    confidentiality: Vec<Vec<Atom>>,
+    look: impl FnOnce(&Datum, &TimedLabel) -> T,
+) -> T {
+    let verified = commonfabric_core_verify::verify_plan(plan).unwrap();
     let mut labels = LabelDictionary::new();
     let public = labels.public();
     let session = Session::authenticated(
@@ -86,10 +103,12 @@ fn shown(
     };
     let limit = labels.intern(limit).unwrap();
     let text = Datum::new(Value::Text(text.into()), limit);
-    let function = FunctionId(whole as u32);
     let run = evaluator.capture_function(function, vec![text], &mut labels, 100_000);
-    let result = run.unwrap().result.unwrap();
-    ((*result.value).clone(), result.label == public)
+    let run = run.unwrap();
+    // One that ran out of fuel has no value, under the label of all that it
+    // read (LABEL-117).
+    let ended = || Datum::new(Value::Undefined, run.fuel_label.clone());
+    look(&run.result.unwrap_or_else(|_| ended()), &public)
 }
 
 /// What an expression branched on is in the label of what it could have
@@ -128,6 +147,154 @@ fn a_condition_stays_with_the_expression_and_what_it_can_change() {
             let (_, seen) = shown(&body, text, limits, |_| ());
             assert_eq!(seen, public, "{body} {text}");
         }
+    }
+}
+
+/// A condition can choose a list that is changed later, whatever the condition
+/// was. Then each list that it could have chosen depends on it. What is public
+/// is the same for all texts.
+#[test]
+fn a_condition_covers_each_collection_that_it_could_have_chosen() {
+    let lists = r#"let none = 0; const a = ["b"]; const c = ["b"];"#;
+    let chosen = r#"text === "f" ? a : c"#;
+    let maps = r#"const all = new Map<string, string[]>(); all.set("f", a);"#;
+    for step in [
+        format!("const l = {chosen}; l.push(\"x\");"),
+        format!("({chosen}).push(\"x\");"),
+        // The change stands in a block of its own, which does not get both lists.
+        format!("const l = {chosen}; const n = c.length === 1 ? l.push(\"x\") : 0;"),
+        format!("const l = {chosen}; const n = [1, 2].map((one) => one === 1 ? l.push(\"x\") : 0);"),
+        format!("const l = {chosen}; const n = none === 0 ? l.push(\"x\") : 0;"),
+        format!("const l = {chosen}; const n = none === 0 ? (none === 0 ? l.push(\"x\") : 0) : 0;"),
+        format!("const box = {{ l: {chosen} }}; const n = none === 0 ? box.l.push(\"x\") : 0;"),
+        format!("const box = [{chosen}]; const n = none === 0 ? box.map((one) => one.push(\"x\")).length : 0;"),
+        format!("const l = none === 0 ? ({chosen}) : c; const n = none === 0 ? l.push(\"x\") : 0;"),
+        format!("const l = none === 0 ? ({chosen}) : c; const n = none === 0 ? [1].map((one) => l.push(\"x\")).length : 0;"),
+        r#"const all = [c, a]; const some = all.slice(text === "f" ? 1 : 0); const n = none === 0 ? (some[0] ?? c).push("x") : 0;"#.into(),
+        format!("{maps} const l = all.get(text) ?? c; const n = none === 0 ? l.push(\"x\") : 0;"),
+        format!("{maps} const l = all.get(text); const n = none === 0 ? (l !== undefined ? l.push(\"x\") : 0) : 0;"),
+        r#"let l = c; const n = text === "f" ? 1 : 2; if (text === "f") l = a; l.push("x");"#.into(),
+        r#"const l = (text === "f" ? a : undefined) ?? c; l.push("x");"#.into(),
+        r#"const l = text === "f" ? a : []; l.push("x");"#.into(),
+        r#"const l = [["f"], ["o"]].map((one) => one[0] === text ? a : c); l.forEach((one) => { one.push("x"); });"#.into(),
+        r#"a.push("f"); const all = [a, c]; const l = all.find((one) => one.length === 2 && text === "f") ?? c; l.push("x");"#.into(),
+        r#"const all = [c, a]; const l = all[text === "f" ? 1 : 0] ?? c; l.push("x");"#.into(),
+        r#"const all = [c, a]; const l = all[text === "f" ? 1 : 0]; const n = l !== undefined ? l.push("x") : 0;"#.into(),
+        r#"const all = [c, a]; for (const one of all.slice(text === "f" ? 1 : 0)) one.push("x");"#.into(),
+        r#"const all = [c, a]; if (text === "f") all.reverse(); const l = all[0] ?? c; l.push("x");"#.into(),
+        format!("const box = {{ l: {chosen} }}; const again = box.l; again.push(\"x\");"),
+        format!("const box = [{chosen}]; for (const one of box) one.push(\"x\");"),
+        format!("const box = [c]; box[0] = {chosen}; for (const one of box) one.push(\"x\");"),
+        r#"const box = text === "f" ? { l: a } : { l: c }; box.l.push("x");"#.into(),
+        // The text is the key, and no condition chooses.
+        format!("{maps} const l = all.get(text); const n = l !== undefined ? l.push(\"x\") : 0;"),
+        format!("{maps} const l = all.get(text); if (l !== undefined) l.push(\"x\");"),
+        format!("{maps} const l = all.get(text) ?? c; l.push(\"x\");"),
+    ] {
+        for shows in ["a.length", "c.length", "a.length + c.length"] {
+            let body = format!("{lists} {step} return {shows};");
+            let seen = ["f", "o", ""].map(|text| {
+                let limits = vec![vec![Atom::User("reader".into())]];
+                shown(&body, text, limits, |_| ())
+            });
+            assert!(seen.iter().all(|(_, public)| !public), "{body} {seen:?}");
+        }
+    }
+    // A choice that nothing changes later leaves the lists alone, and so does
+    // one of a number.
+    for step in [
+        format!("const l = {chosen}; const n = l.length;"),
+        r#"const n = text === "f" ? 1 : 2; c.push("x");"#.into(),
+    ] {
+        let body = format!("{lists} {step} return a.length;");
+        for text in ["f", "o", ""] {
+            let limits = vec![vec![Atom::User("reader".into())]];
+            let (value, public) = shown(&body, text, limits, |_| ());
+            assert!(public, "{body} {text}");
+            assert_eq!(value, Value::Number(Number::new(1.into())), "{body}");
+        }
+    }
+}
+
+/// A block can get the chosen list alone. A change in it still covers the lists
+/// that were not chosen.
+#[test]
+fn a_change_in_a_block_covers_the_lists_of_the_blocks_around_it() {
+    let body = r#"let none = 0; const a = ["b"]; const c = ["b"]; const l = text === "f" ? a : c; const n = none === 0 ? l.push("x") : 0; return a.length;"#;
+    let alone = |block: &mut Block| {
+        let ifs = block.instructions.iter_mut().rev();
+        let mut ifs = ifs.filter_map(|instruction| match &mut instruction.operation {
+            Operation::If { yes, .. } => Some(yes),
+            _ => None,
+        });
+        let arm = ifs.next().expect("the change");
+        let count = arm.arguments.len() as u32;
+        let list = arm
+            .body
+            .instructions
+            .iter()
+            .find_map(|i| match i.operation {
+                Operation::ArrayPush { array, .. } => Some(array),
+                _ => None,
+            });
+        let list = list.expect("the list");
+        arm.arguments = vec![arm.arguments[list.0 as usize]];
+        arm.body.parameters = vec![arm.body.parameters[list.0 as usize]];
+        let moved = |id: ValueId| match id == list {
+            true => ValueId(0),
+            false => ValueId(id.0 + 1 - count),
+        };
+        for instruction in &mut arm.body.instructions {
+            match &mut instruction.operation {
+                Operation::Constant { .. } => {}
+                Operation::ArrayPush { array, value } => {
+                    (*array, *value) = (moved(*array), moved(*value));
+                }
+                Operation::ArrayLen { array } => *array = moved(*array),
+                Operation::Convert { value, .. } => *value = moved(*value),
+                other => panic!("{other:?}"),
+            }
+        }
+        let Exit::Yield { value: Some(value) } = &mut arm.body.exit else {
+            panic!("{:?}", arm.body.exit)
+        };
+        *value = moved(*value);
+    };
+    for text in ["f", "o"] {
+        let limits = vec![vec![Atom::User("reader".into())]];
+        assert!(!shown(body, text, limits, alone).1, "{text}");
+    }
+}
+
+/// A failure makes the lists unavailable that its expression could have
+/// changed. Which ones those are depends on what chose them.
+#[test]
+fn a_failure_covers_the_lists_that_it_could_have_reached() {
+    let start = r#"let none = 0; const a = ["b"]; const c = ["b"];"#;
+    let change = r#"const n = none === 0 ? l.push("x".repeat(none - 1)) : 0;"#;
+    let maps = r#"const all = new Map<string, string[]>(); all.set("f", a);"#;
+    for step in [
+        format!(r#"const l = text === "f" ? a : c; {change}"#),
+        format!(r#"{maps} const l = all.get(text) ?? []; {change}"#),
+        format!(r#"const box = {{ l: text === "f" ? a : c }}; const l = box.l; {change}"#),
+    ] {
+        let body = format!("{start} {step} return a.length;");
+        for text in ["f", "o"] {
+            let limits = vec![vec![Atom::User("reader".into())]];
+            let seen = shown(&body, text, limits, |_| ());
+            assert!(!seen.1, "{body} {text} {seen:?}");
+        }
+    }
+}
+
+/// The language has no variable without a first value, so one that a condition
+/// did not assign reads as that value.
+#[test]
+fn a_condition_covers_a_variable_that_only_it_assigns() {
+    let body = r#"let x: string | undefined = undefined; const c = ["f", "g"].map((one) => { if (one === text) x = one; return one; }); return x === undefined ? 1 : 2;"#;
+    for text in ["f", "o"] {
+        let limits = vec![vec![Atom::User("reader".into())]];
+        assert!(!shown(body, text, limits, |_| ()).1, "{text}");
     }
 }
 
@@ -616,4 +783,196 @@ fn a_guard_counts_in_each_block_that_the_parameter_reaches() {
             assert_eq!(guards(operation), expected);
         }
     }
+}
+
+/// What a person sees of the result who may not read the text, for each text.
+/// Nothing where the language refuses the function.
+fn seen_by_others(body: &str, texts: &[&str]) -> Option<Vec<String>> {
+    let plan = compile(&format!(
+        r#"
+const add = (to: string[], text: string): number => {{ if (text === "f") to.push("x"); return 0; }};
+const more = (to: string[] | undefined): number => {{ if (to !== undefined) to.push("x"); return 0; }};
+const pick = (one: string[], other: string[], text: string): string[] => text === "f" ? one : other;
+const fails = (to: string[], n: number): number => {{ if (n > 0) throw new Error("t"); to.push("x"); return 0; }};
+type Shown = {{ a: number, b: number, c: number, first: number, last: number }};
+const whole = (text: string): Shown => {{ {body} }};"#
+    ));
+    let plan = plan.ok()?;
+    let function = whole(&plan);
+    let seen = texts.iter().map(|text| {
+        let limits = vec![vec![Atom::User("reader".into())]];
+        evaluated(&plan, function, text, limits, public_part)
+    });
+    Some(seen.collect())
+}
+
+/// Writes small functions at random from ways to choose, change and read lists.
+struct Bodies {
+    state: u64,
+    lists: usize,
+    numbers: usize,
+}
+
+impl Bodies {
+    /// A number below `limit`.
+    fn below(&mut self, limit: usize) -> usize {
+        // Knuth's generator, whose high bits are the better ones.
+        self.state = self
+            .state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.state >> 33) as usize % limit
+    }
+
+    fn condition(&mut self, depth: usize) -> String {
+        match self.below(5) {
+            0 | 1 => "text === \"f\"".into(),
+            2 => "none === 0".into(),
+            3 => format!("{} > 1", self.number(depth)),
+            _ => format!("{}.length > 1", self.list(depth)),
+        }
+    }
+
+    fn list(&mut self, depth: usize) -> String {
+        let named = self.below(self.lists);
+        let named = ["a", "b", "c"]
+            .get(named)
+            .map_or_else(|| format!("l{named}"), |s| s.to_string());
+        if depth == 0 {
+            return named;
+        }
+        let depth = depth - 1;
+        match self.below(9) {
+            0 | 1 => format!(
+                "({} ? {} : {named})",
+                self.condition(depth),
+                self.list(depth)
+            ),
+            2 => format!("(all.get(text) ?? {named})"),
+            3 => format!("(both.find((one) => {}) ?? {named})", self.condition(0)),
+            4 => format!("(both[{}] ?? {named})", self.number(depth)),
+            5 => format!("pick({}, {named}, text)", self.list(depth)),
+            6 => format!("({{ l: {} }}).l", self.list(depth)),
+            7 => "[\"n\"]".into(),
+            _ => named,
+        }
+    }
+
+    fn number(&mut self, depth: usize) -> String {
+        let named = format!("n{}", self.below(self.numbers));
+        if depth == 0 {
+            return named;
+        }
+        let depth = depth - 1;
+        match self.below(10) {
+            0 => format!(
+                "({} ? {} : {named})",
+                self.condition(depth),
+                self.number(depth)
+            ),
+            1 | 2 => format!("{}.length", self.list(depth)),
+            3 | 4 => format!("{}.push(\"x\")", self.list(depth)),
+            5 => "more(all.get(text))".into(),
+            6 => format!(
+                "add({}, {})",
+                self.list(depth),
+                ["text", "\"f\""][self.below(2)]
+            ),
+            7 => format!("\"x\".repeat({} - 1).length", self.number(depth)),
+            8 => format!("fails({}, {named})", self.list(depth)),
+            _ => format!("both.map((one) => {}).length", self.number(depth)),
+        }
+    }
+
+    fn statement(&mut self, depth: usize, top: bool) -> String {
+        match self.below(if depth == 0 { 4 } else { 9 }) {
+            0 if top => {
+                let list = self.list(2);
+                self.lists += 1;
+                format!("const l{}: string[] = {list};", self.lists - 1)
+            }
+            1 if top => {
+                let number = self.number(2);
+                self.numbers += 1;
+                format!("let n{} = {number};", self.numbers - 1)
+            }
+            0 | 2 => format!("{}.push(\"x\");", self.list(1)),
+            1 | 3 => format!("n{} = {};", self.below(self.numbers), self.number(1)),
+            4 | 5 => {
+                format!(
+                    "if ({}) {{ {} }}",
+                    self.condition(1),
+                    self.statement(depth - 1, false)
+                )
+            }
+            6 => format!(
+                "for (const one of {}) {{ {} }}",
+                self.list(1),
+                self.statement(depth - 1, false)
+            ),
+            7 => format!("if ({}) throw new Error(\"t\");", self.condition(1)),
+            _ => format!("if ({}) return {};", self.condition(1), self.shown()),
+        }
+    }
+
+    fn shown(&self) -> String {
+        let numbers = (0..self.numbers).map(|n| format!("n{n}"));
+        let parts = ["a.length", "b.length", "c.length"].map(String::from);
+        let sum = numbers.collect::<Vec<_>>();
+        // One record type for every return.
+        let last = &sum[sum.len() - 1];
+        format!(
+            "{{ a: {}, b: {}, c: {}, first: n0, last: {last} }}",
+            parts[0], parts[1], parts[2]
+        )
+    }
+
+    fn body(&mut self) -> String {
+        (self.lists, self.numbers) = (3, 1);
+        let start = r#"let none = 0; const a = ["b"]; const b = ["b"]; const c = ["b"]; let n0 = 1; const both = [a, b]; const all = new Map<string, string[]>(); all.set("f", a);"#;
+        let count = 1 + self.below(4);
+        let steps: Vec<_> = (0..count).map(|_| self.statement(2, true)).collect();
+        format!("{start} {} return {};", steps.join(" "), self.shown())
+    }
+}
+
+/// What a person sees who may not read the text: the public parts.
+fn public_part(value: &Datum, public: &TimedLabel) -> String {
+    if value.label != *public {
+        return "#".into();
+    }
+    match &*value.value {
+        Value::Record(fields) => {
+            let fields = fields
+                .iter()
+                .map(|(id, field)| format!("{id}: {}", public_part(field, public)));
+            fields.collect::<Vec<_>>().join(", ")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_person_without_the_text_sees_the_same_for_all_texts() {
+    let mut bodies = Bodies {
+        state: 20_261_225,
+        lists: 3,
+        numbers: 1,
+    };
+    let (mut ran, mut different) = (0, Vec::new());
+    for _ in 0..600 {
+        let body = bodies.body();
+        let Some(seen) = seen_by_others(&body, &["f", "o"]) else {
+            continue;
+        };
+        ran += 1;
+        if seen[0] != seen[1] {
+            different.push(format!("{body}\n    {seen:?}"));
+        }
+    }
+    different.sort_by_key(String::len);
+    let first: Vec<_> = different.iter().take(5).collect();
+    assert!(first.is_empty(), "{} of {ran}: {first:#?}", different.len());
+    // The language refuses the others, for what they change.
+    assert!(ran > 500, "{ran}");
 }

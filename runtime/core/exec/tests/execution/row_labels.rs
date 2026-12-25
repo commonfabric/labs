@@ -28,7 +28,9 @@ pub(super) struct Tasks {
 }
 
 impl Tasks {
+    /// `list` can have statements of the pattern before it, up to a `@@`.
     fn source(functions: &str, list: &str) -> String {
+        let (before, list) = list.split_once("@@").unwrap_or(("", list));
         format!(
             r#"
 import {{generateText, handler, isUnavailable, once, pattern, principalOf, type Available, type Default, type PatternState, UI}} from "@commonfabric/pattern-language";
@@ -37,7 +39,7 @@ type Kind = {{ type: "plain" }} | {{ type: "marked"; mark: string }};
 interface Task {{ text: string; rank: number; parent?: Task }}
 interface State {{ tasks: Task[]; saved: {{ note: string }}[]; prompt: Default<string, ""> }}
 const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
-export const Work = pattern((s: PatternState<State>) => {{ const send = save(s); return {list}; }});
+export const Work = pattern((s: PatternState<State>) => {{ const send = save(s); {before} return {list}; }});
 "#
         )
     }
@@ -208,6 +210,16 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     /// Reads the list as a view does, where a failed row fails by itself. In a
     /// pattern with a user interface this is the list that it renders.
     pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+        self.measured_view().0
+    }
+
+    /// Reads the view, and says how much fuel that used.
+    fn measured_view(
+        &mut self,
+    ) -> (
+        commonfabric_core_exec::availability::Outcome<QueryOutput>,
+        u64,
+    ) {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -216,7 +228,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         let mut queries = self.plan.views.values().map(|view| view.query);
         let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
         let query = queries.rfind(is_list).unwrap();
-        Evaluator::new(
+        let mut counts = EvalCounters::default();
+        let output = Evaluator::new(
             &verified,
             &self.world,
             &alice,
@@ -224,13 +237,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &bindings,
             &authority,
         )
-        .available_query(
-            query,
-            &[],
-            &mut self.labels,
-            1_000_000,
-            &mut EvalCounters::default(),
-        )
+        .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
+        (output, counts.fuel_used)
     }
 
     /// The value of the first column of a pattern without a list, with the label
@@ -895,6 +903,9 @@ const addTwice = (to: string[], text: string): number => add(to, "z") + add(to, 
 const addFor = (to: string[], text: string): number => { for (const one of text) to.push(one); return 0; };
 const set = (to: Map<string, string>, text: string): number => { if (text === "a") to.set("k", "v"); return 0; };
 const same = (list: string[]): string[] => list;
+const pick = (a: string[], c: string[], text: string): string[] => text === "a" ? a : c;
+const one = (to: string[]): number => { to.push("x"); return 0; };
+const more = (to: string[] | undefined): number => { if (to !== undefined) to.push("x"); return 0; };
 const drop = (from: string[][], text: string): number => { if (text === "a") from.pop(); return 0; };
 const assigned = (text: string): number => { let n = 1; if (text === "a") { n = 2; } return n; };
 const counted = (text: string): number => { let n = 0; ["a", "b"].forEach((one) => { if (one === text) n += 1; }); return n; };
@@ -1049,6 +1060,32 @@ fn a_private_condition_of_a_view_covers_what_it_could_have_changed() {
             r#"const all = [["b"]]; const own = all[0] ?? []; const n = drop(all, t.text);"#,
             after,
         ),
+        // The text decides whether there is a list to change.
+        (
+            r#"const own = ["b"]; const all = new Map<string, string[]>([["a", own]]); const n = more(all.get(t.text));"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const n = more(t.text === "a" ? own : undefined);"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const n = more([own].find((l) => t.text === "a"));"#,
+            after,
+        ),
+        // It chooses which list changes, here and in a block of its own.
+        (
+            r#"const own = ["b"]; const n = one(pick(own, ["c"], t.text));"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const l = pick(own, ["c"], t.text); const n = t.rank > 0 ? one(l) : 1;"#,
+            after,
+        ),
+        (
+            r#"const own = ["b"]; const l = pick(own, ["c"], t.text); const n = ["p"].map((x) => one(l)).length;"#,
+            after,
+        ),
         // Whether the rest is computed at all.
         ("demand(t.text);", "return <i>{t.rank}</i>;"),
     ] {
@@ -1061,5 +1098,33 @@ fn a_private_condition_of_a_view_covers_what_it_could_have_changed() {
             seen == other || whole(&seen) || whole(&other),
             "{body} {seen:?} {other:?}"
         );
+    }
+}
+
+/// A condition on each row labels the collections that are there. A loop still
+/// costs in line with the number of rows, also if their labels differ.
+#[test]
+fn a_loop_over_private_rows_costs_in_line_with_their_number() {
+    let functions = r#"const add = (to: string[][], text: string): number => { if (text === "a") to.push([text]); return 0; };"#;
+    let group = r#"const by = new Map<string, string[]>(); for (const t of s.tasks) { by.set(t.text, [...(by.get(t.text) ?? []), t.text]); } const n = [...by.values()].map((l) => l.join("-")).join(); @@ { [UI]: <main>{n}</main> }"#;
+    let each = r#"{ [UI]: <main>{s.tasks.map((o) => add([["x"]], o.text)).length}</main> }"#;
+    let other = Label {
+        confidentiality: vec![vec![Atom::User("bob".into()), Atom::User("alice".into())]],
+        ..PUBLIC
+    };
+    for list in [group, each] {
+        for labels in [[private(), private()], [private(), other.clone()]] {
+            let used = [200, 400, 800].map(|rows: u16| {
+                let mut tasks = Tasks::with_functions(functions, list);
+                for row in 0..rows {
+                    let label = labels[usize::from(row % 2)].clone();
+                    tasks.insert(row, label, &format!("text {row}"), None);
+                }
+                let (output, used) = tasks.measured_view();
+                assert!(output.is_ok(), "{list} {rows}");
+                used
+            });
+            assert!(used[2] < 5 * used[0], "{list} {used:?}");
+        }
     }
 }

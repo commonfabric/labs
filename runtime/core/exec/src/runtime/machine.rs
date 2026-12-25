@@ -358,8 +358,10 @@ struct Machine<'p, 'e, 'k> {
     legacy_reasons: bool,
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
-    /// What each instruction that a view ran under a new condition can assign.
+    /// What each instruction that a view ran under a new condition can decide.
     expressions: isolation::Expressions,
+    /// How many of `collections` have this branch label in theirs.
+    labelled: Vec<(TimedLabel, usize)>,
     trace_reads: bool,
     positions: Option<Positions>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -481,6 +483,7 @@ pub(crate) fn execute(
         legacy_reasons,
         isolated: evaluator.isolated && handler.is_none(),
         expressions: Default::default(),
+        labelled: Default::default(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -503,6 +506,7 @@ pub(crate) fn execute(
         for (index, rows) in query.scans {
             let arg = &mut inputs[index];
             *arg = Slot::scan(rows, arg.datum.label.clone());
+            vm.collections.extend(arg.mutable.clone());
         }
         let value =
             if handler.is_none() && vm.environment.plan.endorsed_operation(function).is_some() {
@@ -1175,6 +1179,7 @@ impl<'p> Machine<'p, '_, '_> {
         #[cfg(not(target_arch = "wasm32"))] prefix: &mut Option<(Projection, TimedLabel, u64)>,
     ) -> Step<Datum> {
         loop {
+            self.end_expression(stack)?;
             self.operands = None;
             self.charge(1)?;
             let top = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
@@ -1358,9 +1363,11 @@ impl<'p> Machine<'p, '_, '_> {
             stack.truncate(leave);
             if let Some(parent) = stack.last_mut() {
                 self.publish(parent, output)?;
+                self.end_expression(stack)?;
                 #[cfg(not(target_arch = "wasm32"))]
                 // Resuming a saved prefix starts with an unconditional frame.
-                if parent.next == 4
+                if let Some(parent) = stack.last_mut()
+                    && parent.next == 4
                     && parent.unconditional()
                     && let Some((project, entry, fuel)) = prefix.take()
                 {
@@ -1388,7 +1395,6 @@ impl<'p> Machine<'p, '_, '_> {
                 None => self.result(Value::Undefined, false)?,
             };
             frame.slots.push(slot);
-            self.end_expression(frame, &instruction.operation)?;
         }
         Ok(())
     }
