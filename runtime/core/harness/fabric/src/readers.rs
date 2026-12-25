@@ -33,7 +33,7 @@ fn of_space(clause: &Clause, space: Id) -> bool {
 
 /// The limits of `label` as an event states them. The mark of what a space
 /// governs stays here: no message can hold it, and it admits nobody else.
-pub(super) fn stated(label: &Label) -> Vec<Clause> {
+pub fn stated(label: &Label) -> Vec<Clause> {
     let mut limits = label.0.confidentiality.clone();
     for clause in &mut limits {
         clause.retain(|atom| !matches!(atom, Atom::SpaceReader { .. }));

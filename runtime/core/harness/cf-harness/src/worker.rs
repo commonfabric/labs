@@ -16,7 +16,7 @@ use commonfabric_core_kernel::{
     Clause, ExternalIngest, IntegrityAtom, can_write, links::is_direct_event,
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use harness_fabric::{Delegated, Settings, floor};
+use harness_fabric::{Delegated, Settings, floor, stated};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
     Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
@@ -1167,7 +1167,7 @@ impl Worker {
         id: Id,
     ) -> Result<bool> {
         let conversation = conversation.as_ref().unwrap_or(&self.ceiling);
-        let limits = &conversation.0.confidentiality;
+        let limits = &stated(conversation);
         if !self.unbounded(row) {
             return self.verb(name, args, id, limits).await;
         }
