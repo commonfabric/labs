@@ -47,7 +47,7 @@ use commonfabric_core_store::{
 use std::{borrow::Cow, collections::BTreeMap};
 
 use super::{
-    compose::{Effects, Trail},
+    compose::{Effects, EventReads, Trail},
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);

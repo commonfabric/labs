@@ -2226,21 +2226,30 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
     Ok(())
 }
 
-/// A page with a shared text, whose events the page engine runs. Only `greet`
-/// reads the profile.
+/// A page with a shared text, whose events the page engine runs. Every handler but
+/// `follow` and `count` reads the profile.
 const NOTEBOOK: &str = r#"
-import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text}
+import {pattern, handler, isUnavailable, UI, type PatternState, type InstanceRef, type Default, type Text, type Verb}
     from "@commonfabric/pattern-language";
-type Entry = {profile:InstanceRef<{name:string}>};
-type State = {body:Default<Text,"">; profile?:InstanceRef<{name:string}>;
+type Profile = InstanceRef<{name:string; rename:Verb<{text:string}>}>;
+type Entry = {profile:Profile};
+type State = {body:Default<Text,"">; profile?:Profile;
     presses:Default<number,0>;
     greeting:Default<string,"none">};
+const nameOf = (s:State)=>s.profile?.name ?? "nobody";
 const follow = handler<Entry,State>(({profile},s)=>{s.profile=profile;});
 const greet = handler<void,State>((_,s)=>{s.greeting=s.profile?.name ?? "nobody";});
+const help = handler<void,State>((_,s)=>{s.greeting=nameOf(s);});
+const ask = handler<void,State>((_,s)=>{
+    s.greeting=s.profile!==undefined && isUnavailable(s.profile.name) ? "gone" : "there";
+});
+const tell = handler<void,State>((_,s)=>{if(s.profile!==undefined) s.profile.rename({text:"Eve"});});
 const count = handler<void,State>((_,s)=>{s.presses+=1;});
 export default pattern((s:PatternState<State>)=>({
     follow:follow(s), greeting:s.greeting, presses:s.presses,
     [UI]:<main><cf-code-editor $value={s.body}/><button onClick={greet(s)}>Greet</button>
+        <button onClick={help(s)}>Help</button><button onClick={ask(s)}>Ask</button>
+        <button onClick={tell(s)}>Tell</button>
         <button onClick={count(s)}>Count</button><p>{s.presses}</p></main>
 }));
 "#;
@@ -2280,26 +2289,49 @@ fn saved(outcome: &Outcome) -> bool {
     }
 }
 
-/// SERVER-21. A press on a page waits while another request uses the space that
-/// its handler reads.
+/// SERVER-21, LANG-114. A press waits while its handler reads an instance of a space
+/// that another request uses or that is closed for now. Any other press runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_press_beside_a_shared_text_waits_for_a_space_in_use() -> HostResult<()> {
-    let mut host = Host::with(NOTEBOOK, RemoteLookup::Refused).await?;
-    host.peers.alone.store(true, Ordering::Relaxed);
-    let mut client = host.connect();
-    let notebook = host.open(&client, 4, PROFILE).await?;
-    let profile = std::mem::replace(&mut host.place, notebook);
-    host.publish(profile.home)?;
-    let follow = host.link("follow", profile.home, profile.people, 1);
-    committed(host.settle(&mut client, follow).await?);
+async fn a_press_waits_only_for_a_space_that_its_handler_reads() -> HostResult<()> {
+    let plain = NOTEBOOK.replace("<cf-code-editor $value={s.body}/>", "");
+    for page in [NOTEBOOK, plain.as_str()] {
+        for closed in [false, true] {
+            let mut host = Host::with(page, RemoteLookup::Refused).await?;
+            host.peers.alone.store(true, Ordering::Relaxed);
+            let mut client = host.connect();
+            let notebook = host.open(&client, 4, NAMED).await?;
+            let profile = std::mem::replace(&mut host.place, notebook);
+            host.publish(profile.home)?;
+            let follow = host.link("follow", profile.home, profile.people, 1);
+            committed(host.settle(&mut client, follow).await?);
 
-    let mut browser = host.open_page().await?;
-    let greet = host.action("greet", 2);
-    let held = host.directory.shared.turn(profile.home).await?;
-    let outcome = host.settle(&mut browser, greet.clone()).await?;
-    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
-    drop(held);
-    let outcome = host.settle(&mut browser, greet).await?;
-    assert!(saved(&outcome), "{outcome:?}");
+            let mut browser = host.open_page().await?;
+            let name = did(&profile.home);
+            let held = if closed {
+                host.gate.seal(&name);
+                None
+            } else {
+                Some(host.directory.shared.turn(profile.home).await?)
+            };
+            let outcome = host.settle(&mut browser, host.action("count", 2)).await?;
+            assert!(saved(&outcome), "closed: {closed}, {outcome:?}");
+            let reads = ["greet", "help", "ask", "tell"];
+            let reads: Vec<_> = (3..).zip(reads).collect();
+            for &(id, handler) in &reads {
+                let outcome = host.settle(&mut browser, host.action(handler, id)).await?;
+                let busy = matches!(outcome, Outcome::Busy { .. });
+                assert!(busy, "{handler}, closed: {closed}, {outcome:?}");
+            }
+
+            drop(held);
+            if closed {
+                host.gate.open(&name, 1);
+            }
+            for (id, handler) in reads {
+                let outcome = host.settle(&mut browser, host.action(handler, id)).await?;
+                assert!(saved(&outcome), "{handler}, closed: {closed}, {outcome:?}");
+            }
+        }
+    }
     Ok(())
 }
