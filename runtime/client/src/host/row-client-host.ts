@@ -1332,10 +1332,12 @@ export class RowClientHost {
   /**
    * Asks the core where the editors of the last batch belong. The core
    * answers before it reads another delivery, which could retire them.
+   * The page can show the changes that came with its first message before the
+   * core has that message. These editors wait for the batch after it.
    */
   #placeEditors(): void {
     const editors = this.#unplaced;
-    if (!editors.length) return;
+    if (!editors.length || !this.#applied) return;
     this.#unplaced = [];
     const { core, codec } = this.#options;
     const request = codec.encodeLocate(editors.map((e) => e.painted.instance));
