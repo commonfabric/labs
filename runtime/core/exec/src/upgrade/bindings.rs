@@ -237,7 +237,6 @@ fn check_bindings<'a>(
                     stored = plans[&hash].schema();
                     &stored
                 };
-                eprintln!("PROBE identity {}", handle_identity_fits(schema, &edge));
                 if !handle_identity_fits(schema, &edge) {
                     return Ok(false);
                 }
@@ -708,10 +707,6 @@ fn minimum_fits(
     bound: &PlanSchema<'_>,
     minimum: &MinimumInterface,
 ) -> bool {
-    eprintln!("PROBE minimum {} {:?}", reader.accepts_minimum(minimum, provider), minimum.outputs);
-    for field in minimum.outputs.values() {
-        eprintln!("PROBE field {:?} copies {}", reader.field_result(field, provider), reader.copies_field(field, provider));
-    }
     if !reader.accepts_minimum(minimum, provider) {
         return false;
     }
