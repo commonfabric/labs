@@ -154,6 +154,12 @@ the final version once #11176 and #11200 have merged." (#11176 is closed, becaus
   4. Does a rule that writes what the main page offers come to an end?
 - **#11480** (9f28d2a914) repairs SIDE-525. Its server test moves to the pull
   request that attaches the root.
+- **#11374** (d852f06656): the session "Fixes: what the compiler and tests accept
+  or miss" took `main` in at 16:00. One conflict in
+  `server/src/directory/application/event.rs`, resolved as in #11409: a row that
+  declares authorship or writers is now refused on a branch with
+  `Unsupported(Branch)`. That merge was not read. Its CI had just started. It also
+  waits for the joined "servers" job.
 - **#11510**: the stop still happens if a space is free at the first computation
   and busy at the second.
 - **#11166**, **#11270**, **#11144**, **#11204**, **#11192**: wait for a new head
