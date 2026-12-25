@@ -587,7 +587,10 @@ impl Machine<'_, '_, '_> {
                                 self.overlay.reads.read_member(instance, true);
                                 self.use_label(&list.label)?;
                             }
-                            None => self.use_read_label(&list.label)?,
+                            None => {
+                                self.overlay.reads.people = true;
+                                self.use_read_label(&list.label)?;
+                            }
                         }
                         if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
                             return Err(Failure::limit());
@@ -1302,6 +1305,10 @@ impl Machine<'_, '_, '_> {
                 use commonfabric_core_ir::identity::Id;
                 let event = self.frozen_arg(frame, *event)?;
                 let key = self.frozen_arg(frame, *key)?;
+                // The marker depends on the whole key, so the event and the
+                // answer have the label of everything in it (LABEL-117).
+                let inside = key.joined_label(self.labels)?;
+                self.operand(&inside)?;
                 let owner = if let Some(slot) = owner {
                     let row = self.arg(frame, *slot)?;
                     let Value::Reference(Reference::Row(key)) = &*row.value else {

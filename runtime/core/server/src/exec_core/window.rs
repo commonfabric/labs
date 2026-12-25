@@ -456,7 +456,7 @@ pub(crate) fn view_image(
                 (id, views::window_id(plan, window)?),
                 views::Output::default(),
             );
-            return Ok(vec![]);
+            return Ok(Ok(vec![]));
         }
         let (output, packed) = project_view(
             eval,
@@ -477,7 +477,7 @@ pub(crate) fn view_image(
             .transpose()?
             .unwrap_or_default();
         image.insert((id, slot), packed);
-        Ok(output.rows)
+        Ok(output.map(|output| output.rows))
     });
     match walked {
         Ok(_) => Ok(image),
@@ -649,7 +649,8 @@ impl DeliveryKind {
 
 /// Run one verified template slot. A cursor can supply either a materialized
 /// page in the world or a direct index access. Both use the same parameter
-/// binding, authored window, and packing rules as resident projections.
+/// binding, authored window, and packing rules as resident projections. A list
+/// that fails has a reason instead of rows, and any other failure ends the page.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_view(
     eval: &Evaluator,
@@ -665,7 +666,10 @@ pub(super) fn project_view(
     children: bool,
     missing: commonfabric_core_exec::Refusal,
 ) -> Result<
-    (commonfabric_core_exec::eval::QueryOutput, views::Output),
+    (
+        commonfabric_core_exec::availability::Outcome<commonfabric_core_exec::eval::QueryOutput>,
+        views::Output,
+    ),
     commonfabric_core_exec::Refusal,
 > {
     let plan = eval.plan();
@@ -680,14 +684,27 @@ pub(super) fn project_view(
     } else {
         &[]
     };
-    let mut output = if access.is_none() && projected_only {
-        eval.read_display(id, display, args, labels, 16_777_216, counters)?
+    let output = if access.is_none() && projected_only {
+        eval.read_display(id, display, args, labels, 16_777_216, counters)
     } else {
-        eval.read_view(id, args, access, labels, 16_777_216, counters)?
+        eval.read_view(id, args, access, labels, 16_777_216, counters)
     };
-    if let Some(w) = nested {
-        output = eval.template_window(query, w, args, &output, labels, 16_777_216, counters)?;
+    let mut output = if let Some(w) = nested {
+        let output = output.and_then(|rows| {
+            eval.template_window(query, w, args, &rows, labels, 16_777_216, counters)
+        });
+        let readers = [eval.session.clearance(), display];
+        match counters.listed(output, readers, labels)? {
+            Ok(output) => output,
+            Err(failure) => {
+                let packed = views::Output::failed(&failure, labels)?;
+                return Ok((Err(failure), packed));
+            }
+        }
     } else {
+        output?
+    };
+    if nested.is_none() {
         if let Some(after) = request.window.after {
             let at = output
                 .rows
@@ -705,7 +722,7 @@ pub(super) fn project_view(
     } else {
         views::pack(eval, display, id, &output, labels)?
     };
-    Ok((output, packed))
+    Ok((Ok(output), packed))
 }
 
 // At most four windows retain up to one MiB each of decoded rows and

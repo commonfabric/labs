@@ -239,6 +239,8 @@ pub(crate) trait Source {
         member: bool,
     ) -> Option<()>;
     fn places(&mut self) -> &mut Places;
+    /// Whether the viewer's page can show why a list has no rows.
+    fn list_reasons(&self) -> bool;
 }
 
 /// The viewer's session with the members of the space, for the parts of a page.
@@ -638,6 +640,7 @@ fn mount(
     let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}
         if matches!(host.sub_plans[sub_plan].target,SubPlanTarget::Plan{..})
             && host.sub_plans[sub_plan].bindings.len()+bindings.len()==1);
+    let shows_reasons = source.list_reasons();
     let cache = if trail.depth() == 0
         && single_capture
         && !dynamic
@@ -677,12 +680,12 @@ fn mount(
         || window(&child, &sub, display, labels),
         |image| Ok(image.clone()),
     ) {
-        Ok(image) => image,
+        Ok(image) if shows_reasons || !views::has_reason(&image) => image,
         // A failed lookup empties only the part that reads it (LANG-92).
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
-        Err(_) if dynamic || looks_up => return Some(()),
-        Err(_) => return None,
+        _ if dynamic || looks_up => return Some(()),
+        _ => return None,
     };
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);
@@ -755,26 +758,25 @@ fn window(
 ) -> Result<views::Image, commonfabric_core_exec::Refusal> {
     let plan = eval.plan();
     let mut image = views::Image::new();
-    let mut counters = Default::default();
+    let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     views::walk(plan, sub, |id, nested| {
-        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters)?;
+        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters);
         let slot = if let Some(w) = nested {
-            out = eval.template_window(
-                plan.views[&id].query,
-                w,
-                &[],
-                &out,
-                labels,
-                16_777_216,
-                &mut counters,
-            )?;
+            let query = plan.views[&id].query;
+            out = out.and_then(|rows| {
+                eval.template_window(query, w, &[], &rows, labels, 16_777_216, &mut counters)
+            });
             views::window_id(plan, w)?
         } else {
             0
         };
-        let packed = views::pack_window(eval, display, id, &out, labels)?;
+        let out = counters.listed(out, [eval.session.clearance(), display], labels)?;
+        let packed = match &out {
+            Ok(rows) => views::pack_window(eval, display, id, rows, labels)?,
+            Err(failure) => views::Output::failed(failure, labels)?,
+        };
         image.insert((id, slot), packed);
-        Ok(out.rows)
+        Ok(out.map(|out| out.rows))
     })?;
     let check = Evaluator::new(
         plan,
@@ -1244,6 +1246,10 @@ impl Source for Windows<'_, '_> {
     fn places(&mut self) -> &mut Places {
         &mut self.places
     }
+
+    fn list_reasons(&self) -> bool {
+        self.read.list_reasons()
+    }
 }
 
 #[cfg(test)]
@@ -1327,6 +1333,10 @@ mod tests {
 
         fn places(&mut self) -> &mut Places {
             &mut self.places
+        }
+
+        fn list_reasons(&self) -> bool {
+            true
         }
     }
 
