@@ -65,7 +65,7 @@
       "rows_read": 11.0,
       "syncs": 0.0,
       "transactions": 0.0,
-      "writer_rows_read": 4.99
+      "writer_rows_read": 5.0
     }
   },
   "`like` on a page that shows a number of each card, for each card": {
