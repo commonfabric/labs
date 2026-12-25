@@ -20,6 +20,7 @@ mod socket;
 use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_fetch::{Error, Hold, Network, Reply};
 use commonfabric_core_ir::plan::{PlanHash, SinkClass, decode_executable};
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
 use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
 use commonfabric_core_server::{
     auth::Auth,
@@ -32,6 +33,7 @@ use commonfabric_core_server::{
 use commonfabric_core_store::{
     binding::Store,
     events::PrincipalId,
+    labels::LabelStore,
     members::{Role, Subject},
     schema::{Value, projection::Edit},
 };
@@ -1852,6 +1854,37 @@ async fn t_effect_20_a_picture_from_an_address_is_a_stored_file() {
     assert_eq!((status, body.as_slice()), (200, PICTURE));
     drop((writer, viewer));
     pictures.stop().await;
+
+    // The label says that the picture is from the web, and not from where.
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let mut channels = Vec::new();
+    for relation in store.read(|s| Ok(s.relations())).unwrap() {
+        for row in store.read(|s| s.scan_relation(relation)).unwrap() {
+            for (field, value) in &row.fields {
+                if !matches!(value, Value::Blob(_)) {
+                    continue;
+                }
+                let label = labels.class_shape(row.field_labels[field]).unwrap();
+                assert!(!format!("{label:?}").contains("pictures.example"));
+                for atom in label.integrity() {
+                    if let IntegrityAtom::ExternalIngest(ingest) = atom {
+                        let ExternalIngest::Channel {
+                            channel,
+                            value_digest,
+                            ..
+                        } = ingest
+                        else {
+                            panic!("{ingest:?}");
+                        };
+                        assert_eq!(*value_digest, hex(&hash));
+                        channels.push(channel.clone());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(channels, ["picture-address"]);
 }
 
 #[tokio::test]

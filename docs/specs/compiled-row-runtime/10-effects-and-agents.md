@@ -780,12 +780,18 @@ to them.
 - **EFFECT-76.** A client may instead give the server the web address of a
   picture, in the body of a request that is authenticated as an upload is.
   The server downloads the picture, stores it as an upload of the session's
-  principal, and returns the same receipt.
-  - The request to the address leaves the server, so it is made for a person
-    only. A session that acts for a principal is refused, whatever its role:
-    an agent could write what it has read into the address. The host lets no
-    pattern supply the address either (CLIENT-92). The server checks the role
-    and this rule before it resolves the address, and the role again before
+  principal, and returns a receipt as for an upload. The receipt's code also
+  covers that the server downloaded the file, so the label of the stored
+  picture says so (LABEL-105).
+  - A person and a session that acts for one may both make the request. An
+    agent chooses the address itself and could write into it what it has read,
+    and the request takes that to the host that the address names. **The check
+    of this is missing (Q29).** The server does not know what the agent has
+    read, so it requests the address without comparing the two. The harness
+    makes that comparison for its own `web_fetch` (TOOL-27), and none of its
+    tools asks for this download. A tool that does so makes the comparison
+    first. The host lets no pattern supply the address (CLIENT-92).
+  - The server checks the role before it resolves the address, and again before
     it stores the file.
   - The request is a GET with no cookie, credential, referrer or body, over
     HTTP or HTTPS. Its `User-Agent` is the same for every person and server.
@@ -1021,12 +1027,14 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   with a role in both spaces, and refuses a reader without one in the
   other space.
   A writer has the server add a picture by its address, and its event stores
-  the file that a second member fetches. An address on the server's own
-  machine or a private network, one that redirects there, a reply over the
-  size bound, a reply that is not a picture, and a reply with an error
+  the file that a second member fetches. The label of the stored picture says
+  that it is from the web, and no part of it is the address. An address on the
+  server's own machine or a private network, one that redirects there, a reply
+  over the size bound, a reply that is not a picture, and a reply with an error
   status each store nothing, and the server connects to no address that is
-  not public. The server makes no request for a `reader`, for a session that
-  acts for a writer, or while it already makes one for the same principal.
+  not public. The server makes no request for a `reader`, or while it already
+  makes one for the same principal. It makes one for a session that acts for a
+  writer.
 
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
@@ -1120,6 +1128,11 @@ supplier's integrity counted.
 - **Who pays for a request that demand triggers.** EFFECT-53 makes the
   payer configuration. Which payer is the default, and who may change it,
   are not decided.
+- **What an agent writes into the address of a picture (Q29).** The server
+  downloads a picture from an address that an agent gives (EFFECT-76), and
+  nothing checks whether the address holds private data that the agent has
+  read. The server would have to learn the label of what the agent has read,
+  as the harness knows it, and compare it with the open internet.
 - **Read-only access to SQLite for connectors.** A connector may need to
   read a space's data from outside the engine. If it does, it reads a
   snapshot through an interface that enforces labels, and never the store's

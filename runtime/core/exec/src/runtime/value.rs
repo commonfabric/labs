@@ -14,7 +14,9 @@ use commonfabric_core_kernel::{
 
 use super::QueryCursor;
 
-/// RULING-PENDING(LABEL-105) The upload channel binds the server's
+/// The evidence of how a file came into its space, bound to its digest. For a
+/// picture that a person added by its address it says so, and not from where.
+/// RULING-PENDING(LABEL-105) The channel of an upload binds the server's
 /// receipt identifier to this digest and space across same-space copies.
 pub fn file_evidence(
     file: &commonfabric_core_store::schema::BlobRef,
@@ -29,7 +31,12 @@ pub fn file_evidence(
     }
     let upload = file.upload.as_ref()?;
     Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
-        channel: format!("upload/{}", hex(&upload.id)),
+        channel: if upload.from_address {
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/170
+            "picture-address".into()
+        } else {
+            format!("upload/{}", hex(&upload.id))
+        },
         audience: hex(&file.space),
         received_at: upload.received_at.to_string(),
         value_digest: hex(&file.hash),
@@ -884,6 +891,7 @@ fn same_key_uses_blob_identity_without_upload_evidence() {
         upload: Some(Box::new(Upload {
             id: [3; 32],
             received_at: 7,
+            from_address: false,
         })),
     };
     let blob = |file| Value::Blob(Box::new(file));

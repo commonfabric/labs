@@ -2202,7 +2202,7 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), limit).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    store_upload(&state, peer, space, media, bytes).await
+    store_upload(&state, peer, space, media, bytes, false).await
 }
 
 /// Stores one file and answers with the receipt that an event needs.
@@ -2212,13 +2212,14 @@ async fn store_upload(
     space: [u8; 32],
     media: String,
     bytes: Bytes,
+    from_address: bool,
 ) -> Response {
     let directory = state.directory.shared.clone();
     let Some(turn) = open_turn(&directory, space).await else {
         return unavailable();
     };
     match state
-        .lookup(move || directory.upload(turn, &peer, media, &bytes))
+        .lookup(move || directory.upload(turn, &peer, media, &bytes, from_address))
         .await
     {
         Ok(Ok(Some(Ok(result)))) => {
@@ -2273,10 +2274,10 @@ fn a_download_slot_is_free_again_when_it_is_dropped() {
     assert!(take(99).is_some());
 }
 
-/// Downloads a picture from an address that a person pasted into the shell's
-/// own field, and stores it as an upload of that person (EFFECT-76). The
-/// address reaches no event, label or log.
-/// RULING-PENDING(LABEL-105) The file has the label of an upload.
+/// Downloads a picture from an address that a person or their agent gave, and
+/// stores it as a file of that person whose label says that it is from the web
+/// (EFFECT-76, LABEL-105). The address reaches no event, label or log. An
+/// agent's address is not checked for what the agent has read (Q29).
 async fn upload_address(State(state): State<Arc<HttpState>>, request: Request) -> Response {
     let headers = request.headers();
     let Some(peer) = session_peer(&state, headers) else {
@@ -2326,9 +2327,8 @@ async fn upload_address(State(state): State<Arc<HttpState>>, request: Request) -
     use commonfabric_core_fetch::Error;
     match picture {
         Ok(Ok(picture)) => {
-            // SPEC-PENDING https://github.com/commonfabric/specs/pull/170
             let media = picture.media.to_owned();
-            store_upload(&state, peer, space, media, picture.bytes.into()).await
+            store_upload(&state, peer, space, media, picture.bytes.into(), true).await
         }
         Ok(Err(Error::Size)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Ok(Err(Error::Type)) => StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
