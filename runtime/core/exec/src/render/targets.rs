@@ -30,10 +30,8 @@ pub(crate) fn bound_text(
     let Some(declared) = world.field_labels.get(&slot) else {
         return false;
     };
-    let Ok((value, label)) = content(datum, labels) else {
-        return false;
-    };
-    if !has_field_label(&value.label, &label, declared, labels) {
+    let value = text(datum);
+    if !fits_field(&value.label, declared, labels) {
         return false;
     }
     let Some(stored) = world.rows.get(key).and_then(|row| row.fields.get(field)) else {
@@ -60,37 +58,38 @@ pub(crate) fn bound_text(
         return false;
     };
     matches!(*value.value, Value::Text(_))
-        && content(&projected, labels).is_ok_and(|(stored, label)| {
-            stored.value == value.value && has_field_label(&stored.label, &label, declared, labels)
-        })
+        && text(&projected).value == value.value
+        && fits_field(&text(&projected).label, declared, labels)
+}
+
+/// The value inside the wrappers of an optional one.
+fn text(datum: &Datum) -> &Datum {
+    let mut value = datum;
+    while let Value::Some(child) = &*value.value {
+        value = child;
+    }
+    value
 }
 
 /// Whether a text is no more confidential than its field and has the integrity
-/// that the field declares. The presence of an optional text can carry the
-/// confidentiality alone, so `joined` has the labels of the wrappers as well.
-/// The author of a text adds integrity to it.
-fn has_field_label(
-    text: &TimedLabel,
-    joined: &TimedLabel,
-    declared: &TimedLabel,
-    labels: &mut LabelDictionary,
-) -> bool {
-    labels.declare(declared, joined).as_ref() == Ok(declared)
-        && labels.join_ids(text, declared).as_ref() == Ok(declared)
+/// that the field declares. A wrapper can carry the confidentiality of an
+/// optional text. The sink check demands that the viewer can read the wrapper.
+fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictionary) -> bool {
+    labels.join_ids(text, declared).as_ref() == Ok(declared)
 }
 
-/// The value inside the wrappers of an optional one, and the label of both.
-pub(crate) fn content<'a>(
-    datum: &'a Datum,
+/// The label of an optional value and of its wrappers.
+pub(crate) fn wrapped_label(
+    datum: &Datum,
     labels: &mut LabelDictionary,
-) -> Result<(&'a Datum, TimedLabel), Refusal> {
+) -> Result<TimedLabel, Refusal> {
     let mut value = datum;
     let mut label = datum.label.clone();
     while let Value::Some(child) = &*value.value {
         label = crate::cfc::join(labels, &label, &child.label)?;
         value = child;
     }
-    Ok((value, label))
+    Ok(label)
 }
 
 /// The intersection of the destinations declared for a hole.
@@ -264,10 +263,8 @@ mod tests {
     use super::*;
     use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
 
-    /// CLIENT-62: the author of a text adds integrity. A wrapper with a reader
-    /// of its own says something that the field does not allow the control.
     #[test]
-    fn a_text_has_the_label_of_its_field_unless_a_wrapper_adds_a_reader() {
+    fn a_text_fits_its_field_with_an_author_but_not_with_another_reader() {
         let mut labels = LabelDictionary::new();
         let mut label = |readers: &[&str], author: Option<&str>| {
             let user = |name: &&str| vec![Atom::User((*name).into())];
@@ -282,24 +279,20 @@ mod tests {
             labels.intern(label).unwrap()
         };
         let field = label(&["ada"], None);
-        let public = label(&[], None);
-        let typed = label(&[], Some("ada"));
-        let shown = label(&["ada"], Some("ada"));
-        let other = label(&["ben"], None);
-        let both = label(&["ada", "ben"], None);
-        for (text, joined, expected) in [
-            (&field, &field, true),
-            (&typed, &field, true),
-            (&shown, &shown, true),
-            (&field, &both, false),
-            (&other, &other, false),
-        ] {
-            let same = has_field_label(text, joined, &field, &mut labels);
-            assert_eq!(same, expected, "{text:?} {joined:?}");
+        let authored = label(&["ada"], Some("ada"));
+        let cases = [
+            (field.clone(), true),
+            (label(&[], Some("ada")), true),
+            (authored.clone(), true),
+            (label(&["ben"], None), false),
+            (label(&["ada", "ben"], None), false),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(fits_field(&text, &field, &mut labels), expected, "{text:?}");
         }
         // A field that asks for an author takes no text without one.
-        assert!(has_field_label(&shown, &field, &shown, &mut labels));
-        assert!(!has_field_label(&public, &field, &shown, &mut labels));
+        assert!(fits_field(&authored, &authored, &mut labels));
+        assert!(!fits_field(&field, &authored, &mut labels));
     }
 
     #[test]
