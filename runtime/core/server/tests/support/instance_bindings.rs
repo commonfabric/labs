@@ -6268,7 +6268,7 @@ export const Page = pattern((s:PatternState<State>)=>{
 // page stays.
 #[tokio::test]
 async fn a_page_stays_when_it_shows_a_list_that_its_provider_drops() {
-    use super::part_lookups::call;
+    use super::part_lookups::{Tab, call, paints};
     use commonfabric_core_protocol::argument::Argument;
 
     let (_dir, server, mut owner, [near, _, far]) = three_spaces().await;
@@ -6282,30 +6282,50 @@ export const Page = pattern((s:PatternState<State>)=>({
     let topics = pattern(&mut owner, near, topic, 1).await;
     let inputs = [("title", text("Tea")), ("items", items(&topics, "cup"))];
     let app = instance(&mut owner, near, &topics, 2, &inputs).await;
-    let source = r#"
+    // The upgrade is refused while an instance of the same space has the topic as an
+    // input, so the page there stores it. A part shows its list.
+    let stored = r#"
 import {handler,isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
 type Topic = {heading:string;items:{title:string}[]};
 type State = {topic?:InstanceRef<Topic>};
 const keep = handler<{topic:InstanceRef<Topic>},State>(({topic},s)=>{s.topic=topic;});
+const List = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
+    [UI]: <ul>{s.topic.items.map(item=><li>{item.title}</li>)}</ul>
+}));
 export const Page = pattern((s:PatternState<State>)=>({
     keep:keep(s), [UI]: <div>
         <i>{s.topic===undefined ? "none" : s.topic.heading}</i>
         <b>{s.topic===undefined ? "none" : isUnavailable(s.topic.items) ? "gone" : "list"}</b>
-        <ul>{s.topic!==undefined && s.topic.items.map(item=><li>{item.title}</li>)}</ul>
+        {s.topic===undefined ? null : <List topic={s.topic}/>}
     </div>
 }));
 "#;
-    let external = Argument::ExternalInstance {
-        space: near.0,
-        instance: app.1,
-    };
+    let input = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,UI} from "@commonfabric/pattern-language";
+type Topic = {heading:string;items:{title:string}[]};
+export const Page = pattern((s:PatternState<{topic:InstanceRef<Topic>}>)=>({
+    [UI]: <div><i>{s.topic.heading}</i><b>{isUnavailable(s.topic.items) ? "gone" : "list"}</b>
+        <ul>{s.topic.items.map(item=><li>{item.title}</li>)}</ul></div>
+}));
+"#;
+    let stored = pattern(&mut owner, near, stored, 3).await;
+    let beside = instance(&mut owner, near, &stored, 4, &[]).await;
+    let topic_argument = vec![("topic", Argument::Handle(app.1))];
+    call(&mut owner, beside, "keep", 5, topic_argument).await;
+    let address = format!(
+        "cf://{}/{}/cfrow1:{}",
+        server.addr,
+        did(&near.0),
+        hex::encode(app.1)
+    );
+    let input = pattern(&mut owner, far, input, 6).await;
+    let elsewhere = instance(&mut owner, far, &input, 7, &[("topic", text(&address))]).await;
+
     let mut pages = vec![];
-    for (n, space, topic) in [(3, near, Argument::Handle(app.1)), (6, far, external)] {
-        let lock = pattern(&mut owner, space, source, n).await;
-        let page = instance(&mut owner, space, &lock, n + 1, &[]).await;
-        call(&mut owner, page, "keep", n + 2, vec![("topic", topic)]).await;
-        let live = watch(&server, 1, page, &lock, "cup").await;
-        pages.push((live, page, lock));
+    for (name, page, lock) in [("near", beside, stored), ("far", elsewhere, input)] {
+        let (tab, first) = Tab::open(&server, name, page, &lock).await;
+        assert!(paints(&first, "Tea") && paints(&first, "cup"), "{name}");
+        pages.push((name, tab, page, lock));
     }
     let without = topic.replace(", items:s.items.map(item=>({title:item.title}))", "");
     let updated = upgrade(&mut owner, near, &without, &topics, 20, 1).await;
@@ -6313,14 +6333,11 @@ export const Page = pattern((s:PatternState<State>)=>({
         matches!(updated, SaveResult::Accepted { .. }),
         "{updated:?}"
     );
-    for (live, page, lock) in &mut pages {
-        follows(&server, live, *page, lock, "gone").await;
-        let ServerMessage::First(first) = open(&server, 1, *page, lock).await else {
-            panic!("no page")
-        };
-        let table = [first.rows, first.dictionaries.identifiers].concat();
-        assert!(contains_value(&table, text("Tea")));
-        assert!(!contains_value(&table, text("cup")));
+    for (name, tab, page, lock) in &mut pages {
+        tab.follow(name, vec!["gone"]).await;
+        let (_, again) = Tab::open(&server, name, *page, lock).await;
+        let shown = ["Tea", "gone", "cup"].map(|text| paints(&again, text));
+        assert_eq!(shown, [true, true, false], "{name}");
     }
     server.stop().await;
 }

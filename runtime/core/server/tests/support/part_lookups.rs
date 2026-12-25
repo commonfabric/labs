@@ -427,7 +427,7 @@ impl Tab {
     }
 
     /// Waits until the open page has painted each text.
-    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
