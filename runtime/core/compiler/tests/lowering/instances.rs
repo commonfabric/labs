@@ -163,3 +163,27 @@ fn an_instance_needs_a_pattern_that_the_compiler_can_follow() {
         assert!(found.message.contains("which pattern"), "{found:?}");
     }
 }
+
+/// A field that may be absent takes a bound pattern where it is bound, as a
+/// required field does.
+#[test]
+fn a_handler_binds_a_pattern_into_an_optional_field() {
+    for body in [
+        "s.latest = Label.bind({ team: s.team });",
+        "s.latest = other ? Label.bind({ team: s.team }) : undefined;",
+        "s.rows.push({ label: Label.bind({ team: s.team }) });",
+        "const row = s.rows.at(0); if (row !== undefined) row.label = Label.bind({ team: s.team });",
+        "s.kept.push({ label: Label.bind({ team: s.team }) });",
+    ] {
+        let source = format!(
+            r#"import {{ type Default, handler, type InstanceRef, pattern, type PatternRef, type PatternState, UI }} from "@commonfabric/pattern-language";
+type Team = InstanceRef<{{ name: string }}>;
+type Shown = PatternRef<{{}}, {{ title: string }}>;
+const Label = pattern((s: PatternState<{{ team: Team }}>) => ({{ title: s.team.name, [UI]: <b>{{s.team.name}}</b> }}));
+type State = {{ team: Team; latest?: Shown; rows: Default<{{ label?: Shown }}[], []>; kept: Default<{{ label: Shown }}[], []> }};
+const run = handler<{{ other: boolean }}, State>(({{ other }}, s) => {{ {body} }});
+export default pattern((s: PatternState<State>) => ({{ run: run(s), [UI]: <p>{{s.latest === undefined ? null : <s.latest />}}</p> }}));"#
+        );
+        linked(&request(&source));
+    }
+}
