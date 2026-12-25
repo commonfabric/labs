@@ -615,11 +615,21 @@ impl<'a> Match<'a> {
             if supplied.ty.optional && !required.ty.optional {
                 return None;
             }
+            // A cut list gives an optional field as a column with an optional value.
+            let ours = &self.target.types[required.ty.ty.0 as usize];
+            let from = match self.source.types[supplied.ty.ty.0 as usize] {
+                TypeDef::Optional { value }
+                    if required.ty.optional && !matches!(ours, TypeDef::Optional { .. }) =>
+                {
+                    value
+                }
+                _ => supplied.ty.ty,
+            };
             columns.push(MemberColumn {
                 source,
                 target: target.0,
                 optional: required.ty.optional,
-                value: self.translate(required.ty.ty, supplied.ty.ty, 1)?,
+                value: self.translate(required.ty.ty, from, 1)?,
             });
         }
         Some(StoredRow { relation, columns })

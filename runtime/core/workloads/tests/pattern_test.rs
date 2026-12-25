@@ -3803,7 +3803,7 @@ export const pages = test("converts each page once", t => {
 #[test]
 fn a_page_reads_and_changes_the_lines_that_a_card_returns() {
     let source = r#"import {handler, pattern, UI, type Default, type InstanceRef, type JSX, type PatternState} from "@commonfabric/pattern-language";
-interface Line { text: string; rank: number }
+interface Line { text: string; rank: number; note?: string }
 interface Named { name: string }
 interface Shown { texts: Line[] }
 type CardInput = { lines: Line[] };
@@ -3817,7 +3817,7 @@ const up = handler<{}, Page>((_, s) => { for (const c of s.cards) for (const lin
 export default pattern((s: PatternState<Page>) => ({
   fill: fill(s), make: make(s), up: up(s),
   ranks: s.lines.map(l => ({ text: l.text, rank: l.rank })),
-  shown: s.cards.map(c => ({ rows: c.piece.texts.map(t => ({ text: t.text, rank: t.rank })) })),
+  shown: s.cards.map(c => ({ rows: c.piece.texts.map(t => ({ text: t.text, rank: t.rank, note: t.note ?? "none" })) })),
   [UI]: <main>page</main>,
 }));"#;
     let tests = |steps: &str| {
@@ -3832,18 +3832,21 @@ export const returned = test("reads the lines of a card", t => {{
         )
     };
     let shared = r#"
-        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 2 }, { text: "b", rank: 2 }] }]),
+        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 2, note: "none" }, { text: "b", rank: 2, note: "none" }] }]),
         ada.sends(page.up, {}),
         ada.sees(page.ranks, [{ text: "a", rank: 12 }, { text: "b", rank: 12 }]),
-        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 12 }, { text: "b", rank: 12 }] }])"#;
-    let own = r#"ada.sees(page.shown, [{ rows: [{ text: "own", rank: 5 }] }])"#;
+        ada.sees(page.shown, [{ rows: [{ text: "a", rank: 12, note: "none" }, { text: "b", rank: 12, note: "none" }] }])"#;
+    let own = r#"ada.sees(page.shown, [{ rows: [{ text: "own", rank: 5, note: "n" }] }])"#;
     for texts in [
         "s.lines",
         "s.lines.toSorted((a, b) => b.rank - a.rank)",
         "s.lines.filter(l => l.rank > 1)",
         "s.lines.toSorted((a, b) => b.rank - a.rank).slice(0, 3)",
     ] {
-        for (given, steps) in [("s.lines", shared), ("[{ text: \"own\", rank: 5 }]", own)] {
+        for (given, steps) in [
+            ("s.lines", shared),
+            ("[{ text: \"own\", rank: 5, note: \"n\" }]", own),
+        ] {
             let source = source.replace("TEXTS", texts).replace("GIVEN", given);
             let report = list_test(&source, &tests(steps));
             assert_eq!(report.kind, ResultKind::Passed, "{given} {texts}: {report}");

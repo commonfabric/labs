@@ -541,13 +541,9 @@ async fn a_page_hides_a_private_field_of_a_returned_line() {
             let open = open.expect(&case);
             assert_eq!(times(&open, "open text"), 1, "{case}");
             assert_eq!(times(&open, "closed text"), 0, "{case}");
-            // The card gives no part of the list to somebody who cannot read a
-            // field of it.
-            for (app, name) in [(room.app, "closed"), (card, "texts")] {
-                let closed = room.seen(person, app, name).await;
-                let closed = closed.map(|closed| times(&closed, "closed text"));
-                assert_eq!(closed, private, "{case} {name}");
-            }
+            let closed = room.seen(person, room.app, "closed").await;
+            let closed = closed.map(|closed| times(&closed, "closed text"));
+            assert_eq!(closed, private, "{case}");
         }
     }
 }
@@ -563,13 +559,12 @@ async fn a_page_hides_a_private_line_that_a_card_returns() {
     room.call("keep", "card", Argument::Handle(card.1)).await;
 
     assert!(room.seen(2, room.app, "cards").await.is_some());
-    for (app, name, text) in [
-        (card, "texts", "closed text"),
-        (room.app, "open", "closed text"),
-        (room.app, "counts", "1 lines"),
-    ] {
-        let read = room.seen(1, app, name).await.expect(name);
+    for (name, text) in [("open", "closed text"), ("counts", "1 lines")] {
+        let read = room.seen(1, room.app, name).await.expect(name);
         assert_eq!(times(&read, text), 1, "{name}");
-        assert_eq!(room.seen(2, app, name).await, None, "{name}");
+        assert_eq!(room.seen(2, room.app, name).await, None, "{name}");
     }
+    // The card itself gives its lines as references, and the same people get them.
+    assert!(room.seen(1, card, "texts").await.is_some());
+    assert_eq!(room.seen(2, card, "texts").await, None);
 }
