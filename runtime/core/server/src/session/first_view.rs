@@ -36,15 +36,18 @@ pub(super) struct Inbox {
     held: VecDeque<Bytes>,
     next: Option<Bytes>,
     awaiting: Option<Awaiting>,
+    /// Whether the browser draws the changes that a first view can carry.
+    draws: bool,
 }
 
 impl Inbox {
-    pub(super) fn new(mailbox: mpsc::Receiver<Bytes>, first: Option<Bytes>) -> Self {
+    pub(super) fn new(mailbox: mpsc::Receiver<Bytes>, first: Option<Bytes>, draws: bool) -> Self {
         Self {
             mailbox,
             held: VecDeque::new(),
             awaiting: first.as_ref().map(|_| Awaiting::Resolution),
             next: first,
+            draws,
         }
     }
 
@@ -192,7 +195,7 @@ impl Inbox {
                 },
                 held_plan_hashes: vec![],
                 positions: None,
-                include_changes: false,
+                include_changes: self.draws,
                 session_values: vec![],
             });
             self.next = Some(request.encode().map_err(|_| Closing::Restart)?.into());
@@ -219,7 +222,7 @@ mod tests {
     /// read ended before the client closed the connection.
     async fn left_by(arriving: &[Bytes], releases: bool) -> bool {
         let (sender, mailbox) = mpsc::channel(arriving.len().max(1));
-        let mut inbox = Inbox::new(mailbox, None);
+        let mut inbox = Inbox::new(mailbox, None, false);
         let left = Left::default();
         for message in arriving {
             sender.send(message.clone()).await.unwrap();
@@ -253,7 +256,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_connection_and_a_dropped_session_end_a_read() {
         let (sender, mailbox) = mpsc::channel(32);
-        let mut inbox = Inbox::new(mailbox, None);
+        let mut inbox = Inbox::new(mailbox, None, false);
         let left = Left::default();
         drop(sender);
         let read = async {
@@ -265,7 +268,7 @@ mod tests {
         assert!(inbox.recv().await.is_none());
 
         let (_sender, mailbox) = mpsc::channel(32);
-        let mut inbox = Inbox::new(mailbox, None);
+        let mut inbox = Inbox::new(mailbox, None, false);
         let left = Left::default();
         let read = inbox.during(std::future::pending::<()>(), (7, &left), false);
         assert!(tokio::time::timeout(Duration::ZERO, read).await.is_err());

@@ -36,6 +36,7 @@ import {
   retitleThread,
   saveEdit,
   select,
+  sentAt,
   submit,
   viewDisplayName,
 } from "./rows.tsx";
@@ -97,10 +98,14 @@ export const earlier = handler<{ count: number }, Pick<Chat, "count">>(
   },
 );
 
-const cancel = handler<void, Pick<Chat, "quote" | "editing" | "pending">>(
+const cancel = handler<
+  void,
+  Pick<Chat, "quote" | "editing" | "revision" | "pending">
+>(
   (_, s) => {
     s.quote = undefined;
     s.editing = undefined;
+    s.revision = undefined;
     s.pending = undefined;
   },
 );
@@ -157,6 +162,13 @@ export const choose = handler<
 export const input = handler<Change, Pick<Chat, "draft">>(({ detail }, s) => {
   s.draft = detail.value;
 });
+
+/** Replaces the text of the message that is being edited. */
+export const revise = handler<Change, Pick<Chat, "revision">>(
+  ({ detail }, s) => {
+    s.revision = detail.value;
+  },
+);
 
 /** Replaces the reply draft for this session. */
 export const keepReply = handler<Change, Pick<Chat, "replyDraft">>(
@@ -333,108 +345,115 @@ export const FabriChat = pattern(
                     Show earlier messages
                   </button>
                 ))}
-                {visible.map((m) => (
-                  <div>
-                    <MessageRow content={bubble(m, viewer)} />
-                    {m.status === "live" && m.file !== undefined && (
-                      <FilePreview name={m.file.name} file={m.file.file} />
-                    )}
-                    {m.status === "live" && m.card !== undefined && (
-                      <div style="margin-left:48px;margin-top:8px">
-                        {m.card.item !== undefined && (
-                          <span>
-                            {m.card.item}
+                {visible.map((m) => {
+                  const sent = sentAt(m);
+                  return (
+                    <div>
+                      <MessageRow content={bubble(m, viewer)} />
+                      {m.status === "live" && m.file !== undefined && (
+                        <FilePreview name={m.file.name} file={m.file.file} />
+                      )}
+                      {m.status === "live" && m.card !== undefined && (
+                        <div style="margin-left:48px;margin-top:8px">
+                          {m.card.item !== undefined && (
+                            <span>
+                              {m.card.item}
+                              <button
+                                type="button"
+                                onClick={() => pin({ message: m })}
+                              >
+                                Toggle pin · {m.card.title}
+                              </button>
+                              <small>Pin changes · {m.card.pinChanges}</small>
+                            </span>
+                          )}
+                          <Preview card={m.card} />
+                        </div>
+                      )}
+                      <div style="display:flex;flex-wrap:wrap;gap:5px;margin-left:48px;margin-top:5px">
+                        {m.status === "live" && (
+                          <div
+                            data-ui-pattern="FabriChat"
+                            data-ui-event-integrity="FabriChat"
+                          >
+                            <small>{sent}</small>
                             <button
                               type="button"
-                              onClick={() => pin({ message: m })}
+                              style={mine.get(m) ? selected : unselected}
+                              disabled={unavailable}
+                              data-ui-action="React"
+                              discloses={[sent]}
+                              onClick={() =>
+                                toggle({ message: m, emoji: "👍" })}
                             >
-                              Toggle pin · {m.card.title}
+                              👍 {likes.get(m) ?? 0}
+                              {mine.get(m) ? " ✓" : ""}
                             </button>
-                            <small>Pin changes · {m.card.pinChanges}</small>
-                          </span>
+                            <button
+                              type="button"
+                              style={loved.get(m) ? selected : unselected}
+                              disabled={unavailable}
+                              data-ui-action="React"
+                              discloses={[sent]}
+                              onClick={() =>
+                                toggle({ message: m, emoji: "❤️" })}
+                            >
+                              ❤️ {hearts.get(m) ?? 0}
+                              {loved.get(m) ? " ✓" : ""}
+                            </button>
+                            <button
+                              type="button"
+                              style={actionStyle}
+                              onClick={() => act({ mode: "quote", target: m })}
+                            >
+                              Quote
+                            </button>
+                            {m.body?.author === viewer && (
+                              <span>
+                                <button
+                                  type="button"
+                                  style={actionStyle}
+                                  onClick={() =>
+                                    act({ mode: "edit", target: m })}
+                                >
+                                  Edit
+                                </button>
+
+                                <button
+                                  type="button"
+                                  style={actionStyle}
+                                  disabled={unavailable}
+                                  onClick={() =>
+                                    act({ target: m, mode: "delete" })}
+                                >
+                                  Delete
+                                </button>
+                              </span>
+                            )}
+                          </div>
                         )}
-                        <Preview card={m.card} />
-                      </div>
-                    )}
-                    <div style="display:flex;flex-wrap:wrap;gap:5px;margin-left:48px;margin-top:5px">
-                      {m.status === "live" && (
-                        <div
-                          data-ui-pattern="FabriChat"
-                          data-ui-event-integrity="FabriChat"
-                        >
-                          <small>{m.stamp}</small>
-                          <button
-                            type="button"
-                            style={mine.get(m) ? selected : unselected}
-                            disabled={unavailable}
-                            data-ui-action="React"
-                            discloses={[m.stamp]}
-                            onClick={() => toggle({ message: m, emoji: "👍" })}
-                          >
-                            👍 {likes.get(m) ?? 0}
-                            {mine.get(m) ? " ✓" : ""}
-                          </button>
-                          <button
-                            type="button"
-                            style={loved.get(m) ? selected : unselected}
-                            disabled={unavailable}
-                            data-ui-action="React"
-                            discloses={[m.stamp]}
-                            onClick={() => toggle({ message: m, emoji: "❤️" })}
-                          >
-                            ❤️ {hearts.get(m) ?? 0}
-                            {loved.get(m) ? " ✓" : ""}
-                          </button>
+                        {m.status !== "obliterated" &&
+                          owner && (!direct || m.body?.author === viewer) && (
                           <button
                             type="button"
                             style={actionStyle}
-                            onClick={() => act({ mode: "quote", target: m })}
+                            onClick={() => act({ target: m, mode: "strip" })}
                           >
-                            Quote
+                            Obliterate
                           </button>
-                          {m.body?.author === viewer && (
-                            <span>
-                              <button
-                                type="button"
-                                style={actionStyle}
-                                onClick={() => act({ mode: "edit", target: m })}
-                              >
-                                Edit
-                              </button>
-
-                              <button
-                                type="button"
-                                style={actionStyle}
-                                disabled={unavailable}
-                                onClick={() =>
-                                  act({ target: m, mode: "delete" })}
-                              >
-                                Delete
-                              </button>
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {m.status !== "obliterated" &&
-                        owner && (!direct || m.body?.author === viewer) && (
+                        )}
                         <button
                           type="button"
-                          style={actionStyle}
-                          onClick={() => act({ target: m, mode: "strip" })}
+                          style="color:#2655b3;border-width:0;background-color:#f0f6ff;border-radius:10px"
+                          onClick={() =>
+                            focusThread({ target: m, close: false })}
                         >
-                          Obliterate
+                          {m.replies} {m.replies === 1 ? "reply" : "replies"}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        style="color:#2655b3;border-width:0;background-color:#f0f6ff;border-radius:10px"
-                        onClick={() => focusThread({ target: m, close: false })}
-                      >
-                        {m.replies} {m.replies === 1 ? "reply" : "replies"}
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </cf-vscroll>
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
@@ -445,6 +464,7 @@ export const FabriChat = pattern(
                 style="display:block;color:#315cc8;white-space:pre-wrap;overflow:auto;max-height:6em"
               />
               {all.filter((m) => m === pending).map((m) => {
+                const sent = sentAt(m);
                 const body = m.status === "live"
                   ? m.body?.text ?? ""
                   : "Message deleted";
@@ -455,13 +475,13 @@ export const FabriChat = pattern(
                         <div>
                           Remove “{body}” and its author details from {title} ·
                           {" "}
-                          {m.stamp}?
+                          {sent}?
                           <button
                             type="button"
                             data-ui-pattern="FabriChat"
                             data-ui-event-integrity="FabriChat"
                             data-ui-action="Obliterate"
-                            discloses={[title, m.stamp, body]}
+                            discloses={[title, sent, body]}
                             onClick={() => remove({ confirm: true })}
                           >
                             Remove message and author details
@@ -470,14 +490,14 @@ export const FabriChat = pattern(
                       )
                       : (
                         <div>
-                          Delete “{body}” from {title} · {m.stamp}{" "}
+                          Delete “{body}” from {title} · {sent}{" "}
                           and keep the author’s name?
                           <button
                             type="button"
                             data-ui-pattern="FabriChat"
                             data-ui-event-integrity="FabriChat"
                             data-ui-action="Delete"
-                            discloses={[title, m.stamp, body]}
+                            discloses={[title, sent, body]}
                             onClick={() =>
                               post({ erase: true, inThread: false })}
                           >
@@ -532,32 +552,35 @@ export const FabriChat = pattern(
                 </div>
               ))}
               {editing &&
-                all.filter((m) => m === editedMessage).map((m) => (
-                  <div
-                    data-ui-pattern="FabriChat"
-                    data-ui-event-integrity="FabriChat"
-                  >
-                    <p>Save changes in {title} · {m.stamp}</p>
-                    <cf-textarea
-                      aria-label="Message"
-                      value={s.draft}
-                      oncf-input={input(s)}
-                      data-ui-action="Edit"
-                      discloses={[title, m.stamp]}
-                      oncf-submit={() => save({ message: m })}
-                    />
-                    <button
-                      type="button"
-                      style={actionStyle}
-                      disabled={unavailable || removing}
-                      data-ui-action="Edit"
-                      discloses={[title, m.stamp]}
-                      onClick={() => save({ message: m })}
+                all.filter((m) => m === editedMessage).map((m) => {
+                  const sent = sentAt(m);
+                  return (
+                    <div
+                      data-ui-pattern="FabriChat"
+                      data-ui-event-integrity="FabriChat"
                     >
-                      Save
-                    </button>
-                  </div>
-                ))}
+                      <p>Save changes in {title} · {sent}</p>
+                      <cf-textarea
+                        aria-label="Message"
+                        value={s.revision ?? m.body?.text ?? ""}
+                        oncf-input={revise(s)}
+                        data-ui-action="Edit"
+                        discloses={[title, sent]}
+                        oncf-submit={() => save({ message: m })}
+                      />
+                      <button
+                        type="button"
+                        style={actionStyle}
+                        disabled={unavailable || removing}
+                        data-ui-action="Edit"
+                        discloses={[title, sent]}
+                        onClick={() => save({ message: m })}
+                      >
+                        Save
+                      </button>
+                    </div>
+                  );
+                })}
               {!editing && (
                 <div>
                   <p>Post in {title}</p>
@@ -657,75 +680,83 @@ export const FabriChat = pattern(
                       all.filter((m) =>
                         m.root === root
                       ).slice(-100),
-                    ).map((m) => (
-                      <div>
-                        <MessageRow content={bubble(m, viewer)} />
-                        {m.root !== undefined && m.status === "live" && (
-                          <div
-                            data-ui-pattern="FabriChat"
-                            data-ui-event-integrity="FabriChat"
-                          >
-                            {m.stamp}
-                            <button
-                              type="button"
-                              data-ui-action="React"
-                              discloses={[m.stamp]}
-                              onClick={() =>
-                                toggle({ message: m, emoji: "👍" })}
+                    ).map((m) => {
+                      const sent = sentAt(m);
+                      return (
+                        <div>
+                          <MessageRow content={bubble(m, viewer)} />
+                          {m.root !== undefined && m.status === "live" && (
+                            <div
+                              data-ui-pattern="FabriChat"
+                              data-ui-event-integrity="FabriChat"
                             >
-                              👍 {likes.get(m) ?? 0}
-                            </button>
-                            <button
-                              type="button"
-                              data-ui-action="React"
-                              discloses={[m.stamp]}
-                              onClick={() =>
-                                toggle({ message: m, emoji: "❤️" })}
-                            >
-                              ❤️ {hearts.get(m) ?? 0}
-                            </button>
-                            {owner && (!direct || m.body?.author === viewer) &&
-                              (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    act({ target: m, mode: "strip" })}
-                                >
-                                  Obliterate reply
-                                </button>
+                              {sent}
+                              <button
+                                type="button"
+                                data-ui-action="React"
+                                discloses={[sent]}
+                                onClick={() =>
+                                  toggle({ message: m, emoji: "👍" })}
+                              >
+                                👍 {likes.get(m) ?? 0}
+                              </button>
+                              <button
+                                type="button"
+                                data-ui-action="React"
+                                discloses={[sent]}
+                                onClick={() =>
+                                  toggle({ message: m, emoji: "❤️" })}
+                              >
+                                ❤️ {hearts.get(m) ?? 0}
+                              </button>
+                              {owner &&
+                                (!direct || m.body?.author === viewer) &&
+                                (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      act({ target: m, mode: "strip" })}
+                                  >
+                                    Obliterate reply
+                                  </button>
+                                )}
+                            </div>
+                          )}
+                          {m.root !== undefined && m.status === "live" &&
+                            m.body?.author === viewer && (
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() => act({ mode: "edit", target: m })}
+                              >
+                                Edit reply
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  act({ mode: "delete", target: m })}
+                              >
+                                Delete reply
+                              </button>
+                            </div>
+                          )}
+                          {m.status === "live" && m.file !== undefined && (
+                            <FilePreview
+                              name={m.file.name}
+                              file={m.file.file}
+                            />
+                          )}
+                          {m.status === "live" && m.card !== undefined && (
+                            <div style="margin-left:48px;margin-top:8px">
+                              {m.card.item !== undefined && (
+                                <span>{m.card.item}</span>
                               )}
-                          </div>
-                        )}
-                        {m.root !== undefined && m.status === "live" &&
-                          m.body?.author === viewer && (
-                          <div>
-                            <button
-                              type="button"
-                              onClick={() => act({ mode: "edit", target: m })}
-                            >
-                              Edit reply
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => act({ mode: "delete", target: m })}
-                            >
-                              Delete reply
-                            </button>
-                          </div>
-                        )}
-                        {m.status === "live" && m.file !== undefined && (
-                          <FilePreview name={m.file.name} file={m.file.file} />
-                        )}
-                        {m.status === "live" && m.card !== undefined && (
-                          <div style="margin-left:48px;margin-top:8px">
-                            {m.card.item !== undefined && (
-                              <span>{m.card.item}</span>
-                            )}
-                            <Preview card={m.card} />
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                              <Preview card={m.card} />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </cf-vscroll>
               ))}
