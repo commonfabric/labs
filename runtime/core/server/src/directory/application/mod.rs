@@ -643,7 +643,7 @@ impl Live {
         instance: [u8; 32],
         plan: &ExecutablePlan,
         labels: &mut LabelStore,
-    ) -> HostResult<Vec<Label>> {
+    ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
         if plan.policies.is_empty() {
             return Ok(vec![]);
         }
@@ -664,7 +664,8 @@ impl Live {
             }
             Ok((bindings, references))
         })?;
-        let Some(roles) = inputs::roles_with_references(plan, &bindings, &references, Some(labels))
+        let Some(roles) =
+            inputs::roles_with_references(plan, &bindings, &references, Some(&*labels))
         else {
             return Ok(vec![]);
         };

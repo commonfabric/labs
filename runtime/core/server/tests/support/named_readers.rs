@@ -135,7 +135,7 @@ async fn one_of_two_named_readers_writes_before_anyone_opens_the_page() {
             );
         }
     }
-    assert_eq!(refusals, []);
+    assert!(refusals.is_empty(), "{refusals:?}");
     server.stop().await;
 }
 
