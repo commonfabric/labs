@@ -333,10 +333,23 @@ impl Shared {
                     let delay = std::time::Duration::from_millis(delay);
                     tokio::select! {
                         _ = self.stop.cancelled() => return,
-                        _ = tokio::time::sleep(delay) => (),
+                        _ = self.next_round(delay) => (),
                         _ = changed.notified() => (),
                     }
                 }
+            }
+        }
+    }
+
+    /// Waits until a run may send the events that it left (VIEW-112).
+    async fn next_round(&self, delay: std::time::Duration) {
+        tokio::time::sleep(delay).await;
+        #[cfg(test)]
+        {
+            let rounds = self.rounds.lock().unwrap().clone();
+            if let Some(rounds) = rounds {
+                rounds.due.send_modify(|due| *due += 1);
+                rounds.permits.acquire().await.unwrap().forget();
             }
         }
     }
@@ -547,7 +560,8 @@ pub(super) enum Settled {
     /// Why the rules could not run, or why the queue could not be read or
     /// written. The changes stay there, and the rules run again after a delay.
     Failed(String),
-    /// The last change waits until this time for the allowance of a rule.
+    /// The last change waits until this time for the allowance of a rule or for
+    /// the next round (VIEW-112).
     Deferred(u64),
 }
 

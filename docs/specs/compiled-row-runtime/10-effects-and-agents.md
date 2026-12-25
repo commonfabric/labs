@@ -164,7 +164,13 @@ firings with no session-event ancestor).
   cannot. The last request, response or event of a turn can take longer. An event
   that waits for the space runs before the next of these turns, so it does not
   wait for all of them. A response counts until the space has recorded its
-  timeout, so none is lost because the space was busy at its deadline.
+  timeout, so none is lost because the space was busy at its deadline. Where a
+  turn runs the events of several responses or of a rule, one publication shows
+  their commits together, so the pages that show them are computed once. A commit
+  waits for this at most 50 ms and the step that is running then. The pages see
+  the commits in the order in which they were stored. The event of a single
+  response is published at once. If a rule of another space reads this one, each
+  commit has its own publication, which names the person who caused it.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
@@ -923,6 +929,9 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   chunks in front of its end, is stored also when its deadline passed before its
   turn. The timeout of one request does not take the place of a request that waits
   to be sent.
+  A handler adds ten rows, and each sends an event. The space publishes once
+  where a commit may wait an hour for the next one, and at least ten times where
+  it may not wait.
 - **T-EFFECT-10. Streaming.** During a stream of 500 parts the store's
   binding counts zero commits and no handler runs. A viewer who is not
   cleared receives no part. A grant revoked during the stream stops delivery

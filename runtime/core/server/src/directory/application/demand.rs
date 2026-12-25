@@ -43,6 +43,8 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Missing {
     pub rule: RuleId,
+    /// The key of the response, as far as it is known before the request is sent.
+    pub response: Id,
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
     /// Covers the control flow that reached the request.
@@ -932,6 +934,7 @@ impl Host for Requests {
             asked.response,
             Missing {
                 rule: asked.rule,
+                response: asked.response,
                 rows: asked.rows,
                 label,
                 held_until: admitted

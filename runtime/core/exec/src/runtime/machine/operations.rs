@@ -1551,6 +1551,9 @@ impl Machine<'_, '_, '_> {
                     if self.trace_reads {
                         self.overlay.reads.rows.insert(stored.clone());
                     }
+                    if let Some(issues) = &self.environment.world.issues {
+                        issues.responses.borrow_mut().insert(stored.id);
+                    }
                     if let Some(row) = self.environment.world.rows.get(&stored) {
                         self.operand(&row.existence)?;
                         for field in row.fields.values() {

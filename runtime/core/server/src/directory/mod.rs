@@ -356,6 +356,10 @@ mod work;
 pub mod measurement {
     pub enum Observation {
         Rows(usize),
+        /// The rows that one evaluation of a rule took from its list.
+        RuleRows(usize),
+        /// A publication of one or several commits to the pages of an instance.
+        Published,
         DisclosureChanged,
         PlanVerification,
         Message(u8),

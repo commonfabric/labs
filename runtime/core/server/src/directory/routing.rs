@@ -1335,7 +1335,8 @@ impl RuleCause {
     }
 }
 
-/// What caused the events that wait for their rule's allowance.
+/// What caused the events that wait for their rule's allowance or for the next
+/// round (VIEW-112).
 #[derive(Clone, Copy)]
 pub(super) enum HeldBy {
     /// The commit whose scan has this ingress. The scan is stored.
@@ -1354,6 +1355,17 @@ impl HeldBy {
             peer.held_reads.lock().unwrap().remove(&(instance, view.0));
         }
     }
+}
+
+/// What a test decides about the rounds in which rules send events (VIEW-112).
+#[cfg(test)]
+pub(super) struct TestRounds {
+    /// How long a round sends events for which nobody waits.
+    pub(super) limit: std::time::Duration,
+    /// How often the next round of a run was due.
+    pub(super) due: tokio::sync::watch::Sender<usize>,
+    /// Each of these rounds needs a permit.
+    pub(super) permits: tokio::sync::Semaphore,
 }
 
 enum HeldRetry {
@@ -4169,7 +4181,7 @@ impl Shared {
         slot.update(|mut live| {
             live.application.writer = Arc::downgrade(peer);
             let (mut live, changed, at) =
-                live.fire_read_issues(peer, (instance, &installed, view), &self.policy)?;
+                live.fire_read_issues(peer, (instance, &installed, view), false, &self.policy)?;
             held = at;
             live.application.writer = Weak::new();
             self.finish_sources(&mut live)?;
@@ -4183,7 +4195,7 @@ impl Shared {
         Ok(held)
     }
 
-    /// Sends the events of a read when their allowance renews. A session has
+    /// Sends the events of a read that were held, at `at`. A session has
     /// one timer for a view, which goes on until nothing is held.
     fn schedule_read(
         self: &Arc<Self>,
@@ -4198,7 +4210,7 @@ impl Shared {
         }
     }
 
-    /// Sends the events over their allowance at `at`, when it renews.
+    /// Sends the events that were held, at `at`.
     pub(super) fn schedule_issue(
         self: &Arc<Self>,
         id: SpaceId,
@@ -4705,6 +4717,7 @@ impl Shared {
                             let (live, changed, at) = live.fire_read_issues(
                                 peer,
                                 (instance, &installed, view),
+                                true,
                                 &self.policy,
                             )?;
                             held = at;
@@ -5044,6 +5057,7 @@ impl Shared {
                             let (live, changed, at) = live.fire_read_issues(
                                 peer,
                                 (instance, &installed, view),
+                                true,
                                 &self.policy,
                             )?;
                             held = at;
@@ -5834,7 +5848,9 @@ impl Live {
         self.release(None, true, None, Publication::Clock(now))
     }
 
-    pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
+    pub(super) fn publish_now(&mut self, instance: SpaceId) -> HostResult<()> {
+        #[cfg(feature = "measure")]
+        super::measurement::record(super::measurement::Observation::Published);
         self.release(
             None,
             true,
@@ -16125,8 +16141,10 @@ const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});})
 export const Tasks=pattern((s:PatternState<State>)=>{
  const tellTask=tell(s);
  return {fill:fill(s),tellTask,
- tasks:s.tasks.map(task=>({pending:once(tellTask,{text:task.text}).pending}))};
+ tasks:s.tasks.toSorted((a,b)=>a.text<b.text?-1:1).map(task=>({pending:once(tellTask,{text:task.text}).pending}))};
 });"#;
+        // A sorted list has no rows that take turns, so the retry looks only for
+        // the events that it was kept for.
         let space = RuleSpace::install(&directory, &peer, code, |plan| {
             plan.rules.values_mut().next().unwrap().budget.effects = 2;
         })
@@ -16640,6 +16658,8 @@ export const Pages=pattern((s:PatternState<State>)=>{
                         }
                         Some(Outcome::Receipt(receipt)) => match &receipt.disposition {
                             call::Disposition::Refused { reason } => reason.class(),
+                            // An event that changes nothing publishes nothing.
+                            call::Disposition::Committed { .. } => return Ok(live),
                             other => panic!("{name}: {other:?}"),
                         },
                         other => panic!("{name}: {other:?}"),
@@ -16844,10 +16864,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             crate::auth::LOGGED.with_borrow_mut(Vec::clear);
             let rows = rows_loaded(|| space.submit(shared, &mut turn, n, &first, name))?;
             if name == "other" && !crate::exec_core::cursor::check_loads() {
-                // A row over its bound waits for a change to the list. Another
-                // failure can end without one, so the list is read again.
-                let settled = *settled.get_or_insert(rows);
-                assert_eq!(rows > settled, sent == 3, "{n} {rows} {settled}");
+                // A row that failed waits for a change of what it reads.
+                assert_eq!(rows, *settled.get_or_insert(rows), "{n}");
             }
             let core = &turn.slot.live.as_ref().unwrap().core;
             let markers = core.store().read(|s| s.scan_relation(marker))?;
@@ -16861,6 +16879,210 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             };
             assert!(lines.iter().all(report), "{lines:?}");
         }
+        Ok(())
+    }
+
+    /// The rows of a long list take turns after one commit, and each sends its event
+    /// once, also where the server stops between two turns.
+    async fn check_turns(restart: bool) -> HostResult<()> {
+        const ROWS: u64 = 24;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let mut directory = super::super::Directory::open(dir.path(), policy)?;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; greeting:PerSpace<Default<string,"">>; saved:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const greet=handler<void,State>((_,s)=>{s.greeting="hello";});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),greet:greet(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:s.greeting+task.text.repeat(100)}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.fuel = QUERY_FUEL;
+            }
+        })
+        .await?;
+        let marker = space.key(space.plan.rules.keys().next().unwrap().0);
+        let sent = |turn: &Turn| -> HostResult<usize> {
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            Ok(core.store().read(|s| s.scan_relation(marker))?.len())
+        };
+        let mut turn = directory.shared.turn(space.id).await.unwrap();
+        turn.slot.wake(&directory.shared, space.id)?;
+        // The time stands still, so no turn starts before the test asks for it.
+        let mut time = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(time);
+        space.submit(&directory.shared, &mut turn, 1, &first, "add")?;
+        assert_eq!(sent(&turn)?, 1);
+        let tasks = space.relation("text");
+        space.copies(&directory.shared, &mut turn, tasks, 0..ROWS, true)?;
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(time);
+        space.submit(&directory.shared, &mut turn, 2, &first, "greet")?;
+        let mut counts = vec![sent(&turn)?];
+        assert!((2..ROWS as usize).contains(&counts[0]), "{counts:?}");
+        if restart {
+            // The turn is held, so that nothing evaluates a row before the end.
+            directory.shutdown().await;
+            drop(turn);
+            drop(directory);
+            directory = super::super::Directory::open(dir.path(), Default::default())?;
+            directory.shared.tasks.close();
+            directory.shared.tasks.wait().await;
+            turn = directory.shared.turn(space.id).await.unwrap();
+            turn.slot.wake(&directory.shared, space.id)?;
+        }
+        loop {
+            let live = turn.slot.live.as_ref().unwrap();
+            let Some((&ingress, &at)) = live.application.issue_deadlines.first_key_value() else {
+                break;
+            };
+            assert!(counts.len() < 10, "{counts:?}");
+            time = time.max(at);
+            turn.slot.update(|mut live| {
+                live.application.issue_time = Some(time);
+                let policy = &directory.shared.policy;
+                Ok(live
+                    .drain_issue_scan(Some(ingress), Some(&first), policy)?
+                    .0)
+            })?;
+            counts.push(sent(&turn)?);
+        }
+        assert_eq!(sent(&turn)?, ROWS as usize + 1, "{counts:?}");
+        assert!(counts.is_sorted(), "{counts:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_rows_of_a_long_list_take_turns() -> HostResult<()> {
+        check_turns(false).await
+    }
+
+    #[tokio::test]
+    async fn the_turns_of_a_long_list_go_on_after_a_restart() -> HostResult<()> {
+        check_turns(true).await
+    }
+
+    /// After each of many random commits, an evaluation of the whole list finds no
+    /// event that the evaluation of the changed rows left out. The number of rows
+    /// that a commit evaluates does not grow with the list, unless it changes a
+    /// value that every row reads.
+    #[tokio::test]
+    async fn a_commit_evaluates_only_the_rows_that_it_changes() -> HostResult<()> {
+        use commonfabric_core_protocol::argument::Argument;
+        const ROWS: u64 = 40;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        // Compares each evaluation with that of the whole list.
+        crate::exec_core::cursor::CHECKS.set(true);
+        let own = "s.greeting";
+        for (steps, value, shared_list, alone) in [
+            (".filter(task=>task.text!==s.greeting)", own, "", true),
+            (
+                ".toSorted((a,b)=>a.text<b.text?-1:1).slice(0,3)",
+                own,
+                "",
+                false,
+            ),
+            // The rows share a value that each of them can change.
+            ("", r#"s.tasks.filter(t=>t.text==="a").length"#, "", false),
+            // They share a list that comes from other rows.
+            (
+                "",
+                r#"notes.includes(task.text)?"noted":"new""#,
+                "const notes=s.others.map(other=>other.note);",
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; greeting:PerSpace<Default<string,"">>; others:Default<{note:string}[],[]>; saved:Default<{note:string}[],[]>}
+const add=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});});
+const edit=handler<{text:string},State>(({text},s)=>{for(const task of s.tasks) if(task.text===text) task.text=`${text}!`;});
+const remove=handler<{text:string},State>(({text},s)=>{for(const task of s.tasks) if(task.text===text) s.tasks.remove(task);});
+const greet=handler<{text:string},State>(({text},s)=>{s.greeting=text;});
+const write=handler<{text:string},State>(({text},s)=>{s.others.push({note:text});});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ PREPARE
+ return {add:add(s),edit:edit(s),remove:remove(s),greet:greet(s),write:write(s),send,
+ tasks:s.tasksSTEPS.map(task=>({pending:once(send,{text:`${VALUE} ${task.text}`},task.text).pending}))};
+});"#;
+            let code = code
+                .replace("STEPS", steps)
+                .replace("VALUE", value)
+                .replace("PREPARE", shared_list);
+            let space = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            // Each commit has the whole allowance of a second.
+            let mut time = crate::lifecycle::now();
+            let mut submit = |turn: &mut Turn, n, verb: &str, text: &str| {
+                time += 2000;
+                turn.slot.live.as_mut().unwrap().application.issue_time = Some(time);
+                let text = Some(Argument::Text(text.into()));
+                rows_evaluated(|| space.submit_with(shared, turn, (n, &first), verb, text))
+            };
+            submit(&mut turn, 1, "add", "long")?;
+            let mut state = 1u64;
+            for n in 2..=80 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let (verb, text) = ((state >> 33) % 12, (state >> 40) % 4);
+                let verb = match verb {
+                    0..4 => "add",
+                    4..8 => "edit",
+                    8..10 => "remove",
+                    10 => "greet",
+                    _ => "write",
+                };
+                let text = ["a", "b", "a!", "b!"][text as usize];
+                let rows = submit(&mut turn, n, verb, text)?;
+                if verb == "write" && shared_list.is_empty() {
+                    assert_eq!(rows, 0, "{n}");
+                }
+            }
+            if !alone {
+                continue;
+            }
+            let mut evaluated = vec![];
+            for (n, size) in [(100, 0), (110, ROWS)] {
+                let tasks = space.relation("text");
+                space.copies(shared, &mut turn, tasks, 0..size, true)?;
+                // The copies are no commit, so this one evaluates everything.
+                submit(&mut turn, n, "greet", "new")?;
+                let rows = [
+                    ("add", "one"),
+                    ("edit", "one"),
+                    ("remove", "one!"),
+                    ("greet", ""),
+                ];
+                let rows = (n + 1..).zip(rows);
+                let rows = rows.map(|(n, (verb, text))| submit(&mut turn, n, verb, text));
+                evaluated.push(rows.collect::<HostResult<Vec<_>>>()?);
+            }
+            let [small, large] = &evaluated[..] else {
+                unreachable!()
+            };
+            assert_eq!(small[..3], large[..3], "{evaluated:?}");
+            assert!(large[3] >= small[3] + ROWS as usize, "{evaluated:?}");
+        }
+        crate::exec_core::cursor::CHECKS.set(false);
         Ok(())
     }
 
@@ -17220,21 +17442,77 @@ export const Work=pattern((s:PatternState<State>)=>{
 
     thread_local! {
         static LOADED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static PUBLISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn observe_rows() {
+        use super::super::measurement::{OBSERVER, Observation};
+        OBSERVER.get_or_init(|| {
+            |event| match event {
+                Observation::Rows(rows) => LOADED.set(LOADED.get() + rows),
+                Observation::RuleRows(rows) => EVALUATED.set(EVALUATED.get() + rows),
+                Observation::Published => PUBLISHED.set(PUBLISHED.get() + 1),
+                _ => {}
+            }
+        });
+    }
+
+    /// The rows of lists that this thread's rules evaluate while `run` runs.
+    fn rows_evaluated(run: impl FnOnce() -> HostResult<()>) -> HostResult<usize> {
+        observe_rows();
+        EVALUATED.set(0);
+        run()?;
+        Ok(EVALUATED.get())
     }
 
     /// The rows that this thread's projections load while `run` runs.
     fn rows_loaded(run: impl FnOnce() -> HostResult<()>) -> HostResult<usize> {
-        use super::super::measurement::{OBSERVER, Observation};
-        OBSERVER.get_or_init(|| {
-            |event| {
-                if let Observation::Rows(rows) = event {
-                    LOADED.set(LOADED.get() + rows);
-                }
-            }
-        });
+        observe_rows();
         LOADED.set(0);
         run()?;
         Ok(LOADED.get())
+    }
+
+    /// The events of ten rows are shown in one publication, or each in its own
+    /// where a commit may not wait for the next one.
+    #[tokio::test]
+    async fn the_events_of_many_rows_share_one_publication() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; notes:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{for (let i=0;i<10;i++) s.tasks.push({text:`task ${i}`});});
+const save=handler<{text:string},State>(({text},s)=>{s.notes.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let long = std::time::Duration::from_secs(3600);
+        for (limit, together) in [(long, true), (std::time::Duration::ZERO, false)] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                publication_limit: Some(limit),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let shared = &directory.shared;
+            let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            observe_rows();
+            PUBLISHED.set(0);
+            space.submit(shared, &mut turn, 1, &first, "add")?;
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let notes = space.relation("note");
+            assert_eq!(core.store().read(|s| s.scan_relation(notes))?.len(), 10);
+            let published = PUBLISHED.get();
+            assert_eq!(published == 1, together, "{published}");
+            assert!(together || published >= 10, "{published}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -19795,6 +20073,298 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// Installs a list whose rows each send an event once the board of another
+    /// space is open.
+    async fn install_listener(
+        directory: &super::super::Directory,
+        peer: &Arc<Peer>,
+    ) -> HostResult<(RuleSpace, RuleSpace)> {
+        let board = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {n:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.n+=1;});
+export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
+        let listener = r#"
+import {pattern,handler,once,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {board?:Board; tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const connect=handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const fill=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Listener=pattern((s:PatternState<State>)=>{
+ const {board}=s;
+ const send=tell(s);
+ const open=board!==undefined&&board.n>0;
+ return {connect:connect(s),fill:fill(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,open?{text:task.text}:undefined,"open").pending}))};
+});"#;
+        let listener = RuleSpace::install(directory, peer, listener, |_| {}).await?;
+        let board = RuleSpace::install_seeded(directory, peer, 9, board, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(board.id).await?;
+        turn.slot.wake(shared, board.id)?;
+        board.edit(shared, &mut turn, |store| {
+            use commonfabric_core_store::members::Subject;
+            store.set_member(Subject::Everyone, Some(Role::Reader))?;
+            Ok(())
+        })?;
+        Ok((listener, board))
+    }
+
+    /// T-VIEW-31: a change in another space causes the events of two instances,
+    /// with three rows each. Every round sends one event, and both spaces are free
+    /// after it. The server stops after three rounds, and the next one sends the
+    /// rest.
+    #[tokio::test]
+    async fn both_spaces_are_free_between_two_rounds_of_events() -> HostResult<()> {
+        let limit = std::time::Duration::from_secs(60);
+        tokio::time::timeout(limit, check_rounds()).await?
+    }
+
+    async fn check_rounds() -> HostResult<()> {
+        use commonfabric_core_protocol::argument::Argument;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = || super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy())?;
+        let shared = &directory.shared;
+        let (listener, board) = install_listener(&directory, &peer).await?;
+        let mut turn = shared.turn(listener.id).await.unwrap();
+        turn.slot.wake(shared, listener.id)?;
+        let mut second = [0; 32];
+        turn.slot.update(|mut live| {
+            let made = live.core.instantiate_event(
+                peer.session,
+                listener.plan.header.lineage,
+                &Default::default(),
+                false,
+                listener.created as i64,
+                Some((&[34; 32], live.position + 1)),
+            );
+            second = *made.unwrap().instance_id.as_bytes();
+            Ok(live)
+        })?;
+        let mut steps = 1..;
+        for instance in [listener.instance, second] {
+            let listener = RuleSpace {
+                instance,
+                plan: listener.plan.clone(),
+                lock: listener.lock.clone(),
+                ..listener
+            };
+            peer.ids.lock().unwrap().sent(board.id, board.instance);
+            let reference = Argument::ExternalInstance {
+                space: board.id,
+                instance: board.instance,
+            };
+            let step = (steps.next().unwrap(), &peer);
+            listener.submit_with(shared, &mut turn, step, "connect", Some(reference))?;
+            listener.submit(shared, &mut turn, steps.next().unwrap(), &peer, "fill")?;
+        }
+        drop(turn);
+        // The events that each instance has sent. A read of the space waits for
+        // the same turn.
+        let told = async |shared: &Arc<Shared>| -> HostResult<Vec<usize>> {
+            let mut turn = shared.turn(listener.id).await?;
+            turn.slot.wake(shared, listener.id)?;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(listener.relation("note")))?;
+            let sent = |id: [u8; 32]| rows.iter().filter(|row| row.owner == id).count();
+            Ok([listener.instance, second].map(sent).to_vec())
+        };
+        assert_eq!(told(shared).await?, [0, 0]);
+
+        let rounds = Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        });
+        *shared.rounds.lock().unwrap() = Some(rounds.clone());
+        let mut due = rounds.due.subscribe();
+        let mut turn = shared.turn(board.id).await?;
+        turn.slot.wake(shared, board.id)?;
+        board.submit(shared, &mut turn, steps.next().unwrap(), &peer, "add")?;
+        shared.invalidate_from(board.id, Some(RuleCause::session(&peer)))?;
+        drop(turn);
+        for round in 1..=3 {
+            due.wait_for(|due| *due == round).await?;
+            let sent = told(shared).await?;
+            assert_eq!(sent.iter().sum::<usize>(), round);
+            assert!(sent[0].abs_diff(sent[1]) <= 1, "{sent:?}");
+            drop(shared.turn(board.id).await?);
+            if round < 3 {
+                rounds.permits.add_permits(1);
+            }
+        }
+        directory.shutdown().await;
+        drop(directory);
+
+        let directory = super::super::Directory::open(dir.path(), policy())?;
+        let shared = &directory.shared;
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        assert!(shared.catalog.pending_rules(None)?.is_empty());
+        assert_eq!(told(shared).await?, [3, 3]);
+        Ok(())
+    }
+
+    /// T-VIEW-31: a person's own commit sends what its allowance permits, however
+    /// long that takes. The events that it leaves are sent in rounds, one in each
+    /// here.
+    #[tokio::test]
+    async fn held_events_are_sent_in_rounds() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const fill=handler<void,State>((_,s)=>{for(const text of ["a","b","c","d","e"]) s.tasks.push({text});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=tell(s);
+ return {fill:fill(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let space = RuleSpace::install(&directory, &peer, code, |plan| {
+            plan.rules.values_mut().next().unwrap().budget.effects = 2;
+        })
+        .await?;
+        *shared.rounds.lock().unwrap() = Some(Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        }));
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let application = &mut turn.slot.live.as_mut().unwrap().application;
+        application.issue_time = Some(crate::lifecycle::now());
+        // Every pass takes longer than the interval of the allowance.
+        application.issue_step = 1_000;
+        space.submit(shared, &mut turn, 1, &peer, "fill")?;
+        let told = |turn: &Turn| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(space.relation("note")))?;
+            Ok(rows.len())
+        };
+        assert_eq!(told(&turn)?, 2);
+        for sent in 3..=5 {
+            let live = turn.slot.live.as_ref().unwrap();
+            let deadlines = &live.application.issue_deadlines;
+            let (&ingress, _) = deadlines.first_key_value().unwrap();
+            turn.slot.update(|live| {
+                let scan = live.drain_issue_scan(Some(ingress), Some(&peer), &shared.policy)?;
+                Ok(scan.0)
+            })?;
+            assert_eq!(told(&turn)?, sent);
+        }
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.application.issue_deadlines.is_empty());
+        Ok(())
+    }
+
+    /// T-VIEW-31: a second person makes a change while the events of the first
+    /// one's are sent in rounds. The last of these events makes an agent's run
+    /// due, which works for the second person. Nothing is refused for the first.
+    #[tokio::test]
+    async fn the_last_events_of_a_change_can_make_an_agent_work_for_a_later_one() -> HostResult<()>
+    {
+        use super::super::catalog::PendingRule;
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let (_b, second, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {agent,pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=tell(s);
+ return {add:add(s),send,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending})),
+ summary:agent<string>(s.told.length===3?{prompt:"Sum up",key:"told"}:undefined).pending};
+});"#;
+        let space = RuleSpace::install(&directory, &first, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        space.submit(shared, &mut turn, 1, &first, "add")?;
+        space.edit(shared, &mut turn, |store| {
+            let person = Subject::Principal(second.session.principal);
+            Ok(store.set_member(person, Some(Role::Writer))?)
+        })?;
+        space.copies(shared, &mut turn, space.relation("text"), 0..2, true)?;
+        *shared.rounds.lock().unwrap() = Some(Arc::new(TestRounds {
+            limit: std::time::Duration::ZERO,
+            due: Default::default(),
+            permits: tokio::sync::Semaphore::new(0),
+        }));
+        let file = super::super::sharded_path(&dir.path().join("data"), space.id);
+        let database = rusqlite::Connection::open(file.join("space.sqlite"))?;
+        let personal = commonfabric_core_exec::firing::personal;
+        let mut rules = space.plan.rules.iter();
+        let (agent, _) = rules.find(|(_, rule)| personal(&rule.principal)).unwrap();
+        let person = Value::Bytes(second.session.principal.0.to_vec());
+        for (id, peer, current, sent, runs, waits) in [
+            (7, &first, true, 2, 0, true),
+            (8, &second, true, 2, 0, true),
+            (7, &first, false, 3, 0, false),
+            (8, &second, true, 3, 1, false),
+        ] {
+            let cause = PendingRule {
+                id,
+                consumer: space.id,
+                cut: RuleCut {
+                    source: [9; 32],
+                    generation: 0,
+                    position: id as u64,
+                },
+                writer: RuleWriter::new(peer.session.principal, Some(peer)),
+                depth: 0,
+            };
+            let mut waited = None;
+            turn.slot.update(|live| {
+                let held = BTreeSet::new();
+                let live =
+                    live.fire_space_issues(&cause, Some(peer), current, &held, &shared.policy)?;
+                waited = Some(live.1.is_some());
+                Ok(live.0)
+            })?;
+            assert_eq!(waited, Some(waits), "{id} {sent}");
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let told = store.read(|s| s.scan_relation(space.relation("note")))?;
+            assert_eq!(told.len(), sent, "{id}");
+            let asked = store.read(|s| s.scan_relation(space.key(agent.0)))?;
+            assert_eq!(asked.len(), runs, "{id} {sent}");
+            assert!(asked.iter().all(|row| row.fields[&7] == person));
+        }
+        // The refusal of a rule as a whole names no handler of the plan.
+        let refusals: usize = database.query_row(
+            "SELECT count(*) FROM events WHERE substr(target,33)=? AND retry_key NOT NULL",
+            [(u32::MAX - 4).to_le_bytes()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(refusals, 0);
+        Ok(())
+    }
+
     /// A session causes an event over the allowance. It ends, and its person
     /// leaves the space. The retry sends the event as the creator. Another space
     /// learns who caused the change: the session, if it acts for its person, and
@@ -20861,7 +21431,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         live.application.issue_time = None;
         let mut retained = vec![];
         for (&ingress, &at) in &live.application.issue_deadlines {
-            assert_eq!(at, (start / 1000 + 1) * 1000);
+            // The allowance renews then. The round before it can take longer.
+            assert!(at >= (start / 1000 + 1) * 1000);
             let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
             assert_eq!(scan.targets.len(), 1);
             retained.push((scan.writer.actor, scan.targets.into_iter().next().unwrap()));

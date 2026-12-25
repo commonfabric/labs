@@ -521,6 +521,7 @@ fn rule_outcomes(
             &viewer,
             &identity,
             rule,
+            &Default::default(),
             &mut labels,
         )
         .map(|sent| sent.events.len())

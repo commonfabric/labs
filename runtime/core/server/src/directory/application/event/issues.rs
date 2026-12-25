@@ -15,7 +15,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     demand::Consumer,
     firing::{self, Allowance, HOP_LIMIT, Marker, Outcome, Passes, Used},
-    issues::{self, Failure, Sent},
+    issues::{self, Failure, RowSteps, Sent, Turn},
     outbox::idempotency_key,
 };
 use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
@@ -24,12 +24,16 @@ use commonfabric_core_verify::VerifiedPlan;
 use std::{
     collections::{BTreeSet, btree_map::Entry},
     sync::Arc,
+    time::Instant,
 };
 
+mod round;
 mod settled;
 mod sources;
+use round::Round;
 pub(in crate::directory) use settled::RuleKey;
 pub(in crate::directory::application) use settled::Settled;
+use settled::{Cause, Due, Taken};
 
 /// The identity, row, argument and label of each event, and the rows that failed,
 /// in a form that does not depend on the dictionary that numbered the labels.
@@ -63,6 +67,35 @@ struct LocalScan {
     deferred: BTreeSet<Vec<u8>>,
     unseen: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
+    unfinished: restore::Unfinished,
+}
+
+/// A rule that takes the rows of `list` one at a time, during one evaluation.
+struct Listed {
+    list: RelationId,
+    begun: bool,
+    /// The rows with an event over its allowance.
+    held: BTreeSet<Id>,
+    /// The rows with an event that a later pass sends.
+    later: BTreeSet<Id>,
+    /// The rows with an event that another cause sends. That cause does not know
+    /// them after a restart, so every evaluation takes them until then.
+    others: BTreeSet<Id>,
+    /// Where the list goes on, if the last turn did not reach its end.
+    left: Option<settled::After>,
+}
+
+impl Listed {
+    fn new(steps: RowSteps) -> Self {
+        Self {
+            list: steps.relation,
+            begun: false,
+            held: BTreeSet::new(),
+            later: BTreeSet::new(),
+            others: BTreeSet::new(),
+            left: None,
+        }
+    }
 }
 
 /// The principal that a rule's events run as (VIEW-90).
@@ -156,6 +189,10 @@ fn runs(plan: &ExecutablePlan, personal: bool, scoped: impl Fn(Scope) -> bool) -
 const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
 
+/// How long the last change of another space waits before it looks again whether
+/// the events of earlier changes have been sent, in milliseconds.
+const OLDER_ISSUES: u64 = 1_000;
+
 impl Live {
     pub(super) fn stage_issues(
         &mut self,
@@ -245,6 +282,15 @@ impl Live {
     }
 
     pub(in crate::directory) fn drain_issue_scan(
+        self,
+        retry: Option<u64>,
+        peer: Option<&Peer>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        self.publish_together(settings, |live| live.scan_issues(retry, peer, settings))
+    }
+
+    fn scan_issues(
         mut self,
         retry: Option<u64>,
         peer: Option<&Peer>,
@@ -309,6 +355,7 @@ impl Live {
                     .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
+                unfinished: Default::default(),
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
@@ -340,11 +387,13 @@ impl Live {
             {
                 let fired;
                 let deferred;
+                let mut round = Round::new(&self.application, scan.retained.is_none());
                 (self, fired, deferred) = self.evaluate_issues(
                     (scan.writer.began(peer), admitted.then_some((actor, peer))),
                     (target.instance, &installed),
                     None,
                     (Some(&mut scan), None),
+                    &mut round,
                     settings,
                 )?;
                 changed |= fired;
@@ -359,6 +408,7 @@ impl Live {
                     "delivered"
                 };
                 if let Some(deadline) = deferred {
+                    let deadline = deadline.max(round.next());
                     restore::defer_scan(
                         self.core.store().path(),
                         ingress,
@@ -367,6 +417,7 @@ impl Live {
                             deadline,
                             targets: scan.deferred,
                             failed: scan.failed,
+                            unfinished: scan.unfinished,
                         },
                     )?;
                     self.application.issue_deadlines.insert(ingress, deadline);
@@ -384,12 +435,15 @@ impl Live {
                     // spaces, also after the session has ended.
                     let writer = Some(scan.writer);
                     let outer = std::mem::replace(&mut self.application.response_writer, writer);
-                    self.publish_response(target.instance)?;
+                    self.publish_evaluation(target.instance)?;
                     self.application.response_writer = outer;
                 }
                 if deferred.is_some() {
                     continue;
                 }
+            }
+            if !admitted {
+                self.abandon_turns(Some(target.instance), Cause::Commit(batch));
             }
             // A refusal settles the scan but cannot establish withdrawal.
             // Keep what runs as a person pinned to the triggering event.
@@ -446,6 +500,23 @@ impl Live {
     /// space that has no turn to give, the rule waits, and the result names the
     /// space (VIEW-95).
     pub(in crate::directory) fn fire_space_issues(
+        self,
+        cause: &PendingRule,
+        peer: Option<&Peer>,
+        current: bool,
+        held: &BTreeSet<SpaceId>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
+        let fire = |live: Self| {
+            let (live, retry, busy) =
+                live.run_space_issues(cause, peer, current, held, settings)?;
+            Ok((live, (retry, busy)))
+        };
+        let (live, (retry, busy)) = self.publish_together(settings, fire)?;
+        Ok((live, retry, busy))
+    }
+
+    fn run_space_issues(
         mut self,
         cause: &PendingRule,
         peer: Option<&Peer>,
@@ -463,25 +534,36 @@ impl Live {
         // The rows can hold a later change, which is not this person's.
         let admitted = current && may_write;
         let mut retry = None;
-        let mut unrun = !current;
+        let served = self.application.served_causes.contains(&cause.id);
+        let mut unrun = !current && !served;
+        // Whether a rule here can send events that run as this person.
+        let mut asked = false;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
+        let mut round = Round::new(&self.application, false);
+        let mut instances: Vec<_> = self.core.rule_instances().map(|i| i.instance_id).collect();
+        let first = self.application.next_instance.take();
+        if let Some(first) = instances.iter().position(|id| Some(*id) == first) {
+            instances.rotate_left(first);
+        }
         let mut watching = BTreeSet::new();
         let mut unknown = BTreeSet::new();
-        for instance in self.core.rule_instances().collect::<Vec<_>>() {
-            let id = instance.instance_id;
+        for id in instances {
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
             };
             let installed = self.installed_plan(id, row.plan)?;
             let readable = self.reads_instance(id, actor)?;
             let person = (admitted && readable).then_some((actor, peer));
+            let personal =
+                |plan: &ExecutablePlan| runs(plan, true, |scope| scope == Scope::PerSpace);
             let mut fires = |plan: &ExecutablePlan| {
-                let personal = runs(plan, true, |scope| scope == Scope::PerSpace);
-                unrun |= personal && !admitted;
+                let personal = personal(plan);
+                unrun |= personal && !admitted && !served;
                 // A writer can be between its commit and the queue. This is
                 // certain with the turn of the source.
-                if personal && may_write && !current && !held.contains(&cause.cut.source) {
+                if personal && may_write && !current && !served && !held.contains(&cause.cut.source)
+                {
                     busy.insert(cause.cut.source);
                 }
                 personal && person.is_some() || runs(plan, false, |_| true)
@@ -505,7 +587,16 @@ impl Live {
             if !fires(&installed.plan) {
                 continue;
             }
+            asked |= person.is_some() && personal(&installed.plan);
+            // A later change refuses the events that still wait to run as a
+            // person, so these do not wait for another round (VIEW-95).
+            if round.is_over() && (person.is_none() || !personal(&installed.plan)) {
+                self.application.next_instance.get_or_insert(id);
+                retry = Some(now());
+                continue;
+            }
             let target = *id.as_bytes();
+            let occupied = busy.len();
             let changed;
             let deferred;
             (self, changed, deferred) = self.evaluate_issues(
@@ -523,19 +614,40 @@ impl Live {
                         busy: &mut busy,
                     }),
                 ),
+                &mut round,
                 settings,
             )?;
             retry = retry.into_iter().chain(deferred).min();
-            if changed {
-                self.publish_response(target)?;
+            if busy.len() > occupied {
+                // It runs before the others can end the round in which the
+                // space that it needs is reserved.
+                self.application.next_instance.get_or_insert(id);
             }
+            if changed {
+                self.publish_evaluation(target)?;
+            }
+        }
+        // An event that an earlier change caused can make another one due that
+        // runs as a person. It can only run as this one (VIEW-95).
+        if asked {
+            let older = self.core.store().older_issues(cause.id)?;
+            if older.iter().any(|instance| !waiting.contains(instance)) {
+                retry = retry.into_iter().chain([now() + OLDER_ISSUES]).min();
+            }
+        }
+        if admitted && busy.is_empty() && waiting.is_empty() {
+            self.application.served_causes.insert(cause.id);
         }
         self.forget_sources(&watching, &unknown)?;
         if let Some(at) = retry {
-            return Ok((self, Some(RuleRetry::At(at)), busy));
+            return Ok((self, Some(RuleRetry::At(at.max(round.next()))), busy));
         }
         if !busy.is_empty() {
             return Ok((self, None, busy));
+        }
+        self.application.served_causes.remove(&cause.id);
+        if !admitted {
+            self.abandon_turns(None, Cause::Rule(cause.id));
         }
         if !self.core.store().queued_issues(cause.id)?.is_empty() {
             let holder = Holder::Cause(cause.id);
@@ -596,6 +708,7 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         for cause in causes {
+            self.application.served_causes.remove(&cause.id);
             if self.core.store().queued_issues(cause.id)?.is_empty() {
                 continue;
             }
@@ -672,12 +785,14 @@ impl Live {
     }
 
     /// Sends the events of the calls in the user scope that `view` reads for
-    /// `peer`, and publishes what they changed. Returns whether they changed
-    /// anything, and when the next event over its allowance may be sent.
+    /// `peer`, and publishes what they changed. The read can have been `awaited`,
+    /// or its events were held. Returns whether they changed anything, and when to
+    /// send those that are still held.
     pub(in crate::directory) fn fire_read_issues(
         self,
         peer: &Peer,
         (instance, installed, view): ([u8; 32], &InstancePlan, ViewId),
+        awaited: bool,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
         // A refusal would be recorded, and the person could write later.
@@ -685,13 +800,16 @@ impl Live {
             return Ok((self, false, None));
         }
         let actor = peer.session.principal;
+        let mut round = Round::new(&self.application, awaited);
         let (mut live, changed, held) = self.evaluate_issues(
             (actor, Some((actor, Some(peer)))),
             (instance, installed),
             Some(view),
             (None, None),
+            &mut round,
             settings,
         )?;
+        let held = held.map(|at| at.max(round.next()));
         if changed {
             live.publish_response(instance)?;
         }
@@ -745,15 +863,15 @@ impl Live {
         reported.insert(key, failure);
     }
 
-    /// The rows that the trigger query of `rule` reads, and what it sends. `whole`
-    /// loads all rows of the instance.
+    /// The rows that the trigger query of `rule` reads, and what it sends for the
+    /// rows of `turn`. `whole` loads all rows of the instance.
     fn rule_events(
         &self,
         verified: &VerifiedPlan<'_>,
         peer: Option<&Peer>,
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
-        rule: RuleId,
+        (rule, turn): (RuleId, &Turn),
         whole: bool,
     ) -> Option<(Projection, Result<Sent, Failure>)> {
         let named = (!whole)
@@ -783,9 +901,51 @@ impl Live {
             &caller,
             &self.application.identity,
             rule,
+            turn,
             &mut projected.labels,
         );
+        #[cfg(feature = "measure")]
+        if let (false, Ok(sent)) = (whole, &sent) {
+            use crate::directory::measurement::{Observation, record};
+            record(Observation::RuleRows(sent.taken));
+        }
         Some((projected, sent))
+    }
+
+    /// Checks that `due` leaves out no row of the list with an event to send.
+    fn check_rows(
+        &self,
+        verified: &VerifiedPlan<'_>,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
+        place @ (instance, _): ([u8; 32], &InstancePlan),
+        rule: RuleId,
+        due: &Due,
+    ) -> HostResult<()> {
+        let Some(owed) = self.owed_rows(instance, rule, actor, due) else {
+            return Ok(());
+        };
+        let relation = RelationKey {
+            lineage: verified.executable().header.lineage,
+            relation: RelationId(rule.0),
+        };
+        let mut turn = Turn::default();
+        while !turn.is_over() {
+            let rows = self.rule_events(verified, peer, actor, place, (rule, &turn), true);
+            let Some((_, Ok(sent))) = rows else {
+                return Ok(());
+            };
+            for event in sent.events {
+                let marker = event.marker.as_bytes();
+                let marked = self.reader.borrow_mut().read(|s| s.get(relation, marker))?;
+                assert!(
+                    marked.is_some() || event.owner.is_some_and(|row| owed.contains(&row)),
+                    "CF_CHECK_LOADS: no evaluation of {rule:?} is due for a row with an event"
+                );
+            }
+            turn = sent.left;
+        }
+        Ok(())
     }
 
     /// The creator of `instance` and the server's own session for them, while
@@ -809,7 +969,9 @@ impl Live {
         Ok(Some((creator, peer.clone())))
     }
 
-    /// Evaluates the trigger queries and sends the events that have no marker.
+    /// Evaluates the trigger queries and sends the events that have no marker, as
+    /// many as the `round` and the allowance of each rule permit (VIEW-112).
+    /// Returns whether this changed anything, and when to send the others.
     /// The event of the person who `began` the chain led to the evaluation, or
     /// that of `NOBODY` whose authority the chain can use. They are also the
     /// `person` whose own events it sends, unless they may not write.
@@ -819,9 +981,12 @@ impl Live {
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
         (mut local, mut remote): (Option<&mut LocalScan>, Option<Remote<'_>>),
+        round: &mut Round,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
+        self.publish_due()?;
         let source = local.as_ref().map(|scan| scan.batch);
+        let cause = remote.as_ref().map(|remote| remote.cause);
         let causer = local.as_ref().map(|scan| scan.writer.clone());
         let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
         let mut retry = None;
@@ -842,6 +1007,17 @@ impl Live {
         let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
         let mut incomplete = BTreeMap::new();
         let mut batches = settled::Batches::default();
+        // The rules that take the rows of a list one at a time, with the rows that
+        // wait for an allowance or for a later pass, and whether they had a turn.
+        let mut lists: BTreeMap<RuleId, Option<Listed>> = BTreeMap::new();
+        let cause_for = |actor| match (source, cause) {
+            (Some(batch), _) => Cause::Commit(batch),
+            (None, Some(id)) => Cause::Rule(id),
+            (None, None) => Cause::Read(actor),
+        };
+        // The passes can last longer than an interval, and all of them hold the
+        // space. So a rule has one allowance for all of them.
+        let mut allowances = BTreeMap::new();
         let mut passes = if checking_withdrawal {
             Passes::retry(plan)
         } else {
@@ -869,11 +1045,46 @@ impl Live {
                 let writer = RuleWriter::new(actor, peer);
                 // Some inputs load only for a session that acts as the person alone.
                 let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
-                // A retry owes the events that it was kept for.
-                let settled = if checking_withdrawal {
-                    None
-                } else {
-                    self.rule_settled((instance, installed), id, actor, &mut batches)?
+                let turn_of = cause_for(actor);
+                let listed = lists.entry(id);
+                let listed = listed.or_insert_with(|| RowSteps::new(plan, id).map(Listed::new));
+                if listed.is_some() && passes.depth() == 0 {
+                    // The rows that are left tell which events the retry is for.
+                    passes.leaves(1);
+                    continue;
+                }
+                let place = (instance, installed);
+                let due = match &mut *listed {
+                    // A retry owes the events that it was kept for.
+                    None if checking_withdrawal => Due::Rows(Turn::default(), None),
+                    listed => {
+                        let (mut first, mut later) = (false, BTreeSet::new());
+                        if let Some(listed) = listed {
+                            first = !std::mem::replace(&mut listed.begun, true);
+                            later.append(&mut listed.later);
+                        }
+                        let handler = EventTarget {
+                            instance,
+                            handler: rule.handler.0,
+                            owning_row: None,
+                        }
+                        .encode();
+                        let resumes = match (local.as_ref(), cause) {
+                            (Some(scan), _) => scan.retained.as_ref().and_then(|scan| {
+                                let held = scan.targets.iter().any(|key| key.starts_with(&handler));
+                                let after = scan.unfinished.get(&id.0);
+                                let after = after.map(|a| a.map(|id| id.map(Id::from_bytes)));
+                                after.or(held.then(Default::default))
+                            }),
+                            (None, Some(cause)) => {
+                                let held = self.core.store().queued_issues(cause)?;
+                                (!held.is_empty()).then(Default::default)
+                            }
+                            (None, None) => None,
+                        };
+                        let cause = (&writer, turn_of);
+                        self.rule_due(place, id, cause, (first, resumes), later, &mut batches)?
+                    }
                 };
                 let mut failed = |live: &mut Self, cause: &dyn std::fmt::Display| {
                     live.report_trigger(instance, installed, id, (actor, full), cause, false);
@@ -881,14 +1092,21 @@ impl Live {
                         scan.failed.insert(id.0);
                     }
                 };
-                if let Some(outcome) = settled
-                    && !crate::exec_core::cursor::check_loads()
-                {
-                    if let Err(failure) = outcome {
-                        failed(&mut self, &failure);
-                    }
-                    continue;
+                let checks = crate::exec_core::cursor::check_loads();
+                if checks && listed.is_some() {
+                    self.check_rows(&verified, peer, actor, place, id, &due)?;
                 }
+                let is_settled = matches!(due, Due::Nothing(_));
+                let (turn, state) = match due {
+                    Due::Nothing(_) if checks && listed.is_none() => (Turn::default(), None),
+                    Due::Nothing(outcome) => {
+                        if let Err(failure) = outcome {
+                            failed(&mut self, &failure);
+                        }
+                        continue;
+                    }
+                    Due::Rows(turn, state) => (turn, state.map(|state| *state)),
+                };
                 let cut = self.cut()?;
                 // A durable target names the handler. Every writer rule sharing
                 // it must complete on every pass to establish withdrawal.
@@ -898,13 +1116,16 @@ impl Live {
                     count
                 });
                 let time = now() / 1000;
+                let mut elapsed = std::time::Duration::ZERO;
                 let before = self.application.busy_sources.take();
                 let others = self.application.remote_dependencies.take();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
-                    let place = (instance, installed);
+                    let turn = (id, &turn);
                     let evaluate =
-                        |whole| self.rule_events(&verified, peer, actor, place, id, whole);
+                        |whole| self.rule_events(&verified, peer, actor, place, turn, whole);
+                    let start = std::time::Instant::now();
                     let rows = evaluate(false);
+                    elapsed = start.elapsed();
                     if crate::exec_core::cursor::check_loads() {
                         let [some, all] = [&rows, &evaluate(true)].map(|rows| {
                             let (projected, sent) = rows.as_ref()?;
@@ -972,6 +1193,9 @@ impl Live {
                 let Sent {
                     events,
                     failed: rows,
+                    left,
+                    responses,
+                    ..
                 } = match sent {
                     Ok(sent) => sent,
                     Err(Failure::Waiting) => continue,
@@ -1020,6 +1244,25 @@ impl Live {
                 let missing = requests
                     .as_ref()
                     .map_or_else(Vec::new, |r| r.take_missing());
+                let asked = missing.iter().filter_map(|m| responses.get(&m.response));
+                let unsent: BTreeSet<Id> = asked.flatten().copied().collect();
+                if let Some(listed) = listed {
+                    listed.left = (!left.is_over()).then_some(left.after);
+                    let again = rows
+                        .iter()
+                        .filter(|(_, why)| matches!(why, Failure::Clearance | Failure::Waiting));
+                    let taken = Taken {
+                        cut,
+                        left,
+                        again: again.map(|(row, _)| *row).collect(),
+                        unsent: unsent.clone(),
+                        responses,
+                        elapsed,
+                    };
+                    let rule = (id, listed.list);
+                    self.settle_turn(place, rule, (&writer, turn_of), state, taken, &projected)?;
+                }
+                let settles = settles && missing.is_empty();
                 // Nothing is asked for a creator who has lost access.
                 if !missing.is_empty() && !runner.stopped {
                     let reader = Reader {
@@ -1031,7 +1274,13 @@ impl Live {
                     let (sent, held);
                     (self, sent, held) =
                         self.send_for_rule(&reader, (instance, installed), &missing, settings)?;
-                    changed |= sent;
+                    if sent {
+                        self.publish_commit(instance)?;
+                        changed = true;
+                    }
+                    if listed.is_some() {
+                        self.wait_for_rate((instance, id, actor), &unsent, held);
+                    }
                     retry = retry.into_iter().chain(held).min();
                 }
                 let relation = RelationKey {
@@ -1040,11 +1289,17 @@ impl Live {
                 };
                 let time = self.application.sequencing.event_time(self.core.store())?;
                 #[cfg(test)]
-                let time = self.application.issue_time.map_or(time, |at| at as i64);
-                let allowance = Allowance::at(&rule.budget, time);
+                let time = self.application.test_time().map_or(time, |at| at as i64);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
-                let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
+                let (allowance, usage) = match allowances.entry(id) {
+                    Entry::Occupied(slot) => slot.into_mut(),
+                    Entry::Vacant(slot) => {
+                        let allowance = Allowance::at(&rule.budget, time);
+                        let used = allowance.usage(id, &projected.world, &projected.labels)?;
+                        slot.insert((allowance, used))
+                    }
+                };
                 let mut unmarked = Vec::new();
                 for event in events {
                     let marker = *event.marker.as_bytes();
@@ -1062,7 +1317,9 @@ impl Live {
                     {
                         let key = target.encode();
                         let held = retained.targets.contains(&key);
-                        if passes.excludes(marker, held) || !held && retained.failed.contains(&id.0)
+                        if listed.is_none()
+                            && (passes.excludes(marker, held)
+                                || !held && retained.failed.contains(&id.0))
                         {
                             continue;
                         }
@@ -1086,11 +1343,11 @@ impl Live {
                     unmarked.push((target, marker, event.owner, arg, shape));
                 }
                 assert!(
-                    settled.is_none() || unmarked.is_empty(),
+                    !is_settled || unmarked.is_empty(),
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
-                    if settles && !checking_withdrawal {
+                    if settles && listed.is_none() && !checking_withdrawal {
                         let rule = (instance, installed);
                         self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }
@@ -1099,7 +1356,7 @@ impl Live {
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
-                    remote.as_ref().map(|remote| remote.cause),
+                    cause,
                     (&writer, passes.depth(), !firing::personal(&rule.principal)),
                     unmarked.iter().map(|(target, ..)| *target),
                 )?;
@@ -1107,9 +1364,26 @@ impl Live {
                     unmarked.into_iter().zip(writers)
                 {
                     if !owns || firing::personal(&rule.principal) && !pinned.is(&writer) {
+                        if let Some(listed) = listed {
+                            listed.others.extend(row_owner);
+                        }
                         continue;
                     }
                     let depth = pinned.depth.max(1);
+                    let place = (instance, id);
+                    // A later change in the other space refuses what still waits
+                    // to run as a person (VIEW-95).
+                    let urgent = remote.is_some() && firing::personal(&rule.principal);
+                    if !urgent && round.holds(place) {
+                        if let Some(scan) = local.as_mut() {
+                            scan.deferred.insert(target.encode());
+                        }
+                        if let Some(listed) = listed {
+                            listed.held.extend(row_owner);
+                        }
+                        retry = Some(now());
+                        continue;
+                    }
                     if passes.leaves(depth) {
                         // An event of an earlier pass can still withdraw it.
                         if let Some(scan) = local.as_mut()
@@ -1117,6 +1391,9 @@ impl Live {
                             && let Some(key) = retained.targets.get(&target.encode())
                         {
                             scan.unseen.insert(key.clone());
+                        }
+                        if let Some(listed) = listed {
+                            listed.later.extend(row_owner);
                         }
                         continue;
                     }
@@ -1126,11 +1403,16 @@ impl Live {
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
                         }
+                        if let Some(listed) = listed {
+                            listed.held.extend(row_owner);
+                        }
                         retry = retry.into_iter().chain([allowance.renews_at()]).min();
                         continue;
                     }
                     // A refused commit leaves no marker. A second pass records
                     // the refusal, so the call reads as an error (LANG-136).
+                    let start = Instant::now();
+                    let mut sent = false;
                     let mut refused = None;
                     let user = did(&actor.0);
                     loop {
@@ -1197,6 +1479,9 @@ impl Live {
                             let store = self.core.store();
                             restore::unpin_issue(store.path(), remote.cause, target)?;
                             *used -= 1;
+                            if let Some(listed) = listed {
+                                listed.held.extend(row_owner);
+                            }
                             break;
                         }
                         self.application.busy_sources.get_mut().extend(busy);
@@ -1306,6 +1591,7 @@ impl Live {
                                 replay: None,
                             }),
                         )?;
+                        sent = true;
                         let applied = report.outcomes.iter().any(|(_, o)| o.applied());
                         if applied {
                             crate::directory::restore::materialized_issue(store.path(), target)?;
@@ -1324,6 +1610,7 @@ impl Live {
                                     .fired(depth);
                             }
                         }
+                        let shows = !report.changed.is_empty();
                         let mut store = Self::install_batch(
                             &mut self.engine,
                             &mut self.application,
@@ -1333,16 +1620,49 @@ impl Live {
                         self.application.replenish(&mut store)?;
                         self.core = SpaceInstance::open(store, settings.sender_role)?;
                         settings.configure(&mut self.core);
+                        if shows {
+                            self.publish_commit(instance)?;
+                        }
                         if applied || !first {
                             break;
                         }
                         let reason = report.outcomes.iter().find_map(|(_, o)| refusal(o));
                         refused = Some((reason.unwrap_or(ReasonClass::Policy), observed));
                     }
+                    round.tried(place, start, sent);
                 }
             }
             if !passes.advance() {
                 break;
+            }
+        }
+        for (id, listed) in lists {
+            let Some(listed) = listed else {
+                continue;
+            };
+            let rule = &plan.rules[&id];
+            let handler = rule.handler;
+            let Some(Runner { actor, .. }) = runner(&rule.principal, creator, person) else {
+                continue;
+            };
+            let cause = (actor, cause_for(actor));
+            let Some((after, at)) = self.end_turn(instance, id, cause, listed) else {
+                incomplete.entry(handler).or_insert(0);
+                continue;
+            };
+            retry = retry.into_iter().chain(at).min();
+            if let Some(scan) = &mut local {
+                // Only the end of a round shows that an event is withdrawn.
+                let prefix = EventTarget {
+                    instance,
+                    handler: handler.0,
+                    owning_row: None,
+                }
+                .encode();
+                let waits = scan.unseen.extract_if(.., |key| key.starts_with(&prefix));
+                scan.deferred.extend(waits);
+                let after = after.map(|id| id.map(|id| *id.as_bytes()));
+                scan.unfinished.insert(id.0, after);
             }
         }
         if let Some(scan) = local

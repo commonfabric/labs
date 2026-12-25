@@ -57,6 +57,10 @@ pub struct CreationPolicy {
     #[cfg(test)]
     #[serde(skip)]
     pub(crate) single_response: bool,
+    /// Replaces how long a commit waits to be shown together with others.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) publication_limit: Option<std::time::Duration>,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(skip)]
@@ -177,6 +181,16 @@ impl CreationPolicy {
             return std::time::Duration::ZERO;
         }
         crate::connectors::RESPONSE_SHARE
+    }
+
+    /// How long a commit waits at most until its pages show it together with the
+    /// commits that follow it in the same turn (EFFECT-83).
+    pub(super) fn publication_limit(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(limit) = self.publication_limit {
+            return limit;
+        }
+        crate::connectors::PUBLICATION_LIMIT
     }
 
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
@@ -924,6 +938,8 @@ pub(crate) struct Shared {
     pub(super) hold_fences: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) rounds: Mutex<Option<Arc<super::routing::TestRounds>>>,
     /// How many refreshes of each space for a source have started. The gate
     /// can still refuse one of them.
     #[cfg(test)]
@@ -1311,6 +1327,8 @@ impl Directory {
             hold_fences: Default::default(),
             #[cfg(test)]
             issue_busy: Default::default(),
+            #[cfg(test)]
+            rounds: Default::default(),
             #[cfg(test)]
             refreshes: Default::default(),
             #[cfg(test)]

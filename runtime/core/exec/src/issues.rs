@@ -5,7 +5,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
     plan::{PlanTable, RuleId, SiteId},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod reads;
@@ -16,17 +16,20 @@ mod trigger;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reads::{Reads, markers, reads, reads_instance};
 #[cfg(not(target_arch = "wasm32"))]
-pub use rows::RowSteps;
+pub use rows::{RowSteps, Turn};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trigger::{Event, Failure, Sent, trigger};
 
 /// Each marker key selects one owning row and one event argument.
 type Events = PlanTable<Id, (Option<Id>, Datum)>;
 
+/// What the evaluation of a trigger query collects.
 #[derive(Clone)]
 pub struct Candidates {
     pub rule: RuleId,
     pub events: Rc<RefCell<Events>>,
+    /// The responses that the query looked up, whether or not they are stored.
+    pub responses: Rc<RefCell<BTreeSet<Id>>>,
 }
 
 impl Candidates {
@@ -34,6 +37,7 @@ impl Candidates {
         Self {
             rule,
             events: Default::default(),
+            responses: Default::default(),
         }
     }
 }

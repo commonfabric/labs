@@ -125,6 +125,15 @@ impl Store {
         Ok(held == [true])
     }
 
+    /// The instances that hold events of causes before `cause`.
+    pub fn older_issues(&self, cause: i64) -> Result<Vec<[u8; 32]>> {
+        self.db.query(
+            "SELECT DISTINCT instance FROM queued_issues WHERE cause<?",
+            [cause],
+            |r| r.get(0),
+        )
+    }
+
     /// Returns markers in deterministic order for the cause being settled.
     pub fn queued_issues(&self, cause: i64) -> Result<Vec<EventTarget>> {
         self.db.query(

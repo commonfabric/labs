@@ -4,7 +4,9 @@ use super::{
     row_labels::{PUBLIC, Tasks, private, row_id, with_secret},
     *,
 };
-use commonfabric_core_exec::issues::{Failure, RowSteps, Sent, trigger};
+use commonfabric_core_exec::issues::{Failure, RowSteps, Sent, Turn, trigger};
+use commonfabric_core_ir::identity::Id;
+use commonfabric_core_store::schema::outcome::Limit;
 
 /// Sends the text of each task.
 const EACH: &str = "{ send, list: s.tasks.map((t) => once(send, { note: `${t.text}!` }).pending) }";
@@ -26,14 +28,29 @@ fn sending_rule(tasks: &Tasks) -> RuleId {
     *rules.find(|(_, rule)| sends(rule)).unwrap().0
 }
 
-/// Evaluates the pattern's rule that sends events, as `alice`.
+/// Evaluates the pattern's rule that sends events for all rows, as `alice`.
 pub(super) fn send(tasks: &mut Tasks) -> Result<Sent, Failure> {
+    send_rows(tasks, &Turn::default())
+}
+
+/// Evaluates the rows of `turn` until none is left.
+fn send_rows(tasks: &mut Tasks, turn: &Turn) -> Result<Sent, Failure> {
+    let mut sent = send_turn(tasks, turn)?;
+    while !sent.left.is_over() {
+        let next = send_turn(tasks, &sent.left.clone())?;
+        sent.append(next);
+    }
+    Ok(sent)
+}
+
+fn send_turn(tasks: &mut Tasks, turn: &Turn) -> Result<Sent, Failure> {
     let verified = verify_plan(&tasks.plan).unwrap();
     let alice = session(&tasks.labels, "alice", 1);
     let identity = SpaceIdentity::new(&[8; 32]);
     let rule = sending_rule(tasks);
     let world = &mut tasks.world;
-    trigger(&verified, world, &alice, &identity, rule, &mut tasks.labels)
+    let labels = &mut tasks.labels;
+    trigger(&verified, world, &alice, &identity, rule, turn, labels)
 }
 
 /// The row and the text of each public event, and the number of the others.
@@ -210,21 +227,202 @@ fn a_row_that_fails_after_its_call_sends_no_event() {
     assert_eq!((owners.len(), sent.failed.len()), (3, 1));
 }
 
-/// The rows of a list with more than eight rows share the fuel of eight.
+/// The number of rows in a list does not change what one row may use.
 #[test]
 fn each_row_has_the_fuel_of_the_whole_rule() {
-    for (last, fuel) in [(8, 400), (101, 8 * 400 / 101)] {
+    for last in [8, 101] {
         let mut tasks = Tasks::new(EACH);
         for id in 1..last {
             tasks.insert(id, PUBLIC, "a", None);
         }
         tasks.insert(last, private(), &"long ".repeat(12_000), None);
-        let rule = tasks.plan.rules.values_mut().next().unwrap();
-        rule.budget.fuel = 400;
+        limit_fuel(&mut tasks, 400);
         let sent = send(&mut tasks).unwrap();
         assert_eq!(public_events(&mut tasks, &sent).0.len(), last as usize - 1);
-        let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, fuel);
+        let bound = Failure::Bound(Limit::Fuel, 400);
         assert_eq!(failures(&sent), [(last as u8, bound)]);
+    }
+}
+
+fn limit_fuel(tasks: &mut Tasks, fuel: u64) {
+    let rule = tasks.plan.rules.values_mut().next().unwrap();
+    rule.budget.fuel = fuel;
+}
+
+/// Gives the existence of the row `id` the label `label`.
+fn hide(tasks: &mut Tasks, id: u16, label: Label) {
+    let label = tasks.labels.intern(label).unwrap();
+    let mut rows = tasks.world.rows.iter_mut();
+    let (_, row) = rows.find(|(key, _)| key.id == row_id(id)).unwrap();
+    row.existence = label;
+}
+
+fn owners(sent: &Sent) -> Vec<Id> {
+    let mut owners = Vec::from_iter(sent.events.iter().filter_map(|event| event.owner));
+    owners.sort();
+    owners
+}
+
+/// The common rows and the others go around the list apart from each other.
+#[test]
+fn an_evaluation_goes_on_at_the_row_where_the_last_one_stopped() {
+    let mut tasks = Tasks::new(EACH);
+    for id in 1..=20 {
+        tasks.insert(id, PUBLIC, "a", None);
+    }
+    // Each of these rows costs 24. Four times 50 is spent after nine of them.
+    limit_fuel(&mut tasks, 50);
+    let ids = |rows: std::ops::RangeInclusive<u16>| Vec::from_iter(rows.map(row_id));
+    let mut turn = Turn::default();
+    for rows in [1..=9, 10..=18, 19..=20] {
+        let sent = send_turn(&mut tasks, &turn).unwrap();
+        assert_eq!(owners(&sent), ids(rows.clone()));
+        assert_eq!(sent.left.after, [Some(row_id(*rows.end())), None]);
+        turn = sent.left;
+    }
+    assert!(turn.is_over());
+    // Rows that only some readers know change nothing for the common ones.
+    for id in 21..=40 {
+        tasks.insert(id, PUBLIC, &"a".repeat(id as usize), None);
+        hide(&mut tasks, id, private());
+    }
+    let sent = send_turn(&mut tasks, &Turn::default()).unwrap();
+    let (common, others): (Vec<_>, Vec<_>) = owners(&sent)
+        .into_iter()
+        .partition(|row| *row <= row_id(20));
+    assert_eq!(common, ids(1..=9));
+    assert_eq!(others, ids(21..=20 + others.len() as u16));
+    // Only the named rows have a turn, from the row after the last one on.
+    let turn = Turn {
+        rows: Some(ids(2..=12).into_iter().chain([row_id(99)]).collect()),
+        after: [Some(row_id(6)), None],
+    };
+    let sent = send_turn(&mut tasks, &turn).unwrap();
+    assert_eq!(owners(&sent), [ids(2..=4), ids(7..=12)].concat());
+    let left = Turn {
+        rows: Some(ids(5..=6).into_iter().collect()),
+        after: [Some(row_id(4)), None],
+    };
+    assert_eq!(sent.left, left);
+}
+
+/// One row can cost more than a circle has left. It still has its turn.
+#[test]
+fn a_row_that_fails_does_not_keep_the_next_one_waiting_for_ever() {
+    let mut tasks = Tasks::new(EACH);
+    for id in 1..=30 {
+        tasks.insert(id, PUBLIC, &"long ".repeat(12_000), None);
+    }
+    tasks.insert(31, PUBLIC, "a", None);
+    limit_fuel(&mut tasks, 400);
+    let first = send_turn(&mut tasks, &Turn::default()).unwrap();
+    assert_eq!((first.events.len(), first.failed.len()), (0, 4));
+    let sent = send(&mut tasks).unwrap();
+    assert_eq!((owners(&sent), sent.failed.len()), (vec![row_id(31)], 30));
+}
+
+type Found = (Vec<(Id, Option<Id>, Datum)>, Vec<(Id, Failure)>);
+
+/// The marker, the row and the argument of each event, and the failures.
+fn found(sent: Sent) -> Found {
+    let events = sent.events.into_iter();
+    let events = events.map(|event| (event.marker, event.owner, event.value));
+    (events.collect(), sent.failed)
+}
+
+/// Of `found`, what belongs to the rows for which `keep` is true.
+fn of_rows((events, failed): &Found, keep: impl Fn(&Id) -> bool) -> Found {
+    let events = events.iter().filter(|(_, row, _)| keep(&row.unwrap()));
+    let failed = failed.iter().filter(|(row, _)| keep(row));
+    (events.cloned().collect(), failed.copied().collect())
+}
+
+/// After any change, the changed rows give the events that the whole list gives
+/// for them, under the same keys and labels and in the same order. The events of
+/// the other rows are the same as before. Where a row can depend on another one,
+/// every evaluation takes the whole list.
+#[test]
+fn the_changed_rows_give_the_same_events_as_the_whole_list() {
+    let sorted = ".toSorted((a, b) => a.text < b.text ? -1 : 1)";
+    for (steps, alone) in [
+        ("", true),
+        (r#".filter((t) => t.text !== "c")"#, true),
+        (".filter((t) => t.text !== s.prompt)", true),
+        (sorted, false),
+        (".slice(0, 3)", false),
+        (&format!("{sorted}.slice(0, 3)"), false),
+    ] {
+        let list = format!(
+            "{{ send, list: s.tasks{steps}.map((t) => once(send, {{ note: `${{t.text}} ${{s.prompt}}` }}, t.text).pending) }}"
+        );
+        let mut tasks = Tasks::new(&list);
+        let (&rule, definition) = tasks.plan.rules.iter().next().unwrap();
+        let query = definition.query;
+        assert_eq!(RowSteps::new(&tasks.plan, rule).is_some(), alone, "{list}");
+        let parameter = tasks.plan.queries[&query].parameters[0].id;
+        if alone {
+            // One evaluation does not reach the end of the list.
+            limit_fuel(&mut tasks, 200);
+        }
+        let mut state = 1u64;
+        let mut random = |below: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) % below
+        };
+        let mut before = Default::default();
+        for change in 0..150 {
+            let id = 1 + random(30) as u16;
+            let mut changed = std::collections::BTreeSet::from([row_id(id)]);
+            let prompt = random(10) == 0;
+            if change == 0 || prompt {
+                // Every row reads this value.
+                let label = [PUBLIC, private()][random(2) as usize].clone();
+                let label = tasks.labels.intern(label).unwrap();
+                let text = ["a", "b", "c"][random(3) as usize];
+                let prompt = Datum::new(Value::Text(text.into()), label);
+                let parameters = &mut tasks.world.query_parameters;
+                parameters.insert((query, parameter), prompt);
+                changed = tasks.world.rows.keys().map(|key| key.id).collect();
+            } else if random(4) == 0 {
+                tasks.world.rows.retain(|key, _| key.id != row_id(id));
+            } else {
+                let label = match random(12) {
+                    0 => only_bob(),
+                    1..=4 => private(),
+                    _ => PUBLIC,
+                };
+                let text = ["a", "b", "c", "d"][random(4) as usize];
+                tasks.insert(id, label, text, None);
+                if random(5) == 0 {
+                    hide(&mut tasks, id, private());
+                }
+            }
+            let whole = send(&mut tasks).map(found);
+            let turn = Turn {
+                rows: Some(changed.clone()),
+                after: [Some(row_id(random(30) as u16)), None],
+            };
+            let turn = send_rows(&mut tasks, &turn);
+            if let Ok(turn) = &turn {
+                let rows = tasks.world.rows.keys();
+                let expected = rows
+                    .filter(|key| alone && changed.contains(&key.id))
+                    .count();
+                assert_eq!(turn.taken, expected, "{list} {change}");
+            }
+            let turn = turn.map(found);
+            if !alone {
+                assert_eq!(turn, whole, "{list} {change}");
+                continue;
+            }
+            let (turn, whole) = (turn.unwrap(), whole.unwrap());
+            let is_changed = |row: &Id| changed.contains(row);
+            assert_eq!(turn, of_rows(&whole, is_changed), "{list} {change}");
+            let others = of_rows(&whole, |row| !is_changed(row));
+            assert_eq!(of_rows(&before, |row| !is_changed(row)), others);
+            before = whole;
+        }
+        assert!(!alone || !before.0.is_empty() && !before.1.is_empty());
     }
 }
 
@@ -236,96 +434,6 @@ fn an_event_has_the_label_of_the_value_inside_an_option() {
     let sent = send(&mut tasks).unwrap();
     let (shown, hidden) = public_events(&mut tasks, &sent);
     assert_eq!((shown.len(), hidden), (3, 1));
-}
-
-/// A row's share of the fuel counts only the rows that its label covers.
-#[test]
-fn other_labels_do_not_change_what_a_row_may_use() {
-    let mut tasks = Tasks::new(EACH);
-    for id in 1..=100 {
-        tasks.insert(id, PUBLIC, "a", None);
-    }
-    let long = "a".repeat(8_960);
-    tasks.insert(101, PUBLIC, &long, None);
-    let budget = &mut tasks.plan.rules.values_mut().next().unwrap().budget;
-    budget.fuel = 2400;
-    let sent = send(&mut tasks).unwrap();
-    let alone = public_events(&mut tasks, &sent).0;
-    assert_eq!(alone.len(), 101);
-    let hide = |tasks: &mut Tasks, ids: std::ops::RangeInclusive<u16>, label: Label| {
-        let label = tasks.labels.intern(label).unwrap();
-        for id in ids {
-            tasks.insert(id, PUBLIC, "a", None);
-            let mut rows = tasks.world.rows.iter_mut();
-            let (_, row) = rows.find(|(key, _)| key.id == row_id(id)).unwrap();
-            row.existence = label.clone();
-        }
-    };
-    hide(&mut tasks, 102..=151, only_bob());
-    hide(&mut tasks, 152..=201, private());
-    let sent = send(&mut tasks).unwrap();
-    assert_eq!(public_events(&mut tasks, &sent), (alone, 50));
-    assert_eq!(sent.failed.len(), 50);
-    // A private row counts the public ones as well.
-    tasks.insert(202, PUBLIC, &long, None);
-    let private = tasks.labels.intern(private()).unwrap();
-    let mut rows = tasks.world.rows.iter_mut();
-    let (_, row) = rows.find(|(key, _)| key.id == row_id(202)).unwrap();
-    row.existence = private;
-    let share = 8 * 2400 / (101 + 51);
-    let bound = Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, share);
-    assert!(failures(&send(&mut tasks).unwrap()).contains(&(202, bound)));
-}
-
-/// All rows together have the fuel of eight, however many labels there are.
-#[test]
-fn restricted_rows_share_the_fuel_that_the_common_ones_leave() {
-    let group = Label {
-        confidentiality: vec![vec![Atom::User("alice".into()), Atom::User("bob".into())]],
-        ..PUBLIC
-    };
-    for list in [PUBLIC, group] {
-        restricted_rows_come_last(list);
-    }
-}
-
-/// Runs a list with the label `list`, in which some rows have fewer readers.
-fn restricted_rows_come_last(list: Label) {
-    let mut tasks = Tasks::new(EACH);
-    let list = tasks.labels.intern(list).unwrap();
-    for label in tasks.world.existence.values_mut() {
-        label.clone_from(&list);
-    }
-    // Each restricted row has readers of its own and could use the whole fuel.
-    for id in 1..=20 {
-        tasks.insert(id, PUBLIC, &"long ".repeat(12_000), None);
-        let readers = vec![Atom::User("alice".into()), Atom::User(id.to_string())];
-        let label = Label {
-            confidentiality: vec![readers],
-            ..PUBLIC
-        };
-        let label = tasks.labels.intern(label).unwrap();
-        let mut rows = tasks.world.rows.iter_mut();
-        let (_, row) = rows.find(|(key, _)| key.id == row_id(id)).unwrap();
-        row.existence = label;
-    }
-    for id in 21..=25 {
-        tasks.insert(id, PUBLIC, "a", None);
-    }
-    let rule = tasks.plan.rules.values_mut().next().unwrap();
-    rule.budget.fuel = 400;
-    let sent = send(&mut tasks).unwrap();
-    assert_eq!(sent.events.len(), 5);
-    let spent = failures(&sent)
-        .into_iter()
-        .map(|(_, failure)| match failure {
-            Failure::Bound(commonfabric_core_store::schema::outcome::Limit::Fuel, spent) => spent,
-            failure => panic!("{failure:?}"),
-        });
-    let spent = Vec::from_iter(spent);
-    assert_eq!((spent.len(), spent[0]), (20, 400));
-    let common: u64 = 5 * 24;
-    assert_eq!(spent.iter().sum::<u64>(), 8 * 400 - common);
 }
 
 /// Leaving out a row needs a record, and a rule makes none.
@@ -377,6 +485,66 @@ fn rows_can_share_a_single_value() {
     );
     tasks.world.reasons.insert(parameter, pending);
     assert_eq!(send(&mut tasks).err(), Some(Failure::Waiting));
+}
+
+/// Work that no row changes runs once, before the rows. An event has the label
+/// of its own row and of that work.
+#[test]
+fn rows_can_share_a_value_computed_from_a_list() {
+    let each = |shared: &str| EACH.replace("`${t.text}!`", &format!("`${{t.text}} ${{{shared}}}`"));
+    for (shared, value) in [
+        ("s.saved.map((n) => n.note).join()", ""),
+        ("s.tasks.length", "3"),
+        ("s.tasks.filter((u) => u.rank > 1).length", "2"),
+        ("s.tasks.map((u) => u.rank).join()", "1,2,3"),
+    ] {
+        let mut tasks = Tasks::new(&each(shared));
+        let (&rule, _) = tasks.plan.rules.iter().next().unwrap();
+        assert!(RowSteps::new(&tasks.plan, rule).is_some(), "{shared}");
+        tasks.insert(1, PUBLIC, "a", None);
+        tasks.insert(2, private(), "b", None);
+        tasks.insert(3, only_bob(), "c", None);
+        let sent = send(&mut tasks);
+        let sent = sent.unwrap_or_else(|failure| panic!("{shared}: {failure:?}"));
+        let shown = vec![(1, format!("a {value}"))];
+        assert_eq!(public_events(&mut tasks, &sent), (shown, 1), "{shared}");
+        assert_eq!(failures(&sent), [(3, Failure::Clearance)], "{shared}");
+    }
+    // Every event depends on what the shared work reads and on its result.
+    let mut tasks = Tasks::new(&each("s.tasks.map((u) => u.text).join()"));
+    tasks.insert(1, PUBLIC, "a", None);
+    tasks.insert(2, private(), "b", None);
+    let sent = send(&mut tasks).unwrap();
+    assert_eq!(public_events(&mut tasks, &sent), (vec![], 2));
+    tasks.insert(3, only_bob(), "c", None);
+    assert_eq!(send(&mut tasks).err(), Some(Failure::Clearance));
+    let fails = r#"s.tasks.map((u) => "x".repeat(u.text === "z" ? -1 : 1)).join()"#;
+    let mut tasks = Tasks::new(&each(fails));
+    assert!(send(&mut tasks).unwrap().events.is_empty());
+    tasks.insert(1, PUBLIC, "a", None);
+    assert_eq!(send(&mut tasks).unwrap().events.len(), 1);
+    tasks.insert(2, PUBLIC, "z", None);
+    assert!(send(&mut tasks).is_err());
+}
+
+/// The rows do not repeat the shared work, and it has the fuel of one row.
+#[test]
+fn a_shared_value_costs_its_fuel_once() {
+    const ROWS: u16 = 200;
+    let shared = "s.tasks.filter((u) => u.rank > 1).length";
+    let mut tasks = Tasks::new(&EACH.replace("${t.text}!", &format!("${{t.text}} ${{{shared}}}")));
+    for id in 1..=ROWS {
+        tasks.insert(id, PUBLIC, "a", None);
+    }
+    limit_fuel(&mut tasks, 100 * u64::from(ROWS));
+    let sent = send_turn(&mut tasks, &Turn::default()).unwrap();
+    assert_eq!((sent.taken, sent.events.len()), (200, 200));
+    limit_fuel(&mut tasks, u64::from(ROWS));
+    let bound = Limit::Fuel;
+    assert_eq!(
+        send(&mut tasks).err(),
+        Some(Failure::Bound(bound, ROWS.into()))
+    );
 }
 
 /// Two rows can send under one key where the call belongs to a row that both of
@@ -434,14 +602,14 @@ fn a_call_in_another_function_makes_the_rows_dependent() {
     assert!(RowSteps::new(&plan, rule).is_none());
 }
 
-/// Where a step looks at several rows, or a callback reads a list, the events
-/// carry the label of the whole list, and one failure stops them all.
+/// Where a step looks at several rows, or a callback reads a list in a way that
+/// depends on its row, the events carry the label of the whole list, and one
+/// failure stops them all.
 #[test]
 fn rows_that_depend_on_each_other_are_evaluated_together() {
     for list in [
         "s.tasks.toSorted((a, b) => a.rank - b.rank).slice(0, 9).map((t) => once(send, { note: t.text }).pending)",
         "s.tasks.map((t, i) => once(send, { note: `${i} ${t.text}` }).pending)",
-        "s.tasks.map((t) => once(send, { note: `${t.text} ${s.tasks.length}` }).pending)",
         "s.tasks.map((t) => once(send, { note: `${t.text} ${s.tasks.filter((u) => u.text === t.text).length}` }).pending)",
         "s.tasks.flatMap((t) => [once(send, { note: t.text }).pending])",
         "[once(send, { note: s.tasks.map((t) => t.text).join() }).pending]",
