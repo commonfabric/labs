@@ -17,7 +17,7 @@ export const clicks = test("increments the number on the button", (t) => {
     owner.lacks(button("4")),
     writer.presses(button("5")),
     reader.sees(subject.value, 6),
-    reader.sends(subject.increment, {}).refused("policy"),
+    reader.sends(subject.increment, {}).refused("role"),
     owner.sees(subject.value, 6),
   ];
 });

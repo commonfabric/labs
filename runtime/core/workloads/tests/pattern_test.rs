@@ -741,7 +741,7 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
     ] {
         let report = run(
             looped,
-            r#".refused("policy"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
+            r#".refused("unsupported"),ada.sees(main.lines,[]),ada.sees(main.shared,0)"#,
         );
         assert!(report.contains("PASS"), "{looped}: {report}");
     }
@@ -811,7 +811,7 @@ ada.sees(main.lines,["Rye 1: Good 3 -","Oat 1: Fair 3 -"])"#,
     // One event can create only one instance.
     run(
         format!(r#"{push}add("Rye");add("Oat");"#),
-        r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+        r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[])"#,
     );
 }
 
@@ -839,7 +839,7 @@ ada.sees(main.lines,["Oat 0: ","Rye 1: Good 3 -"])"#,
         &format!(
             r#"{create}if(text==="Good"){{const other:Ref=Bakery({{name:"Oat"}});s.bakeries.push({{bakery:other}});}}"#
         ),
-        r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[]),
+        r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[]),
 ada.sends(main.open,{text:"Fair"}),ada.sees(main.lines,["Rye 1: Fair 3 -"])"#,
     );
 }
@@ -980,7 +980,7 @@ fn private_values_refuse_the_first_rows() {
         let report = bakery_test(
             |main| main,
             arguments,
-            r#"ada.sends(main.open,{text:"Good"}).refused("policy"),ada.sees(main.lines,[])"#,
+            r#"ada.sends(main.open,{text:"Good"}).refused("unsupported"),ada.sees(main.lines,[])"#,
         );
         assert!(report.contains("PASS"), "{arguments}: {report}");
     }
@@ -3047,7 +3047,7 @@ export const rules = test("rules", t => {
   return [
     ada.sends(app.makeCard, { title: "One" }),
     ada.sends(app.add, { name: "Two" }),
-    ada.sees(app.sent, [{ error: "policy" }]),
+    ada.sees(app.sent, [{ error: "unsupported" }]),
     ada.sees(app.titles, ["One"]),
   ];
 });"#;
@@ -3263,7 +3263,12 @@ export const items = test("items", t => {
 fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     let body =
         r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#;
-    for reply in [r#"{ error: "Timeout" }"#, r#"{ ok: "not JSON" }"#] {
+    for (reply, error) in [
+        (r#"{ error: "Timeout" }"#, "Agent request failed"),
+        (r#"{ ok: "" }"#, "Agent request failed"),
+        (r#"{ ok: "7" }"#, "Agent request failed"),
+        (r#"{ ok: "No agent ran." }"#, "No agent ran."),
+    ] {
         let report = rule_test(
             "",
             body,
@@ -3274,7 +3279,7 @@ fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     mock("harness", {reply}),
     ada.sees(app.runs, [{{ pending: true, error: undefined }}]),
     wait(1),
-    ada.sees(app.runs, [{{ pending: false, error: "Agent request failed" }}])"#
+    ada.sees(app.runs, [{{ pending: false, error: "{error}" }}])"#
             ),
         );
         assert_eq!(report.kind, ResultKind::Passed, "{report}");
