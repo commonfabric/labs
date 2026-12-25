@@ -147,7 +147,7 @@ mod tests {
         let unknown = Atom::Unknown(Box::new(unknown));
         let displayable = Atom::DisplayableToUser("ana".into());
         for atom in [Atom::Expires(9), Atom::Ttl(9), policy, displayable, unknown] {
-            let limited = label(&[&[atom.clone()], &[user("ana")]]);
+            let limited = label(&[std::slice::from_ref(&atom), &[user("ana")]]);
             assert_eq!(release(&limited, &by("ana"), &[]), label(&[&[atom]]));
         }
         assert!(!may_lift(&by("ana"), &[]));
