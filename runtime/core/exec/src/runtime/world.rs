@@ -542,6 +542,9 @@ pub struct World {
     pub policies: Versioned<PlanTable<PolicyId, TimedLabel>>,
     pub rows: SnapshotTable<Row>,
     pub tombstones: Versioned<RowTable<TimedLabel>>,
+    /// The fields of a tab in which a reference to a missing row reads as absent
+    /// (DATA-15), each with the value in `rows` and the one that the tab holds.
+    pub(crate) held: PlanTable<(RowKey, FieldId), (Datum, Datum)>,
     /// The image has only the rows that a host sent. A view then shows what it
     /// reads from any other row as unavailable.
     pub partial: bool,
@@ -637,21 +640,26 @@ pub enum Change {
 
 impl Change {
     /// Replays in event order, retaining removed anchors until all moves have resolved.
+    /// A tab can have removed a row since a handler moved it, and then the
+    /// others stay where they are.
     pub(super) fn reorder(&self, keys: &mut Vec<RowKey>) {
         match self {
             Self::Create(key, _) => keys.push(key.clone()),
             Self::MoveAfter(key, anchor) => {
-                let index = keys.iter().position(|k| k == key).expect("live row");
+                let place = |keys: &[RowKey], row| keys.iter().position(|k| k == row);
+                let Some(index) = place(keys, key) else {
+                    return;
+                };
                 let row = keys.remove(index);
-                let at = keys.iter().position(|k| k == anchor).expect("live anchor");
-                keys.insert(at + 1, row);
+                let at = place(keys, anchor).map_or(index, |at| at + 1);
+                keys.insert(at, row);
             }
             _ => {}
         }
     }
 
     /// Returns the boundary values whose publication depends on admission.
-    pub(super) fn payloads(&mut self) -> impl Iterator<Item = &mut Datum> {
+    pub(crate) fn payloads(&mut self) -> impl Iterator<Item = &mut Datum> {
         let values = match self {
             Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
                 [Some(value), None, None, None]
@@ -862,6 +870,18 @@ impl World {
             .is_some_and(|(key, _)| key.relation == relation)
     }
 
+    /// Puts back the reference that the tab holds in a field where `value` reads
+    /// as absent. An event carries the reference, so the server goes on telling
+    /// the tab that the row is missing.
+    pub(crate) fn restore_reference(&self, row: &RowKey, field: FieldId, value: &mut Datum) {
+        if let Some((shown, held)) = self.held.get(&(row.clone(), field))
+            // The tab can have written the field since.
+            && self.rows.get(row).and_then(|row| row.fields.get(&field)) == Some(shown)
+        {
+            *value = held.clone();
+        }
+    }
+
     pub(crate) fn own_presence(&self, field: &FieldUse) -> Option<&Datum> {
         self.rows
             .range(RowKey::start(field.relation)..)
@@ -896,7 +916,7 @@ impl World {
     }
 
     /// Resolves occurrence order with row identity as the final tie breaker.
-    pub(super) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
+    pub(crate) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
         let mut keys = Vec::new();
         for (key, _) in self.rows.range(RowKey::start(relation)..) {
             if key.relation != relation {

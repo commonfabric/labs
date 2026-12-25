@@ -286,6 +286,7 @@ async fn exercise() {
         ] {
             event
                 .session_values
+                .fields
                 .insert((row.clone(), FieldId(fields[name])), datum(value));
         }
     })

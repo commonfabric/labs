@@ -26,18 +26,22 @@ pub mod presence;
 pub mod projected;
 mod slots;
 pub use slots::BrowserBatch;
+pub mod tab_lists;
 pub mod views;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
 pub mod release;
 mod session;
+#[cfg(not(target_arch = "wasm32"))]
+pub use image::settle_tab_values;
 pub use image::{
     ConfirmedRow, Gone, MissingTarget, Replaced, RowEdit, SessionValue, Targets, decode_field,
     decode_rows, encode_field, encode_result, materialize, materialize_with,
-    optional_field_targets, optional_targets, session_key, settle_rows, settle_session_inputs,
-    storage_columns, update_rows, valid_input,
+    optional_field_targets, optional_targets, session_key, settle_rows, storage_columns,
+    update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
+pub use tab_lists::{TabLists, TabValues};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -209,7 +213,7 @@ pub struct Event {
     pub handler: HandlerId,
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
-    pub session_values: SessionFields,
+    pub session_values: TabValues,
 
     /// Other values of the tab that the server's run can read. The message goes
     /// without those that it has no room for.
@@ -248,6 +252,20 @@ fn session_payload(
         field_payload(plan, ty, value, labels)?;
     }
     Ok(fields)
+}
+
+/// As `session_payload`, for an event. It carries the references that the tab
+/// holds, also those that read as absent in `world`.
+fn event_payload(
+    plan: &ExecutablePlan,
+    world: &World,
+    mut fields: SessionFields,
+    labels: &mut LabelDictionary,
+) -> Result<SessionFields, Refusal> {
+    for ((row, field), value) in fields.iter_mut() {
+        world.restore_reference(row, *field, value);
+    }
+    session_payload(plan, fields, labels)
 }
 
 /// The values of a tab's own fields.
@@ -376,7 +394,8 @@ struct Pending {
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
     args: Vec<Datum>,
-    session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    session_values: SessionFields,
+    lists: TabLists,
     template: TemplateId,
     holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
@@ -707,13 +726,17 @@ impl BrowserCore {
             if views::guarded_editor(&evaluator, &policy, &input, &mut self.labels) {
                 continue;
             }
+            // The new session does not know that a row which the tab names is
+            // missing.
+            let mut value = value.clone();
+            world.restore_reference(&key, field, &mut value);
             // The message carries no labels. A row that the value names has not
             // been sent to the new session yet.
-            let label = views::joined(value, &self.labels)?;
-            if refers_to_row(value) || !label.confidentiality.is_empty() {
+            let label = views::joined(&value, &self.labels)?;
+            if refers_to_row(&value) || !label.confidentiality.is_empty() {
                 lost.insert((key, field));
             } else {
-                values.insert((key, field), value.clone());
+                values.insert((key, field), value);
             }
         }
         if !lost.is_empty() {
@@ -1191,10 +1214,12 @@ impl BrowserCore {
                 entry.dependencies.retain(|id| !completed.contains(id));
                 for (&old, &new) in &rekeys {
                     if entry.causes.remove(&old).is_some() {
+                        let rows = entry.lists.values_mut().flatten();
                         for arg in entry
                             .args
                             .iter_mut()
                             .chain(entry.session_values.values_mut())
+                            .chain(rows.flat_map(|row| row.fields.values_mut()))
                         {
                             rewrite_reference(arg, old, new);
                         }
@@ -1675,7 +1700,7 @@ impl BrowserCore {
         }
         let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
-        let mut unread = SessionFields::new();
+        let mut takes_unread = false;
         let mut handler = None;
         let mut confirmed_mixed = None;
         if let Some(id) = remote {
@@ -1737,15 +1762,7 @@ impl BrowserCore {
                         edits = run.changes;
                         // This browser can lack rows that the server's run finds,
                         // so that one can take another path.
-                        if !decides || run.result.is_err() {
-                            unread = prediction::unread(
-                                &evaluator,
-                                &session_fields,
-                                &observed,
-                                &candidates,
-                                &mut self.labels,
-                            );
-                        }
+                        takes_unread = !decides || run.result.is_err();
                     }
                     // The handler refused the gesture, so nothing is sent.
                     Ok(run) if decides => {
@@ -1779,6 +1796,31 @@ impl BrowserCore {
                 }
             }
         }
+        let mut lists = TabLists::new();
+        if !session_local {
+            let handler = match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            };
+            lists = tab_lists::collect(
+                &evaluator,
+                &policy,
+                handler,
+                &mut session_fields,
+                &mut observed,
+                &mut self.labels,
+            );
+        }
+        let unread = match takes_unread {
+            true => prediction::unread(
+                &evaluator,
+                &session_fields,
+                (&observed, &lists),
+                &candidates,
+                &mut self.labels,
+            ),
+            false => SessionFields::new(),
+        };
         // A paint shows a pending event only through the holes that its binding
         // predicts and through its presence fields.
         let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
@@ -1850,7 +1892,10 @@ impl BrowserCore {
                 arguments: Default::default(),
                 dependencies: vec![],
                 causes: Default::default(),
-                session_values: values,
+                session_values: TabValues {
+                    fields: values,
+                    ..Default::default()
+                },
                 unread_values: Default::default(),
             });
             self.session_local.push(SessionOverlay {
@@ -1872,13 +1917,17 @@ impl BrowserCore {
                     session_values.insert((row.clone(), *field), value.clone());
                 }
             }
-            let (dependencies, causes) = prediction::dependencies(
+            let (dependencies, mut causes) = prediction::dependencies(
                 &candidates,
                 &observed,
                 row.as_ref().map(|row| row.id),
                 &args,
                 &target,
             );
+            // The event states these rows itself. No answer lists them.
+            for row in lists.values().flatten() {
+                causes.remove(&row.id);
+            }
             let (destination, routed) = match binding.target {
                 EventBindingTarget::Handler { handler }
                 | EventBindingTarget::Reviewed { handler, .. } => (handler, None),
@@ -1890,15 +1939,24 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
-            let payload = session_payload(
+            let payload = event_payload(
                 verified.executable(),
+                &world,
                 session_values.clone(),
+                &mut self.labels,
+            )?;
+            let stated = tab_lists::payload(
+                verified.executable(),
+                &world,
+                lists.clone(),
                 &mut self.labels,
             )?;
             let mut unread_values = SessionFields::new();
             for (slot, value) in &unread {
                 let one = [(slot.clone(), value.clone())].into();
-                if let Ok(payload) = session_payload(verified.executable(), one, &mut self.labels) {
+                if let Ok(payload) =
+                    event_payload(verified.executable(), &world, one, &mut self.labels)
+                {
                     unread_values.extend(payload);
                 }
             }
@@ -1924,6 +1982,7 @@ impl BrowserCore {
                         .unwrap_or_default(),
                     args,
                     session_values,
+                    lists,
                     template,
                     holes: match &binding.prediction {
                         Prediction::Predict { holes } => holes.clone(),
@@ -1963,7 +2022,10 @@ impl BrowserCore {
                 arguments: fields,
                 dependencies,
                 causes,
-                session_values: payload,
+                session_values: TabValues {
+                    fields: payload,
+                    lists: stated,
+                },
                 unread_values,
             })
         };
@@ -2325,7 +2387,7 @@ impl BrowserCore {
             let event = &self.pending[index];
             if event.handler.is_none() {
                 let plan = self.plans[&event.plan].verified();
-                image::bind_write_only(
+                image::bind_written(
                     &mut root,
                     &policy,
                     &plan,
@@ -2350,8 +2412,10 @@ impl BrowserCore {
         let identity = prediction_identity(&self.first_session);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
-        let mut evaluator =
-            Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+        let world = tab_lists::as_stated(world, &event.lists, &session, &self.labels);
+        let mut evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
         evaluator.origin = EventOrigin::Session;
@@ -2367,7 +2431,11 @@ impl BrowserCore {
                 )?);
             }
         }
-        evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)
+        let run = evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)?;
+        if event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world) {
+            return Err(Refusal::Missing);
+        }
+        Ok(run)
     }
 
     /// Puts the session values of the server's run in the place of those that

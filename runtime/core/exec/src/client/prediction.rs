@@ -326,7 +326,7 @@ fn references(value: &Datum, ids: &mut PlanSet<Id>) {
 pub(super) fn unread(
     evaluator: &Evaluator,
     fields: &PlanKeys<FieldUse>,
-    read: &Observations,
+    (read, lists): (&Observations, &TabLists),
     pending: &[Candidate<'_>],
     labels: &mut LabelDictionary,
 ) -> SessionFields {
@@ -346,7 +346,7 @@ pub(super) fn unread(
         let Some(value) = evaluator.public_session_input(row, *field, labels) else {
             continue;
         };
-        if is_known(plan, &made, &value) {
+        if is_known(plan, (&made, lists), &value) {
             values.insert(slot, value);
         }
     }
@@ -354,20 +354,33 @@ pub(super) fn unread(
 }
 
 /// Whether the server can read the value from an event. It takes no file and no
-/// instance of another space among the values of a tab. It does not have the rows
-/// of the tab, nor those that an earlier event has yet to make.
-fn is_known(plan: &ExecutablePlan, made: &PlanSet<Id>, value: &Datum) -> bool {
+/// instance of another space among the values of a tab. It has the rows of the tab
+/// only from the `lists` of the event, and not those that an earlier event has yet
+/// to make.
+fn is_known(
+    plan: &ExecutablePlan,
+    (made, lists): (&PlanSet<Id>, &TabLists),
+    value: &Datum,
+) -> bool {
     let known = match &*value.value {
         Value::Blob(_) | Value::Upload(_) | Value::Reference(Reference::ExternalInstance(_)) => {
             false
         }
         Value::Reference(Reference::Handle(id)) => !made.contains(id),
         Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
-            plan.relations[&row.relation].scope != Scope::PerSession && !made.contains(&row.id)
+            if plan.relations[&row.relation].scope == Scope::PerSession {
+                let stated = lists.get(&row.relation);
+                stated.is_some_and(|rows| rows.iter().any(|stated| stated.id == row.id))
+            } else {
+                !made.contains(&row.id)
+            }
         }
         _ => true,
     };
-    known && value.children().all(|child| is_known(plan, made, child))
+    known
+        && value
+            .children()
+            .all(|child| is_known(plan, (made, lists), child))
 }
 
 /// Only successful replays contribute writes or provisional identities.
@@ -497,9 +510,10 @@ impl Pending {
         let event_session = replay.session.at_event_time(self.time);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
+        let stated = tab_lists::as_stated(world, &self.lists, &event_session, labels);
         let mut evaluator = Evaluator::new(
             replay.plan,
-            world,
+            &stated,
             &event_session,
             replay.identity,
             &bindings,
@@ -507,6 +521,7 @@ impl Pending {
         );
         evaluator.origin = EventOrigin::Session;
         // Replay the session inputs the server received, even after another edit.
+        // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);
         let Ok(mut run) =
             evaluator.run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET)

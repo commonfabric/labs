@@ -27,6 +27,8 @@ use std::{
 pub(in crate::directory) struct Ui {
     pub(super) inputs: Option<Vec<[u32; 3]>>,
     pub(super) edits: std::cell::RefCell<Controls>,
+    /// The rows that the values of the tab name which the last event carried.
+    pub(super) named: std::cell::RefCell<BTreeMap<FieldUse, BTreeSet<[u8; 32]>>>,
     /// What the last run leaves in the tab of its event (CLIENT-54).
     pub(super) returned: std::cell::RefCell<Option<Vec<(FieldUse, views::Field)>>>,
 }
@@ -52,6 +54,7 @@ impl Ui {
         Some(Self {
             inputs,
             edits: Default::default(),
+            named: Default::default(),
             returned: Default::default(),
         })
     }

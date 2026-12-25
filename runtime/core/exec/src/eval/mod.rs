@@ -871,6 +871,21 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// The row `key` of this tab, if everybody may know that it exists.
+    pub(crate) fn public_session_row(
+        &self,
+        key: &RowKey,
+        labels: &mut LabelDictionary,
+    ) -> Option<&crate::Row> {
+        let relation = &self.plan.relations[&key.relation];
+        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
+            return None;
+        }
+        let row = self.world.rows.get(key)?;
+        let membership = cfc::row_membership(self.world, key, labels).ok()?;
+        (labels.is_public(&row.existence) && labels.is_public(&membership)).then_some(row)
+    }
+
     /// Captures a declared session input independently of a failed prediction.
     /// The wire carries no labels, so only public values qualify on this path.
     /// The integrity of a value may be lost, because the server takes each value
@@ -881,15 +896,8 @@ impl<'a> Evaluator<'a> {
         field: FieldId,
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
+        let row = self.public_session_row(key, labels)?;
         let relation = &self.plan.relations[&key.relation];
-        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
-            return None;
-        }
-        let row = self.world.rows.get(key)?;
-        let public = labels.public();
-        if row.existence != public || cfc::row_membership(self.world, key, labels).ok()? != public {
-            return None;
-        }
         let value = cfc::project_field(
             self.world,
             (key.relation, field),
