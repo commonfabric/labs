@@ -207,13 +207,7 @@ fn mixed_board() {
     survey(
         "mixed-board",
         "main.tsx",
-        diagnostic(
-            "main.tsx",
-            260,
-            23,
-            "Type error",
-            "the event sends no detail",
-        ),
+        diagnostic("main.tsx", 399, 32, "Unresolved type", OBJECT),
     );
 }
 
