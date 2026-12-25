@@ -1666,7 +1666,7 @@ export const Work=pattern((s:PatternState<State>)=>{
  const run=agent<{answer:string}>(s.last!==""?{prompt:["Continue from",s.last],inputs:{list:s.steps},key:s.last,ceiling:[]}:undefined);
  const send=save(s);
  const kept=once(send,run.result!==undefined?{text:run.result.answer}:undefined,run.result!==undefined?run.result.answer:"").pending;
- return {set:save(s),send,steps:s.steps.map(step=>({text:step.text})),run,kept};
+ return {send,steps:s.steps.map(step=>({text:step.text})),run,kept};
 });"#;
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -1705,7 +1705,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let mut tab = Client::connect(&url, Arc::new(credentials), journal, None)
         .await
         .unwrap();
-    let set = commonfabric_core_client::at(&requests, Entity::Root, vec!["set".into()]).unwrap();
+    let set = commonfabric_core_client::at(&requests, Entity::Root, vec!["send".into()]).unwrap();
     let pressed = call(&mut tab, set, json!({"text":"0"}), 20).await;
     assert_eq!(pressed["status"], "committed", "{pressed}");
 
