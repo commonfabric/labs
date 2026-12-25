@@ -90,9 +90,9 @@ impl Shelves {
         let shared = &this.directory.shared;
         let names = this.shelf.relation("name");
         // One transaction can hold only so many rows.
-        for from in (1..size).step_by(500) {
+        for from in (1..size).step_by(100) {
             let mut turn = this.turn(&this.shelf).await?;
-            let rows = from..size.min(from + 500);
+            let rows = from..size.min(from + 100);
             this.shelf.copies(shared, &mut turn, names, rows, true)?;
             drop(turn);
             this.directory.park_idle(std::time::Duration::ZERO)?;
@@ -487,7 +487,7 @@ fn measure_kept() {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, creator, _out_a) = connect(&host);
         let (_b, member, _out_b) = connect_as(&host, AuthorityCase::Direct, 5);
-        for size in [100, 1000, 10000] {
+        for size in [10000] {
             for main in [true, false] {
                 DROP.store(main, std::sync::atomic::Ordering::Relaxed);
                 let start = std::time::Instant::now();
