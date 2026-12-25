@@ -8,11 +8,10 @@
             "own checks"
         ],
         "previous": [
-            "430e8f536f"
+            "31261e72ff"
         ],
         "extra": [
             "device-back",
-            "device-back-control",
             "open-tab"
         ]
     }
