@@ -1790,8 +1790,11 @@ impl<'a, 'r> Neighbors<'a, 'r> {
         let contract = &reader.interface.requires[&interface];
         if *depth > 0 {
             demand.nested += 1;
-            if demand.nested > Self::NESTED {
-                return Err("Too many instance references".into());
+            match demand.nested.checked_sub(Self::NESTED) {
+                None | Some(0) => {}
+                // One line in the log for each update.
+                Some(1) => return Err("Too many instance references".into()),
+                Some(_) => return Ok(false),
             }
         }
         let instance = *id.as_bytes();
