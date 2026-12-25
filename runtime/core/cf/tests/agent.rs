@@ -10,7 +10,8 @@ mod installed;
 mod request_queue;
 
 use std::{
-    fs, os::unix::fs::PermissionsExt, path::Path, process::Command, sync::Arc, time::Duration,
+    collections::BTreeSet, fs, os::unix::fs::PermissionsExt, path::Path, process::Command,
+    sync::Arc, time::Duration,
 };
 
 use commonfabric_core_client::{
@@ -219,8 +220,21 @@ impl Asking {
             .follow_handle(&self.requests, Read::default())
             .await
             .unwrap();
-        let listed = wait_for_list(&mut requests, |rows| rows.len() == count);
-        timeout(LIMIT, listed).await.expect("requests in the queue");
+        // The queue delivers each request as a row of its own.
+        let arrived = async {
+            let mut rows = BTreeSet::new();
+            while rows.len() < count {
+                let delivery = requests.next().await.unwrap();
+                for edit in delivery.changes.into_values().flatten() {
+                    if let TypedEdit::Update(row) = edit {
+                        rows.insert(row.id);
+                    }
+                }
+            }
+        };
+        timeout(LIMIT, arrived)
+            .await
+            .expect("requests in the queue");
         let queue = self.queue.to_string();
         let all = self.cli.run(1, &["ls", "--queue", &queue], 0);
         let requests = all["requests"].as_array().unwrap();
