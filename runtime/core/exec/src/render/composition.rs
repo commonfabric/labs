@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     InstalledPlan, Reference, World, cfc,
+    client::projected::UNAVAILABLE,
     eval::{EvalCounters, Evaluator, QueryBindings},
     runtime::Limit,
     subs::{Subscription, compose},
@@ -462,6 +463,27 @@ impl Frame<'_> {
         let child = match self.snapshot.child(&key, &inputs) {
             Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) if dynamic => {
                 self.slot_error(&address, old);
+                return Ok(());
+            }
+            // An instance that the page cannot draw leaves the rest (LANG-84).
+            Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput)
+                if matches!(slot, Slot::Member(..)) =>
+            {
+                let text = Datum::new(Value::Text(UNAVAILABLE.into()), self.labels.public());
+                let same = old.and_then(|old| old.minimum.as_ref());
+                if same != Some(&text) {
+                    self.clear(&address, old);
+                    self.output.commands.push(Command::Minimum {
+                        parent: address.clone(),
+                        text: Some(text.clone()),
+                    });
+                }
+                let shown = Child {
+                    key,
+                    root: None,
+                    minimum: Some(text),
+                };
+                self.children.push((address, shown));
                 return Ok(());
             }
             result => result?,

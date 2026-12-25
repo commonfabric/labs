@@ -1316,8 +1316,8 @@ not bind it. Unless something else on the page needs the server to compose it,
 the browser does. The browser cannot resolve a wish, so each wish that a part of
 this page declares is unavailable: `isUnavailable` returns `true` for it, and
 any other expression that uses it shows nothing. The rest of the page is shown.
-If such a page also has a text editor, the place of an optional instance from a
-stored reference stays empty.
+If such a page also has a text editor, it cannot draw an instance from a stored
+reference. The text "This item is not available." stands in its place.
 
 Declare the wish on the page and pass its value to the part to avoid this
 limitation.
