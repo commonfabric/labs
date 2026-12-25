@@ -76,6 +76,8 @@ pub struct Misfit {
     pub plan: PlanHash,
     pub input: InputId,
     pub provider: PlanHash,
+    /// A field of the wished type whose required integrity nothing checks.
+    pub unchecked: Option<u32>,
 }
 
 /// Sources are attached by the authenticated host. No source identifier comes
@@ -140,6 +142,12 @@ fn resolve(
     if matches.next().is_some() {
         return Err(Unavailable::Shape);
     }
+    // A limit, and no rule: a reader may require integrity of a field
+    // (LABEL-92), but no later step checks it for a wish. The compiler refuses
+    // such a wish. A server also runs plans of other compilers.
+    if unchecked_field(reader, def.ty).is_some() {
+        return Err(Unavailable::Shape);
+    }
     if let Some(list) = list(reader, def.ty, &output.name, provider) {
         return Ok(Match {
             view,
@@ -176,6 +184,45 @@ fn resolve(
         optional,
         list: None,
     })
+}
+
+/// A field, at any depth of the type of a wish, that requires integrity.
+fn unchecked_field(plan: &ExecutablePlan, ty: TypeId) -> Option<u32> {
+    let mut seen = BTreeSet::new();
+    let mut open = vec![ty];
+    while let Some(ty) = open.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let fields: Vec<_> = match &plan.types[ty.0 as usize] {
+            TypeDef::Record { fields } => fields.iter().map(|(&id, field)| (id, field)).collect(),
+            TypeDef::Row { fields } => fields.iter().map(|(id, field)| (id.0, field)).collect(),
+            TypeDef::Array { element } | TypeDef::Set { element } => {
+                open.push(*element);
+                continue;
+            }
+            TypeDef::Optional { value } | TypeDef::Available { value } => {
+                open.push(*value);
+                continue;
+            }
+            TypeDef::Map { key, value } => {
+                open.extend([*key, *value]);
+                continue;
+            }
+            TypeDef::Union { cases } => {
+                open.extend(cases.values());
+                continue;
+            }
+            _ => continue,
+        };
+        for (id, field) in fields {
+            if field.requires_integrity.is_some() {
+                return Some(id);
+            }
+            open.push(field.ty);
+        }
+    }
+    None
 }
 
 /// Matches a list by the names of the fields that its records have in the two
@@ -247,6 +294,7 @@ impl Evaluator<'_> {
                         plan: self.plan.hash(),
                         input: id,
                         provider: provider.hash(),
+                        unchecked: unchecked_field(self.plan, def.ty),
                     });
                 }
                 found
