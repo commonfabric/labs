@@ -3992,8 +3992,17 @@ impl Shared {
                 Ok((notice, delivered))
             })
             .await?;
-            let Ok((notice, delivered)) = written else {
-                continue;
+            let (notice, delivered) = match written {
+                Ok(written) => written,
+                Err(error) => {
+                    if !self.fenced(home)
+                        && !error.is::<crate::interconnect::GateRefusal>()
+                        && !retryable_wake(&*error)
+                    {
+                        crate::auth::log_error("Cannot write a notice to a home", error);
+                    }
+                    continue;
+                }
             };
             if delivered {
                 let Ok(mut origin) = self.turn(id).await else {

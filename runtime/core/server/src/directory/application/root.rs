@@ -232,7 +232,9 @@ fn queried(plan: &ExecutablePlan, query: QueryId) -> impl Iterator<Item = InputI
     let query = &plan.queries[&query];
     let inputs = demand::dependencies(plan, query.inputs.iter().cloned());
     let read = inputs.into_iter().filter_map(|input| match input {
-        ViewInput::Binding { input } => Some(input),
+        ViewInput::Binding { input }
+        | ViewInput::BindingRelation { input, .. }
+        | ViewInput::MirrorPosition { input } => Some(input),
         _ => None,
     });
     let taken = query.parameters.iter().filter_map(|p| match p.source {

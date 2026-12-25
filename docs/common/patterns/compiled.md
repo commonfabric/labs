@@ -1136,8 +1136,9 @@ reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
 the home of a person without a home reads as `undefined`. While the server
 cannot open the home, `isSyncing` is true for the wish. An expression that reads
-the wish shows nothing until then, and the rest of the page stays. An event
-whose handler reads it waits.
+the wish shows nothing until then, and the rest of the page stays. A page with a
+list that is filtered by the wish shows nothing at all until then. An event
+whose handler reads the wish waits.
 
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
