@@ -2726,6 +2726,60 @@ impl Execution<'_> {
                 .ok_or(ReasonClass::Policy)
         };
         let mut external = BTreeMap::new();
+        let mut values = BTreeMap::new();
+        // The instances in the tab's values of which the handler can read a field.
+        let mut kept = std::collections::BTreeSet::new();
+        if installed.ui.is_some()
+            && let Input::Verb(_, m, ..) = input
+        {
+            let supplied = labels
+                .intern(logged_label(1)?)
+                .map_err(|_| ReasonClass::Policy)?;
+            values = commonfabric_core_abi::Core::session_inputs(
+                &m.session_values,
+                &supplied,
+                &Default::default(),
+            )
+            .ok_or(ReasonClass::Invalid)?;
+            let reads = client::session_reads(plan, definition, &policy);
+            for ((row, field), value) in &values {
+                if plan
+                    .relations
+                    .get(&row.relation)
+                    .is_none_or(|r| r.scope != Scope::PerSession)
+                    || !reads.contains(&FieldUse {
+                        relation: row.relation,
+                        field: *field,
+                    })
+                    || !world
+                        .inputs
+                        .values()
+                        .any(|(key, f)| key == row && f == field)
+                    || !crate::resolve::valid_principals(value)
+                    || !client::valid_input(
+                        plan,
+                        &plan.relations[&row.relation].fields[field].ty,
+                        value,
+                    )
+                {
+                    return Err(ReasonClass::Invalid);
+                }
+            }
+            for ((row, field), value) in &mut values {
+                let ty = plan.relations[&row.relation].fields[field].ty.ty;
+                super::inputs::instance_arguments(plan, ty, value, &mut kept, &mut external)
+                    .ok_or(ReasonClass::Invalid)?;
+            }
+            kept.retain(|&(_, interface)| {
+                installed.branch.is_none()
+                    && self.live.is_some()
+                    && commonfabric_core_exec::issues::reads_instance(
+                        plan,
+                        definition.function,
+                        interface,
+                    )
+            });
+        }
         let mut supplied = None;
         if let Input::Verb(peer, m, ..) = input {
             let class = logged_label(0)?;
@@ -2798,7 +2852,8 @@ impl Execution<'_> {
                 }
                 wishes = wished;
             }
-            if !edges.is_empty() || !wishes.is_empty() {
+            kept.retain(|edge| !edges.contains(edge) && !wishes.contains(edge));
+            if !edges.is_empty() || !wishes.is_empty() || !kept.is_empty() {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
@@ -2811,7 +2866,15 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for &(id, interface) in edges.union(&wishes) {
+                for &(id, interface) in edges.union(&wishes).chain(&kept) {
+                    // The handler can still pass on an instance of the tab that it
+                    // cannot read, or call it. Only a read of its fields is
+                    // refused then, and the receipt names no position of it.
+                    let before = kept.contains(&(id, interface)).then(|| {
+                        let missing = self.application.remote.borrow().missing.clone();
+                        let observed = self.application.observed.borrow().clone();
+                        (host.world.clone(), observed, missing)
+                    });
                     // A page names an instance of another space by the handle
                     // that this space stored for it.
                     let target = self.foreign_instance(&external, id);
@@ -2819,16 +2882,20 @@ impl Execution<'_> {
                         && let Some(directory) = self.application.directory.upgrade()
                         && directory.elsewhere(target.space)
                     {
-                        let edge = (id, interface);
-                        live.project_argument(
-                            &directory,
-                            peer,
-                            &mut host,
-                            &verified,
-                            edge,
-                            target,
-                            &mut labels,
-                        )?;
+                        // A handler cannot read the fields of an instance on
+                        // another server.
+                        if before.is_none() {
+                            let edge = (id, interface);
+                            live.project_argument(
+                                &directory,
+                                peer,
+                                &mut host,
+                                &verified,
+                                edge,
+                                target,
+                                &mut labels,
+                            )?;
+                        }
                         continue;
                     }
                     let mut audience = labels.public();
@@ -2847,12 +2914,18 @@ impl Execution<'_> {
                         // A handler could store it where others can read it.
                         .filter(|_| {
                             target.is_some()
-                                || !edges.contains(&(id, interface))
+                                || before.is_none() && !edges.contains(&(id, interface))
                                 || labels.is_public(&audience)
                         })
                         .ok_or(ReasonClass::NotFound)
                         .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
                     if let Err(class) = projected {
+                        if let Some((world, observed, missing)) = before {
+                            host.world = world;
+                            self.application.observed.replace(observed);
+                            self.application.remote.borrow_mut().missing = missing;
+                            continue;
+                        }
                         self.application.remote.borrow_mut().missing.clear();
                         return Err(class);
                     }
@@ -3013,7 +3086,6 @@ impl Execution<'_> {
         if recompute || !seeks.is_empty() {
             evaluator.seek = Some(&seek);
         }
-        let mut values = BTreeMap::new();
         let allocations = Default::default();
         if installed.ui.is_some()
             && let Input::Verb(_, m, ..) = input
@@ -3024,39 +3096,6 @@ impl Execution<'_> {
                     .is_some_and(|id| !evaluator.may_name_owner(id, &mut labels))
             {
                 return Err(ReasonClass::NotFound);
-            }
-            let supplied = labels
-                .intern(logged_label(1)?)
-                .map_err(|_| ReasonClass::Policy)?;
-            values = commonfabric_core_abi::Core::session_inputs(
-                &m.session_values,
-                &supplied,
-                &Default::default(),
-            )
-            .ok_or(ReasonClass::Invalid)?;
-            let reads = client::session_reads(plan, definition, &policy);
-            for ((row, field), value) in &values {
-                if plan
-                    .relations
-                    .get(&row.relation)
-                    .is_none_or(|r| r.scope != Scope::PerSession)
-                    || !reads.contains(&FieldUse {
-                        relation: row.relation,
-                        field: *field,
-                    })
-                    || !world
-                        .inputs
-                        .values()
-                        .any(|(key, f)| key == row && f == field)
-                    || !crate::resolve::valid_principals(value)
-                    || !client::valid_input(
-                        plan,
-                        &plan.relations[&row.relation].fields[field].ty,
-                        value,
-                    )
-                {
-                    return Err(ReasonClass::Invalid);
-                }
             }
             evaluator.session_inputs = Some(&values);
             evaluator.allocations = Some(&allocations);
