@@ -138,6 +138,7 @@ An ordinary pattern needs only these declarations:
    | A row that others may not know | "Everybody who reads `tasks` would learn that this row exists. Declare its readers on `tasks`, with `AllowListingSkip`, or use `PerUser`." |
    | A total over rows that some may not read | "This total needs every row of `reviews`. A person who may not read one of them sees 'Not shown to you' here." |
    | A declaration without a form in a plan | "`Confidential` has no effect on `x` here. Write it on the field of the row type." |
+   | A shared field whose readers name `CurrentPrincipal`, without `PerUser`. A notice | "`note` holds one value for everybody, and only the person who wrote it last can read it. Use `PerUser` for a value of each person, or a list with these readers and `AllowListingSkip`." |
 
 3. **One word leaves rows out.** A list on a page over a collection with
    `AllowListingSkip` omits what its viewer may not read, with the operations
@@ -197,6 +198,19 @@ An ordinary pattern needs only these declarations:
    pattern without declared readers, none where a value comes from another
    instance, because the compiler does not know its label. _Person:_ the author
    sees most gaps while writing. +350. After 2 and changes 5 and 6 of plan 1.
+
+9. **An export may have fewer readers than its space.** The compiler refuses an
+   output that is computed from a field for two named people ("destination
+   readers public"). It accepts the same with `CurrentPrincipal`, because then
+   the kernel cannot decide early. An output is no write. It carries its label,
+   and the check happens when somebody reads it. So compare an output only with
+   the readers that its own type declares (`Sink` with `write: false` in
+   `compiler/src/lower/view.rs`), and let the verifier accept that plan.
+   _Tests:_ `compiler/tests/lowering.rs`: both declarations compile, and an
+   output whose type declares fewer people is refused as today. In a pattern
+   test Ana and Ben read the value and Carl does not. _Person:_ a pattern can
+   offer a value to two people. +40 −20. Depends on nothing. Until change 5 of
+   plan 1, Carl loses the whole page, as with `CurrentPrincipal` today.
 
 ## Stored data and running clients
 

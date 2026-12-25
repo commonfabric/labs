@@ -125,16 +125,20 @@ pub fn writer_changes(old: &ExecutablePlan, new: &ExecutablePlan) -> Vec<SchemaC
 // A second writer on an authored field also requires the acting principal
 // on the replacement value. This checks the next write. The stored field
 // already carries the same authorship declaration on both plans.
-fn retained_authorship(input: &UpgradeCheckInput<'_>, target: Target, atom: &PolicyAtom) -> bool {
+fn retained_authorship(
+    old: &ExecutablePlan,
+    new: &ExecutablePlan,
+    target: Target,
+    atom: &PolicyAtom,
+) -> bool {
     let Target::Field(r, f) = target else {
         return false;
     };
-    let relation = &input.candidate.relations[&r];
+    let relation = &new.relations[&r];
     let field = &relation.fields[&f];
     if field.write_requirement(&relation.policies) != field.write_ceiling {
         return false;
     }
-    let plans: [&ExecutablePlan; 2] = [input.current, input.candidate];
     matches!(atom.kind, atom_kind::AUTHORED_BY | atom_kind::AUTHORED_FOR)
         && matches!(
             atom.parameters.as_slice(),
@@ -142,7 +146,7 @@ fn retained_authorship(input: &UpgradeCheckInput<'_>, target: Target, atom: &Pol
                 value: ContextValue::Principal
             }]
         )
-        && plans.into_iter().all(|plan| {
+        && [old, new].into_iter().all(|plan| {
             policy(plan, plan.relations[&r].fields[&f].floor).and_then(|p| p.authorship.as_ref())
                 == Some(atom)
         })
@@ -152,19 +156,29 @@ pub(super) struct Comparison {
     pub before: PolicyDef,
     pub after: PolicyDef,
     pub change: Option<Change>,
+
+    /// The new writers need less than the old ones did.
+    pub unauthorized: bool,
 }
 
+/// Compares the writers of one target and separates them from its other
+/// conditions, which `before` and `after` hold. Returns `None` where the
+/// writers did not change or the old policy does not list them on their own.
 pub(super) fn compare(
-    input: &UpgradeCheckInput<'_>,
+    from: &ExecutablePlan,
+    to: &ExecutablePlan,
     target: Target,
     old: &PolicyDef,
     new: &PolicyDef,
-) -> Result<Option<Comparison>, UpgradeRejection> {
-    let Some((before, a)) = split_target(old, new) else {
-        return Ok(None);
-    };
+) -> Option<Comparison> {
+    let (before, a) = split_target(old, new)?;
     let Some((after, mut b)) = split_target(new, old) else {
-        return Err(LoosenedIntegrity(target));
+        return Some(Comparison {
+            before: old.clone(),
+            after: new.clone(),
+            change: None,
+            unauthorized: true,
+        });
     };
     let requirements = |writers: &[WriterBinding]| {
         writers
@@ -172,20 +186,19 @@ pub(super) fn compare(
             .map(WriterBinding::requirement)
             .collect::<Vec<_>>()
     };
-    if !reauthorize_writers(&requirements(&before), &requirements(&after)) {
-        return Err(LoosenedIntegrity(target));
-    }
+    let unauthorized = !reauthorize_writers(&requirements(&before), &requirements(&after));
     if a.integrity == IntegrityExpr::None
         && let IntegrityExpr::Atom { atom } = &b.integrity
-        && retained_authorship(input, target, atom)
+        && retained_authorship(from, to, target, atom)
     {
         b.integrity = IntegrityExpr::None;
     }
     // A scalar pair can also be written as a one-element disjunction.
     // Compare the other conditions even if only the encoding changed.
-    Ok(Some(Comparison {
+    Some(Comparison {
         before: a,
         after: b,
         change: (before != after).then_some(Change::ReauthorizedWriters { before, after }),
-    }))
+        unauthorized,
+    })
 }
