@@ -2024,12 +2024,36 @@ impl Read<'_, '_> {
     ) -> Result<Vec<usize>, Refusal> {
         let mut guarded = Vec::new();
         for argument in arguments {
-            if matches!(argument, QueryArgument::GuardedParameter { .. }) {
+            let mut value = self.argument(argument, params)?;
+            if let QueryArgument::GuardedParameter { id, .. } = argument {
                 guarded.push(args.len());
+                if self.untested(*id, &value, arguments, params) {
+                    value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
+                }
             }
-            args.push(self.argument(argument, params)?);
+            args.push(value);
         }
         Ok(guarded)
+    }
+
+    /// Whether `value` is the reason of a missing input that another stage of the
+    /// view tests, but not the function with these `arguments`. The function then
+    /// goes on without the value, as a view does without a wish that it does not
+    /// test.
+    fn untested(
+        &self,
+        id: ParameterId,
+        value: &Datum,
+        arguments: &[QueryArgument],
+        params: &Params<'_>,
+    ) -> bool {
+        let source = |id| params.get(id).map(|(parameter, _)| &parameter.source);
+        self.evaluator.isolated
+            && matches!(*value.value, Value::Reason(_))
+            && !arguments.iter().any(|argument| {
+                matches!(argument, QueryArgument::GuardedParameter { id: test, available: true, .. }
+                    if source(test) == source(&id))
+            })
     }
 
     /// Calculates the values that every row of a projection reads. Each keeps

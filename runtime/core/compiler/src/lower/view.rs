@@ -2976,19 +2976,12 @@ impl<'a> Lower<'a, '_> {
             });
             // A stage of a list that asks whether a wish has a value handles its refusal.
             let mut unguarded = collections.clone();
-            for guard in &guards {
-                let tests = |p: &&Parameter| {
-                    let ty = &self.plan.types[p.ty.0 as usize];
-                    p.id == guard.parameter && matches!(ty, TypeDef::Available { .. })
-                };
-                if let Some(Parameter {
-                    source: ParameterSource::Input { input },
-                    ..
-                }) = parameters.iter().find(tests)
-                {
-                    unguarded.remove(input);
-                }
-            }
+            unguarded.retain(|input, _| {
+                let test = guard_slots.get(input);
+                !guards
+                    .iter()
+                    .any(|guard| Some(&ValueId(guard.parameter.0)) == test)
+            });
             self.wishes_guarded(&base, &unguarded, &parameters, &guard_slots, &live)?;
             let prefix = bound.len();
             let scans = self.scan_collections(
