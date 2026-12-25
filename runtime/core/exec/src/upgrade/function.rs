@@ -92,7 +92,7 @@ impl<'a> Runner<'a> {
             row.labels.integrity = classes.restrict(0, row.labels.integrity)?;
             self.transform(input, field, sources, &mut row, classes)?;
         }
-        classes.apply(input.candidate, dest, &mut row, indexes)?;
+        classes.apply(input.current, input.candidate, dest, &mut row, indexes)?;
         Ok(row)
     }
 

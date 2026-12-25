@@ -170,8 +170,28 @@ impl Classes {
         Ok(())
     }
 
+    /// The class that the rule `id` of `plan` adds to a stored row. It adds
+    /// none where `current` has the same rule in the same place, as `installed`.
+    /// The row was stored and is read under that rule, and stays as it is. The
+    /// rule can name the current principal, and nobody is that in a migration.
+    fn rule(
+        &mut self,
+        current: &ExecutablePlan,
+        installed: Option<PolicyId>,
+        plan: &ExecutablePlan,
+        id: PolicyId,
+    ) -> Result<u32> {
+        if installed == Some(id) && current.policies.get(&id) == plan.policies.get(&id) {
+            return Ok(0);
+        }
+        self.intern(declaration(plan, Some(id))?)
+    }
+
+    /// Projects `row` for `plan`, checks that its evidence meets each rule, and
+    /// restricts it by the rules that `current` does not have.
     pub fn apply(
         &mut self,
+        current: &ExecutablePlan,
         plan: &ExecutablePlan,
         relation: RelationId,
         row: &mut Row,
@@ -180,17 +200,17 @@ impl Classes {
         self.project_for_migration(plan, relation, row)?;
         let def = &plan.relations[&relation];
         let p = &def.policies;
+        let installed = current.relations.get(&relation);
+        let rules = installed.map(|r| r.policies.clone()).unwrap_or_default();
         let mut base = row.labels.declared;
-        for id in [
-            p.declared_floor,
-            p.write_ceiling,
-            p.authorship,
-            p.authorized_writers,
-            p.represented_principal,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for (id, before) in [
+            (p.declared_floor, rules.declared_floor),
+            (p.write_ceiling, rules.write_ceiling),
+            (p.authorship, rules.authorship),
+            (p.authorized_writers, rules.authorized_writers),
+            (p.represented_principal, rules.represented_principal),
+        ] {
+            let Some(id) = id else { continue };
             self.verify(
                 plan,
                 id,
@@ -198,7 +218,7 @@ impl Classes {
                 row.id,
                 row.labels.integrity,
             )?;
-            let bound = self.intern(declaration(plan, Some(id))?)?;
+            let bound = self.rule(current, before, plan, id)?;
             base = self.restrict(base, bound)?;
         }
         row.labels.declared = base;
@@ -213,7 +233,7 @@ impl Classes {
                 row.id,
                 row.labels.existence,
             )?;
-            let bound = self.intern(declaration(plan, Some(id))?)?;
+            let bound = self.rule(current, rules.existence, plan, id)?;
             row.labels.existence = self.restrict(row.labels.existence, bound)?;
         }
         for (&field, slot) in &def.fields {
@@ -225,12 +245,18 @@ impl Classes {
                 },
             );
             class = self.restrict(class, base)?;
-            for id in [slot.floor, slot.write_ceiling, slot.ty.requires_integrity]
-                .into_iter()
-                .flatten()
-            {
+            let before = installed.and_then(|r| r.fields.get(&field));
+            for (id, before) in [
+                (slot.floor, before.and_then(|f| f.floor)),
+                (slot.write_ceiling, before.and_then(|f| f.write_ceiling)),
+                (
+                    slot.ty.requires_integrity,
+                    before.and_then(|f| f.ty.requires_integrity),
+                ),
+            ] {
+                let Some(id) = id else { continue };
                 self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
-                let bound = self.intern(declaration(plan, Some(id))?)?;
+                let bound = self.rule(current, before, plan, id)?;
                 class = self.restrict(class, bound)?;
             }
             if class != row.labels.derived || row.field_labels.contains_key(&field.0) {

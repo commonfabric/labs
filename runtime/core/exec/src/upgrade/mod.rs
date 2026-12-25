@@ -40,6 +40,12 @@ pub use bindings::{UnmatchedCall, rehearsal_bindings_fit, unmatched_calls};
 pub(crate) use bindings::{broken_binding, broken_branch_binding};
 pub use labels::{FieldDefault, missing_defaults};
 
+/// The version of what decides whether a space takes a release: the comparison
+/// with the installed plan and the migration of the rows. A follow tries a
+/// refused release again where an earlier version refused it (FOLLOW-24). Raise
+/// it in a change that can accept a release which was refused before.
+pub const COMPARISON: u32 = 1;
+
 fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
     if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
         return Err(Error::Rejected(reason));
