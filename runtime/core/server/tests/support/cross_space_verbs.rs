@@ -143,7 +143,7 @@ async fn installed(
     (space, instance, lock)
 }
 
-async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
+pub(super) async fn described(socket: &mut Socket, (space, instance): Space) -> Described {
     let describe = Describe {
         request_id: 1,
         space,
@@ -2107,6 +2107,113 @@ async fn a_call_waits_while_the_other_space_fails_and_then_runs_once() {
     assert!(matches!(state, SettledState::Found(_)), "{state:?}");
     spaces.count(1.0).await;
     spaces.stop().await;
+}
+
+/// LIFE-98. A call ends as unavailable, whether the plan that does not run is
+/// that of the board or that of the view that made the call. Somebody who may
+/// not see the board learns as much as of a removed one.
+#[tokio::test]
+async fn a_call_ends_where_the_plan_of_the_view_or_the_board_does_not_run() {
+    use commonfabric_core_ir::plan::UNREADABLE;
+    use commonfabric_core_verify::REFUSED;
+    #[derive(Debug, PartialEq)]
+    enum Case {
+        Refused,
+        Undecodable,
+        PartRefused,
+    }
+    let cases = [
+        (true, Case::Refused),
+        (true, Case::Undecodable),
+        (true, Case::PartRefused),
+        (false, Case::Refused),
+        (false, Case::Undecodable),
+    ];
+    for (n, (of_board, case)) in (101..).zip(cases) {
+        // Other tests run the same patterns at the same time.
+        let board = BOARD
+            .replace("s.n=100", &format!("s.n={n}"))
+            .replace(
+                "export const Board",
+                &format!(
+                    "const Count = pattern((s:PatternState<{{n:number}}>)=>({{
+    [UI]:<b>{n}: {{s.n}}</b>
+}}));
+export const Board"
+                ),
+            )
+            .replace("<p>{s.n}</p>", "<p><Count n={s.n}/></p>");
+        let view = VIEW.replace("s.saved=6", &format!("s.saved={n}"));
+        let limits = serde_json::json!({ "sender_role": true });
+        let mut spaces = Spaces::configured(limits, &board, &view, &[]).await;
+        let broken = |s: &Spaces| interrupt(&s.database(s.board), "INSERT ON events");
+        spaces.restart(broken).await;
+        let event = spaces.exported("addOne", []);
+        send(&mut spaces, &event).await;
+        assert_eq!(settled(&mut spaces, &event).await, SettledState::Admitted);
+
+        let shape = if of_board {
+            &spaces.board_shape
+        } else {
+            &spaces.view_shape
+        };
+        let mut plan = PlanHash(shape.plan_hash.0);
+        if case == Case::PartRefused {
+            plan = refused_plans::linked_by(&spaces.database(spaces.board), plan);
+        }
+        let list = match case {
+            Case::Undecodable => &UNREADABLE,
+            Case::Refused | Case::PartRefused => &REFUSED,
+        };
+        list.lock().unwrap().insert(plan);
+        let repaired = |s: &Spaces| repair(&s.database(s.board));
+        spaces.restart(repaired).await;
+        let waited = reply(&mut spaces.tab, event).await;
+        let later = spaces.verb("addOne", []).await;
+        // This handler reads the board before it calls it, and gets the answer
+        // for a removed one.
+        let reads = spaces.verb("addSame", []).await;
+        let class = if of_board {
+            ReasonClass::NotFound
+        } else {
+            ReasonClass::Unavailable
+        };
+        assert_eq!(refused(&reads), Some(class), "{case:?} {reads:?}");
+        if of_board {
+            // Whoever may only send learns the reason too.
+            spaces.role(Some(Role::Sender)).await;
+            let sent = spaces.verb("addOne", []).await;
+            assert_eq!(
+                refused(&sent),
+                Some(ReasonClass::Unavailable),
+                "{case:?} {sent:?}"
+            );
+            spaces.role(None).await;
+            let hidden = spaces.verb("addOne", []).await;
+            assert_eq!(
+                refused(&hidden),
+                Some(ReasonClass::NotFound),
+                "{case:?} {hidden:?}"
+            );
+            spaces.role(Some(Role::Writer)).await;
+        } else {
+            spaces.count(0.0).await;
+        }
+        for called in [&waited, &later] {
+            assert_eq!(
+                refused(called),
+                Some(ReasonClass::Unavailable),
+                "{case:?} {called:?}"
+            );
+        }
+
+        list.lock().unwrap().remove(&plan);
+        spaces.restart(|_| ()).await;
+        let called = spaces.verb("addOne", []).await;
+        assert_eq!(refused(&called), None, "{case:?} {called:?}");
+        spaces.count(1.0).await;
+        spaces.stop().await;
+    }
 }
 
 /// Reading the board opens it. The view gets no request.

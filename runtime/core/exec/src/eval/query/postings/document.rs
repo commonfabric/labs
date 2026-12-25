@@ -452,8 +452,10 @@ impl Site {
                 components.extend(fields.iter().map(|f| Some(*f)).zip(rest.iter().copied()))
             }
             Texts::Functions(_) => components.extend(
-                rest.chunks_exact(2)
-                    .map(|pair| (Some(FieldId(pair[0])), pair[1])),
+                rest.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[field, text]| (Some(FieldId(field)), text)),
             ),
         }
         components

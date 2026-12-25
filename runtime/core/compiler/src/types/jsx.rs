@@ -1147,7 +1147,7 @@ pub(crate) fn verb_attribute(name: &str) -> String {
         "on{}{}",
         chars
             .next()
-            .map(|c| c.to_uppercase().to_string())
+            .map(|c| commonfabric_core_oplib::casing::uppercase(c.encode_utf8(&mut [0; 4])))
             .unwrap_or_default(),
         chars.as_str()
     )

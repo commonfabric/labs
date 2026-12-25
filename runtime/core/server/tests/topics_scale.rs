@@ -105,7 +105,9 @@ async fn submit(
     // Each allocation carries a site, its ordinal, and the committed row ID.
     assert_eq!(allocations.len(), 4 + count * 72);
     let rows = allocations[4..]
-        .chunks_exact(72)
+        .as_chunks::<72>()
+        .0
+        .iter()
         .enumerate()
         .map(|(i, a)| {
             assert_eq!(u64::from_le_bytes(a[32..40].try_into().unwrap()), i as u64);
