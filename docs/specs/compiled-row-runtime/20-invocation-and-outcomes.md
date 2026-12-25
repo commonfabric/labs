@@ -112,10 +112,12 @@ a restart and through a restore that the restore journal covers
   contract_ is its event type and the requirements a caller has to meet
   (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
   target's lineage runs, the server compares the verb's argument contract in
-  the two plans. Where the verb is still exported under its permanent
-  identifier and the contracts are equal, the event runs under the plan the
-  lineage runs. Where they differ, or the server no longer holds the stated
-  plan, the outcome is `plan-changed`. A difference of the hash alone
+  the two plans. It matches the arguments by name (XSPACE-38). Where the verb
+  is still exported under its permanent identifier, the matched arguments have
+  equal types and requirements, and every other argument of the later plan is
+  optional, the event runs under the plan the lineage runs. Each value goes to
+  the argument of the same name. Otherwise, or where the server no longer holds
+  the stated plan, the outcome is `plan-changed`. A difference of the hash alone
   refuses nothing. An event that names a bound handler is compared by the
   verb that handler exports in the stated plan, and it runs that handler or
   none. Where the plan the lineage runs exports the verb through another
@@ -580,6 +582,10 @@ identifier and the step, and it keeps no journal.
   the event, it runs under the new plan and commits. Where it does not,
   the outcome is `plan-changed`, it is recorded, and a redelivery returns
   it.
+  An upgrade adds an optional argument whose name sorts before the others. An
+  event from the older page commits, and each value is in the field of its
+  name. An upgrade that renames two arguments of one type gives such an event
+  `plan-changed`, also where the order of the names is another one.
   A press of a button commits, its response is lost, and an upgrade makes
   the verb of the button's handler an export of another handler. The same
   event sent again gets its recorded outcome, and a new press from the older
