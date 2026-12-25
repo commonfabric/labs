@@ -375,7 +375,15 @@ impl Machine<'_, '_, '_> {
                 return self.select(payload);
             }
             LabelMeets { requirement, .. } => {
-                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+                let mut met = false;
+                for value in crate::cfc::layers(&value) {
+                    self.operand(&value.label)?;
+                    met = self.meets_requirement(*requirement, &value.label)?;
+                    if met {
+                        break;
+                    }
+                }
+                Value::Bool(met)
             }
             BlobType { .. } | BlobSize { .. } => {
                 let Value::Blob(file) = &*value.value else {
@@ -781,7 +789,7 @@ impl Machine<'_, '_, '_> {
                             .get(&interface)
                             .ok_or_else(Failure::invalid_plan)?
                             .outputs[&field];
-                        self.check_integrity(output.ty.requires_integrity, &value.label)?;
+                        self.check_integrity(output.ty.requires_integrity, &value)?;
                     }
                     if kind == LibraryOpId::MEMBER_VALUE || kind == LibraryOpId::MEMBER_VIEW {
                         // Selection contributes confidentiality. The direct export

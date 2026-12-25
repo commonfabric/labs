@@ -166,3 +166,68 @@ export const Page = pattern((s:PatternState<State>)=>({{[UI]:<main><i>Around</i>
         }
     }
 }
+
+/// Parts whose inputs are optional or a union, and require the author of the
+/// text. The viewer writes `text`, `shape` and `lines`.
+const WRAPPED: &str = r#"
+type Shape = {kind:"named";name:string}|{kind:"counted";n:number};
+const Plain = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`plain ${s.text ?? "nothing"}`}</p>}));
+const Chosen = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`chosen ${s.text ?? "nothing"}`}</p>}));
+const Present = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`present ${s.text ?? "nothing"}`}</p>}));
+const Changed = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`changed ${s.text ?? "nothing"}`}</p>}));
+const Absent = pattern((s:PatternState<{text?:RequiresIntegrity<string,Author>}>)=>({[UI]:<p>{`absent ${s.text ?? "nothing"}`}</p>}));
+const Union = pattern((s:PatternState<{shape:RequiresIntegrity<Shape,Author>}>)=>({[UI]:<p>{s.shape.kind==="named" ? `union ${s.shape.name}` : "counted"}</p>}));
+const Lines = pattern((s:PatternState<{lines?:RequiresIntegrity<string[],Author>}>)=>({[UI]:<p>{`lines ${s.lines===undefined ? "nothing" : s.lines.join(" ")}`}</p>}));
+type State = {
+    text:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"empty">,typeof write>>;
+    shape?:AuthoredByCurrentUser<WriteAuthorizedBy<Shape,typeof write>>;
+    lines:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string[],[]>,typeof write>>;
+    flag:Default<boolean,true>;
+    secret:Private;
+    kinds:Default<{kind:Kind}[],[]>;
+};
+const write = handler<{text:string},Pick<State,"text"|"shape"|"lines">>(({text},s)=>{s.text=text;s.shape={kind:"named",name:text};s.lines=[text];});
+export const Page = pattern((s:PatternState<State>)=>({
+    write:write(s),
+    [UI]:<main>
+        <Plain text={s.text}/>
+        <Chosen text={s.flag ? s.text : "other"}/>
+        <Present text={s.flag ? s.text : undefined}/>
+        <Changed text={s.flag ? `${s.text}!` : undefined}/>
+        <Absent text={s.flag ? undefined : s.text}/>
+        <Lines lines={s.flag ? s.lines : undefined}/>
+        {s.shape===undefined ? null : <Union shape={s.shape}/>}
+        {s.kinds.map(row=><row.kind text={s.text} secret={s.secret}/>)}
+    </main>
+}));
+export default Page;
+"#;
+
+/// The browser composes the parts of the first page, and the server those of the
+/// second.
+#[tokio::test]
+async fn a_part_shows_an_optional_value_or_a_union_that_has_its_required_author() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let added = "{s.kinds.map(row=><row.kind text={s.text} secret={s.secret}/>)}";
+    assert!(WRAPPED.contains(added));
+    for (n, source) in [(1, WRAPPED.replace(added, "")), (11, WRAPPED.into())] {
+        let source = format!("{SHARED}{source}");
+        let lock = save_with(&mut owner, space, &source, n, lineage(n)).await;
+        let app = instance(&mut owner, space, &lock, n + 1, &[]).await;
+        call(&mut owner, app, "write", n + 2, text("text", "written")).await;
+        let (_, shown) = Tab::open(&server, "Page", app, &lock).await;
+        let texts = [
+            "plain written",
+            "chosen written",
+            "present written",
+            "lines written",
+            "union written",
+        ];
+        assert_eq!(texts.map(|text| paints(&shown, text)), [true; 5], "{n}");
+        // No one wrote the changed text or the absent one.
+        let others = ["changed", "absent"];
+        assert_eq!(others.map(|text| paints(&shown, text)), [false; 2], "{n}");
+    }
+}

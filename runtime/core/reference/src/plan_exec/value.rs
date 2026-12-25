@@ -187,6 +187,17 @@ const _: () = assert!(
 );
 
 impl Datum {
+    /// A value, and then the values inside it if it is optional or a union. It
+    /// meets a requirement for integrity if one of them does (LABEL-92). A wrapper
+    /// that an expression makes has a label of its own, without the evidence of the
+    /// value inside. A stored one has the evidence of its field.
+    pub(super) fn layers(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |value| match &*value.value {
+            Value::Some(inner) | Value::Union { payload: inner, .. } => Some(inner),
+            _ => None,
+        })
+    }
+
     /// Gives the form that a `Map` key or a `Set` element is kept in.
     pub(super) fn without_negative_zero(mut self) -> Self {
         fn found(value: &Value) -> bool {

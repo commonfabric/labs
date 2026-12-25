@@ -79,6 +79,17 @@ pub fn integrity_floor(
     Ok(floor)
 }
 
+/// A value, and then the values inside it if it is optional or a union. It
+/// meets a requirement for integrity if one of them does (LABEL-92). A wrapper
+/// that an expression makes has a label of its own, without the evidence of the
+/// value inside. A stored one has the evidence of its field.
+pub fn layers(value: &Datum) -> impl Iterator<Item = &Datum> {
+    std::iter::successors(Some(value), |value| match &*value.value {
+        Value::Some(inner) | Value::Union { payload: inner, .. } => Some(inner),
+        _ => None,
+    })
+}
+
 /// Returns true if each value that a page gives to an input of `part` has the
 /// integrity that the input requires, by the floors of the part (§8.10.3,
 /// `08-10-validation-at-boundaries.md`).
@@ -91,9 +102,9 @@ pub fn meets_requirements(
     let met = inputs.iter().all(|(id, value)| {
         let required = part.inputs.get(id).and_then(|i| i.requires_integrity);
         required.is_none_or(|policy| {
-            floors
-                .get(&policy)
-                .is_some_and(|floor| labels.satisfies_integrity_id(floor, &value.label) == Ok(true))
+            floors.get(&policy).is_some_and(|floor| {
+                layers(value).any(|v| labels.satisfies_integrity_id(floor, &v.label) == Ok(true))
+            })
         })
     });
     if !met {

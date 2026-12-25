@@ -131,7 +131,7 @@ impl Machine<'_, '_, '_> {
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
         self.use_read_label(&value.label)?;
-        self.check_field_integrity(&definition.ty, &value.label)?;
+        self.check_integrity(definition.ty.requires_integrity, &value)?;
         self.remember_representation(&value)?;
         let observed = self.operation_label()?;
         value.label = self.overwrite_label(&observed, &value.label)?;
@@ -175,7 +175,7 @@ impl Machine<'_, '_, '_> {
             .transpose()?
             .and_then(|verb| verb.caller_requirements);
         if let Some(id) = requirement {
-            self.check_integrity(Some(id), &event.ok_or(RunFault::InvalidValue)?.label)?;
+            self.check_integrity(Some(id), event.ok_or(RunFault::InvalidValue)?)?;
         }
         let Some(TypeDef::Row { fields }) =
             self.plan.types.get(handler.argument_row_type.0 as usize)
@@ -202,7 +202,7 @@ impl Machine<'_, '_, '_> {
         if field.optional && matches!(*value.value, Value::Undefined) {
             return Ok(());
         }
-        self.check_field_integrity(field, &value.label)?;
+        self.check_integrity(field.requires_integrity, value)?;
         if field.requires_integrity.is_some() {
             self.remember_representation(value)?;
         }
@@ -224,11 +224,12 @@ impl Machine<'_, '_, '_> {
 
     /// Retains evidence only for the exact reference witnessed in this run.
     fn remember_representation(&mut self, value: &Datum) -> Step<()> {
-        let inner = match &*value.value {
-            Value::Some(child) => &*child.value,
-            value => value,
+        let Some(Value::Reference(Reference::Row(key))) =
+            value.layers().last().map(|inner| &*inner.value)
+        else {
+            return Ok(());
         };
-        if let Value::Reference(Reference::Row(key)) = inner {
+        for value in value.layers() {
             for atom in self.labels.resolve(&value.label)?.integrity() {
                 if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
                     let prior = self.represented_rows.insert(key.clone(), subject.clone());
@@ -241,27 +242,21 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    /// Applies the field's integrity requirement to its stored evidence.
-    pub(super) fn check_field_integrity(
-        &mut self,
-        field: &FieldType,
-        label: &TimedLabel,
-    ) -> Step<()> {
-        self.check_integrity(field.requires_integrity, label)
-    }
-
     /// Withholds a required-integrity argument or field at the read boundary.
     pub(super) fn check_integrity(
         &mut self,
         requirement: Option<PolicyId>,
-        label: &TimedLabel,
+        value: &Datum,
     ) -> Step<()> {
         if let Some(requirement) = requirement {
-            self.operand(label)?;
-            self.branch_on()?;
-            if !self.meets_requirement(requirement, label)? {
-                return Err(RunFault::ReadRefused.into());
+            for value in value.layers() {
+                self.operand(&value.label)?;
+                self.branch_on()?;
+                if self.meets_requirement(requirement, &value.label)? {
+                    return Ok(());
+                }
             }
+            return Err(RunFault::ReadRefused.into());
         }
         Ok(())
     }
@@ -529,7 +524,7 @@ impl Machine<'_, '_, '_> {
         requirement: Option<PolicyId>,
         value: Datum,
     ) -> Step<Datum> {
-        match self.check_integrity(requirement, &value.label) {
+        match self.check_integrity(requirement, &value) {
             Ok(()) => Ok(value),
             Err(super::Failure::Run(RunFault::ReadRefused)) => Ok(Datum::new(
                 Value::Reason(UnavailableReason::Refused),
