@@ -101,6 +101,8 @@ for name in "$@"; do
       run=(python3 -I "$here/rows/one-index-set/one_index_set.py" "$old" "$cf") ;;
     one-index-set-large) what="The same with 200,000 lines"
       run=(env FILL=400 python3 -I "$here/rows/one-index-set/one_index_set.py" "$old" "$cf") ;;
+    half-index) what="A text index whose build was killed, opened by either program"
+      run=(python3 -I "$here/rows/half_index.py" "$old" "$cf") ;;
     way-back) what="The way back to $commit with a wish that has no value"
       run=(python3 -I "$here/rows/way_back_beside_a_wish.py" "$old" "$cf") ;;
     while-saving) what="What others notice while a save builds an index"
