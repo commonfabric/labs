@@ -11,18 +11,19 @@ permissions:
   contents: read
 
 env:
-  HEAD: ebd737d9f643a3b15bf20f538cf7a96bd9af2790
+  HEAD: f2182e1a1a8f80e1654873c4a883af7bed30e4df
   MAIN: 314a2cb28d67a8be0f228cb266a213d809b0e452
 
 jobs:
   measure:
-    name: "measure ${{ matrix.sources }}"
+    name: "measure ${{ matrix.part }} ${{ matrix.sources }}"
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         sources: [main, change]
+        part: [measure_a_page_that_reads_instances, measure_a_page_of_notes_that_read_each_other, measure_a_page_that_gets_a_later_pattern]
     steps:
       - name: 📥 Check out the measurement
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,4 +46,18 @@ jobs:
         run: cargo test --release --locked --no-run -p commonfabric-core-server --test space_admin_wire
       - name: ⏱️ Measure
         working-directory: runtime/core
-        run: cargo test --release --locked -p commonfabric-core-server --test space_admin_wire measure_a_page -- --nocapture --test-threads=1
+        run: cargo test --release --locked -p commonfabric-core-server --test space_admin_wire ${{ matrix.part }} -- --nocapture --test-threads=1
+
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD }}
+          persist-credentials: false
+      - name: 📎 Clippy
+        working-directory: runtime/core
+        run: |
+          rustup component add clippy
+          cargo clippy --locked -p commonfabric-core-ir -p commonfabric-core-exec -p commonfabric-core-server --all-targets -- -D warnings
