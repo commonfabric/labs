@@ -157,8 +157,10 @@ servers. If a format has no place for the label, add the place.
 - *Text that a person types* is written by that person and has no limit of its
   own. It takes the limit of the field that stores it. If that limit names "the
   person who stores it", the person is fixed at that moment, and does not become
-  whoever reads. A text that a click passes along keeps its author, and so does
-  a copy.
+  whoever reads. In a list with such a limit, the row keeps the readers that it
+  got when it was added. What is written into it later has the same readers, and
+  a field can limit them further. A text that a click passes along keeps its
+  author, and so does a copy.
 
 **3. A value is withheld by itself, and nothing else is.** When a person may not
 read one value, or one value is unavailable, the page says so in its place. The
@@ -171,7 +173,11 @@ reads: in the result of a tool, each row and each field keeps its own label.
 
 A field that declares no readers stores a value whatever limits it has, and the
 value keeps them. A field that declares its readers refuses a value that they
-may not read, unless a declared release covers it.
+may not read, unless a declared release covers it. The declaration hides the
+value, and not whether there is one: whoever may know the row sees the default
+or "No note yet" until somebody stores a value. So what decides that one appears
+has to be something that all of them may read. A value that is cleared for a
+reason that somebody may not read stays "not shown" to them.
 
 **4. Where a value is stored does not say who may read it.**
 

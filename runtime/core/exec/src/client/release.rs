@@ -782,13 +782,14 @@ impl Release<'_> {
         let delivered = views::restore(plan, views, &mut dictionary)?;
         for output in delivered.values() {
             for clearance in [sub.session.clearance(), &sub.display] {
+                let existence = output.as_ref().map_or_else(|f| &f.label, |o| &o.existence);
                 if !dictionary
-                    .can_access_id(clearance, &output.existence)
+                    .can_access_id(clearance, existence)
                     .map_err(|_| Refusal::Refused)?
                 {
                     return Err(cfc::Cause::Clearance.refused());
                 }
-                for row in &output.rows {
+                for row in output.iter().flat_map(|o| &o.rows) {
                     if !cfc::readable(&row.record, clearance, &mut dictionary)
                         .map_err(|_| Refusal::Refused)?
                     {
