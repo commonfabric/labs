@@ -849,7 +849,9 @@ impl Directory {
         self.shared.deliveries.available_permits()
     }
 
-    pub(crate) async fn shutdown(&self) {
+    /// Ends the background work. Dropping the directory then releases its lock at
+    /// once, so that another server can open it.
+    pub async fn shutdown(&self) {
         self.shared.stop.cancel();
         self.shared.tasks.close();
         self.shared.tasks.wait().await;
