@@ -14,17 +14,25 @@ const MOST: usize = 17;
 /// What the place of an instance or a part shows that is not drawn.
 const NOT_DRAWN: &str = "This item is not available.";
 
-/// A root that offers the instances added to it as `c0`, `c1`, and so on.
-fn home() -> String {
+/// What a card gives to the one that finds it.
+const CARD: &str = "{title:string;finds:string}";
+/// The same, with a query and a list.
+const CARD_THAT_ANSWERS: &str =
+    "{title:string;finds:string;hit:(q:{of:string})=>string;names:{name:string}[]}";
+
+/// A root that offers the instances of the type `card` added to it as `c0`, `c1`, and
+/// so on.
+fn home(card: &str) -> String {
     let offers = (0..MOST + 4).map(|n| format!("c{n}:s.cards.at({n})?.card,"));
     r#"
 import {pattern,handler,type PatternState,type InstanceRef,type Default} from "@commonfabric/pattern-language";
-type Card = {title:string;finds:string};
+type Card = CARD;
 type State = {cards:Default<{card:InstanceRef<Card>}[],[]>};
 const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.cards.push({card});});
 export const Home = pattern((s:PatternState<State>)=>({OFFERS add:add(s)}));
 "#
     .replace("OFFERS", &offers.collect::<String>())
+    .replace("CARD", card)
 }
 
 /// A card that finds another through a lookup, or that stores a reference to it
@@ -97,11 +105,19 @@ impl Cards {
     }
 
     async fn of(cards: &[(u8, &str, &str)], card: impl Fn(&str) -> String) -> Self {
+        Self::offered(CARD, cards, card).await
+    }
+
+    async fn offered(
+        kind: &str,
+        cards: &[(u8, &str, &str)],
+        card: impl Fn(&str) -> String,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("creation.json"), r#"{"default":8}"#).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
-        let source = home();
+        let source = home(kind);
         let modules = [("main.tsx", source.as_str())];
         let (frame, _, space) =
             install_instance_of(&server, 1, 1, "main.tsx", &modules, |_| [].into(), true).await;
@@ -593,5 +609,126 @@ export const Page = pattern((s:PatternState<State>)=>({
     let (_, page) = Tab::open(&cards.server, "a wrapper", app, &lock).await;
     for shown in ["found Grace, .", "stored Grace, ."] {
         assert_eq!(times(&page, shown), 1, "{shown}");
+    }
+}
+
+/// A query and a list that a wrapper takes from an instance that is not read are
+/// missing alone, also where the page does not ask for them. The wrapper is found, and
+/// stored.
+#[tokio::test]
+async fn a_query_and_a_list_are_missing_alone_where_the_trail_ends() {
+    let shown = |card: &str| {
+        r#"
+        <li>{ABSENT ? "nothing" : "asked "+CARD.title+", "+(isUnavailable(CARD.hit({of:"hit "})) ? "." : CARD.hit({of:"hit "}))}</li>
+        <li>{ABSENT ? "nothing" : "answer "+CARD.hit({of:"hit "})}</li>
+        <li>{ABSENT ? "nothing" : isUnavailable(CARD.names) ? "no list" : "a list"}</li>
+        <ul>{ABSENT ? null : CARD.names.map(row=><li>{"entry "+row.name}</li>)}</ul>"#
+            .replace("ABSENT", "CARD===undefined")
+            .replace("CARD", card)
+    };
+    let page = |_: &str| {
+        r#"
+import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Default,type Wish} from "@commonfabric/pattern-language";
+type Card = CARD;
+type State = {title:string;names:Default<{name:string}[],[]>;found?:Wish<InstanceRef<Card>,"home","c1">;stored?:InstanceRef<Card>};
+const keep = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.stored=card;});
+const name = handler<{},State>((_,s)=>{s.names.push({name:s.title});});
+export const Page = pattern((s:PatternState<State>)=>({
+    keep:keep(s), name:name(s), title:s.title, finds:"itself", names:s.names,
+    hit:(q:{of:string})=>q.of+s.title,
+    [UI]: <ol><li>{s.title}</li>FOUNDSTORED<li>end</li></ol>
+}));
+"#
+        .replace("CARD", CARD_THAT_ANSWERS)
+        .replace("FOUND", &shown("s.found"))
+        .replace("STORED", &shown("s.stored"))
+    };
+    let mut cards = Cards::offered(CARD_THAT_ANSWERS, &[(1, "Ada", "c1")], page).await;
+    let (app, lock) = cards.cards[0].clone();
+    call(&mut cards.owner, app, "name", 69, vec![]).await;
+    let source = WRAPPER.replace(
+        "{finds:string}",
+        &CARD_THAT_ANSWERS.replace("title:string;", ""),
+    );
+    let wrapper = pattern(&mut cards.owner, cards.space, &source, 70).await;
+    let bindings = [
+        ("page", Value::Ref(app.1)),
+        ("title", Value::text(&"Grace".into())),
+    ];
+    let wrapper = instance(&mut cards.owner, cards.space, &wrapper, 71, &bindings).await;
+    cards.offer(wrapper, 1).await;
+    let card = vec![("card", Argument::Handle(wrapper.1))];
+    call(&mut cards.owner, app, "keep", 72, card).await;
+    let (_, page) = Tab::open(&cards.server, "a query", app, &lock).await;
+    let texts = [
+        ("asked Grace, .", 2),
+        ("no list", 2),
+        ("answer ", 0),
+        ("entry ", 0),
+        ("hit ", 0),
+        ("nothing", 0),
+        ("Ada", 1),
+        ("end", 1),
+    ];
+    for (text, expected) in texts {
+        assert_eq!(times(&page, text), expected, "{text}");
+    }
+}
+
+/// The same for cards that are bound when they are made. The last but one of the levels
+/// asks a wrapper on the last one, whose query comes from the level below.
+#[tokio::test]
+async fn a_query_below_the_last_level_leaves_the_page_that_asks_for_it() {
+    let source = r#"
+import {pattern,UI,isUnavailable,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card = CARD;
+export const Page = pattern((s:PatternState<{title:string;card:InstanceRef<Card>}>)=>({
+    title:s.title, finds:s.title+READ, [UI]: <ol><li>{s.title+READ}</li><li>end</li></ol>
+}));
+"#;
+    let ends = r#"
+import {pattern,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+    title:s.title, finds:"itself", hit:(q:{of:string})=>q.of+s.title
+}));
+"#;
+    let answers = "{title:string;finds:string;hit:(q:{of:string})=>string}";
+    let mut cards = Cards::of(&[], wide).await;
+    let space = cards.space;
+    let owner = &mut cards.owner;
+    let step = source.replace("CARD", CARD).replace(
+        "READ",
+        r#"(isUnavailable(s.card.finds) ? "." : s.card.finds)"#,
+    );
+    let step = pattern(owner, space, &step, 20).await;
+    let ends = pattern(owner, space, ends, 21).await;
+    let wrapper = WRAPPER.replace(
+        "{finds:string}",
+        "{finds:string;hit:(q:{of:string})=>string}",
+    );
+    let wrapper = pattern(owner, space, &wrapper, 22).await;
+    let title = |name: &str| ("title", Value::text(&name.into()));
+    let last = instance(owner, space, &ends, 23, &[title("b")]).await;
+    let bindings = [("page", Value::Ref(last.1)), title("w")];
+    let wrapper = instance(owner, space, &wrapper, 24, &bindings).await;
+    let guarded =
+        r#"s.card.title+(isUnavailable(s.card.hit({of:"hit"})) ? "," : s.card.hit({of:"hit"}))"#;
+    let open = r#"s.card.title+s.card.hit({of:"hit"})"#;
+    for (n, read, end) in [(30, guarded, "qw,"), (60, open, ".")] {
+        let asks = source.replace("CARD", answers).replace("READ", read);
+        let asks = pattern(owner, space, &asks, n).await;
+        let bindings = [("card", Value::Ref(wrapper.1)), title("q")];
+        let mut app = instance(owner, space, &asks, n + 1, &bindings).await;
+        // The wrapper has the last level below these cards and the one that asks.
+        let (tab, page) = Tab::open(&cards.server, "asks", app, &asks).await;
+        assert_eq!(times(&page, "qwhitb"), 1);
+        drop(tab);
+        for level in 0..MOST - 2 {
+            let bindings = [("card", Value::Ref(app.1)), title("a")];
+            app = instance(owner, space, &step, n + 2 + level as u8, &bindings).await;
+        }
+        let (_, page) = Tab::open(&cards.server, "levels", app, &step).await;
+        assert_eq!(times(&page, &format!("{}{end}", "a".repeat(MOST - 2))), 1);
+        assert_eq!(times(&page, "end"), 1);
     }
 }
