@@ -208,8 +208,8 @@ export const select = handler<
       if (target.body === undefined || target.body.author !== issuer) {
         throw new Error("Only the author can edit.");
       }
+      if (s.editing !== target) s.revision = undefined;
       s.editing = target;
-      s.revision = undefined;
       s.picked = undefined;
       s.quote = undefined;
     } else {

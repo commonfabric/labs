@@ -190,6 +190,9 @@ export const drafted = controlTest(
       ada.sees(field("Message", room).value, "Not sent yet"),
       ada.presses(button("Edit", room)),
       ada.fills(field("Message", room), "Hello, all"),
+      // The message keeps its Edit button while its editor is open.
+      ada.presses(button("Edit", room)),
+      ada.sees(field("Message", room).value, "Hello, all"),
       ada.presses(button("Save", room)),
       ada.sees(room.messages, [{ body: { text: "Hello, all" } }]),
       ada.sees(field("Message", room).value, "Not sent yet"),
