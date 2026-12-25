@@ -158,7 +158,7 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. One test, five places | nothing | +120 | It is the test | nothing |
+| 1. The fifth place of `places` | nothing | +120 | It is the test | nothing |
 | 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
 | 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
 | 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
@@ -171,9 +171,9 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 | 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
 
-1. This change uses `places` (`support/places.rs`) and adds what it lacks: two
-   nodes of one deployment as a fifth place, and the list of the rows of the
-   first table that fail. Later changes empty the list.
+1. `places` (`support/places.rs`) runs a test in four places. This change adds
+   the fifth, two nodes of one deployment, and the list of the rows of the first
+   table that fail. Later changes empty the list.
 2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also
    in its unique key. A called verb may call on; the count of steps (VIEW-70)
    ends a circle. Receipts stay for two days, because the clocks of two servers

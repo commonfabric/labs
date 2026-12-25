@@ -842,7 +842,9 @@ fn outer(shape: &Described, outputs: &[(&str, &str)], watched: &BTreeSet<&str>) 
         exports.push(format!("{name}: call_{name}(s)"));
     }
     if shape.exports.iter().any(|export| export.name == "[UI]") {
-        exports.push("[UI]: <main>{s.inner}</main>".into());
+        // `{s.inner}` alone shows nothing for a field that can be absent.
+        let page = "<main>{s.inner === undefined ? null : s.inner}</main>";
+        exports.push(format!("[UI]: {page}"));
     }
     format!(
         r#"import {{ handler, type InstanceRef, once, pattern, type PatternState, UI, type Verb }}

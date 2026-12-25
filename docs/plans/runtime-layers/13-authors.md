@@ -169,8 +169,9 @@ An ordinary pattern needs only these declarations:
    each kind, none on a copy of a real space. _Person:_ the author finds the gap
    first. +240 −30. After 2 and changes 5 and 6 of plan 1.
 
-`places` in `server/tests/support/places.rs` runs the same steps with a pattern
-in one instance, in one space, in two spaces and on two servers.
+`places` in `server/tests/support/places.rs` runs the same steps within one
+instance, between two instances in one space, between two spaces, and between
+two servers.
 
 7. **The documents.** `docs/common/patterns/compiled.md` gets the four
    declarations and loses the advice to label values where they enter.
