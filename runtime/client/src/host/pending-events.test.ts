@@ -59,6 +59,17 @@ function track(store: PendingEventsStore) {
   events().forEach((event, i) => store.track(event, labels[i]));
 }
 
+function committed(clientEventId: string): EventOutcome {
+  return {
+    kind: "committed",
+    clientEventId,
+    generation: 1n,
+    positions: { space: 1n },
+    result: { kind: "withheld" },
+    minted: [],
+  };
+}
+
 async function sent(store: PendingEventsStore, now = 1) {
   const bytes: Bytes[] = [];
   await store.load();
@@ -105,15 +116,6 @@ describe("pending-events", () => {
       };
       return { queue, flush };
     }
-
-    const committed = (clientEventId: string): EventOutcome => ({
-      kind: "committed",
-      clientEventId,
-      generation: 1n,
-      positions: { space: 1n },
-      result: { kind: "withheld" },
-      minted: [],
-    });
 
     it("sends one more event for each answered one, in order", () => {
       const { queue, flush } = waiting();
@@ -581,6 +583,80 @@ describe("pending-events", () => {
       ["bytes", "clientEventId", "instance", "label", "space"],
     );
     expect(await sent(open())).toEqual([encodeMessage(events()[2])]);
+  });
+
+  describe("a change behind one that waits (CLIENT-24)", () => {
+    const [join, tick, publish, note] = ["0a", "0b", "0c", "0d"];
+    const all = [join, tick, publish, note];
+
+    /**
+     * A page with four changes of one space. `publish` depends on `join`. The
+     * server answers `join` with `busy`, and sends nothing for the others.
+     */
+    function page(retryAfterMs: number) {
+      const queue = new PendingEvents();
+      const independentOf = [[], [join], [tick], [join, publish]];
+      const add = (id: string, i: number) => {
+        const event = { ...events()[0], clientEventId: id };
+        queue.add(1, event, undefined, undefined, independentOf[i]);
+      };
+      const flush = (now: number) => {
+        const sent: string[] = [];
+        const retry = queue.flush(now, new Map(), (bytes) => {
+          const event = decodeClientMessage(bytes);
+          if (event.kind === "event") sent.push(event.clientEventId);
+          return true;
+        });
+        return { sent, retry };
+      };
+      const busy = (now: number, id = join, delay = retryAfterMs) =>
+        queue.settle([
+          { kind: "busy", clientEventId: id, retryAfterMs: delay },
+        ], now);
+      add(join, 0);
+      expect(flush(0).sent).toEqual([join]);
+      busy(0);
+      all.slice(1).forEach((id, i) => add(id, i + 1));
+      return { queue, flush, busy };
+    }
+
+    it("is sent after five seconds if it can run first", () => {
+      const { queue, flush, busy } = page(30_000);
+      expect(flush(4999)).toEqual({ sent: [], retry: 5000 });
+      expect(flush(5000)).toEqual({ sent: [tick, note], retry: 30_000 });
+      queue.settle([committed(tick), committed(note)], 5100);
+      expect(flush(29_999).sent).toEqual([]);
+      expect(flush(30_000).sent).toEqual([join, publish]);
+      busy(30_100);
+      busy(30_100, publish, 100);
+      expect(flush(30_200)).toEqual({ sent: [], retry: 60_100 });
+      expect(flush(60_100).sent).toEqual([join, publish]);
+    });
+
+    it("keeps its place if the delay is short or nearly over", () => {
+      const short = page(4000);
+      expect(short.flush(3999)).toEqual({ sent: [], retry: 4000 });
+      expect(short.flush(4000).sent).toEqual(all);
+      const late = page(30_000);
+      expect(late.flush(29_001)).toEqual({ sent: [], retry: 30_000 });
+      expect(late.flush(30_000).sent).toEqual(all);
+    });
+
+    it("waits for an earlier one whose result the page has to ask for", () => {
+      const { queue, flush } = page(30_000);
+      queue.hold(join, true);
+      expect(flush(10_000)).toEqual({ sent: [], retry: undefined });
+      queue.hold(join, false);
+      expect(flush(30_000).sent).toEqual(all);
+    });
+
+    it("is not sent twice when the server answers an earlier one again", () => {
+      const { flush, busy } = page(30_000);
+      expect(flush(5000).sent).toEqual([tick, note]);
+      flush(30_000);
+      busy(30_001);
+      expect(flush(35_001).sent).toEqual([]);
+    });
   });
 
   it("keeps actions separate across principals, deployments and tabs", async () => {

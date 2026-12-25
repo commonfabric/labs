@@ -24,6 +24,16 @@ export const EVENT_WINDOW = 16;
  */
 const LAST_WINDOW = 30;
 
+/**
+ * How long the later events of a space wait with one that was answered `busy`,
+ * also if they can run first. The server holds them back for as long
+ * (SERVER-21), and a short delay then changes no order.
+ */
+const ORDER_MS = 5000;
+
+/** The last part of a delay, in which no later event is sent any more. */
+const LAST_MS = 1000;
+
 /** A miss proves non-execution only inside the retained, continuous history. */
 export function uncertainMiss(
   created: bigint,
@@ -76,6 +86,9 @@ interface Pending {
   /** Earlier events this event depends on. */
   readonly dependencies: readonly string[];
 
+  /** Earlier events that this one can run before (CLIENT-139). */
+  readonly independentOf: ReadonlySet<string>;
+
   /** When this page took on the event, in milliseconds. */
   readonly since: number;
 
@@ -103,6 +116,17 @@ interface Transmission {
 
   /** Earliest time the server permits another attempt. */
   retryAt?: number;
+
+  /** When the server last answered `busy`. */
+  busyAt?: number;
+}
+
+/** The events of one space that wait during a flush. */
+interface Waiting {
+  readonly ids: Set<string>;
+
+  /** When a later event can be sent, if it can run before all of them. */
+  until: number;
 }
 
 /** The actions of one space that have no final answer yet. */
@@ -110,7 +134,7 @@ export interface WaitingActions {
   /** The space whose server decides about them. */
   readonly space: string;
 
-  /** The oldest action. The others wait behind it. */
+  /** The oldest action. */
   readonly first: UnconfirmedAction;
 
   /** How many there are, with the first. */
@@ -164,14 +188,20 @@ export class PendingEvents {
     return this.#events.get(id)?.transmission !== undefined;
   }
 
-  /** Retains the canonical copy of an event the core has produced. */
+  /**
+   * Retains the canonical copy of an event the core has produced. It can be
+   * sent while an earlier one of its space waits only if `independentOf` names
+   * that one.
+   */
   add(
     subId: number,
     event: EventMessage,
     label?: string,
     generation?: bigint,
+    independentOf?: readonly string[],
   ): void {
-    this.#add(subId, event, encodeMessage(event), label, generation);
+    const bytes = encodeMessage(event);
+    this.#add(subId, event, bytes, label, generation, independentOf);
   }
 
   /** Preserves sends made while storage was opening, after the saved prefix. */
@@ -194,7 +224,10 @@ export class PendingEvents {
     return images;
   }
 
-  /** Imports an exact wire image, including fields unknown to this build. */
+  /**
+   * Imports an exact wire image, including fields unknown to this build. The
+   * event keeps its place among those of its space.
+   */
   restore(action: UnconfirmedAction & { held?: true }, bytes: Bytes): void {
     const event = decodeClientMessage(bytes);
     if (
@@ -276,7 +309,7 @@ export class PendingEvents {
     const reload = new Map<string, Set<number>>();
     const removed = new Set<string>();
     const failed = new Set<string>();
-    const retrying = new Set<string>();
+    const busy = new Set<string>();
 
     for (const outcome of outcomes) {
       // A second send of an event can be answered after the event is gone.
@@ -291,6 +324,8 @@ export class PendingEvents {
             transmission.retryAt ?? 0,
             now + outcome.retryAfterMs,
           );
+          transmission.busyAt = now;
+          busy.add(outcome.clientEventId);
         } else if (pending.outstandingSends === 0) {
           removed.add(outcome.clientEventId);
         }
@@ -314,6 +349,7 @@ export class PendingEvents {
       }
     }
 
+    const again = new Map<string, string[]>();
     // A core-produced dependency always points to an earlier event.
     for (const [id, pending] of this.#events) {
       if (
@@ -327,8 +363,12 @@ export class PendingEvents {
         continue;
       }
       if (!transmission) continue;
-      if (transmission.retryAt !== undefined) retrying.add(pending.space);
-      if (retrying.has(pending.space)) transmission.sent = false;
+      const { space, independentOf } = pending;
+      const earlier = again.get(space) ?? [];
+      if (busy.has(id) || !earlier.every((other) => independentOf.has(other))) {
+        transmission.sent = false;
+        again.set(space, [...earlier, id]);
+      }
     }
     return reload;
   }
@@ -490,37 +530,58 @@ export class PendingEvents {
 
   /**
    * Sends ready events in order until the server may have `limit` of them
-   * unread, and returns the next retry deadline. A reply makes room for more,
+   * unread, and returns the next retry deadline. An event that waits keeps
+   * back the later ones of its space, except those that can run before it once
+   * its delay has lasted for a while (CLIENT-24). A reply makes room for more,
    * so the caller flushes again after it settles one.
    */
   flush(
     now: number,
     pausedSpaces: ReadonlyMap<string, ReadonlySet<number>>,
-    send: (bytes: Bytes) => boolean,
+    send: (bytes: Bytes, independentOf: readonly string[]) => boolean,
     { only, limit = EVENT_WINDOW }: {
       only?: ReadonlySet<string>;
       limit?: number;
     } = {},
   ): number | undefined {
-    const waiting = new Set<string>();
+    const waiting = new Map<string, Waiting>();
     let nextRetry: number | undefined;
+    const retry = (at: number) => {
+      if (at < Infinity) nextRetry = Math.min(nextRetry ?? Infinity, at);
+    };
     for (const [id, pending] of this.#events) {
       if (only && !only.has(id)) continue;
-      const { space, transmission } = pending;
-      if (!transmission || waiting.has(space)) continue;
+      const { space, transmission, independentOf } = pending;
+      if (!transmission) continue;
+      const wait = (until: number) => {
+        const known = waiting.get(space);
+        if (known) {
+          known.ids.add(id);
+          known.until = Math.max(known.until, until);
+        } else waiting.set(space, { ids: new Set([id]), until });
+      };
       if (transmission.held || transmission.querying) {
-        waiting.add(space);
+        wait(Infinity);
         continue;
       }
-      if (transmission.sent) continue;
-      if (pausedSpaces.has(space)) continue;
-      if (transmission.retryAt !== undefined && transmission.retryAt > now) {
-        waiting.add(space);
-        nextRetry = Math.min(nextRetry ?? Infinity, transmission.retryAt);
+      if (transmission.sent || pausedSpaces.has(space)) continue;
+      const earlier = waiting.get(space);
+      if (earlier) {
+        const first = earlier.ids.isSubsetOf(independentOf);
+        if (!first || earlier.until > now) {
+          if (first) retry(earlier.until);
+          wait(earlier.until);
+          continue;
+        }
+      }
+      const { retryAt, busyAt = 0 } = transmission;
+      if (retryAt !== undefined && retryAt > now) {
+        retry(retryAt);
+        wait(retryAt - now > LAST_MS ? busyAt + ORDER_MS : retryAt);
         continue;
       }
       if (this.#unread.length >= limit) return nextRetry;
-      if (!send(transmission.bytes)) return nextRetry;
+      if (!send(transmission.bytes, [...independentOf])) return nextRetry;
       this.#unread.push({ id, space, ordered: this.#answered.has(space) });
       transmission.sent = true;
       transmission.attempted = true;
@@ -543,6 +604,7 @@ export class PendingEvents {
     bytes: Bytes,
     label?: string,
     generation?: bigint,
+    independentOf?: readonly string[],
   ): void {
     const id = event.clientEventId;
     if (this.#events.has(id) || event.dependencies.includes(id)) {
@@ -554,6 +616,7 @@ export class PendingEvents {
       subId,
       space: event.space,
       dependencies: [...event.dependencies],
+      independentOf: new Set(independentOf),
       action: label === undefined ? undefined : {
         clientEventId: id,
         space: event.space,
@@ -654,10 +717,18 @@ export class PendingEventsStore {
     return this.#queue.hasUnsent;
   }
 
-  /** Records a gesture before transport, including events paused for a plan. */
-  track(event: EventMessage, label: string, generation?: bigint): void {
+  /**
+   * Records a gesture before transport, including events paused for a plan.
+   * `independentOf` names the earlier events that it can run before.
+   */
+  track(
+    event: EventMessage,
+    label: string,
+    generation?: bigint,
+    independentOf?: readonly string[],
+  ): void {
     if (!label.trim()) throw new TypeError("Invalid pending action");
-    this.#queue.add(0, event, label, generation);
+    this.#queue.add(0, event, label, generation, independentOf);
   }
 
   /** Validates the entire saved queue before making any event replayable. */

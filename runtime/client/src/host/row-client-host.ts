@@ -243,6 +243,7 @@ interface PreparedReview {
   readonly time: number;
   readonly bytes: Bytes;
   readonly event: EventMessage;
+  readonly independentOf?: readonly string[];
 }
 
 interface Job {
@@ -803,7 +804,8 @@ export class RowClientHost {
         (payload) => {
           const result = codec.decodeSubmit(payload);
           if (result.event && result.subId === sub.view.subId) {
-            ready({ sub, positions, turn, time, bytes, event: result.event });
+            const { event, independentOf } = result;
+            ready({ sub, positions, turn, time, bytes, event, independentOf });
           }
         },
         "preview",
@@ -865,7 +867,11 @@ export class RowClientHost {
         return;
       }
       const now = this.#clock.now();
-      const register = (subId: number, invocation: EventMessage) => {
+      const register = (
+        subId: number,
+        invocation: EventMessage,
+        independentOf?: readonly string[],
+      ) => {
         const sub = this.#subscriptions.get(subId);
         if (!sub) return;
         if (mounted && epoch === this.#recoveryEpoch && mounted()) {
@@ -876,6 +882,7 @@ export class RowClientHost {
           evidence ? { ...invocation, evidence } : invocation,
           undefined,
           sub.positions?.generation ?? 0n,
+          independentOf,
         );
         if (epoch === this.#recoveryEpoch && this.#connected) {
           this.#renderer.pendingDisplays.start(
@@ -914,7 +921,7 @@ export class RowClientHost {
               throw new Error("Reviewed invocation changed during commit");
             }
           } else if (result.event && this.#subscriptions.has(result.subId)) {
-            register(result.subId, result.event);
+            register(result.subId, result.event, result.independentOf);
           } else {
             displays.discard(event);
             if (result.event) {
@@ -931,7 +938,7 @@ export class RowClientHost {
       );
       if (preview && dispatched) {
         // A confirmed review already identifies the exact invocation.
-        register(preview.subId, preview.event);
+        register(preview.subId, preview.event, prepared?.independentOf);
         this.#flushEvents();
       } else if (
         dispatched && reply && this.#connected &&
@@ -2322,7 +2329,8 @@ export class RowClientHost {
     const retryAt = this.#pending.flush(
       now,
       this.#reloadingSpaces,
-      (bytes) => this.#options.transport.send(bytes),
+      (bytes, independentOf) =>
+        this.#options.transport.send(bytes, undefined, independentOf),
       { limit },
     );
     if (retryAt !== undefined) {

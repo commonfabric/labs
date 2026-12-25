@@ -295,7 +295,7 @@ export async function mountPattern(
         get welcome() {
           return current.welcome;
         },
-        send(bytes) {
+        send(bytes, _createdAtMs, independentOf) {
           const message = decodeClientMessage(bytes);
           if (message.kind !== "event") return live.send(bytes);
           // The journal owns retransmission after a busy reply.
@@ -314,6 +314,7 @@ export async function mountPattern(
                 ? message
                 : { ...message, branch: sub.branch },
               "Pattern action",
+              independentOf,
             );
           }
           return true;

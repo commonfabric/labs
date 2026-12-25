@@ -365,10 +365,18 @@ export class RowSession {
     }
   }
 
-  /** Registers a replayable core event before its first transmission. */
-  submit(event: EventMessage, label: string) {
+  /**
+   * Registers a replayable core event before its first transmission.
+   * `independentOf` names the earlier events that it can run before.
+   */
+  submit(
+    event: EventMessage,
+    label: string,
+    independentOf?: readonly string[],
+  ) {
     if (this.#paused) throw new Error("Session paused");
-    this.#store.track(event, label, this.#generations.get(event.space));
+    const generation = this.#generations.get(event.space);
+    this.#store.track(event, label, generation, independentOf);
     this.flush();
     this.#changed();
   }

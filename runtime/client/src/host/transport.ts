@@ -793,8 +793,16 @@ export interface RowTransport {
   /** Registers the listener and reports the initial connection state inline. */
   listen(listener: RowTransportListener): () => void;
 
-  /** Sends one message if connected and returns whether it was accepted. */
-  send(bytes: Bytes, createdAtMs?: bigint): boolean;
+  /**
+   * Sends one message if connected and returns whether it was accepted. For
+   * an event, `independentOf` names the earlier ones that it can run before.
+   * A transport that keeps the events itself needs it to order them.
+   */
+  send(
+    bytes: Bytes,
+    createdAtMs?: bigint,
+    independentOf?: readonly string[],
+  ): boolean;
 
   /** Releases the connection permanently. */
   close(): void;

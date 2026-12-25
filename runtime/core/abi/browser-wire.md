@@ -154,7 +154,10 @@ canonical envelopes.
   against the mounted row or one of its reference fields. Missing or ill-typed
   arguments refuse only that gesture. The reply is a render batch followed by an
   optional u32 subscription number and a blob containing the complete CRAB
-  `event` message. The instance identifier names the durable event target.
+  `event` message. After the blob follows a list with the identifiers of the
+  pending events that this one can run before
+  ([CLIENT-139](../../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+  The instance identifier names the durable event target.
   Tagged field 1 carries the 32-byte hash of the plan that supplied the binding.
   The field may occur only once. Outcome tag 4 (`plan-changed`) has no payload
   and cancels prediction for the stale event. The event's `arguments` blob is a
