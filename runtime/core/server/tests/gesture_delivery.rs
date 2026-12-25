@@ -5070,3 +5070,47 @@ export default pattern((s: PatternState<State>) => ({ [UI]: <main>
         app.shutdown().await;
     }
 }
+
+/// The press sets one field and only reads the other. A field that had no value
+/// before the press has none on the server either.
+#[tokio::test]
+async fn a_press_states_each_field_of_the_tab_as_it_was_before_the_handler() {
+    let source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSession, UI } from "@commonfabric/pattern-language";
+interface State {
+  notes: Default<{ text: string }[], []>;
+  kept: PerSession<Default<number, 7>>;
+  changed: PerSession<Default<number, 1>>;
+  first?: PerSession<string>;
+}
+const note = handler<void, State>((_, s) => {
+  const before = s.first === undefined ? "missing" : s.first;
+  s.changed = s.changed * 2;
+  s.first = "set";
+  s.notes.push({ text: `${s.kept} ${s.changed} ${before} ${s.first}` });
+});
+const begin = handler<void, State>((_, s) => {
+  const missing = s.first === undefined;
+  if (missing) s.first = "begun";
+  s.notes.push({ text: `${missing ? "new" : "old"} ${s.first}` });
+});
+const set = handler<void, State>((_, s) => {
+  s.first = "other";
+  s.notes.push({ text: s.first === "other" ? "own" : "found" });
+});
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <button onClick={note(s)}>Note</button><button onClick={begin(s)}>Begin</button>
+  <button onClick={set(s)}>Set</button>{s.notes.map((note) => <p>{note.text}</p>)}
+</main> }));"#;
+    let mut app = Harness::install(compile(source), &[1, 2]).await;
+    let notes = |app: &Harness| texts(app.view(1), "p");
+    app.fire(0, click("Note")).await;
+    app.fire(0, click("Note")).await;
+    assert_eq!(notes(&app), ["7 2 missing set", "7 4 set set"]);
+    app.reload(0).await;
+    app.fire(0, click("Begin")).await;
+    app.fire(0, click("Begin")).await;
+    app.fire(0, click("Set")).await;
+    assert_eq!(notes(&app)[2..], ["new begun", "old begun", "own"]);
+    app.shutdown().await;
+}
