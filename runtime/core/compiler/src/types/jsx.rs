@@ -13,30 +13,9 @@ impl<'a> Checker<'a, '_> {
                     let Some(x) = e.expression.as_expression() else {
                         continue;
                     };
-                    let value = self.expr(x, None)?.present();
-                    let mut inner = &value;
-                    while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
-                        inner = item;
-                    }
-                    if *inner == T::Opaque {
-                        return Err(self.error(x.span(), UNKNOWN));
-                    }
-                    if let T::Temporal(kind) = inner {
-                        return Err(self.error(x.span(), &kind.text()));
-                    }
-                    if matches!(value, T::Principal) {
-                        return Err(self.error(x.span(), "use cf-principal to display a principal"));
-                    }
-                    if let T::Array(item, _) = &value
-                        && item.admits_null()
-                        && item.present().printable()
-                    {
-                        return Err(self.error(
-                            x.span(),
-                            "A view cannot show a list that holds `null`. Write what to show \
-                             for `null`, as in xs.map((x) => x === null ? \"\" : x)",
-                        ));
-                    }
+                    self.place = Some(x.span());
+                    let value = self.expr(x, None)?;
+                    self.showable(x, &value)?;
                 }
                 JSXChild::Spread(x) => {
                     return Err(self.bad(x.span, "use an array expression as a child"));
@@ -45,6 +24,49 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+
+    /// Refuses a value for which a page would show nothing, and says what to
+    /// write instead.
+    pub(super) fn showable(&mut self, x: &'a Expression<'a>, value: &Ty) -> Result<()> {
+        // It stands for a list without rows.
+        if empty_list(x) {
+            return Ok(());
+        }
+        let value = value.present();
+        let mut inner = &value;
+        while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) | T::Available(item) =
+            inner
+        {
+            inner = item;
+        }
+        if *inner == T::Opaque {
+            return Err(self.error(x.span(), UNKNOWN));
+        }
+        if let T::Temporal(kind) = inner {
+            return Err(self.error(x.span(), &kind.text()));
+        }
+        let inside = x.get_inner_expression();
+        let mapped = matches!(inside, Expression::CallExpression(call)
+            if call.callee.as_member_expression().and_then(|m| m.static_property_name())
+                == Some("map"));
+        if let T::Array(item, _) = &value
+            && item.shows_instance()
+            && mapped
+        {
+            let span = inside.span();
+            let place = (self.file.clone(), span.start, span.end);
+            self.facts.shown.insert(place);
+            return Ok(());
+        }
+        if let Some(message) = unshown(&value, inner) {
+            return Err(self.error(x.span(), message));
+        }
+        if matches!(inner, T::Principal | T::CurrentPrincipal) {
+            return Err(self.error(x.span(), "use cf-principal to display a principal"));
+        }
+        Ok(())
+    }
+
     /// Records static application targets by symbol, including namespace exports.
     pub(super) fn application(
         &mut self,
@@ -945,6 +967,52 @@ impl<'a> Checker<'a, '_> {
         }
         c.children(&x.children)?;
         Ok(T::View)
+    }
+}
+
+/// Whether `[]` is written here. As a child it shows nothing.
+pub(crate) fn empty_list(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
+}
+
+/// Says what to write instead of a child for which a page would show nothing.
+/// `item` is what `value` holds if it is a list.
+fn unshown(value: &Ty, item: &Ty) -> Option<&'static str> {
+    let listed = matches!(value, Ty::Array(..));
+    match item {
+        Ty::Row(..) | Ty::Ref(_) | Ty::Record(_) | Ty::Union(_) if !item.printable() => {
+            Some(if listed {
+                "A page cannot show a record. Write what to show of each one, as in \
+                 `items.map((item) => <li>{item.title}</li>)`"
+            } else {
+                "A page cannot show a record. Write the field to show, as in `{item.title}`"
+            })
+        }
+        Ty::Instance(_) if listed => {
+            Some("Write where each instance goes, as in `boards.map((board) => <li>{board}</li>)`")
+        }
+        Ty::Map(..) => Some(
+            "A page cannot show a `Map`. Make a list of its entries, as in \
+             `[...counts].map(([name, count]) => <li>{name}: {count}</li>)`",
+        ),
+        Ty::Set(_) => Some(
+            "A page cannot show a `Set`. Make a list of its entries, as in \
+             `[...tags].map((tag) => <li>{tag}</li>)`",
+        ),
+        Ty::Blob
+        | Ty::Bytes
+        | Ty::Vector(_)
+        | Ty::Regex(_)
+        | Ty::Match(_)
+        | Ty::Headers(_)
+        | Ty::Tuple(_)
+        | Ty::Function(..)
+        | Ty::Verb(_)
+        | Ty::Handler(..)
+        | Ty::Pattern(..) => Some(
+            "A page cannot show this value. Write a text, a number or an element that shows it",
+        ),
+        _ => None,
     }
 }
 
