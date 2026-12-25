@@ -1,0 +1,1 @@
+A contract that changed alone keeps its number without a decision.
