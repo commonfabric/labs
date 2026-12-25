@@ -2172,7 +2172,11 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
         let session = Session::authenticated(
             "ada".into(),
             public.clone(),
-            Default::default(),
+            Clearance::new(
+                &make_principal(0, &[Atom::User("ada".into())]),
+                &[],
+                MemoPosition::default(),
+            ),
             vec![],
             vec![],
             0,
