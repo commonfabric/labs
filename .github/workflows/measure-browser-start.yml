@@ -5,6 +5,7 @@ name: Measure the browser start
 on:
   push:
     branches: [claude/measure-browser-start]
+    paths: [.github/browser-start/once.ts]
 
 permissions:
   contents: read

@@ -1,0 +1,47 @@
+# Prints what a page with a text editor shows of a card that a button connects.
+# This file is on a branch of its own and is not for main.
+name: Editor page
+
+on:
+  push:
+    branches: [claude/measure-browser-start]
+    paths: [.github/browser-start/editor_page.rs]
+
+permissions:
+  contents: read
+
+jobs:
+  editor:
+    name: "editor page on ${{ matrix.tree.name }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        tree:
+          - { name: main, commit: 68eb0c560bd3405ff07c054f5fc82144cd30130d }
+          - { name: "#11140", commit: b71a6c2794ad1bbf862a60cc6ac75804c888fe1b }
+          - { name: "#11149", commit: fb7038a0fd3fee6eb84f6eed5bd93fd33520cceb }
+    steps:
+      - name: 📥 Check out the test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/browser-start
+          persist-credentials: false
+      - run: cp .github/browser-start/editor_page.rs "$RUNNER_TEMP/"
+      - name: 📥 Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.tree.commit }}
+          persist-credentials: false
+      - run: cat "$RUNNER_TEMP/editor_page.rs" >> runtime/core/server/tests/support/instance_bindings.rs
+      - name: ♻️ Restore the runtime's Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: 🧪 Print what the page shows
+        working-directory: runtime/core
+        run: cargo test --locked -p commonfabric-core-server --test space_admin_wire probe_editor_page -- --nocapture

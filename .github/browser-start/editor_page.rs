@@ -10,10 +10,11 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({title:s.title}))
     let reader = r#"
 import {handler,isUnavailable,pattern,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
 type Card = InstanceRef<{title:string}>;
-type State = {card?:Card;body:Default<Text,"">};
+type State = {card?:Card;log:Default<string,"empty">;body:Default<Text,"">};
 const connect = handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+const asks = handler<void,State>((_,s)=>{s.log=s.card===undefined ? "no" : isUnavailable(s.card.title) ? "lacks" : "has";});
 export const Page = pattern((s:PatternState<State>)=>({
-    connect:connect(s),
+    connect:connect(s),ASKS
     [UI]:<div>EDITOR<p>{s.card===undefined?"none":isUnavailable(s.card.title)?"gone":s.card.title}</p></div>
 }));
 "#;
@@ -27,13 +28,31 @@ export const Page = pattern((s:PatternState<State>)=>({
         let kind = message.split(['(', ' ', '{']).next().unwrap().to_owned();
         format!("{kind}{:?}", words.collect::<Vec<_>>())
     };
-    for editing in [false, true] {
-        for before in [true, false] {
+    // The card itself, or a wrapper that passes on the fields of its input.
+    let mut cases = vec![];
+    for kind in ["card", "wrapper", "private wrapper"] {
+        for asks in [false, true] {
+            for before in [true, false] {
+                cases.push((kind, asks, before));
+            }
+        }
+    }
+    for editing in [true, false] {
+        for &(kind, asks, before) in &cases {
             let (dir, server, mut owner, [near, ..]) = three_spaces().await;
             let cards = pattern(&mut owner, near, provider, 1).await;
-            let card = instance(&mut owner, near, &cards, 2, &[("title", text("first"))]).await;
-            let editor = if editing { "<cf-code-editor $value={s.body}/>" } else { "" };
-            let page = pattern(&mut owner, near, &reader.replace("EDITOR", editor), 3).await;
+            let mut card = instance(&mut owner, near, &cards, 2, &[("title", text("first"))]).await;
+            if kind != "card" {
+                let source = wrapping("{title:string}", kind == "private wrapper");
+                let wrapper = pattern(&mut owner, near, &source, 5).await;
+                let named = [("card", Value::Ref(card.1))];
+                card = instance(&mut owner, near, &wrapper, 6, &named).await;
+            }
+            let editor = "<cf-code-editor $value={s.body}/>";
+            let source = reader
+                .replace("EDITOR", if editing { editor } else { "" })
+                .replace("ASKS", if asks { " asks:asks(s)," } else { "" });
+            let page = pattern(&mut owner, near, &source, 3).await;
             let app = instance(&mut owner, near, &page, 4, &[]).await;
             if before {
                 call_connect(&server, dir.path(), near, app, card).await;
@@ -45,14 +64,14 @@ export const Page = pattern((s:PatternState<State>)=>({
             if !before {
                 call_connect(&server, dir.path(), near, app, card).await;
             }
-            let quiet = std::time::Duration::from_secs(8);
+            let quiet = std::time::Duration::from_secs(5);
             while let Ok(message) = tokio::time::timeout(quiet, socket::receive(&mut tab)).await {
                 seen.push(shown(&message));
             }
             let mut again = server.connect(1).await;
             let reply = open_view(&mut again, subscription(app.0, app.1, view)).await;
             println!(
-                "PROBE editor={editing} connected_before_open={before} | {} | opened again {}",
+                "PROBE editor={editing} {kind}, handler reads it={asks}, connected before open={before} | {} | opened again {}",
                 seen.join(" "),
                 shown(&reply)
             );
