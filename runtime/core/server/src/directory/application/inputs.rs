@@ -762,10 +762,12 @@ fn same_roles(
     second: &BTreeMap<InputId, Binding>,
     labels: Option<&LabelStore>,
 ) -> bool {
-    let field = |bindings: &BTreeMap<InputId, Binding>, input| match &bindings.get(input)?.source {
-        Source::Reference(link) => Some((link.instance, link.relation, link.row, link.field)),
-        _ => None,
-    };
+    let field =
+        |bindings: &BTreeMap<InputId, Binding>, input: &InputId| match &bindings.get(input)?.source
+        {
+            Source::Reference(link) => Some((link.instance, link.relation, link.row, link.field)),
+            _ => None,
+        };
     let unlinked = |parameter: &&AtomParameter| {
         let AtomParameter::Input { input } = parameter else {
             return true;
