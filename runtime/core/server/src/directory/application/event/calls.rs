@@ -1125,7 +1125,10 @@ impl Live {
 
     /// The plan with the names of its lock, or `None` if the space no longer has
     /// its source or this build refuses the plan.
-    fn program(&self, hash: PlanHash) -> HostResult<Option<super::super::compose::Program>> {
+    pub(in crate::directory) fn program(
+        &self,
+        hash: PlanHash,
+    ) -> HostResult<Option<super::super::compose::Program>> {
         let Some(files) = self
             .reader
             .borrow_mut()

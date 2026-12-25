@@ -695,6 +695,7 @@ pub(crate) fn build(
             &passed,
             l.graph.budget,
         )?;
+        l.name_arguments(&root)?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
         for (&ty, names) in &l.names {
             if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]
@@ -708,7 +709,6 @@ pub(crate) fn build(
                 );
             }
         }
-        l.name_arguments(&root)?;
         #[cfg(test)]
         inspect(&l.plan, &flows);
         for (id, mut trace) in l.arguments {

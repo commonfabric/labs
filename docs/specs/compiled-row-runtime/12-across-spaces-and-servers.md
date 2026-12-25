@@ -641,7 +641,8 @@ fields may carry.
   consumer's plan expects fails the binding. A verb whose arguments fit at an
   upgrade by their numbers alone, and not by name (XSPACE-38), does not stop
   the upgrade. The binding stays, and a call of that verb has the outcome
-  `plan-changed` until one of the two plans has the names of the other.
+  `plan-changed` until one of the two plans has the names of the other. The
+  save, and a check of it, name both patterns and the verb in a notice.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
