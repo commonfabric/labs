@@ -98,6 +98,24 @@ fn timeless(policy: &BrowserPolicy) -> BrowserPolicy {
     }
 }
 
+/// Whether [`Read::last_change`] and the policy of an instance cover what the
+/// input reads there.
+fn is_row_input(input: &ViewInput) -> bool {
+    matches!(
+        input,
+        ViewInput::Relation { .. }
+            | ViewInput::BindingRelation { .. }
+            | ViewInput::Binding { .. }
+            | ViewInput::ThroughField { .. }
+            | ViewInput::Override { .. }
+            | ViewInput::PolicyPosition
+            | ViewInput::GrantPosition
+            | ViewInput::NextExpiry { .. }
+            | ViewInput::Viewer
+            | ViewInput::View { .. }
+    )
+}
+
 /// The batch of the last change of a control in the reader's tab.
 fn last_control(demand: &Demand) -> u64 {
     let changes = demand.controls.values().map(|(batch, _)| *batch);
@@ -489,7 +507,16 @@ impl Read<'_> {
                 let verified = self.assets.installed_plan(*hash)?.installed.verified();
                 let plan = verified.executable();
                 let settled = !reads_more_than_rows(plan)
+                    && !plan.reads_membership()
                     && plan.inputs.values().all(|input| input.wish.is_none())
+                    && plan
+                        .views
+                        .values()
+                        .all(|view| view.inputs.iter().all(is_row_input))
+                    && plan
+                        .queries
+                        .values()
+                        .all(|query| query.inputs.iter().all(is_row_input))
                     && !plan
                         .views
                         .keys()
