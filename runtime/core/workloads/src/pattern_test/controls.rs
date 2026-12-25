@@ -688,9 +688,7 @@ impl Runner<'_> {
         } else {
             None
         };
-        let person = &self.actors[self.session_principals[actor]].key;
-        let supplier = client::supplied_label(person.did().to_string());
-        let supplier = self.labels.intern(supplier).map_err(debug)?;
+        let supplier = self.supplier(actor)?;
         let (view, projection) = self.control_projection(actor, index)?;
         let plan = self.instances[index].plan.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
@@ -804,7 +802,10 @@ impl Runner<'_> {
                     };
                     args.insert(id.0, datum);
                 }
-                gestures.push((handler, value::supplied(args, &supplier)));
+                gestures.push((
+                    handler,
+                    Datum::new(Value::Record(args), tree.public.clone()),
+                ));
             }
             let mut outcome = None;
             for (handler, arg) in gestures {
@@ -943,14 +944,11 @@ impl Runner<'_> {
                 };
                 args.insert(id.0, datum);
             }
-            // For a reviewed action, the server reads the columns and constants
-            // from the view again, so they keep their labels.
-            let arguments = if review.is_some() {
-                Datum::new(Value::Record(args), supplier.clone())
-            } else {
-                value::supplied(args, &supplier)
-            };
-            gestures.push((handler, arguments, review));
+            gestures.push((
+                handler,
+                Datum::new(Value::Record(args), supplier.clone()),
+                review,
+            ));
         }
         let mut outcome = None;
         for (handler, argument, review) in gestures {

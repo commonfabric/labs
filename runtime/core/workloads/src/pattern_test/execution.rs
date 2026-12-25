@@ -1467,6 +1467,13 @@ impl Runner<'_> {
         Ok(disposition)
     }
 
+    /// The label that the server gives to everything that a person sends.
+    pub(super) fn supplier(&mut self, actor: usize) -> Result<TimedLabel> {
+        let person = &self.actors[self.session_principals[actor]].key;
+        let label = client::supplied_label(person.did().to_string());
+        self.labels.intern(label).map_err(debug)
+    }
+
     /// Runs one event against the current snapshot and commits it. A rule's
     /// event commits together with its marker, or not at all.
     pub(super) fn execute(
@@ -1499,6 +1506,11 @@ impl Runner<'_> {
         // An event with an unavailable argument is refused (VIEW-84).
         if arg.reason().is_some() {
             return Ok(refused(ReasonClass::Invalid));
+        }
+        // The server reads what a reviewed action shows from the view again, so
+        // it keeps its labels. A rule sends what it read.
+        if firing.is_none() && review.is_none() {
+            value::relabel(&mut arg, &self.supplier(actor)?);
         }
         let mut snap = self.snapshot(actor, index)?;
         let plan = self.instances[index].plan.verified();

@@ -7,8 +7,10 @@ fn null() -> Json {
     json!({ "\0null": null })
 }
 
-/// Gives a value, and all that it holds, one label.
-fn relabel(datum: &mut Datum, label: &TimedLabel) {
+/// Gives a value, and all that it holds, one label. The label of the arguments
+/// of a person's event names that person and limits nobody, also for a value
+/// that the page showed under another label.
+pub(super) fn relabel(datum: &mut Datum, label: &TimedLabel) {
     let each = |child: &mut Datum| relabel(child, label);
     match std::rc::Rc::make_mut(&mut datum.value) {
         Value::Record(fields) => fields.values_mut().for_each(each),
@@ -25,14 +27,6 @@ fn relabel(datum: &mut Datum, label: &TimedLabel) {
         _ => {}
     }
     datum.label = label.clone();
-}
-
-/// The arguments of an event that a page sends. The server gives all of them
-/// the label of what the person of the page supplies, also those that the page
-/// showed under another label.
-pub(super) fn supplied(mut fields: PlanTable<u32, Datum>, label: &TimedLabel) -> Datum {
-    fields.values_mut().for_each(|field| relabel(field, label));
-    Datum::new(Value::Record(fields), label.clone())
 }
 
 pub(super) fn evaluate(
