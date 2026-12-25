@@ -708,7 +708,9 @@ impl Projected<'_> {
                     fallback.insert(r);
                     continue;
                 }
-                s.projection_admitted(k, &owner, |id| {
+                let fields = &self.plan.relations[&r].fields;
+                let reads = |id| fields.contains_key(&FieldId(id));
+                s.projection_admitted(k, &owner, reads, |id| {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
