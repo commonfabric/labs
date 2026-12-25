@@ -1,18 +1,14 @@
 [
     {
         "pulls": [
-            "11450"
+            "11204"
         ],
-        "commit": "98ed7deb19e0074bc57f492bc19793e21456aa56",
+        "commit": "ba2acf5f67ca509d8503cc205b01d330889eb467",
         "kinds": [
-            "previous deployment",
-            "own checks"
+            "rust 2/2"
         ],
         "previous": [
             "42d6fba577"
-        ],
-        "extra": [
-            "open-tab"
         ]
     }
 ]
