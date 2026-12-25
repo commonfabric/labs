@@ -151,6 +151,8 @@ enum Scenario {
     /// As `Delegated`, where the server records who wrote the text.
     Recorded,
     Canceled,
+    /// The topic decides which profile the request names.
+    Profiles,
 }
 
 /// The held step can only be awaited while another thread serves the space.
@@ -197,6 +199,11 @@ async fn another_authors_task_is_quoted() {
 #[tokio::test]
 async fn missing_tool_settles_without_a_model_request() {
     run_stock(Scenario::MissingTool).await;
+}
+
+#[tokio::test]
+async fn one_harness_serves_two_profiles_and_ends_a_request_for_a_third() {
+    run_stock(Scenario::Profiles).await;
 }
 
 #[tokio::test]
@@ -399,14 +406,16 @@ pub(super) async fn make_home(client: &mut Client) {
 }
 
 /// Lets the stock worker of `world` run the requests of `issuer`, with `tools`
-/// of the instance `app`. The configured target is the root of their Home.
-/// Only its notice can locate the request queue in the originating space.
+/// of the instance `app`, under `profiles`. The configured target is the root
+/// of their Home. Only its notice can locate the request queue in the
+/// originating space.
 pub(super) fn work_for(
     world: &mut World,
     issuer: u8,
     home: &Address,
     app: &Address,
     tools: &[&str],
+    profiles: &[&str],
 ) {
     let path = world.place.home();
     let now = commonfabric_core_client::now();
@@ -438,7 +447,7 @@ pub(super) fn work_for(
     world.write_profiles();
     let target = commonfabric_core_client::at(home, Entity::Root, vec![]).unwrap();
     world.configure(&json!({"requests": [{
-        "home": true, "profile": "main", "progress_ms": 50,
+        "home": true, "profiles": profiles, "progress_ms": 50, "unlisted_ms": 1,
         "fabric": settings(&target, "journal"),
     }]}));
 }
@@ -496,6 +505,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             let command = if composed { r#"s.command+":""# } else { "s.command" };
             let options = match scenario {
                 Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
+                Scenario::Profiles => {
+                    r#",profile:s.topic==="read"?"reader":s.topic==="cook"?"cook":"",key:s.topic==="read"?1:s.topic==="cook"?2:0,ceiling:[]"#
+                }
                 Scenario::Private | Scenario::Unbounded => "",
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
                 _ => ",ceiling:[]",
@@ -769,6 +781,15 @@ export const Work=pattern((s:PatternState<State>)=>{
         steps.insert(0, calls("send", json!({"text":"acted"})));
     }
     let acts = usize::from(change) + usize::from(composed);
+    if scenario == Scenario::Profiles {
+        steps = ["ordered", "read"]
+            .into_iter()
+            .flat_map(|answer| {
+                let result = json!({"result":{"answer":answer}});
+                [calls("submit_result", result), says("finished")]
+            })
+            .collect();
+    }
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
     let accepts = json!({"ceiling":Label {
@@ -802,9 +823,22 @@ export const Work=pattern((s:PatternState<State>)=>{
         &base,
         &app,
         &["send", "notes", "fabric_read"],
+        if scenario == Scenario::Profiles {
+            &["main", "reader"]
+        } else {
+            &["main"]
+        },
     );
     world.profile.providers.extend(endpoint);
     world.write_profiles();
+    let mut reader = world.profile.clone();
+    reader.model.model = "reading-model".into();
+    if scenario == Scenario::Profiles {
+        world.write_named(&[("main", &world.profile), ("reader", &reader)]);
+        world.configure(&json!({"gateways":{"kit":{"models":{
+            &reader.model.model: { "native_tools": {} },
+        }}}}));
+    }
     if scenario == Scenario::Inputs {
         assert_eq!(inputs["task"]["space"], requests.space().unwrap());
         assert_eq!(inputs["task"]["relation"], inputs["list"]["collection"]);
@@ -829,6 +863,59 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
         }).await.unwrap();
         assert!(world.gateway.recorded().is_empty());
+        drop((stream, serving, worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
+    if scenario == Scenario::Profiles {
+        // The fields of the run are error, pending, progress and result.
+        let mut settled = async |expected: Option<&str>| {
+            timeout(LIMIT, async {
+                loop {
+                    let delivery = stream.next().await.unwrap();
+                    for edit in delivery.changes.into_values().flatten() {
+                        let TypedEdit::Update(row) = edit else {
+                            continue;
+                        };
+                        for field in row.fields {
+                            let Some(V::Record(run)) = field.value else {
+                                continue;
+                            };
+                            let answer = match run.get(&3) {
+                                Some(V::Record(result)) => result.get(&0).cloned(),
+                                _ => None,
+                            };
+                            if run.get(&1) == Some(&V::Bool(false))
+                                && run.contains_key(&0) == expected.is_none()
+                                && answer == expected.map(|text| V::Text(text.into()))
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("Never settled as {expected:?}"));
+        };
+        settled(Some("ordered")).await;
+        for (n, topic, expected) in [(80, "read", Some("read")), (81, "cook", None)] {
+            let changed = call(&mut owner, view("set"), json!({"text":topic}), n).await;
+            assert_eq!(changed["status"], "committed", "{changed}");
+            settled(expected).await;
+        }
+        let models: Vec<_> = world
+            .gateway
+            .recorded()
+            .iter()
+            .map(|entry| {
+                let view = read_request(WireFormat::Responses, &entry.body).unwrap();
+                view.model.unwrap()
+            })
+            .collect();
+        let [main, reader] = [&world.profile, &reader].map(|profile| &profile.model.model);
+        assert_eq!(models, [main, main, reader, reader].map(String::as_str));
         drop((stream, serving, worker, owner));
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
