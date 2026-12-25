@@ -901,7 +901,7 @@ export class RowClientHost {
           reason: { class: "evidence" },
         });
       }).finally(() => {
-        if (!submitted) texts.failed(event);
+        if (!submitted && !left()) texts.failed(event);
       });
     };
   }

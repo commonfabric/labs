@@ -4274,8 +4274,10 @@ for (
     await new Promise<void>((resolve) => queueMicrotask(resolve));
     const sent = !canceled && action !== "refuse";
     expect(f.transport.events()).toHaveLength(sent ? 1 : 0);
-    if (!sent) await returned.promise;
-    expect(restored).toBe(sent ? 0 : 1);
+    // A view that has ended has no field for the text.
+    const kept = !sent && !left;
+    if (kept) await returned.promise;
+    expect(restored).toBe(kept ? 1 : 0);
     if (action === "reconnect") {
       expect(f.notices).toEqual([{
         kind: "Refused",
