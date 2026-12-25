@@ -660,7 +660,12 @@ impl Runner<'_> {
                         } else {
                             row.owner == owner(instance.id, who, def.scope)
                         };
-                        if belongs && row.partition == partition(def.scope, partition_id) {
+                        // An answer that one person may read is in the
+                        // partition of that person, whatever its scope.
+                        let answers = plan.reply(RuleId(relation.0)).is_some();
+                        let of_reader = answers && row.partition == partition_id;
+                        let loaded = row.partition == partition(def.scope, partition_id);
+                        if belongs && (loaded || of_reader) {
                             rows.push(client::ConfirmedRow {
                                 relation,
                                 row: row.into(),
