@@ -6339,6 +6339,8 @@ mod removed_instances;
 mod root_upgrades;
 #[path = "support/stricter_labels.rs"]
 mod stricter_labels;
+#[path = "support/undone_rows.rs"]
+mod undone_rows;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
 
