@@ -782,11 +782,12 @@ ends.
   in a child returns for a row follows these rules too. For `null` a child
   shows nothing and binds no event handlers. A child whose value is `null` or
   absent shows no text, and a boolean shows as `true` or `false`. A list of
-  texts, numbers, or booleans shows them one after the other. Any other value
-  that is no view and no text, such as a row, a record, a `Map`, or bytes, is
-  refused as a child, because a page would show nothing for it. No field,
-  input, event, or output has a view type, and `[UI]` is a key of an object
-  literal and of no written type.
+  texts, numbers, or booleans shows them one after the other, and an element
+  that is absent or `null` adds nothing. Any other value that is no view and no
+  text, such as a row, a record, a `Map`, or bytes, is refused as a child,
+  because a page would show nothing for it. No field, input, event, or output
+  has a view type, and `[UI]` is a key of an object literal and of no written
+  type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its

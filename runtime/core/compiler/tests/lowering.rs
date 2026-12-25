@@ -2106,7 +2106,7 @@ fn a_function_computes_with_null() {
 }
 
 #[test]
-fn a_view_shows_no_text_for_null_and_refuses_a_list_that_holds_it() {
+fn a_view_shows_no_text_for_null_also_in_a_list() {
     let source = |shown: &str| {
         request(&format!(
             r#"
@@ -2125,15 +2125,12 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <p>{{{shown}}}</p> 
         "s.text === '' ? null : <b>some</b>",
         "known(s.text)",
         "nothing(s.text)",
+        "[known(s.text)]",
+        "[nothing(s.text), nothing(s.text)]",
         "null",
     ] {
         accepted(&source(shown));
     }
-    let error = refused(&source("[known(s.text)]"), "Type error");
-    assert!(
-        error.message.contains("a list that holds `null`"),
-        "{error:?}"
-    );
 }
 
 #[path = "fixtures/composites.rs"]
@@ -3292,6 +3289,10 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         ("s.show ? s.tags : null", 0, 0),
         ("s.rows.map((row) => row.name)", 0, 0),
         ("s.rows.map((row) => row.words)", 0, 0),
+        // An absent item or `null` adds nothing.
+        ("s.rows.map((row) => row.nick)", 0, 0),
+        ("s.rows.map((row) => row.both)", 0, 0),
+        ("s.rows.map((row) => [row.name, row.nick])", 0, 0),
         // Each arm shows its own kind of value.
         ("s.show && s.title", 0, 1),
         ("s.show && s.tags", 0, 1),
@@ -3351,6 +3352,16 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         // Only a `map` that stands as a child makes places.
         ("s.rows.map((row) => row.notes).length", 0, 0),
         ("s.rows.map((row) => row.sure).length", 0, 0),
+        ("s.rows.map((row) => [row.sure]).length", 0, 0),
+        ("s.rows.map((row) => [[row.sure], []]).length", 0, 0),
+        ("s.rows.flatMap((row) => [row.sure]).length", 0, 0),
+        ("s.rows.flatMap((row) => [[row.sure]]).length", 0, 0),
+        ("s.rows.map((row) => [row.notes]).length", 0, 0),
+        (
+            "s.rows.flatMap((row) => [row.sure]).map((card) => card.count).length",
+            0,
+            0,
+        ),
         ("s.rows.map((row) => row.notes).at(0)?.count", 0, 0),
         (
             "s.rows.map((row) => row.notes).some((n) => n !== undefined) ? \"yes\" : \"no\"",
@@ -3398,10 +3409,6 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
             "[...counts].map(([name, count])",
         ),
         (
-            "s.rows.map((row) => row.both)",
-            "x === null || x === undefined",
-        ),
-        (
             "s.maybe ?? s.other ?? <b>none</b>",
             "Put what stands after the first `??` or `||` in parentheses",
         ),
@@ -3421,11 +3428,6 @@ export default pattern((s: PatternState<State>) => ({{ [UI]: <main>{{{shown}}}</
         (
             "s.show ? s.title : s.bytes",
             "Write a text, a number or an element",
-        ),
-        ("s.rows.map((row) => row.nick)", "xs.map((x) => x ?? \"\")"),
-        (
-            "s.rows.map((row) => [row.name, row.nick])",
-            "xs.map((x) => x ?? \"\")",
         ),
         (
             "(s.show && s.maybe) || <b>none</b>",

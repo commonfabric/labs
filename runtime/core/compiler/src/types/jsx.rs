@@ -34,18 +34,9 @@ impl<'a> Checker<'a, '_> {
         }
         let value = value.present();
         let mut inner = &value;
-        let mut gap = None;
         while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) | T::Available(item) =
             inner
         {
-            if let T::Array(..) = inner {
-                gap = gap.or(match &**item {
-                    T::Optional(item) if item.admits_null() => Some("null` or `undefined"),
-                    item if item.admits_null() => Some("null"),
-                    T::Optional(_) => Some("undefined"),
-                    _ => None,
-                });
-            }
             inner = item;
         }
         if *inner == T::Opaque {
@@ -72,20 +63,6 @@ impl<'a> Checker<'a, '_> {
         }
         if matches!(inner, T::Principal | T::CurrentPrincipal) {
             return Err(self.error(x.span(), "use cf-principal to display a principal"));
-        }
-        if let Some(gap) = gap
-            && inner.printable()
-        {
-            let shown = match gap {
-                "null" => "x === null ? \"\" : x",
-                "undefined" => "x ?? \"\"",
-                _ => "x === null || x === undefined ? \"\" : x",
-            };
-            let message = format!(
-                "A view cannot show a list that holds `{gap}`. Write what to show for \
-                 `{gap}`, as in xs.map((x) => {shown})"
-            );
-            return Err(self.error(x.span(), &message));
         }
         Ok(())
     }

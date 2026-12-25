@@ -8,7 +8,7 @@ export const shown = test("shows each value in its place", (t) => {
   const owner = t.owner("Ada");
   const subject = Subject({
     tags: ["red", "blue"],
-    rows: [{ name: "Ben" }, { name: "Cleo" }],
+    rows: [{ name: "Ben" }, { name: "Cleo", nick: "Cle" }],
     open: true,
     title: "Plums",
     note: "",
@@ -22,6 +22,7 @@ export const shown = test("shows each value in its place", (t) => {
     owner.sees(control("h5", "", subject).textContent, "Plumsredblue"),
     owner.sees(control("h6", "", subject).textContent, "PlumsBenCleo"),
     owner.sees(control("p", "", subject).textContent, "52Ben!Cleo"),
+    owner.sees(control("ol", "", subject).textContent, "Cle.Cle."),
     owner.sees(control("h1", "", empty).textContent, ""),
     owner.sees(control("h2", "", empty).textContent, ""),
     owner.sees(control("h5", "", empty).textContent, "closed"),

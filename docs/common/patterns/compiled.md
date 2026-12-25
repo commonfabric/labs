@@ -496,9 +496,10 @@ Two results differ from React. A boolean shows as `true` or `false`, so write
 a count of 0, where React shows the 0.
 
 A list of texts, numbers or booleans in braces shows them one after the other,
-with nothing between them. A row, a record, a `Map` or a `Set` cannot stand in
-braces, nor can a list of instances that is no `map`. Write the field to show,
-or a `map` that says what to show of each entry.
+with nothing between them. An entry that is absent or `null` adds nothing. A
+row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
+instances that is no `map`. Write the field to show, or a `map` that says what
+to show of each entry.
 
 The instance can use any pattern that exports the declared fields and a
 `[UI]`. Its controls work as on its own page, except for shared editors and

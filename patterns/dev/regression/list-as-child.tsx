@@ -11,7 +11,7 @@ import {
 
 type State = {
   tags: Default<string[], []>;
-  rows: Default<{ name: string }[], []>;
+  rows: Default<{ name: string; nick?: string }[], []>;
   open: Default<boolean, false>;
   title: Default<string, "">;
   note?: string;
@@ -42,6 +42,10 @@ export default pattern((s: PatternState<State>) => ({
         {s.tags.length || "no tags"}
         {s.rows.map((row) => row.name === "Ben" ? <b>Ben!</b> : row.name)}
       </p>
+      <ol>
+        {s.rows.map((row) => row.nick)}
+        {s.rows.map((row) => [row.nick === undefined ? null : row.nick, "."])}
+      </ol>
     </main>
   ),
 }));

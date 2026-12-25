@@ -2391,14 +2391,7 @@ impl<'a> Lower<'a, '_> {
                 let ty = if name == "filter" {
                     array.ty
                 } else {
-                    match self.graph.checked(&f.file, c.span)?.clone() {
-                        // `scalar` gives the type of a stored list of members.
-                        Ty::Array(item, _) if matches!(&*item, Ty::Instance(_)) => {
-                            let element = self.scalar(&item)?;
-                            self.ty(TypeDef::Array { element })
-                        }
-                        ty => self.scalar(&ty)?,
-                    }
+                    self.made(&self.graph.checked(&f.file, c.span)?.clone())?
                 };
                 f.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new())
             }
@@ -2591,15 +2584,24 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Puts the elements of a list one after the other, as a page shows them.
+    /// An element that is absent or `null` adds nothing.
     pub(super) fn run_together(&mut self, f: &mut Frame, list: Value, item: &Ty) -> Result<Value> {
         self.graph.budget.charge(&f.file, 64)?;
         let string = self.ty(TypeDef::String);
-        let strings = self.map_values(f, list, string, |this, inner, v| match item {
-            Ty::Array(child, _) => this.run_together(inner, v, child),
-            _ => this.stringify(inner, v),
+        let nothing = Literal::String { value: "".into() };
+        let between = self.literal(f, TypeDef::String, nothing.clone());
+        let nothing = self.constant(string, nothing);
+        let item = item.present();
+        let strings = self.map_values(f, list, string, |this, inner, mut v| {
+            if this.admits_null(v.ty) {
+                v = this.absent_if_null(inner, v)?;
+            }
+            let v = this.map_optional(inner, v, |this, inner, v| match &item {
+                Ty::Array(child, _) => this.run_together(inner, v, child),
+                _ => this.stringify(inner, v),
+            })?;
+            this.present_or(inner, v, Some(nothing))
         })?;
-        let value = "".into();
-        let between = self.literal(f, TypeDef::String, Literal::String { value });
         let values = vec![strings, between];
         Ok(self.library(f, Op::ArrayJoin, TypeDef::String, values))
     }
