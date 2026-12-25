@@ -11,6 +11,10 @@ import {
   SessionSockets,
   welcomeServerKey,
 } from "../../src/host/session-sockets.ts";
+import {
+  bindSigningQueue,
+  SigningQueue,
+} from "../../src/host/signing-queue.ts";
 import { PresenceBridge } from "../../src/presence/bridge.ts";
 import {
   type Bytes,
@@ -113,6 +117,16 @@ function fixture() {
     return { channel, received };
   }
   return { open, peers, pool };
+}
+
+/** Opens a session whose messages have an order, as a signing session's do. */
+function signing() {
+  const { open, ...rest } = fixture();
+  const { channel } = open();
+  rest.peers[0].authenticate(0);
+  const queue = new SigningQueue();
+  bindSigningQueue(channel, queue);
+  return { ...rest, open, channel, queue };
 }
 
 /** The key a server sends in the first `welcome` of a connection. */
@@ -697,6 +711,75 @@ describe("SessionSockets", () => {
           expect(channel.readyState).toBe(WebSocket.CLOSED);
         }
         expect(() => open()).toThrow();
+      });
+
+      it("sends a message that a session is still signing before it closes", async () => {
+        const { pool, open, peers: [remote], channel, queue } = signing();
+        const signed = Promise.withResolvers<Bytes>();
+        const sent = queue.next(
+          () => signed.promise,
+          (bytes) => channel.send(bytes),
+        );
+        const before = remote.sent.length;
+        const closed = new Promise((resolve) => {
+          channel.onclose = resolve;
+        });
+
+        pool.close();
+
+        expect(() => open()).toThrow();
+        expect(remote.socket.readyState).toBe(WebSocket.OPEN);
+
+        signed.resolve(encodeMessage({ kind: "unsubscribe", subId: 7 }));
+        await sent;
+        await closed;
+
+        expect(remote.sent.slice(before).map(decodeClientMessage))
+          .toMatchObject([{ kind: "unsubscribe", subId: 7 }]);
+        expect(channel.readyState).toBe(WebSocket.CLOSED);
+        expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
+      });
+
+      it("delivers nothing to a session while it waits for a signature", async () => {
+        const { pool, peers: [remote], channel, queue } = signing();
+        const signed = Promise.withResolvers<Bytes>();
+        const sent = queue.next(
+          () => signed.promise,
+          (bytes) => channel.send(bytes),
+        );
+        let delivered = 0;
+        channel.addEventListener("message", () => delivered++);
+        const reply = encodeControl({
+          kind: "renewed",
+          expires: 200n,
+          renewalNonce: nonce,
+        });
+        remote.deliver(reply);
+        expect(delivered).toBe(1);
+
+        pool.close();
+        remote.deliver(reply);
+
+        expect(delivered).toBe(1);
+        signed.resolve(encodeMessage({ kind: "unsubscribe", subId: 7 }));
+        await sent;
+      });
+
+      it("closes after a signature that fails", async () => {
+        const { pool, peers: [remote], channel, queue } = signing();
+        const failed = queue.next(
+          () => Promise.reject(new Error("No signature")),
+          (bytes) => channel.send(bytes),
+        );
+        const closed = new Promise((resolve) => {
+          channel.onclose = resolve;
+        });
+
+        pool.close();
+
+        await expect(failed).rejects.toThrow("No signature");
+        await closed;
+        expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
       });
     });
   });

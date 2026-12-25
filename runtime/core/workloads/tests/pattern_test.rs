@@ -3234,7 +3234,12 @@ export const items = test("items", t => {
 fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     let body =
         r#"return { addItem, runs: s.items.map(item => agent<string>({ prompt: item.name })) };"#;
-    for reply in [r#"{ error: "Timeout" }"#, r#"{ ok: "not JSON" }"#] {
+    for (reply, error) in [
+        (r#"{ error: "Timeout" }"#, "Agent request failed"),
+        (r#"{ ok: "" }"#, "Agent request failed"),
+        (r#"{ ok: "7" }"#, "Agent request failed"),
+        (r#"{ ok: "No agent ran." }"#, "No agent ran."),
+    ] {
         let report = rule_test(
             "",
             body,
@@ -3245,7 +3250,7 @@ fn an_agent_run_waits_for_its_reply_and_reads_a_failure_as_an_error() {
     mock("harness", {reply}),
     ada.sees(app.runs, [{{ pending: true, error: undefined }}]),
     wait(1),
-    ada.sees(app.runs, [{{ pending: false, error: "Agent request failed" }}])"#
+    ada.sees(app.runs, [{{ pending: false, error: "{error}" }}])"#
             ),
         );
         assert_eq!(report.kind, ResultKind::Passed, "{report}");

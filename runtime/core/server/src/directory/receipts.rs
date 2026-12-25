@@ -791,7 +791,12 @@ impl Live {
                 {
                     return Ok((self.before_admission(peer, class), previous));
                 }
-                if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
+                // A client sends a delegation again if it lost the answer, so
+                // the refusal of one that is already here needs no record.
+                let repeated = verb == SpaceVerbId::RecordDelegation && class == ReasonClass::Guard;
+                if branch.is_some()
+                    || repeated
+                    || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
                     return Ok((rejected(class), previous));
                 }

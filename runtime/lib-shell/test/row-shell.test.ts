@@ -4,6 +4,7 @@ import { changedReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
+import { spy, stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -41,6 +42,7 @@ import {
   decodeRevocation,
   descriptionStatement,
   detachDelegation,
+  DeviceKey,
   encodeDelegation,
   fullScope,
   issueDelegation,
@@ -151,6 +153,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
   const listening = Promise.withResolvers<void>();
   const genesis = Promise.withResolvers<Bytes | undefined>();
   const closed = Promise.withResolvers<void>();
+  const renewed = Promise.withResolvers<string | undefined>();
+  let signingKey: Bytes | undefined;
   class Handshake extends EventTarget {
     override addEventListener(
       ...args: Parameters<EventTarget["addEventListener"]>
@@ -170,9 +174,19 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     },
     send(bytes: Bytes) {
       const open = decodeControl(bytes);
+      if (open.kind === "renew" && signingKey) {
+        const statement = encoder.encode("cf-row/renew-v2\0");
+        renewed.resolve(verifyCose(
+          signingKey,
+          Uint8Array.of(...statement, ...nonce),
+          open.signature,
+        ));
+        return;
+      }
       if (open.kind !== "open" || open.clientKind !== "engine") {
         throw new Error("Expected engine proof");
       }
+      signingKey = open.signingKey;
       genesis.resolve(open.home);
       deliver(boundWelcome(
         {
@@ -204,6 +218,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     listening: listening.promise,
     genesis: genesis.promise,
     closed: closed.promise,
+    /** The key that signed the renewal, as an identifier. */
+    renewed: renewed.promise,
     device,
     deliver,
     welcome: () =>
@@ -647,6 +663,45 @@ describe("Compiled-row shell", () => {
     await listening;
     socket.close();
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+  });
+
+  it("sends no proof on a socket that closed while the device signed it", async () => {
+    const { server, device, socket, listening, welcome } = await handshake();
+    using opened = spy(device, "open");
+    using sent = spy(socket, "send");
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    socket.close();
+
+    await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+    await opened.calls[0].returned;
+    expect(sent.calls).toHaveLength(0);
+  });
+
+  it("renews a device session with the device's key halfway to its end", async () => {
+    const { server, device, socket, listening, renewed, welcome } =
+      await handshake();
+    using time = new FakeTime();
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    await opening;
+
+    time.tick(15_000);
+
+    expect(await renewed).toBe(device.did);
+    socket.close();
   });
 
   it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
@@ -1156,8 +1211,7 @@ describe("Compiled-row shell", () => {
     const data = await savedDevice(storage);
     expect(data.chain).toEqual(records);
     expect(data.principal).toBe(root.did);
-    expect(data.deviceSeed).not.toEqual(seed);
-    const device = new SigningKey(data.deviceSeed);
+    const device = DeviceKey.restore(data.deviceKey);
     const link = decodeDelegation(records[0]);
     expect(link.kind).toBe("represents");
     expect(
@@ -1171,7 +1225,7 @@ describe("Compiled-row shell", () => {
     ).toBe(root.did);
     const restored = (await DeviceIdentity.restore(storage))!;
     const nonce = new Uint8Array(16);
-    const handshake = restored.open(origin, server.did, {
+    const handshake = await restored.open(origin, server.did, {
       kind: "challenge",
       identity: server.did,
       nonce,
@@ -1214,7 +1268,7 @@ describe("Compiled-row shell", () => {
       verifyCose(
         device.publicKey,
         Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
-        restored.renew(nonce).signature,
+        (await restored.renew(nonce)).signature,
       ),
     ).toBe(device.did);
     expect(prompts).toBe(1);
@@ -1233,18 +1287,32 @@ describe("Compiled-row shell", () => {
     expect(prompts).toBe(2);
     const key = "cf.row.device.v1";
     await DeviceIdentity.unlink(storage);
+    const oldSeed = crypto.getRandomValues(new Uint8Array(32));
+    const old = new SigningKey(oldSeed);
+    const statement = encodeDelegation(issueDelegation(new SigningKey(seed), {
+      ...link,
+      delegate: old.did,
+    }));
     storage.setItem(
       key,
       JSON.stringify({
-        ...data,
-        deviceSeed: data.deviceSeed.toHex(),
-        chain: [records[0].toBase64()],
+        principal: root.did,
+        deviceSeed: oldSeed.toHex(),
+        chain: [statement.toBase64()],
       }),
     );
-    expect((await DeviceIdentity.restore(storage))?.principal).toBe(root.did);
+    expect((await DeviceIdentity.restore(storage))?.did).toBe(old.did);
     expect(storage.getItem(key)).toBeNull();
-    expect(await savedDevice(storage)).toEqual(data);
-    await binaryRecords(storage).write(key, { ...data, deviceSeed: seed });
+    const moved = await savedDevice(storage);
+    expect(moved.principal).toBe(root.did);
+    expect(moved.chain).toEqual([statement]);
+    expect(DeviceKey.restore(moved.deviceKey).did).toBe(old.did);
+    // A record whose link names another key opens nothing.
+    await binaryRecords(storage).write(key, {
+      principal: root.did,
+      deviceSeed: seed,
+      chain: moved.chain,
+    });
     await expect(DeviceIdentity.restore(storage)).rejects.toThrow();
     storage.setItem(key, "unreadable");
     await DeviceIdentity.unlink(storage);
@@ -1798,17 +1866,20 @@ describe("T-SHARE-14 room creation", () => {
 
     // 2. Persistent busy refusals stop once maxWaitMs expires.
     {
-      let attempts = 0;
+      using time = new FakeTime();
+      // `FakeTime` leaves the monotonic clock alone.
+      using _now = stub(performance, "now", () => Date.now());
+      const sent: number[] = [];
       const messages: unknown[] = [];
       const fakeSocket = {
         readyState: WebSocket.OPEN,
         send(bytes: Bytes) {
-          attempts++;
+          sent.push(Date.now() - time.start);
           const decoded = decodeSpaceMessage(bytes);
           if (decoded.kind !== "create") throw new Error("Expected create");
           messages.push({
             kind: "refusal",
-            seq: BigInt(attempts),
+            seq: BigInt(sent.length),
             subId: 0,
             requestId: decoded.requestId,
             reason: "busy",
@@ -1822,7 +1893,8 @@ describe("T-SHARE-14 room creation", () => {
         messages,
         receive: (index: number) => Promise.resolve(messages[index]),
       } as unknown as Parameters<typeof exchangeGenesis>[1];
-      await expect(
+      let waiting = true;
+      const ended = expect(
         exchangeGenesis(
           fakeSocket,
           fakeDriver,
@@ -1834,8 +1906,15 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 35 },
         ),
-      ).rejects.toThrow(DirectoryBusy);
-      expect(attempts).toBeGreaterThanOrEqual(2);
+      ).rejects.toThrow(DirectoryBusy).finally(() => waiting = false);
+      while (waiting) {
+        if (!await time.nextAsync() && waiting) {
+          throw new Error("The client waits for an answer that never comes");
+        }
+      }
+      await ended;
+      expect(sent).toEqual([0, 10, 20, 30]);
+      expect(Date.now() - time.start).toBe(35);
     }
   });
 

@@ -279,7 +279,7 @@ impl Lists {
                             texts.insert(*id, found);
                         }
                     }
-                    Edit::Update { .. } | Edit::Existence(_) => {}
+                    Edit::Update { .. } | Edit::Existence(_) | Edit::Reason(_) => {}
                 }
             }
         }
