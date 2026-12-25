@@ -417,6 +417,8 @@ pub mod durable {
         let floor = text::floor(snapshot, field)?;
         let edits = text::since(snapshot, field, floor)?
             .map_err(|_| Error::Format("Missing text history"))?;
+        commonfabric_core_store::measure::add(&commonfabric_core_store::measure::TEXTS, 1);
+        commonfabric_core_store::measure::add(&commonfabric_core_store::measure::EDITS, edits.len() as u64);
         let mut state = TextState {
             floor,
             edits: edits.into_iter().map(|k| k.edit).collect(),

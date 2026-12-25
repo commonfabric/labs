@@ -170,7 +170,8 @@ export async function rowEntries(
 export async function checkRowPatterns(root = REPO_ROOT): Promise<string[]> {
   const { entries, tests } = await rowEntries(root);
   const compiler = await compilerPath();
-  const temp = await Deno.makeTempDir({ prefix: "row-patterns-" });
+  const keep = Deno.env.get("CF_PLANS");
+  const temp = keep ?? await Deno.makeTempDir({ prefix: "row-patterns-" });
   try {
     for (const { file, args, lock } of entries) {
       const out = join(temp, file);
@@ -190,7 +191,7 @@ export async function checkRowPatterns(root = REPO_ROOT): Promise<string[]> {
     }
     return entries.map(({ file }) => file);
   } finally {
-    await Deno.remove(temp, { recursive: true });
+    if (!keep) await Deno.remove(temp, { recursive: true });
   }
 }
 

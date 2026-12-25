@@ -1,0 +1,46 @@
+# Counts the work of open pages. This file is on a branch of its own and is not
+# for main.
+name: Count page work
+
+on:
+  push:
+    branches: [claude/count-page-work]
+
+permissions:
+  contents: read
+
+jobs:
+  count:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - timeout-minutes: 10
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+      - timeout-minutes: 10
+        uses: ./.github/actions/deno-install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: runtime/core
+          shared-key: lanes
+          cache-bin: "false"
+          save-if: "false"
+      - name: Count the work
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        run: >-
+          cargo test --locked --no-fail-fast -p commonfabric-core-server
+          --test space_admin_wire count_page_work -- --nocapture --test-threads=2
+      - name: List the entries
+        if: ${{ !cancelled() }}
+        working-directory: runtime/core
+        env:
+          CF_PLANS: ${{ runner.temp }}/plans
+        run: |
+          mkdir -p "$CF_PLANS"
+          deno task check-row-patterns
+          cargo test --locked -p commonfabric-core-server --lib census -- --nocapture

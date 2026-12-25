@@ -1243,6 +1243,7 @@ impl Projection {
     ) -> HostResult<()> {
         #[cfg(test)]
         LOADS.set(LOADS.get() + 1);
+        commonfabric_core_store::measure::add(&commonfabric_core_store::measure::COLLECTED, changed.len() as u64);
         let reader = &viewer.reader;
         let hash = self.plan;
         let restore = |rows: &mut [ConfirmedRow]| viewer.restore(plan, hash, policy.instance, rows);
@@ -1280,6 +1281,7 @@ impl Projection {
                 }
                 slots.push(slot);
             }
+            commonfabric_core_store::measure::add(&commonfabric_core_store::measure::COLLECTED, slots.len() as u64);
             ranges.push((relation, source, slots));
         }
         self.register(&changed)?;

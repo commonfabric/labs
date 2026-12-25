@@ -90,6 +90,7 @@ impl ExecSpaceCore {
         editor: Editor,
         cursor: Cursor<'_>,
     ) -> HostResult<Stream> {
+        commonfabric_core_store::measure::add(&commonfabric_core_store::measure::EDITORS, 1);
         let host = &self.bindings;
         let demand = host
             .demand_for(actor, editor)

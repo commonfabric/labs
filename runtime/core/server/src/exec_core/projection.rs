@@ -667,7 +667,10 @@ impl Read<'_> {
         let historical = mode == ProjectionMode::Historical;
         demand.read = None;
         if demand.position != self.policy.position {
-            demand.cache.park();
+            {
+                demand.cache.park();
+                commonfabric_core_store::measure::add(&commonfabric_core_store::measure::PARKS, 1);
+            }
             demand.links = Default::default();
             demand.position = self.policy.position;
         }
@@ -683,13 +686,19 @@ impl Read<'_> {
         }
         if !plan.interface.field_scopes.is_empty() {
             // Session column edits leave the durable relation revision unchanged.
-            demand.cache.park();
+            {
+                demand.cache.park();
+                commonfabric_core_store::measure::add(&commonfabric_core_store::measure::PARKS, 1);
+            }
         }
         let has_text = collaborative::enabled(plan);
         if has_text {
             // A changed position invalidates views of its holder even when
             // only the text row changed in the ordinary image.
-            demand.cache.park();
+            {
+                demand.cache.park();
+                commonfabric_core_store::measure::add(&commonfabric_core_store::measure::PARKS, 1);
+            }
             self.store
                 .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
         }
@@ -711,7 +720,10 @@ impl Read<'_> {
         let homes = self.roots.attach(self.actor, plan, world);
         homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
-            demand.cache.park();
+            {
+                demand.cache.park();
+                commonfabric_core_store::measure::add(&commonfabric_core_store::measure::PARKS, 1);
+            }
         }
         let result = (|| -> HostResult<world::Output> {
             for (field, (_, packed)) in &demand.controls {
@@ -743,7 +755,13 @@ impl Read<'_> {
             let requests = demand.join_responses.then(|| {
                 // The request keys depend on the time, and a rate limit ends
                 // with its interval, so unchanged rows can read differently.
-                demand.cache.park();
+                {
+                    demand.cache.park();
+                    commonfabric_core_store::measure::add(
+                        &commonfabric_core_store::measure::PARKS,
+                        1,
+                    );
+                }
                 std::rc::Rc::new(crate::directory::application::Requests::new(
                     verified,
                     self.policy,
@@ -781,7 +799,13 @@ impl Read<'_> {
                 Some((&mut demand.targets_read, &mut demand.expiry)),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
-                demand.cache.park();
+                {
+                    demand.cache.park();
+                    commonfabric_core_store::measure::add(
+                        &commonfabric_core_store::measure::PARKS,
+                        1,
+                    );
+                }
             }
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();

@@ -1,0 +1,410 @@
+//! Counts the work of a change for the open pages. For the measuring branch only.
+
+use super::{refused_plans::Desk, *};
+use commonfabric_core_abi::collaborative::{Action, Editor, Request, Selection};
+use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
+use commonfabric_core_ir::plan::decode_hashed_executable;
+use commonfabric_core_store::measure;
+use std::time::Duration;
+
+/// A page with a list, a count, and parts that differ between the measured pages.
+const LIST: &str = r#"
+import {pattern,handler,once,fetchJson,UI,type PatternState,type Default,type PerUser,type PerSession,type Text} from "@commonfabric/pattern-language";
+type Row = {title:string; marks:Default<number,0>ROW};
+type State = {rows:Default<Row[],[]>; other:Default<{name:string}[],[]>; hits:Default<number,0>; mine:PerUser<Default<number,0>>; noted:Default<number,0>STATE};
+const ten = handler<void,State>((_,s)=>{for(let n=0;n<10;n+=1) s.rows.push({title:`row ${n}`});});
+const hundred = handler<void,State>((_,s)=>{for(let n=0;n<100;n+=1) s.rows.push({title:`row ${n}`});});
+const hit = handler<void,State>((_,s)=>{s.hits+=1;});
+const own = handler<void,State>((_,s)=>{s.mine+=1;});
+const mark = handler<void,State>((_,s)=>{for(const row of s.rows.slice(0,1)) {row.marks+=1; MARK}});
+const drop = handler<void,State>((_,s)=>{for(const row of s.rows.slice(0,1)) s.rows.remove(row);});
+const note = handler<{text:string},State>((_,s)=>{s.noted+=1;});
+HANDLERS
+export const Page = pattern((s:PatternState<State>)=>{
+    const send = note(s);
+    SETUP
+    return {
+        ten:ten(s), hundred:hundred(s), hit:hit(s), own:own(s), mark:mark(s), drop:drop(s), send, VERBS
+        [UI]:<main>
+            <p>{s.hits} {s.mine} {s.noted}</p>
+            <p>{s.rows.filter(row=>row.marks>1).length}</p>
+            <ul>{s.rows.map(row=><li>{row.title} {row.marks} SHOWN</li>)}</ul>
+            <ol>{s.rows.filter(row=>row.marks>0).map(row=><li>{row.title}</li>)}</ol>
+            <ol>{s.other.map(row=><li>{row.name}</li>)}</ol>
+            CONTENT
+        </main>
+    };
+});
+"#;
+
+/// The replacements in `LIST` that make one page.
+type Parts = &'static [(&'static str, &'static str)];
+
+fn page(parts: Parts) -> String {
+    let mut source = LIST.to_owned();
+    for (name, text) in parts {
+        source = source.replace(name, text);
+    }
+    for name in [
+        "ROW", "STATE", "MARK", "HANDLERS", "SETUP", "VERBS", "SHOWN", "CONTENT",
+    ] {
+        source = source.replace(name, "");
+    }
+    source
+}
+
+/// The counters belong to the process.
+fn alone() -> bool {
+    const CHILD: &str = "CF_COUNT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let thread = std::thread::current();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", thread.name().unwrap(), "--nocapture"])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
+/// Waits until the server has done nothing more for a while.
+async fn settle() {
+    let (mut last, mut quiet) = (measure::total(), 0);
+    while quiet < 6 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = measure::total();
+        quiet = if now == last { quiet + 1 } else { 0 };
+        last = now;
+    }
+}
+
+struct Bench {
+    desk: Desk,
+    app: Space,
+    view: u32,
+    sent: u32,
+}
+
+impl Bench {
+    async fn new(source: &str) -> Self {
+        let (mut desk, _) = Desk::rooted(super::refused_plans::PAGE).await;
+        let n = desk.next();
+        let everyone = SpaceVerb::Grant(Subject::Everyone, Role::Reader);
+        commit(&mut desk.owner, desk.space, n, everyone).await;
+        let n = desk.next();
+        let lock = super::instance_bindings::pattern(&mut desk.owner, desk.space, source, n).await;
+        let n = desk.next();
+        let app =
+            super::instance_bindings::instance(&mut desk.owner, desk.space, &lock, n, &[]).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        Self {
+            desk,
+            app,
+            view,
+            sent: 0,
+        }
+    }
+
+    async fn tab(&self, person: u8) -> Socket {
+        let url = format!("ws://{}/ws", self.desk.server.addr);
+        let mut tab = socket::authenticate_url(url, person).await;
+        let reply = exchange(&mut tab, subscription(self.app.0, self.app.1, self.view)).await;
+        let reply = ServerMessage::decode(&reply).unwrap();
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+        tab
+    }
+
+    /// Sends one event of person 1 from a tab, or from a connection without a page.
+    async fn send(&mut self, tab: Option<&mut Socket>, verb: &str) {
+        let mut event = unit_event(&mut self.desk.owner, self.app, verb, 0).await;
+        self.sent += 1;
+        event.client_event_id = self.sent.to_le_bytes().repeat(8);
+        let tab = tab.unwrap_or(&mut self.desk.owner);
+        loop {
+            event.created_at_ms = now() as f64;
+            let bytes = ClientMessage::Event(event.clone()).encode().unwrap();
+            tab.send(Message::Binary(bytes.into())).await.unwrap();
+            let kind = 'reply: loop {
+                let message = ServerMessage::decode(&receive(tab).await).unwrap();
+                let ServerMessage::Frame(frame) = message else {
+                    continue;
+                };
+                for outcome in frame.outcomes {
+                    if outcome.client_event_id == event.client_event_id {
+                        break 'reply outcome.kind;
+                    }
+                }
+            };
+            if let Outcome::Busy { retry_after_ms } = kind {
+                tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await;
+                continue;
+            }
+            let refused = super::cross_space_verbs::refused(&kind);
+            assert!(refused.is_none(), "{verb}: {kind:?}");
+            return;
+        }
+    }
+
+    async fn fill(&mut self, rows: u32) {
+        let (verb, times) = match rows {
+            10 => ("ten", 1),
+            _ => ("hundred", rows / 100),
+        };
+        for _ in 0..times {
+            self.send(None, verb).await;
+            settle().await;
+        }
+    }
+}
+
+fn report(page: &str, rows: u32, tabs: &str, press: &str) {
+    let counts = measure::take().into_iter();
+    let counts: Vec<_> = counts
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| format!("{name}={n}"))
+        .collect();
+    println!(
+        "COUNT {page} | rows {rows} | {tabs} | {press} | {}",
+        counts.join(" ")
+    );
+}
+
+/// Counts each press twice and reports the second.
+async fn presses(name: &str, source: &str, presses: &[&str]) {
+    for rows in [10, 100, 1000] {
+        let mut bench = Bench::new(source).await;
+        bench.fill(rows).await;
+        for others in [0, 1] {
+            let mut tab = bench.tab(1).await;
+            let mut other = Vec::new();
+            for n in 0..others {
+                other.push(bench.tab(20 + n).await);
+            }
+            settle().await;
+            for press in presses {
+                bench.send(Some(&mut tab), press).await;
+                settle().await;
+                measure::take();
+                bench.send(Some(&mut tab), press).await;
+                settle().await;
+                report(name, rows, &format!("{} tabs", 1 + others), press);
+            }
+            drop((tab, other));
+            settle().await;
+        }
+        // Nobody has the page open, so this is the work of the press itself.
+        for press in presses {
+            bench.send(None, press).await;
+            settle().await;
+            measure::take();
+            bench.send(None, press).await;
+            settle().await;
+            report(name, rows, "0 tabs", press);
+        }
+        bench.desk.server.stop().await;
+    }
+}
+
+const ALL: &[&str] = &["hit", "own", "mark"];
+
+#[tokio::test]
+async fn count_plain() {
+    if alone() {
+        presses("plain list", &page(&[]), ALL).await;
+    }
+}
+
+#[tokio::test]
+async fn count_user_column() {
+    if alone() {
+        let parts: Parts = &[
+            ("ROW", "; seen:PerUser<Default<boolean,false>>"),
+            (
+                "HANDLERS",
+                "const look = handler<void,State>((_,s)=>{for(const row of s.rows.slice(0,1)) row.seen=!row.seen;});",
+            ),
+            ("VERBS", "look:look(s),"),
+            ("SHOWN", "{row.seen ? \"seen\" : \"new\"}"),
+        ];
+        presses(
+            "column per person",
+            &page(parts),
+            &["hit", "own", "mark", "look"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn count_session_column() {
+    if alone() {
+        let parts: Parts = &[
+            ("ROW", "; seen:PerSession<Default<boolean,false>>"),
+            (
+                "HANDLERS",
+                "const look = handler<void,State>((_,s)=>{for(const row of s.rows.slice(0,1)) row.seen=!row.seen;});",
+            ),
+            ("VERBS", "look:look(s),"),
+            ("SHOWN", "{row.seen ? \"seen\" : \"new\"}"),
+        ];
+        presses(
+            "column per session",
+            &page(parts),
+            &["hit", "own", "mark", "look"],
+        )
+        .await;
+    }
+}
+
+const NOTE: Parts = &[
+    ("STATE", "; body:Default<Text,\"abc\">"),
+    ("CONTENT", "<cf-code-editor $value={s.body}/>"),
+];
+
+#[tokio::test]
+async fn count_one_text() {
+    if alone() {
+        presses("one shared text", &page(NOTE), ALL).await;
+    }
+}
+
+#[tokio::test]
+async fn count_text_per_row() {
+    if alone() {
+        let parts: Parts = &[
+            ("ROW", "; body:Default<Text,\"abc\">"),
+            ("SHOWN", "{row.body}"),
+        ];
+        presses("shared text in each row", &page(parts), ALL).await;
+    }
+}
+
+#[tokio::test]
+async fn count_request_with_text() {
+    if alone() {
+        let parts: Parts = &[
+            ("STATE", "; body:Default<Text,\"abc\">"),
+            (
+                "SETUP",
+                "const answer = fetchJson<{a:string}>({url:undefined});",
+            ),
+            (
+                "CONTENT",
+                "<cf-code-editor $value={s.body}/><p>{answer.error ?? \"idle\"}</p>",
+            ),
+        ];
+        presses("request and shared text", &page(parts), ALL).await;
+    }
+}
+
+#[tokio::test]
+async fn count_request() {
+    if alone() {
+        let parts: Parts = &[
+            (
+                "SETUP",
+                "const answer = fetchJson<{a:string}>({url:undefined});",
+            ),
+            ("CONTENT", "<p>{answer.error ?? \"idle\"}</p>"),
+        ];
+        presses("request", &page(parts), ALL).await;
+    }
+}
+
+const CALLS: Parts = &[(
+    "VERBS",
+    "sent:s.rows.map(row=>({pending:once(send,{text:row.title}).pending})),",
+)];
+
+#[tokio::test]
+async fn count_calls_per_row() {
+    if alone() {
+        presses(
+            "a call for each row",
+            &page(CALLS),
+            &["hit", "mark", "drop"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn count_calls_that_read_the_mark() {
+    if alone() {
+        let parts: Parts = &[(
+            "VERBS",
+            "sent:s.rows.map(row=>({pending:once(send,row.marks>1000?{text:row.title}:undefined).pending})),",
+        )];
+        let presses_of = &["hit", "mark", "drop"];
+        presses("a call that reads a mark", &page(parts), presses_of).await;
+    }
+}
+
+/// Counts one movement of a caret, with several editors open.
+#[tokio::test]
+async fn count_caret() {
+    if !alone() {
+        return;
+    }
+    let source = page(NOTE);
+    let CompileResponse::Analyzed {
+        executable: Some(executable),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.clone())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    })
+    else {
+        panic!("Expected an executable")
+    };
+    let (plan, _) = decode_hashed_executable(&executable.plan_bytes).unwrap();
+    let (&view, holes) = plan.interface.text_editors.first_key_value().unwrap();
+    let hole = holes.first_key_value().unwrap().0.0;
+    for rows in [10, 100, 1000] {
+        for editors in [1, 10] {
+            let mut bench = Bench::new(&source).await;
+            bench.fill(rows).await;
+            // The compiler of the server numbers the views in the same way.
+            assert!(plan.views.contains_key(&view));
+            let editor = Editor {
+                sub_id: bench.view,
+                view: view.0,
+                hole,
+            };
+            let mut tabs = Vec::new();
+            for n in 0..editors {
+                let mut tab = bench.tab(20 + n).await;
+                for action in [Action::Snapshot, Action::Join] {
+                    let bytes = Request { editor, action }.encode().unwrap();
+                    tab.send(Message::Binary(bytes.into())).await.unwrap();
+                }
+                settle().await;
+                tabs.push(tab);
+            }
+            for at in 1..=2 {
+                measure::take();
+                let action = Action::Publish(Selection {
+                    version: 0,
+                    from: at,
+                    to: at,
+                    name: "Avery".encode_utf16().collect(),
+                });
+                let bytes = Request { editor, action }.encode().unwrap();
+                tabs[0].send(Message::Binary(bytes.into())).await.unwrap();
+                settle().await;
+            }
+            report("caret", rows, &format!("{editors} editors"), "move");
+            bench.send(None, "hit").await;
+            settle().await;
+            report("caret", rows, &format!("{editors} editors"), "hit");
+            drop(tabs);
+            bench.desk.server.stop().await;
+        }
+    }
+}

@@ -351,6 +351,7 @@ impl Database {
             let mut rows = statement.query(params)?;
             while let Some(row) = rows.next()? {
                 self.update(|work| work.rows_read += 1);
+                crate::measure::add(&crate::measure::SQL, 1);
                 if !visit(row)? {
                     break;
                 }

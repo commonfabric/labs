@@ -117,6 +117,7 @@ impl Evaluator<'_> {
         let all = budget.saturating_mul(rows);
         let mut left = all;
         for (group, key, row) in list {
+            commonfabric_core_store::measure::add(&commonfabric_core_store::measure::TRIGGER, 1);
             read.observation.clone_from(&shared);
             read.shared.clone_from(&shared);
             read.row_bytes = 0;

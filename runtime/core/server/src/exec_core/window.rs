@@ -682,11 +682,17 @@ pub(super) fn project_view(
     } else {
         &[]
     };
+    commonfabric_core_store::measure::add(&commonfabric_core_store::measure::VIEWS, 1);
+    let looked = counters.rows_scanned + counters.index_rows;
     let output = if access.is_none() && projected_only {
         eval.read_display(id, display, args, labels, 16_777_216, counters)
     } else {
         eval.read_view(id, args, access, labels, 16_777_216, counters)
     };
+    commonfabric_core_store::measure::add(
+        &commonfabric_core_store::measure::SCANNED,
+        (counters.rows_scanned + counters.index_rows).saturating_sub(looked),
+    );
     let mut output = if let Some(w) = nested {
         let output = output.and_then(|rows| {
             eval.template_window(query, w, args, &rows, labels, 16_777_216, counters)
