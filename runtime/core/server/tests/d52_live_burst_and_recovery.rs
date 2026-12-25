@@ -2170,31 +2170,37 @@ async fn t_client_24_a_press_cannot_name_a_delivery_replaced_before_the_validity
 }
 
 /// The page of a person whom a handler takes off the list of a role shows the
-/// same as before, and the server sends it a new view. A press on the old one is
-/// refused after the validity, and before that because the person has left.
+/// same as before, and the server sends it a new view. The person can press on
+/// neither view, and can press again after a handler has put them back.
 #[tokio::test]
 async fn t_client_24_a_press_is_refused_after_a_handler_took_the_role_away() {
-    let press = |validity_ms, meanwhile| {
+    let press = |validity_ms, meanwhile, newest| {
         press_template(Press {
             source: FOR_A_ROLE,
             validity_ms,
             meanwhile,
+            newest,
             ..Default::default()
         })
     };
-    for validity_ms in [1, 60_000] {
-        assert_committed(&press(validity_ms, &[]).await.unwrap());
-    }
-    let late = press(1, &[Meanwhile::Alone]).await;
+    let late = press(1, &[Meanwhile::Alone], false).await;
     assert_eq!(late.unwrap_err(), wire::Reason::StaleRender);
 
-    // The answer does not tell a person who may not read the value why.
-    let soon = press(60_000, &[Meanwhile::Alone]).await.unwrap();
-    let Outcome::Receipt(receipt) = &soon.replies[0].kind else {
-        panic!("{soon:?}")
-    };
-    let undisclosed = matches!(receipt.disposition, Disposition::Undisclosed);
-    assert!(undisclosed, "{soon:?}");
+    for (validity_ms, newest) in [(60_000, false), (60_000, true), (1, true)] {
+        assert_committed(&press(validity_ms, &[], newest).await.unwrap());
+
+        // The answer does not tell a person who may not read the value why.
+        let removed = press(validity_ms, &[Meanwhile::Alone], newest).await;
+        let removed = removed.unwrap();
+        let Outcome::Receipt(receipt) = &removed.replies[0].kind else {
+            panic!("{removed:?}")
+        };
+        let undisclosed = matches!(receipt.disposition, Disposition::Undisclosed);
+        assert!(undisclosed, "{validity_ms} {newest}: {removed:?}");
+    }
+
+    let returned = press(1, &[Meanwhile::Alone, Meanwhile::Together], true).await;
+    assert_committed(&returned.unwrap());
 }
 
 /// A refused press is recorded with the state that its delivery showed.
@@ -2253,6 +2259,9 @@ enum Meanwhile {
 
     /// Takes everybody but the owner off the list of `FOR_A_ROLE`.
     Alone,
+
+    /// Puts everybody back on the list of `FOR_A_ROLE`.
+    Together,
 }
 
 /// A page with one reviewed control.
@@ -2281,6 +2290,7 @@ import { pattern, handler, UI, type Confidential, type PatternState, type Defaul
 type Bakers = readonly [UserRole<"bakers">];
 type State = {
   bakers: Principal[];
+  everybody: Principal[];
   title: Default<string, "Room">;
   saved: Confidential<TrustedActionWrite<Default<string, "">, typeof save,"Save","Room">, Bakers>;
 };
@@ -2293,8 +2303,11 @@ const rename = handler<{ title: string }, State>(({ title }, s) => {
 const alone = handler<void, State>((_, s, { issuer }) => {
   s.bakers = [issuer];
 });
+const together = handler<void, State>((_, s) => {
+  s.bakers = s.everybody;
+});
 export default pattern((s: PatternState<State>) => ({
-  save: save(s), rename: rename(s), alone: alone(s), saved: s.saved,
+  save: save(s), rename: rename(s), alone: alone(s), together: together(s), saved: s.saved,
   [UI]: <div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Save" discloses={[s.title]} oncf-submit={save(s)} /></div>
 }));
 "#;
@@ -2315,6 +2328,9 @@ struct Press {
 
     /// What happens before the press. The page still shows what it showed.
     meanwhile: &'static [Meanwhile],
+
+    /// Whether the press names the newest delivery and not the first one.
+    newest: bool,
 }
 
 impl Default for Press {
@@ -2325,6 +2341,7 @@ impl Default for Press {
             validity_ms: 60_000,
             sends: "committed",
             meanwhile: &[],
+            newest: false,
         }
     }
 }
@@ -2416,9 +2433,12 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
         };
         assert_eq!(plan_hash, hash);
         let both = [1, 2].map(|n| Some(Value::text(&did(&id(n)).as_str().into())));
-        let bakers = format!("input:{}.bakers", compiled.root);
+        let list = |name: &str| {
+            let input = format!("input:{}.{name}", compiled.root);
+            (input, Value::Array(both.clone().into()))
+        };
         let inputs = match press.source {
-            FOR_A_ROLE => vec![(bakers, Value::Array(both.into()))],
+            FOR_A_ROLE => vec![list("bakers"), list("everybody")],
             _ => vec![],
         };
         instantiate_with(&mut owner, target, &lock, &inputs).await
@@ -2447,12 +2467,7 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
         template.view.0,
     )
     .await;
-    let mut positions = json!({"space":first.positions.space});
-    let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
-    if let Some(user) = first.positions.user {
-        positions["user"] = json!(user);
-        rendered_positions.extend(user.to_le_bytes());
-    }
+    let mut named = (first.seq, first.positions);
     // An unrelated membership change advances the space without changing the title.
     let reader = SpaceVerb::Grant(person(3), Role::Reader);
     commit(&mut owner, target, 45, reader).await;
@@ -2471,10 +2486,40 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
             Meanwhile::Role(role) => {
                 commit(&mut owner, target, n, SpaceVerb::Grant(person(2), *role)).await;
             }
-            Meanwhile::Alone => {
-                assert_committed(&invoke(&mut owner, send(n, "alone", &[])).await);
+            Meanwhile::Alone | Meanwhile::Together => {
+                let verb = match change {
+                    Meanwhile::Alone => "alone",
+                    _ => "together",
+                };
+                let reply = invoke(&mut owner, send(n, verb, &[])).await;
+                let Outcome::Receipt(receipt) = &reply.replies[0].kind else {
+                    panic!("{reply:?}")
+                };
+                let Disposition::Committed { positions, .. } = &receipt.disposition else {
+                    panic!("{reply:?}")
+                };
+                let shown = loop {
+                    let (frame, _) =
+                        FrameMessage::decode_batch(&receive(&mut browser).await).unwrap();
+                    let mut deltas = frame.deltas.iter();
+                    if let Some(delta) = deltas.find(|delta| {
+                        delta.sub_id == first.sub_id && delta.positions.space >= positions.space
+                    }) {
+                        break (frame.seq, delta.positions);
+                    }
+                };
+                if press.newest {
+                    named = shown;
+                }
             }
         }
+    }
+    let (render_seq, at) = named;
+    let mut positions = json!({"space":at.space});
+    let mut rendered_positions = at.space.to_le_bytes().to_vec();
+    if let Some(user) = at.user {
+        positions["user"] = json!(user);
+        rendered_positions.extend(user.to_le_bytes());
     }
     let changed = now();
     // With a validity of a minute the press comes at once.
@@ -2541,7 +2586,7 @@ async fn press_template_in(dir: &Path, press: Press) -> Result<FrameMessage, wir
         instance_handle: instance.to_vec(),
         row_handle: instance.to_vec(),
         rendered_positions,
-        render_seq: first.seq,
+        render_seq,
         snapshot_digest: snapshot_digest(&shown, sha256).unwrap(),
         discloses_digest: discloses_digest(&shown, sha256).unwrap(),
         inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
