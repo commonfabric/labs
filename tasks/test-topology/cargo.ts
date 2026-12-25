@@ -22,6 +22,7 @@ import {
   cargoTargets,
   crateReach,
   featuresOff,
+  sourceReads,
 } from "@commonfabric/ci/cargo";
 import type { CoverageMember } from "@commonfabric/ci/repository";
 import {
@@ -161,17 +162,6 @@ function inCore(
  * operation library's build script compiles in.
  */
 const UNICODE_DATA = "base/pattern-language/src/unicode-data.json";
-
-/**
- * What the builds of some crates read outside their own directories. Beside
- * the Unicode data, the compiler holds the pattern language's types, and the
- * server the patterns of the system.
- */
-const READS = new Map([
-  ["commonfabric-core-oplib", [UNICODE_DATA]],
-  ["commonfabric-core-compiler", ["base/pattern-language/src/"]],
-  ["commonfabric-core-server", ["patterns/system/"]],
-]);
 
 /** The arguments of a `cargo clippy` that fails on any warning. */
 const clippy = (...args: string[]) => [
@@ -502,7 +492,8 @@ export async function loadCargoSuites(root: string): Promise<Suite[]> {
       workspace: CORE,
       crates: graph,
       targets,
-      reads: READS,
+      reads: () =>
+        sourceReads({ root, workspace: CORE, crates: graph, targets }),
     }),
   };
   const named = (units: readonly string[]): CargoTarget[] =>

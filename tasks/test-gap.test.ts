@@ -1202,8 +1202,65 @@ describe("test-gap", () => {
       expect(lines.at(-1)).toBe(
         "test-gap: neither the pull request nor this run covers 31 test " +
           "units with 31 tests: 20 test units with 20 tests left out for " +
-          "the time limit, and 11 test units with 11 tests that this " +
-          "machine does not run.",
+          "the time limit, and 11 test units with 11 tests that test-gap " +
+          "does not run on this machine.",
+      );
+    });
+
+    it("returns the commands that run what it only names", () => {
+      const unit = {
+        suite: "cargo",
+        unit: "core/sums/tests/figures.rs",
+        hops: 1,
+        selections: [],
+        partly: false,
+      };
+      const cargo: Suite = {
+        id: "cargo",
+        needs: [],
+        recordSurfaces: [],
+        units: [unit.unit],
+        unavailable: [],
+        whole: [],
+        byHand: (units) => units.map((name) => `run ${name}`),
+        locate: () => undefined,
+        command: () => Promise.resolve([]),
+      };
+      const lines = describeGap(
+        {
+          reached: 1,
+          covered: 0,
+          chosen: [],
+          over: [],
+          apart: [{ unit, reason: "no Cargo" }],
+          projectedSeconds: 0,
+          budgetSeconds: 60,
+        },
+        1,
+        "main",
+        [cargo],
+      );
+      expect(lines.slice(-3, -1)).toEqual([
+        "test-gap: these commands run them, from the root of the repository:",
+        "  run core/sums/tests/figures.rs",
+      ]);
+      const check = { ...unit, suite: "checks", unit: "tidy" };
+      const mixed = describeGap(
+        {
+          reached: 2,
+          covered: 0,
+          chosen: [],
+          over: [],
+          apart: [unit, check].map((unit) => ({ unit, reason: "no Cargo" })),
+          projectedSeconds: 0,
+          budgetSeconds: 60,
+        },
+        1,
+        "main",
+        [cargo],
+      );
+      expect(mixed).toContain(
+        "test-gap: these commands run 1 of them, from the root of the repository:",
       );
     });
 
@@ -1221,8 +1278,11 @@ describe("test-gap", () => {
           },
           1,
           "main",
-        ).at(-1),
-      ).toBe("test-gap: nothing to run.");
+        ).slice(-2),
+      ).toEqual([
+        "test-gap: nothing to run.",
+        "test-gap: no test unit that it found is left out.",
+      ]);
     });
   });
 
@@ -1271,7 +1331,7 @@ describe("test-gap", () => {
       expect(lines).toContain("  could not remove /tmp/x: busy");
       expect(lines).toContain("  unit/bakery: flaky > fails");
       expect(lines.join("\n")).toContain(
-        "that this machine does not run (no FUSE):\n" +
+        "that test-gap does not run on this machine (no FUSE):\n" +
           "  fuse-exec.sh exec (cli-fuse; 1 step from the change; 0 tests)",
       );
       expect(lines.join("\n")).toContain(
@@ -1279,15 +1339,22 @@ describe("test-gap", () => {
       );
     });
 
-    it("returns nothing where nothing was excused or left out", () => {
+    it("returns that nothing is left out where nothing is", () => {
+      const run = {
+        ok: true,
+        summary: { tests: [], commands: [], seconds: 1 },
+        excused: [],
+        leftovers: [],
+      };
+      const lines = ["", "test-gap: no test unit that it found is left out."];
+      expect(afterSummaryLines({ ...gap, over: [] }, run)).toEqual(lines);
       expect(
-        afterSummaryLines({ ...gap, over: [] }, {
-          ok: true,
-          summary: { tests: [], commands: [], seconds: 1 },
-          excused: [],
-          leftovers: [],
-        }),
-      ).toEqual([]);
+        afterSummaryLines({ ...gap, over: [] }, { ...run, stopped: true }),
+      ).toEqual([
+        "",
+        "test-gap: the run was stopped, so not every unit it chose ran.",
+        lines[1],
+      ]);
     });
   });
 

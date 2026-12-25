@@ -113,9 +113,10 @@ against. A run that runs tests ends with the block described in [What a run ends
 with](#what-a-run-ends-with). After it come anything the run could not clean up,
 the failing tests that pull requests hold back as too flaky, which do not fail
 the run, and the test units left out by name, among them any this machine lacks
-something for. The last line says how many units and tests neither the pull
-request nor the run covers. Read it before you write that every test the change
-reaches has passed.
+something for, with the commands that run the Rust ones. The last line says how
+many units and tests neither the pull request nor the run covers. Read it before
+you write that every test the change reaches has passed, and say so only of the
+ways of reaching that the section below names.
 [Running locally what a pull request leaves out](test-selection.md#running-locally-what-a-pull-request-leaves-out)
 has the detail. A `ci:` label on the pull request makes continuous integration
 itself run more or less; `AGENTS.md`, "Instructions for committing to this

@@ -631,13 +631,16 @@ It works in three steps.
    module `cf` runs, since a step can source, call or deploy any of them, or
    the pattern a compatibility gate judges. A Rust test program is reached
    through its crate as well, by its suite's `stepsFrom`: a crate is one step
-   from a change to a file in its directory, or to a file outside that `READS`
-   in `tasks/test-topology/cargo.ts` says its build reads, and every crate that
-   depends on it is one step further out. A file that only test programs are
-   written in reaches those programs alone, and the workspace's manifest,
-   lockfile and toolchain reach every crate. The tests that start `cf` or a
-   server without being built by Cargo are not reached through a crate, and
-   neither is a Rust test through another file that it opens, such as a pattern.
+   from a change to a file in its directory, or to a file outside that a string
+   literal of its sources names, such as one it includes or a fixture that a
+   test opens. Every crate that depends on it, or that builds a program of it by
+   name, is one step further out. A file that only test programs are written in
+   reaches those programs alone, and the workspace's manifest, lockfile and
+   toolchain reach every crate. Three things are not found: a file whose path a
+   Rust source puts together from smaller parts, other than a directory and what
+   is below it; what a TypeScript file that a Rust test runs or compiles imports
+   in its turn; and what the shell, browser and Deno tests that start `cf` or a
+   server owe to the crates.
    A unit running no file, such as a repository gate, is reached only by a
    change touching it; the units its suite maps a change onto are mandatory in
    the lanes already.
@@ -667,7 +670,8 @@ budget is charged, so that a failure the machine causes is not reported as the
 change's. A dry run names such units, under what is missing, among those left
 out. Every unit left out is named, and the last line of the output says how many
 units and tests neither the pull request nor the run covers: how many the time
-limit left out, and how many this machine does not run.
+limit left out, and how many the run sets apart on this machine. Under those set
+apart stand the commands that run the Rust test programs among them.
 
 Each batch is judged by `judgeBatch` in `base/ci/src/ci-lane.ts`, as a pull
 request's lane judges it, with the tests a flake rate excuses on the default

@@ -196,7 +196,9 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
     },
 
     stepsFrom(changed) {
-      const crates = options.reach?.(changed) ?? new Map<string, number>();
+      const reached = options.reach?.(changed);
+      if (reached === undefined) return new Map();
+      const { crates, units } = reached;
       const steps = new Map<string, number>();
       const reach = (unit: string, at: number | undefined) => {
         const was = steps.get(unit) ?? Infinity;
@@ -204,6 +206,7 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       };
       for (const target of options.targets) {
         reach(target.unit, crates.get(target.package));
+        reach(target.unit, units.get(target.unit));
       }
       for (const { packages, for: units } of options.builds ?? []) {
         for (const name of packages ?? []) {
@@ -213,6 +216,74 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
         }
       }
       return steps;
+    },
+
+    // Integration tests are selected from the workspace, which builds them
+    // with the features a batch does. `--lib` would select every library so.
+    // The libraries and each other target are selected in their packages, with
+    // the features that the rest of the workspace turns on in them.
+    byHand(units) {
+      const chosen = new Set(units);
+      const targets = units.map(targetOf);
+      const env = Object.entries(options.env ?? {}).map(([name, value]) =>
+        `${name}=${value} `
+      ).join("");
+      const cargo = (verb: string, ...args: string[]) =>
+        `(cd ${options.workspace} && ${env}${
+          ["cargo", verb, ...options.cargoArgs ?? [], ...args].join(" ")
+        })`;
+      const needed = <Step extends { for: readonly string[] }>(
+        steps: readonly Step[] | undefined,
+      ) =>
+        (steps ?? []).filter((step) => step.for.some((at) => chosen.has(at)));
+      const test = (selection: string[], held: readonly CargoTarget[]) => {
+        const on = new Set([
+          ...features,
+          ...held.flatMap((target) =>
+            [
+              ...target.requiredFeatures,
+              ...selection.includes("--workspace") ? [] : target.memberFeatures,
+            ].map((name) =>
+              name.includes("/") ? name : `${target.package}/${name}`
+            )
+          ),
+        ]);
+        return cargo(
+          "test",
+          "--no-fail-fast",
+          ...selection,
+          ...(on.size === 0 ? [] : ["--features", [...on].join(",")]),
+          ...(options.ignored === undefined ? [] : ["--", "--ignored"]),
+        );
+      };
+      const kinds = Map.groupBy(targets, ({ kind }) => kind);
+      const tests = kinds.get("test") ?? [];
+      const libraries = kinds.get("lib") ?? [];
+      return [
+        ...needed(options.prepares).map(({ command }) => command.join(" ")),
+        ...needed(options.builds).map(({ bins }) =>
+          cargo(
+            "build",
+            "--workspace",
+            ...bins.flatMap((bin) => ["--bin", bin]),
+          )
+        ),
+        ...(tests.length === 0 ? [] : [test(
+          ["--workspace", ...tests.flatMap(({ name }) => ["--test", name])],
+          tests,
+        )]),
+        ...(libraries.length === 0 ? [] : [test(
+          [...libraries.flatMap((target) => ["-p", target.package]), "--lib"],
+          libraries,
+        )]),
+        ...targets.filter(({ kind }) => kind !== "test" && kind !== "lib")
+          .map((target) =>
+            test(
+              ["-p", target.package, `--${target.kind}`, target.name],
+              [target],
+            )
+          ),
+      ];
     },
 
     // A target run whole is one test, written in all its files. Any other

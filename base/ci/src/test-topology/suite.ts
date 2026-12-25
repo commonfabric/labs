@@ -238,6 +238,13 @@ export interface Suite {
   stepsFrom?(changed: ReadonlySet<string>): ReadonlyMap<Unit, number>;
 
   /**
+   * The shell commands that run every test of `units` without the lanes, in
+   * order, each from the repository root, for a suite that has them. `deno
+   * task test-gap` prints them for the units that it names and does not run.
+   */
+  byHand?(units: readonly Unit[]): readonly string[];
+
+  /**
    * The repository files `test`, one of the tests of `unit`, is written in,
    * for a suite whose units hold tests written in different files, as a
    * Rust target's tests are written in its modules' files. A change

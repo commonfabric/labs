@@ -105,8 +105,9 @@ const USAGE = `usage: test-gap [--dry-run] [--base <ref>] [--seconds <n>]
 
 Runs the tests the change in this working tree reaches, through imports or
 through Rust crates, that a pull request's default CI selection would not run,
-nearest the change first, passing over each test unit that would take the run past <n> seconds
-of work as the test-selection manifest prices it (default ${GAP_SECONDS}).
+nearest the change first, passing over each test unit that would take the run
+past <n> seconds of work as the test-selection manifest prices it (default
+${GAP_SECONDS}).
 
   --dry-run      print what would run, and run nothing
   --base <ref>   what the change is measured against (default upstream/main
@@ -233,12 +234,11 @@ export function unitSteps(
  * `built` what `unitSteps()` says of the change.
  *
  * A unit is as far from the change as the nearest of the files it runs and of
- * what it is built from, and a unit the change touches, or one of whose files it touches, is at no
- * steps. A change reaching everything
- * reaches every unit that runs a file, at one step. A unit running no file,
- * such as a repository gate, is reached only by a change
- * touching it: mapping any other change onto it is its suite's own work,
- * and the lanes run whatever the suite maps.
+ * what it is built from, and a unit the change touches, or one of whose files
+ * it touches, is at no steps. A change reaching everything reaches every unit
+ * that runs a file, at one step. A unit running no file, such as a repository
+ * gate, is reached only by a change touching it: mapping any other change onto
+ * it is its suite's own work, and the lanes run whatever the suite maps.
  */
 export function unitsReached(
   changed: ReadonlySet<string>,
@@ -270,7 +270,7 @@ export interface GapUnit {
   suite: string;
   unit: string;
 
-  /** Steps between the unit and the change, as `changeReach()` counts them. */
+  /** Steps between the unit and the change, as `unitsReached()` counts them. */
   hops: number;
 
   /** The unit's tests that the pull request's plan does not run. */
@@ -555,12 +555,35 @@ function sizeOf(units: readonly GapUnit[]): string {
 }
 
 /**
+ * The commands of `suites` that run the tests of `units` by hand, and how many
+ * of the units they run. Other units belong to a suite that gives no commands.
+ */
+function byHand(
+  units: readonly GapUnit[],
+  suites: readonly Suite[],
+): { commands: string[]; count: number } {
+  const commands: string[] = [];
+  let count = 0;
+  for (const [id, held] of Map.groupBy(units, ({ suite }) => suite)) {
+    const suite = suites.find((suite) => suite.id === id);
+    if (suite?.byHand === undefined) continue;
+    for (const command of suite.byHand(held.map(({ unit }) => unit))) {
+      commands.push(command);
+    }
+    count += held.length;
+  }
+  return { commands, count };
+}
+
+/**
  * The lines naming every unit left out: those the budget left out, and those
  * a workstation runs none of, under the reason. The last line counts both, so
  * that the end of a long output says how much did not run.
  */
-function leftOutLines(gap: Gap): string[] {
-  if (gap.over.length + gap.apart.length === 0) return [];
+function leftOutLines(gap: Gap, suites: readonly Suite[]): string[] {
+  if (gap.over.length + gap.apart.length === 0) {
+    return ["test-gap: no test unit that it found is left out."];
+  }
   const byReason = Map.groupBy(gap.apart, ({ reason }) => reason);
   return [
     ...(gap.over.length === 0 ? [] : [
@@ -569,21 +592,42 @@ function leftOutLines(gap: Gap): string[] {
       `${duration(gap.budgetSeconds)} budget; --seconds raises it:`,
       ...gap.over.map(unitLine),
     ]),
-    ...[...byReason].flatMap(([reason, units]) => [
-      `test-gap: left out ${units.length} test unit(s) the change ` +
-      `reaches that this machine does not run (${reason}):`,
-      ...units.map(({ unit }) => unitLine(unit)),
-    ]),
+    ...[...byReason].flatMap(([reason, units]) => {
+      const named = units.map(({ unit }) => unit);
+      const { commands, count } = byHand(named, suites);
+      return [
+        `test-gap: left out ${units.length} test unit(s) the change ` +
+        `reaches that test-gap does not run on this machine (${reason}):`,
+        ...named.map(unitLine),
+        ...(commands.length === 0 ? [] : [
+          `test-gap: these commands run ${
+            count === named.length ? "them" : `${count} of them`
+          }, from the root of the repository:`,
+          ...commands.map((command) => `  ${command}`),
+        ]),
+      ];
+    }),
     `test-gap: neither the pull request nor this run covers ` +
     `${sizeOf([...gap.over, ...gap.apart.map(({ unit }) => unit)])}: ` +
-    `${sizeOf(gap.over)} left out for the time limit, and ` +
-    `${sizeOf(gap.apart.map(({ unit }) => unit))} that this machine does ` +
-    `not run.`,
+    [
+      ...(gap.over.length === 0
+        ? []
+        : [`${sizeOf(gap.over)} left out for the time limit`]),
+      ...(gap.apart.length === 0 ? [] : [
+        `${sizeOf(gap.apart.map(({ unit }) => unit))} that test-gap does ` +
+        `not run on this machine`,
+      ]),
+    ].join(", and ") + ".",
   ];
 }
 
 /** What a run would do, as the lines a dry run prints and a run begins with. */
-export function describeGap(gap: Gap, changed: number, base: string): string[] {
+export function describeGap(
+  gap: Gap,
+  changed: number,
+  base: string,
+  suites: readonly Suite[] = [],
+): string[] {
   const lines = [
     `test-gap: the change touches ${changed} file(s) against ${base}, and ` +
     `reaches ${gap.reached} test unit(s). The pull ` +
@@ -598,7 +642,7 @@ export function describeGap(gap: Gap, changed: number, base: string): string[] {
     `${duration(gap.budgetSeconds)} budget, chosen nearest the change first:`,
     ...gap.chosen.map(unitLine),
   ];
-  return [...lines, ...running, ...leftOutLines(gap)];
+  return [...lines, ...running, ...leftOutLines(gap, suites)];
 }
 
 /** A worktree `snapshotTree()` made, and how to take it away again. */
@@ -725,6 +769,9 @@ export interface GapRun {
 
   /** What the run could not clean up after itself, and why. */
   leftovers: string[];
+
+  /** Whether a signal ended the run before every chosen unit had run. */
+  stopped?: boolean;
 
   /** The run's directory, kept because the run did not pass. */
   kept?: string;
@@ -867,6 +914,7 @@ export async function runGap(gap: Gap, context: GapContext): Promise<GapRun> {
     }
     if (context.stop.signal !== undefined) {
       ok = false;
+      run.stopped = true;
       notes.push(
         `Stopped by ${context.stop.signal} before running everything.`,
       );
@@ -932,7 +980,11 @@ export async function runGap(gap: Gap, context: GapContext): Promise<GapRun> {
  * What a run prints after its summary block: what it could not clean up,
  * the failures a flake rate excused, and the units the run left out.
  */
-export function afterSummaryLines(gap: Gap, run: GapRun): string[] {
+export function afterSummaryLines(
+  gap: Gap,
+  run: GapRun,
+  suites: readonly Suite[] = [],
+): string[] {
   return [
     ...(run.leftovers.length === 0 ? [] : [
       "",
@@ -945,8 +997,11 @@ export function afterSummaryLines(gap: Gap, run: GapRun): string[] {
       "change by, so not failing this run:",
       ...run.excused.map((record) => `  ${testTitle(record)}`),
     ]),
-    ...(gap.over.length + gap.apart.length === 0 ? [] : [""]),
-    ...leftOutLines(gap),
+    "",
+    ...(run.stopped
+      ? ["test-gap: the run was stopped, so not every unit it chose ran."]
+      : []),
+    ...leftOutLines(gap, suites),
   ];
 }
 
@@ -1033,7 +1088,9 @@ export async function main(
     registry: repository.capabilities,
     lacking: await machineLacks(repository.capabilities, root),
   });
-  for (const line of describeGap(gap, changed.size, base)) console.log(line);
+  for (const line of describeGap(gap, changed.size, base, suites)) {
+    console.log(line);
+  }
   if (options.dryRun || gap.chosen.length === 0) return 0;
   const recording = await deps.recording();
   let run: GapRun;
@@ -1059,7 +1116,7 @@ export async function main(
     await finishRunRecording(recording);
   }
   printSummary(run.summary);
-  for (const line of afterSummaryLines(gap, run)) console.log(line);
+  for (const line of afterSummaryLines(gap, run, suites)) console.log(line);
   return run.ok ? 0 : 1;
 }
 
