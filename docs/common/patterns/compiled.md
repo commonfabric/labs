@@ -1167,6 +1167,16 @@ If the question or answer needs to stay in one tab, these calls do not
 support that. Moving the question to `PerUser` makes it follow the person
 across tabs. Scope alone does not set confidentiality.
 
+A request can read what another instance exports, as in
+`generateText({ prompt: s.menu.title })`. That instance can be in another space.
+If that space is on another server, this is not supported yet, and the request
+stays pending. The values keep their labels. A value from another space is also
+labeled with the people who may read that space, unless everyone may. If a label
+does not let the service have the value, nothing is sent, and the `error` of the
+request is `Denied`. A viewer who may not read the value causes no request, and
+the view that shows the answer is unavailable to them. The compiler does not
+support `isUnavailable` inside a request yet.
+
 **Model requests for each row.** Call `generateText` or `generateObject` in a
 `map` over stored rows to ask one question for each row. To keep the answers,
 pass each one to `once`. The answers are then stored even when nobody has the
