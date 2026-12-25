@@ -1,0 +1,52 @@
+# Tests and one measurement with generated mail for a change of the text index.
+# Nothing is deployed. The branch is deleted afterwards.
+name: Check of the text index (not a release)
+
+on:
+  push:
+    branches: [claude/check-text-index]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test
+        working-directory: runtime/core
+        run: |
+          cargo test --locked --no-fail-fast -p commonfabric-core-store --features commonfabric-core-store/server --lib --test text_search
+          cargo test --locked --no-fail-fast -p commonfabric-core-server --lib -- text search
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 300
+      - name: Build the four programs, one after the other
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp -r measure "$RUNNER_TEMP/measure"
+          for side in base:8e82f7260656f073eeefcbd463a35a1ea505df3c first:c82bd41c4c5054cfc2de91b22d35d3ae750321d9 second:e74ffcad5b7def6d998e98006a9b7641fb87ef6e; do
+            git checkout --detach "${side#*:}"
+            python3 "$RUNNER_TEMP/measure/patch.py" runtime/core
+            if [ "${side%%:*}" = base ]; then
+              sed -i 's/^pub const FORMAT: i64 = 5;/pub const FORMAT: i64 = 4;/' runtime/core/store/src/search/index.rs
+              grep -q 'FORMAT: i64 = 4;' runtime/core/store/src/search/index.rs
+              (cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --bin cf)
+              cp runtime/core/target/release/cf "$RUNNER_TEMP/out/cf-old"
+              sed -i 's/^pub const FORMAT: i64 = 4;/pub const FORMAT: i64 = 5;/' runtime/core/store/src/search/index.rs
+            fi
+            (cd runtime/core && cargo build --locked --release -p commonfabric-core-cf --bin cf)
+            cp runtime/core/target/release/cf "$RUNNER_TEMP/out/cf-${side%%:*}"
+            git checkout -- runtime/core
+          done
+      - name: Measure
+        run: python3 "$RUNNER_TEMP/measure/index.py" "$RUNNER_TEMP/out" "$PWD/runtime/core/workloads/mail/main.ts" "$RUNNER_TEMP/stores"
