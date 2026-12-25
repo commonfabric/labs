@@ -9,42 +9,50 @@ use super::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::argument::Argument;
+use commonfabric_core_server::exec_core::LEFT_OUT;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// The root, which offers a motto that its own page does not show.
 const ROOT: &str = r#"
-import {pattern,handler,isUnavailable,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
-type Note = InstanceRef<{shown:string}>;
+import {pattern,handler,isUnavailable,UI,type Default,type InstanceRef,type JSX,type PatternState} from "@commonfabric/pattern-language";
+type Note = InstanceRef<{shown:string;[UI]:JSX.Element}>;
 type State = {notes:Default<{note:Note}[],[]>;motto?:string};
 const add = handler<{note:Note},State>(({note},s)=>{s.notes.push({note});});
 const say = handler<void,State>((_,s)=>{s.motto="seize the day";});
 export const Page = pattern((s:PatternState<State>)=>({
     add:add(s), say:say(s), motto:s.motto,
-    [UI]:<ul>{s.notes.map(n=><li>{isUnavailable(n.note.shown)?"gone":n.note.shown}</li>)}</ul>
+    [UI]:<ul>{s.notes.map(n=><li>{NOTE}</li>)}</ul>
 }));
 "#;
 
+/// How the page shows an instance: a value of it, or its view.
+const VALUE: &str = r#"isUnavailable(n.note.shown)?"gone":n.note.shown"#;
+const VIEW: &str = "n.note";
+
 /// Shows one `+` for each line.
 const LINES: &str = r#"
-import {pattern,handler,type Default,type PatternState} from "@commonfabric/pattern-language";
+import {pattern,handler,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
 type State = {lines:Default<{text:string}[],[]>};
 const write = handler<void,State>((_,s)=>{s.lines.push({text:"line"});});
 export const Page = pattern((s:PatternState<State>)=>({
-    write:write(s), shown:"lines "+s.lines.map(_=>"+").join("")
+    write:write(s), shown:"lines "+s.lines.map(_=>"+").join(""),
+    [UI]:<b>{"lines "+s.lines.map(_=>"+").join("")}</b>
 }));
 "#;
 
 const MOTTO: &str = r#"
-import {pattern,type PatternState,type Wish} from "@commonfabric/pattern-language";
+import {pattern,UI,type PatternState,type Wish} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{motto?:Wish<string,"space","motto">}>)=>({
-    shown:s.motto ?? "no motto"
+    shown:s.motto ?? "no motto", [UI]:<b>{s.motto ?? "no motto"}</b>
 }));
 "#;
 
 /// Shows the title of a card, which can be in another space.
 const FORWARD: &str = r#"
-import {pattern,isUnavailable,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+import {pattern,isUnavailable,UI,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
-    shown:isUnavailable(s.card.title)?"no card":s.card.title
+    shown:isUnavailable(s.card.title)?"no card":s.card.title,
+    [UI]:<b>{isUnavailable(s.card.title)?"no card":s.card.title}</b>
 }));
 "#;
 
@@ -76,11 +84,12 @@ struct Page<'a> {
 }
 
 impl World {
-    async fn new() -> Self {
+    async fn new(note: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
         let server = Server::start(dir.path(), 99).await;
-        let modules = [("main.tsx", ROOT)];
+        let source = ROOT.replace("NOTE", note);
+        let modules = [("main.tsx", source.as_str())];
         let made = install_instance(&server, 10, "main.tsx", &modules, |_| [].into(), true).await;
         let (frame, lock, space) = made;
         let Value::Bytes(root) = result(&frame) else {
@@ -167,10 +176,41 @@ impl<'a> Page<'a> {
     }
 }
 
+#[tokio::test]
+async fn a_main_page_is_left_out_for_a_change_of_an_instance_beside_it() {
+    // The counter belongs to the process.
+    if !plan_loads::alone() {
+        return;
+    }
+    let mut failed = vec![];
+    for shown in [VALUE, VIEW] {
+        let mut world = World::new(shown).await;
+        let (space, root) = (world.space, world.root);
+        let note = world.install(space, LINES, &[]).await;
+        let other = world.install(space, LINES, &[]).await;
+        world.show(note).await;
+        let mut page = Page::open(&world.server, 1, root, &world.lock);
+        page.shows("lines ").await;
+        let before = LEFT_OUT.load(Relaxed);
+        for event in 100..103 {
+            invoke_unit(&mut world.owner, other, "write", event).await;
+        }
+        invoke_unit(&mut world.owner, note, "write", 103).await;
+        page.shows("lines +").await;
+        // The page is computed again at least for the change of its own instance.
+        let left_out = LEFT_OUT.load(Relaxed) - before;
+        if !(2..=3).contains(&left_out) {
+            failed.push((shown, left_out));
+        }
+        world.server.stop().await;
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 /// An instance disappears while the page is open. A recovery brings it back.
 #[tokio::test]
 async fn a_main_page_follows_the_removal_and_the_return_of_an_instance() {
-    let mut world = World::new().await;
+    let mut world = World::new(VALUE).await;
     let (space, root) = (world.space, world.root);
     let note = world.install(space, LINES, &[]).await;
     let other = world.install(space, LINES, &[]).await;
@@ -217,37 +257,41 @@ async fn a_main_page_follows_the_removal_and_the_return_of_an_instance() {
 /// that the page does not show.
 #[tokio::test]
 async fn a_main_page_follows_a_wish_of_an_instance_that_found_nothing() {
-    let mut world = World::new().await;
-    let (space, root) = (world.space, world.root);
-    let note = world.install(space, MOTTO, &[]).await;
-    world.show(note).await;
-    let mut page = Page::open(&world.server, 1, root, &world.lock);
-    page.shows("no motto").await;
-    invoke_unit(&mut world.owner, root, "say", 100).await;
-    page.shows("seize the day").await;
-    world.server.stop().await;
+    for shown in [VALUE, VIEW] {
+        let mut world = World::new(shown).await;
+        let (space, root) = (world.space, world.root);
+        let note = world.install(space, MOTTO, &[]).await;
+        world.show(note).await;
+        let mut page = Page::open(&world.server, 1, root, &world.lock);
+        page.shows("no motto").await;
+        invoke_unit(&mut world.owner, root, "say", 100).await;
+        page.shows("seize the day").await;
+        world.server.stop().await;
+    }
 }
 
 /// Only an instance on the page reads the other space.
 #[tokio::test]
 async fn a_main_page_follows_what_an_instance_reads_in_another_space() {
-    let mut world = World::new().await;
-    let (space, root) = (world.space, world.root);
-    let far = (id(11), create(&mut world.owner, &genesis(11, 1, 8)).await);
-    let grant = || SpaceVerb::Grant(person(2), Role::Reader);
-    commit(&mut world.owner, far, 1, grant()).await;
-    let title = [("title", text("far title"))];
-    let card = world.install(far, CARD, &title).await;
-    let there = [("card", address(&world.server, card))];
-    let note = world.install(space, FORWARD, &there).await;
-    world.show(note).await;
-    let mut page = Page::open(&world.server, 2, root, &world.lock);
-    page.shows("far title").await;
-    commit(&mut world.owner, far, 2, SpaceVerb::Revoke(person(2))).await;
-    page.shows("no card").await;
-    commit(&mut world.owner, far, 3, grant()).await;
-    page.shows("far title").await;
-    invoke_unit(&mut world.owner, card, "rename", 100).await;
-    page.shows("renamed").await;
-    world.server.stop().await;
+    for shown in [VALUE, VIEW] {
+        let mut world = World::new(shown).await;
+        let (space, root) = (world.space, world.root);
+        let far = (id(11), create(&mut world.owner, &genesis(11, 1, 8)).await);
+        let grant = || SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut world.owner, far, 1, grant()).await;
+        let title = [("title", text("far title"))];
+        let card = world.install(far, CARD, &title).await;
+        let there = [("card", address(&world.server, card))];
+        let note = world.install(space, FORWARD, &there).await;
+        world.show(note).await;
+        let mut page = Page::open(&world.server, 2, root, &world.lock);
+        page.shows("far title").await;
+        commit(&mut world.owner, far, 2, SpaceVerb::Revoke(person(2))).await;
+        page.shows("no card").await;
+        commit(&mut world.owner, far, 3, grant()).await;
+        page.shows("far title").await;
+        invoke_unit(&mut world.owner, card, "rename", 100).await;
+        page.shows("renamed").await;
+        world.server.stop().await;
+    }
 }

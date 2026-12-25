@@ -1,3 +1,5 @@
+//! Counts when the rows of an instance last changed.
+
 use super::*;
 use commonfabric_core_store::sequencer::RowKey as Changed;
 
@@ -49,6 +51,9 @@ impl Revisions {
         batch: u64,
         changed: &[Changed],
     ) {
+        if before.positions().batch >= batch {
+            return;
+        }
         for (relation, id) in changed {
             for root in [before, after] {
                 let Some(source) = root.relation(*relation) else {
@@ -136,6 +141,11 @@ mod tests {
         revisions.commit(1, &changed);
         let of = |owner| revisions.of(relation, [owner; 32]);
         assert_eq!([1, 2, 3, 4, 5, 6].map(of), [1, 1, 0, 1, 1, 0]);
+
+        // An image that has the batch already does not tell the earlier owner.
+        revisions.attribute(image.sequenced(), image.sequenced(), 1, &changed);
+        revisions.commit(1, &changed);
+        assert_eq!(of(3), 1);
 
         // Without the rows of the relation, nobody knows the owners.
         let unloaded = MemoryImage::new(Default::default());

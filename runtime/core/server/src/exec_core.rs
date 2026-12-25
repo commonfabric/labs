@@ -36,6 +36,12 @@ pub use install::{
 mod links;
 pub(crate) mod lookups;
 pub(crate) mod mounts;
+
+/// How often this process left out an open page that a batch could not change.
+#[doc(hidden)]
+#[cfg(feature = "measure")]
+pub static LEFT_OUT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) trait DirectoryLinks: Send + Sync {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
     fn busy(&self) -> bool;
@@ -2266,8 +2272,15 @@ impl BrowserBindings {
                     && (silent
                         || demand.released_relations().next().is_none()
                             && !projection::Read::composed(demand))
-                    && read.unchanged(&verified, demand, peer.recipient.views(sub));
+                    && read.unchanged(
+                        &verified,
+                        demand,
+                        peer.recipient.views(sub),
+                        peer.recipient.policy(sub),
+                    );
                 if kept && silent {
+                    #[cfg(feature = "measure")]
+                    LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
                 if !demand.remote.is_empty() && !kept {

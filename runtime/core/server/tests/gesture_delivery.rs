@@ -345,6 +345,28 @@ async fn a_child_renders_a_stored_list_from_its_parent() {
     check_passed_list(&week("", "<Day day={3} hours={s.hours} />"), &["3"]).await;
 }
 
+/// The browser does not hold the list, so the server refuses the press.
+#[tokio::test]
+async fn a_child_keeps_its_list_after_a_refused_press() {
+    let handler = r#"
+const refuse = handler<void, State>((_, s) => {
+  if (s.hours.length > 0) throw new Error("no");
+});"#;
+    let site = "<button onClick={refuse(s)}>Refuse</button><Day day={3} hours={s.hours} />";
+    let mut app = Harness::install(compile(&week(handler, site)), &[1, 2]).await;
+    app.fire(0, click("Add")).await;
+    for _ in 0..2 {
+        let refused = app.fire(1, click("Refuse")).await;
+        assert!(matches!(refused.outcome, Some(Outcome::Refused { .. })));
+        for viewer in 0..2 {
+            assert_eq!(texts(app.view(viewer), "p"), ["3:a"], "viewer {viewer}");
+        }
+    }
+    app.fire(0, click("Add")).await;
+    assert_eq!(texts(app.view(1), "p"), ["3:ab"]);
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn each_mapped_child_renders_the_same_stored_list() {
     let site = "{s.days.map((d) => <Day day={d.day} hours={s.hours} />)}";

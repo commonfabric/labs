@@ -76,6 +76,10 @@ pub(super) struct Basis {
     grants: (usize, usize),
     // Includes rows that a query read through an index.
     expiry: ProviderExpiry,
+    // The last change of any row that the reader can have in the page's own
+    // instance, if the page has parts or shows other instances. A part can read
+    // rows that no view of the page reads.
+    composed: Option<u64>,
     // The other instances whose rows the page shows.
     members: Vec<Member>,
     // The batch of the last change of a control in the reader's tab.
@@ -485,6 +489,7 @@ impl Read<'_> {
             policy: self.policy.clone(),
             grants: self.labels.grant_revision(),
             expiry,
+            composed: composed.then(|| self.last_change(self.policy.instance, plan)),
             members,
             controls: last_control(demand),
         })))
@@ -547,22 +552,27 @@ impl Read<'_> {
         };
         let verified = asset.installed.verified();
         let plan = verified.executable();
+        let person = self.actor.principal;
+        if self.last_change(instance, plan) != member.revision
+            || !crate::describe::visible(self.store, person, self.labels, Id::from_bytes(instance))
+        {
+            return false;
+        }
         let time = i64::try_from(self.policy.time.saturating_mul(1000)).unwrap_or(i64::MAX);
         let policy = self
             .host
             .reader_policy(instance, plan, self.labels, self.actor, time);
-        let person = self.actor.principal;
-        self.last_change(instance, plan) == member.revision
-            && crate::describe::visible(self.store, person, self.labels, Id::from_bytes(instance))
-            && matches!(policy, Ok(Some(policy)) if timeless(&policy) == member.policy)
+        matches!(policy, Ok(Some(policy)) if timeless(&policy) == member.policy)
     }
 
-    /// Whether another projection would give the page that the browser has.
+    /// Whether another projection would give the page that the browser has:
+    /// the views in `shown`, and the places of the parts in `places`.
     pub(super) fn unchanged(
         &self,
         verified: &commonfabric_core_exec::VerifiedPlan,
         demand: &Demand,
         shown: Option<&views::Image>,
+        places: Option<&BrowserPolicy>,
     ) -> bool {
         let Some(basis) = &demand.read else {
             return false;
@@ -581,14 +591,23 @@ impl Read<'_> {
             && !basis.expiry.passed(self.policy.time as i64)
             && basis.controls == last_control(demand)
             && basis.positions.current(&self.page_positions(plan, demand))
+            && basis
+                .composed
+                .is_none_or(|last| last == self.last_change(self.policy.instance, plan))
             && basis.members.iter().all(|member| self.same_member(member))
             && self.check_existence().is_ok();
         if same && cursor::check_loads() {
-            let fresh = self.fresh(verified, demand).map(|(image, ..)| image);
-            assert!(
-                fresh.is_ok_and(|image| Some(&image) == shown),
-                "A page that was not computed again has changed"
-            );
+            let same = self.fresh(verified, demand).is_ok_and(|fresh| {
+                let (image, applied, mounts) = fresh;
+                let mut policy = BrowserPolicy::default();
+                mounts::Places::deliver(mounts, &mut policy);
+                Some(&image) == shown
+                    && applied == demand.applied
+                    && places.is_some_and(|places| {
+                        places.mounts == policy.mounts && places.undrawn == policy.undrawn
+                    })
+            });
+            assert!(same, "A page that was not computed again has changed");
         }
         same
     }
@@ -620,13 +639,13 @@ impl Read<'_> {
         )
     }
 
-    /// Whether the page shows rows of other instances. A delta for it must
-    /// come with the mounts of a projection.
+    /// Whether the page has parts or shows other instances. A delta for it must
+    /// come with the places that a projection gives them.
     pub(super) fn composed(demand: &Demand) -> bool {
         demand
             .read
             .as_ref()
-            .is_some_and(|basis| !basis.members.is_empty())
+            .is_some_and(|basis| basis.composed.is_some())
     }
 
     pub fn project(
