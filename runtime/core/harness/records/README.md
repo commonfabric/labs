@@ -33,11 +33,12 @@ The crate holds no behavior beyond encoding and decoding. A type may refuse a
 malformed value when it decodes, and may offer a constructor. What two crates
 must agree on is stated here once: the order of the effect classes
 (`EffectClass`), the descriptors of the loop's tools (`LoopTool::descriptor`),
-the header and the scheme of a tool endpoint's secret, and the digest of some
-bytes (`Digest::of`). A stored record converts to the form a caller is sent, and
-the conversion copies members and decides nothing. A check, a decision, a
-default that depends on a session, and anything that reads a file or a clock
-belong to the crate that uses the record. No type is named for a product.
+the header and the scheme of a tool endpoint's secret, the digest of some bytes
+(`Digest::of`), and which sources a report lists (`ReportedSources::add`). A
+stored record converts to the form a caller is sent, and the conversion copies
+members and decides nothing. A check, a decision, a default that depends on a
+session, and anything that reads a file or a clock belong to the crate that uses
+the record. No type is named for a product.
 
 The crate is empty on WebAssembly. A label can hold the kernel's atom for prompt
 influence, and the kernel defines that atom only in its native build.

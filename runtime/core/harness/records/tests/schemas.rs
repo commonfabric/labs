@@ -2596,6 +2596,32 @@ fn call_that_read(call: &str, label: &Label, sources: Vec<SourceRead>) -> ToolCa
     outcome
 }
 
+/// Compares the list and not `left_out`, which counts the reads after the
+/// thousandth source. No example has that many, and one states a count only
+/// so that an example uses the member.
+#[test]
+fn t_tool_18_an_example_report_lists_what_the_outcomes_of_its_run_showed() {
+    let mut listed = 0;
+    for (session, events) in sessions() {
+        let mut runs: BTreeMap<&str, ReportedSources> = BTreeMap::new();
+        for event in &events {
+            let Some(run) = event["run"].as_str() else {
+                continue;
+            };
+            let read = runs.entry(run).or_default();
+            if event["kind"] == "tool-call-outcome" {
+                read.add(&serde_json::from_value(event["body"].clone()).unwrap());
+            }
+            if let Some(report) = event.pointer("/body/report") {
+                let report: TerminalReport = serde_json::from_value(report.clone()).unwrap();
+                assert_eq!(report.sources.listed, read.listed, "{session} {run}");
+                listed += read.listed.len();
+            }
+        }
+    }
+    assert!(listed >= 4);
+}
+
 #[test]
 fn t_tool_18_a_source_is_listed_once_for_each_label_with_the_calls_that_read_it() {
     let hours = SourceRead::page("https://mill.example/hours".into(), Digest::of(b"07:00"));

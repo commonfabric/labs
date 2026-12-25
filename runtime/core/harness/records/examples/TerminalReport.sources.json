@@ -70,6 +70,10 @@
         "path": "orders/friday.md",
         "digest": "16bd1e4fe51451dbe148f8739ec769c68c29f935b3a033ab7a70ea0d63fa491a",
         "whole": false,
+        "label": {
+          "confidentiality": [],
+          "integrity": []
+        },
         "calls": [
           "run_s1:resp_1:1"
         ]
