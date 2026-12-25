@@ -123,8 +123,8 @@ pub enum SpaceVerbId {
     Unname = 18,
     RecordDelegation = 19,
     RevokeDelegation = 20,
-    // 21 to 27 are the verbs of releases and following.
-    RuntimeUpdates = 28,
+    // 21 to 28 belong to releases and following.
+    RuntimeUpdates = 29,
 }
 
 pub use Surface as ReviewSurface;

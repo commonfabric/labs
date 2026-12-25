@@ -7060,6 +7060,48 @@ async fn a_save_does_not_loosen_what_an_owner_keeps_from_runtime_updates() {
     }
 }
 
+/// T-LIFE-31. An agent has its person's access, so it makes the statement when the
+/// owner tells it to. All members see the statement. A session that stated a bound on
+/// what it reads therefore cannot change it (IDENT-26).
+#[tokio::test]
+async fn an_agent_of_an_owner_forbids_runtime_relaxations_unless_its_reads_are_bounded() {
+    let older = |name: &str| other_compiler::select(name, "0.0.0", stricter);
+    let mut notes = Notes::install_source(99, NOTES, older).await;
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Some(key(99).did().clone()),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    );
+    let link = link.unwrap().encode().unwrap();
+    let bounded = Scope {
+        reads: Some(vec![key(1).did().clone()]),
+        ..Scope::ALL
+    };
+    let edited = format!("{NOTES}// edited\n");
+    for (scope, never_relax, nonce) in [(None, true, 5), (Some(bounded), false, 6)] {
+        let refused = scope.is_some();
+        let scope = scope.map(|scope| scope.encode().unwrap());
+        let (mut agent, control) = notes.server.scoped(3, vec![link.clone()], scope).await;
+        assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+        let state = runtime_updates(notes.target, 99, never_relax, nonce);
+        let reply = invoke(&mut agent, state).await;
+        if refused {
+            let refusal = cross_space_verbs::refused(&reply.replies[0].kind);
+            assert_eq!(refusal, Some(ReasonClass::Policy), "{reply:?}");
+        } else {
+            assert_eq!(result(&reply), &Value::Unit);
+        }
+        let message = notes.update(&edited).await.unwrap_err();
+        assert!(message.contains("An owner states"), "{message}");
+    }
+    notes.server.stop().await;
+}
+
 /// T-LIFE-31. The source states it. A next version cannot drop the statement and take
 /// what the compiler loosened. It can state the stricter label itself.
 #[tokio::test]

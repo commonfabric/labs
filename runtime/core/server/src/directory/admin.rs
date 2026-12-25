@@ -467,7 +467,7 @@ impl Live {
                 .core
                 .remove(session, Id::from_bytes(fixed(first)?), time)?,
             (12, 1) => self.core.forget(session, LineageId(fixed(first)?), time)?,
-            (28, 2) => {
+            (29, 2) => {
                 let Value::Bool(never_relax) = arg(2)? else {
                     return Err(invalid());
                 };

@@ -611,10 +611,6 @@ impl Administration {
                 }
                 AdminChange::Remove(id) => Change::Remove(Id::from_bytes(id)),
                 AdminChange::Forget(id) => Change::Forget(LineageId(id)),
-                AdminChange::RuntimeUpdates {
-                    lineage,
-                    never_relax,
-                } => Change::RuntimeUpdates(LineageId(lineage), never_relax),
                 AdminChange::Branch { id, .. } => {
                     self.branches.insert(id, actor);
                     continue;
@@ -712,6 +708,17 @@ impl Administration {
                 },
                 recorded,
             ));
+        }
+        for row in projection::load(store, projection::NEVER_RELAX)?.into_values() {
+            if row.position <= head.batch {
+                let pending = Pending {
+                    actor: founder,
+                    batch: row.position,
+                    change: Change::RuntimeUpdates(LineageId(*row.id.as_bytes()), true),
+                    ingress: 0,
+                };
+                changes.push((pending, None));
+            }
         }
         changes.sort_by_key(|(p, _)| (p.batch, p.ingress));
         for (p, revision) in changes {
@@ -1065,13 +1072,6 @@ impl SpaceInstance {
             ),
             Change::Remove(id) => (AdminChange::Remove(*id.as_bytes()), Value::Unit),
             Change::Forget(l) => (AdminChange::Forget(l.0), Value::Unit),
-            Change::RuntimeUpdates(lineage, never_relax) => (
-                AdminChange::RuntimeUpdates {
-                    lineage: lineage.0,
-                    never_relax,
-                },
-                Value::Unit,
-            ),
             _ => return Err(INVALID.into()),
         };
         call.commit(&mut self.store, |tx| {
@@ -2728,8 +2728,24 @@ impl SpaceInstance {
         self.admin.current(lineage).ok_or(ReasonClass::NotFound)?;
         let verb = SpaceVerbId::RuntimeUpdates;
         let call = self.invocation(actor, verb, None, lineage.0, now_ms)?;
-        let change = Change::RuntimeUpdates(lineage, never_relax);
-        self.write_admin(call, change, |_| Ok(()))
+        let pending = Pending {
+            actor: call.entry.principal(),
+            batch: self.next_batch()?,
+            ingress: call.entry.ingress(),
+            change: Change::RuntimeUpdates(lineage, never_relax),
+        };
+        let mut rows = projection::load(&self.store, projection::NEVER_RELAX)?;
+        rows.remove(&lineage.0);
+        if never_relax {
+            let row = projection::row(lineage.0, pending.batch, Value::Ref(lineage.0));
+            rows.insert(lineage.0, row);
+        }
+        call.commit(&mut self.store, |tx| {
+            projection::publish(tx.writer, projection::NEVER_RELAX, rows)?;
+            Ok(Value::Unit)
+        })?;
+        self.admin.apply(pending)?;
+        Ok(())
     }
 
     /// Whether an owner, or the source of `plan` or of a plan that it links,

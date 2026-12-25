@@ -515,12 +515,6 @@ pub enum AdminChange {
     Merge(u64),
     Discard(u64),
     Delete,
-    /// An owner states that no runtime update may loosen the plans of a
-    /// lineage, or withdraws that (LIFE-91).
-    RuntimeUpdates {
-        lineage: [u8; 32],
-        never_relax: bool,
-    },
 }
 
 impl SpaceTransaction<'_, '_> {

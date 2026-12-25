@@ -305,6 +305,14 @@ source with the plan.
   installs is the publisher's update, so no statement holds it back. Where the
   core no longer runs the plan they hold, the instances stop until an owner
   decides. The statement is off by default, and no surface offers it unasked.
+
+  All members see an owner's statement. So a session that stated a bound on
+  what it reads cannot make or withdraw it (IDENT-26). A session that acts for
+  an owner without such a bound can. An owner's statement is not a record of
+  the space's administration, because a server that does not know a kind of
+  record cannot open the space. A server that does not know the statement
+  opens the space and does not follow it. A plan whose source makes the
+  statement does not decode there, and LIFE-98 applies to it.
 - **LIFE-92.** A build that replaces a form of plan, or an operation's
   meaning, also runs the old one, and compiles the plans that use it again
   in background turns, in parked spaces too. A later build drops the old
@@ -1195,7 +1203,8 @@ an outcome, a retry key, and a place in the batch log
   source that states the stricter label itself is admitted throughout. A
   statement in the source has the same effect, and the next source cannot drop
   it together with the label. A member who is no owner can neither make nor
-  withdraw the statement.
+  withdraw the statement. A session that acts for an owner can make it, and one
+  that also stated a bound on reads cannot withdraw it.
 - **T-LIFE-12. No reader of the Cell runtime.** A search of the engine's
   sources finds no reader of the Cell runtime's store and no client of a
   Cell runtime deployment (LIFE-26, LIFE-27).
