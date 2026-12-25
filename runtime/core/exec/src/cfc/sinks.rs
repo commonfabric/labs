@@ -3,39 +3,33 @@ use crate::{Datum, Refusal, Value, World};
 use commonfabric_core_ir::plan::SinkClass;
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 
-/// Style texts that passed the check. A paint checks each computed style
-/// again, and most texts are those of the paint before.
+/// Style texts that passed the check, in order. A paint checks each computed
+/// style again, and most texts are those of the paint before. A sorted list
+/// needs less code in the browser module than a set.
 #[derive(Default)]
-struct SafeStyles {
-    texts: BTreeSet<Box<str>>,
-    /// The texts from before `texts` was last full. One that is still in use
-    /// moves to `texts`, so a page with more texts than one set holds does not
-    /// lose all of them at once.
-    before: BTreeSet<Box<str>>,
-}
+struct SafeStyles(Vec<Box<str>>);
 
 impl SafeStyles {
-    /// The largest number of texts in one set.
-    const TEXTS: usize = 512;
+    /// The largest number of texts. A list that reaches it starts again.
+    const TEXTS: usize = 2048;
     /// The length in bytes over which a text is checked each time.
     const BYTES: usize = 512;
 
     /// Answers with the result of `check`, which has to depend on the text only.
     fn accepts(&mut self, text: &str, check: impl FnOnce(&str) -> bool) -> bool {
-        if self.texts.contains(text) {
+        let Err(mut at) = self.0.binary_search_by(|kept| (**kept).cmp(text)) else {
             return true;
-        }
-        let kept = self.before.take(text);
-        if kept.is_none() && !check(text) {
+        };
+        if !check(text) {
             return false;
         }
         if text.len() <= Self::BYTES {
-            if self.texts.len() == Self::TEXTS {
-                self.before = std::mem::take(&mut self.texts);
+            if self.0.len() == Self::TEXTS {
+                self.0.clear();
+                at = 0;
             }
-            self.texts.insert(kept.unwrap_or_else(|| text.into()));
+            self.0.insert(at, text.into());
         }
         true
     }
@@ -270,28 +264,15 @@ mod tests {
         let mut safe = SafeStyles::default();
         let long = format!("width: {}px", "1".repeat(SafeStyles::BYTES));
         assert!(safe.accepts(&long, |_| true));
-        assert!(safe.texts.is_empty());
-        for n in 0..3 * SafeStyles::TEXTS {
+        assert!(safe.0.is_empty());
+        for n in 0..SafeStyles::TEXTS {
             assert!(safe.accepts(&format!("width: {n}px"), |_| true));
         }
-        assert_eq!(safe.texts.len(), SafeStyles::TEXTS);
-        assert_eq!(safe.before.len(), SafeStyles::TEXTS);
+        assert_eq!(safe.0.len(), SafeStyles::TEXTS);
+        assert!(safe.accepts("width: 0px", |_| false));
+        assert!(safe.accepts("color: red", |_| true));
+        assert_eq!(safe.0.len(), 1);
         assert!(!safe.accepts("width: 0px", |_| false));
-    }
-
-    #[test]
-    fn a_style_in_use_stays_accepted_when_a_set_is_full() {
-        let mut safe = SafeStyles::default();
-        let mut checks = 0;
-        for n in 0..3 * SafeStyles::TEXTS {
-            for text in ["color: red", &format!("width: {n}px")] {
-                assert!(safe.accepts(text, |text| {
-                    checks += usize::from(text == "color: red");
-                    true
-                }));
-            }
-        }
-        assert_eq!(checks, 1);
     }
 
     #[test]
