@@ -585,6 +585,12 @@ impl ProjectionScan<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread loaded the rows of a page.
+    pub(super) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<RelationId> {
     plan.relations
         .keys()
@@ -679,7 +685,9 @@ impl Projected<'_> {
                     fallback.insert(r);
                     continue;
                 }
-                s.projection_admitted(k, &owner, |id| {
+                let fields = &self.plan.relations[&r].fields;
+                let reads = |id| fields.contains_key(&FieldId(id));
+                s.projection_admitted(k, &owner, reads, |id| {
                     classes.borrow_mut().insert(id);
                     true
                 })?;
@@ -1233,6 +1241,8 @@ impl Projection {
         viewer: columns::Viewer,
         mut changed: Vec<ConfirmedRow>,
     ) -> HostResult<()> {
+        #[cfg(test)]
+        LOADS.set(LOADS.get() + 1);
         let reader = &viewer.reader;
         let hash = self.plan;
         let restore = |rows: &mut [ConfirmedRow]| viewer.restore(plan, hash, policy.instance, rows);

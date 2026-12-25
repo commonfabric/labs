@@ -4,6 +4,8 @@ use super::support::{LIMIT, World, calls, held, says};
 #[allow(dead_code)]
 #[path = "../../../../server/tests/support/installed.rs"]
 pub(super) mod installed;
+#[path = "private_space.rs"]
+mod private_space;
 #[path = "../../../../server/tests/support/request_queue.rs"]
 pub(super) mod request_queue;
 
@@ -49,7 +51,16 @@ pub(super) async fn connect(
     issuer: u8,
     readers: &[u8],
 ) -> Client {
-    scoped(dir, addr, signer, issuer, readers, Scope::ALL).await
+    scoped(dir, addr, signer, issuer, Some(readers), Scope::ALL).await
+}
+
+/// A client that reads as the issuer and writes with a public bound, as the
+/// harness does in a space that not everyone can read.
+pub(super) async fn writes_openly(dir: &Path, addr: SocketAddr, signer: u8, issuer: u8) -> Client {
+    let mut client = connect(dir, addr, signer, issuer, &[issuer]).await;
+    let writer = connect(dir, addr, signer, issuer, &[]).await;
+    client.submit_through(Some(writer)).unwrap();
+    client
 }
 
 pub(super) async fn scoped(
@@ -57,7 +68,7 @@ pub(super) async fn scoped(
     addr: SocketAddr,
     signer: u8,
     issuer: u8,
-    readers: &[u8],
+    readers: Option<&[u8]>,
     grant: Scope,
 ) -> Client {
     let start = commonfabric_core_client::now() - 1000;
@@ -75,15 +86,15 @@ pub(super) async fn scoped(
             Some(start + 120_000),
         )
         .unwrap();
-        let mut reads = readers
-            .iter()
-            .map(|&n| key(n).did().clone())
-            .collect::<Vec<_>>();
-        reads.sort();
-        let scope = Scope {
-            reads: Some(reads),
-            ..grant
-        };
+        let reads = readers.map(|readers| {
+            let mut reads = readers
+                .iter()
+                .map(|&n| key(n).did().clone())
+                .collect::<Vec<_>>();
+            reads.sort();
+            reads
+        });
+        let scope = Scope { reads, ..grant };
         (vec![link], Some(scope))
     };
     let limited = scope.is_some();
@@ -151,6 +162,8 @@ enum Scenario {
     /// As `Delegated`, where the server records who wrote the text.
     Recorded,
     Canceled,
+    /// The topic decides which profile the request names.
+    Profiles,
 }
 
 /// The held step can only be awaited while another thread serves the space.
@@ -197,6 +210,11 @@ async fn another_authors_task_is_quoted() {
 #[tokio::test]
 async fn missing_tool_settles_without_a_model_request() {
     run_stock(Scenario::MissingTool).await;
+}
+
+#[tokio::test]
+async fn one_harness_serves_two_profiles_and_ends_a_request_for_a_third() {
+    run_stock(Scenario::Profiles).await;
 }
 
 #[tokio::test]
@@ -399,14 +417,16 @@ pub(super) async fn make_home(client: &mut Client) {
 }
 
 /// Lets the stock worker of `world` run the requests of `issuer`, with `tools`
-/// of the instance `app`. The configured target is the root of their Home.
-/// Only its notice can locate the request queue in the originating space.
+/// of the instance `app`, under `profiles`. The configured target is the root
+/// of their Home. Only its notice can locate the request queue in the
+/// originating space.
 pub(super) fn work_for(
     world: &mut World,
     issuer: u8,
     home: &Address,
     app: &Address,
     tools: &[&str],
+    profiles: &[&str],
 ) {
     let path = world.place.home();
     let now = commonfabric_core_client::now();
@@ -438,7 +458,7 @@ pub(super) fn work_for(
     world.write_profiles();
     let target = commonfabric_core_client::at(home, Entity::Root, vec![]).unwrap();
     world.configure(&json!({"requests": [{
-        "home": true, "profile": "main", "progress_ms": 50,
+        "home": true, "profiles": profiles, "progress_ms": 50, "unlisted_ms": 1,
         "fabric": settings(&target, "journal"),
     }]}));
 }
@@ -496,6 +516,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             let command = if composed { r#"s.command+":""# } else { "s.command" };
             let options = match scenario {
                 Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
+                Scenario::Profiles => {
+                    r#",profile:s.topic==="read"?"reader":s.topic==="cook"?"cook":"",key:s.topic==="read"?1:s.topic==="cook"?2:0,ceiling:[]"#
+                }
                 Scenario::Private | Scenario::Unbounded => "",
                 Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
                 _ => ",ceiling:[]",
@@ -572,7 +595,8 @@ export const Work=pattern((s:PatternState<State>)=>{
     let Deployment { addr, stop, task } = serve_work(dir, &plan, instance, readers, policy).await;
 
     let mut owner = connect(dir, addr, 1, 1, readers).await;
-    let mut worker = connect(dir, addr, 2, 1, readers).await;
+    // The space's readers are persons 1 and 4, so its queue is read as one.
+    let mut worker = connect(dir, addr, 2, 1, &[1]).await;
     let requests = address(addr, instance, "requests");
     let base = owner.home_address().unwrap();
     if scenario != Scenario::NoHome {
@@ -603,7 +627,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         assert_eq!(fields(&copies)["0"], expected, "{copies}");
     } else if matches!(scenario, Scenario::Delegated | Scenario::Recorded) {
         // The harness's tools send events through a session like this one.
-        let mut agent = connect(dir, addr, 2, 1, &[]).await;
+        let mut agent = writes_openly(dir, addr, 2, 1).await;
         let added = call(&mut agent, view("add"), json!({"text":"first"}), 20).await;
         assert_eq!(added["status"], "committed", "{added}");
     } else {
@@ -721,8 +745,12 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(!announcement.to_string().contains("Summarize"));
     // Both signing keys are configured workers. Neither a chain for
     // another writer nor an unnecessarily broad read bound may claim it.
-    for (signer, issuer, reads) in [(3, 4, &[][..]), (2, 1, &[1][..])] {
-        let mut denied = connect(dir, addr, signer, issuer, reads).await;
+    for (signer, issuer, open) in [(3, 4, true), (2, 1, false)] {
+        let mut denied = if open {
+            writes_openly(dir, addr, signer, issuer).await
+        } else {
+            connect(dir, addr, signer, issuer, &[issuer]).await
+        };
         let result = call(
             &mut denied,
             address(addr, instance, "claim"),
@@ -769,6 +797,15 @@ export const Work=pattern((s:PatternState<State>)=>{
         steps.insert(0, calls("send", json!({"text":"acted"})));
     }
     let acts = usize::from(change) + usize::from(composed);
+    if scenario == Scenario::Profiles {
+        steps = ["ordered", "read"]
+            .into_iter()
+            .flat_map(|answer| {
+                let result = json!({"result":{"answer":answer}});
+                [calls("submit_result", result), says("finished")]
+            })
+            .collect();
+    }
     // The model service accepts private data, but a declared public
     // ceiling must still prevent a private read.
     let accepts = json!({"ceiling":Label {
@@ -802,9 +839,22 @@ export const Work=pattern((s:PatternState<State>)=>{
         &base,
         &app,
         &["send", "notes", "fabric_read"],
+        if scenario == Scenario::Profiles {
+            &["main", "reader"]
+        } else {
+            &["main"]
+        },
     );
     world.profile.providers.extend(endpoint);
     world.write_profiles();
+    let mut reader = world.profile.clone();
+    reader.model.model = "reading-model".into();
+    if scenario == Scenario::Profiles {
+        world.write_named(&[("main", &world.profile), ("reader", &reader)]);
+        world.configure(&json!({"gateways":{"kit":{"models":{
+            &reader.model.model: { "native_tools": {} },
+        }}}}));
+    }
     if scenario == Scenario::Inputs {
         assert_eq!(inputs["task"]["space"], requests.space().unwrap());
         assert_eq!(inputs["task"]["relation"], inputs["list"]["collection"]);
@@ -829,6 +879,59 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
         }).await.unwrap();
         assert!(world.gateway.recorded().is_empty());
+        drop((stream, serving, worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
+    if scenario == Scenario::Profiles {
+        // The fields of the run are error, pending, progress and result.
+        let mut settled = async |expected: Option<&str>| {
+            timeout(LIMIT, async {
+                loop {
+                    let delivery = stream.next().await.unwrap();
+                    for edit in delivery.changes.into_values().flatten() {
+                        let TypedEdit::Update(row) = edit else {
+                            continue;
+                        };
+                        for field in row.fields {
+                            let Some(V::Record(run)) = field.value else {
+                                continue;
+                            };
+                            let answer = match run.get(&3) {
+                                Some(V::Record(result)) => result.get(&0).cloned(),
+                                _ => None,
+                            };
+                            if run.get(&1) == Some(&V::Bool(false))
+                                && run.contains_key(&0) == expected.is_none()
+                                && answer == expected.map(|text| V::Text(text.into()))
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("Never settled as {expected:?}"));
+        };
+        settled(Some("ordered")).await;
+        for (n, topic, expected) in [(80, "read", Some("read")), (81, "cook", None)] {
+            let changed = call(&mut owner, view("set"), json!({"text":topic}), n).await;
+            assert_eq!(changed["status"], "committed", "{changed}");
+            settled(expected).await;
+        }
+        let models: Vec<_> = world
+            .gateway
+            .recorded()
+            .iter()
+            .map(|entry| {
+                let view = read_request(WireFormat::Responses, &entry.body).unwrap();
+                view.model.unwrap()
+            })
+            .collect();
+        let [main, reader] = [&world.profile, &reader].map(|profile| &profile.model.model);
+        assert_eq!(models, [main, main, reader, reader].map(String::as_str));
         drop((stream, serving, worker, owner));
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
@@ -973,7 +1076,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         }
         if expected != "done" {
             if index == 0 {
-                let mut other = connect(dir, addr, 3, 1, &[]).await;
+                let mut other = writes_openly(dir, addr, 3, 1).await;
                 let late = call(
                     &mut other,
                     address(addr, instance, "recordProgress"),
@@ -1262,7 +1365,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         addr,
         2,
         6,
-        &[],
+        None,
         Scope {
             verbs: commonfabric_core_identity::Covered::Only(vec![(
                 plan.header.lineage.0,
@@ -1291,7 +1394,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         role: Role::Reader,
         ..Scope::ALL
     };
-    let mut capped = scoped(dir, addr, 2, 7, &[], limits).await;
+    let mut capped = scoped(dir, addr, 2, 7, None, limits).await;
     for _ in 0..2 {
         let own = capped.read(&view("mine"), Read::default()).await.unwrap();
         assert_ne!(fields(&own).get("2"), Some(&json!(true)), "{own}");

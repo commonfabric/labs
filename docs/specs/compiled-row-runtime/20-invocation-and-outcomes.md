@@ -238,11 +238,11 @@ enum Shown<T> { Value(T), Withheld }
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
-  | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
+  | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
   | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
-  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98), or the event creates an instance of a pattern whose tables the space holds in an earlier layout | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
+  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98), the event creates an instance of a pattern whose tables the space holds in an earlier layout, or a row that the event writes does not fit its table (STORE-23) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
 
   A detail is an observation and is delivered as CALL-15 says. A client
   shows a class it does not know as a refusal with no detail.

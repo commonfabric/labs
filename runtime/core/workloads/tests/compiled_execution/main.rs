@@ -25,6 +25,7 @@ use std::collections::BTreeSet;
 mod composites;
 mod dates;
 mod lists;
+mod row_positions;
 mod shared_rows;
 
 #[test]
