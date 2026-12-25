@@ -2178,14 +2178,11 @@ fn an_administrative_row_write_starts_a_build_over_its_collection_again() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut s = searched(&dir.path().join("history"));
-        let plan = s.read(|s| s.published_text_sites(&R.lineage.0)).unwrap();
-        let mut definition = R.lineage.0.to_vec();
-        definition.extend(
-            plan.iter()
-                .find(|(_, id)| **id == DIRECTORY_TEXT)
-                .unwrap()
-                .0,
-        );
+        let sites = s.read(|s| s.published_text_sites(&R.lineage.0)).unwrap();
+        let (definition, _) = sites
+            .into_iter()
+            .find(|&(_, id)| id == DIRECTORY_TEXT)
+            .unwrap();
         let site = search::Index {
             id: DIRECTORY_TEXT,
             fields: 1,

@@ -881,7 +881,7 @@ async fn t_search_5_an_upgrade_keeps_the_indexes_of_unchanged_searches() {
 
 /// More rows than a search reads without its index.
 const LARGE: &str = r#"
-import {pattern,handler,UI,isUnavailable,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+import {pattern,handler,UI,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
 interface Item {title:string;body:string}
 interface State {items:Default<Item[],[]>; found:Default<{hits:number}[],[]>}
 const add=handler<{},State>((_,s)=>{ s.items.push({title:"alpha result",body:"needle"}); });
@@ -896,8 +896,8 @@ export const List=pattern((s:PatternState<State>)=>({
 "#;
 
 /// SEARCH-17. A large list gets the index of a new search between the commits.
-/// Until it is there, a page says that the search is being prepared, and an
-/// event whose handler searches is tried again.
+/// Until it is there, a page is open without the search's rows, and an event
+/// whose handler searches is tried again.
 #[tokio::test]
 async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
     let dir = tempfile::tempdir().unwrap();
@@ -921,23 +921,16 @@ async fn t_search_5_commits_go_on_while_a_large_list_gets_an_index() {
             r#"hits:searchText(s.items,"needle",{fields:r=>[r.body]}).slice(0,10).map(hit=>hit.row.title),
             count:s.items.length"#,
         )
-        .replace("(s:PatternState<State>)=>({", r#"(s:PatternState<State>)=>{
-            const found=searchText(s.items,"needle",{fields:r=>[r.body]});
-            return {"#)
         .replace(
-            "<div>{s.items.length}</div>\n}));",
-            r#"<div>{isUnavailable(found)&&<b>preparing</b>}{found.slice(0,10).map(hit=><p>{hit.row.title}</p>)}
-                {found.length===0?"nothing":"some"}</div>
-            };});"#,
+            "<div>{s.items.length}</div>",
+            r#"<div>{searchText(s.items,"needle",{fields:r=>[r.body]}).slice(0,10)
+                .map(hit=><p>{hit.row.title}</p>)}<b>the rest</b></div>"#,
         );
     let (_, hash) = save_source(&mut owner, app.0, lock, 2, source).await;
     let desc = describe(&mut owner, app).await;
     assert_eq!(desc.plan_hash.0, hash);
     let (mut page, first) = search_view(&server, app, &desc).await;
     assert!(!shows_result(&first.rows));
-    assert!(shows(&first.rows, "preparing"), "{:?}", first.rows);
-    // A value that is on its way is no empty list.
-    assert!(!shows(&first.rows, "nothing"), "{:?}", first.rows);
     let mut hits = server.connect(1).await;
     let waiting = subscribe(&mut hits, app, export(&desc, "hits")).await;
     assert!(!shows_result(&waiting.rows));

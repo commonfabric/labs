@@ -1555,7 +1555,6 @@ open orders of one shop by customer and note.
 import {
   type Default,
   handler,
-  isUnavailable,
   pattern,
   type PatternState,
   type PerSession,
@@ -1596,7 +1595,6 @@ export default pattern((s: PatternState<State>) => {
           value={s.query}
           oncf-input={setQuery(s)}
         />
-        {isUnavailable(hits) && <p>The search is not ready yet.</p>}
         <ul>{hits.slice(0, 20).map((hit) => <li>{hit.row.customer}</li>)}</ul>
       </main>
     ),
@@ -1625,9 +1623,8 @@ leaves out the rows with such values.
 When a new version of a pattern adds a search to a list that has rows already,
 the server builds the index while people go on working. Up to 10,000 rows the
 search gives its results during that time too. In a longer list the search is not
-available until the index is ready, which can take a minute or more, and
-`isUnavailable` is true for its result. The example then says so, because
-without the test the page shows nothing there. The results appear on their own.
+available until the index is ready, which can take a minute or more. The page
+shows nothing in its place until then, and the results appear on their own.
 A handler that searches such a list runs when the index is ready.
 
 Any other search reads its whole input each time, and is refused when the input

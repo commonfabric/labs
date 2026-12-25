@@ -469,7 +469,6 @@ pub enum ArraySource {
     Capture(Id, Datum),
 }
 
-/// Authenticated inputs shared by function calls in one event.
 /// Searches over lists that are too long to read without their index, while
 /// that is being built.
 #[cfg(not(target_arch = "wasm32"))]
@@ -481,6 +480,7 @@ pub struct Unindexed {
     pub read: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
     pub issue_instance: Option<Id>,
