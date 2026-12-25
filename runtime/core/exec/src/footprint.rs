@@ -29,6 +29,9 @@ struct Uses {
 
     /// Whether it uses values that can belong to another instance.
     elsewhere: bool,
+
+    /// Whether it can use values that the plan does not state.
+    unknown: bool,
 }
 
 /// How the page of an instance binds the state of its handlers.
@@ -91,12 +94,15 @@ impl Uses {
         bound: &Bound,
         input: InputId,
         fields: &PlanKeys<FieldId>,
-    ) -> Option<()> {
-        let def = plan.inputs.get(&input)?;
-        if def.wish.is_some() {
+    ) {
+        let wish = |def: &InputDef| def.wish.is_some();
+        if plan.inputs.get(&input).is_some_and(wish) {
             return self.input(plan, bound, input);
         }
-        let row = row_type(plan, input)?;
+        let Some(row) = row_type(plan, input) else {
+            self.unknown = true;
+            return;
+        };
         for (&relation, def) in &plan.relations {
             if def.row_type == row {
                 let used = fields.iter().map(|&field| FieldUse { relation, field });
@@ -105,19 +111,98 @@ impl Uses {
         }
         // Only the server binds an input to the state of another instance.
         self.elsewhere |= !bound.known && !bound.world.inputs.contains_key(&input);
-        Some(())
+    }
+
+    /// Adds the fields that a handler uses through its state.
+    fn through_state(
+        &mut self,
+        plan: &ExecutablePlan,
+        bound: &Bound,
+        def: &HandlerDef,
+        uses: &PlanTable<ParameterId, PlanKeys<FieldId>>,
+    ) {
+        for (parameter, fields) in uses {
+            match def.state.get(parameter) {
+                Some(&input) => self.through(plan, bound, input, fields),
+                None => self.unknown = true,
+            }
+        }
     }
 
     /// Adds the value of an input.
-    fn input(&mut self, plan: &ExecutablePlan, bound: &Bound, input: InputId) -> Option<()> {
-        match &plan.inputs.get(&input)?.wish {
+    fn input(&mut self, plan: &ExecutablePlan, bound: &Bound, input: InputId) {
+        let wish = plan.inputs.get(&input).and_then(|def| def.wish.as_ref());
+        if let Some(wish) = wish {
             // A wish for a value of the person's home reads another space.
-            Some(wish) => self.elsewhere |= wish.source == WishSource::Space,
-            None => {
-                self.fields.insert(bound.column(input)?);
+            self.elsewhere |= wish.source == WishSource::Space;
+        } else if let Some(field) = bound.column(input) {
+            self.fields.insert(field);
+        } else {
+            self.unknown = true;
+        }
+    }
+
+    /// Adds everything that a handler reads.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_by(&mut self, plan: &ExecutablePlan, bound: &Bound, def: &HandlerDef) {
+        let effects = &def.effects.reads;
+        self.rows.extend(effects.relations.iter().copied());
+        self.fields.extend(effects.fields.iter().cloned());
+        self.through_state(plan, bound, def, &effects.through_parameters);
+        // The uses of a reference to a row are declared. Every other input is
+        // read as a whole.
+        for &input in def.state.values().chain(&effects.inputs) {
+            if row_type(plan, input).is_none() {
+                self.input(plan, bound, input);
             }
         }
-        Some(())
+        let mut functions = vec![def.function];
+        let mut pending = effects.queries.iter().copied().collect::<Vec<_>>();
+        let mut seen = PlanKeys::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(query) = plan.queries.get(&id) else {
+                self.unknown = true;
+                continue;
+            };
+            functions.extend(query.dependencies(plan).functions);
+            for input in &query.inputs {
+                use ViewInput::*;
+                match input {
+                    Relation { relation } | NextExpiry { relation } => {
+                        self.relation(plan, *relation)
+                    }
+                    ThroughField { field, target } => {
+                        self.fields.insert(field.clone());
+                        self.relation(plan, *target);
+                    }
+                    Override { field } => {
+                        self.fields.insert(field.clone());
+                    }
+                    Binding { input } => match plan.inputs.get(input).map(|def| &def.kind) {
+                        Some(InputKind::Reference { reads, .. })
+                            if row_type(plan, *input).is_some() =>
+                        {
+                            self.through(plan, bound, *input, reads)
+                        }
+                        _ => self.input(plan, bound, *input),
+                    },
+                    Members { .. } | MirrorPosition { .. } => self.elsewhere = true,
+                    View { view } => match plan.views.get(view) {
+                        Some(view) => pending.push(view.query),
+                        None => self.unknown = true,
+                    },
+                    BindingRelation { .. } => self.unknown = true,
+                    PolicyPosition | GrantPosition | Viewer | CurrentDate | TimeBucket { .. } => {}
+                }
+            }
+        }
+        match reads_exports(plan, functions) {
+            Some(exports) => self.elsewhere |= exports,
+            None => self.unknown = true,
+        }
     }
 
     /// Whether both use the same value. `same` states that the two events have
@@ -173,14 +258,9 @@ impl Footprint {
             writes.relation(plan, relation);
         }
         writes.fields.extend(effects.writes.iter().cloned());
-        for (parameter, fields) in &effects.writes_through_parameters {
-            writes.through(plan, bound, *def.state.get(parameter)?, fields)?;
-        }
-        if writes
-            .fields
-            .iter()
-            .any(|field| governs(plan, bound, field))
-        {
+        writes.through_state(plan, bound, def, &effects.writes_through_parameters);
+        let governs = |field: &FieldUse| governs(plan, bound, field);
+        if writes.fields.iter().any(governs) {
             return None;
         }
         for &relation in &effects.creates {
@@ -191,57 +271,9 @@ impl Footprint {
             elsewhere: plan.interface.member_requirements.contains_key(&handler),
             ..Default::default()
         };
-        reads.rows.extend(effects.reads.relations.iter().copied());
-        reads.fields.extend(effects.reads.fields.iter().cloned());
-        for (parameter, fields) in &effects.reads.through_parameters {
-            reads.through(plan, bound, *def.state.get(parameter)?, fields)?;
-        }
-        // The uses of a reference to a row are declared. Every other input is
-        // read as a whole.
-        for &input in def.state.values().chain(&effects.reads.inputs) {
-            if row_type(plan, input).is_none() {
-                reads.input(plan, bound, input)?;
-            }
-        }
-        let mut functions = vec![def.function];
-        let mut pending = effects.reads.queries.iter().copied().collect::<Vec<_>>();
-        let mut seen = PlanKeys::new();
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let query = plan.queries.get(&id)?;
-            functions.extend(query.dependencies(plan).functions);
-            for input in &query.inputs {
-                use ViewInput::*;
-                match input {
-                    Relation { relation } | NextExpiry { relation } => {
-                        reads.relation(plan, *relation)
-                    }
-                    ThroughField { field, target } => {
-                        reads.fields.insert(field.clone());
-                        reads.relation(plan, *target);
-                    }
-                    Override { field } => {
-                        reads.fields.insert(field.clone());
-                    }
-                    Binding { input } => match &plan.inputs.get(input)?.kind {
-                        InputKind::Reference { reads: fields, .. }
-                            if row_type(plan, *input).is_some() =>
-                        {
-                            reads.through(plan, bound, *input, fields)?
-                        }
-                        _ => reads.input(plan, bound, *input)?,
-                    },
-                    Members { .. } | MirrorPosition { .. } => reads.elsewhere = true,
-                    View { view } => pending.push(plan.views.get(view)?.query),
-                    BindingRelation { .. } => return None,
-                    PolicyPosition | GrantPosition | Viewer | CurrentDate | TimeBucket { .. } => {}
-                }
-            }
-        }
-        reads.elsewhere |= reads_exports(plan, functions)?;
-        Some(Self {
+        reads.read_by(plan, bound, def);
+        let known = !writes.unknown && !reads.unknown;
+        known.then(|| Self {
             instance: instance.to_vec(),
             plan: hash,
             reads,
