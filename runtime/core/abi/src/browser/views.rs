@@ -257,6 +257,20 @@ fn a_field_carries_a_reason_and_one_label_instead_of_a_value() {
 }
 
 #[test]
+fn a_list_gets_a_reason_and_loses_it_again() {
+    for reason in [
+        None,
+        Some(UnavailableReason::Pending),
+        Some(UnavailableReason::Error),
+    ] {
+        let sent = Changes::from([((ViewId(1), 0), vec![Edit::Reason(reason)])]);
+        let mut out = Writer::payload();
+        write(&mut out, &sent, &Label::clone).unwrap();
+        assert_eq!(read(&mut Reader::payload(&out.finish())).unwrap(), sent);
+    }
+}
+
+#[test]
 fn view_edits_limit_classes_across_view_boundaries() {
     use commonfabric_core_kernel::Atom;
     let mut out = Writer::payload();
