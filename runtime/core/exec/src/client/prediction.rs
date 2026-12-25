@@ -6,7 +6,7 @@ use crate::{
     eval::{EventOrigin, OutputRow},
     runtime::{Observations, RunFault},
 };
-use commonfabric_core_ir::identity::Id;
+use commonfabric_core_ir::{identity::Id, plan::SELECTION};
 
 pub use commonfabric_core_store::schema::projection::{AllocationCause, Creation};
 
@@ -121,6 +121,12 @@ pub(super) fn arguments(
                 let label = value.label.clone();
                 in_detail(plan, input, value, label)
             }
+            EventArgument::Payload { name }
+                if name.index_key() == b"detail"
+                    && gesture.event_type.index_key() == b"cf-selection-change" =>
+            {
+                selection(plan, input, gesture, &supplier(labels)?)?
+            }
             EventArgument::Payload { name } => {
                 let value = match gesture.payload.get(name) {
                     Some(value) => value,
@@ -212,6 +218,30 @@ fn in_detail(plan: &ExecutablePlan, input: &FieldType, value: Datum, label: Time
         }
         _ => value,
     }
+}
+
+/// The browser sends the four values of a selection. A handler that takes the
+/// event's whole `detail` gets them as one record.
+fn selection(
+    plan: &ExecutablePlan,
+    input: &FieldType,
+    gesture: &Gesture,
+    label: &TimedLabel,
+) -> Result<Datum, Refusal> {
+    let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize] else {
+        return Err(Refusal::Refused);
+    };
+    if fields.len() != SELECTION.len() {
+        return Err(Refusal::Refused);
+    }
+    let mut record = PlanTable::new();
+    for (&field, name) in fields.keys().zip(SELECTION) {
+        let Some(GesturePayload::Literal(value)) = gesture.payload.get(&name.into()) else {
+            return Err(Refusal::Refused);
+        };
+        record.insert(field, crate::eval::constant_datum(value, label));
+    }
+    Ok(Datum::new(Value::Record(record), label.clone()))
 }
 
 pub(super) fn captured(
