@@ -50,7 +50,7 @@ struct ListedAttempt {
 impl Restore {
     /// Whether the entries must hold an attempt to send a request.
     pub fn attempted(&self) -> bool {
-        self.rows.contains_key(ATTEMPT)
+        self.rows.get(ATTEMPT).is_some_and(|&count| count > 0)
     }
 
     /// Requires the entries to hold as many rows as the lists named.

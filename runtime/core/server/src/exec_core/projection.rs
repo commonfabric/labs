@@ -537,10 +537,8 @@ impl Read<'_> {
                     &session,
                     &self.host.effects,
                     self.host.installations[&self.policy.instance]
-                        .selection
-                        .directory
-                        .as_ref()
-                        .map(|directory| (self.roots.roles.clone(), directory.creator)),
+                        .creator
+                        .map(|creator| (self.roots.roles.clone(), creator)),
                 ))
             });
             if let Some(requests) = &requests {

@@ -604,7 +604,11 @@ async fn a_header_repeats_the_model_and_an_open_schema_is_not_strict() {
     let others = json!({
         "properties": { "a": { "type": "string" } }, "required": ["a"], "type": "object",
     });
-    for schema in [optional, others] {
+    let misnamed = json!({
+        "additionalProperties": false, "properties": { "a": { "type": "string" } },
+        "required": ["b"], "type": "object",
+    });
+    for schema in [optional, others, misnamed] {
         let payload = json!({ "prompt": "test", "schema": schema }).to_string();
         let mut effect = Effect::commit(payload.into_bytes());
         effect.dispatch(&mut connector);
