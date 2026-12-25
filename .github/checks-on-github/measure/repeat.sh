@@ -21,7 +21,7 @@ rm "$out/build.json"
 cd server || exit 1
 export CARGO_MANIFEST_DIR=$PWD
 end=$((SECONDS + MINUTES * 60)) rounds=0 stuck=0 failed=0 before=$SECONDS
-while ((SECONDS < end)); do
+while ((SECONDS < end && rounds < ROUNDS)); do
   rounds=$((rounds + 1))
   log=$out/round-$rounds.log
   "$program" --nocapture probe_waiting_time > "$log" 2>&1 &
@@ -49,10 +49,9 @@ while ((SECONDS < end)); do
     failed=$((failed + 1))
     echo "== Round $rounds failed with status $status"
     tail -40 "$log" | cut -c1-400
-  elif ((rounds == 1)); then
-    cut -c1-400 "$log"
   else
-    rm "$log"
+    echo "== Round $rounds ended after $((SECONDS - started)) s"
+    cut -c1-600 "$log"
   fi
 done
 echo "== ${PROBE_CASE:-all cases}: $rounds rounds in $((SECONDS - before)) s, $stuck did not end, $failed failed"

@@ -13,13 +13,17 @@ permissions:
 
 jobs:
   repeat:
-    name: Repeat, stop ${{ matrix.stop }}
+    name: Repeat ${{ matrix.part }}, ${{ matrix.workers || 'default' }} workers
     strategy:
       fail-fast: false
       matrix:
-        # The first job ends at the first round that does not end, so that its
-        # log can be read. The second one goes on for the whole time.
-        stop: [first]
+        include:
+          - part: 1
+          - part: 2
+          - part: 3
+            workers: 4
+          - part: 4
+            workers: 4
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -39,7 +43,7 @@ jobs:
             git -C "$RUNNER_TEMP/commit" apply "$PWD/.github/checks-on-github/measure/$PATCH"
           fi
           git -C "$RUNNER_TEMP/commit" log -1 --format='%h %s'
-          { echo "PROBE_CASE=$CASE"; echo "LIMIT=$LIMIT"; echo "MINUTES=$MINUTES"; } >> "$GITHUB_ENV"
+          { echo "PROBE_CASE=$CASE"; echo "LIMIT=$LIMIT"; echo "MINUTES=$MINUTES"; echo "ROUNDS=$ROUNDS"; } >> "$GITHUB_ENV"
 
       - name: 🔧 Install the toolchain
         timeout-minutes: 15
@@ -50,12 +54,15 @@ jobs:
 
       - name: ⏱️ Repeat the measurement
         env:
-          STOP: ${{ matrix.stop }}
-        run: bash .github/checks-on-github/measure/repeat.sh "$RUNNER_TEMP/commit" "$RUNNER_TEMP/out"
+          STOP: never
+          WORKERS: ${{ matrix.workers }}
+        run: |
+          [ -z "$WORKERS" ] || export CF_DIRECTORY_WORKERS=$WORKERS
+          bash .github/checks-on-github/measure/repeat.sh "$RUNNER_TEMP/commit" "$RUNNER_TEMP/out"
 
       - name: 📤 Keep the logs
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rounds-${{ matrix.stop }}
+          name: rounds-${{ matrix.part }}
           path: ${{ runner.temp }}/out
