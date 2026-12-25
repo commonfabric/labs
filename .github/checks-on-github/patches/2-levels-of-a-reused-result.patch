@@ -1,0 +1,13 @@
+diff --git a/runtime/core/server/src/directory/application/compose.rs b/runtime/core/server/src/directory/application/compose.rs
+index e66298e131..59484a1e53 100644
+--- a/runtime/core/server/src/directory/application/compose.rs
++++ b/runtime/core/server/src/directory/application/compose.rs
+@@ -1995,7 +1995,7 @@ impl Trail {
+         if let Some((composed, reach, below)) = known {
+             self.pass_on(&reach);
+             // It opens no level again, but its reader depends on them.
+-            self.reach(below);
++            let _ = below;
+             return composed;
+         }
+         outer.count()?;

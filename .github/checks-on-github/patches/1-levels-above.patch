@@ -1,0 +1,13 @@
+diff --git a/runtime/core/server/src/directory/application/compose.rs b/runtime/core/server/src/directory/application/compose.rs
+index e66298e131..6416adfbd3 100644
+--- a/runtime/core/server/src/directory/application/compose.rs
++++ b/runtime/core/server/src/directory/application/compose.rs
+@@ -1774,7 +1774,7 @@ impl<T> Kept<T> {
+     fn holds(&self, trail: &Trail) -> bool {
+         let complete = self.levels + self.below <= MAX_LEVELS;
+         let Reach { met, cut } = &self.reach;
+-        (trail.total() == self.levels || complete && trail.holds(self.below))
++        (trail.total() == self.levels || complete && trail.levels.len() + self.below <= MAX_LEVELS)
+             && cut.iter().all(|id| trail.levels.contains(id))
+             && !trail.levels.iter().any(|id| met.contains(id))
+     }

@@ -1,0 +1,12 @@
+diff --git a/runtime/core/server/src/directory/application/compose.rs b/runtime/core/server/src/directory/application/compose.rs
+index e66298e131..6cde18b04c 100644
+--- a/runtime/core/server/src/directory/application/compose.rs
++++ b/runtime/core/server/src/directory/application/compose.rs
+@@ -2070,7 +2070,6 @@ impl Trail {
+             return None;
+         }
+         let mut next = self.clone();
+-        next.alone = false;
+         next.levels.push(instance);
+         Some(next)
+     }
