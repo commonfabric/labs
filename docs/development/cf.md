@@ -30,6 +30,9 @@ JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The home is private to you, so the provider opens there only when the profile's
 `ceiling` names you, and the gateway's `service` label has to admit that ceiling.
+`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+does so in new files. What the agent reads of your data then goes to the
+gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
@@ -1051,3 +1054,4 @@ succeeds.
 | 14 | Fresh gesture required |
 | 15 | Incomplete: `wake-followers` left a follower that is not `current` |
 | 20–29 | Classified refusal, in order from 20 through 29, `invalid`, `not-found`, `expired`, `dependency`, `handler`, `policy`, `guard`, `evidence`, `budget`, `unavailable` |
+| 30–32 | Classified refusal, in order from 30 through 32, `role`, `session`, `unsupported`. The `detail` states the needed role, `ended` or `scope`, or what the server cannot do yet |
