@@ -3,15 +3,16 @@
 A page that shows `rows.filter((r) => r.room === current)` reads every row of
 the list, unless the filter has one of a few forms that an index can serve. The
 time and the memory of opening such a page grow with the whole list and not with
-the rows that match. A press on a page that the directory serves can load the
-same list again. This plan extends the forms.
+the rows that match. A press can load the same list again, if the page also
+shows instances of other patterns. This plan extends the forms.
 
 - [ ] Step 1: a filter without a window
-- [ ] Step 2: several equal tests in one filter
+- [ ] Step 2: several tests in one filter
 - [ ] Step 3: a test for the row itself
 - [ ] Step 4: a test for an absent field
-- [ ] Step 5: rows of another list beside the filtered ones
-- [ ] Step 6: a page that reads one list in several ways
+- [ ] Step 5: a test for a field behind a reference
+- [ ] Step 6: the rows that the server can read from an index
+- [ ] Step 7: a page that reads one list in several ways
 
 ## What the patterns need
 
@@ -23,8 +24,8 @@ for a page. Five of them use an index. These are the other 194:
 | 72 | None. The page shows a value from the whole list, such as a count or a sum | Totals that a change updates |
 | 48 | None. The page draws every row | A window on the page. Without one it gets slower as the list grows, whatever the server does |
 | 20 | None. The list is the other side of a join | Joins |
-| 1 | None, with a window that no index serves | An index for that order |
-| 36 | Equal, absent or the row itself | This plan |
+| 1 | A text search | The search index |
+| 36 | Compares fields or rows with values of the page | This plan, for 31 of them |
 | 17 | Reads another list, or calls a function | Joins for the first. Nothing here for the second |
 
 So this plan is not the general answer to slow pages. Two changes come before
@@ -34,58 +35,73 @@ Of the lists on these pages, 44 in 31 entries are drawn whole, and 3 have a
 window.
 
 This plan matters for the lists that grow without a limit and are read in parts:
-the messages of a chat, the comments of a topic, the pieces of a Home. The 36
-queries are in 15 entries, 9 of them in FabriChat's page and 6 in Topics.
+the messages of a chat, the comments of a topic, the pieces of a Home. These are
+the forms of the 36 queries:
 
-A query needs every form that its filter uses. The table counts the queries that
-have all of theirs after each step:
-
-| After step | Queries | Entries | New among them |
+| Queries | Filter | Patterns | Steps |
 | --- | --- | --- | --- |
-| 1 | 9 | 6 | The members of a room, the pieces and offers of a Home |
-| 2 | 12 | 7 | The shared pieces of a Home |
-| 3 | 19 | 10 | One proposal, one room of the FabriChat manager |
-| 4 | 29 | 10 | The messages of a room, the comments and links of a topic |
-| 5 | 36 | 15 | Messages with their reactions, budgets |
+| 13 | A field is equal to a value or absent, or the row is a certain one | FabriChat (11), Home (2) | 1 to 4 |
+| 9 | A condition that reads no row, such as `viewer === state.owner`, alone or beside an equal test | Battleship, Home protocols, Proposals | 2 |
+| 6 | A field of a row that the list refers to, such as `row.topic.number === n` | Topics | 5 |
+| 3 | `!row.deleted` | FabriChat's manager | 2 |
+| 5 | "Or" between tests, or `!==` | Budgets and a test | None |
 
-Step 6 multiplies the others. In 12 of the 15 entries the page reads the
-filtered list more than once: FabriChat reads `messages` eight times. The server
-then loads the whole list, whatever index each query has.
+The entries that read a filtered list mostly read it more than once: FabriChat's
+page reads `messages` eight times. The server then loads the whole list,
+whatever index each query has. So the messages of a chat need steps 1 to 4 and
+also 6 and 7 before a page gets faster.
+
+PLAN-101 already asks for an index for a filter by equality in a view. Steps 6
+and 18 of [the features plan](language-and-runtime-features.md) cover lookups in
+handlers and the key of an absent field. This plan covers the filters of views.
 
 ## Steps
 
 1. **A filter without a window.** `row_lookup` in the verifier accepts a final
-   projection only behind a window. The projection cannot change which rows the
-   filter selects, so the window is not needed.
-2. **Several equal tests.** `equality` accepts one comparison. The index key
-   gets one column for each test, as the lookup of a handler has (LANG-126). The
-   order of the tests does not matter, and two filters after each other count as
-   one.
+   projection only behind a window, and `sorted_window_for` in the server
+   accepts none. The projection cannot change which rows the filter selects, so
+   the window is not needed.
+2. **Several tests.** `equality` accepts one comparison. The index key gets one
+   column for each test. The order of the tests does not matter, and two filters
+   after each other count as one. `!row.deleted` compares with `false`. A
+   condition that reads no row is computed first. If it is false, the page reads
+   no row, and the result carries the label of the condition.
 3. **The row itself.** `rows.filter((r) => r === chosen)` reads one row by its
-   identity. A row that was removed gives an empty list.
-4. **An absent field.** An index stores no key for a row whose field is absent.
-   It has to store one, and that key must differ from `null` and from every
-   value. A handler's lookup keeps its meaning: a row without the field does not
-   match a value.
-5. **Another list beside it.** The query of FabriChat's messages also reads the
-   reactions. The filtered list is still one chain, and the other list is loaded
-   as it is today.
-6. **Several uses.** A page loads for each use of a list the rows that this use
-   needs. It loads the whole list only if one use needs it whole. The server
-   keeps a row once, however many uses need it.
+   identity. A row that was removed gives an empty list. No index compares
+   anything here, so the label of the list's membership comes from the classes
+   that the store keeps for each list, as it does for a window.
+4. **An absent field.** An index keeps the rows without the field in a range of
+   their own (CORE-91). `equality` has to accept the test and seek that range. A
+   lookup of a value goes on to skip them.
+5. **A field behind a reference.** `reference_lookup` in the verifier accepts
+   such a filter for a number and one required reference. The page then looks up
+   the row that is referred to, and the rows that refer to it by the inverse
+   index of STORE-6.
+6. **What the server can read.** `plain_columns` refuses a list in which any
+   field is a reference, a record or an array. That excludes the messages and
+   the members of FabriChat and the comments of Topics. `sorted_window_for` also
+   needs a window with constant bounds, and FabriChat's window grows with a
+   value of the page. The two parts of a `concat` are two lookups.
+7. **Several uses.** A page loads for each use of a list the rows that this use
+   needs, and the rows that these refer to. It loads the whole list only if one
+   use needs it whole. The server keeps a row once, however many uses need it.
+   Another list beside the filtered one, such as the reactions beside the
+   messages, is loaded as it is today.
 
 ## Conditions
 
-- The rows, their order and their labels are those of a full read (VIEW-8). That
-  a list has no more rows depends on the labels that the index compared, also
-  for rows that the page does not load. A comparison with a full read runs in
-  the tests with `CF_CHECK_LOADS=1`, with a private field in the filter.
+- The rows, their order, their labels and the refusals are those of a full read
+  (VIEW-8). That a list has no more rows depends on the labels that the index
+  compared, also for rows that the page does not load. A server with
+  `CF_CHECK_LOADS=1` compares each reduced read with a full one. The tests of a
+  step run with it before the merge, with a private field in the filter.
 - Each step reports the rows that an opening and a press read, with 100 and with
-  10,000 rows in the list.
-- The compiler and the verifier decide with the same function. Each step
-  therefore lands in two releases. The first lets the verifier accept the form,
-  and the compiler does not write it. The second lets the compiler write it,
-  once the published browser module and the deployed server accept it.
+  10,000 rows in the list, without `CF_CHECK_LOADS`.
+- The compiler and the verifier decide with the same function, so a form that
+  the verifier accepts would be written at once. Each step therefore lands in
+  two releases. In the first the function accepts the form, and the compiler has
+  a separate check that leaves it out. The second removes that check, once the
+  published browser module and the deployed server accept the form.
 - A new index makes each insertion write one more key. The second release of a
   step names the patterns that get an index.
 
@@ -98,7 +114,8 @@ stopgap at most.
 ## How the counts were made
 
 The entries are those of `97bc3ffa96`, compiled with a compiler from
-`589f685b46`. A query counts where a view that a
-template shows reads a relation that holds a stored list. The forms come from
-the operations of the compiled filter. A query that reads two lists counts once
-for each.
+`589f685b46`. A query counts where a view that a template shows reads a relation
+that holds a stored list. The entries without such a query are not in the
+tables. The forms of the 36 filters come from the patterns' sources, and those
+of the others from the compiled queries. A query that reads two lists counts
+once for each.
