@@ -829,11 +829,11 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   event. A session that covers only some spaces, roles, verbs or reads counts as
   one with an `acts-for` link here. The linked device of a person does not,
   because it may do as much as they do (IDENT-10). The server stores the limits
-  of the session, and neither its keys nor its chain. They hold for a retry,
-  after the session has ended, and after a restart, until a delegation of its
-  chain has expired or was revoked. The person's own access is checked when the
-  firing runs. A server that cannot read the stored limits sends nothing for
-  that session.
+  of the session, and which delegations it had, but no key and no signature.
+  They hold for a retry, after the session has ended, and after a restart, until
+  a delegation of its chain has expired or was revoked. The person's own access
+  is checked when the firing runs. A server that cannot read the stored limits
+  sends nothing for that session.
 - **VIEW-75.** A rule's handler is a handler. It reads through indexes and
   the memory image as any handler does, and every row it writes or removes
   passes the commit check, the write admission, and the fuel bound that an

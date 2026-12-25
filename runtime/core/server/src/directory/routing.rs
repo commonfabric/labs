@@ -295,13 +295,13 @@ impl Peer {
     }
 
     /// As [`Self::detached`], for work that a session with these limits left. It
-    /// has the narrower of these limits and what the person may do now. `directory`
+    /// has the narrower of these limits and what the person may do now. The host
     /// knows whether the delegation of the session was revoked.
     pub(super) fn limited(
         limits: &Arc<SessionLimits>,
-        directory: Option<&Shared>,
+        host: Option<&Shared>,
     ) -> HostResult<Arc<Self>> {
-        let policy = directory.and_then(|shared| shared.delegations.lock().unwrap().clone());
+        let policy = host.and_then(|shared| shared.delegations.lock().unwrap().clone());
         Self::of_server(crate::lifecycle::Sessions::limited(
             limits,
             policy.as_ref(),
