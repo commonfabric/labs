@@ -6089,7 +6089,8 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
 fn a_value_of_the_row_goes_with_files_and_with_a_selection() {
     let mut plan = text_editor_plan(Scope::PerUser);
     let base = plan.types.len() as u32;
-    let [selection, blob, file, files, argument] = [0, 1, 2, 3, 4].map(|i| TypeId(base + i));
+    let [selection, blob, file, files, shifted, argument] =
+        [0, 1, 2, 3, 4, 5].map(|i| TypeId(base + i));
     let record = |types: &[TypeId]| TypeDef::Record {
         fields: (0..).zip(types.iter().map(|&ty| field(ty))).collect(),
     };
@@ -6098,6 +6099,11 @@ fn a_value_of_the_row_goes_with_files_and_with_a_selection() {
         TypeDef::Blob,
         record(&[blob, STRING]),
         TypeDef::Array { element: file },
+        TypeDef::Record {
+            fields: (1..)
+                .zip([NUMBER, BOOL, NUMBER, NUMBER].map(field))
+                .collect(),
+        },
         TypeDef::Row {
             fields: [(FIELD, field(files))].into(),
         },
@@ -6168,6 +6174,7 @@ fn a_value_of_the_row_goes_with_files_and_with_a_selection() {
         (SELECTION, &[(selection, "detail")], true),
         (SELECTION, &[(STRING, "detail")], false),
         (SELECTION, &[(file, "detail")], false),
+        (SELECTION, &[(shifted, "detail")], false),
         (SELECTION, &[(BOOL, "from")], true),
         (SELECTION, &[(STRING, "text")], true),
         (SELECTION, &[], true),

@@ -2414,7 +2414,8 @@ impl Schema<'_> {
                 let TypeDef::Record { fields } = self.ty(field.ty)? else {
                     return Ok(false);
                 };
-                if field.optional || fields.len() != sent.len() || event.arguments.len() != 1 {
+                let columns = fields.keys().copied().eq(0..sent.len() as u32);
+                if field.optional || !columns || event.arguments.len() != 1 {
                     return Ok(false);
                 }
                 for (field, (_, ty)) in fields.values().zip(&sent) {
