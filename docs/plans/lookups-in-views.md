@@ -104,9 +104,10 @@ handlers and the key of an absent field. This plan covers the filters of views.
   10,000 rows in the list, without `CF_CHECK_LOADS`.
 - The compiler and the verifier decide with the same function, so a form that
   the verifier accepts would be written at once. A step that adds a form
-  therefore lands in two releases. In the first the function accepts the form, and the compiler has
-  a separate check that leaves it out. The second removes that check, once the
-  published browser module and the deployed server accept the form.
+  therefore lands in two releases. In the first the function accepts the form,
+  and the compiler has a separate check that leaves it out. The second removes
+  that check, once the published browser module and the deployed server accept
+  the form.
 - A new index makes each insertion write one more key. The second release of a
   step names the patterns that get an index.
 
