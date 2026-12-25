@@ -2554,7 +2554,10 @@ fn t_store_8_a_text_merge_drains_a_full_log() {
     for id in 0..16 {
         seed(&mut store, FIRST, &[Note::new(id, "", "message")]);
     }
-    store.fill_wal_for_test().unwrap();
+    let pages = 2 * commonfabric_core_store::binding::COMMIT_PAGES as u32;
+    store.fill_wal_for_test(pages).unwrap();
+    // The merge does not wait for a copy of the log that is running.
+    store.take_checkpoint_work().unwrap();
     let full = store.wal_bytes().unwrap();
     assert!(store.text_maintenance_pending());
     store.maintain_text_indexes().unwrap();

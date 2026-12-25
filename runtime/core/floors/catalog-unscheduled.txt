@@ -10,6 +10,10 @@ T-VIEW-29
 # server/src/directory/routing.rs and by workloads/tests/pattern_test.rs.
 T-VIEW-30
 
+# Queries, views, and rules: a reader that leaves. Run by the read tests in
+# server/src/directory/routing.rs and server/src/session/first_view.rs.
+T-VIEW-31
+
 # Client and rendering: native host, web views that only draw, and widgets.
 T-CLIENT-33
 T-CLIENT-34
@@ -110,6 +114,15 @@ T-CLIENT-40
 # How large writes let commits pass.
 T-STORE-32
 T-STORE-33
+
+# A large write waits for the log outside the turn (STORE-94). Run by
+# store/tests/store.rs, server/src/directory/create.rs and
+# server/src/directory/remote/tests.rs.
+T-STORE-34
+
+# A long read beside saves (STORE-95). Run by the tests in
+# store/src/binding/mod.rs and by server/src/directory/remote/tests.rs.
+T-STORE-35
 
 # Tool providers: the sources that a run read (TOOL-6). Run by
 # harness/loop/tests/turn.rs, harness/records/tests/schemas.rs,

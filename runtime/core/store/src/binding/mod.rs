@@ -42,6 +42,8 @@ mod source_event;
 mod source_stage;
 pub(crate) mod steps;
 mod text;
+mod unwanted;
+pub use unwanted::{asked, is_unwanted, read_unless, work_to_end};
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -100,36 +102,24 @@ const FORMAT: &[u8] = b"6";
 /// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
 pub const COMMIT_PAGES: i32 = 12_288;
 
-/// The longest WAL that this store writes: the largest commit starting just
-/// below high water.
-const WRITTEN_PAGES: u64 = 2 * COMMIT_PAGES as u64;
+/// A transaction that finds this many pages in the WAL empties it. A small one
+/// goes on instead while the WAL is read or copied. The host starts no large
+/// commit above half of it (`log_is_full`), so that the other half has room for
+/// small commits while the WAL is copied.
+const HIGH_WATER_PAGES: u32 = 2 * COMMIT_PAGES as u32;
 
-/// The longest WAL that recovery accepts. It is longer than `WRITTEN_PAGES`, so
-/// that a store also opens after a server with a higher high water.
-pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
+/// From this many pages on, a commit tells long reads to end. They have until
+/// high water to notice before the commit of an event waits for them.
+const END_READS_PAGES: u32 = HIGH_WATER_PAGES / 4 * 3;
 
-/// The WAL sizes, in pages, that decide when a write transaction checkpoints.
-#[derive(Clone, Copy)]
-struct WalLimits {
-    /// A transaction that leaves this many frames asks for a passive checkpoint.
-    checkpoint: u32,
-    /// A transaction that finds this many pages waits for the WAL to drain.
-    high_water: u32,
-}
+/// Recovery must accept the largest commit starting just below high water. A
+/// transaction that could pass this empties the WAL first. Another version of
+/// the server can open the space next, and refuses a longer WAL too.
+pub const WAL_PAGE_BOUND: u64 = HIGH_WATER_PAGES as u64 + COMMIT_PAGES as u64;
 
-impl WalLimits {
-    const ORDINARY: Self = Self {
-        checkpoint: CHECKPOINT_PAGES,
-        high_water: BACKPRESSURE_PAGES,
-    };
-    /// A single bulk event can cross the ordinary checkpoint threshold many
-    /// times. These limits leave room for a full commit while the
-    /// checkpointer drains the preceding frames on its own connection.
-    const BULK: Self = Self {
-        checkpoint: COMMIT_PAGES as u32 * 2 / 3,
-        high_water: COMMIT_PAGES as u32,
-    };
-}
+/// A bulk transaction asks for a passive checkpoint when it leaves this many
+/// frames. One event of an import can pass `CHECKPOINT_PAGES` many times.
+const BULK_CHECKPOINT_PAGES: u32 = COMMIT_PAGES as u32 * 2 / 3;
 
 /// Errors from the store's schema, codec, or SQLite binding.
 #[derive(Debug)]
@@ -171,6 +161,10 @@ pub enum Error {
 
     CheckpointBusy,
     CheckpointClosed,
+
+    /// A commit needed the room in the log that this read kept from being
+    /// reused. The same read can start again.
+    ReadEnded,
     ReadersOpen,
 }
 
@@ -206,6 +200,7 @@ impl fmt::Display for Error {
             Self::CheckpointBusy => {
                 formatter.write_str("A read snapshot is holding back the WAL checkpoint")
             }
+            Self::ReadEnded => formatter.write_str("The read ended to make room in the log"),
             Self::CheckpointClosed => formatter.write_str("The checkpoint connection has closed"),
             Self::ReadersOpen => formatter.write_str("Read connections are still open"),
         }
@@ -1296,9 +1291,7 @@ impl Store {
     ) -> Result<T> {
         pass.remaining -= 1;
         let next = u64::from(self.text_merges.next).to_le_bytes();
-        // A step at the ordinary limits would wait for the WAL of a
-        // preceding bulk commit to drain.
-        let result = self.transact_limited(frames, WalLimits::BULK, |db, catalog| {
+        let result = self.transact_limited(frames, BULK_CHECKPOINT_PAGES, |db, catalog| {
             if pass.save_rotation {
                 db.execute(
                     "INSERT OR REPLACE INTO meta(k,v) VALUES ('text_maintenance_next',?)",
@@ -1819,38 +1812,115 @@ impl Store {
         Ok(())
     }
 
-    fn wal_at_high_water(&self) -> Result<bool> {
+    fn wal_needs_drain(&self) -> Result<bool> {
         Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size, BACKPRESSURE_PAGES))
     }
 
-    fn reset_wal(&self) -> Result<()> {
-        let _pause = self.readers.pause()?;
+    /// Whether a large commit should wait until the log is copied into the
+    /// database file. Smaller commits still have room in the log.
+    pub fn log_is_full(&self) -> Result<bool> {
+        let full = wal_high_water_bytes(self.page_size, COMMIT_PAGES as u32);
+        Ok(self.checkpointer.is_some() && self.wal_bytes()? >= full)
+    }
+
+    /// Whether the log is being copied on another connection.
+    pub fn is_copying_log(&self) -> bool {
+        self.checkpointer
+            .as_ref()
+            .is_some_and(Checkpointer::is_running)
+    }
+
+    /// Copies the log into the database file on another connection, while
+    /// reads and commits go on. When that has ended, calls `copied` with whether
+    /// almost nothing is left to copy. If a copy is already running, waits for
+    /// that one, which can leave out the last commits, and says `false`.
+    /// `copied` is dropped if the copy panics.
+    pub fn copy_log(&self, copied: impl FnOnce(bool) + Send + 'static) -> Result<()> {
+        self.checkpointer()?.passive_then(copied);
+        Ok(())
+    }
+
+    /// Copies the rest of the log and empties it. New reads wait meanwhile. Fails
+    /// with [`Error::CheckpointBusy`] if one that is running goes on.
+    pub fn reset_wal(&self) -> Result<()> {
+        let _pause = self.readers.pause_briefly()?;
         self.checkpointer()?.truncate()
     }
 
-    /// Commits bulk transactions until the next one would drain the WAL.
+    /// Drops `done` when the reads have ended that run now and that a commit can
+    /// end ([`Reader::let_commits_end`]). Returns whether there are any.
+    pub fn after_long_reads(&self, done: impl std::any::Any + Send + Sync) -> bool {
+        self.readers.after_long_reads(Arc::new(done))
+    }
+
+    /// Whether a read keeps the log from being emptied at this moment.
+    pub fn is_read(&self) -> bool {
+        self.readers.is_read()
+    }
+
+    /// Empties a log that is above high water. A transaction of `frames` that has
+    /// room in it does not wait for that.
+    fn make_room(&self, frames: i32) -> Result<()> {
+        let length = self.wal_bytes()?;
+        if length >= self.wal_length(WAL_PAGE_BOUND as u32 - frames as u32) {
+            let _pause = self.readers.pause()?;
+            return self.checkpointer()?.truncate();
+        }
+        if self.is_copying_log() {
+            return Ok(());
+        }
+        let Some(_pause) = self.readers.pause_if_idle() else {
+            return Ok(());
+        };
+        match self.checkpointer()?.truncate_at_once() {
+            Err(Error::CheckpointBusy) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn wal_length(&self, pages: u32) -> u64 {
+        wal_high_water_bytes(self.page_size, pages)
+    }
+
+    /// Keeps passive copies of the log from starting until the result drops.
     #[cfg(feature = "test-support")]
-    pub fn fill_wal_for_test(&mut self) -> Result<()> {
-        let bytes = self.page_size * COMMIT_PAGES as u64 * 3 / 4;
+    pub fn hold_log_copies_for_test(&self) -> Result<checkpoint::HeldCheckpoints> {
+        Ok(self.checkpointer()?.hold())
+    }
+
+    /// Commits bulk transactions until the WAL has at least `pages`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fill_wal_for_test(&mut self, pages: u32) -> Result<()> {
+        let full = self.wal_length(pages);
         // A snapshot keeps the WAL from restarting between the transactions.
         // SQLite writes no page whose content stays the same.
         self.reader()?.read(|snapshot| {
             snapshot
                 .db
                 .query("SELECT count(*) FROM meta", [], |_| Ok(()))?;
-            for _ in 0..2 {
-                self.transact_bounded(COMMIT_PAGES, |db, _| {
+            while self.wal_bytes()? < full {
+                // A large transaction would pass `full`, or has no room.
+                let left = full - self.wal_bytes()?;
+                let large = left >= self.wal_length(COMMIT_PAGES as u32)
+                    && self.wal_bytes()? < self.wal_length(HIGH_WATER_PAGES);
+                let frames = if large {
+                    COMMIT_PAGES
+                } else {
+                    WAL_BATCH_FRAMES
+                };
+                let bytes = self.page_size * frames as u64 * 3 / 4;
+                // Each size has its own row, because replacing the pages of a
+                // large one costs more frames than a small transaction has.
+                let key = format!("test/wal/{frames}");
+                self.transact_bounded(frames, |db, _| {
                     db.execute(
-                        "INSERT OR REPLACE INTO meta VALUES ('test/wal', randomblob(?))",
-                        [bytes],
+                        "INSERT OR REPLACE INTO meta VALUES (?, randomblob(?))",
+                        params![key, bytes],
                     )
                 })?;
             }
             Ok(())
-        })?;
-        let full = wal_high_water_bytes(self.page_size, WalLimits::BULK.high_water);
-        assert!(self.wal_bytes()? >= full);
-        Ok(())
+        })
     }
 
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
@@ -1862,24 +1932,30 @@ impl Store {
         frames: i32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
-        let limits = if frames == COMMIT_PAGES {
-            WalLimits::BULK
+        let checkpoint = if frames == COMMIT_PAGES {
+            BULK_CHECKPOINT_PAGES
         } else {
-            WalLimits::ORDINARY
+            CHECKPOINT_PAGES
         };
-        self.transact_limited(frames, limits, f)
+        self.transact_limited(frames, checkpoint, f)
     }
 
+    /// Asks for a passive checkpoint if the transaction leaves `checkpoint`
+    /// frames or more.
     fn transact_limited<T>(
         &mut self,
         frames: i32,
-        limits: WalLimits,
+        checkpoint: u32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable_connection()?;
         self.check_copies()?;
-        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
-            self.reset_wal()?;
+        let length = self.wal_bytes()?;
+        if length >= self.wal_length(END_READS_PAGES) {
+            self.readers.end_long_reads();
+        }
+        if length >= self.wal_length(HIGH_WATER_PAGES) {
+            self.make_room(frames)?;
         }
         probe::take_wal_frames();
         let combined = &self.readers.combined;
@@ -1890,9 +1966,9 @@ impl Store {
         if matches!(result, Err(Error::WalBudgetExceeded)) {
             self.wal_budget_rollbacks += 1;
         }
-        if probe::take_wal_frames() >= limits.checkpoint {
+        if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
-                .as_mut()
+                .as_ref()
                 .expect("writer connection")
                 .passive();
         }
@@ -2036,7 +2112,7 @@ fn page_size(db: &Database) -> Result<u64> {
 }
 
 fn wal_bound_bytes(page_size: u64) -> u64 {
-    WAL_HEADER + WRITTEN_PAGES * (page_size + WAL_FRAME_HEADER)
+    WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
 }
 
 fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
@@ -2332,6 +2408,7 @@ impl Writer<'_> {
 pub struct Reader {
     reader_id: u64,
     pinned: Option<(u64, u64)>,
+    commits_can_end: bool,
     db: Database,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
@@ -2345,19 +2422,32 @@ impl Drop for Reader {
 
 impl Reader {
     fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
+        let db = if memory {
+            let db = Database::memory(path)?;
+            db.batch("PRAGMA query_only = ON")?;
+            db
+        } else {
+            Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        };
+        db.let_reads_end();
         Ok(Self {
-            db: if memory {
-                let db = Database::memory(path)?;
-                db.batch("PRAGMA query_only = ON")?;
-                db
-            } else {
-                Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            },
+            db,
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,
+            commits_can_end: false,
             gate,
         })
+    }
+
+    /// Whether a commit ends a read of this connection that keeps the log from
+    /// being emptied when it needs the room. The read then returns
+    /// [`Error::ReadEnded`]. Without this the commit waits for the read, so a
+    /// read that can take long needs it, unless it keeps commits from starting.
+    /// If it runs inside of another read, that one takes the error for a gap, so
+    /// the outer read has to allow this too, or to give up when it gets the error.
+    pub fn let_commits_end(&mut self, end: bool) {
+        self.commits_can_end = end;
     }
 
     /// Shares a single read transaction and expiry time across a request's
@@ -2367,7 +2457,7 @@ impl Reader {
             return Ok(f());
         }
         let gate = reader.borrow().gate.clone();
-        let _request = gate.enter()?;
+        let request = gate.enter(reader.borrow().commits_can_end)?;
         reader.borrow().db.batch("BEGIN DEFERRED")?;
         reader.borrow_mut().pinned = Some((time, gate.combined.epoch()));
         struct Pin<'a>(&'a RefCell<Reader>);
@@ -2381,7 +2471,10 @@ impl Reader {
             }
         }
         let _pin = Pin(reader);
-        let result = f();
+        let result = match &request.ended {
+            Some(ended) => unwanted::read_until(ended, f)?,
+            None => f(),
+        };
         reader.borrow().db.batch("ROLLBACK")?;
         Ok(result)
     }
@@ -2406,11 +2499,18 @@ impl Reader {
 
     /// Runs one request inside a read transaction.
     pub fn read<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
-        let _request = self
-            .pinned
-            .is_none()
-            .then(|| self.gate.enter())
-            .transpose()?;
+        if self.pinned.is_some() {
+            return self.read_admitted(f);
+        }
+        let gate = self.gate.clone();
+        let request = gate.enter(self.commits_can_end)?;
+        match &request.ended {
+            Some(ended) => unwanted::read_until(ended, || self.read_admitted(f))?,
+            None => self.read_admitted(f),
+        }
+    }
+
+    fn read_admitted<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
         let tx = self
             .pinned
             .is_none()
@@ -2451,7 +2551,7 @@ impl Reader {
         &self,
         read: impl FnOnce(ReadOnlyDb<'_>) -> Result<T>,
     ) -> Result<T> {
-        let _request = self.gate.enter()?;
+        let _request = self.gate.enter(false)?;
         read(self.db.read_only())
     }
 
@@ -3713,6 +3813,9 @@ mod tests {
         );
     }
 
+    /// A log of this length has no room for a small transaction.
+    const NO_ROOM: u32 = WAL_PAGE_BOUND as u32 - WAL_BATCH_FRAMES as u32;
+
     fn write_position(store: &mut Store, position: u64) -> Result<()> {
         store.transact(|db, _| {
             db.execute(
@@ -3830,22 +3933,13 @@ mod tests {
         store.park().unwrap();
     }
 
-    fn cross_high_water(store: &mut Store) {
-        for position in 1..=WAL_PAGE_BOUND {
-            assert!(!store.wal_at_high_water().unwrap());
-            write_position(store, position).unwrap();
-            if store.wal_at_high_water().unwrap() {
-                return;
-            }
-        }
-        panic!("WAL did not cross high water with readers holding snapshots");
-    }
-
     #[test]
     fn t_store_8_drains_readers_that_overlap_the_high_water_crossing() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("drain")).unwrap();
         write_position(&mut store, 0).unwrap();
+        store.fill_wal_for_test(NO_ROOM).unwrap();
+        let before = store.wal_bytes().unwrap();
         let (started, ready) = mpsc::channel();
         thread::scope(|scope| {
             for _ in 0..2 {
@@ -3868,8 +3962,6 @@ mod tests {
             for _ in 0..2 {
                 ready.recv_timeout(Duration::from_secs(5)).unwrap();
             }
-            cross_high_water(&mut store);
-            let before = store.wal_bytes().unwrap();
             write_position(&mut store, 9000).unwrap();
             assert!(store.wal_bytes().unwrap() < before);
         });
@@ -3887,7 +3979,7 @@ mod tests {
         let mut stuck = store.reader().unwrap();
         stuck
             .read(|snapshot| {
-                cross_high_water(&mut store);
+                store.fill_wal_for_test(NO_ROOM)?;
                 let start = Instant::now();
                 let result = write_position(&mut store, 9000);
                 assert!(matches!(result, Err(Error::CheckpointBusy)), "{result:?}");
@@ -3899,5 +3991,221 @@ mod tests {
             .unwrap();
         write_position(&mut store, 9001).unwrap();
         assert_eq!(stuck.read(read_position).unwrap(), [9001_u64.to_le_bytes()]);
+    }
+
+    fn write_pages(store: &mut Store, frames: i32, pages: u64) -> Result<()> {
+        let bytes = store.page_size * pages;
+        store.transact_bounded(frames, |db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('test/pages', randomblob(?))",
+                [bytes],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Prepares a read that a commit can end and that never ends by itself.
+    fn read_forever(store: &Store) -> impl FnOnce(&mpsc::Sender<()>) -> Result<()> + use<> {
+        let mut reader = store.reader().unwrap();
+        reader.let_commits_end(true);
+        move |started| {
+            reader.read(|snapshot| {
+                read_position(snapshot)?;
+                started.send(()).unwrap();
+                let endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n)
+                               SELECT count(*) FROM n";
+                // An evaluation can also take an error of the store for a gap.
+                let _ = snapshot.db.query(endless, [], |_| Ok(()));
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn t_store_35_a_small_commit_goes_through_while_reads_keep_a_log_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let (mut first, mut second) = (store.reader().unwrap(), store.reader().unwrap());
+        first
+            .read(|first| {
+                read_position(first)?;
+                second.read(|second| {
+                    read_position(second)?;
+                    store.fill_wal_for_test(HIGH_WATER_PAGES)?;
+                    write_position(&mut store, 1)?;
+                    assert!(!store.readers.is_paused());
+                    assert_eq!(read_position(first)?, [0_u64.to_le_bytes()]);
+                    assert_eq!(read_position(second)?, [0_u64.to_le_bytes()]);
+                    Ok(())
+                })
+            })
+            .unwrap();
+        // With no read in the way, the next one empties the log.
+        store.take_checkpoint_work().unwrap();
+        write_position(&mut store, 2).unwrap();
+        assert!(store.wal_bytes().unwrap() < store.wal_length(HIGH_WATER_PAGES));
+        assert_eq!(first.read(read_position).unwrap(), [2_u64.to_le_bytes()]);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn t_store_35_a_commit_ends_a_long_read_before_the_log_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        store.fill_wal_for_test(END_READS_PAGES).unwrap();
+        // Each statement is too short to ask while it runs.
+        let mut reader = store.reader().unwrap();
+        reader.let_commits_end(true);
+        reader.set_checkpoint_timeout_for_test(Duration::ZERO);
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            let read = scope.spawn(move || {
+                reader.read(|snapshot| {
+                    read_position(snapshot)?;
+                    started.send(()).unwrap();
+                    while read_position(snapshot).is_ok() {}
+                    Ok(())
+                })
+            });
+            ready.recv().unwrap();
+            write_position(&mut store, 1).unwrap();
+            let ended = read.join().unwrap();
+            assert!(matches!(ended, Err(Error::ReadEnded)), "{ended:?}");
+        });
+        assert!(store.wal_bytes().unwrap() < store.wal_length(HIGH_WATER_PAGES));
+    }
+
+    #[test]
+    fn t_store_35_a_commit_without_room_ends_the_long_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        for (length, frames, pages) in [
+            (NO_ROOM, WAL_BATCH_FRAMES, 1),
+            (HIGH_WATER_PAGES, COMMIT_PAGES, 1000),
+        ] {
+            store.fill_wal_for_test(length).unwrap();
+            let read = read_forever(&store);
+            let (started, ready) = mpsc::channel();
+            thread::scope(|scope| {
+                let read = scope.spawn(move || read(&started));
+                ready.recv().unwrap();
+                write_pages(&mut store, frames, pages).unwrap();
+                let ended = read.join().unwrap();
+                assert!(matches!(ended, Err(Error::ReadEnded)), "{ended:?}");
+            });
+            assert!(store.wal_bytes().unwrap() < store.wal_length(HIGH_WATER_PAGES));
+        }
+    }
+
+    #[test]
+    fn t_store_35_a_commit_over_its_budget_does_not_pass_the_bound_of_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let mut reader = store.reader().unwrap();
+        let pages = WAL_BATCH_FRAMES as u64 + 100;
+        reader
+            .read(|snapshot| {
+                read_position(snapshot)?;
+                store.fill_wal_for_test(NO_ROOM - WAL_BATCH_FRAMES as u32)?;
+                let refused = write_pages(&mut store, WAL_BATCH_FRAMES, pages);
+                assert!(matches!(refused, Err(Error::WalBudgetExceeded)));
+                assert!(store.wal_bytes()? <= store.wal_bound_bytes());
+                Ok(())
+            })
+            .unwrap();
+        // The second try of such a commit may write more, and finds the log full.
+        write_pages(&mut store, COMMIT_PAGES, pages).unwrap();
+        assert!(store.wal_bytes().unwrap() < store.wal_length(HIGH_WATER_PAGES));
+    }
+
+    #[test]
+    fn t_store_35_an_ended_read_gets_through_beside_commits_that_do_not_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let first = read_forever(&store);
+        let mut second = store.reader().unwrap();
+        let gate = second.gate.clone();
+        let commits = std::sync::atomic::AtomicU64::new(0);
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            let read = scope.spawn(|| {
+                assert!(matches!(first(&started), Err(Error::ReadEnded)));
+                second
+                    .read(|snapshot| {
+                        let position = read_position(snapshot)?;
+                        let before = commits.load(Ordering::Relaxed);
+                        while commits.load(Ordering::Relaxed) == before && !gate.is_paused() {
+                            thread::yield_now();
+                        }
+                        assert_eq!(read_position(snapshot)?, position);
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            ready.recv().unwrap();
+            store.fill_wal_for_test(HIGH_WATER_PAGES).unwrap();
+            while !read.is_finished() {
+                write_pages(&mut store, WAL_BATCH_FRAMES, WAL_BATCH_FRAMES as u64 / 2).unwrap();
+                assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+                commits.fetch_add(1, Ordering::Relaxed);
+            }
+            read.join().unwrap();
+        });
+    }
+
+    /// The second read would otherwise wait for the commit, and the commit for
+    /// the first.
+    #[test]
+    fn t_store_35_a_read_inside_of_one_that_has_to_end_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let (mut outer, mut inner) = (store.reader().unwrap(), store.reader().unwrap());
+        outer.let_commits_end(true);
+        let gate = outer.gate.clone();
+        let outer = RefCell::new(outer);
+        store.fill_wal_for_test(NO_ROOM).unwrap();
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            let read = scope.spawn(move || {
+                Reader::with_snapshot(&outer, 0, || {
+                    outer.borrow_mut().read(read_position).unwrap();
+                    started.send(()).unwrap();
+                    gate.wait_for_pause();
+                    assert!(inner.read(read_position).is_err());
+                })
+            });
+            ready.recv().unwrap();
+            write_position(&mut store, 1).unwrap();
+            assert!(matches!(read.join().unwrap(), Err(Error::ReadEnded)));
+        });
+    }
+
+    #[test]
+    fn t_store_35_work_that_can_wait_neither_ends_a_long_read_nor_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let mut reader = store.reader().unwrap();
+        reader.let_commits_end(true);
+        let (sender, ended) = mpsc::channel::<()>();
+        reader
+            .read(|snapshot| {
+                read_position(snapshot)?;
+                assert!(store.is_read());
+                assert!(store.after_long_reads(sender));
+                assert!(matches!(store.reset_wal(), Err(Error::CheckpointBusy)));
+                assert_eq!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ended.recv(), Err(mpsc::RecvError));
+        assert!(!store.is_read() && !store.after_long_reads(()));
+        store.reset_wal().unwrap();
     }
 }

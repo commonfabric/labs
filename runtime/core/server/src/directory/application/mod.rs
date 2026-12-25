@@ -101,6 +101,10 @@ pub(super) struct Worker {
     /// Runs once after a trigger query has read, before the catalog knows it.
     #[cfg(test)]
     pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
+    /// Leaves the rules of a commit to the next opening of the space, as a stop
+    /// of the server does.
+    #[cfg(test)]
+    pub(super) leaves_rules: bool,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
@@ -411,12 +415,25 @@ impl Worker {
         &mut self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<Option<super::restore::Passive>> {
-        core.maintain_text_indexes()?;
+        // While the log is copied, merges would fill the room in it that small
+        // commits have, and a reservation would wait for the copy in this turn.
+        let store = core.store();
+        if store.is_copying_log() && (self.low_ingress() || store.log_is_full()?) {
+            return Err(commonfabric_core_store::binding::Error::CheckpointBusy.into());
+        }
+        // A merge can start a copy, so the reservation goes first.
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::IngressReplenished);
         }
+        // A read can keep the log full for long, and small commits then need the
+        // room that a merge would take.
+        let store = core.store();
+        if store.is_read() && store.log_is_full()? {
+            return Err(commonfabric_core_store::binding::Error::CheckpointBusy.into());
+        }
+        core.maintain_text_indexes()?;
         if let Some(journal) = &mut self.journal
             && journal.needs_maintenance()
         {
@@ -475,6 +492,8 @@ impl Worker {
             trim_time: None,
             #[cfg(test)]
             after_rule_read: None,
+            #[cfg(test)]
+            leaves_rules: false,
             changed: None,
 
             plans: Default::default(),

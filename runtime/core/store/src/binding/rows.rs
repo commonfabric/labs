@@ -500,6 +500,8 @@ impl Snapshot<'_> {
                             .map_err(|_| Error::Format("Row decoder failed"))??,
                     )?;
                 }
+                // Rows without external values are decoded without a statement.
+                super::unwanted::check()?;
                 let values = BlobCache::fetch(self.db, keys, &mut fetched)?;
                 for (hash, _) in &values {
                     if last[hash] == i {
