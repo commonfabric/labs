@@ -3472,7 +3472,9 @@ async fn an_open_space_is_free_while_the_others_open() {
     let free = std::sync::Mutex::new(vec![]);
     let opened = shared.wake_each(&spaces, |id| {
         let turn = shared.available(id);
-        free.lock().unwrap().push(turn.is_ok_and(|turn| turn.slot.live.is_some()));
+        free.lock()
+            .unwrap()
+            .push(turn.is_ok_and(|turn| turn.slot.live.is_some()));
     });
     assert_eq!(opened.len(), spaces.len());
     assert_eq!(free.into_inner().unwrap(), [true; 3]);
@@ -3486,6 +3488,25 @@ async fn an_open_space_is_free_while_the_others_open() {
     others.sort_unstable();
     assert_eq!(kept, others);
     drop(running);
+}
+
+#[tokio::test]
+async fn a_space_that_becomes_a_projection_while_others_open_is_left_out() -> HostResult<()> {
+    let root = tempfile::tempdir()?;
+    let (directory, spaces) = some_spaces(root.path(), [1, 2, 3]);
+    let [bound, others @ ..] = spaces;
+    let shared = &directory.shared;
+    directory.park_idle(std::time::Duration::ZERO)?;
+    let opened = shared.wake_each(&spaces, |id| {
+        if id == bound {
+            directory.bind_test_input(id).unwrap();
+        }
+    });
+    assert_eq!(opened.len(), spaces.len());
+    let turns = shared.take_open(opened);
+    let taken: std::collections::BTreeSet<_> = turns.iter().map(|turn| turn.id).collect();
+    assert_eq!(taken, others.into());
+    Ok(())
 }
 
 /// Opening a cold projection takes the turns of the projections in its chain. A

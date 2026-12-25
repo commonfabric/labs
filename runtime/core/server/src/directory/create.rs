@@ -2225,11 +2225,18 @@ impl Shared {
     pub(super) fn wake_together(&self, ids: &[SpaceId]) -> Vec<Turn> {
         // No space is kept while the others open, which can take seconds. An
         // event for one of them runs meanwhile.
-        self.wake_each(ids, |_| ())
-            .into_iter()
+        self.take_open(self.wake_each(ids, |_| ()))
+    }
+
+    /// Returns the turns of those of `ids` that are free, open and not bound as
+    /// a cold projection. The spaces can have changed since they opened.
+    pub(super) fn take_open(&self, ids: Vec<SpaceId>) -> Vec<Turn> {
+        ids.into_iter()
             .filter_map(|id| {
+                // Binding a projection takes its turn, so the answer holds for
+                // as long as the caller has the turn.
                 let turn = self.available(id).ok()?;
-                turn.slot.live.is_some().then_some(turn)
+                (turn.slot.live.is_some() && !self.projects(id)).then_some(turn)
             })
             .collect()
     }
