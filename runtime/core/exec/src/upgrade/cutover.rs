@@ -595,8 +595,8 @@ impl<'s> UpgradeSpace<'s> {
             return Ok(sequencer.submit(events, &mut run, options)?);
         }
         // The commit checker sees only handlers whose guards passed. The
-        // sequencer can still refuse the last of them when the batch exceeds
-        // its page bound, so each event keeps its own deletions. Mark them
+        // sequencer can still refuse the later ones when the batch exceeds its
+        // page bound, so each event keeps its own deletions. Mark them
         // even when an inherited row has no local copy yet.
         let deletes = std::cell::RefCell::new(Vec::new());
         let mut check = options.check;
@@ -605,9 +605,11 @@ impl<'s> UpgradeSpace<'s> {
                 previous.check(event, view, overlay)?;
             }
             let actor = PrincipalId(event.principal);
-            deletes
-                .borrow_mut()
-                .push((event.ingress, actor, overlay.deletes.clone()));
+            if !overlay.deletes.is_empty() {
+                deletes
+                    .borrow_mut()
+                    .push((event.ingress, actor, overlay.deletes.clone()));
+            }
             Ok(())
         };
         let previous = options.write_plane;

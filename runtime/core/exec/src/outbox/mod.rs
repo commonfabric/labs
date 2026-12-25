@@ -268,9 +268,10 @@ impl OutboxCheck<'_> {
                 other.check(event, view, overlay)?;
             }
             let actor = PrincipalId(event.principal);
-            bindings
-                .borrow_mut()
-                .push((event.ingress, actor, staged.take()));
+            let requests = staged.take();
+            if !requests.is_empty() {
+                bindings.borrow_mut().push((event.ingress, actor, requests));
+            }
             Ok(())
         };
         let plane = options.write_plane.take();
