@@ -228,7 +228,13 @@ pub enum OutboxResponse {
 #[serde(into = "StoredBinding")]
 pub struct Binding {
     pub idempotent: bool,
+
+    /// The readers and the evidence of the answer, without the rules of the
+    /// request that release it. Only the queue of an agent, whose requests have no
+    /// such rule, uses these readers. The answer itself gets the label of the
+    /// request.
     pub response_label: Label,
+
     pub instance: [u8; 32],
     pub handler: u32,
     pub owning_row: Option<[u8; 32]>,

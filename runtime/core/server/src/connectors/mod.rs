@@ -79,7 +79,8 @@ pub enum Frame {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Progress {
     Pending,
-    Chunk(Vec<u8>, commonfabric_core_kernel::Label),
+    /// A part of an answer that is not complete, so the space does not store it.
+    Chunk(Vec<u8>),
     End,
 }
 
@@ -651,10 +652,7 @@ impl OutboxDispatcher {
                 }
                 Ok(Frame::Chunk(chunk)) => {
                     active.keep(&chunk);
-                    return Ok(Progress::Chunk(
-                        chunk,
-                        active.request.binding.response_label.clone(),
-                    ));
+                    return Ok(Progress::Chunk(chunk));
                 }
                 Ok(Frame::End(result)) if active.complete_end_frame => result,
                 Ok(Frame::End(result)) => result.map(|tail| {

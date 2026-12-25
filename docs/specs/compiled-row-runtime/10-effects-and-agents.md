@@ -259,7 +259,10 @@ declares one.
   digest does not cancel a request another row still needs. Canceling
   removes the pending row, so a later demand for the same key enqueues the
   request again. A reserved request completes, and its row stays for a
-  later reader of that digest.
+  later reader of that digest. The person who asked first can lose the
+  access that sending needs. The request is then canceled before its next
+  attempt, also if an earlier attempt failed, and another reader of the row
+  asks for themselves.
 - **EFFECT-26.** The rule coalesces: within one interval per call site it
   fires once, for the digest that is current at the end of the interval. A
   request that changes with every keystroke is issued once the person
