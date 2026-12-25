@@ -36,7 +36,7 @@ use crate::{
     interconnect::{GateRefusal, WritePermit},
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
-        Refusal, ServerMessage, SubscriptionDelta, with_generation,
+        ReasonClass, Refusal, ServerMessage, SubscriptionDelta, Unsupported, with_generation,
     },
     queue::{FrameDelivery, Limits},
 };
@@ -403,6 +403,24 @@ impl Peer {
         )
     }
 
+    /// Why this session may not do an act that needs the role `required`. A
+    /// session that is sent nothing of the space learns nothing (DATA-61).
+    pub(super) fn missing_role(&self, live: &Live, required: Role) -> ReasonClass {
+        if self.registry.principal(&self.token).is_none() {
+            return ReasonClass::ENDED;
+        }
+        match live.core.role(self.session.principal) {
+            Some(role) if self.direct_read(live).is_some_and(Role::can_read) => {
+                if role < required {
+                    ReasonClass::Role(required)
+                } else {
+                    ReasonClass::SCOPE
+                }
+            }
+            _ => ReasonClass::NotFound,
+        }
+    }
+
     pub(super) fn permits_save(&self) -> bool {
         !self.verified.bounded() && self.verified.permits(views::LINEAGE.0, "save")
     }
@@ -526,7 +544,7 @@ impl Peer {
     /// Logs that `space` refused an event, giving the reason class alone:
     /// neither the event, its target nor its sender. The client controls how
     /// often this happens, so each session logs a bounded number.
-    fn log_refusal(&self, space: &SpaceId, reason: crate::protocol::ReasonClass) {
+    fn log_refusal(&self, space: &SpaceId, reason: ReasonClass) {
         const MAX_LOGGED: usize = 32;
         let logged = self
             .refusals_logged
@@ -765,7 +783,7 @@ impl Peer {
             if let Request::View(ClientMessage::Event(m), _) = request
                 && let Ok(space) = m.space.as_slice().try_into()
             {
-                self.log_refusal(&space, crate::protocol::ReasonClass::NotFound);
+                self.log_refusal(&space, ReasonClass::NotFound);
             }
             self.send(bytes);
         }
@@ -1607,7 +1625,7 @@ impl Waiting {
         let mut batch = frame();
         batch.outcomes.push(EventOutcome {
             client_event_id: m.client_event_id.clone(),
-            kind: crate::queue::rejected(crate::protocol::ReasonClass::Unavailable),
+            kind: crate::queue::rejected(ReasonClass::Unavailable),
         });
         let sent = ServerMessage::Frame(batch).encode();
         let _ = self.done.send(match sent {
@@ -2026,8 +2044,7 @@ impl Shared {
                     .collect::<Vec<_>>();
                 turn.slot.update(|live| {
                     if recorded.is_some() {
-                        live.core.store().take_work();
-                        live.reader.borrow().take_work();
+                        super::work::begin(&live);
                     }
                     let (mut live, replies, changed) =
                         live.application_group(&calls, &self.policy)?;
@@ -2068,12 +2085,7 @@ impl Shared {
                     if committed > 0
                         && let Some(kind) = recorded
                     {
-                        super::work::record(
-                            kind,
-                            start.elapsed(),
-                            live.reader.borrow().take_work(),
-                            live.core.store().take_work(),
-                        );
+                        super::work::record(kind, start.elapsed(), &live);
                     }
                     Ok(live)
                 })
@@ -2685,8 +2697,7 @@ impl Shared {
         if recorded.is_some()
             && let Some(live) = slot.live.as_ref()
         {
-            live.reader.borrow().take_work();
-            live.core.store().take_work();
+            super::work::begin(live);
         }
         let unsubscribe = match &request {
             Request::View(ClientMessage::Unsubscribe(m), _) => Some(m.sub_id),
@@ -2736,12 +2747,7 @@ impl Shared {
         if let Some(kind) = recorded
             && let Some(live) = slot.live.as_ref()
         {
-            super::work::record(
-                kind,
-                entered.elapsed(),
-                live.reader.borrow().take_work(),
-                live.core.store().take_work(),
-            );
+            super::work::record(kind, entered.elapsed(), live);
         }
         if home && write {
             self.publish_home(id, slot)?;
@@ -4408,29 +4414,25 @@ impl Shared {
             return Ok(());
         }
         let access = membership.unwrap_or(Role::Sender);
-        // A resolved branch query includes misses and denials. Advancing
-        // ordinary retention here could block burst expiration on a snapshot.
-        if matches!(request, Request::View(ClientMessage::Event(_), _))
-            || matches!(request, Request::Outcome(_)) && admission.branch_outcome.is_none()
-        {
-            live.core.retain_outcomes(
-                crate::lifecycle::now() as i64,
-                self.policy.clock_lead_ms.unwrap_or(60_000),
-            )?;
-        }
         if let Request::View(ClientMessage::Event(m), _) = &request {
             let now = crate::lifecycle::now() as f64;
             // Control refreshes and branch-targeted application events have no
             // labeled argument channel here. Reserved ~space verbs check
             // write_bound after reviewed-verb evidence admission below.
-            if peer.verified.live(now as u64).is_err()
-                || (peer.verified.write_bound().is_some()
-                    && (crate::exec_core::is_refresh(m) || branch.is_some()))
-            {
+            let refused = if peer.verified.live(now as u64).is_err() {
+                Some(ReasonClass::ENDED)
+            } else if peer.verified.write_bound().is_none() {
+                None
+            } else if branch.is_some() {
+                Some(ReasonClass::Unsupported(Unsupported::Branch))
+            } else {
+                crate::exec_core::is_refresh(m).then_some(ReasonClass::SCOPE)
+            };
+            if let Some(class) = refused {
                 let mut batch = frame();
                 batch.outcomes.push(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
-                    kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                    kind: crate::queue::rejected(class),
                 });
                 peer.send(batch.encode_batch(live.generation, &[])?);
                 return Ok(());
@@ -4449,7 +4451,7 @@ impl Shared {
                 let mut f = frame();
                 f.outcomes.push(EventOutcome {
                     client_event_id: m.client_event_id.clone(),
-                    kind: crate::queue::rejected(crate::protocol::ReasonClass::Expired),
+                    kind: crate::queue::rejected(ReasonClass::Expired),
                 });
                 peer.send(ServerMessage::Frame(f).encode()?);
                 return Ok(());
@@ -5189,7 +5191,7 @@ impl Shared {
                             peer,
                             Some(EventOutcome {
                                 client_event_id: m.client_event_id.clone(),
-                                kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                                kind: crate::queue::rejected(ReasonClass::Policy),
                             }),
                             false,
                             branch,
@@ -5246,12 +5248,14 @@ impl Shared {
                     peer.refuse(&request);
                     return Ok(());
                 };
-                if matches!(
+                let elsewhere = matches!(
                     verb,
                     SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
-                ) && (actor.0 != id || branch.is_some())
+                ) && (actor.0 != id || branch.is_some());
+                let required = views::required_role(verb);
+                if elsewhere
                     || !peer.permits(verb)
-                    || access < views::required_role(verb)
+                    || access < required
                     || (peer.session.acts_for && m.evidence.is_some())
                 {
                     if invitation {
@@ -5260,9 +5264,11 @@ impl Shared {
                         let reason = if peer.session.acts_for
                             && (m.evidence.is_some() || reviewed_verb(m.handler).is_some())
                         {
-                            crate::protocol::ReasonClass::Evidence
+                            ReasonClass::Evidence
+                        } else if elsewhere {
+                            ReasonClass::NotFound
                         } else {
-                            crate::protocol::ReasonClass::NotFound
+                            peer.missing_role(live, required)
                         };
                         live.publish(
                             peer,
@@ -5307,7 +5313,7 @@ impl Shared {
                         peer,
                         Some(EventOutcome {
                             client_event_id: m.client_event_id.clone(),
-                            kind: crate::queue::rejected(crate::protocol::ReasonClass::Policy),
+                            kind: crate::queue::rejected(ReasonClass::Policy),
                         }),
                         false,
                         branch,
@@ -13312,6 +13318,293 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         check_branch_outcome(BranchChange::UnrelatedWrites).await
     }
 
+    /// The turn that finds old history leaves it alone, so that its caller does not
+    /// wait. The space loses the history when nobody uses it.
+    #[tokio::test]
+    async fn old_history_goes_after_the_turn_that_finds_it() -> HostResult<()> {
+        use commonfabric_core_store::log::history_floor;
+
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_first, owner, _output) = connect(&host);
+        let (_second, other, _output) = connect_as(&host, AuthorityCase::Direct, 4);
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
+        let (id, _) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let trims = shared.observe_trims();
+        let positions = |live: &Live| {
+            let store = live.core.store();
+            store.read(|s| Ok((history_floor(s)?.max(1), s.image_positions()?.batch)))
+        };
+
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        for role in [Role::Reader, Role::Writer, Role::Reader, Role::Writer] {
+            grant_role(live, &owner, 2, &other, role)?;
+        }
+        let (floor, head) = positions(live)?;
+        assert!(head > floor, "{floor} {head}");
+        assert!(!live.application.has_old_history());
+        live.application.trim_time = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
+        assert!(live.application.has_old_history());
+        grant_role(live, &owner, 2, &other, Role::Reader)?;
+        assert_eq!(positions(live)?, (floor, head + 1));
+        drop(turn);
+
+        while trims
+            .recv_timeout(std::time::Duration::from_secs(30))?
+            .is_some()
+        {}
+        let turn = shared.turn(id).await.unwrap();
+        let live = turn.slot.live.as_ref().unwrap();
+        assert_eq!(positions(live)?, (head + 1, head + 1));
+        assert!(!live.application.has_old_history());
+        Ok(())
+    }
+
+    /// A trim that cannot go on leaves the space alone for a minute and then comes
+    /// again, also if nobody uses the space.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_trim_that_cannot_go_on_comes_again_after_a_minute() -> HostResult<()> {
+        use super::super::create::TRIM_RETRY;
+        use commonfabric_core_store::log::history_floor;
+        use std::time::{Duration, Instant};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Hindrance {
+            Branch,
+            Checkpoint,
+            Gate,
+        }
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        for hindrance in [Hindrance::Branch, Hindrance::Checkpoint, Hindrance::Gate] {
+            let (_dir, directory, gate, id, name) = watched().await?;
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_first, owner, _output) = connect(&host);
+            let (_second, other, _output) = connect_as(&host, AuthorityCase::Direct, 4);
+            let shared = &directory.shared;
+            let trims = shared.observe_trims();
+            let floor = |live: &Live| live.core.store().read(|s| Ok(history_floor(s)?.max(1)));
+
+            let mut turn = shared.turn(id).await.unwrap();
+            turn.slot.wake(shared, id)?;
+            let live = turn.slot.live.as_mut().unwrap();
+            for role in [Role::Reader, Role::Writer] {
+                grant_role(live, &owner, 2, &other, role)?;
+            }
+            let first = floor(live)?;
+            let kept = live.core.store().read(|s| Ok(s.image_positions()?.batch))?;
+            assert!(kept > first);
+            if hindrance == Hindrance::Branch {
+                live.core.branch(owner.session, kept).unwrap();
+            }
+            for role in [Role::Reader, Role::Writer] {
+                grant_role(live, &owner, 2, &other, role)?;
+            }
+            let old = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
+            let mut reader = live.core.store().reader()?;
+            reader.set_checkpoint_timeout_for_test(Duration::ZERO);
+            let asked = Instant::now();
+            // A trim can also end because its time is up.
+            let wait = || loop {
+                let wait = trims.recv_timeout(Duration::from_secs(30)).unwrap();
+                if wait != Some(Duration::ZERO) {
+                    break wait;
+                }
+            };
+            let wait = match hindrance {
+                Hindrance::Checkpoint => reader.read(|_| {
+                    turn.slot
+                        .update(|mut live| {
+                            let (mut store, resume) = live.core.pause_rows()?;
+                            store.fill_wal_for_test()?;
+                            live.core = resume(store)?;
+                            live.application.trim_time = old;
+                            Ok(live)
+                        })
+                        .unwrap();
+                    drop(turn);
+                    Ok(wait())
+                })?,
+                _ => {
+                    live.application.trim_time = old;
+                    if hindrance == Hindrance::Gate {
+                        gate.table.seal(&name);
+                    }
+                    drop(turn);
+                    let wait = wait();
+                    gate.table.open(&name, 2);
+                    wait
+                }
+            };
+            assert_eq!(wait, Some(TRIM_RETRY), "{hindrance:?}");
+            assert!(!shared.fenced(id), "{hindrance:?}");
+            let next = shared.trim_asked(id);
+            assert!(next.is_some_and(|at| at >= asked + TRIM_RETRY));
+            let turn = shared.turn(id).await.unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            let expected = if hindrance == Hindrance::Branch {
+                kept
+            } else {
+                first
+            };
+            assert_eq!(floor(live)?, expected, "{hindrance:?}");
+        }
+        Ok(())
+    }
+
+    /// Old history does not add to the work of a press on a page.
+    #[tokio::test]
+    async fn a_press_beside_old_history_writes_only_its_own_change() -> HostResult<()> {
+        let add = (false, 1, 1);
+        // The directory projects a page that reads another instance. It stores
+        // nothing for a press that changes only the session.
+        let profile = r#"profile?:Wish<InstanceRef<{displayName:string}>,"space","profile">;"#;
+        let work = presses_beside_old_history(profile, "<i>{s.profile?.displayName}</i>").await?;
+        let look = (true, 0, 0);
+        assert_eq!(work, [look, add, look, add]);
+        // The queue stores the outcome of each event.
+        let work = presses_beside_old_history("", "").await?;
+        let look = (true, 1, 1);
+        assert_eq!(work, [look, add, look, add]);
+        Ok(())
+    }
+
+    /// Presses "Look" and "Add" in turn on a page with the given field and
+    /// content. Returns whether each press was "Look", its transactions and its
+    /// syncs.
+    async fn presses_beside_old_history(
+        field: &str,
+        content: &str,
+    ) -> HostResult<Vec<(bool, u64, u64)>> {
+        use commonfabric_core_abi::Core;
+        use commonfabric_core_exec::{
+            Datum, Value,
+            client::{Event, TabValues, Target, session_key, views::REFRESH},
+        };
+        use commonfabric_core_ir::plan::{FieldId, HandlerId, PlanHash, RelationId};
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, mut owner, mut output) = connect(&host);
+        Arc::get_mut(&mut owner).unwrap().engine = true;
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,UI,type PatternState,type Default,type InstanceRef,type PerSession,type Wish} from "@commonfabric/pattern-language";
+interface State {FIELD total:Default<number,0>; open:PerSession<Default<boolean,false>>}
+const look=handler<void,Pick<State,"open">>((_,s)=>{s.open=!s.open;});
+const add=handler<void,Pick<State,"total">>((_,s)=>{s.total=s.total+1;});
+export const Tally=pattern((s:PatternState<State>)=>({[UI]:<main>
+  <button onClick={look(s)}>Look</button>
+  <button onClick={add(s)}>Add</button>
+  {s.open ? <p>{s.total}</p> : null}CONTENT
+</main>}));"#;
+        let code = &code.replace("FIELD", field).replace("CONTENT", content);
+        let space = RuleSpace::install(&directory, &owner, code, |_| {}).await?;
+        let mut turn = shared.turn(space.id).await.unwrap();
+        turn.slot.wake(shared, space.id)?;
+        let serve = |turn: &mut Turn, message| {
+            shared.serve(
+                &mut turn.slot,
+                &owner,
+                Request::View(message, Default::default()),
+                Options::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )
+        };
+        let page = SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: space.id.to_vec(),
+            instance: space.instance.to_vec(),
+            view: space.lock.views.active["entry#Tally.[UI]"],
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![0; 4],
+        };
+        serve(&mut turn, ClientMessage::Subscribe(page))?;
+        while output.try_recv().is_ok() {}
+
+        // The browser handles a press on "Look" itself, and tells the server the
+        // new value of the session.
+        let relation = space.lock.relations.active["entry#Tally/PerSession"];
+        let open = FieldId(space.lock.fields[&relation].active["open"]);
+        let actor = owner.session.principal.0;
+        let partition = u32::from_le_bytes(actor[..4].try_into()?).max(1);
+        let session = session_key(space.instance, RelationId(relation), partition);
+        let press = |n: u8, look: bool| {
+            let public = commonfabric_core_kernel::LabelDictionary::new().public();
+            let value = Datum::new(Value::Bool(n % 4 == 2), public);
+            let event = Event {
+                subscription: 1,
+                id: vec![n; 32],
+                space: space.id.to_vec(),
+                instance: space.instance.to_vec(),
+                plan: PlanHash(space.hash),
+                handler: if look {
+                    REFRESH
+                } else {
+                    HandlerId(space.lock.handlers.active["entry#add"])
+                },
+                target: look.then_some(Target::Refresh),
+                causes: Default::default(),
+                session_values: TabValues {
+                    fields: look
+                        .then(|| ((session.clone(), open), value))
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                created_at: crate::lifecycle::now() as f64,
+                owning_row: None,
+                arguments: Default::default(),
+                dependencies: vec![],
+            };
+            ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
+        };
+        let mut work = vec![];
+        // The first press of a person can add what later ones find.
+        for n in 1..=5 {
+            let look = n % 2 == 0;
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.trim_time = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
+            assert!(live.application.has_old_history());
+            live.core.store().take_work();
+            serve(&mut turn, press(n, look))?;
+            let done = turn.slot.live.as_ref().unwrap().core.store().take_work();
+            let mut outcomes = vec![];
+            while let Ok(sent) = output.try_recv() {
+                outcomes.extend(FrameMessage::decode_batch(&sent.0)?.0.outcomes);
+            }
+            assert!(
+                matches!(outcomes.as_slice(), [outcome] if matches!(outcome.kind, Outcome::Committed { .. })),
+                "{n}: {outcomes:?}"
+            );
+            work.push((look, done.transactions, done.syncs));
+        }
+        work.remove(0);
+        Ok(work)
+    }
+
     enum BranchChange {
         UnrelatedWrites,
         Timed,
@@ -15605,22 +15898,27 @@ export const Board=pattern((s:PatternState<State>)=>({count:s.lines.length,add:a
         let covered = vec![(sender, "addTwo"), (sender, "pass"), (receiver, "add")].leak();
         let (own, all) = (&covered[..2], &covered[..]);
         let (mut lines, mut n) = (0, 1);
-        for (limits, verb, argument, admitted) in [
-            (AuthorityCase::Direct, "pass", by(), true),
-            (AuthorityCase::Within(relay.id), "pass", by(), true),
-            (AuthorityCase::DelegateWriter, "addTwo", None, true),
-            (AuthorityCase::DelegateVerbs(all), "addTwo", None, true),
-            (AuthorityCase::DelegateVerbs(all), "pass", by(), false),
-            (AuthorityCase::DelegateVerbs(own), "addTwo", None, false),
-            (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, false),
+        let scope = Some(ReasonClass::SCOPE);
+        for (limits, verb, argument, expected) in [
+            (AuthorityCase::Direct, "pass", by(), None),
+            (AuthorityCase::Within(relay.id), "pass", by(), None),
+            (AuthorityCase::DelegateWriter, "addTwo", None, None),
+            (AuthorityCase::DelegateVerbs(all), "addTwo", None, None),
+            (
+                AuthorityCase::DelegateVerbs(all),
+                "pass",
+                by(),
+                Some(ReasonClass::Policy),
+            ),
+            (AuthorityCase::DelegateVerbs(own), "addTwo", None, scope),
+            (AuthorityCase::Verb(sender, "addTwo"), "addTwo", None, scope),
         ] {
             n += 1;
             let (_lease, session, _output) = connect_writer(&host, limits);
             let event = (n, &session);
             let reason = relay.refusal(shared, &mut turn, event, verb, argument)?;
-            let expected = (!admitted).then_some(ReasonClass::Policy);
             assert_eq!(reason, expected, "event {n}");
-            lines += usize::from(admitted);
+            lines += usize::from(expected.is_none());
             let store = turn.slot.live.as_ref().unwrap().core.store();
             let rows = store.read(|s| s.scan_relation(board.relation("by")))?;
             assert_eq!(rows.len(), lines, "event {n}");

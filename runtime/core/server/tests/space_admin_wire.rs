@@ -2,6 +2,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
 #[path = "support/first_view.rs"]
 mod first_view;
 #[allow(dead_code)]
@@ -1221,7 +1224,7 @@ export const List = pattern((s:PatternState<State>)=>({
     );
     assert!(
         matches!(&invoke(&mut writer, call(8,"manage")).await.outcomes[0].kind,
-        Outcome::Refused{reason} if reason.class() == ReasonClass::Policy)
+        Outcome::Refused{reason} if reason.class() == ReasonClass::Role(Role::Owner))
     );
     assert!(matches!(
         invoke(&mut owner, call(9, "manage")).await.outcomes[0].kind,
@@ -1239,9 +1242,11 @@ export const List = pattern((s:PatternState<State>)=>({
     // The space has no `everyone` entry, so a public bound is sent none of it.
     assert!(Described::decode(&exchange(&mut limited, describe.clone()).await).is_none());
     assert_hidden(&mut limited, app, export("count").id).await;
-    assert!(!matches!(
-        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
-        Outcome::Committed { .. }
+    // It does not learn either that the act needs another role.
+    assert!(matches!(
+        &invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        Outcome::Refused { reason } | Outcome::Rejected { reason }
+            if reason.class() == ReasonClass::NotFound
     ));
     // A bound that names the owner is sent the interface, under its own role.
     let scope = Scope {
@@ -3536,6 +3541,32 @@ fn assert_value(rows: &[u8], value: Value) {
     assert!(contains_value(rows, value), "{rows:?}");
 }
 
+/// The next server opens the space after such a refusal and answers the same.
+#[tokio::test]
+async fn a_writer_who_grants_a_role_is_told_that_it_needs_an_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let verb = SpaceVerb::Grant(person(3), Role::Reader);
+    let mut grant = None;
+    for _ in 0..2 {
+        let server = Server::start(dir.path(), 99).await;
+        if grant.is_none() {
+            let (mut owner, target) = setup(&server).await;
+            let role = SpaceVerb::Grant(person(2), Role::Writer);
+            commit(&mut owner, target, 3, role).await;
+            grant = Some(event(target, 4, verb.id(), verb.arguments(), None));
+        }
+        let mut writer = server.connect(2).await;
+        let denied = invoke(&mut writer, grant.clone().unwrap()).await;
+        assert!(
+            matches!(&denied.replies[0].kind, Outcome::Rejected { reason }
+                if reason.class() == ReasonClass::Role(Role::Owner)),
+            "{denied:?}"
+        );
+        drop(writer);
+        server.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn sender_and_delegated_exports_keep_their_callers_authority() {
     let dir = tempfile::tempdir().unwrap();
@@ -4151,7 +4182,7 @@ export const List = pattern((s: PatternState<State>) => ({
     assert_eq!(
         receipt.disposition,
         Disposition::Refused {
-            reason: call::Reason::new(ReasonClass::Policy)
+            reason: call::Reason::new(ReasonClass::Unsupported(Unsupported::Branch))
         }
     );
     assert_eq!(result(&invoke(&mut owner, edit).await), &Value::Unit);
@@ -4531,7 +4562,7 @@ fn assert_merge(value: &Value, reasons: &[Option<ReasonClass>]) {
         assert_eq!(fields[&2], Value::text(&status.into()), "{value:?}");
         assert_eq!(
             fields.get(&3).cloned(),
-            reason.map(|r| Value::Enum(r as u32))
+            reason.map(|r| Value::Enum(r.code().into()))
         );
     }
 }
@@ -5495,7 +5526,16 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
         .encode()
         .unwrap()
     };
-    let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+    // The first question makes the server trim, which happens after the answer. Until
+    // then the server still finds the old outcome.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let old = loop {
+        let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+        if !matches!(old.state, SettledState::Found(_)) {
+            break old;
+        }
+        assert!(std::time::Instant::now() < limit, "The server did not trim");
+    };
     assert!(
         matches!(old.state,SettledState::NotRecorded{trimmed_before_ms} if trimmed_before_ms>ancient),
         "{old:?}"
@@ -6221,6 +6261,26 @@ async fn instance_exports_protect_private_reads_and_public_writes() {
         result(&invoke(&mut owner, book.call("copy", 8, book.external())).await),
         &Value::Unit
     );
+    // A session that may only send has the same answer for each verb that it may
+    // not send, also if there is no such verb (DATA-61).
+    let scope = Scope {
+        role: Ceiling::Sender,
+        ..Scope::ALL
+    };
+    let (mut sender, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }), "{control:?}");
+    let exported = book.call("copy", 9, book.external());
+    let mut missing = book.call("copy", 10, book.external());
+    missing.handler ^= 1 << 20;
+    for event in [exported, missing] {
+        let denied = invoke(&mut sender, event).await;
+        assert!(
+            matches!(&denied.replies[0].kind, Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound),
+            "{denied:?}"
+        );
+    }
     server.stop().await;
 }
 
@@ -6606,6 +6666,8 @@ mod saved_types;
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
+#[path = "support/work_of_a_press.rs"]
+mod work_of_a_press;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {

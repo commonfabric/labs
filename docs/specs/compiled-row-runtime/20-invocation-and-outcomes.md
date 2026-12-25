@@ -232,7 +232,7 @@ enum Shown<T> { Value(T), Withheld }
   | Class | Stated when | Detail | Response or outcome |
   | --- | --- | --- | --- |
   | `invalid` | The arguments do not decode against the event type, a `micro` or `seal` names a branch (LIFE-70), or a space-instance verb carries `sealed_burst` (SPACE-25) | The position in the event type | `rejected` |
-  | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one, one the principal may not read, and a verb the caller's role does not admit are the same (DATA-61) | None | `rejected` |
+  | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one and one the principal may not read are the same (DATA-61). A session that may not read the space also gets it for every verb that it may not send | None | `rejected` |
   | `expired` | The created time is outside the retry window (STORE-17), or further ahead of the server's clock than CALL-6 allows | The window | `rejected` |
   | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
@@ -240,12 +240,35 @@ enum Shown<T> { Value(T), Withheld }
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22), or a home already records the delegation (IDENT-19) | The row, where a guard on it failed | Refused, and `rejected` for a delegation |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66), or the event names a predicted row that the server's run did not create in the predicted place (CLIENT-46) | Which covered field, for a trusted action | Refused |
-  | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
+  | `stale-render` | A reviewed action names a delivery that the server replaced by a later one more than `render_validity_ms` ago, or one that the session did not receive, so the shell must refresh and ask for a fresh gesture (CLIENT-68). An act on a space is created more than `render_validity_ms` ago (SPACE-25) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
-  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98), the event creates an instance of a pattern whose tables the space holds in an earlier layout, or a row that the event writes does not fit its table (STORE-23) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
+  | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34), or the server cannot run the plan of the target, of the instance to create or of the instance that made a call (LIFE-98) | None | Refused, and `rejected` for an event to an instance whose plan cannot run |
+  | `role` | The act needs a role that the person does not have, and the session may read the space | The role | `rejected`, and Refused for a verb of the space instance or a role lost before the commit |
+  | `session` | The session or a delegation that it uses ended, or the access that the session was given does not cover the act (IDENT-20) | `ended` or `scope` | `rejected`, and Refused if the session ended after the admission |
+  | `unsupported` | No rule forbids the act, and the runtime cannot do it yet | An entry of the list below | `rejected` or Refused |
 
-  A detail is an observation and is delivered as CALL-15 says. A client
-  shows a class it does not know as a refusal with no detail.
+  A detail is an observation and is delivered as CALL-15 says. The details
+  of `role`, `session` and `unsupported` follow from the plan, the session
+  and the server's build, so they are delivered without a label. A client
+  shows a class it does not know as a refusal with no detail, and `session`
+  or `unsupported` with an entry it does not know as that class. The log keeps
+  `policy` without a detail in place of these three classes, because the
+  release before does not open a space whose log has a class that it does
+  not know. An event that is sent again gets its answer from the log.
+
+  | Entry of `unsupported` | What the runtime cannot do yet |
+  | --- | --- |
+  | `branch` | Record this change in a rehearsal branch, or carry it out in a merge |
+  | `call` | Call another instance from a rule, a response, a branch, an agent's session or a called handler, or together with other changes |
+  | `argument` | Send a reference, a file or a vector to another space |
+  | `tab-value` | Use a value of a tab in an event that no page of the instance sent |
+  | `file` | Store a file that belongs to another space |
+  | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
+  | `instance` | Create an instance from a rule or a response, or more than one in an event |
+  | `tables` | Create an instance of a pattern whose tables the space holds in an earlier layout, or write a row that does not fit its table (STORE-23) |
+  | `service` | Send a request to a service that the server does not offer |
+  | `agent-queue` | Send this event to the queue of agent requests |
+  | `proposal` | Send this event to the pattern for proposals |
 - **CALL-29.** A bound of the server that an event reaches refuses that
   event and nothing else. The detail of a `budget` reason names the bound
   from a closed list and states its value, so that a caller can send a
@@ -521,7 +544,7 @@ identifier and the step, and it keeps no journal.
   bound to the handler commits as the handler's exported verb does. The
   called verb runs as the person who pressed, and the rows that it creates
   belong to the called instance. A person who may not call that verb gets
-  `policy`, and it writes nothing.
+  `role`, and it writes nothing.
 - **T-CALL-2. A lost response.** The connection is cut after a batch is
   durable and before its frame is sent. The client sends the event again
   on a new session: it receives the recorded outcome, and the handler ran

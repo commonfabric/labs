@@ -138,6 +138,12 @@ export default pattern((s: PatternState<State>) => {
   one.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
+- `<cf-code-editor>` sends the selected text's place with
+  `oncf-selection-change`, in `detail`: the offsets `from` and `to`, the
+  `version` of the text they count in, and `hasUnconfirmedBefore`. An arrow can
+  pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
+  without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
+  `detail` with all four fields.
 - An event that sends nothing, such as a click, takes an arrow without a
   parameter.
 
@@ -270,12 +276,12 @@ together. If the event is refused, none of them exist.
 
 An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `policy`, and none
-of its changes are saved.
+to a web request runs the handler, the event is refused with `unsupported`, and
+none of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The instances that
+event that creates an instance is refused with `unsupported`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
 enters there for a field that you removed is not kept. Two things can fail in
@@ -356,7 +362,7 @@ To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
 rows, also the ones that you add later. Only the instance that owns the
 collection can change them. The server refuses a change from the new instance
-with `policy`. Neither pattern may give that collection a default, and both
+with `unsupported`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
@@ -373,6 +379,53 @@ A view can also pass a collection to a child, as in
 may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
+
+A child can also take an object that the view writes, as in
+`<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
+An input whose type is an `interface` refers to a stored row.
+
+A handler's state in a child holds stored fields of the page. To give such a
+handler another value, leave the field out of the type of its state and send the
+value with the event:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSession,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Both = { title: string; price: string };
+interface Part {
+  both: Both;
+  picks: PerSession<Default<number, 0>>;
+}
+const pick = handler<{ both: Both }, Pick<Part, "picks">>(({ both }, s) => {
+  if (both.title) s.picks += 1;
+});
+const Pair = pattern((s: PatternState<Part>) => ({
+  [UI]: (
+    <button type="button" onClick={() => pick(s)({ both: s.both })}>
+      {s.both.title}: {s.picks}
+    </button>
+  ),
+}));
+
+interface State {
+  title: Default<string, "Pear">;
+}
+export default pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <main>
+      <Pair both={{ title: s.title, price: "x" }} />
+    </main>
+  ),
+}));
+```
 
 A new instance starts with public data only:
 
@@ -1857,7 +1910,7 @@ call gets the `error` `creator-lost-access`. It keeps the error, because an
 event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
-the error `policy`. To go on without the creator, another person makes a new
+the error `role`. To go on without the creator, another person makes a new
 instance.
 
 An order can be private to some members, so that the creator may not read it.
@@ -2109,6 +2162,13 @@ control discloses is fixed at that moment.
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
 
+A handler can add a row and leave out a field that needs a press or names its
+writer. The row then starts with the default that you declare for the field.
+Nobody wrote that default, so it does not count as pressed or written by the
+named writer. The same holds for a field that belongs to one person: somebody
+else can add the row, and only that person can fill the field later. A handler that gives the field a value, in the new row or later, has to
+meet every restriction that the field declares.
+
 For a conditional event binding, put the three attributes on the control
 itself and show the disclosed values inside it. Each branch has its own
 template. Bind reviewed clicks to the control itself. A click on a `<label>`
@@ -2241,8 +2301,9 @@ used, and the sign ends when the server has accepted or refused every press of
 the control, or when the view is gone. While the connection is lost, the sign of
 a press stays. Only a press on a reviewed control that still waited in the page
 is refused then, with a message, and its sign ends. A control that sets
-`aria-busy` in the view keeps its own value and gets no sign. Neither does a
-control with a pending text, as the rest of this section describes.
+`aria-busy` in the view keeps its own value and gets no sign. The sign also ends
+when the page shows the pending text of the press, as the rest of this section
+describes, and does not come back if that text goes away before the answer.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
@@ -2520,7 +2581,7 @@ export const shares = test("shares a count", (t) => {
     owner.sees(app.count, 0),
     writer.presses(button("Add batch")),
     reader.sees(app.count, 1),
-    reader.sends(app.add, undefined).refused("policy"),
+    reader.sends(app.add, undefined).refused("role"),
     reader.sees(app.count, 1),
   ];
 });
