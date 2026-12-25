@@ -1010,3 +1010,33 @@ fn revoked_access_replaces_the_readable_result_in_each_demand_state() {
         }
     }
 }
+
+/// A view of a list that holds a row above its reader's clearance evaluates
+/// without the index, so its cost grows with the relation.
+#[test]
+fn a_window_without_its_index_reads_every_row_within_the_budget() {
+    for grouped in [false, true] {
+        let plan = window_plan(3, grouped);
+        let verified = verify_plan(&plan).unwrap();
+        for n in [100_u32, 10_000] {
+            let mut labels = LabelDictionary::new();
+            let items = (0..n).map(|i| {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                (id, i64::from(i % 10))
+            });
+            let world = world(&labels, items);
+            let viewer = viewer("reader");
+            let identity = SpaceIdentity::new(&[7; 32]);
+            let (bindings, authority) = Default::default();
+            let evaluator =
+                Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+            let mut counts = EvalCounters::default();
+            let shown = evaluator
+                .query(QUERY, &[], &mut labels, 1_048_576, &mut counts)
+                .unwrap();
+            assert_eq!((shown.rows.len(), counts.rows_scanned), (3, n.into()));
+            eprintln!("grouped {grouped}, {n} rows: fuel {}", counts.fuel_used);
+        }
+    }
+}
