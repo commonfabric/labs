@@ -136,6 +136,10 @@ function invitation(
   };
 }
 
+/** Returns whether a reload of the join page opens the invitation again. */
+export const hasPendingInvitation = () =>
+  restore(sessionStorage, Date.now()) !== undefined;
+
 /** Reads the tab's copy of a link while its window lasts (SHARE-27). */
 function restore(storage: Pending, now: number) {
   const saved = storage.getItem(pendingKey);

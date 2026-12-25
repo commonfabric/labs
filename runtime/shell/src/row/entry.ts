@@ -41,6 +41,7 @@ import {
 import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
+import { hasPendingInvitation } from "./join-link.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
   isPersonal,
@@ -500,10 +501,16 @@ async function browserRuntime(
   function showEnd(why: string) {
     document.body.replaceChildren(element("p", why));
     // The tab keeps an open invitation, so a join page shows it again.
-    action(document.body, "Reconnect", () => {
-      location.reload();
-      return Promise.resolve();
-    });
+    if (current || hasPendingInvitation()) {
+      action(document.body, "Reconnect", () => {
+        location.reload();
+        return Promise.resolve();
+      });
+    } else {
+      document.body.append(
+        element("p", "Reopen the invitation link to try again."),
+      );
+    }
   }
 
   /** Says that the page has lost its connection, and opens it on another. */

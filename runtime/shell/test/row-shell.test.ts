@@ -48,6 +48,7 @@ import {
   sendRowAction,
   startRowShell,
 } from "../src/row/entry.ts";
+import { hasPendingInvitation } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -1821,7 +1822,7 @@ describe("Row shell browser", () => {
         false,
         false,
       ]);
-      expect(page.session.size).toBe(1);
+      expect(hasPendingInvitation()).toBe(true);
     }
     connected = true;
     await join!.onclick!({ isTrusted: true });
@@ -1832,6 +1833,7 @@ describe("Row shell browser", () => {
     }]);
     expect(problem()).toBe(false);
     expect(page.session.size).toBe(0);
+    expect(hasPendingInvitation()).toBe(false);
     expect(page.logs).toEqual([]);
   });
 
