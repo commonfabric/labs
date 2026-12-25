@@ -101,30 +101,79 @@ fn match_rule_with_bindings(
     }
 }
 
-/// An empty postcondition removes only the matched alternative.
-/// @spec 04-label-representation.md §4.4.5 applyExchangeRule sha256:bd802d37b0ba26bfbcc77d3f1a439f0c103826b02f679d3fb7e47fda3217f462
-fn apply_exchange_rule(
-    label: &mut Label,
-    clause: usize,
-    alternative: usize,
-    post: Option<Atom>,
-) -> bool {
-    let choices = &mut label.confidentiality[clause];
-    if let Some(atom) = post {
-        if choices.contains(&atom) {
-            return false;
-        }
-        choices.push(atom);
-    } else {
-        choices.remove(alternative);
-        if choices.is_empty() {
-            label.confidentiality.remove(clause);
+fn resolve<'a>(
+    policies: &'a [super::super::ModulePolicy],
+    reference: &super::super::PolicyRef,
+) -> Result<&'a super::super::ModulePolicy, super::super::ExchangeFailure> {
+    let mut records = policies.iter().filter(|p| &p.reference == reference);
+    records
+        .next()
+        .filter(|p| !p.rules.is_empty() && records.next().is_none())
+        .ok_or(super::super::ExchangeFailure::Unresolved)
+}
+
+/// Whether every alternative of the clause is released: a rule of its policy
+/// matches and has an empty postcondition. An empty clause has nothing to release.
+fn clause_released(
+    clause: &[Atom],
+    integrity: &[IntegrityAtom],
+    facts: &[Atom],
+    policies: &[super::super::ModulePolicy],
+) -> Result<bool, super::super::ExchangeFailure> {
+    for atom in clause {
+        let Atom::ModulePolicy(reference) = atom else {
+            return Ok(false);
+        };
+        let record = resolve(policies, reference)?;
+        let released = record.rules.iter().any(|rule| {
+            match_rule_with_bindings(rule, reference, integrity, facts).contains(&None)
+        });
+        if !released {
+            return Ok(false);
         }
     }
+    Ok(!clause.is_empty())
+}
+
+/// Removes each clause whose every alternative is released, and leaves the
+/// others as they are, so that a release never takes away a reader (§4.4.5).
+/// Each removed clause consumes one unit.
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/157
+fn release_clauses(
+    label: &mut Label,
+    facts: &[Atom],
+    policies: &[super::super::ModulePolicy],
+    remaining: &mut usize,
+) -> Result<(), super::super::ExchangeFailure> {
+    for i in (0..label.confidentiality.len()).rev() {
+        if clause_released(&label.confidentiality[i], &label.integrity, facts, policies)? {
+            label.confidentiality.remove(i);
+            spend(remaining)?;
+        }
+    }
+    Ok(())
+}
+
+fn spend(remaining: &mut usize) -> Result<(), super::super::ExchangeFailure> {
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or(super::super::ExchangeFailure::Exhausted)?;
+    Ok(())
+}
+
+/// Adds one alternative to the clause. Returns whether the clause changed.
+/// @spec 04-label-representation.md §4.4.5 applyExchangeRule sha256:bd802d37b0ba26bfbcc77d3f1a439f0c103826b02f679d3fb7e47fda3217f462
+fn apply_exchange_rule(label: &mut Label, clause: usize, atom: Atom) -> bool {
+    let choices = &mut label.confidentiality[clause];
+    if choices.contains(&atom) {
+        return false;
+    }
+    choices.push(atom);
     true
 }
 
-/// Resolves every selected record before firing. Failure never returns an intermediate label.
+/// Resolves every selected record before firing. Each pass releases clauses first
+/// and then adds alternatives. Failure never returns an intermediate label.
 /// @spec 04-label-representation.md §4.4.5 evaluateExchangeRules sha256:bf9e01771ae03eaf9409398edab5fb2131f8c2b4e54caaef5e86c7483bcfd124
 pub fn evaluate_exchange_rules(
     label: &Label,
@@ -132,49 +181,35 @@ pub fn evaluate_exchange_rules(
     policies: &[super::super::ModulePolicy],
     fuel: usize,
 ) -> Result<Label, super::super::ExchangeFailure> {
-    let resolve = |reference: &super::super::PolicyRef| {
-        let mut records = policies.iter().filter(|p| &p.reference == reference);
-        records
-            .next()
-            .filter(|p| !p.rules.is_empty() && records.next().is_none())
-            .ok_or(super::super::ExchangeFailure::Unresolved)
-    };
     for atom in label.confidentiality.iter().flatten() {
         if let Atom::ModulePolicy(reference) = atom {
-            resolve(reference)?;
+            resolve(policies, reference)?;
         }
     }
     let mut result = label.clone();
     let mut remaining = fuel.min(super::super::DEFAULT_EXCHANGE_FUEL);
     loop {
+        release_clauses(&mut result, facts, policies, &mut remaining)?;
         let mut changed = false;
-        for i in (0..result.confidentiality.len()).rev() {
+        for i in 0..result.confidentiality.len() {
             for j in (0..result.confidentiality[i].len()).rev() {
                 let Atom::ModulePolicy(reference) = &result.confidentiality[i][j] else {
                     continue;
                 };
-                let record = resolve(reference)?;
-                let mut dropped = false;
+                let record = resolve(policies, reference)?;
                 for rule in &record.rules {
-                    for post in
-                        match_rule_with_bindings(rule, &record.reference, &label.integrity, facts)
-                    {
-                        dropped = post.is_none();
-                        if apply_exchange_rule(&mut result, i, j, post) {
-                            remaining = remaining
-                                .checked_sub(1)
-                                .ok_or(super::super::ExchangeFailure::Exhausted)?;
+                    let posts =
+                        match_rule_with_bindings(rule, &record.reference, &label.integrity, facts);
+                    // A release here belongs to a clause that keeps another alternative.
+                    for atom in posts.into_iter().flatten() {
+                        if apply_exchange_rule(&mut result, i, atom) {
+                            spend(&mut remaining)?;
                             changed = true;
                         }
                     }
-                    if dropped {
-                        break;
-                    }
                 }
             }
-            if let Some(clause) = result.confidentiality.get_mut(i) {
-                super::super::sort_unique(clause);
-            }
+            super::super::sort_unique(&mut result.confidentiality[i]);
         }
         if !changed {
             return Ok(result);

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use commonfabric_core_kernel::{
     Atom, CommandCapture, ExchangeUnit, ExternalIngest, IngestKind, IntegrityAtom, Label,
-    PinnedSource, RuntimeEnvironment,
+    PinnedSource, RuntimeEnvironment, UnknownAtom,
 };
 use commonfabric_core_store::schema::{key::Kind, packed::Layout};
 
@@ -491,6 +491,15 @@ impl Wire for Atom {
                 w.put(&[5])?;
                 environment.write(w)
             }
+            Self::Space(x) => {
+                w.put(&[6])?;
+                x.write(w)
+            }
+            Self::Unknown(atom) => {
+                w.put(&[8])?;
+                w.blob(atom.name().as_bytes())?;
+                w.blob(atom.body())
+            }
         }
     }
     fn read(r: &mut Reader<'_>) -> Outcome<Self> {
@@ -503,6 +512,11 @@ impl Wire for Atom {
             5 => Self::Runtime {
                 environment: Wire::read(r)?,
             },
+            6 => Self::Space(Wire::read(r)?),
+            8 => {
+                let atom = UnknownAtom::new(Wire::read(r)?, r.blob()?.to_vec());
+                Self::Unknown(Box::new(atom.ok_or(Refusal)?))
+            }
             _ => return Err(Refusal),
         })
     }
@@ -692,6 +706,8 @@ fn every_claim_that_may_travel_arrives_unchanged() {
                 attestation: Some(text()),
             },
         },
+        Atom::Space([4; 32]),
+        Atom::Unknown(Box::new(UnknownAtom::new(text(), vec![0, 255]).unwrap())),
     ];
     let label = Label {
         confidentiality: readers.map(|atom| vec![atom]).into(),

@@ -263,42 +263,178 @@ mod tests {
 #[cfg(test)]
 mod alternatives {
     use super::*;
-    use crate::{Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal};
+    use crate::{
+        Atom, Clearance, Label, LabelDictionary, MemoPosition, TimedLabel,
+        decisions::exchange::evaluate_exchange_rules, make_principal,
+    };
 
-    #[test]
-    fn dropping_a_policy_preserves_the_larger_home_clauses_remaining_alternative() {
-        let reference = PolicyRef {
-            module: [1; 32],
-            symbol: "rules".into(),
-            digest: [2; 32],
-            space: [3; 32],
-        };
-        let policy = Atom::ModulePolicy(Box::new(reference.clone()));
-        let user = Atom::User("ada".into());
-        let operation = Operation::Verified {
+    const SPACE: [u8; 32] = [3; 32];
+
+    fn count() -> Operation {
+        Operation::Verified {
             code_hash: [1; 32],
             operation: "count".into(),
+        }
+    }
+
+    fn release() -> ExchangeRule {
+        ExchangeRule::Transform {
+            required: vec![count()],
+            to_seal: false,
+        }
+    }
+
+    fn seal() -> ExchangeRule {
+        ExchangeRule::Transform {
+            required: vec![count()],
+            to_seal: true,
+        }
+    }
+
+    fn policy(symbol: &str, rules: Vec<ExchangeRule>) -> (Atom, ModulePolicy) {
+        let reference = PolicyRef {
+            module: [1; 32],
+            symbol: symbol.into(),
+            digest: [2; 32],
+            space: SPACE,
         };
-        let mut labels = LabelDictionary::new();
-        labels.install_exchange(vec![ModulePolicy {
-            reference,
-            rules: vec![ExchangeRule::Transform {
-                required: vec![operation.clone()],
-                to_seal: false,
-            }],
-        }]);
-        let source = labels
-            .intern(Label {
-                confidentiality: vec![vec![policy.clone()], vec![policy, user.clone()]],
+        (
+            Atom::ModulePolicy(Box::new(reference.clone())),
+            ModulePolicy { reference, rules },
+        )
+    }
+
+    fn user(name: &str) -> Atom {
+        Atom::User(name.into())
+    }
+
+    fn clauses(labels: &LabelDictionary, label: &TimedLabel) -> Vec<Vec<Atom>> {
+        labels.resolve(label).unwrap().confidentiality().to_vec()
+    }
+
+    /// A counted value, so every release rule above has its witness.
+    fn counted(confidentiality: Vec<Vec<Atom>>) -> Label {
+        crate::decisions::exchange::derive_transformed_label(
+            &[Label {
+                confidentiality,
                 ..Default::default()
-            })
-            .unwrap();
-        let result = labels
-            .transformed(&source, std::slice::from_ref(&source), &operation)
-            .unwrap();
-        for (facts, expected) in [(vec![], false), (vec![user], true)] {
-            let viewer = Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default());
-            assert_eq!(labels.can_access_id(&viewer, &result), Ok(expected));
+            }],
+            &count(),
+        )
+    }
+
+    #[test]
+    fn a_release_never_takes_access_from_a_reader() {
+        let reader = [
+            user("bob"),
+            Atom::SpaceReader {
+                space: SPACE,
+                principal: "bob".into(),
+            },
+        ];
+        let [viewer, stranger] = [&reader[..], &[user("cy")]]
+            .map(|facts| Clearance::new(&make_principal(0, facts), &[], MemoPosition::default()));
+        for rules in [
+            vec![ExchangeRule::Reader, release()],
+            vec![release(), ExchangeRule::Reader],
+        ] {
+            let (atom, record) = policy("rules", rules);
+            let mut labels = LabelDictionary::new();
+            labels.install_exchange(vec![record]);
+            // Ana or a reader of the space may read. The other clause is the policy alone.
+            let mut shared = vec![user("ana"), atom.clone()];
+            shared.sort();
+            let [mixed, both] =
+                [vec![shared.clone()], vec![shared.clone(), vec![atom]]].map(|confidentiality| {
+                    labels
+                        .intern(Label {
+                            confidentiality,
+                            ..Default::default()
+                        })
+                        .unwrap()
+                });
+            for value in [mixed, both] {
+                assert_eq!(labels.can_access_id(&viewer, &value), Ok(true));
+                let inputs = std::slice::from_ref(&value);
+                // A handler stores the evidence. A pure call also applies its releases.
+                let stored = labels.stamp(&value, inputs, &count()).unwrap();
+                assert_eq!(labels.can_access_id(&viewer, &stored), Ok(true));
+                assert_eq!(
+                    clauses(&labels, &stored),
+                    clauses(&labels, &value),
+                    "evidence alone releases nothing"
+                );
+                let computed = labels.transformed(&value, inputs, &count()).unwrap();
+                assert_eq!(labels.can_access_id(&viewer, &computed), Ok(true));
+                assert_eq!(clauses(&labels, &computed), [shared.clone()]);
+                assert_eq!(labels.can_access_id(&stranger, &computed), Ok(false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_clause_goes_only_when_every_alternative_is_released() {
+        let (p, first) = policy("first", vec![release()]);
+        let (q, second) = policy("second", vec![release()]);
+        let (r, silent) = policy("silent", vec![ExchangeRule::Reader]);
+        let records = [first, second, silent];
+        let evaluate = |clause: &[Atom], fuel| {
+            evaluate_exchange_rules(&counted(vec![clause.to_vec()]), &[], &records, fuel)
+        };
+        for clause in [vec![p.clone()], vec![p.clone(), q.clone()]] {
+            assert!(evaluate(&clause, 1).unwrap().confidentiality.is_empty());
+            assert_eq!(evaluate(&clause, 0), Err(ExchangeFailure::Exhausted));
+        }
+        for clause in [
+            vec![user("ada"), p.clone()],
+            vec![p.clone(), r],
+            vec![p.clone(), Atom::CustodySeal],
+            vec![],
+        ] {
+            let mut kept = counted(vec![clause.clone()]);
+            kept.confidentiality[0].sort();
+            assert_eq!(evaluate(&clause, 0), Ok(kept));
+        }
+        let mixed = vec![user("ada"), p.clone()];
+        assert_eq!(
+            evaluate_exchange_rules(&counted(vec![mixed.clone(), vec![p]]), &[], &records, 1),
+            Ok(counted(vec![mixed]))
+        );
+    }
+
+    #[test]
+    fn a_clause_with_an_unknown_alternative_stays() {
+        let (released, record) = policy("rules", vec![release()]);
+        let unknown = crate::UnknownAtom::new("group".into(), vec![1]).unwrap();
+        let unknown = Atom::Unknown(Box::new(unknown));
+        let evaluate = |label| {
+            let result = evaluate_exchange_rules(label, &[], std::slice::from_ref(&record), 8);
+            result.unwrap().confidentiality
+        };
+        let alone = counted(vec![vec![released.clone()]]);
+        assert!(evaluate(&alone).is_empty());
+        let mixed = counted(vec![vec![released, unknown]]);
+        assert_eq!(evaluate(&mixed), mixed.confidentiality);
+    }
+
+    #[test]
+    fn a_release_is_decided_before_other_rules_add_alternatives() {
+        let reader = Atom::SpaceReader {
+            space: SPACE,
+            principal: "bob".into(),
+        };
+        for rules in [
+            vec![ExchangeRule::Reader, seal(), release()],
+            vec![release(), seal(), ExchangeRule::Reader],
+        ] {
+            let (atom, record) = policy("rules", rules);
+            let released = evaluate_exchange_rules(
+                &counted(vec![vec![atom]]),
+                std::slice::from_ref(&reader),
+                &[record],
+                1,
+            );
+            assert!(released.unwrap().confidentiality.is_empty());
         }
     }
 }

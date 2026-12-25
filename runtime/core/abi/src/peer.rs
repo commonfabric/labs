@@ -17,7 +17,7 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{PlanHash, PlanTable, RelationId},
 };
-use commonfabric_core_kernel::Label;
+use commonfabric_core_kernel::{Atom, Label, UNKNOWN_LABEL_BYTES};
 use commonfabric_core_protocol::payload::{self, evidence};
 use std::collections::{BTreeMap, BTreeSet};
 use wire::{Reader, Writer};
@@ -481,9 +481,40 @@ fn cut_out(out: &mut Writer, cut: &Cut) -> Result<()> {
     out.u64(cut.position)
 }
 
+/// The label that takes the place of one beyond a limit. It admits nobody, so
+/// the value that has it is withheld, and the rest of the message is read.
+pub fn beyond_limit() -> Label {
+    Label {
+        confidentiality: vec![vec![Atom::Redacted {
+            digest: content_hash(b"label beyond a limit"),
+        }]],
+        integrity: vec![],
+    }
+}
+
+/// Reads a label, whose length precedes it. So the message can be read on after
+/// one that has too many bytes or too many of unknown atoms.
+fn label(input: &mut Reader<'_>) -> Result<Label> {
+    match evidence::decode::<Label>(input) {
+        Ok(label) if label.unknown_bytes() > UNKNOWN_LABEL_BYTES => Ok(beyond_limit()),
+        Err(Error::Limit) => Ok(beyond_limit()),
+        result => result,
+    }
+}
+
+fn label_out(out: &mut Writer, label: &Label) -> Result<()> {
+    if label.unknown_bytes() <= UNKNOWN_LABEL_BYTES {
+        match evidence::encode(out, label) {
+            Err(Error::Limit) => {}
+            result => return result,
+        }
+    }
+    evidence::encode(out, &beyond_limit())
+}
+
 fn field(input: &mut Reader<'_>) -> Result<Field> {
     let (wrapped, reason, value) = payload::field_value(input)?;
-    let labels = payload::list(input, evidence::decode)?;
+    let labels = payload::list(input, label)?;
     if reason.is_some() && labels.len() != 1 {
         return Err(Error::Encoding);
     }
@@ -504,7 +535,7 @@ fn field_out(out: &mut Writer, field: &Field) -> Result<()> {
     field_value(out, field)?;
     payload::count(out, field.labels.len())?;
     for label in &field.labels {
-        evidence::encode(out, label)?;
+        label_out(out, label)?;
     }
     let references: BTreeMap<_, _> = field.references.iter().collect();
     payload::count(out, references.len())?;
@@ -773,8 +804,8 @@ impl Image {
                 ReadRole::Reader => 1,
             })
         })?;
-        out.put(5, |out| evidence::encode(out, &self.audience_label))?;
-        out.put(6, |out| evidence::encode(out, &self.existence_label))?;
+        out.put(5, |out| label_out(out, &self.audience_label))?;
+        out.put(6, |out| label_out(out, &self.existence_label))?;
         out.put(7, |out| {
             out.len(self.fields.len())?;
             self.fields.iter().try_for_each(|(name, field)| {
@@ -813,8 +844,8 @@ impl Image {
                 1 => Ok(ReadRole::Reader),
                 _ => Err(Error::Encoding),
             })?,
-            audience_label: fields.take(5, evidence::decode)?,
-            existence_label: fields.take(6, evidence::decode)?,
+            audience_label: fields.take(5, label)?,
+            existence_label: fields.take(6, label)?,
             fields: fields.take(7, |input| {
                 ascending(input, MAX_WATCHED_EXPORTS, |input| {
                     Ok((export_name(input)?, field(input)?))

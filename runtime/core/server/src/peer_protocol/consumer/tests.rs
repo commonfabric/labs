@@ -13,6 +13,7 @@ use commonfabric_core_abi::peer::{self as wire, EndReason, Framed, Pending, Repl
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_exec::client::views::Field;
 use commonfabric_core_ir::{identity::Id, plan::PlanHash};
+use commonfabric_core_kernel::Atom;
 use commonfabric_core_store::schema::Value;
 use futures_util::{FutureExt, StreamExt};
 use std::{
@@ -426,6 +427,30 @@ async fn an_image_is_shown_once_a_renewal_confirms_it_and_its_plan_is_here() {
     source.renewed(7).await;
     let shown = consumer.image(1).await.unwrap();
     assert!(shown.fields.is_empty() && shown.pending.contains("name"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_value_whose_label_is_beyond_a_limit_returns_once_the_label_fits() {
+    let mut consumer = Consumer::serving();
+    let mut source = consumer.shown("Ada").await;
+    let labels = async |consumer: &Consumer| {
+        let shown = consumer.image(1).await.unwrap();
+        shown.fields["name"].labels.clone()
+    };
+    let fitting = labels(&consumer).await;
+    let mut next = image(1, 1, 6, &[("name", "Bob")]);
+    let reader = Atom::User("n".repeat(70_000));
+    next.fields.get_mut("name").unwrap().labels[0].confidentiality = vec![vec![reader]];
+    source.send(Reply::Image(Box::new(next))).await;
+    source.renewed(6).await;
+    assert_eq!(labels(&consumer).await[0], wire::beyond_limit());
+
+    // Once the label fits, the next image on the same stream brings the value
+    // back with its own label.
+    source.image(1, "Bob", 7).await;
+    source.renewed(7).await;
+    assert_eq!(consumer.name(1).await.as_deref(), Some("Bob"));
+    assert_eq!(labels(&consumer).await, fitting);
 }
 
 #[tokio::test(start_paused = true)]

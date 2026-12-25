@@ -11,14 +11,18 @@ another field.
 
 ## Why
 
-An exchange rule releases a clause when the integrity it requires is present,
-and that integrity has to describe the value the clause came from. Pooled
-across everything an access consumed, one value's evidence releases another
-value's clause: a document holding an endorsed output beside a value other code
-wrote releases both. The write input gate, sink egress and the display's read
-fit now evaluate each observation, then the join ("How the gates evaluate").
-What remains is a specification ruling on the join within one location, and
-the display's fit of a cell's stored label, which still pools.
+An exchange rule that adds nothing releases an alternative when the integrity it
+requires is present. A clause is removed when it has alternatives and every one
+is released. That integrity has to describe the value the clause came from.
+Pooled across everything an access consumed, one value's evidence releases
+another value's clause: a document holding an endorsed output beside a value
+other code wrote releases both. The write input gate, sink egress and the
+display's read fit now evaluate each observation, then the join ("How the gates
+evaluate"). What remains is a specification ruling on the join within one
+location, and the display's fit of a cell's stored label, which still pools.
+The removal of a clause only after every alternative is released waits for a
+ruling too (commonfabric/specs#157). The kernel of the compiled rows already
+follows it, under a `SPEC-PENDING` marker.
 [Input requirements on arguments](cfc-argument-input-requirements.md) depends
 on the gates holding.
 
