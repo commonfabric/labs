@@ -73,45 +73,44 @@ impl Pipeline {
 
     /// Adds inputs whose availability a new stage tests, and gives the reason of
     /// a missing one to the stages before it.
-    fn test_inputs(&mut self, inputs: impl Iterator<Item = InputId>) {
+    fn test_inputs(&mut self, inputs: Vec<InputId>) {
         let known = self.tested.len();
         self.tested.extend(inputs);
         if self.tested.len() == known {
             return;
         }
+        let missing = |id| {
+            self.parameters.iter().any(|p| {
+                p.id == id
+                    && matches!(p.source, ParameterSource::Input { input }
+                        if self.tested.contains(&input))
+            })
+        };
         for node in &mut self.nodes {
-            let Operator::Project {
+            if let Operator::Project {
                 function,
                 arguments,
                 ..
             } = &mut node.operator
-            else {
-                continue;
-            };
-            let shared = QueryArgument::shared_function(arguments);
-            for argument in arguments {
-                let QueryArgument::Parameter { id } = *argument else {
-                    continue;
-                };
-                let tested = self.parameters.iter().any(|p| {
-                    p.id == id
-                        && matches!(p.source, ParameterSource::Input { input }
-                            if self.tested.contains(&input))
-                });
-                if !tested {
-                    continue;
+            {
+                let shared = QueryArgument::shared_function(arguments);
+                for argument in arguments {
+                    if let QueryArgument::Parameter { id } = *argument
+                        && missing(id)
+                    {
+                        let consumers = shared.into_iter().chain([*function]);
+                        self.guards.extend(consumers.map(|consumer| GuardedInput {
+                            parameter: id,
+                            path: vec![],
+                            consumer,
+                        }));
+                        *argument = QueryArgument::GuardedParameter {
+                            id,
+                            path: vec![],
+                            available: false,
+                        };
+                    }
                 }
-                let consumers = shared.into_iter().chain([*function]);
-                self.guards.extend(consumers.map(|consumer| GuardedInput {
-                    parameter: id,
-                    path: vec![],
-                    consumer,
-                }));
-                *argument = QueryArgument::GuardedParameter {
-                    id,
-                    path: vec![],
-                    available: false,
-                };
             }
         }
     }
@@ -709,14 +708,15 @@ impl<'a> Lower<'a, '_> {
         let is_live = |param: &&Parameter| live.contains_key(&ValueId(prefix + param.id.0));
         // The inputs whose availability the callback itself tests. It then handles
         // that the value is missing.
-        let tested = params
-            .iter()
-            .filter(is_live)
-            .filter(|param| is_wrapper(param) && !guards.contains(&ValueId(param.id.0)))
-            .filter_map(|param| match param.source {
-                ParameterSource::Input { input } => Some(input),
-                _ => None,
-            });
+        let mut tested = vec![];
+        for param in params.iter().filter(is_live) {
+            if let ParameterSource::Input { input } = param.source
+                && is_wrapper(param)
+                && !guards.contains(&ValueId(param.id.0))
+            {
+                tested.push(input);
+            }
+        }
         pipe.test_inputs(tested);
         for param in params.iter().filter(is_live) {
             let wrapper = is_wrapper(param);
