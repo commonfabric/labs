@@ -297,6 +297,28 @@ impl SpaceInstance {
         self.store.source_lock(saved.plan_hash)
     }
 
+    /// The lock that names the parts of an instance's version. An instance that
+    /// stays on an earlier version of its pattern lacks the names that a later
+    /// save added, and has some that it retired.
+    pub fn instance_lock(
+        &self,
+        lineage: LineageId,
+        plan: PlanHash,
+    ) -> binding::Result<Option<Vec<u8>>> {
+        if self.running(lineage).is_some_and(|s| s.plan_hash != plan) {
+            // A follower that declined the source of a release has only the
+            // lock that came with it.
+            let lock = match self.store.source_lock(plan)? {
+                Some(lock) => Some(lock),
+                None => release_lock(&self.store, plan)?,
+            };
+            if lock.is_some() {
+                return Ok(lock);
+            }
+        }
+        self.lineage_lock(lineage)
+    }
+
     /// The source record of an installed plan. The record of a release names a
     /// compiler only after [`Self::record_compiler`], and "release" before.
     pub fn installed_source(&self, hash: PlanHash) -> binding::Result<Option<StoredSourceBundle>> {
@@ -569,17 +591,49 @@ impl SpaceInstance {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_release_names_a_compiler_only_for_the_bundle_it_was_compiled_from() {
-        let owner = PrincipalId([1; 32]);
+    const OWNER: PrincipalId = PrincipalId([1; 32]);
+
+    fn space() -> SpaceInstance {
         let genesis = crate::space_instance::Genesis {
             space_id: [2; 32],
-            first_owner: owner,
+            first_owner: OWNER,
             root_lineage: None,
             created_at_ms: 1,
         };
-        let store = Store::open_in_memory().unwrap();
-        let mut space = SpaceInstance::create(store, genesis, false).unwrap();
+        SpaceInstance::create(Store::open_in_memory().unwrap(), genesis, false).unwrap()
+    }
+
+    #[test]
+    fn an_instance_on_an_earlier_release_keeps_the_lock_of_that_release() {
+        let mut space = space();
+        let lineage = LineageId([3; 32]);
+        let [first, second, unknown] = [4, 5, 6].map(|n| PlanHash([n; 32]));
+        for (batch, plan) in [(1, first), (2, second)] {
+            let mut rows = projection::load(&space.store, GENERATIONS).unwrap();
+            let mut row = projection::row(plan.0, batch, Value::Bytes(vec![]));
+            row.fields.insert(2, Value::Bytes(vec![batch as u8]));
+            row.fields.insert(3, Value::Bytes(vec![]));
+            rows.insert(plan.0, row);
+            space
+                .store
+                .write(|w| projection::publish(w, GENERATIONS, rows))
+                .unwrap();
+            // The follower declined the source, so there is no bundle.
+            space
+                .admin
+                .applied_release(OWNER, lineage, plan, None, batch)
+                .unwrap();
+        }
+        let lock = |plan| space.instance_lock(lineage, plan).unwrap();
+        assert_eq!(lock(first), Some(vec![1]));
+        assert_eq!(lock(second), Some(vec![2]));
+        // The space holds no lock for this plan.
+        assert_eq!(lock(unknown), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_release_names_a_compiler_only_for_the_bundle_it_was_compiled_from() {
+        let mut space = space();
         let (lineage, plan) = (LineageId([3; 32]), PlanHash([4; 32]));
         let source = |text: &str| SourceBundle {
             entry: "main.ts".into(),
@@ -599,7 +653,7 @@ mod tests {
                 .unwrap();
             space
                 .admin
-                .applied_release(owner, lineage, plan, bundle, batch)
+                .applied_release(OWNER, lineage, plan, bundle, batch)
                 .unwrap();
             space.running(lineage).unwrap()
         };
