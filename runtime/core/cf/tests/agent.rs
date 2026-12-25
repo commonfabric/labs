@@ -14,8 +14,8 @@ use std::{
 };
 
 use commonfabric_core_client::{
-    Address, Client, Credentials, Entity, FollowHandle, Journal, Read, TypedEdit, TypedValue, at,
-    parse_lenient,
+    Address, Client, Credentials, Entity, FollowHandle, Journal, Read, TypedDelivery, TypedEdit,
+    TypedValue, at, parse_lenient,
 };
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_exec::outbox::SinkSpec;
@@ -282,6 +282,18 @@ async fn commits(client: &mut Client, target: &Address, args: Value) {
         .await
         .unwrap();
     assert_eq!(reply["status"], "committed", "{target} {reply}");
+}
+
+/// Whether an array in `delivery` has a value that its reader may see.
+fn has_rows(delivery: TypedDelivery) -> bool {
+    delivery.changes.into_values().flatten().any(|edit| {
+        let TypedEdit::Update(row) = edit else {
+            return false;
+        };
+        row.fields
+            .iter()
+            .any(|field| matches!(&field.value, Some(TypedValue::Array(rows)) if !rows.is_empty()))
+    })
 }
 
 /// Waits until the followed list has rows that `expected` accepts.

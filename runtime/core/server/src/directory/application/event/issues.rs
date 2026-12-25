@@ -1811,7 +1811,7 @@ async fn a_notice_waits_where_other_people_may_read_its_list() -> HostResult<()>
     let host = crate::lifecycle::Deployment::new(key, Default::default())?;
     let (_lease, peer, _out) = connect(&host);
     let policy = CreationPolicy {
-        default: Some(2),
+        default: Some(3),
         ..Default::default()
     };
     let dir = tempfile::tempdir()?;
