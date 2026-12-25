@@ -259,6 +259,12 @@ struct Export {
   names the bound and states its value, with the names of
   [CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds). Any
   other session receives the uniform refusal.
+- **READ-21.** A window begins after the row that the reader names. If the
+  view no longer has this row for this reader, because it was removed or
+  the reader may no longer read it, the server sends the uniform refusal.
+  It sends no empty window, which would say that the view ends there. The
+  reader asks again with an earlier row of those it has read, or for the
+  first window, and leaves out the rows that it has already.
 
 ## Failure modes this design rules out
 
