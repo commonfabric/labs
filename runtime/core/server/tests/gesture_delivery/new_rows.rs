@@ -165,6 +165,7 @@ async fn a_choice_becomes_no_other_row_when_the_stored_answer_comes() {
             let mut app = Harness::install(compile(&source), &[1, 2]).await;
             let added = app.submit(1, click("Add"));
             app.lose_reply(&added).await;
+            app.shows(0, "other:").await;
             if list == List::Closed {
                 app.fire(0, click("Close")).await;
             }
