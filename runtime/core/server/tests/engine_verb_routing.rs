@@ -3078,3 +3078,108 @@ async fn a_readers_button_sends_a_verb_that_admits_readers() {
     expected.sort_by_key(|vote| format!("{vote:?}"));
     assert_eq!(votes, expected);
 }
+
+fn setting(name: &str, default: usize) -> usize {
+    std::env::var(name).map_or(default, |v| v.parse().unwrap())
+}
+
+/// Presses buttons while many pages of a space's root are open. It is not a
+/// check: a profiler attaches when it prints the name of a phase.
+#[tokio::test]
+#[ignore = "a profile and not a check"]
+async fn profile_root_pages() {
+    let source = r#"
+import { handler, pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+interface Task { title: string; mark: number }
+interface Link { task: Task; note: string; mark: number }
+interface State {
+  tasks: Default<Task[], []>;
+  links: Default<Link[], []>;
+  presses: Default<number, 0>;
+}
+const start = handler<void, State>((_, s) => {
+  for (let n = 0; n < 20; n += 1) s.tasks.push({ title: `t${n}`, mark: 0 });
+});
+const link = handler<void, State>((_, s) => {
+  for (const task of s.tasks) s.links.push({ task, note: task.title, mark: 0 });
+});
+const fill = handler<void, State>((_, s) => {
+  s.presses += 1;
+  for (let n = 0; n < 100; n += 1) s.tasks.push({ title: `more ${s.presses} ${n}`, mark: 0 });
+});
+const editLink = handler<void, State>((_, s) => {
+  const link = s.links.find((link) => link.note === "t1");
+  if (link) link.mark += 1;
+});
+const other = handler<void, State>((_, s) => { s.presses += 1; });
+export const Topics = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    {s.links.slice(0, 20).map((link) => <p>{link.note} {link.mark} {link.task.title} {link.task.mark}</p>)}
+    <button onClick={start(s)}>1</button>
+    <button onClick={link(s)}>2</button>
+    <button onClick={fill(s)}>3</button>
+    <button onClick={editLink(s)}>4</button>
+    <button onClick={other(s)}>5</button>
+  </div>
+}));
+"#;
+    let (rows, count) = (
+        setting("PROFILE_ROWS", 10_000),
+        setting("PROFILE_PAGES", 50),
+    );
+    let (dir, hash, lock) = seed_pattern(source);
+    for member in 3..=50 {
+        installed::writer(dir.path(), 7, member);
+    }
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), Default::default()).await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let (mut ana, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let mut events = 0_u32;
+    let mut press = async |tab: &mut socket::Socket, name: &str| {
+        events += 1;
+        let mut id = [0; 32];
+        id[..4].copy_from_slice(&events.to_le_bytes());
+        let mut event = socket::browser_event(tab, 7, hash, &id);
+        event.arguments.clear();
+        event.handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        let outcome = settle(tab, &event).await;
+        assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    };
+    press(&mut ana, "start").await;
+    press(&mut ana, "link").await;
+    for _ in 0..rows / 100 {
+        press(&mut ana, "fill").await;
+    }
+    let mut viewers = Vec::new();
+    for n in 1..count {
+        let member = if setting("PROFILE_ONE_PERSON", 0) == 1 {
+            1
+        } else {
+            1 + (n % 50) as u8
+        };
+        viewers.push(
+            socket::connect_view(addr, 7, hash, member, false, view)
+                .await
+                .0,
+        );
+    }
+    for name in ["other", "editLink"] {
+        println!("PHASE {name}");
+        let began = std::time::Instant::now();
+        let mut presses = 0;
+        while began.elapsed().as_secs() < 20 {
+            press(&mut ana, name).await;
+            presses += 1;
+            if name == "editLink" {
+                for viewer in &mut viewers {
+                    socket::receive(viewer).await;
+                }
+            }
+        }
+        let each = began.elapsed().as_secs_f64() * 1000.0 / f64::from(presses);
+        println!("RESULT root {name}: {rows} rows, {count} pages, {each:.1} ms for a press");
+    }
+    drop((ana, viewers));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
