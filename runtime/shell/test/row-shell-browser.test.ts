@@ -699,16 +699,17 @@ describe("a page without its first content", { ignore: unavailable }, () => {
         core.resolve();
         await waiting.waitFor();
         await send.and(page.locator(":not([aria-busy])")).waitFor();
-        // The core's reply to the press empties the field.
+        expect(await stored.count()).toBe(0);
+
+        answers.resolve();
+        await waiting.waitFor({ state: "detached" });
+        await stored.waitFor();
+        expect(await stored.allInnerTexts()).toEqual(["Milk"]);
+        // The core empties the field at the latest with the server's answer.
         await page.waitForFunction(
           ({ field, next }) => (field as HTMLInputElement).value === next,
           { field: await input.elementHandle(), next },
         );
-
-        answers.resolve();
-        await waiting.waitFor({ state: "detached" });
-        expect(await stored.allInnerTexts()).toEqual(["Milk"]);
-        expect(await input.inputValue()).toBe(next);
         await page.reload();
         await stored.waitFor();
         expect(await stored.allInnerTexts()).toEqual(["Milk"]);

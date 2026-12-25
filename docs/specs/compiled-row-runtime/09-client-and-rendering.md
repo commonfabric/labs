@@ -736,8 +736,9 @@ posts the gesture to the worker. The preview has the values that the view shows
 at that moment, after the effects of the person's earlier gestures that the
 core has applied. A gesture that was confirmed separately keeps the values of
 the moment of the gesture, and gets no preview if they have changed since. A
-gesture without a preview has the ordinary sign, also while it waits for the
-core's first frame (CLIENT-59). If the worker returns no event, the host
+gesture whose preview has not started has the ordinary sign, also while it
+waits for the core's first frame (CLIENT-59). The sign does not come back if
+the preview is removed before the outcome of the event. If the worker returns no event, the host
 removes the preview. A second gesture conflicts with a pending preview only
 once it has an event ID. A busy reply keeps the submission pending. Settlement,
 unmount, or session interruption removes the preview. Ordinary handler

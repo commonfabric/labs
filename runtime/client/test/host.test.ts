@@ -702,6 +702,22 @@ describe("host", () => {
       await f.host.close();
     });
 
+    it("shows what a press sends if the worker answers the gesture before it late", async () => {
+      const f = fixture(undefined, { pendingDisplay: true });
+      f.show();
+      // The worker has yet to answer the gesture that changes the text.
+      f.submit({ changes: [setHole(1, 1, "changed")] });
+      f.submit({ event: event("choice"), changes: [] });
+      expect(f.submissions).toHaveLength(1);
+      f.committedReply.resolve();
+      await new Promise<void>((done) => setTimeout(done));
+      expect(f.submissions).toHaveLength(2);
+      expect(f.transport.events()).toHaveLength(1);
+      expect(f.text()).toBe("changed");
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
     it("keeps the sign of a press on the server's drawing whose text is not shown", async () => {
       const settle = () => new Promise<void>((done) => setTimeout(done));
       const pressed = (...ids: string[]) => {
@@ -743,44 +759,55 @@ describe("host", () => {
       await cut.host.close();
     });
 
-    it("does not show a text that changed after the person confirmed another", async () => {
-      const opened = Promise.withResolvers<void>();
-      const confirmation = Promise.withResolvers<SignedGesture>();
-      const f = fixture(undefined, {
-        pendingDisplay: true,
-        confirmReview: () => {
-          opened.resolve();
-          return confirmation.promise;
-        },
+    for (const changes of [false, true]) {
+      const name = changes
+        ? "does not show a text that changed after the person confirmed another"
+        : "shows the text that a person confirmed, and no sign";
+      it(name, async () => {
+        const opened = Promise.withResolvers<void>();
+        const confirmation = Promise.withResolvers<SignedGesture>();
+        const f = fixture(undefined, {
+          pendingDisplay: true,
+          confirmReview: () => {
+            opened.resolve();
+            return confirmation.promise;
+          },
+        });
+        f.show();
+        f.root.elements("button")[0]!.dispatch(new Event("focusin"));
+        f.transport.listener!.receive(encodeSpaceMessage({
+          kind: "nonce",
+          requestId: 2,
+          seq: 2n,
+          nonce: oldHash,
+          expiresAtMs: 60000n,
+        }));
+        f.submit({ event: event("press"), changes: [] });
+        await opened.promise;
+        if (changes) {
+          f.stage([setHole(1, 1, "later")]);
+          f.transport.receive(frame(3n));
+          f.scheduler.paint();
+        }
+        confirmation.resolve({
+          payload: "approval",
+          key: new Uint8Array(1952),
+          signature: new Uint8Array(3309),
+        });
+        await new Promise<void>((done) => setTimeout(done));
+        const text = changes ? "confirmed" : "pending";
+        expect(f.submissions).toEqual(["commit"]);
+        expect(f.text()).toBe(text);
+        f.committedReply.resolve();
+        await new Promise<void>((done) => setTimeout(done));
+        expect(f.transport.events()).toHaveLength(1);
+        expect(f.text()).toBe(text);
+        f.scheduler.advance(150);
+        expect(f.root.elements("button")[0]!.getAttribute("aria-busy"))
+          .toBe(changes ? "true" : null);
+        await f.host.close();
       });
-      f.show();
-      f.root.elements("button")[0]!.dispatch(new Event("focusin"));
-      f.transport.listener!.receive(encodeSpaceMessage({
-        kind: "nonce",
-        requestId: 2,
-        seq: 2n,
-        nonce: oldHash,
-        expiresAtMs: 60000n,
-      }));
-      f.submit({ event: event("press"), changes: [] });
-      await opened.promise;
-      f.stage([setHole(1, 1, "later")]);
-      f.transport.receive(frame(3n));
-      f.scheduler.paint();
-      confirmation.resolve({
-        payload: "approval",
-        key: new Uint8Array(1952),
-        signature: new Uint8Array(3309),
-      });
-      await new Promise<void>((done) => setTimeout(done));
-      expect(f.submissions).toEqual(["commit"]);
-      expect(f.text()).toBe("confirmed");
-      f.committedReply.resolve();
-      await new Promise<void>((done) => setTimeout(done));
-      expect(f.transport.events()).toHaveLength(1);
-      expect(f.text()).toBe("confirmed");
-      await f.host.close();
-    });
+    }
 
     it("clears a retiring view before the worker replies", async () => {
       const f = fixture(undefined, { pendingDisplay: true });
