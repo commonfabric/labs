@@ -60,10 +60,12 @@ async fn a_typed_text_stays_in_the_next_version() {
 }
 
 /// The server does not run a press of the older version any more. The text is
-/// still there for the next press.
+/// still there for the next press. While the page subscribed to the new version,
+/// it did not know yet whether the press had emptied the field, so it did not
+/// state the text. A server that computes the text does without it until then.
 #[tokio::test]
 async fn a_press_that_the_update_refuses_keeps_the_text() {
-    for source in draft_pages() {
+    for (source, shown) in draft_pages().into_iter().zip(["Bread", ""]) {
         let (mut app, lock, revision) = open_saved(&source, &[1]).await;
         app.fire(0, edit("Bread")).await;
         let save = app.submit(0, click("Save draft"));
@@ -71,7 +73,7 @@ async fn a_press_that_the_update_refuses_keeps_the_text() {
         app.update(&next, lock, revision, true).await;
         let refused = app.settle(save).await.outcome;
         assert!(matches!(refused, Some(Outcome::PlanChanged)), "{refused:?}");
-        assert_eq!(app.view(0).one("cf-input").value, "Bread");
+        shows(&app, shown);
         assert_committed(&app.fire(0, click("Save draft")).await);
         assert_eq!(app.view(0).one("p").text, "Bread");
         shows(&app, "");
@@ -163,38 +165,38 @@ async fn a_stated_value_needs_a_field_of_the_tab_in_this_instance() {
 /// shows it to its own person only, as if the person had typed it there.
 #[tokio::test]
 async fn a_stated_private_text_reaches_nobody_else() {
-    for public in draft_pages() {
-        let mut twin = Harness::install(compile(&public), &[1]).await;
-        twin.fire(0, edit("Noodles")).await;
-        let values = twin.resumed_values(0).unwrap();
-        assert_ne!(values, 0u32.to_le_bytes());
-        twin.shutdown().await;
+    // A page states nothing if it computes all of its texts itself.
+    let [_, public] = draft_pages();
+    let mut twin = Harness::install(compile(&public), &[1]).await;
+    twin.fire(0, edit("Noodles")).await;
+    let values = twin.resumed_values(0).unwrap();
+    assert_ne!(values, 0u32.to_le_bytes());
+    twin.shutdown().await;
 
-        let private = with(
-            &public,
-            "draft: PerSession<string | undefined>",
-            r#"draft: PerSession<Confidential<string, readonly [{
+    let private = with(
+        &public,
+        "draft: PerSession<string | undefined>",
+        r#"draft: PerSession<Confidential<string, readonly [{
     type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
   }]> | undefined>"#,
-        );
-        let private = with(
-            &private,
-            "  type Default,\n",
-            "  type Confidential,\n  type CurrentPrincipal,\n  type Default,\n",
-        );
-        // Everybody may read what the button saves, so the button is not here.
-        let private = with(
-            &private,
-            r#"<button type="button" onClick={save(s)}>Save draft</button>"#,
-            "",
-        );
-        let mut app = Harness::install(compile(&private), &[1, 2]).await;
-        app.reconnect_stating(0, values).await;
-        assert_eq!(app.view(0).one("span").text, "Noodles");
-        assert_eq!(app.view(1).one("span").text, "");
-        for signer in [1, 2] {
-            assert!(!app.receives(signer, "Noodles").await);
-        }
-        app.shutdown().await;
+    );
+    let private = with(
+        &private,
+        "  type Default,\n",
+        "  type Confidential,\n  type CurrentPrincipal,\n  type Default,\n",
+    );
+    // Everybody may read what the button saves, so the button is not here.
+    let private = with(
+        &private,
+        r#"<button type="button" onClick={save(s)}>Save draft</button>"#,
+        "",
+    );
+    let mut app = Harness::install(compile(&private), &[1, 2]).await;
+    app.reconnect_stating(0, values).await;
+    assert_eq!(app.view(0).one("span").text, "Noodles");
+    assert_eq!(app.view(1).one("span").text, "");
+    for signer in [1, 2] {
+        assert!(!app.receives(signer, "Noodles").await);
     }
+    app.shutdown().await;
 }

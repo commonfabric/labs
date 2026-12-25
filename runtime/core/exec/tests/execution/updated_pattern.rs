@@ -244,7 +244,8 @@ fn text_of_a_removed_field_reaches_no_other_field() {
         assert_eq!(page.lost, lost);
 
         // The person reads it once.
-        let mut again = replacement(&next_version(&another, &with(NOTES, "draft", "name")));
+        let removed = next_version(&another, WITHOUT_DRAFT);
+        let mut again = replacement(&next_version(&removed, &with(NOTES, "draft", "name")));
         again.sequence = 3;
         again.request_id = 3;
         page.deliver(again);
@@ -262,7 +263,7 @@ fn a_person_learns_that_the_text_of_a_removed_field_is_gone() {
             "<textarea value={s.draft} onInput=",
         ),
         "{ detail: { value: string } }, Draft>(({ detail }",
-        "{ target: { value: string } }, Draft>(({ target: detail }",
+        "{ value: string }, Draft>((detail",
     );
     let optional = with(
         &with(
@@ -274,7 +275,7 @@ fn a_person_learns_that_the_text_of_a_removed_field_is_gone() {
         r#"s.saved = s.draft ?? ""; s.draft = undefined;"#,
     );
     for (source, event, member) in [
-        (&native, "input", "target"),
+        (&native, "input", "value"),
         (&optional, "cf-input", "detail"),
     ] {
         let first = compile_pattern(source);
