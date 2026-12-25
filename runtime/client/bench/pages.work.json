@@ -232,5 +232,43 @@
         "transactions": 1
       }
     }
+  },
+  "many-spaces": {
+    "load": {
+      "bytes": 93724,
+      "rows": 391,
+      "syncs": 0,
+      "transactions": 0
+    },
+    "presses": {
+      "Star Counter 3": {
+        "local": false,
+        "bytes": 5915,
+        "rows": 171,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Unstar Counter 3": {
+        "local": false,
+        "bytes": 5911,
+        "rows": 171,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Increment Counter 3": {
+        "local": false,
+        "bytes": 6007,
+        "rows": 92,
+        "syncs": 1,
+        "transactions": 1
+      },
+      "Decrement Counter 3": {
+        "local": false,
+        "bytes": 6007,
+        "rows": 92,
+        "syncs": 1,
+        "transactions": 1
+      }
+    }
   }
 }

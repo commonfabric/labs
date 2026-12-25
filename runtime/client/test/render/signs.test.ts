@@ -247,4 +247,13 @@ describe("signs", () => {
     renderer.dispose();
     expect(timers.size).toBe(0);
   });
+
+  it("forgets the presses of a page that another replaces", () => {
+    const { control, renderer, signs, timers } = page(press("button"));
+    control("button").dispatch(new Event("click"));
+    expect(timers.size).toBe(1);
+    renderer.clear();
+    expect(timers.size).toBe(0);
+    signs.finish("1");
+  });
 });

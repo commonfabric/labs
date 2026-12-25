@@ -5,7 +5,8 @@
  * A plan can contain the source text of a private pattern. The records are in
  * the store that holds the device's link, and one transaction replaces the
  * link and removes every plan. A page of an earlier link cannot add a plan
- * after that, because each write checks the link in its own transaction.
+ * after that, because each write checks the link in its own transaction. It
+ * also checks that no page has removed the plans of a space in the meantime.
  */
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -16,6 +17,9 @@ import { binaryRecords, recordBytes, type RecordChanges } from "./records.ts";
 
 /** Lists the keys of the records with plans, the last used first. */
 const listKey = "cf.row.plans";
+
+/** Holds a random value, which changes when the plans of a space are removed. */
+const removalKey = "cf.row.plans-removed";
 
 /** The plans that a server lets one session name. A page uses up to 30. */
 const maxPlans = 64;
@@ -56,6 +60,85 @@ function listed(record: unknown): string[] {
     : [];
 }
 
+/** The checked plans of one record. */
+interface Stored {
+  readonly plans: ReadonlyMap<string, Bytes>;
+
+  /** The value of `removalKey` when the record was read. */
+  readonly removal: unknown;
+}
+
+/** Reads the record and drops each plan whose bytes do not have its hash. */
+async function readStored(scope: object, key: string): Promise<Stored> {
+  const [record, removal] = await binaryRecords(scope).transaction([
+    key,
+    removalKey,
+  ]);
+  let plans = new Map<string, Bytes>();
+  try {
+    if (recordBytes(record)) {
+      plans = new Map(
+        [...readPlanTable(record)].filter(([hash, bytes]) =>
+          sha256(bytes).toHex() === hash
+        ).slice(0, maxPlans),
+      );
+    }
+  } catch (error) {
+    console.warn("Cannot read the kept plans", error);
+  }
+  return { plans, removal };
+}
+
+/** Records that a page started to read before it knew its deployment. */
+interface Preparation {
+  /** Settles when the records are read, or cannot be read. */
+  readonly ready: Promise<void>;
+
+  /** The records by key, from when they are read until each is taken. */
+  readonly records: Map<string, Stored>;
+}
+
+const prepared = new WeakMap<object, Preparation>();
+
+/** Returns the prepared record of `key`, once. */
+function takePrepared(scope: object, key: string) {
+  const records = prepared.get(scope)?.records;
+  const stored = records?.get(key);
+  records?.delete(key);
+  return stored;
+}
+
+/**
+ * Starts to read the plans of the space that a page is about to open. The
+ * page's connection can be ready before the page knows its deployment, and a
+ * session names only plans that are read by then. The next `KeptPlans` of the
+ * space takes them.
+ *
+ * `spaceOf` returns the space, given the record of the device's link.
+ */
+export function preparePlans(
+  scope: object,
+  linkKey: string,
+  spaceOf: (link: unknown) => string | undefined,
+): Promise<void> {
+  const records = new Map<string, Stored>();
+  const read = async () => {
+    const [link, list] = await binaryRecords(scope).transaction([
+      linkKey,
+      listKey,
+    ]);
+    const space = spaceOf(link);
+    const keys = listed(list).filter((key) => key.endsWith("." + space));
+    await Promise.all(keys.map(async (key) => {
+      records.set(key, await readStored(scope, key));
+    }));
+  };
+  // A failure shows again where the plans are used.
+  const ready = read().catch(() => {});
+  prepared.set(scope, { ready, records });
+  return ready;
+}
+
 /**
  * Removes the plans of every space, and applies `changes` in the same
  * transaction.
@@ -64,6 +147,7 @@ export async function forgetPlans(
   scope: object,
   changes: readonly (readonly [string, unknown])[] = [],
 ): Promise<void> {
+  prepared.delete(scope);
   await binaryRecords(scope).transaction([listKey], ([list]) => [
     ...listed(list).map((key) => [key, undefined] as const),
     [listKey, undefined],
@@ -78,9 +162,13 @@ export class KeptPlans {
   readonly #key: string;
   readonly #loaded: Promise<void>;
   #plans: ReadonlyMap<string, Bytes> = new Map();
+  #removal: unknown;
   #ended = false;
 
-  /** Constructs an instance that starts to read its record at once. */
+  /**
+   * Constructs an instance that has the plans which `preparePlans()` has read,
+   * or starts to read its record at once.
+   */
   constructor(
     scope: object,
     { server, principal, space }: PlanReader,
@@ -89,9 +177,13 @@ export class KeptPlans {
     this.#scope = scope;
     this.#owner = owner;
     this.#key = [listKey, server, principal, space].join(".");
-    this.#loaded = this.#load().catch((error) =>
-      console.warn("Cannot read the kept plans", error)
-    );
+    const stored = takePrepared(scope, this.#key);
+    if (stored) this.#take(stored);
+    this.#loaded = stored
+      ? Promise.resolve()
+      : this.#load().catch((error) =>
+        console.warn("Cannot read the kept plans", error)
+      );
   }
 
   /** Settles when the plans are read, or cannot be read. */
@@ -130,7 +222,9 @@ export class KeptPlans {
 
   /**
    * Keeps the plans of a page, whose table has the bytes of each. Plans that
-   * other pages of the space used stay as far as the bounds allow.
+   * other pages of the space used stay as far as the bounds allow. This keeps
+   * nothing if any page removed the plans of a space after this instance was
+   * made, because the baseline can be older than the loss of access.
    */
   async keep(table: Bytes): Promise<void> {
     // The baseline's buffer goes to the worker before the read below ends.
@@ -147,8 +241,10 @@ export class KeptPlans {
       bytes += plan.length;
     }
     const key = this.#key;
-    const change = ([link, list]: unknown[]): RecordChanges => {
-      if (this.#ended || !this.#owner.holds(link)) return [];
+    const change = ([link, list, removal]: unknown[]): RecordChanges => {
+      if (
+        this.#ended || !this.#owner.holds(link) || removal !== this.#removal
+      ) return [];
       const before = listed(list);
       if (!added && before[0] === key) return [];
       const keys = [key, ...before.filter((other) => other !== key)];
@@ -159,9 +255,23 @@ export class KeptPlans {
       ];
     };
     await binaryRecords(this.#scope).transaction(
-      [this.#owner.key, listKey],
+      [this.#owner.key, listKey, removalKey],
       change,
     );
+  }
+
+  /**
+   * Removes the plans of this space, and keeps none from now on. `fill()`
+   * still has the plans that the open session named.
+   */
+  async forgetSpace(): Promise<void> {
+    this.#ended = true;
+    const key = this.#key;
+    await binaryRecords(this.#scope).transaction([listKey], ([list]) => [
+      [listKey, listed(list).filter((other) => other !== key)],
+      [key, undefined],
+      [removalKey, crypto.randomUUID()],
+    ]);
   }
 
   /** Removes the plans of every space, and keeps none from now on. */
@@ -170,14 +280,17 @@ export class KeptPlans {
     await forgetPlans(this.#scope);
   }
 
-  /** Reads the record and drops each plan whose bytes do not have its hash. */
+  #take({ plans, removal }: Stored) {
+    this.#plans = plans;
+    this.#removal = removal;
+  }
+
+  /** Reads the record, unless a preparation is already doing it. */
   async #load() {
-    const record = await binaryRecords(this.#scope).read(this.#key);
-    if (!recordBytes(record)) return;
-    this.#plans = new Map(
-      [...readPlanTable(record)].filter(([hash, bytes]) =>
-        sha256(bytes).toHex() === hash
-      ).slice(0, maxPlans),
+    await prepared.get(this.#scope)?.ready;
+    this.#take(
+      takePrepared(this.#scope, this.#key) ??
+        await readStored(this.#scope, this.#key),
     );
   }
 }

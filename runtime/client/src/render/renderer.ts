@@ -528,6 +528,8 @@ export class Renderer {
     if (this.#applying) {
       throw new Error("Cannot clear the renderer during a batch");
     }
+    // The controls of these signs are removed with the views.
+    this.#pendingSigns.clear();
     for (const root of this.#roots) this.#unmount(root);
     this.#templates.clear();
   }

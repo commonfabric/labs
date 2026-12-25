@@ -4,6 +4,7 @@ import {
   binaryRecords,
   forgetPlans,
   KeptPlans,
+  preparePlans,
   recordBytes,
 } from "@commonfabric/client/host";
 import { isPlainObject } from "@commonfabric/js-values/types";
@@ -482,6 +483,18 @@ export class DeviceIdentity {
     });
   }
 
+  /**
+   * Starts to read the plans that the device in `storage` kept for the pages
+   * of `space`, or of the person's own space without one. `keptPlans()` of the
+   * restored device then has them sooner.
+   */
+  static prepareKeptPlans(storage: object, space?: string): Promise<void> {
+    return preparePlans(storage, storageKey, (record) => {
+      const person = storedLink(record)?.issuer;
+      return person && (space ?? spaceDigest(person));
+    });
+  }
+
   /** Binds an authenticated socket without exposing the device signing key. */
   driver(
     socket: WebSocket,
@@ -499,7 +512,10 @@ export class DeviceIdentity {
     );
   }
 
-  /** Issues a signed open and checks the reply against its client nonce. */
+  /**
+   * Issues a signed open and checks the reply against its client nonce.
+   * `started` is when the challenge arrived, on the page's clock.
+   */
   open(
     server: URL,
     identity: string,
@@ -507,6 +523,7 @@ export class DeviceIdentity {
     core?: CoreSupport,
     understands: readonly Feature[] = ["base"],
     homeRoot?: string,
+    started = performance.now(),
   ) {
     if (identity !== challenge.identity || !parseDid(identity)) {
       throw new Error("Unexpected deployment");
@@ -514,7 +531,6 @@ export class DeviceIdentity {
     if (identity !== this.#server) {
       throw new Error("The device delegation is for another server");
     }
-    const started = performance.now();
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const expectedPrincipal = this.principal;

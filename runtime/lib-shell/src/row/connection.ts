@@ -17,6 +17,7 @@ import {
 
 import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { EngineSession } from "../../../client/src/driver/engine.ts";
+import { arrivedAt } from "../../../client/src/host/session-sockets.ts";
 import { directorySocket } from "../../../client/src/host/transport.ts";
 import {
   encodeDelegation,
@@ -59,6 +60,11 @@ export async function connectDevice(
   const space = spaceDigest(did);
   const kept = device.keptPlans(space);
   let heldPlans: Bytes[] = [];
+  const cannotRemove = (error: unknown) =>
+    console.warn("Cannot remove the kept plans", error);
+  const forgetPlans = (of: string) => {
+    if (of === space) kept?.forgetSpace().catch(cannotRemove);
+  };
   const { socket, homeRoot, profileRoot } = await deviceChannel(deployment);
   socket.binaryType = "arraybuffer";
   const ready = Promise.withResolvers<Welcome>();
@@ -87,9 +93,7 @@ export async function connectDevice(
         if (
           message.reason === "authority" || message.reason === "authentication"
         ) {
-          kept?.forget().catch((error) =>
-            console.warn("Cannot remove the kept plans", error)
-          );
+          kept?.forget().catch(cannotRemove);
         }
         end(message).then(
           () =>
@@ -104,7 +108,7 @@ export async function connectDevice(
           heldPlans = kept.hashes();
         }
         serverTime = message.time;
-        started = performance.now();
+        started = arrivedAt(socket);
         proof = device.open(
           base,
           identity,
@@ -118,6 +122,7 @@ export async function connectDevice(
             ...(heldPlans.length ? ["held-plans" as const] : []),
           ],
           homeRoot,
+          started,
         );
         const { message: open } = proof;
         socket.send(
@@ -155,7 +160,14 @@ export async function connectDevice(
     }
   });
   const welcome = await ready.promise;
-  const engine = new EngineSession(socket, kept);
+  const engine = new EngineSession(
+    socket,
+    kept &&
+      {
+        fill: (table) => kept.fill(table),
+        refused: (of = space) => forgetPlans(of),
+      },
+  );
   if (firstView && welcome.offers?.includes("first-view")) {
     engine.prepareFirstView(firstView);
   }
@@ -185,6 +197,14 @@ export async function connectDevice(
         console.warn("Cannot keep the plans", error)
       );
     },
+
+    /**
+     * Removes the plans that are kept for a space, if this connection opened
+     * for it. The connection does it itself when the server refuses a view. A
+     * page calls it when the server does not find the page's address, which
+     * is the answer to a person who may no longer read the space.
+     */
+    forgetPlans,
   };
 }
 

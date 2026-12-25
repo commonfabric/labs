@@ -17,6 +17,7 @@ import {
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
+  type WorkerCore,
 } from "@commonfabric/client";
 import {
   formatAddress,
@@ -45,7 +46,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
 } from "./connection.ts";
-import type { DeviceIdentity } from "./device-identity.ts";
+import { type DeviceIdentity, spaceDigest } from "./device-identity.ts";
 import {
   type Deployment,
   type Recovered,
@@ -111,6 +112,12 @@ export interface PatternAssets {
    * guest itself.
    */
   guestHolder?: string;
+
+  /**
+   * Hands over a worker that the page started before a view needed it, once.
+   * Without one, or after that, a view starts its own.
+   */
+  startedWorker?: () => WorkerCore | undefined;
 }
 
 /** Locates the document that holds a guest frame, on the page's own origin. */
@@ -167,7 +174,7 @@ export async function mountPattern(
   let current = connection;
   let closed = false;
   const startWorker = () =>
-    openWorkerCore(
+    assets.startedWorker?.() ?? openWorkerCore(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );
@@ -806,7 +813,10 @@ export async function mountAddress(
           if (result.kind === "unavailable") {
             throw new Error("Server unavailable");
           }
-          if (result.kind === "notFound") throw new Error("Address not found");
+          if (result.kind === "notFound") {
+            connection.forgetPlans(spaceDigest(space));
+            throw new Error("Address not found");
+          }
           const sub = interfaceView(
             result,
             await describeSettled(

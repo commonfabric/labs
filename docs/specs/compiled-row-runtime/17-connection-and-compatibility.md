@@ -167,6 +167,12 @@ and signed `event` messages directly after `open` (while `micro` frames
 wait for `welcome`'s `micro_mac_key` and burst limits), and the server
 reads them only after it has sent `welcome`.
 
+A client that learns the server's identity from the description may connect
+before it has verified the description, at the location where it expects the
+socket. It sends no `open` until the description's signature holds. Where the
+signature does not hold, or the description states another location, the client
+closes that connection without an `open`.
+
 | Message | Direction | Carries |
 | --- | --- | --- |
 | `challenge` | Server to client | A nonce, the server's identity, the server's time, and what it offers and requires |
@@ -249,7 +255,11 @@ reads them only after it has sent `welcome`.
   used, up to the bound above. For a plan whose content the false server
   knows, such as that of a published pattern, this tells it that the person
   opened the pattern there. For any other plan, the hash tells it neither
-  the source text nor the name. The hashes say nothing about another space.
+  the source text nor the name. A page's plans include those of the parts
+  that it embeds from other spaces, and they are kept under the space of
+  the page. So the hashes can also tell which known patterns such a part
+  uses. They do not name the other space, and the plans kept under another
+  space are not named.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,

@@ -21,7 +21,11 @@ import {
   welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import { writePlanTable } from "../../client/src/protocol/plan-table.ts";
-import { connectDevice, DeviceIdentity } from "../src/row/mod.ts";
+import {
+  decodeResolution,
+  encodeResolution,
+} from "../../client/src/protocol/resolve.ts";
+import { connectDevice, DeviceIdentity, mountAddress } from "../src/row/mod.ts";
 import { spaceDigest } from "../src/row/device-identity.ts";
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 
@@ -78,13 +82,10 @@ class Browser {
   }
 
   /**
-   * Opens a session for the personal space of `device`'s principal, with a
-   * server that offers `offered`.
-   *
-   * @returns The connection, the `open` that the server received, and a
-   *   function that delivers a message.
+   * Returns a deployment whose server offers `offered` to one session of
+   * `device`, and finds no address.
    */
-  async open(device: DeviceIdentity, offered = offers) {
+  #serve(device: DeviceIdentity, offered: string[]) {
     const nonce = new Uint8Array(16);
     const now = BigInt(Date.now());
     const listening = Promise.withResolvers<void>();
@@ -114,6 +115,13 @@ class Browser {
         socket.dispatchEvent(new CloseEvent("close"));
       },
       send(bytes: Bytes) {
+        if (bytes[5] === 20) {
+          const { requestId } = decodeResolution(bytes);
+          const result = { kind: "notFound" } as const;
+          deliver(
+            encodeResolution({ kind: "resolved", requestId, seq: 1n, result }),
+          );
+        }
         // The other messages are subscriptions, which `page()` answers.
         if (bytes[5] !== 14) return;
         const open = decodeControl(bytes);
@@ -140,33 +148,68 @@ class Browser {
         )));
       },
     });
-    const pending = connectDevice(
-      {
-        base: new URL("https://server.invalid/"),
-        identity: key.did,
-        channels: {
-          open: () =>
-            Promise.resolve({ socket: socket as unknown as WebSocket }),
-          refresh: () => Promise.resolve(),
-          close: () => socket.close(),
-        },
+    const deployment = {
+      base: new URL("https://server.invalid/"),
+      identity: key.did,
+      channels: {
+        open: () => Promise.resolve({ socket: socket as unknown as WebSocket }),
+        refresh: () => Promise.resolve(),
+        close: () => socket.close(),
       },
+    };
+    const challenge = async () => {
+      await listening.promise;
+      // Here the connection takes longer than the read.
+      await turn();
+      deliver(encodeControl({
+        kind: "challenge",
+        identity: key.did,
+        nonce,
+        time: now,
+        offers: offered,
+        requires: [],
+      }));
+    };
+    return { deployment, challenge, opened: opened.promise, deliver };
+  }
+
+  /**
+   * Opens a session for the personal space of `device`'s principal, with a
+   * server that offers `offered`.
+   *
+   * @returns The connection, the `open` that the server received, and a
+   *   function that delivers a message.
+   */
+  async open(device: DeviceIdentity, offered = offers) {
+    const { deployment, challenge, opened, deliver } = this.#serve(
+      device,
+      offered,
+    );
+    const pending = connectDevice(
+      deployment,
       device,
       device.principal,
       () => Promise.resolve(),
     );
-    await listening.promise;
-    // Here the connection takes longer than the read.
-    await turn();
-    deliver(encodeControl({
-      kind: "challenge",
-      identity: key.did,
-      nonce,
-      time: now,
-      offers: offered,
-      requires: [],
-    }));
-    return { connection: await pending, open: await opened.promise, deliver };
+    await challenge();
+    return { connection: await pending, open: await opened, deliver };
+  }
+
+  /** Mounts the address of `device`'s space, which the server does not find. */
+  async visit(device: DeviceIdentity) {
+    const { deployment, challenge } = this.#serve(device, offers);
+    const element = { isConnected: true, replaceChildren() {} };
+    const mounted = mountAddress(
+      element as unknown as HTMLElement,
+      "cf://server.invalid/" + device.principal,
+      {
+        deployment,
+        device,
+        assets: { worker: "/worker.js", wasm: "/core.wasm" },
+      },
+    );
+    await challenge();
+    await mounted;
   }
 
   /** Opens a page whose plans the server sends as `table`. */
@@ -234,6 +277,21 @@ describe("held plans", () => {
     expect(claim(second.open)).toEqual([hash]);
     expect(second.open.understands).toContain("held-plans");
     expect(second.plans).toEqual(whole);
+  });
+
+  it("are read before the page knows its deployment", async () => {
+    const browser = new Browser();
+    const person = new SigningKey();
+    const device = await browser.link(person);
+    const own = spaceDigest(person.did);
+    await browser.page(device, whole);
+
+    for (const [space, count] of [[undefined, 1], [own, 1], ["44", 0]]) {
+      await DeviceIdentity.prepareKeptPlans(browser.storage, space as string);
+
+      // Nothing awaits between the two.
+      expect(device.keptPlans(own)?.hashes()).toHaveLength(Number(count));
+    }
   });
 
   it("are not named to a server that does not offer the feature", async () => {
@@ -374,6 +432,45 @@ describe("held plans", () => {
     const { deliver } = await browser.open(device);
 
     deliver(encodeControl({ kind: "closing", reason: "authority" }));
+    await turn();
+
+    expect(await browser.records()).toEqual([]);
+  });
+
+  it("are removed when the server refuses a view, and an earlier tab adds none", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+    const space = spaceDigest(device.principal);
+    const earlier = await browser.open(device);
+    const { connection, deliver } = await browser.open(device);
+    const { subId } = connection.engine.mount();
+
+    deliver(encodeMessage({
+      kind: "refusal",
+      seq: 1n,
+      subId,
+      requestId: 1,
+      reason: "refused",
+      code: "not-found",
+    }));
+    await turn();
+    connection.keepPlans(space, whole);
+    earlier.connection.keepPlans(space, whole);
+    await turn();
+
+    expect(await browser.records()).toEqual([]);
+    // A person who has access again starts from nothing.
+    expect(claim((await browser.page(device, whole)).open)).toBeUndefined();
+    expect(await browser.records()).toHaveLength(1);
+  });
+
+  it("are removed when the server does not find the page's address", async () => {
+    const browser = new Browser();
+    const device = await browser.link(new SigningKey());
+    await browser.page(device, whole);
+
+    await expect(browser.visit(device)).rejects.toThrow("Address not found");
     await turn();
 
     expect(await browser.records()).toEqual([]);

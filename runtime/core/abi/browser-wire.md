@@ -287,11 +287,12 @@ transport carries unchanged.
   encode a render batch in a fresh mount namespace. On delivery one the host can
   paint it immediately. It decodes the whole batch before it applies a command.
   If it cannot, it paints nothing and gives the core the message without the
-  changes. The core renders the admitted image and compares the result with the
-  batch. If they are equal, its first tick is empty. If they differ, its first
-  tick begins with an Unmount of instance 0 and contains the whole render. The
-  core ignores the changes in later deliveries, which use the session's existing
-  mount namespace.
+  changes. The core's first tick then contains the whole render. With changes,
+  the core renders the admitted image and compares the result with the batch. If
+  they are equal, its first tick is empty. If they differ, its first tick begins
+  with an Unmount of instance 0 and contains the whole render. The core ignores
+  the changes in later deliveries, which use the session's existing mount
+  namespace.
 - First rows and support rows are lists of rows. A row is u32 relation, row
   identity, u64 version, u32 existence class, optional u64 occurrence position,
   optional i64 expiry in seconds, and a list of fields. At or after expiry the

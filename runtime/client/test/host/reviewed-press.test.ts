@@ -1474,7 +1474,10 @@ describe("a press on a reviewed control", () => {
       await new KeptPlans(scope, reader, owner).keep(whole);
       const kept = new KeptPlans(scope, reader, owner);
       await kept.loaded;
-      const session = new EngineSession(signedSocket(), kept);
+      const session = new EngineSession(signedSocket(), {
+        fill: (table) => kept.fill(table),
+        refused() {},
+      });
 
       await using f = await page([1], "input", {
         drawn: "$10",

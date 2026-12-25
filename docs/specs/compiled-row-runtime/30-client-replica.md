@@ -581,9 +581,18 @@ client hold anything.
     signs in. They are also removed when the client finds that the link
     has expired, on `closing` with the reason `authority`, and on
     `refused` with the reason `authentication`.
+  - The plans of one space are removed when the server refuses a view of
+    the space's page for another reason than a bound, as the rows of a
+    hold are (REPLICA-40), and when it does not find the address of the
+    page. The second is the answer to a person who opens the page after
+    losing access ([ADDR-15](18-addresses.md#resolution)). An address that
+    is missing for another reason has the same answer. The removal then costs the bytes of the plans on
+    the next opening and nothing else.
   - The transaction that writes a plan checks that the link is still the
     one that opened the session. A tab that stays open after a person
-    signed out writes nothing.
+    signed out writes nothing. It also checks that no plans of a space were
+    removed on a refusal since the client read its record for the session,
+    so that a tab with an earlier answer does not write them back.
 
   The plans are not encrypted at rest. The browser profile and the
   device's disk encryption protect them, as they protect the key of the
@@ -725,6 +734,7 @@ question.
 | A new build cannot read the earlier build's replica and unconfirmed actions are lost without notice | REPLICA-45 | T-REPLICA-11 | E-002 |
 
 | A second person on one computer finds the source text of the first one's private patterns after that person signed out | REPLICA-59 | T-REPLICA-15 | |
+| The source text of a space's patterns stays in the browser of a person who lost access to the space | REPLICA-59 | T-REPLICA-15 | |
 | A damaged plan in the browser's storage breaks the page | REPLICA-59 | T-REPLICA-15 | |
 
 ## Tests
@@ -854,7 +864,10 @@ process.
   again and draws the page. With another principal, space or deployment, it
   names none. After the link is removed, replaced or expired, or the server
   withdrew the session's authority, no record holds a plan, and a tab of the
-  earlier link that is still open adds none.
+  earlier link that is still open adds none. After the server refuses a view
+  of one space, or does not find its page's address, no record holds a plan
+  of that space, the plans of another space stay, and a tab that opened
+  before adds none. A refusal for a bound and a `busy` remove nothing.
 
 ## Interfaces to other modules
 

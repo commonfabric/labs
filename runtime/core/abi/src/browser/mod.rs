@@ -131,6 +131,8 @@ impl Core {
         let mut differs = false;
         let taken = self.browser.tick_with(now_ms, |batch| {
             let mut rendered = Writer::payload();
+            // The next frame encodes this render again and reports an error
+            // that keeps it from being encoded.
             differs = render::batch(&mut rendered, &batch).is_err() || rendered.finish() != drawn;
             // A refused publication leaves the render for the next frame.
             if differs {

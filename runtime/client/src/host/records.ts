@@ -68,10 +68,10 @@ export function binaryRecords(scope: object = globalThis) {
     write: (key: string, value: unknown) => update(key, () => value),
     update,
 
-    /** Reads the records of `keys`, at least one, and applies the changes. */
+    /** Reads the records of `keys`, at least one, and applies any changes. */
     transaction: (
       keys: readonly string[],
-      change: (values: unknown[]) => RecordChanges,
+      change?: (values: unknown[]) => RecordChanges,
     ) => transact(scope, keys, change),
   };
 }

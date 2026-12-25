@@ -949,8 +949,10 @@ require.
   A gesture on the applied list waits for the core's first change list. If
   that list leaves the screen as it is, the gesture is handled as on any
   screen, and evidence is signed only for values that the control showed
-  and a delivery holds. If the list replaces the screen, the gesture is
-  refused with the message that the page changed.
+  and a delivery holds. If the list replaces the screen, a reviewed
+  gesture is refused with the message that the page changed. Another
+  gesture is handled if the core still has its row and its control, as
+  after any update that arrives just before a press.
 
   A `subscribe` says whether the client needs this change list. It asks
   only for the first view of a worker that has rendered nothing yet, and

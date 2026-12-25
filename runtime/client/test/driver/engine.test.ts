@@ -71,6 +71,7 @@ describe("EngineSession", () => {
       it("gives the host and the worker a named plan with its bytes", async () => {
         const session = new EngineSession(signedSocket(), {
           fill: () => whole,
+          refused() {},
         });
 
         const { screen, delivered } = await open(session, baseline(named));
@@ -82,6 +83,7 @@ describe("EngineSession", () => {
       it("passes the received bytes on when they are complete", async () => {
         const session = new EngineSession(signedSocket(), {
           fill: (table) => table,
+          refused() {},
         });
         const bytes = baseline(whole);
 
@@ -95,12 +97,90 @@ describe("EngineSession", () => {
           fill() {
             throw new Error("not kept");
           },
+          refused() {},
         });
         const bytes = baseline(named);
         const message = decodeServerMessage(bytes);
         if (message.kind !== "first") throw new Error("Expected a baseline");
 
         expect(() => session.receive(message, bytes)).toThrow("not kept");
+      });
+
+      const refusal = { kind: "refusal", seq: 1n, requestId: 1 } as const;
+      const refused = { ...refusal, reason: "refused" } as const;
+      const frame = {
+        kind: "frame",
+        seq: 1n,
+        plans: new Uint8Array(),
+        identifiers: new Uint8Array(),
+        labels: new Uint8Array(),
+        deltas: [],
+        outcomes: [],
+      } as const;
+      const denial = { requestId: 1, code: "not-found" } as const;
+      const bound = { limit: "rows", value: 1n } as const;
+      const [mounted, directory] = [0x10000, 0xffff_ffff];
+      const cases: [string, number, Parameters<EngineSession["receive"]>[0]][] =
+        [
+          ["a view of the page", 1, { ...refused, subId: mounted }],
+          ["a view whose plan cannot run", 1, {
+            ...refused,
+            subId: mounted,
+            code: "unavailable",
+          }],
+          ["an open view in a frame", 1, {
+            ...frame,
+            refusals: [{ ...denial, subId: mounted }],
+          }],
+          ["a view for a bound", 0, {
+            ...refused,
+            subId: mounted,
+            code: "budget",
+            bound,
+          }],
+          ["a view while it is busy", 0, {
+            ...refusal,
+            subId: mounted,
+            reason: "busy",
+            retryAfterMs: 60_000,
+          }],
+          ["a read of the directory", 0, { ...refused, subId: directory }],
+          ["a read of the directory in a frame", 0, {
+            ...frame,
+            refusals: [{ ...denial, subId: directory }],
+          }],
+          ["no view in a frame", 0, frame],
+        ];
+      for (const [name, times, message] of cases) {
+        const what = times ? "reports" : "does not report";
+        it(`${what} the refusal of ${name}`, () => {
+          let calls = 0;
+          const session = new EngineSession(signedSocket(), {
+            fill: (table) => table,
+            refused: () => calls++,
+          });
+          session.mount();
+
+          session.receive(message, new Uint8Array());
+
+          expect(calls).toBe(times);
+        });
+      }
+
+      it("reports the space of a view that this session opened", async () => {
+        const spaces: (string | undefined)[] = [];
+        const session = new EngineSession(signedSocket(), {
+          fill: (table) => table,
+          refused: (space) => spaces.push(space),
+        });
+        await open(session, baseline(whole));
+
+        session.receive(
+          { ...refused, seq: 2n, subId: mounted },
+          new Uint8Array(),
+        );
+
+        expect(spaces).toEqual(["22".repeat(32)]);
       });
     });
   });

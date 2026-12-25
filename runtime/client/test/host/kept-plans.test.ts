@@ -3,7 +3,11 @@ import { expect } from "@std/expect";
 import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { forgetPlans, KeptPlans } from "../../src/host/kept-plans.ts";
+import {
+  forgetPlans,
+  KeptPlans,
+  preparePlans,
+} from "../../src/host/kept-plans.ts";
 import { binaryRecords, recordBytes } from "../../src/host/records.ts";
 import type { Bytes } from "../../src/protocol/binary.ts";
 import {
@@ -240,6 +244,49 @@ describe("kept-plans", () => {
         });
       });
 
+      describe("forgetSpace()", () => {
+        it("removes the plans of its space only", async () => {
+          const scope = await browser();
+          await (await page(scope, { space: "bb" })).keep(table([plan(1)]));
+          await (await page(scope)).keep(table([plan(2)]));
+          const [key] = await records(scope);
+
+          await (await page(scope)).forgetSpace();
+
+          expect(await binaryRecords(scope).read(key)).toBeUndefined();
+          expect(await records(scope)).toHaveLength(1);
+          expect(hashes(await page(scope, { space: "bb" }))).toEqual([
+            plan(1)[0],
+          ]);
+        });
+
+        it("keeps the plans in memory that the open session named", async () => {
+          const scope = await browser();
+          await (await page(scope)).keep(table([plan(1)]));
+          const kept = await page(scope);
+
+          await kept.forgetSpace();
+
+          expect(kept.fill(table([plan(1)], true))).toEqual(table([plan(1)]));
+        });
+
+        it("keeps every page from writing that was open before", async () => {
+          const scope = await browser();
+          await (await page(scope)).keep(table([plan(1)]));
+          const [kept, other] = [await page(scope), await page(scope)];
+
+          await kept.forgetSpace();
+          await kept.keep(table([plan(2)]));
+          await other.keep(table([plan(2)]));
+
+          expect(await records(scope)).toEqual([]);
+          expect(hashes(await page(scope))).toEqual([]);
+          // A page that opens later has an answer from after the removal.
+          await (await page(scope)).keep(table([plan(2)]));
+          expect(hashes(await page(scope))).toEqual([plan(2)[0]]);
+        });
+      });
+
       describe("forget()", () => {
         it("removes the plans of every space and keeps none after that", async () => {
           const scope = await browser();
@@ -259,6 +306,66 @@ describe("kept-plans", () => {
           expect(await binaryRecords(scope).read(linkKey)).toBe("ada");
         });
       });
+    });
+  });
+
+  describe("preparePlans()", () => {
+    const owner = { key: linkKey, holds: () => true };
+    const reader = { server: "did:server", principal: "did:ada", space: "aa" };
+
+    it("lets the next instance name its plans at once", async () => {
+      const scope = await browser();
+      await (await page(scope)).keep(table([plan(1)]));
+      await (await page(scope, { space: "bb" })).keep(table([plan(2)]));
+
+      await preparePlans(scope, linkKey, () => "aa");
+
+      const other = new KeptPlans(scope, { ...reader, space: "bb" }, owner);
+      expect(other.hashes()).toEqual([]);
+      expect(hashes(new KeptPlans(scope, reader, owner))).toEqual([plan(1)[0]]);
+      // A later connection reads what the storage has by then.
+      expect(new KeptPlans(scope, reader, owner).hashes()).toEqual([]);
+    });
+
+    it("gives an instance the plans that it is still reading", async () => {
+      const scope = await browser();
+      await (await page(scope)).keep(table([plan(1)]));
+      preparePlans(scope, linkKey, (link) => link === "ada" ? "aa" : undefined);
+
+      expect(hashes(await page(scope))).toEqual([plan(1)[0]]);
+    });
+
+    it("leaves the read to the instance when it fails", async () => {
+      const scope = await browser();
+      await (await page(scope)).keep(table([plan(1)]));
+      await preparePlans(scope, linkKey, () => {
+        throw new Error("not a link");
+      });
+
+      expect(hashes(await page(scope))).toEqual([plan(1)[0]]);
+    });
+
+    it("does not write back plans that were removed after it", async () => {
+      const scope = await browser();
+      await (await page(scope)).keep(table([plan(1)]));
+      const other = await page(scope);
+      await preparePlans(scope, linkKey, () => "aa");
+      await other.forgetSpace();
+
+      const kept = await page(scope);
+      await kept.keep(table([plan(2)]));
+
+      expect(await records(scope)).toEqual([]);
+    });
+
+    it("holds nothing after the person has signed out", async () => {
+      const scope = await browser();
+      await (await page(scope)).keep(table([plan(1)]));
+      await preparePlans(scope, linkKey, () => "aa");
+
+      await forgetPlans(scope);
+
+      expect((await page(scope)).hashes()).toEqual([]);
     });
   });
 
