@@ -631,6 +631,7 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Accumulates a dependency, validating even the first label.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn accumulate(
         labels: &mut LabelDictionary,
         target: &mut Option<TimedLabel>,
@@ -821,16 +822,24 @@ impl<'p> Machine<'p, '_, '_> {
         try_map(ids, |&id| self.frozen_arg(frame, id))
     }
 
-    fn transfer(&mut self, mut slot: Slot) -> Step<Slot> {
+    /// Reads a value that a block, a variable or a result receives.
+    fn transfer(&mut self, slot: &Slot) -> Step<Slot> {
+        let joined;
+        let mut label = &slot.datum.label;
         if let Some(cell) = &slot.mutable {
-            slot.datum.label =
-                Self::join(self.labels, &slot.datum.label, &cell.borrow().datum.label)?;
+            joined = Self::join(self.labels, label, &cell.borrow().datum.label)?;
+            label = &joined;
         }
-        self.operand(&slot.datum.label)?;
-        if let Some(branch) = &self.branch {
-            slot.datum.label = self.labels.observe(&slot.datum.label, branch)?;
-        }
-        Ok(slot)
+        self.operand(label)?;
+        let label = match &self.branch {
+            Some(branch) => self.labels.observe(label, branch)?,
+            None => label.clone(),
+        };
+        Ok(Slot {
+            datum: slot.datum.with_label(label),
+            mutable: slot.mutable.clone(),
+            scan_item: slot.scan_item,
+        })
     }
 
     /// Reads the values that a block or a function starts with. `body` is what
@@ -847,7 +856,7 @@ impl<'p> Machine<'p, '_, '_> {
         let mut slots = self.spare_slots.pop().unwrap_or_default();
         slots.reserve(ids.len() + room);
         for &id in ids {
-            slots.push(self.transfer(frame.slot(id)?.clone())?);
+            slots.push(self.transfer(frame.slot(id)?)?);
         }
         Ok(slots)
     }
@@ -1399,7 +1408,7 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                     Exit::Return { value } | Exit::Yield { value } => {
                         let output = match value {
-                            Some(value) => Some(self.transfer(top.slot(*value)?.clone())?),
+                            Some(value) => Some(self.transfer(top.slot(*value)?)?),
                             None => None,
                         };
                         (

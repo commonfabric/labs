@@ -450,6 +450,7 @@ impl LabelDictionary {
 
     /// The positions of two classes of this dictionary, if neither handle has
     /// deadlines of its own.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     fn first_pair(&self, left: &TimedLabel, right: &TimedLabel) -> Option<(u32, u32)> {
         let own = |label: &TimedLabel| {
             label.resolved.is_none() && label.class_id.dictionary_id == self.dictionary_id
@@ -472,6 +473,7 @@ impl LabelDictionary {
     /// again. Without a remembered result the answer is `false`. No property of
     /// the two labels can stand in for the result: a join with the same label,
     /// or with the public one, drops the claims about a single value.
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn absorbs(&self, left: &TimedLabel, right: &TimedLabel) -> bool {
         self.first_pair(left, right).is_some_and(|(a, b)| {
             PairTable::place(a, b).and_then(|place| self.first_joins.get(place)) == Some(a)

@@ -1297,12 +1297,12 @@ impl Machine<'_, '_, '_> {
             LocalGet { local } => {
                 let locals = frame.locals()?.borrow();
                 let source = locals[local.0 as usize]
-                    .clone()
+                    .as_ref()
                     .ok_or_else(Failure::invalid_plan)?;
                 return self.transfer(source).map(Some);
             }
             LocalSet { local, value } => {
-                let slot = self.transfer(frame.slot(*value)?.clone())?;
+                let slot = self.transfer(frame.slot(*value)?)?;
                 frame.locals()?.borrow_mut()[local.0 as usize] = Some(slot);
                 return Ok(None);
             }

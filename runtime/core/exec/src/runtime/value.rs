@@ -259,6 +259,18 @@ impl Datum {
         }
     }
 
+    /// The same value with another label.
+    pub(super) fn with_label(&self, label: TimedLabel) -> Self {
+        Self {
+            value: self.value.clone(),
+            label,
+            query_cursor: self.query_cursor.clone(),
+            height: self.height,
+            nested_aliases: self.nested_aliases,
+            alias: self.alias.clone(),
+        }
+    }
+
     /// Labels a value that has no parts, and that other data can share.
     pub(super) fn leaf(value: Rc<Value>, label: TimedLabel) -> Self {
         debug_assert!(value.children().next().is_none());
