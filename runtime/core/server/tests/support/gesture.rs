@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tokio_tungstenite::tungstenite::Message;
 
-const SPACE: u8 = 7;
+pub const SPACE: u8 = 7;
 
 /// The inputs of a compiled pattern that a fixture binds to stored fields.
 pub fn stored_inputs(compiled: &CompiledPlan, plan: &ExecutablePlan) -> Vec<[u32; 3]> {
@@ -664,7 +664,7 @@ impl Harness {
     }
 
     /// Opens a page again in a session that may read what everybody may read, and
-    /// what is only for the people with these keys. The key of the space is 1.
+    /// what is only for the people and the spaces with these keys.
     #[allow(dead_code)]
     pub async fn reopen_limited(&mut self, index: usize, reads: &[u8]) {
         use commonfabric_core_identity::Scope;

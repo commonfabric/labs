@@ -223,7 +223,7 @@ async fn a_page_follows_what_the_server_did_to_its_lines() {
         assert!(page.contains("moveAfter(x, z)"));
         let mut app = press(&page, &["Both", "Act"]).await;
         assert_eq!(texts(app.view(0), "p"), ["1", "/x/y/z z"]);
-        app.fire(0, click("Both")).await;
+        committed(&app.fire(0, click("Both")).await);
         committed(&app.fire(0, click("Act")).await);
         assert_eq!(texts(app.view(0), "p"), ["2", "/z/1/new new"]);
         app.fire(0, click("Both")).await;
@@ -264,13 +264,13 @@ interface Line { text: string }
 interface State {
   secret: PerUser<Confidential<Default<string, "">, readonly [Me]>>;
   lines: PerSession<MaxConfidentiality<Default<Line[], []>, readonly [Me]>>;
-  saved: Default<number, 0>;
+  log: PerUser<Confidential<Default<Line[], []>, readonly [Me]>>;
 }
 const type = handler<{ detail: { value: string } }, State>(({ detail }, s) => { s.secret = detail.value; });
-const add = handler<void, State>((_, s) => { s.saved = s.saved + 1; ADD });
+const add = handler<void, State>((_, s) => { s.log.push({ text: "x" }); ADD });
 export default pattern((s: PatternState<State>) => ({ [UI]: <main>
   <cf-input value={s.secret} oncf-input={type(s)} /><button onClick={add(s)}>Add</button>
-  <p>{s.saved}</p>{s.lines.map((line) => <b>{line.text}</b>)}
+  {s.lines.map((line) => <b>{line.text}</b>)}
 </main> }));"#;
 
 /// The answer to a press does not repeat a text whose readers the list does not
@@ -290,7 +290,7 @@ async fn a_private_text_stays_on_the_page_after_the_answer() {
         // The second session may read the space and this person's texts.
         for limited in [false, true] {
             if limited {
-                app.reopen_limited(0, &[1, 2]).await;
+                app.reopen_limited(0, &[SPACE, 2]).await;
             }
             committed(&app.fire(0, click("Add")).await);
             assert_eq!(texts(app.view(0), "b"), [shown], "{limited}");
@@ -312,18 +312,18 @@ async fn a_limited_session_learns_nothing_of_a_private_condition() {
         let mut app = Harness::install(compile(&PRIVATE.replace("ADD", add)), &[2, 3]).await;
         let secret = on("cf-input", "cf-input", json!({ "value": value }));
         app.fire(0, secret).await;
-        app.reopen_limited(0, &[1]).await;
+        app.reopen_limited(0, &[SPACE]).await;
         let answer = app.fire(0, click("Add")).await;
         let outcome = answer.outcome.map(|outcome| match outcome {
             Outcome::Committed { .. } => "committed".to_string(),
             other => format!("{other:?}"),
         });
         let view = app.view(0);
-        seen.push((outcome, texts(view, "p"), texts(view, "b")));
+        seen.push((outcome, texts(view, "b")));
         app.shutdown().await;
     }
     assert_eq!(seen[0], seen[1]);
-    assert!(seen[1].2.is_empty(), "{seen:?}");
+    assert!(seen[1].1.is_empty(), "{seen:?}");
 }
 
 /// A page from before the update states no list, and a modified page can state
