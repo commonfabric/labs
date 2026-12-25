@@ -29,6 +29,21 @@
   },
   {
     "pulls": [
+      11149
+    ],
+    "kinds": [
+      "previous deployment",
+      "rust 1/2",
+      "rust 2/2",
+      "counter-check"
+    ],
+    "previous": [
+      "57846c0882"
+    ],
+    "counter": "known_check.sh"
+  },
+  {
+    "pulls": [
       11166
     ],
     "kinds": [
