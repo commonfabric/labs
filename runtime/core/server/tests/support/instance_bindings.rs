@@ -1493,8 +1493,8 @@ async fn a_private_root_publishes_only_to_its_reader() {
 }
 
 /// A main page with a text for everybody and two that only the first person may read, as
-/// their type says. One handler copies the last private text before it writes the next. A
-/// third copy gets its readers from this handler alone.
+/// their type says. One handler copies the last private text before it writes the next, and
+/// adds it to a list whose rows get their readers from this handler alone.
 const PRIVATE_TEXTS: &str = r#"
 import {handler,pattern,type Confidential,type Default,type JSX,type MaxConfidentiality,type PatternState,UI,type Verb} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
@@ -1502,7 +1502,7 @@ type State = {
     open:Default<string,"">;
     written:Confidential<Default<string,"">,Owner>;
     copied:Confidential<Default<string,"">,Owner>;
-    loose:MaxConfidentiality<Default<string,"">,Owner>;
+    kept:MaxConfidentiality<Default<{text:string}[],[]>,Owner>;
 };
 type Shown = {
     open:string;
@@ -1510,18 +1510,17 @@ type Shown = {
     copied:Confidential<string,Owner>;
     derived:Confidential<string,Owner>;
     known:Confidential<string,Owner>;
-    loose:string;
     say:Verb<{text:string}>;
     keep:Verb<{text:string}>;
     [UI]:JSX.Element;
 };
 const say = handler<{text:string},State>(({text},s)=>{s.open=text;});
 const keep = handler<{text:string},State>(({text},s)=>{
-    s.copied=s.written; s.loose=s.written; s.written=text;
+    s.copied=s.written; s.kept.push({text:s.written}); s.written=text;
 });
 export const Page = pattern((s:PatternState<State>):Shown=>({
     open:s.open, written:s.written, copied:s.copied, derived:s.written+"!",
-    known:s.loose, loose:s.loose, say:say(s), keep:keep(s), [UI]:<p>{s.open}</p>
+    known:s.kept.at(0)?.text ?? "", say:say(s), keep:keep(s), [UI]:<p>{s.open}</p>
 }));
 "#;
 
@@ -1592,7 +1591,8 @@ impl PrivateTexts {
         let space = space_for_root(&mut owner).await;
         let grant = SpaceVerb::Grant(person(2), Role::Writer);
         commit(&mut owner, space, 10, grant).await;
-        let page = pattern(&mut owner, space, page, 11).await;
+        let page = page.replace("OWNER", &did(&id(1)));
+        let page = pattern(&mut owner, space, &page, 11).await;
         let app = instance(&mut owner, space, &page, 12, &[]).await;
         let source = PRIVATE_TEXTS.replace("OWNER", &did(&id(1)));
         let lock = save_as(&mut owner, space, &source, 13, true).await;
@@ -1694,17 +1694,169 @@ async fn a_page_shows_the_texts_of_the_main_page_only_to_their_readers() {
     server.stop().await;
 }
 
-/// A program reads the same page as a browser.
+/// A program reads the same page as a browser, for each person.
 #[tokio::test]
 async fn a_program_reads_the_texts_of_the_main_page_on_another_page() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let texts = PrivateTexts::new(&server).await;
-    let first = open(&server, 1, texts.app, &texts.page).await;
-    assert_eq!(private_texts(&first), "shared secret secret secret");
+    for (signer, expected) in [
+        (1, "shared secret secret secret"),
+        (2, "shared withheld withheld withheld"),
+    ] {
+        let first = open(&server, signer, texts.app, &texts.page).await;
+        assert_eq!(private_texts(&first), expected, "a browser of {signer}");
+        let mut program = server.connect(signer).await;
+        let read = open_view(&mut program, texts.view()).await;
+        assert_eq!(private_texts(&read), expected, "a program of {signer}");
+    }
+    server.stop().await;
+}
+
+/// Exports that each read one export of the main page. An agent can read these, and not a
+/// page with a template.
+const EXPORTS_PRIVATE_TEXTS: &str = r#"
+import {isUnavailable,pattern,type Confidential,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type State = {
+    open?:Wish<string,"space","open">;
+    written?:Wish<string,"space","written">;
+    needed:Wish<string,"space","open">;
+};
+export const Page = pattern((s:PatternState<State>):{
+    open:string;
+    written:Confidential<string,Owner>;
+    needed:string;
+}=>({
+    open:"open "+(isUnavailable(s.open) ? "withheld" : s.open ?? "absent"),
+    written:"written "+(isUnavailable(s.written) ? "withheld" : s.written ?? "absent"),
+    needed:"needed "+(isUnavailable(s.needed) ? "withheld" : s.needed)
+}));
+"#;
+
+/// The sessions of a program: the first person, another member, the first person with a
+/// limit to public data, and an agent of the first person without and with that limit.
+/// Each says whether it may read a private text.
+async fn programs(server: &Server) -> Vec<(&'static str, bool, Socket)> {
+    let (link, _) = super::observations::agent_credentials();
+    let chain = vec![link.encode().unwrap()];
+    let public = Scope {
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let public = Some(public.encode().unwrap());
+    let mut programs = vec![
+        ("the owner", true, server.connect(1).await),
+        ("a member", false, server.connect(2).await),
+    ];
+    for (name, private, signer, chain, scope) in [
+        ("the owner, public data", false, 1, vec![], public.clone()),
+        ("an agent", true, 2, chain.clone(), None),
+        ("an agent, public data", false, 2, chain, public),
+    ] {
+        let (socket, welcome) = server.scoped(signer, chain, scope).await;
+        assert!(
+            matches!(welcome, Control::Welcome { .. }),
+            "{name}: {welcome:?}"
+        );
+        programs.push((name, private, socket));
+    }
+    programs
+}
+
+/// Each session gets from the main page what its person may read, within its own limit. An
+/// open read follows the main page.
+#[tokio::test]
+async fn an_agent_reads_the_texts_of_the_main_page_within_its_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let texts = PrivateTexts::empty(&server, EXPORTS_PRIVATE_TEXTS).await;
     let mut owner = server.connect(1).await;
-    let read = open_view(&mut owner, texts.view()).await;
-    assert_eq!(private_texts(&read), "shared secret secret secret");
+    texts.write(&mut owner, 1).await;
+    let view = |name: &str| {
+        let view = texts.page.views.active[&format!("entry#Page.{name}")];
+        subscription(texts.app.0, texts.app.1, view)
+    };
+    let mut programs = programs(&server).await;
+    for (name, private, program) in &mut programs {
+        for text in ["open", "needed"] {
+            let read = open_view(program, view(text)).await;
+            let expected = format!("{text} shared-1");
+            assert!(carries(&read, &expected), "{name}: {read:?}");
+        }
+        let read = open_view(program, view("written")).await;
+        let shown = carries(&read, "written secret-1");
+        assert_eq!(shown, *private, "{name}: {read:?}");
+        assert_eq!(carries(&read, "secret"), *private, "{name}: {read:?}");
+    }
+
+    texts.write(&mut owner, 2).await;
+    for (name, private, program) in &mut programs {
+        let mut awaited = vec!["open shared-2", "needed shared-2"];
+        if *private {
+            awaited.push("written secret-2");
+        }
+        while !awaited.is_empty() {
+            let limit = std::time::Duration::from_secs(8);
+            let frame = tokio::time::timeout(limit, socket::receive(program)).await;
+            let frame = frame.unwrap_or_else(|_| panic!("{name} waits for {awaited:?}"));
+            awaited.retain(|text| !carries(&frame, text));
+            assert!(*private || !carries(&frame, "secret"), "{name}: {frame:?}");
+        }
+    }
+    server.stop().await;
+}
+
+/// A main page that offers the first instance added to it.
+const OFFERS_A_CARD: &str = r#"
+import {handler,pattern,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Card = {title:string};
+type State = {cards:Default<{card:InstanceRef<Card>}[],[]>};
+const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>)=>({add:add(s), card:s.cards.at(0)?.card}));
+"#;
+
+/// A page that reads a title of the instance that the main page offers.
+const READS_A_CARD: &str = r#"
+import {isUnavailable,pattern,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type State = {card?:Wish<InstanceRef<{title:string}>,"space","card">};
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.card===undefined ? "no card" : isUnavailable(s.card.title) ? "withheld" : s.card.title
+}));
+"#;
+
+/// A session finds an instance through the main page as it finds a text there.
+#[tokio::test]
+async fn a_program_reads_an_instance_that_the_main_page_offers() {
+    use commonfabric_core_protocol::argument::Argument;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let grant = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 10, grant).await;
+    let lock = save_as(&mut owner, space, OFFERS_A_CARD, 11, true).await;
+    let root = instance(&mut owner, space, &lock, 12, &[]).await;
+    designate(&mut owner, root).await;
+    let page = pattern(&mut owner, space, READS_A_CARD, 13).await;
+    let app = instance(&mut owner, space, &page, 14, &[]).await;
+    let view = subscription(app.0, app.1, page.views.active["entry#Page.title"]);
+    let mut programs = programs(&server).await;
+    for (name, _, program) in &mut programs {
+        let read = open_view(program, view.clone()).await;
+        assert!(carries(&read, "no card"), "{name}: {read:?}");
+    }
+
+    let card = pattern(&mut owner, space, CARD, 15).await;
+    let card = instance(&mut owner, space, &card, 16, &[("title", text("A card"))]).await;
+    let card = vec![("card", Argument::Handle(card.1))];
+    super::part_lookups::call(&mut owner, root, "add", 17, card).await;
+    for (name, _, program) in &mut programs {
+        let limit = std::time::Duration::from_secs(8);
+        let frame = tokio::time::timeout(limit, socket::receive(program)).await;
+        let frame = frame.unwrap_or_else(|_| panic!("{name} waits for the card"));
+        assert!(carries(&frame, "A card"), "{name}: {frame:?}");
+    }
     server.stop().await;
 }
 
@@ -1712,26 +1864,26 @@ async fn a_program_reads_the_texts_of_the_main_page_on_another_page() {
 const TELLS_PRIVATE_TEXTS: &str = r#"
 import {handler,isUnavailable,once,pattern,type Default,type PatternState,type PerUser,type Wish,UI} from "@commonfabric/pattern-language";
 type State = {
+    open?:Wish<string,"space","open">;
     written?:Wish<string,"space","written">;
     derived?:Wish<string,"space","derived">;
     known?:Wish<string,"space","known">;
-    loose?:Wish<string,"space","loose">;
     told:PerUser<Default<string,"nothing">>;
     sent:PerUser<Default<string,"nothing">>;
 };
 const tell = (text:string|undefined)=>text===undefined ? "absent" : text==="" ? "empty" : text;
 const note = handler<{},State>((_,s)=>{
-    s.told="told "+tell(s.written)+" "+tell(s.derived)+" "+tell(s.known)+" "+tell(s.loose);
+    s.told="told "+tell(s.open)+" "+tell(s.written)+" "+tell(s.derived)+" "+tell(s.known);
 });
 const keep = handler<{text:string},State>(({text},s)=>{s.sent=text;});
 export const Page = pattern((s:PatternState<State>)=>{
     const send = keep(s);
-    const text = "sent "+tell(s.written)+" "+tell(s.derived)+" "+tell(s.known);
+    const text = "sent "+tell(s.open)+" "+tell(s.written)+" "+tell(s.derived)+" "+tell(s.known);
     const {pending} = once<PerUser<boolean>>(send, {text});
     return {
         note:note(s), send,
         [UI]:<ul>
-            <li>{"loose "+(isUnavailable(s.loose) ? "withheld" : tell(s.loose))}</li>
+            <li>{"open "+(isUnavailable(s.open) ? "withheld" : tell(s.open))}</li>
             <li>{s.told}</li>
             <li>{pending ? "waits" : s.sent}</li>
             <button onClick={note(s)}>Note</button>
@@ -1751,17 +1903,15 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
     let mut member = server.connect(2).await;
     let view = texts.page.views.active["entry#Page.[UI]"];
     let second = instance(&mut owner, texts.space, &texts.page, 15, &[]).await;
-    // Everybody may read the last text until a handler stores one for the first person
-    // there. A handler and a page find the same.
-    for (n, app, page, handler) in [
-        (30, texts.app, "loose empty", "empty"),
-        (40, second, "loose withheld", "absent"),
-    ] {
+    // At first the main page has no private text, and for the second instance it has two.
+    for (n, app, open_text) in [(30, texts.app, "empty"), (40, second, "shared-2")] {
+        let page = format!("open {open_text}");
+        let sent = format!("sent {open_text} absent absent absent");
         let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
         let mut frame = open_view(&mut tab, subscription(app.0, app.1, view)).await;
-        assert!(carries(&frame, page), "{page}: {frame:?}");
+        assert!(carries(&frame, &page), "{page}: {frame:?}");
         let limit = std::time::Duration::from_secs(8);
-        while !carries(&frame, "sent absent absent absent") {
+        while !carries(&frame, &sent) {
             assert!(!carries(&frame, "sent "), "{page}: {frame:?}");
             let next = tokio::time::timeout(limit, socket::receive(&mut tab)).await;
             frame = next.expect("the rule sends its event");
@@ -1771,7 +1921,7 @@ async fn a_withheld_text_of_the_main_page_is_absent_for_a_handler_and_a_rule() {
         let mut press = call.clone();
         press.client_event_id = vec![n + 1; 32];
         press.handler = texts.page.handlers.active["entry#note"];
-        let told = format!("told absent absent absent {handler}");
+        let told = format!("told {open_text} absent absent absent");
         for (socket, event) in [(&mut member, call), (&mut tab, press)] {
             let event = vec![ClientMessage::Event(event)];
             let outcomes = super::cross_space_verbs::outcomes(socket, event).await;

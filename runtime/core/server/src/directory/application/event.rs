@@ -2498,7 +2498,9 @@ impl Execution<'_> {
                     .iter()
                     .flat_map(super::cursor::Named::window_relations)
                     .collect();
-                live.projection_of(peer, instance, installed, share, named, &windows, None)
+                live.projection_of(
+                    peer, instance, installed, share, named, &windows, None, false,
+                )
             }
             None => {
                 let labels = &mut commonfabric_core_kernel::LabelDictionary::new();
@@ -2583,16 +2585,12 @@ impl Execution<'_> {
                 .bind(&mut world, &mut labels)
                 .ok_or(ReasonClass::Policy)?;
         }
-        if let Some(peer) = peer {
-            let changed = prefix.is_some_and(|rows| !rows.is_empty());
-            self.attach_root(
-                peer,
-                (instance, installed),
-                handler,
-                changed,
-                &mut world,
-                &mut labels,
-            )?;
+        // No read finds the rows that earlier events of this batch wrote.
+        let written = prefix
+            .is_some_and(|rows| !rows.is_empty())
+            .then_some(instance);
+        if let (Some(live), Some(peer)) = (self.live, peer) {
+            live.attach_root(peer, installed, handler, written, &mut world, &mut labels)?;
         }
         let binding = |id: EffectId| {
             registry
@@ -3433,9 +3431,22 @@ impl Execution<'_> {
             let provider =
                 super::compose::Program::load(live, forwarded).ok_or(ReasonClass::Invalid)?;
             let destination = provider.declaration();
+            let principal = peer.session.principal;
             let mut recipient = live
                 .execution()
-                .composed(peer, forwarded, false, &mut labels, &Trail::new(id))
+                .project_with(
+                    principal,
+                    Some(peer),
+                    id,
+                    forwarded,
+                    false,
+                    &mut labels,
+                    None,
+                )
+                .ok_or(ReasonClass::Policy)?;
+            let trail = Trail::new(id);
+            live.attach_exports(peer, forwarded, written, &mut recipient, &trail.root);
+            live.compose_handles(peer, forwarded, false, &mut recipient, &trail)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;
             if peer.detached {

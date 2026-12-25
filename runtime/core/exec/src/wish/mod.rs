@@ -93,6 +93,11 @@ impl Sources {
         self.absent.insert((plan, input));
     }
 
+    /// Whether a host has recorded that nothing answers this wish of a plan.
+    pub fn lacks_export(&self, plan: PlanHash, input: InputId) -> bool {
+        self.absent.contains(&(plan, input))
+    }
+
     /// Records that the host binds this wish of a plan without a value,
     /// because the reader may not read the offer.
     pub fn withhold(&mut self, plan: PlanHash, input: InputId) {

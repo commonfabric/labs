@@ -11,7 +11,7 @@ fn private() -> Label {
     }
 }
 
-fn agent_credentials() -> (Delegation, Scope) {
+pub(super) fn agent_credentials() -> (Delegation, Scope) {
     let start = now() - 1000;
     let link = Delegation::issue(
         &key(1),
