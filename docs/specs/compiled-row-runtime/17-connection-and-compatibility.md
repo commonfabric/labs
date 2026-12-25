@@ -124,9 +124,15 @@ named features.
   space, the instance, the nested patterns, the plan, the template, the row
   and the client's number of an editor to its address, and the reason to the
   message that closes one
-  ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)). Without the
-  feature, an address names an editor in the page's own view and in no part
-  of it, and the server refuses it if a part has an editor at the same hole. The optional `replica` feature covers the fields
+  ([CLIENT-81](09-client-and-rendering.md#a-shared-editor)). With it, one
+  message holds the updates for many editors of the session. It has each
+  update once, with the addresses of the editors that get it, and the
+  updates of an editor are in their order. So a change of a text that a page
+  shows in a thousand editors is one message. The server divides a large
+  set of updates into several messages. Without the feature, a message
+  has one update for one editor, an address names an editor in the page's own
+  view and in no part of it, and the server refuses it if a part has an
+  editor at the same hole. The optional `replica` feature covers the fields
   and the message that [Client replica](30-client-replica.md) adds: a
   hold's kind, an extent, the flag `held`, and `released`. A deployment
   that does not offer it serves every subscription as
@@ -166,6 +172,12 @@ and the initial session on a connection deterministically uses
 and signed `event` messages directly after `open` (while `micro` frames
 wait for `welcome`'s `micro_mac_key` and burst limits), and the server
 reads them only after it has sent `welcome`.
+
+A client that learns the server's identity from the description may connect
+before it has verified the description, at the location where it expects the
+socket. It sends no `open` until the description's signature holds. Where the
+signature does not hold, or the description states another location, the client
+closes that connection without an `open`.
 
 | Message | Direction | Carries |
 | --- | --- | --- |

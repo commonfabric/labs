@@ -133,6 +133,11 @@ export class FrameReader {
     return session === undefined ? {} : { session };
   }
 
+  /** Whether the cursor is at the end of the frame. */
+  get done(): boolean {
+    return this.#offset === this.#bytes.length;
+  }
+
   /** Returns the rest of the frame. */
   rest(): Bytes {
     return this.bytes(this.#bytes.length - this.#offset);
@@ -140,7 +145,7 @@ export class FrameReader {
 
   /** Requires that the frame end at the current cursor. */
   end(): void {
-    if (this.#offset !== this.#bytes.length) {
+    if (!this.done) {
       throw new TypeError("Trailing frame bytes");
     }
   }

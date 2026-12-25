@@ -17,6 +17,7 @@ import {
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
+  type WorkerCore,
 } from "@commonfabric/client";
 import {
   formatAddress,
@@ -121,6 +122,12 @@ export interface PatternAssets {
    * guest itself.
    */
   guestHolder?: string;
+
+  /**
+   * Hands over a worker that the page started before a view needed it, once.
+   * Without one, or after that, a view starts its own.
+   */
+  startedWorker?: () => WorkerCore | undefined;
 }
 
 /** Locates the document that holds a guest frame, on the page's own origin. */
@@ -179,7 +186,7 @@ export async function mountPattern(
   let closed = false;
   showReportsOf(device.principal);
   const startWorker = () =>
-    openWorkerCore(
+    assets.startedWorker?.() ?? openWorkerCore(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );

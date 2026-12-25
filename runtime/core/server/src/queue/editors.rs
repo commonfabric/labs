@@ -3,8 +3,8 @@
 
 use super::*;
 use commonfabric_core_abi::collaborative::{
-    Action, Delivery, EDIT, Editor, End, MAX_STREAMS, Record, Request as Control, Selection,
-    Submission, Update,
+    Action, EDIT, Editor, End, MAX_STREAMS, Record, Request as Control, Selection, Submission,
+    Update,
 };
 use commonfabric_core_store::{
     schema::{RelationKey, Value},
@@ -13,9 +13,21 @@ use commonfabric_core_store::{
 use std::{collections::BTreeSet, sync::Weak};
 
 type Room = (RelationKey, [u8; 32], u32);
+/// Updates in the order in which a session gets them, each with its editors.
+type Updates = Vec<(Update, Vec<Editor>)>;
 
 fn address(field: Field) -> Room {
     (field.relation, field.row, field.field)
+}
+
+/// The place that a read of an editor's text depends on. Neither the row nor the
+/// mount chooses a text, so all editors of one template share this place.
+fn place(editor: &Editor) -> Editor {
+    let mut place = editor.clone();
+    if let Some(at) = &mut place.at {
+        (at.row, at.mount) = (None, 0);
+    }
+    place
 }
 
 pub(crate) trait Recipient {
@@ -23,7 +35,7 @@ pub(crate) trait Recipient {
     fn key(&self) -> Self::Key;
     fn actor(&self) -> ActingSession;
     fn closed(&self) -> bool;
-    fn deliver_editor(&self, delivery: Delivery);
+    fn deliver_editors(&self, updates: Updates);
 }
 
 impl Recipient for Session {
@@ -37,8 +49,76 @@ impl Recipient for Session {
     fn closed(&self) -> bool {
         self.closed.is_cancelled()
     }
-    fn deliver_editor(&self, delivery: Delivery) {
-        self.editor(delivery);
+    fn deliver_editors(&self, updates: Updates) {
+        self.editors(&updates);
+    }
+}
+
+/// What a refresh sends to each session. It leaves at the end of the refresh,
+/// so that one message can hold it.
+struct Outbox<S: Recipient>(BTreeMap<S::Key, (Arc<S>, Parcel)>);
+
+#[derive(Default)]
+struct Parcel {
+    updates: Updates,
+    /// Where the updates of each text are in `updates`.
+    of: BTreeMap<Option<Room>, Vec<usize>>,
+}
+
+/// Adds the updates of one editor.
+struct Letter<'a> {
+    parcel: &'a mut Parcel,
+    editor: &'a Editor,
+    field: Option<Room>,
+    /// How many of the parcel's updates come before the next one for this
+    /// editor.
+    after: usize,
+}
+
+impl<S: Recipient> Outbox<S> {
+    fn letter<'a>(
+        &'a mut self,
+        session: &Arc<S>,
+        editor: &'a Editor,
+        field: Option<Room>,
+    ) -> Letter<'a> {
+        let entry = self.0.entry(session.key());
+        Letter {
+            parcel: &mut entry
+                .or_insert_with(|| (session.clone(), Parcel::default()))
+                .1,
+            editor,
+            field,
+            after: 0,
+        }
+    }
+
+    fn send(self) {
+        for (session, parcel) in self.0.into_values() {
+            session.deliver_editors(parcel.updates);
+        }
+    }
+}
+
+impl Letter<'_> {
+    /// Editors of one text that get the same update share it. An update never
+    /// moves before one that this editor got earlier.
+    fn add(&mut self, update: Update) {
+        let Parcel { updates, of } = &mut *self.parcel;
+        let known = of.entry(self.field).or_default();
+        let later = known.partition_point(|&at| at < self.after);
+        let same = known[later..].iter().find(|&&at| updates[at].0 == update);
+        let at = same.copied().unwrap_or_else(|| {
+            known.push(updates.len());
+            updates.push((update, vec![]));
+            updates.len() - 1
+        });
+        updates[at].1.push(self.editor.clone());
+        self.after = at + 1;
+    }
+
+    fn room(&mut self, admitted: bool, records: Vec<Record>) {
+        self.add(Update::Presence { admitted, records });
     }
 }
 
@@ -109,18 +189,6 @@ impl<S> Subscription<S> {
     }
 }
 
-fn send(session: &impl Recipient, editor: &Editor, update: Update) {
-    session.deliver_editor(Delivery {
-        seq: 1,
-        editor: editor.clone(),
-        update,
-    });
-}
-
-fn room(session: &impl Recipient, editor: &Editor, admitted: bool, records: Vec<Record>) {
-    send(session, editor, Update::Presence { admitted, records });
-}
-
 impl<S: Recipient> Relay<S> {
     pub(crate) fn forget(&mut self, id: S::Key, sub: Option<u32>) {
         self.streams.retain(|(session, editor), s| {
@@ -134,7 +202,13 @@ impl<S: Recipient> Relay<S> {
 
     pub(crate) fn request(&mut self, session: &Arc<S>, m: Control) {
         let editor = m.editor.clone();
-        let refuse = || room(&**session, &editor, false, vec![]);
+        let refuse = || {
+            let update = Update::Presence {
+                admitted: false,
+                records: vec![],
+            };
+            session.deliver_editors(vec![(update, vec![editor.clone()])]);
+        };
         let key = (session.key(), m.editor);
         if !self.streams.contains_key(&key)
             && matches!(m.action, Action::Leave | Action::Publish(_))
@@ -261,7 +335,9 @@ impl<S: Recipient> Relay<S> {
             crate::exec_core::Cursor<'_>,
         ) -> Result<crate::exec_core::Stream, End>,
     ) {
+        let mut out = Outbox(BTreeMap::new());
         self.read_streams(
+            &mut out,
             |key, s| {
                 s.waits()
                     || match reads {
@@ -290,6 +366,7 @@ impl<S: Recipient> Relay<S> {
             }
             let mut found = false;
             self.read_streams(
+                &mut out,
                 |(id, _), s| {
                     let due = s.joined
                         && s.field.is_some_and(|field| {
@@ -307,12 +384,16 @@ impl<S: Recipient> Relay<S> {
         for s in self.streams.values_mut() {
             s.read = false;
         }
-        self.send_carets();
+        self.add_carets(&mut out);
+        out.send();
     }
 
-    /// Reads the streams that `due` selects and sends what is new in them.
+    /// Reads the streams that `due` selects and adds what is new in them.
+    /// Editors of one place that have the same version share one read. They are
+    /// next to each other.
     fn read_streams(
         &mut self,
+        out: &mut Outbox<S>,
         mut due: impl FnMut(&(S::Key, Editor), &Subscription<S>) -> bool,
         read: &mut impl FnMut(
             &S,
@@ -320,6 +401,7 @@ impl<S: Recipient> Relay<S> {
             crate::exec_core::Cursor<'_>,
         ) -> Result<crate::exec_core::Stream, End>,
     ) {
+        let mut last = None;
         self.streams.retain(|key, s| {
             let (id, editor) = (key.0, &key.1);
             let Some(session) = s.session.upgrade().filter(|c| !c.closed()) else {
@@ -338,26 +420,36 @@ impl<S: Recipient> Relay<S> {
             if let Some(event) = s.resume.take() {
                 s.awaited = Some(event);
             }
-            let result = read(
-                &session,
-                editor,
-                crate::exec_core::Cursor {
-                    streaming: s.streaming,
-                    base: s.version,
-                    pending: s.awaited.as_deref(),
-                    publishing: s.publish.is_some(),
-                },
-            );
+            let cursor = crate::exec_core::Cursor {
+                streaming: s.streaming,
+                base: s.version,
+                pending: s.awaited.as_deref(),
+                publishing: s.publish.is_some(),
+            };
+            let result = if cursor.pending.is_some() || cursor.publishing {
+                read(&session, editor, cursor)
+            } else {
+                let question = (id, place(editor), s.streaming, s.version);
+                match &last {
+                    Some((asked, answer)) if *asked == question => Result::clone(answer),
+                    _ => {
+                        let answer = read(&session, editor, cursor);
+                        last = Some((question, answer.clone()));
+                        answer
+                    }
+                }
+            };
             let stream = match result {
                 Ok(stream) if s.field.is_none_or(|f| f == address(stream.field)) => stream,
                 other => {
+                    let mut letter = out.letter(&session, editor, s.field);
                     if s.joined {
                         self.dirty.extend(s.field);
-                        room(&*session, editor, false, vec![]);
+                        letter.room(false, vec![]);
                     }
                     if s.streaming {
                         let end = other.err().unwrap_or(End::Changed);
-                        send(&*session, editor, Update::Closed(end));
+                        letter.add(Update::Closed(end));
                     }
                     return false;
                 }
@@ -365,6 +457,7 @@ impl<S: Recipient> Relay<S> {
             let field = address(stream.field);
             s.field = Some(field);
             s.version = Some(stream.version);
+            let mut letter = out.letter(&session, editor, s.field);
             for mut update in stream.updates {
                 if let Update::Edit { version, event, .. } = &mut update
                     && let Some(ack) = s.acks.remove(version)
@@ -375,11 +468,11 @@ impl<S: Recipient> Relay<S> {
                 if !matches!(update, Update::Edit { event: None, .. }) {
                     s.awaited = None;
                 }
-                send(&*session, editor, update);
+                letter.add(update);
             }
             s.acks.clear();
             if s.full {
-                send(&*session, editor, Update::Closed(End::Limit));
+                letter.add(Update::Closed(End::Limit));
                 return false;
             }
             if let Some(p) = s.publish.take() {
@@ -389,7 +482,7 @@ impl<S: Recipient> Relay<S> {
                 {
                     s.joined = false;
                     self.dirty.insert(field);
-                    room(&*session, editor, false, vec![]);
+                    letter.room(false, vec![]);
                 } else if p.version == stream.version && self.records.get(&(field, id)) != Some(&p)
                 {
                     self.records.insert((field, id), p);
@@ -400,9 +493,9 @@ impl<S: Recipient> Relay<S> {
         });
     }
 
-    /// Sends the carets of each room that has changed to its other members, and
-    /// those of a room that an editor joins to that editor.
-    fn send_carets(&mut self) {
+    /// Adds the carets of each room that has changed for its other members, and
+    /// those of a room that an editor joins for that editor.
+    fn add_carets(&mut self, out: &mut Outbox<S>) {
         if self.dirty.is_empty() && !self.streams.values().any(|s| s.joining) {
             return;
         }
@@ -439,7 +532,7 @@ impl<S: Recipient> Relay<S> {
                     })
                 })
                 .collect();
-            room(&**session, editor, true, siblings);
+            out.letter(session, editor, s.field).room(true, siblings);
         }
         self.dirty.clear();
     }
@@ -563,7 +656,7 @@ impl Paused {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_abi::collaborative::Occurrence;
+    use commonfabric_core_abi::collaborative::{Occurrence, pack};
     use commonfabric_core_ir::plan::{LineageId, RelationId};
     use std::sync::{
         Mutex,
@@ -572,7 +665,9 @@ mod tests {
 
     #[derive(Default)]
     struct Client {
-        sent: Mutex<Vec<Delivery>>,
+        sent: Mutex<Updates>,
+        /// How many messages had the updates.
+        messages: AtomicUsize,
         /// How many times the server has read a stream for this session.
         reads: AtomicUsize,
     }
@@ -588,8 +683,10 @@ mod tests {
         fn closed(&self) -> bool {
             false
         }
-        fn deliver_editor(&self, delivery: Delivery) {
-            self.sent.lock().unwrap().push(delivery);
+        fn deliver_editors(&self, updates: Updates) {
+            let messages = pack(&updates).unwrap().len();
+            self.messages.fetch_add(messages, Ordering::Relaxed);
+            self.sent.lock().unwrap().extend(updates);
         }
     }
 
@@ -627,14 +724,7 @@ mod tests {
                 value: vec![65],
             };
             Ok(crate::exec_core::Stream {
-                field: Field {
-                    relation: RelationKey {
-                        lineage: LineageId([9; 32]),
-                        relation: RelationId(1),
-                    },
-                    row: [5; 32],
-                    field: 0,
-                },
+                field: field(5),
                 version: 8,
                 len: 1,
                 updates: (cursor.streaming && cursor.base.is_none())
@@ -644,7 +734,123 @@ mod tests {
             })
         });
         let sent = std::mem::take(&mut *client.sent.lock().unwrap());
-        sent.into_iter().map(|delivery| delivery.update).collect()
+        sent.into_iter().map(|(update, _)| update).collect()
+    }
+
+    fn field(row: u8) -> Field {
+        Field {
+            relation: RelationKey {
+                lineage: LineageId([9; 32]),
+                relation: RelationId(1),
+            },
+            row: [row; 32],
+            field: 0,
+        }
+    }
+
+    fn edit(version: u64) -> Update {
+        Update::Edit {
+            version,
+            event: None,
+            changes: vec![commonfabric_core_ir::collaborative::Change {
+                from: 0,
+                to: 0,
+                insert: vec![65],
+            }],
+        }
+    }
+
+    #[test]
+    fn one_message_has_the_edits_for_every_editor_of_a_page() {
+        const TEXTS: u32 = 4;
+        let (mut relay, client) = (Relay::default(), Arc::<Client>::default());
+        for mount in 0..MAX_STREAMS as u32 {
+            let mut editor = editor(mount);
+            editor.at.as_mut().unwrap().template = mount % TEXTS;
+            let action = Action::Resume {
+                base: 8,
+                event: None,
+            };
+            relay.request(&client, Control { editor, action });
+        }
+        let mut refresh = |version| {
+            relay.refresh_with(&Reads::All, |client, editor, cursor| {
+                client.reads.fetch_add(1, Ordering::Relaxed);
+                let base = cursor.base.unwrap();
+                let text = editor.at.as_ref().unwrap().template;
+                Ok(crate::exec_core::Stream {
+                    field: field(text as u8),
+                    version,
+                    len: 1,
+                    updates: (base + 1..=version).map(edit).collect(),
+                })
+            });
+            std::mem::take(&mut *client.sent.lock().unwrap())
+        };
+        assert_eq!(refresh(8), []);
+        let sent = refresh(9);
+        assert_eq!(sent.len(), TEXTS as usize);
+        for (update, editors) in sent {
+            assert_eq!(update, edit(9));
+            assert_eq!(editors.len(), MAX_STREAMS / TEXTS as usize);
+        }
+        assert_eq!(client.messages.load(Ordering::Relaxed), 1);
+        assert_eq!(client.reads.load(Ordering::Relaxed), 2 * TEXTS as usize);
+    }
+
+    #[test]
+    fn editors_with_another_version_get_their_own_changes() {
+        let (mut relay, client) = (Relay::default(), Arc::<Client>::default());
+        for (mount, base) in [(1, 7), (2, 7), (3, 8)] {
+            let action = Action::Resume { base, event: None };
+            let editor = editor(mount);
+            relay.request(&client, Control { editor, action });
+        }
+        relay.refresh_with(&Reads::All, |client, _, cursor| {
+            client.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(crate::exec_core::Stream {
+                field: field(5),
+                version: 9,
+                len: 1,
+                updates: (cursor.base.unwrap() + 1..=9).map(edit).collect(),
+            })
+        });
+        let mut sent = std::mem::take(&mut *client.sent.lock().unwrap());
+        for (_, editors) in &mut sent {
+            editors.sort();
+        }
+        let editors = |mounts: &[u32]| mounts.iter().map(|&m| editor(m)).collect::<Vec<_>>();
+        assert_eq!(
+            sent,
+            [(edit(8), editors(&[1, 2])), (edit(9), editors(&[1, 2, 3]))]
+        );
+        assert_eq!(client.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn an_editor_gets_the_updates_that_it_shares_in_order() {
+        let mut parcel = Parcel::default();
+        let first = [(1, 8), (2, 6), (3, 7), (4, 9)];
+        for (mount, first) in first {
+            let editor = editor(mount);
+            let mut letter = Letter {
+                parcel: &mut parcel,
+                editor: &editor,
+                field: Some(address(field(1))),
+                after: 0,
+            };
+            for version in first..=9 {
+                letter.add(edit(version));
+            }
+        }
+        for (mount, first) in first {
+            let got = (parcel.updates.iter()).flat_map(|(update, editors)| {
+                let of = editors.iter().filter(|e| **e == editor(mount));
+                of.map(|_| update.clone())
+            });
+            let expected = (first..=9).map(edit);
+            assert_eq!(got.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+        }
     }
 
     #[test]

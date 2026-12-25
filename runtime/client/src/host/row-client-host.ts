@@ -24,10 +24,13 @@ import {
   type EditorHost,
   type UnsavedText,
 } from "../bindings/collaborative.ts";
+import { sortUpdates, updatesByEditor } from "./editor-updates.ts";
 import {
   type Bytes,
   decodeMessage,
   type EditorAddress,
+  type EditorDeliveries,
+  type EditorDelivery,
   editorOccurrence,
   encodeMessage,
   encodeOutcomeQuery,
@@ -1589,10 +1592,12 @@ export class RowClientHost {
   /**
    * Asks the core where the editors of the last batch belong. The core
    * answers before it reads another delivery, which could retire them.
+   * The page can show the changes that came with its first message before the
+   * core has that message. These editors wait for the batch after it.
    */
   #placeEditors(): void {
     const editors = this.#unplaced;
-    if (!editors.length) return;
+    if (!editors.length || !this.#applied) return;
     this.#unplaced = [];
     const { core, codec } = this.#options;
     const request = codec.encodeLocate(editors.map((e) => e.painted.instance));
@@ -1633,6 +1638,29 @@ export class RowClientHost {
     // This server finds an editor by its view and hole in the page's own plan.
     if (painted?.top) editor.connect({ ...address, at: undefined });
     else editor.close("unsupported");
+  }
+
+  #receiveEditors(
+    message: EditorDelivery | EditorDeliveries,
+    bytes: number,
+  ): void {
+    const { now, later } = sortUpdates(message);
+    // A pending IME composition must never postpone a revocation.
+    for (const [editor, update] of updatesByEditor(this.#editors, now)) {
+      if (update.kind === "editorClosed") editor.close(update.reason);
+      else if (update.kind === "presence") editor.presence(update);
+    }
+    if (!later.size || !this.#checkDeliveryCapacity(bytes)) return;
+    this.#enqueue(
+      async () => {
+        for (const [editor, update] of updatesByEditor(this.#editors, later)) {
+          if (update.kind === "editorClosed") editor.close(update.reason);
+          else if (update.kind !== "presence") await editor.receive(update);
+        }
+      },
+      true,
+      bytes,
+    );
   }
 
   /** Opens the streams again, but not those the core has yet to place. */
@@ -1977,35 +2005,12 @@ export class RowClientHost {
       this.#sourceReply(message);
       return;
     }
-    // The text of a session with too many editors comes just before the end.
-    const last = message.kind === "editorClosed" && message.reason === "limit";
-    if (
-      message.kind === "presence" || message.kind === "editorClosed" && !last
-    ) {
-      // A pending IME composition must never postpone a revocation.
-      for (const { editor } of this.#editors) {
-        if (!editor.matches(message)) continue;
-        if (message.kind === "editorClosed") editor.close(message.reason);
-        else editor.presence(message);
-      }
-      return;
-    }
     if (
       message.kind === "snapshot" || message.kind === "edit" ||
-      message.kind === "editorClosed"
+      message.kind === "presence" || message.kind === "editorClosed" ||
+      message.kind === "editors"
     ) {
-      if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
-      this.#enqueue(
-        async () => {
-          for (const { editor } of this.#editors) {
-            if (!editor.matches(message)) continue;
-            if (message.kind === "editorClosed") editor.close(message.reason);
-            else await editor.receive(message);
-          }
-        },
-        true,
-        deliveryBytes,
-      );
+      this.#receiveEditors(message, deliveryBytes);
       return;
     }
     // A signing lookup can advance the socket while the core is painting.

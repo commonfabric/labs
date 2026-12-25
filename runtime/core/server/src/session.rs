@@ -363,15 +363,22 @@ impl Session {
         true
     }
 
-    pub(crate) fn editor(&self, message: commonfabric_core_abi::collaborative::Delivery) {
+    /// Queues updates, each with the editors that get it.
+    pub(crate) fn editors(
+        &self,
+        updates: &[(
+            commonfabric_core_abi::collaborative::Update,
+            Vec<commonfabric_core_abi::collaborative::Editor>,
+        )],
+    ) {
+        let messages = match commonfabric_core_abi::collaborative::pack(updates) {
+            Ok(messages) => messages.into_iter().map(Some).collect(),
+            Err(_) => vec![None],
+        };
         let mut output = self.output.lock().expect("session output lock");
-        self.deliver(
-            &mut output,
-            message.encode(),
-            PacketKind::Editor,
-            vec![],
-            None,
-        );
+        for message in messages {
+            self.deliver(&mut output, message, PacketKind::Editor, vec![], None);
+        }
     }
 
     // A waiter or retry can have different clearance from the session
@@ -709,7 +716,7 @@ mod tests {
     #[test]
     fn a_full_session_still_gets_the_packets_of_an_editor() {
         use crate::protocol::{EventOutcome, Outcome, Reason, ReasonClass};
-        use commonfabric_core_abi::collaborative::{Delivery, Editor, End, Update};
+        use commonfabric_core_abi::collaborative::{Editor, End, Update};
         let principal = PrincipalId([1; 32]);
         let (session, _rx) = Session::authenticated(
             ActingSession {
@@ -734,16 +741,13 @@ mod tests {
         };
         session.send(reply());
         for hole in 0..2 {
-            session.editor(Delivery {
-                seq: 1,
-                editor: Editor {
-                    sub_id: 1,
-                    view: 1,
-                    hole,
-                    at: None,
-                },
-                update: Update::Closed(End::Changed),
-            });
+            let editor = Editor {
+                sub_id: 1,
+                view: 1,
+                hole,
+                at: None,
+            };
+            session.editors(&[(Update::Closed(End::Changed), vec![editor])]);
         }
         assert!(!session.closed.is_cancelled());
         assert_eq!(session.output.lock().unwrap().pending.len(), 3);

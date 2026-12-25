@@ -144,29 +144,43 @@ export type EditorRequest =
   );
 
 /** Text version advances and complete replacements of the sibling list. */
+export type EditorUpdate =
+  | {
+    readonly kind: "snapshot";
+    readonly version: bigint;
+    readonly text: string;
+  }
+  | {
+    readonly kind: "edit";
+    readonly version: bigint;
+    readonly clientEventId?: string;
+    readonly changes: readonly Replacement[];
+  }
+  | { readonly kind: "editorClosed"; readonly reason: EditorEnd }
+  | {
+    readonly kind: "presence";
+    readonly admitted: boolean;
+    readonly peers: readonly Peer[];
+  };
+
+/** An update of one editor whose address has no `at`. */
 export type EditorDelivery =
   & Session
-  & EditorAddress
+  & Omit<EditorAddress, "at">
   & { readonly seq: bigint }
-  & (
-    | {
-      readonly kind: "snapshot";
-      readonly version: bigint;
-      readonly text: string;
-    }
-    | {
-      readonly kind: "edit";
-      readonly version: bigint;
-      readonly clientEventId?: string;
-      readonly changes: readonly Replacement[];
-    }
-    | { readonly kind: "editorClosed"; readonly reason: EditorEnd }
-    | {
-      readonly kind: "presence";
-      readonly admitted: boolean;
-      readonly peers: readonly Peer[];
-    }
-  );
+  & EditorUpdate;
+
+/** Everything that the server has for the editors whose addresses have `at`. */
+export interface EditorDeliveries extends Session {
+  readonly kind: "editors";
+  readonly seq: bigint;
+
+  /** The updates of an editor are in their order. */
+  readonly updates: readonly {
+    readonly update: EditorUpdate;
+    readonly editors: readonly Required<EditorAddress>[];
+  }[];
+}
 
 /** Reserved handler number for authenticated edits. */
 export const textHandler = 0xffff_fffe;
@@ -219,7 +233,7 @@ function writeOccurrence(w: FrameWriter, at: EditorOccurrence) {
   w.u32(at.mount);
 }
 
-/** A session without `editorOccurrence` receives only the first. */
+/** An editor without `at` receives only the first. */
 const reasons: readonly EditorEnd[] = [
   "withheld",
   "limit",
@@ -327,7 +341,10 @@ function writePresence(w: FrameWriter, p: Presence) {
 const actions = ["join", "publish", "leave", "snapshot", "resume"] as const;
 
 /** Writes a host message, leaving its extension list to the session codec. */
-export function writeEditor(w: FrameWriter, m: EditorRequest | EditorDelivery) {
+export function writeEditor(
+  w: FrameWriter,
+  m: EditorRequest | EditorDelivery | EditorDeliveries,
+) {
   if (m.kind === "editor") {
     w.messageKind(35);
     writeAddress(w, m);
@@ -340,10 +357,35 @@ export function writeEditor(w: FrameWriter, m: EditorRequest | EditorDelivery) {
     }
     return;
   }
-  w.messageKind(m.kind === "presence" ? 36 : 34);
+  w.messageKind(m.kind === "editors" ? 45 : updateKind(m));
   if (m.seq === 0n) throw new RangeError("Invalid editor sequence");
   w.u64(m.seq);
-  writeAddress(w, m);
+  if (m.kind !== "editors") {
+    writeAddress(w, m);
+    // Without `at`, the message does not say why an editor is closed.
+    writeUpdate(
+      w,
+      m.kind === "editorClosed" ? { kind: m.kind, reason: "withheld" } : m,
+    );
+    return;
+  }
+  const groups = new FrameWriter("payload");
+  for (const { update, editors } of m.updates) {
+    groups.u8(updateKind(update));
+    writeUpdate(groups, update);
+    groups.list(editors, (editor) => {
+      writeAddress(groups, editor);
+      writeOccurrence(groups, editor.at);
+    });
+  }
+  w.blob(groups.finish());
+}
+
+function updateKind(update: EditorUpdate): 34 | 36 {
+  return update.kind === "presence" ? 36 : 34;
+}
+
+function writeUpdate(w: FrameWriter, m: EditorUpdate) {
   switch (m.kind) {
     case "snapshot":
       w.u8(0);
@@ -358,7 +400,7 @@ export function writeEditor(w: FrameWriter, m: EditorRequest | EditorDelivery) {
       writeChanges(w, m.changes);
       break;
     case "editorClosed": {
-      const reason = m.at ? reasons.indexOf(m.reason) : 0;
+      const reason = reasons.indexOf(m.reason);
       if (reason < 0) throw new TypeError("Invalid editor reason");
       w.u8(reason ? 3 : 2);
       if (reason) w.u8(reason);
@@ -383,8 +425,8 @@ export function writeEditor(w: FrameWriter, m: EditorRequest | EditorDelivery) {
 /** Reads a bounded editor message body, preserving the outer session sequence. */
 export function readEditor(
   r: FrameReader,
-  tag: 34 | 35 | 36,
-): EditorRequest | EditorDelivery {
+  tag: 34 | 35 | 36 | 45,
+): EditorRequest | EditorDelivery | EditorDeliveries {
   if (tag === 35) {
     const target = address(r);
     const action = actions[r.u8()];
@@ -404,7 +446,22 @@ export function readEditor(
   }
   const seq = r.u64();
   if (!seq) throw new TypeError("Invalid editor sequence");
-  const target = { seq, ...address(r) };
+  if (tag !== 45) return { seq, ...address(r), ...readUpdate(r, tag) };
+  const groups = new FrameReader(r.blob(), "payload");
+  const updates = [];
+  while (!groups.done) {
+    updates.push({
+      update: readUpdate(groups, groups.u8()),
+      editors: groups.list(
+        () => ({ ...address(groups), at: readOccurrence(groups) }),
+        maxEditors,
+      ),
+    });
+  }
+  return { kind: "editors", seq, updates };
+}
+
+function readUpdate(r: FrameReader, tag: number): EditorUpdate {
   if (tag === 36) {
     const admitted = r.bool();
     const peers = r.list(() => ({
@@ -413,25 +470,24 @@ export function readEditor(
       ...presence(r),
     }));
     if (!admitted && peers.length) throw new TypeError("Unadmitted presence");
-    return { kind: "presence", ...target, admitted, peers };
+    return { kind: "presence", admitted, peers };
   }
+  if (tag !== 34) throw new TypeError("Invalid editor delivery");
   switch (r.u8()) {
     case 0:
-      return { kind: "snapshot", ...target, version: r.u64(), text: r.text() };
+      return { kind: "snapshot", version: r.u64(), text: r.text() };
     case 1:
       return {
         kind: "edit",
-        ...target,
         version: r.u64(),
         ...(r.bool() ? { clientEventId: r.identifier() } : {}),
         changes: readChanges(r),
       };
     case 2:
-      return { kind: "editorClosed", ...target, reason: "withheld" };
+      return { kind: "editorClosed", reason: "withheld" };
     case 3:
       return {
         kind: "editorClosed",
-        ...target,
         reason: reasons[r.u8()] ?? "unknown",
       };
     default:

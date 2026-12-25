@@ -4,7 +4,11 @@
  */
 
 import type { Bytes, Session } from "./binary.ts";
-import type { EditorDelivery, EditorRequest } from "./collaborative.ts";
+import type {
+  EditorDeliveries,
+  EditorDelivery,
+  EditorRequest,
+} from "./collaborative.ts";
 import type { Bound, Outcome, Response } from "./outcome.ts";
 
 /** Confirmed positions in the space and the viewer's optional user partition. */
@@ -340,7 +344,8 @@ export type KnownServerMessage =
   | ViewMessage
   | SavePatternResult
   | SourceReply
-  | EditorDelivery;
+  | EditorDelivery
+  | EditorDeliveries;
 
 /** A length-checked envelope whose body the receiver skips. */
 export interface UnknownMessage {
