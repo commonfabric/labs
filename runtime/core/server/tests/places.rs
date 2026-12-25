@@ -70,7 +70,6 @@ fn far_call(step: Step) -> Step {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_verb_answers_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
-    let beside = |step: Step, plan| step.except(OneSpace, Refused(ReasonClass::Policy), plan);
     let steps = [
         read(Reader, "total", json!(0)),
         far_call(call(Writer, "add", by(2))),
@@ -81,11 +80,7 @@ async fn a_verb_answers_alike_in_every_place() {
         ),
         far_call(call(Agent, "add", by(3))),
         read(Agent, "total", json!(5)),
-        // An instance beside the pattern hides why the called handler failed.
-        beside(
-            far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
-            "1.3",
-        ),
+        far_call(call(Writer, "add", by(13)).refused(ReasonClass::Handler)),
         // A person who may only read does not learn whether the verb exists.
         call(Reader, "add", by(1)).refused(ReasonClass::NotFound),
         far_call(call(Writer, "reset", json!({})).refused(ReasonClass::Policy)),
