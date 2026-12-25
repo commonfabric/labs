@@ -67,7 +67,7 @@ fn a_call_can_leave_out_the_last_arguments_that_admit_undefined() {
         ),
         (
             "type Box = { nums: number[]; note?: string }; \
-             const grow = (box: Box): number => box.nums.push(4);",
+             const grow = (box: Box): number => { box.nums.push(4); return box.nums.length; };",
             "const own = [1]; const box = { nums: own }; s.size = grow(box); s.nums = own;",
         ),
     ] {
@@ -85,7 +85,7 @@ fn what_a_default_changes_or_calls_belongs_to_the_function() {
     assert!(found.message.contains("read-only callback"), "{found:?}");
     let (compiled, _) = accepted(&source(
         next,
-        "s.text = ns.map(() => tag(s) + s.size).join();",
+        "s.text = ns.map(() => `${tag(s)}${s.size}`).join();",
     ));
     assert!(!compiled.flows.is_empty());
     let found = parity(&request(
@@ -146,7 +146,7 @@ fn a_call_or_a_default_that_cannot_work_says_why() {
     for (parameters, reason) in [
         (
             "(event = { t: \"\" }, s)",
-            "Name each field of this parameter",
+            "A handler always gets its event and its state",
         ),
         (
             "({ t }, { size = 3 })",

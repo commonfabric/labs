@@ -35,8 +35,8 @@ interface Added {
   times?: number;
 }
 
-const add = handler<Added, State>(({ title, size, times = 1 }, { items }) => {
-  for (let i = 0; i < times; i++) items.push({ title, size });
+const add = handler<Added, State>(({ title, size, times = 1 }, s) => {
+  for (let i = 0; i < times; i++) s.items.push({ title, size });
 });
 
 const count = handler<void, State>((_, s) => {

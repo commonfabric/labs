@@ -868,7 +868,13 @@ impl<'a> Lower<'a, '_> {
         let mut state = Map::new();
         for (i, p) in body.params.items.iter().enumerate() {
             if p.initializer.is_some() || p.optional {
-                return Err(f.fail("use fixed handler parameters"));
+                return Err(self.graph.error(
+                    &f.file,
+                    p.span,
+                    "PLAN-61",
+                    "A handler always gets its event and its state, so its parameters have no \
+                     default and no `?`. Give a default to a field, as in `{ title = \"\" }`.",
+                ));
             }
             match i {
                 0 if args[0].fields().is_none() && !event.is_empty() => {

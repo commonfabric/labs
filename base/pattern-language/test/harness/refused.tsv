@@ -1,5 +1,3 @@
-SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	handler	fixture.tsx	1	Unresolved type	write a parameter type
-SourceFile FunctionDeclaration Parameter Block ReturnStatement Identifier	view	fixture.tsx	1	Unresolved type	write a parameter type
 ArrowFunction FunctionExpression CallExpression	handler	fixture.tsx	1	PLAN-61	use an inline or named array callback
 ArrowFunction FunctionExpression CallExpression	view	fixture.tsx	1	PLAN-61	use an inline or named array callback
 PrefixUnaryExpression PostfixUnaryExpression BinaryExpression ExpressionStatement	handler	fixture.tsx	1	PLAN-61	an assignment is a statement and not a value, write it on a line of its own
