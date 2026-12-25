@@ -26,6 +26,7 @@ mod order;
 mod prompt_slot;
 pub mod ref_writes;
 use ref_writes::Writer;
+mod release;
 pub mod succession;
 pub mod text;
 pub mod trusted;
@@ -51,6 +52,7 @@ pub use integrity::{
     DerivedIntegrity, IntegrityCheck, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
     PinnedSourcePattern, integrity_satisfies_floor,
 };
+pub use release::{Presser, may_lift, release};
 // RULING-PENDING(LABEL-101)
 #[cfg(not(target_arch = "wasm32"))]
 pub use prompt_slot::{

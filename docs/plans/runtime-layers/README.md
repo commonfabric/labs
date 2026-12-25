@@ -47,7 +47,7 @@ has been measured or run unless a plan says so.
 ## The first pull requests
 
 In this order: 6.1, 1.5, 1.1, 4.6, 3.3, 11.4, 5.1, 12.1, 6.7. Then 12.2,
-12.3, 3.1 and 3.2. None of them waits for a specification: code that
+12.3 and 3.1. None of them waits for a specification: code that
 carries out a ruling lands with a marker ([plan
 15](15-specification-and-cleanup.md)).
 
@@ -63,9 +63,9 @@ These give people the most:
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 3.3, 12.1, 12.2, 1.1 |
 | 6.7 | `agent()` works in every space | 6.1 |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
-| 3.4 | "Post" publishes a private draft with one press | 3.2, 3.3, 12.1; specs#157, specs#158 |
+| 3.4 | "Post" publishes a private draft with one press | 3.3, 12.1; specs#157, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 14.2, 2.3a, 2.5b, 3.1, 3.4, 4.1, 4.2 |
-| 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
+| 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 8.2, 10.2 |
 | 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 3.3, 5.4a, 10.1, 10.2 |
 | 11.4 | One incomplete entry no longer hides the chat | nothing |
 
@@ -137,7 +137,6 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 6.7 | The agent queue is the outbox | 6.1 |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
-| 3.2 | The kernel's release |  | specs#158 | No caller |
 | 4.2 | Values of other instances keep their author | 4.1 | specs#50 (in part) |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1, 3.3 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
@@ -158,7 +157,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 3.4 | Declare and use the release | 3.2, 3.3, 12.1; tests in another space: 2.2 | specs#157, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
+| 3.4 | Declare and use the release | 3.3, 12.1; tests in another space: 2.2 | specs#157, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
 | 12.3 | The page opens parts | 12.1, 12.2, 1.1 |  | Another server reads "not supported yet" until 12.6 |
 | 1.4 | A refused write says why | 1.3 |  |  |
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
@@ -169,8 +168,8 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | 6.5 | The harness states services | 6.2a | specs#166 | Whoever runs a harness changes its configuration |
 | 8.3 | Evidence decides, not the session | 1.1, 10.2 | B | `cf space delete` asks "Type yes" for an empty space too |
 | 10.5 | `sender` ends | 2.2, 5.1, 13.1, 11.5a | B | A space that admits senders stops receiving from strangers until its pattern is updated, and then receives from everybody |
-| 8.9 | An agent states what it releases or whom it invites | 3.1, 3.2, 8.2, 8.6, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
-| 14.3 | The address is shown | 2.2, 3.2, 3.3 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
+| 8.9 | An agent states what it releases or whom it invites | 3.1, 8.2, 8.6, 10.2 | F | From here on, an agent that read something private needs a reason to create, rename or remove something that people see who may not read what it read. A text that a connected agent read can talk it into a release. Each one is recorded with its reason. In a run of `agent()`, one command covers every act of the run until 8.10. A released argument can go wherever the handler sends it, as typed text can |
+| 14.3 | The address is shown | 2.2, 3.3 | specs#172 | A private value in a Markdown link leaves unseen until this change. Open pages reload |
 
 One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 3.4, then 8.9. `views.rs`: 1.6, then 14.3.

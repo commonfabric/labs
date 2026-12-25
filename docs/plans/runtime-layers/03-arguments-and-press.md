@@ -118,7 +118,7 @@ shows no difference, a mounted page does not state limits.
 conditions around the control. The session states them in the same form, and the
 server sets `Evaluator::trigger`.
 
-**One release in the kernel**, in the new file `kernel/src/release.rs`:
+**One release in the kernel**, in `kernel/src/release.rs`:
 
 ```text
 fn release(label: &Label, person: &Presser, audience: &[Clause])
@@ -156,9 +156,8 @@ it in between. Otherwise composers store posts that nobody else can read.
 | Change | Needs | Lines | Removed | Tests | A person notices |
 | --- | --- | --- | --- | --- | --- |
 | 1. Carry provenance | nothing | +900, −50 | nothing | Round trips in `server/tests/protocol.rs`. A debug assertion that a reviewed event's provenance equals `captures`, if both have the same delivery number | nothing |
-| 2. The kernel's release | specs#158 | +250 | nothing | Its cases, beside `release.rs` | nothing |
 | 3. A press counts only if the person could see it | nothing | +550, −20 | nothing | In the browser (`client/integration/trusted.browser.test.ts`): an overlay, one with `pointer-events: none`, one over a part of `cf-access` only, zero opacity, a clipped parent, a control half out of view; a value or row order that changes 100 ms and 600 ms before the press; a list with ten updates a second; "👍" pressed twice in 200 ms; "Next" replaced by "Share" between two presses; typing followed by Enter; each also with the keyboard, and a click without a pointer; the description in the accessibility tree | A covered button says why it does nothing |
-| 4. Declare and use the release | 2 and 3. The tests in another space follow change 2 of plan 2, the embedded ones change 1 of plan 12 | +1,300, −250 | The setting `release_by_gesture`: `server/src/directory/create.rs`, `server/src/launch.rs`, `workloads/chat-extensions/tests.rs`, `client/test/chat-extensions/` | `server/tests/gesture_delivery.rs`, `compiler/tests/lowering.rs`: each row under [Risks](#risks), with `push`, with evidence, and with the control and its list in the same space, in another space and on another server. In the last two, the page embeds the control of the other pattern | "Post" publishes a private draft with one press |
+| 4. Declare and use the release | 3. The tests in another space follow change 2 of plan 2, the embedded ones change 1 of plan 12 | +1,300, −250 | The setting `release_by_gesture`: `server/src/directory/create.rs`, `server/src/launch.rs`, `workloads/chat-extensions/tests.rs`, `client/test/chat-extensions/` | `server/tests/gesture_delivery.rs`, `compiler/tests/lowering.rs`: each row under [Risks](#risks), with `push`, with evidence, and with the control and its list in the same space, in another space and on another server. In the last two, the page embeds the control of the other pattern | "Post" publishes a private draft with one press |
 | 5. Use provenance, and remove rules 1 and 2 | 1, 4, change 2 of plan 14, and in this order changes 1 and 2 of plan 4 and change 5 of plan 2. Change 3 of plan 4 follows | +670, −900 | What applies rules 1 and 2 (see [Today](#today)), and `drawn_properties`. `TextEditor` stays only to restore the cursor and the edit | With two people, in `server/tests/engine_verb_routing.rs`, `exec/tests/execution/row_events.rs` and `session_draft.rs`: private text in `cf-select`, `cf-textarea` and a chart; the same text passed by a click into an open field, which the other person cannot read; Ben's text in a field, whose argument names Ben if Ana sends it unedited, and nobody if Ana edits it; a button that exists only if a private value is true; an agent that sends `typed` | Private text is no longer blank in a menu, a form or a chart |
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
 | 7. Guest frames | 5 | +400, −450 | `Guest::can_write` and the `RULING-PENDING(LABEL-92)` of `GuestRow` in `prediction.rs`, `client/src/trusted/guest.ts`, `guest_can_write`, `Public` | `guest.test.ts`. `t-client-16.browser.test.ts` with a private input that comes back in an event, and in Chrome with a host name that is not looked up | Games and charts show their own data |
@@ -184,7 +183,8 @@ plan 5 lands first, `exec_core.rs` drops out.
    restart gets the reason "The page changed while you pressed". The server
    decodes and logs provenance, with a class for each value, and does not use it
    yet.
-2. **The kernel's release.** `release` and `may_lift`. No caller.
+2. **The kernel's release.** `release` and `may_lift` are in
+   `kernel/src/release.rs`. Change 4 is their first caller.
 3. **A press counts only if the person could see it.**
    `client/src/render/review-press.ts` tests every trusted control at pointer
    down, at key down, and at a click without either, which is how a screen
