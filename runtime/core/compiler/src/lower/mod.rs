@@ -619,7 +619,7 @@ pub(crate) fn build(
                     .clone();
                 let mut record = Field::new(Ty::Void);
                 record.attributes.push(attr);
-                let policy = l.write_conditions(&name, &record, None)?;
+                let policy = l.write_conditions(&name, &record, None, false)?;
                 l.plan.interface.trusted_actions.insert(
                     handler,
                     policy

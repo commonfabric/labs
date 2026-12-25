@@ -81,6 +81,9 @@ pub(super) type RuleRun = (
     bool,
 );
 
+/// Why an instance cannot use a place of a list.
+type Unmet = (super::SpaceId, RelationId, Option<FieldId>, event::Lack);
+
 pub(super) struct Worker {
     pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
@@ -124,6 +127,8 @@ pub(super) struct Worker {
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// The refused writes and the unavailable lists that the log already names.
+    pub unmet: RefCell<std::collections::BTreeSet<Unmet>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
     /// The spaces whose turns the callers of the current read hold,
@@ -416,6 +421,7 @@ impl Worker {
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
+            unmet: Default::default(),
             blocked: Default::default(),
             held: Default::default(),
             remote: Default::default(),
@@ -548,7 +554,7 @@ struct Projection {
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
-    borrowed: std::collections::BTreeSet<RelationId>,
+    borrowed: event::Borrowed,
     external_fields: std::collections::BTreeSet<FieldUse>,
     member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
@@ -1080,7 +1086,7 @@ impl Execution<'_> {
             }
         };
         let mut dependencies = std::collections::BTreeSet::new();
-        let mut borrowed = std::collections::BTreeSet::new();
+        let mut borrowed = event::Borrowed::new();
         let mut member_branch = None;
         let mut branch_keys = None;
         let mut contextual = context::Rows::new();
@@ -1261,12 +1267,45 @@ impl Execution<'_> {
                             relation,
                             &mut bindings,
                             Some(&store),
+                            |hash| {
+                                let bytes = snapshot.plan_bytes(hash)?;
+                                let plans = &self.application.plans;
+                                Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
+                            },
                             |source| self.core.is_some_and(|c| c.live_instance(source)),
-                        )?;
-                        if let Some(id) = collection {
-                            dependencies.insert(id);
-                            borrowed.insert(relation);
-                        }
+                        )
+                        .inspect_err(|error| {
+                            if let commonfabric_core_store::binding::Error::Format(why) = error {
+                                let what = event::Lack::Unread(why);
+                                self.report_refused((instance, installed), (relation, None), what);
+                            }
+                        })?;
+                        let collection = collection.map(|lender| {
+                            dependencies.extend(lender.suppliers);
+                            borrowed.insert(relation, lender.instance);
+                            lender.instance
+                        });
+                        // The rows of a configured application carry their authors.
+                        // Another instance of the lineage has rows of its own.
+                        let authored = match (collection, self.core) {
+                            (Some(source), Some(core))
+                                if crate::exec_core::install::is_configured(
+                                    core.store(),
+                                    plan.header.lineage,
+                                    source,
+                                )
+                                .map_err(|_| {
+                                    commonfabric_core_store::binding::Error::Format(
+                                        "Cannot read the installation",
+                                    )
+                                })? =>
+                            {
+                                let owners = snapshot.instance_owners(plan.header.lineage)?;
+                                let others = owners.into_iter().filter(|&id| id != source);
+                                Some(others.collect::<std::collections::BTreeSet<_>>())
+                            }
+                            _ => None,
+                        };
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
                             if request.row.relation == relation
@@ -1367,13 +1406,21 @@ impl Execution<'_> {
                             continue;
                         }
                         // A rule's rows can belong to an instance by a field.
-                        let only = collection.or_else(|| {
-                            let rule = plan.rules.contains_key(&RuleId(relation.0));
-                            (!configured && !rule).then(|| owner(instance, principal, def.scope))
-                        });
+                        let only = match collection {
+                            Some(source) => authored.is_none().then_some(source),
+                            None => {
+                                let rule = plan.rules.contains_key(&RuleId(relation.0));
+                                let own = owner(instance, principal, def.scope);
+                                (!configured && !rule).then_some(own)
+                            }
+                        };
                         for mut row in relation_rows(snapshot, key, only)? {
                             if let Some(source) = collection {
-                                if row.owner != source {
+                                let lent = match &authored {
+                                    Some(others) => !others.contains(&row.owner),
+                                    None => row.owner == source,
+                                };
+                                if !lent {
                                     continue;
                                 }
                                 row.owner = instance;
@@ -1848,7 +1895,7 @@ impl Execution<'_> {
                 let source = &plan.relations[&relation];
                 if !matches!(source.source, RelationSource::Stored)
                     || source.allow_skip
-                    || borrowed.contains(&relation)
+                    || borrowed.contains_key(&relation)
                     || loaded
                         .as_ref()
                         .is_some_and(|load| !load.scan(relation, false))
