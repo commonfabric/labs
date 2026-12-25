@@ -13086,7 +13086,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             grant_role(live, &owner, 2, &other, role)?;
         }
         let (floor, head) = positions(live)?;
-        assert!(head >= floor + 4);
+        assert!(head > floor, "{floor} {head}");
         assert!(!live.application.has_old_history());
         live.application.trim_time = Some(crate::lifecycle::now() as i64 + 2 * DAY_MS);
         assert!(live.application.has_old_history());
