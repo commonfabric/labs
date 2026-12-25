@@ -3,15 +3,16 @@
 //! When `CF_WORK_LOG` names a file, the directory appends one JSON line
 //! for each request it serves: the kind of request, the rows and pages the
 //! space's projection reader read for it, and under `writer` what the
-//! space's writer connection read, wrote and synced for it. The counts are
+//! space's writer connection read, wrote and synced for it. These counts are
 //! the store binding's own (TGT-5), taken around the request, so the code
-//! that serves the request does not report its own work. `micros` is the
+//! that serves the request does not report them. `micros` is the
 //! time from the request's entry into the directory, with its space's turn
 //! held, to its outcome, which is a server figure's endpoint (TGT-2). It
 //! includes waking the space. `hydration_rows` counts the subset of
 //! `rows_decoded` used to load the shared image on each connection.
 //!
-//! `projections` is how often `project_with()` collected the rows of an instance
+//! `projections` is not a count of the store. The code that serves the request
+//! counts how often `project_with()` collected the rows of an instance
 //! of this space, even when they were in memory. An instance that the page refers
 //! to counts too. Like the rows, it leaves out the instances of other spaces. It
 //! does not grow with the pages that other people have open. The rows do.

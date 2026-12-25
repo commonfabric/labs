@@ -7,8 +7,9 @@ lists them and what exists today.
 
 The Topics page and some server operations are timed every night, and the work of
 a list of pages is compared every four hours. A test compares how the work of a
-press grows in small patterns. No check fails on a pull request when an action in
-a shipped app does more work.
+press grows in small patterns. Other tests limit what single requests read, and
+check that some views of the Topics app use an index. On a pull request, no check
+compares the work of an action in a shipped app with an accepted number.
 
 ## Goals
 
