@@ -332,6 +332,30 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     }
   },
 
+  async "a page that the person zooms or pinches"(press, page) {
+    const browser = await page.context().newCDPSession(page);
+    // The browser's zoom changes the pixel ratio and the size of the window.
+    for (
+      const [zoom, pinch] of [[0.25, 1], [0.5, 1], [1.1, 1], [3, 1], [1, 2.5]]
+    ) {
+      await browser.send("Emulation.setDeviceMetricsOverride", {
+        width: Math.round(1200 / zoom),
+        height: Math.round(900 / zoom),
+        deviceScaleFactor: 2 * zoom,
+        mobile: pinch !== 1,
+      });
+      await browser.send("Emulation.setPageScaleFactor", {
+        pageScaleFactor: pinch,
+      });
+      await press.wait(SETTLED);
+      await page.locator(share).press("Enter");
+      await press.expect(sent);
+    }
+    await browser.send("Emulation.setPageScaleFactor", { pageScaleFactor: 1 });
+    await browser.send("Emulation.clearDeviceMetricsOverride");
+    await browser.detach();
+  },
+
   async "a turned border and a scaled shadow over a value"(press, page) {
     await press.wait(SETTLED);
     const turned = "pointer-events:none;width:0;height:0;transform:";
