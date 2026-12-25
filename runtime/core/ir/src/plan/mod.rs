@@ -942,7 +942,8 @@ impl ExecutablePlan {
     /// person, also as a limit for a list, the value can belong to somebody else,
     /// and the declaration does not tell the writer who finds it gone. Every other
     /// write names its readers by itself: whoever may read the replaced value may
-    /// read what the field declares.
+    /// read what the field declares. A limit or a requirement of the field alone
+    /// declares no readers.
     pub fn observes_replaced(&self, relation: RelationId, field: FieldId) -> bool {
         let definition = self.relations.get(&relation);
         let written = definition.and_then(|d| Some((d, d.fields.get(&field)?)));

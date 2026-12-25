@@ -37,9 +37,11 @@ empty label if everyone may read. A copy keeps the list of that day.
 `exec/src/runtime/`, and the same in `reference/src/plan_exec/`). `use_label`
 (reference: `use_read_label`) adds the label of every stored value that a
 handler reads to the branch label, or refuses the read. `inspect` does so for
-every value that is written, and charges for its bytes. `commit` joins all
+every value that is written, and charges for its bytes. `commit` joins all these
 labels into every write, and `admit` compares that with the field's ceiling,
-which is empty without a declaration.
+which is empty without a declaration. The label of a value that a write replaces
+is joined only for a `Text` and where the value can belong to another person
+(`observes_replaced`).
 
 An event is stored as a whole or not at all. So if private data can make a write
 or the run fail, the other writes show that it did not. The label of a value

@@ -2152,8 +2152,16 @@ fn a_write_observes_a_replaced_text_and_another_persons_value() {
     assert!(!observes(Some(personal), StorageClass::Column, own));
     assert!(plan.observes_replaced(RelationId(99), FIELD));
 
-    // The readers of the rows count as those of the field do.
+    // A limit or a requirement of the field itself names no readers.
     plan.interface.field_scopes.clear();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let field = relation.fields.get_mut(&FIELD).unwrap();
+    field.floor = None;
+    field.write_ceiling = Some(personal);
+    field.ty.requires_integrity = Some(personal);
+    assert!(!plan.observes_replaced(RELATION, FIELD));
+
+    // The readers of the rows count as those of the field do.
     for part in 0..4 {
         let relation = plan.relations.get_mut(&RELATION).unwrap();
         relation.fields.get_mut(&FIELD).unwrap().floor = None;
