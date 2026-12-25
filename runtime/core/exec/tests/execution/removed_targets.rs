@@ -472,3 +472,32 @@ fn an_image_without_the_list_of_the_row_has_to_be_loaded_again() {
     let world = world.unwrap();
     assert_eq!(links.row("notes", "alice", &world).unwrap(), [text("note")]);
 }
+
+/// The index of a search keeps a reference after its row is gone. A search uses
+/// the index only if its filter compares the reference with a row.
+#[test]
+fn a_search_that_compares_an_optional_reference_uses_the_index() {
+    use commonfabric_core_exec::eval::postings::Site;
+    for (filter, indexed) in [
+        ("p.also === s.open", true),
+        ("p.also === s.chosen", true),
+        (r#"p.also === s.chosen && p.caption !== """#, true),
+        ("p.also !== undefined && p.also === s.chosen", true),
+        ("p.also !== undefined", false),
+        ("p.spare !== undefined && p.also === s.chosen", false),
+    ] {
+        let compiled = compile_pattern(&format!(
+            r#"import {{type Default, pattern, type PatternState, searchText}} from "@commonfabric/pattern-language";
+interface Stop {{ name: string }}
+interface Photo {{ caption: string; also?: Stop; spare?: Stop }}
+interface State {{ stops: Default<Stop[], []>; photos: Default<Photo[], []>; chosen: Stop; open?: Stop }}
+export const Photos = pattern((s: PatternState<State>) => ({{
+  found: searchText(s.photos.filter((p) => {filter}), "boats", {{ fields: (p) => [p.caption] }}).map((p) => ({{ caption: p.caption }})),
+}}));"#
+        ));
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let mut queries = plan.queries.values();
+        let found = queries.any(|query| Site::new(&plan, query, 0).is_some());
+        assert_eq!(found, indexed, "{filter}");
+    }
+}

@@ -2118,10 +2118,13 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
   const without = searchText(s.photos.filter((p) => p.also === undefined), "boats", { fields: (p) => [p.caption] });
   const same = searchText(s.photos.filter((p) => p.also === s.open), "boats", { fields: (p) => [p.caption] });
   const planned = searchText(s.photos.filter((p) => p.also === s.plan?.stop), "boats", { fields: (p) => [p.caption] });
+  const plan = s.plan;
+  const firm = plan === undefined ? 0
+    : searchText(s.photos.filter((p) => p.also === plan.stop), "boats", { fields: (p) => [p.caption] }).length;
   const first = searchText(s.photos, "first", { fields: (p) => [p.after === undefined ? "first" : "later"] });
   const reads = {
     b: s.photos.filter((p) => p.also === undefined).length,
-    i: without.length, em: `${same.length} ${planned.length}`, strong: first.length,
+    i: without.length, em: `${same.length} ${planned.length} ${firm}`, strong: first.length,
   };"#;
     let compiled = compile(&PHOTOS.replace("READS", reads));
     let texts = |app: &Harness, viewer: usize| {
@@ -2137,10 +2140,10 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
     }
     let all = "Boats 0, Boats 1, Boats 2";
     for (button, shown) in [
-        (None, ["0", "0", "0 3", "1", all]),
+        (None, ["0", "0", "0 3 3", "1", all]),
         // The plan has a required reference, which still names the removed row.
-        (Some("Remove"), ["3", "3", "3 0", "1", all]),
-        (Some("Drop"), ["2", "2", "2 0", "2", "Boats 1, Boats 2"]),
+        (Some("Remove"), ["3", "3", "3 0 0", "1", all]),
+        (Some("Drop"), ["2", "2", "2 0 0", "2", "Boats 1, Boats 2"]),
     ] {
         if let Some(name) = button {
             let done = app.fire(0, click(name)).await;
@@ -2154,7 +2157,7 @@ async fn a_filter_and_a_search_find_the_rows_whose_target_was_removed() {
     for viewer in 0..2 {
         assert_eq!(
             texts(&app, viewer),
-            ["2", "2", "2 0", "2", "Boats 1, Boats 2"]
+            ["2", "2", "2 0 0", "2", "Boats 1, Boats 2"]
         );
     }
     app.shutdown().await;

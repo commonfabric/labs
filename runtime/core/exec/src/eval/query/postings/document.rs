@@ -2,8 +2,8 @@
 //!
 //! A search over a `filter` or a `map` reads the index of the collection
 //! beneath it (SEARCH-38, SEARCH-39). It scans the collection if one of its
-//! functions reads an optional reference, except to compare the reference
-//! itself with a row that exists. The functions of the search then run
+//! functions reads an optional reference, unless the filter also compares the
+//! reference itself with a row that exists. The functions of the search then run
 //! when a row is written, on that row alone. A change to the keys or to the
 //! classes that this module gives needs a new `search::FORMAT`.
 
@@ -83,6 +83,31 @@ pub struct Document {
     pub tested: Vec<(Vec<u8>, Vec<u32>)>,
 }
 
+/// Whether a function of a row returns the value of one column, or the value in
+/// an optional one.
+fn gives_column(body: &Block) -> bool {
+    if !matches!(body.exit, Exit::Return { value: Some(id) } if id.0 as usize == body.instructions.len())
+    {
+        return false;
+    }
+    let mut operations = body.instructions.iter().map(|step| &step.operation);
+    if !matches!(operations.next(), Some(Operation::RowGet { .. })) {
+        return false;
+    }
+    match (operations.next(), operations.next(), operations.next()) {
+        (None, ..) => true,
+        (Some(Operation::OptionalIsSome { .. }), Some(Operation::If { yes, no, .. }), None) => {
+            let [get] = &yes.body.instructions[..] else {
+                return false;
+            };
+            matches!(get.operation, Operation::OptionalGet { .. })
+                && no.body.instructions.is_empty()
+                && matches!(no.body.exit, Exit::InvalidValue)
+        }
+        _ => false,
+    }
+}
+
 impl Functions {
     pub fn new(plan: &ExecutablePlan, search: ComputedTextSearch<'_>) -> Option<Self> {
         let ComputedTextSearch {
@@ -99,6 +124,14 @@ impl Functions {
         }
         let mut reads = PlanKeys::new();
         let mut removable = Vec::new();
+        // A row that such a comparison selects refers to a row that exists, so
+        // everything else that the index has computed from the column is right.
+        let mut decided = BTreeSet::new();
+        for (function, _) in &parts {
+            if gives_column(&plan.functions[function.0 as usize].body) {
+                decided.extend(plan.row_fields(*function, relation, |_| true)?);
+            }
+        }
         let functions = [key].into_iter().chain(filter).chain(project);
         let functions = functions.map(|function| (function, None));
         let compared = parts.iter().enumerate();
@@ -118,16 +151,19 @@ impl Functions {
             }
             let fields = plan.row_fields(function, relation, |_| true)?;
             let columns = &plan.relations[&relation].fields;
-            if fields
-                .iter()
-                .any(|id| !client::optional_references(plan, &columns[id].ty).is_empty())
+            // Removing the target writes no row here, so what a function
+            // computes from the reference can be out of date. A comparison of
+            // the reference itself with a row that exists cannot.
+            let mut optional = fields.iter().filter(|id| {
+                let references = client::optional_references(plan, &columns[*id].ty);
+                !references.is_empty()
+            });
+            if let Some(at) = comparison
+                && gives_column(body)
             {
-                // Removing the target writes no row here, so what a function
-                // computes from the reference can be out of date. A comparison
-                // of the reference itself with a row that exists cannot.
-                let column = body.instructions.len() == 1
-                    && matches!(body.instructions[0].operation, Operation::RowGet { .. });
-                removable.push(comparison.filter(|_| column)?);
+                removable.extend(optional.next().map(|_| at));
+            } else if !optional.all(|id| decided.contains(id)) {
+                return None;
             }
             reads.extend(fields);
         }
