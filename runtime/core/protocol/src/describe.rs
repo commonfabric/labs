@@ -1044,6 +1044,9 @@ mod tests {
         };
         let reasons: Vec<_> = fields.values().flatten().map(|f| f.reason).collect();
         assert_eq!(reasons, [Some(UnavailableReason::Syncing), None]);
+        // The server and the client also read which rows the view names.
+        let named = crate::resolve::released_rows(&rows, false).unwrap();
+        assert_eq!(named, [[9; 32]]);
     }
 
     #[test]

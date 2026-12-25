@@ -225,7 +225,17 @@ impl Machine<'_, '_, '_> {
             }
             _ => 0,
         };
-        self.inspect_each(&arguments.iter().collect::<Vec<_>>(), false)?;
+        if commonfabric_core_oplib::profile::operation(op.0)
+            .is_some_and(|operation| operation.reads_in_place())
+        {
+            for argument in &arguments {
+                self.operand(&argument.label)?;
+                self.branch_on()?;
+                self.charge(1)?;
+            }
+        } else {
+            self.inspect_each(&arguments.iter().collect::<Vec<_>>(), false)?;
+        }
         Ok((arguments, unspent))
     }
 
