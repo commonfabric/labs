@@ -1,7 +1,7 @@
 //! A page gives its part a record of an `interface` of which it has no list.
 
 use super::{
-    instance_bindings::{instance, save_with},
+    instance_bindings::{instance, open_view, pattern, save_with},
     part_lookups::{Tab, call, paints},
     *,
 };
@@ -41,4 +41,58 @@ async fn a_part_shows_the_record_that_its_page_gives() {
     assert!(paints(&first, "part first"));
     call(&mut owner, app, "make", 3, vec![]).await;
     tab.follow("Page", vec!["part second", "made first"]).await;
+}
+
+/// Offers a record with a field that only the first person may read.
+const ROOT: &str = r#"
+import {pattern,type PatternState,type Default,type Confidential} from "@commonfabric/pattern-language";
+type Mine = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"PERSON"}];
+type State = {text:Default<string,"open">;hidden:Confidential<Default<string,"private">,Mine>};
+export const Root = pattern((s:PatternState<State>)=>({item:{text:s.text,hidden:s.hidden}}));
+"#;
+
+/// Gives a part the record that the root of the space offers.
+const WISHING: &str = r#"
+import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Item {text:string;hidden:string}
+const Part = pattern((s:PatternState<{item:Item}>)=>({
+    [UI]:<section><p>{`text ${s.item.text}`}</p><p>{`hidden ${s.item.hidden}`}</p></section>
+}));
+export const Page = pattern((s:PatternState<{item:Wish<Item,"space","item">}>)=>({
+    [UI]:<main><h1>Page</h1>{isReady(s.item) && <Part item={s.item}/>}</main>
+}));
+"#;
+
+#[tokio::test]
+async fn a_part_shows_no_field_of_a_wished_record_that_its_viewer_may_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"), r#"{"default":4}"#).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let root = ROOT.replace("PERSON", &did(&id(1)));
+    let modules = [("main.tsx", root.as_str())];
+    let (_, _, space) =
+        install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
+    let reader = SpaceVerb::Grant(person(2), Role::Reader);
+    commit(&mut owner, space, 9, reader).await;
+    let lock = pattern(&mut owner, space, WISHING, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    for (signer, reads) in [(1, true), (2, false)] {
+        let url = format!("ws://{}/ws", server.addr);
+        let mut socket = socket::authenticate_url(url.clone(), signer).await;
+        let view = lock.views.active["entry#Page.[UI]"];
+        let sent = open_view(&mut socket, subscription(app.0, app.1, view)).await;
+        let sent = sent.encode().unwrap();
+        let sends = sent.windows(7).any(|bytes| bytes == b"private");
+        assert_eq!(sends, reads, "{signer}");
+
+        let socket = socket::authenticate_url(url, signer).await;
+        let (_, shown) = Tab::show(socket, "Page", app, &lock).await;
+        let texts = ["Page", "text open", "hidden private"];
+        assert_eq!(
+            texts.map(|text| paints(&shown, text)),
+            [true, true, reads],
+            "{signer}"
+        );
+    }
 }

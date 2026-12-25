@@ -8,7 +8,7 @@ use commonfabric_core_ir::plan::{RefKind, TypeDef};
 /// page, `made` the statements of its handler, and `view` what it shows.
 fn program(input: &str, state: &str, made: &str, view: &str) -> CompileRequest {
     request(&format!(
-        r#"import {{ type Default, handler, type InstanceRef, type JSX, pattern, type PatternRef, type PatternState, UI, type Verb }} from "@commonfabric/pattern-language";
+        r#"import {{ type Default, handler, type InstanceRef, isReady, type JSX, pattern, type PatternRef, type PatternState, UI, type Verb, type Wish }} from "@commonfabric/pattern-language";
 interface Item {{ text: string; hidden: string }}
 interface Line {{ title: string; item: Item }}
 interface Shown {{ text: string }}
@@ -55,6 +55,15 @@ fn programs() -> Vec<(&'static str, CompileRequest)> {
                 "<Part lines={s.lines} />",
             ),
         ),
+        (
+            "wished",
+            program(
+                required,
+                r#"item: Wish<Item, "space", "item">;"#,
+                title,
+                "{isReady(s.item) && <Part item={s.item} />}",
+            ),
+        ),
     ]
 }
 
@@ -97,6 +106,20 @@ fn a_part_takes_a_row_where_the_page_has_a_list_of_the_interface() {
         let state = format!("{list} page: Page;");
         let (_, plan) = linked(&program("item?: Item", &state, SENT, ""));
         assert_eq!(refers_to_rows(&plan), expected, "{list}");
+    }
+}
+
+/// The rows of a wished list belong to another instance.
+#[test]
+fn a_part_takes_no_row_of_a_wished_list() {
+    for input in ["item: Item", "item?: Item"] {
+        let request = program(
+            input,
+            r#"items: Wish<Item[], "space", "items">;"#,
+            r#"s.title = "a";"#,
+            "{isReady(s.items) && s.items.map((row) => <Part item={row} />)}",
+        );
+        refused(&request, "PLAN-61");
     }
 }
 
