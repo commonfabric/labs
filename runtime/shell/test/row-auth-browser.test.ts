@@ -335,6 +335,22 @@ describe("row-auth-browser", () => {
     });
   });
 
+  it("opens Home for a linked device with one connection and one worker", async () => {
+    await withOwner(async (page, route, seed) => {
+      await page.goto(route.href + "#k=" + encoded(seed));
+      await button(page, "Sign in").click();
+      await home(page);
+      let sockets = 0;
+      let workers = 0;
+      page.on("websocket", () => sockets++);
+      page.on("worker", () => workers++);
+      await page.reload();
+      await home(page);
+      expect(sockets).toBe(1);
+      expect(workers).toBe(1);
+    });
+  });
+
   it("clears a deep link before confirmation and signs in on its exact route", async () => {
     await withOwner(async (page, route, seed, did) => {
       let sockets = 0;

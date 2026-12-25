@@ -1937,6 +1937,7 @@ impl BrowserCore {
                         known = run.result.is_ok()
                             && !waiting::reads_space(verified.executable(), &run, &world);
                         observed.allocations = observed.extend_reads(run.observations);
+                        prediction::restore_found(&mut observed, &evaluator, &mut self.labels);
                         edits = run.changes;
                     }
                     // The handler refused the gesture, so nothing is sent.
