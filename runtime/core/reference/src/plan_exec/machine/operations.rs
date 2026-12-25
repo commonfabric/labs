@@ -993,6 +993,9 @@ impl Machine<'_, '_, '_> {
         // instance gets what is there now, and its label.
         let reference = self.freeze(reference.clone(), 0)?;
         let target = self.pattern_bind(frame, &reference, bindings, true)?;
+        // An argument can have as many levels as a value can, and the instance
+        // adds one.
+        self.allocate_value(&target)?;
         let label = self.operation_label()?;
         let target = Datum::new(target, label);
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));

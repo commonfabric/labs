@@ -1619,6 +1619,9 @@ impl Machine<'_, '_, '_> {
                 );
             }
         }
+        // An argument can have as many levels as a value can, and the instance
+        // adds one.
+        self.allocate_value(&target)?;
         let label = self.operation_label()?;
         let target = Datum::new(target, label);
         let instance = Value::Reference(Reference::Handle(self.created_id(site)?));

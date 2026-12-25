@@ -1280,18 +1280,50 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     Ok(())
 }
 
-/// A new instance has no place for a private value, also not inside a list.
+/// A new instance has no place for a private value: not inside a list, and not
+/// in a row that it starts with.
 #[test]
 fn a_new_instance_takes_no_argument_that_holds_a_private_value() {
     use commonfabric_core_exec::Datum;
+    let compiled = compile(
+        r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; words:string[][]};
+export default pattern((s:PatternState<State>)=>({
+    first:s.items.at(0)?.title, words:s.words.length, [UI]:<p>Items</p>
+}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let (rows, plain): (Vec<_>, Vec<_>) = plan
+        .inputs
+        .keys()
+        .partition(|&&input| plan.list_input(input).is_some());
+    let ([&items], [&words]) = (rows.as_slice(), plain.as_slice()) else {
+        panic!("expected one list of rows and one plain list")
+    };
+    let row_type = plan.list_input(items).unwrap();
+    let stored = plan.relations.iter().find(|(_, r)| r.row_type == row_type);
+    let (&relation, definition) = stored.unwrap();
+    let &title = definition.fields.keys().next().unwrap();
+
     let mut labels = commonfabric_core_kernel::LabelDictionary::new();
     let secret = labels.intern(private(&did(&[2; 32]))).unwrap();
-    for (label, taken) in [(labels.public(), true), (secret, false)] {
-        let list = |item| Datum::new(Value::Array(vec![item]), labels.public());
+    let public = labels.public();
+    let list = |item| Datum::new(Value::Array(vec![item]), public.clone());
+    let record = |field, value| Datum::new(Value::Record([(field, value)].into()), public.clone());
+    for (label, taken) in [(public.clone(), true), (secret, false)] {
         let text = Datum::new(Value::Text("text".into()), label);
-        let arguments = [(InputId(0), list(list(text)))].into();
-        let rows = composition::first_rows(&fixture(), &arguments, &labels);
-        assert_eq!(rows.is_ok(), taken);
+        let first = record(relation.0, list(record(title.0, text.clone())));
+        for (input, argument) in [(words, list(list(text))), (items, first)] {
+            let arguments = [(input, argument)].into();
+            let made = composition::first_rows(&plan, &arguments, &labels);
+            assert_eq!(made.is_ok(), taken, "{input:?}");
+            if let Ok((bound, rows)) = made {
+                let filled = (bound.contains_key(&words), rows.contains_key(&relation));
+                assert_eq!(filled, (input == words, input == items));
+            }
+        }
     }
 }
 

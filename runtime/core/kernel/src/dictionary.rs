@@ -345,6 +345,7 @@ impl LabelDictionary {
         label: &TimedLabel,
         other: &TimedLabel,
     ) -> Result<TimedLabel, KernelFault> {
+        self.resolve(other)?;
         if self.resolve(label)?.integrity().is_empty() {
             return Ok(label.clone());
         }
@@ -799,6 +800,8 @@ mod tests {
             assert_eq!(dictionary.resolve(&unknown), Err(fault));
             assert_eq!(dictionary.join_ids(&unknown, &public), Err(fault));
             assert_eq!(dictionary.join_ids(&public, &unknown), Err(fault));
+            assert_eq!(dictionary.shared_integrity(&unknown, &public), Err(fault));
+            assert_eq!(dictionary.shared_integrity(&public, &unknown), Err(fault));
             assert_eq!(dictionary.can_write_ids(&unknown, &public), Err(fault));
             assert_eq!(dictionary.can_write_ids(&public, &unknown), Err(fault));
             assert_eq!(dictionary.equivalent_ids(&unknown, &unknown), Err(fault));
