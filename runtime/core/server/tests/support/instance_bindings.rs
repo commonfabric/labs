@@ -2293,6 +2293,82 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// DATA-93: a flag, which only the first two persons may read, decides whether the root
+/// offers a text of the first person. The handler of the second person finds no offer and
+/// so learns the flag. What it stores for everybody must not tell the third person.
+/// It may store that it finds no offer where no flag decides this. The private field of
+/// each person, which the root also has, does not change that.
+#[tokio::test]
+async fn a_withheld_wish_does_not_tell_others_what_its_reader_read_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    for (n, role) in [(2, Role::Writer), (3, Role::Reader)] {
+        commit(&mut owner, space, 10 + n, SpaceVerb::Grant(person(n), role)).await;
+    }
+    let source = r#"
+import {
+    handler,pattern,type AnyOf,type Confidential,type CurrentPrincipal,type Default,type PatternState,
+    type PerUser,type Principal,type UserRole,
+} from "@commonfabric/pattern-language";
+type User<S> = {type:"https://commonfabric.org/cfc/atom/User";subject:S};
+type State = {
+    first:Principal;
+    text:Confidential<Default<string,"secret">,readonly [UserRole<"first">]>;
+    flag:Confidential<Default<boolean,false>,readonly [AnyOf<readonly [User<"FIRST">,User<"SECOND">]>]>;
+    own:PerUser<Confidential<Default<string,"">,readonly [User<CurrentPrincipal>]>>;
+};
+const choose = handler<{},State>((_,s)=>{s.flag=true;});
+const keep = handler<{},State>((_,s)=>{s.own="mine";});
+export const Page = pattern((s:PatternState<State>)=>({
+    choose:choose(s), keep:keep(s), text:s.text, chosen:s.flag ? s.text : "x"
+}));
+"#
+    .replace("FIRST", &did(&id(1)))
+    .replace("SECOND", &did(&id(2)));
+    let lock = save_as(&mut owner, space, &source, 20, true).await;
+    let first = [("first", text(&did(&id(1))))];
+    let root = instance(&mut owner, space, &lock, 21, &first).await;
+    designate(&mut owner, root).await;
+    let source = r#"
+import {handler,pattern,type Default,type PatternState,UI,type Wish} from "@commonfabric/pattern-language";
+type State = {
+    text?:Wish<string,"space","text">;
+    chosen?:Wish<string,"space","chosen">;
+    told:Default<string,"nothing">;
+};
+const alone = handler<{},State>((_,s)=>{s.told=s.text===undefined ? "no text" : "a text";});
+const passed = handler<{},State>((_,s)=>{s.told=s.chosen===undefined ? "no choice" : "a choice";});
+export const Page = pattern((s:PatternState<State>)=>({
+    alone:alone(s), passed:passed(s), [UI]:<p>{s.told}</p>
+}));
+"#;
+    let page = pattern(&mut owner, space, source, 22).await;
+    let app = instance(&mut owner, space, &page, 23, &[]).await;
+
+    let mut second = server.connect(2).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    for (chosen, n) in [(false, 30), (true, 40)] {
+        if chosen {
+            invoke_unit(&mut second, root, "choose", n).await;
+        }
+        for (n, name, stores) in [(n + 1, "passed", false), (n + 2, "alone", true)] {
+            let mut press = unit_event(&mut second, app, name, n).await;
+            press.handler = page.handlers.active[&format!("entry#{name}")];
+            let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+            open_view(&mut tab, subscription(app.0, app.1, view)).await;
+            let reply = invoke_when_free(&mut tab, press).await;
+            let stored = matches!(reply.outcomes[0].kind, Outcome::Committed { .. });
+            let third = open(&server, 3, app, &page).await;
+            assert!(!gives(&third, "no choice"), "chosen: {chosen}: {reply:?}");
+            assert_eq!(gives(&third, "no text"), stores || chosen, "{name}");
+            assert_eq!(stored, stores, "{name}, chosen: {chosen}: {reply:?}");
+        }
+    }
+    server.stop().await;
+}
+
 /// Presses the button of an open page. The browser queue writes the row, and
 /// the directory writes the one of a call from outside.
 async fn press_note(server: &Server, app: Space, lock: &PlanLock, nonce: u8) {
