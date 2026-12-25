@@ -4947,7 +4947,25 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
+        (StringSplit, LibraryOp::String("split")),
+        (StringSubstring, LibraryOp::String("substring")),
+        (StringCharAt, LibraryOp::String("charAt")),
+        (StringIndex, LibraryOp::String("index")),
+        (StringAt, LibraryOp::String("at")),
+        (StringCharCodeAt, LibraryOp::String("charCodeAt")),
+        (StringCodePointAt, LibraryOp::String("codePointAt")),
+        (StringIndexOf, LibraryOp::String("indexOf")),
+        (StringLastIndexOf, LibraryOp::String("lastIndexOf")),
+        (StringIncludes, LibraryOp::String("includes")),
+        (StringStartsWith, LibraryOp::String("startsWith")),
+        (StringEndsWith, LibraryOp::String("endsWith")),
+        (RegExpMatch, LibraryOp::RegExp("match")),
+        (RegExpMatchAll, LibraryOp::RegExp("matchAll")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
+        (
+            ArrayIncludes,
+            LibraryOp::Collection(Family::Array, "includes"),
+        ),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
         (
             ArrayToSorted,
@@ -6630,8 +6648,16 @@ mod arrays;
 mod json;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/texts.rs"]
+mod texts;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/bytes.rs"]
 mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/new_rows.rs"]
+mod new_rows;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/loops.rs"]

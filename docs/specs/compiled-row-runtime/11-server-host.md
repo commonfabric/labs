@@ -93,7 +93,9 @@ Each thread that may run pattern code has a stack of 8 MiB.
 - **SERVER-11.** The server sends an outcome only after the batch that holds
   the event is durable, and sends a confirmed delta only for a durable
   position (while speculative live-root deltas are tagged `provisional` or
-  `reverted` with no durable position change, VIEW-93).
+  `reverted` with no durable position change, VIEW-93). The session that
+  sent the event gets the outcome without waiting for the changes that the
+  batch causes in other sessions.
 - **SERVER-12.** Each session has a bounded outbound buffer. When a session
   does not read, the server drops that session's queued deltas, marks its
   subscriptions for resynchronization, and continues. A slow session never
@@ -128,9 +130,14 @@ whole life.
   position each subscription was last sent, and its rate buckets. When a
   connection closes, its subscriptions are removed, so demand it held ends.
 - **SERVER-18.** A reconnecting client sends, for each subscription, the last
-  position it applied. The server answers with the changes since that
-  position where the change index still holds them, and otherwise with the
-  window again.
+  position it applied and the plans it holds. Of the pattern that the view
+  shows, it names only the version that the view shows. The server answers
+  with the changes since that position where the change index still holds
+  them, and otherwise with the window again. The changes are those of the
+  version that runs now, so a client that does not name this version gets
+  the window again. To find the changes to a view, the server needs the
+  value that each input of the view had at that position. If it does not
+  know one of them, it sends the window again.
 - **SERVER-19.** Evidence that a person made a gesture is passed through to
   the core as the client supplied it. The host constructs none and fills in
   no default
@@ -655,6 +662,8 @@ relies on are taken outside the code they measure:
 - **T-SERVER-6. Slow session.** One session stops reading. Commit latency
   for the others does not change, and the slow session receives a
   resynchronization when it reads again and then shows the current rows.
+  While the server cannot yet send a change to one session, the session
+  that made the change gets its outcome.
 - **T-SERVER-7. Parking.** An idle space parks after the configured time,
   and memory for it returns to zero by measurement. A rule due in a parked
   space fires at its time with no other space's file opened. One hundred

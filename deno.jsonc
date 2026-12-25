@@ -57,6 +57,7 @@
     "check-host-boundary": "deno run --allow-read ./tasks/check-host-boundary.ts",
     "check-dependency-direction": "deno run --allow-read --allow-run=git ./tasks/check-dependency-direction.ts",
     "row-assets": "deno run -A --frozen runtime/shell/scripts/row-assets.ts",
+    "bench-pages": "deno run -A --frozen runtime/client/scripts/bench-pages.ts",
     "bench-patterns": "deno run -A --frozen runtime/client/scripts/bench-patterns.ts",
     "bench-row-demos": "deno run -A --frozen runtime/client/scripts/bench-demos.ts",
     "bench-server-guard": "deno run -A --frozen runtime/client/scripts/bench-server-guard.ts",
@@ -95,6 +96,8 @@
     "test-seed": "deno run --unstable-lazy-dynamic-imports --allow-read=base,tasks --allow-env=CF_TEST_SHUFFLE_SEED --allow-run=git ./tasks/ci.ts test-seed",
     "test-all": "echo \"Use 'deno task test' instead.\" && exit 1",
     "run-recorded": "./tasks/run-recorded.ts",
+    // Starts a new cf on a deployment that the last published one wrote.
+    "open-previous-deployment": "deno run -A --frozen ./tasks/open-previous-deployment/main.ts",
     "test-records-key": "deno run --unstable-lazy-dynamic-imports --allow-read --allow-write --allow-env --allow-net --allow-run=gh ./tasks/ci.ts test-records-key",
     "test-records-compact": "deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net ./tasks/ci.ts records-compact",
     // Every mode of test selection: the `explain` tool takes the mode

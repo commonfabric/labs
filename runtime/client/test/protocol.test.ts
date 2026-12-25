@@ -15,7 +15,12 @@ import {
 
 import { FrameWriter } from "../src/protocol/binary.ts";
 import { limits } from "../src/protocol/limits.ts";
-import { readResponse, writeResponse } from "../src/protocol/outcome.ts";
+import {
+  readObservation,
+  readResponse,
+  writeObservation,
+  writeResponse,
+} from "../src/protocol/outcome.ts";
 import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
@@ -204,6 +209,19 @@ describe("protocol", () => {
       writeResponse(encoded, reply);
       expect(encoded.finish()).toEqual(bytes);
     }
+  });
+
+  it("reads a label with every kind of integrity claim", async () => {
+    const path = new URL(
+      "../../core/protocol/tests/label.hex",
+      import.meta.url,
+    );
+    const label = (await Deno.readTextFile(path)).trim();
+    const entry = { id: 1, label };
+    expect(readObservation(writeObservation(entry))).toEqual(entry);
+    expect(() => writeObservation({ id: 1, label: label.slice(0, -2) }))
+      .toThrow();
+    expect(() => writeObservation({ id: 1, label: `${label}00` })).toThrow();
   });
 
   it("matches the Rust server vectors byte for byte", async () => {

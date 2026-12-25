@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "Event",
-    "revision": 6
+    "revision": 7
   },
   "id": "evt_0001",
   "session": "ses_7f3a",

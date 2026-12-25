@@ -124,9 +124,9 @@ modules declare, and a list of diagnostics.
   export that declare the plan's pattern, and the compiler's version. The
   version is a number. Every change after which the compiler can give
   another plan for the same source or refuse it, or the verifier can refuse
-  an installed plan, adds a line to a list in the compiler, and the version
-  is the length of that list. No line is ever removed, and a revert adds
-  one. A bundle that is stored holds the lock the compile returned.
+  an installed plan, is recorded in the compiler's sources, and the version
+  is the number of these records. No record is ever removed, and a revert
+  adds one. A bundle that is stored holds the lock the compile returned.
   Compiling a stored bundle again with the version its record names
   therefore changes no lock and gives the plan the record belongs to, byte
   for byte, and anyone who holds the bundle can check that. Two records name no single compiler
@@ -210,6 +210,13 @@ with it.
   expressions and constants stand in each other.
   Such a call has no result for a constant to hold. Two calls with the same name
   need a function each, declared in the handler.
+
+  All calls of `push` that add to one list in a handler are one site, named by
+  the handler and the list. The list can also have a name that the handler takes
+  from its state, as in `({ title }, { items })`. The site numbers the rows that
+  an event adds (DATA-17), so a list can have a `push` in both branches of an
+  `if`. Another `push` changes neither the entry in the lock nor a row that
+  exists.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
@@ -352,6 +359,10 @@ struct Plan {
   runs, which the space holds already (DATA-72). The verifier checks the
   site against its own stated interface, and the core checks the named
   plan against that interface when the site first applies it (DATA-74).
+  The named plan can be another program's, whose identifiers say nothing
+  about those of the plan with the site. The core therefore decides each
+  policy of the named plan, such as the integrity an input requires, by
+  that plan's own definition of it.
   A site is applied per row of a query, or once, where its owner is the
   instance. It states where it reads the reference: an input, a field of
   the instance's state, or a field of the row. The verifier rejects a
@@ -843,9 +854,9 @@ know about a plan without reading its body.
 
 - **PLAN-51.** The interface lists each exported output with its row type
   and its label derivation, each exported query with its parameters, each
-  verb with its event type, its result type, its declared effects, and the
-  requirements a caller has to meet, and each minimum interface the plan
-  provides.
+  verb with its event type, the names of its arguments, its result type, its
+  declared effects, and the requirements a caller has to meet, and each
+  minimum interface the plan provides.
 - **PLAN-103.** A row type records the scope of each field, and `presence` is
   one of the four. For a presence field the plan states the type of its value,
   its declared label, and its default. Each handler lists the presence fields

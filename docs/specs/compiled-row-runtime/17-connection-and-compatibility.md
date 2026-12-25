@@ -161,6 +161,12 @@ and signed `event` messages directly after `open` (while `micro` frames
 wait for `welcome`'s `micro_mac_key` and burst limits), and the server
 reads them only after it has sent `welcome`.
 
+A client that learns the server's identity from the description may connect
+before it has verified the description, at the location where it expects the
+socket. It sends no `open` until the description's signature holds. Where the
+signature does not hold, or the description states another location, the client
+closes that connection without an `open`.
+
 | Message | Direction | Carries |
 | --- | --- | --- |
 | `challenge` | Server to client | A nonce, the server's identity, the server's time, and what it offers and requires |
@@ -218,7 +224,9 @@ reads them only after it has sent `welcome`.
   in `understands` may include one address in tag 15 of `open` (1 to
   2,048 UTF-8 bytes). This requests reads on the authenticated session.
   The address grants no authority and does not enter the signature or
-  the session anchor.
+  the session anchor. The client states its time beside it, in tag 17 (8
+  bytes, milliseconds), as a `subscribe` does (CLIENT-68). It is not signed
+  either.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
@@ -236,8 +244,8 @@ reads them only after it has sent `welcome`.
 - **CONN-9.** `welcome` carries the session's principal, the session's
   expiry, a nonce for renewal, the retry window
   ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)) and
-  reviewed-render validity window `render_validity_ms`
-  ([CLIENT-68](09-client-and-rendering.md#trusted-actions)), the
+  `render_validity_ms`, the limit for a press on a reviewed control and for the
+  delivery it names ([CLIENT-68](09-client-and-rendering.md#trusted-actions)), the
   limits the server applies to the session (the largest message, the
   largest event and the largest value of
   [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the
@@ -501,7 +509,11 @@ struct Welcome {
   replaces itself it writes its unsettled events to storage that the new
   build reads, or, where it cannot, it tells the person which actions
   were not confirmed and waits for the person. It never discards an
-  unsettled event without one of the two.
+  unsettled event without one of the two. An engine client whose core
+  cannot read a plan the server sends does the same, if the newest build
+  has another core. Each page does so at most once for each build, and
+  otherwise tells the person that it needs another version. A page that
+  embeds a pattern gets this message as an error and shows it itself.
 - **CONN-22.** What a client keeps between sessions, and when it stops
   being usable, is this and nothing more:
 
@@ -515,6 +527,7 @@ struct Welcome {
 | Session-scope rows of a client instance | The instance's person discards them (REPLICA-36) |
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
+  | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
@@ -622,7 +635,10 @@ struct Welcome {
   unsettled events is told `update-required`. After it loads the new
   build, the three events are sent with their identifiers and settle
   once. With storage unavailable, the client shows the three actions and
-  does not reload until the person chooses.
+  does not reload until the person chooses. A client whose core refuses a
+  plan with a section it does not know loads the newest build once. It
+  stays and reports a message when that build has the same core, or when the
+  build cannot read the plan either.
 - **T-CONN-11. A slow session.** A session stops reading while a space
   commits past the session's buffer. The session stays open, commits and
   other sessions are not delayed, and when it reads again it receives a

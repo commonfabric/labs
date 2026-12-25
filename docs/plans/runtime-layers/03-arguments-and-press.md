@@ -50,10 +50,12 @@ limit", or none.
 **The reviewed path already has real labels.** `verify_gesture`
 (`server/src/directory/gesture.rs`) compares the signed digests with the
 server's own, and refuses a session that acts for somebody. `review_action`
-(`server/src/directory/application/windows.rs`) evaluates the view again, and
-the server's `captures` replace the sent arguments. A press on "Post" with a
-private draft is therefore refused today: the evidence is valid, and nothing
-releases. Nothing checks that the person could see the control.
+(`server/src/directory/application/windows.rs`) evaluates the view again. The
+arguments that come from rows have to equal the server's `captures`, which then
+replace them. What the person entered is checked against its signed digest.
+A press on "Post" with a private draft is therefore refused today: the evidence
+is valid, and nothing releases. Nothing checks that the person could see the
+control.
 
 **Four rules compensate:**
 
@@ -77,6 +79,9 @@ struct Provenance {
     from: Option<FieldId>,  // an unchanged column of the row of the control
 }
 ```
+
+If the event was formed under an earlier plan, `upgraded_plan` moves each entry
+together with its argument.
 
 - `typed`: the limits, written by the sender, and the mark `cf:direct-event` of
   plan 4. A session that acts for somebody never sends `typed`. Its harness
@@ -233,7 +238,8 @@ plan 5 lands first, `exec_core.rs` drops out.
    replaces (`previous_field_label`). For a disclosed field that still has the
    displayed value, use the released label there. Without that, a handler that
    posts a draft and clears it would be refused if the draft was filled from
-   another private field. The browser predicts with the same function. In
+   another private field. After change 5b of plan 2, only a draft of type `Text`
+   needs this. The browser predicts with the same function. In
    `cf test`, `.presses()` releases and `.sends()` does not.
    _Converted:_ the composers under `patterns/`,
    `patterns/examples/cfc-staged-publish` and
@@ -246,7 +252,9 @@ plan 5 lands first, `exec_core.rs` drops out.
    label per value in `pending_arguments` and `session_inputs`. Their callers
    are in `event.rs`, `event/calls.rs`, `exec_core.rs`, `resolve/session.rs`,
    `application/bindings.rs` (`checked_controls`) and
-   `workloads/src/pattern_test/execution.rs`. `resume_fields`
+   `workloads/src/pattern_test/execution.rs`. `relabel` in
+   `workloads/src/pattern_test/value.rs` does the same for an event in
+   `cf test`. Remove it in the same change. `resume_fields`
    (`exec/src/client/mod.rs`) sends values with limits too, in place of
    forgetting them. Set `trigger`. Return every tab value with its limits. A
    private argument must not decide by its size whether the event runs. So the
@@ -318,7 +326,7 @@ plan 5 lands first, `exec_core.rs` drops out.
 | A "Like" button exists only if a private value is true, and does not show the value | `trigger` keeps its limits, and so does what the press writes |
 | A hidden value chooses which text or which of two controls is shown | A press can reveal it if a disclosed value has the same limits: one bit for a choice of control, more if the text holds invisible characters. Open in the specification |
 | The same evidence is sent twice | The claim is consumed with the first commit. A retry of the same event returns its outcome |
-| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." |
+| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
 | A rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them. The same holds for an agent, unless its event has a statement (plan 8, change 9) |
 | The plan changes between display and press | `PlanChanged`. The audience comes from the plan that drew the control |
 | The control exists only while there is a draft | The condition has the limits of the draft, which is disclosed, so the press releases it too |

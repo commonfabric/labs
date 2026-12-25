@@ -731,7 +731,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             let turn = reads.target(&directory, target.space)?;
             let result = (|| {
                 let live = turn.slot.live.as_ref()?;
-                let role = peer.access(live).filter(|r| r.can_read())?;
+                let role = peer.direct_read(live).filter(|r| r.can_read())?;
                 let address = Address::new(
                     peer.authority.clone(),
                     Some(crate::auth::did(&target.space)),
@@ -865,10 +865,13 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
             let edge = (handle, interface, audience);
-            return Ok(image
-                .project(&peer, reader, world, session, edge, labels)
-                .map(|()| (target, current))
-                .ok_or(UnavailableReason::Refused));
+            return Ok(
+                match image.project(&peer, reader, world, session, edge, labels) {
+                    Some(Ok(())) => Ok((target, current)),
+                    Some(Err(error)) => Err(failure(&*error)),
+                    None => Err(UnavailableReason::Refused),
+                },
+            );
         }
         let held = reads.reserved.contains_key(&target.space);
         let Some(turn) = reads.target(&directory, target.space) else {
@@ -942,15 +945,22 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         }
         match result {
             Some(Ok(expiry)) if ready => Ok(Ok((target, expiry))),
-            Some(Err(error)) => {
-                crate::exec_core::diagnostics::provider(&*error);
-                refused
-            }
+            Some(Err(error)) => Ok(Err(failure(&*error))),
             // Another source on the path is busy or shows a different cut.
             _ if !ready => Ok(Err(UnavailableReason::Syncing)),
             _ => Ok(Err(reads.absence(&directory, &target))),
         }
     }
+}
+
+/// Reports a provider that failed, and says what its reader learns.
+fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> UnavailableReason {
+    if let Some(unfit) = error.downcast_ref() {
+        crate::exec_core::diagnostics::unfit(unfit);
+        return UnavailableReason::Error;
+    }
+    crate::exec_core::diagnostics::provider(error);
+    UnavailableReason::Refused
 }
 
 pub(super) enum Invocation {
@@ -1097,14 +1107,16 @@ fn calls_references(plan: &ExecutablePlan, handler: &HandlerDef) -> bool {
 /// CALL-8. Returns the installed plan where a browser event formed under an
 /// earlier plan may run in it. The handler the event names is its retry target
 /// (STORE-15), so the event runs that handler or none: both plans must export
-/// it as the same verb, with an equal argument contract.
+/// it as the same verb, and the installed one must take each sent argument,
+/// found by its name where both plans state names. Returns the arguments as
+/// well, under the numbers of the installed plan.
 pub(super) fn upgraded_plan(
     live: &Live,
     peer: &Peer,
     event: &crate::protocol::EventMessage,
     policy: &CreationPolicy,
     action: bool,
-) -> HostResult<Option<PlanHash>> {
+) -> HostResult<Option<(PlanHash, Vec<u8>)>> {
     let handler = HandlerId(event.handler);
     if !crate::exec_core::is_refresh(event)
         && let Some(previous) = event.plan
@@ -1122,12 +1134,13 @@ pub(super) fn upgraded_plan(
                 .plans
                 .declared(live.core.store(), PlanHash(previous), &bytes)
         && let Some(verb) = old.handlers.get(&handler).and_then(|h| h.exported_verb)
-        && crate::describe::same_call(&old, &current.plan, verb)
+        && let Some(arguments) =
+            crate::describe::moved_arguments(&old, &current.plan, verb, &event.arguments)
         && current.plan.interface.verbs[&verb].handler == handler
         && !policy.requires_review(current.hash, &current.plan, handler)
         && !current.plan.interface.opened_handlers.contains(&handler)
     {
-        return Ok(Some(current.hash));
+        return Ok(Some((current.hash, arguments)));
     }
     Ok(None)
 }
@@ -1582,7 +1595,7 @@ impl Live {
         policy: &CreationPolicy,
         ended: &mut Vec<(u32, u32)>,
     ) -> HostResult<Self> {
-        if !peer.access(&self).is_some_and(|r| r.can_read()) {
+        if !peer.read_access(&self).is_some_and(|r| r.can_read()) {
             self.end_browser_reads(peer, ended);
             return self.disconnect(peer.id, policy);
         }
@@ -3774,14 +3787,21 @@ export const Count=pattern((s:PatternState<State>)=>({add:add(s),count:s.count})
         })?;
         if editor.is_some() {
             use crate::queue::SpaceCore;
-            let assets = PlanAssets::from_store(&store, hash)?;
             let mut seed = crate::exec_core::Bootstrap::default();
             let (&relation, def) = plan.relations.iter().next().unwrap();
             let field = def.fields.keys().next().unwrap();
             for input in plan.inputs.keys() {
                 seed.inputs.push([input.0, relation.0, field.0]);
             }
-            ExecSpaceCore::new(assets, vec![principal], seed).open(&mut store)?;
+            let open = |store: &mut Store| {
+                let assets = PlanAssets::from_store(store, hash)?;
+                ExecSpaceCore::new(assets, vec![principal], seed.clone()).open(store)
+            };
+            open(&mut store)?;
+            // Opening a space again finds everything that it would write.
+            let unchanged = store.unchanged();
+            open(&mut store)?;
+            assert!(unchanged(&store));
         }
         store.park()?;
         let shared = &directory.shared;

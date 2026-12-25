@@ -43,6 +43,7 @@ import {
   SigningKey,
   signRevocation,
 } from "../../client/src/identity/mod.ts";
+import { refusingCore } from "../../client/test/refusing-core.fixture.ts";
 import { rowLocation } from "../src/row/location.ts";
 import {
   installBuild,
@@ -56,13 +57,14 @@ interface HostPage {
   accept(statement: string, principal: string): Promise<string[]>;
   renew(statement: string): Promise<string>;
   restore(): Promise<string[] | undefined>;
-  mount(id: string, address: string): Promise<void>;
+  mount(id: string, address: string, wasm?: string): Promise<void>;
   failure(id: string, address: string): Promise<string>;
   restyle(id: string): void;
   settled(): Promise<void>;
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
+  connections: [string, boolean][];
   titles: string[];
   addresses: string[];
   urls: string[];
@@ -82,12 +84,11 @@ function hostPage(server: string, identity: string, files: Paths) {
 const { server, identity, main, worker, wasm } = ${settings};
 const row = await import(main);
 const deployment = { base: new URL(server), identity };
-const assets = { worker, wasm };
 const mounts = new Map();
 let request, device;
 const describe = (d) => [d.principal, d.did, String(d.expires)];
 globalThis.host = {
-  errors: [],titles:[],addresses:[],urls:[],
+  errors: [],connections:[],titles:[],addresses:[],urls:[],
   request() {
     request = row.DeviceIdentity.request(localStorage);
     return request.did;
@@ -104,17 +105,18 @@ globalThis.host = {
     device = await row.DeviceIdentity.restore(localStorage, undefined, identity);
     return device && describe(device);
   },
-  async mount(id, address) {
+  async mount(id, address, core = wasm) {
     const element = document.getElementById(id);
     delete element.dataset.ended;
     const mount = await row.mountAddress(
       element,
       address,
-      { deployment, device, assets,
+      { deployment, device, assets: { worker, wasm: core },
         theme: { colorScheme: "dark", density: "compact", tokens: {"--cf-theme-color-text":"#123456"} },
         onTitleChange: title=>host.titles.push(title),
         onOpenAddress: address=>host.addresses.push(address),
         onOpenExternalUrl:url=>host.urls.push(url),
+        onConnectionChange:connected=>host.connections.push([id,connected]),
         onError: (e) => host.errors.push(String(e)) },
     );
     mounts.set(id, mount);
@@ -223,10 +225,16 @@ function detached(delegation: string) {
   return detachDelegation(Uint8Array.fromHex(delegation)).statement.toHex();
 }
 
-/** Whether the page's new session sockets close before they reach the server. */
+/** What the network does to the page's session sockets. */
 interface Network {
-  /** Set while the server cannot be reached. */
+  /** Set while new sockets close before they reach the server. */
   down: boolean;
+
+  /** Sessions that opened with this chain receive nothing more. */
+  silent?: string;
+
+  /** Each session that opens with this chain is lost at its first request. */
+  lost?: string;
 
   /** Called for each socket that closed for that reason. */
   onRefused?: () => void;
@@ -274,6 +282,12 @@ async function routeSessions(page: Page, server: string, network: Network) {
       }, count).catch(() => {});
     };
     route.onMessage((message) => {
+      if (session.kind && session.chain === network.lost) {
+        closed();
+        route.close();
+        upstream.close();
+        return;
+      }
       if (typeof message !== "string" && !session.kind) {
         let control: Control | undefined;
         try {
@@ -288,7 +302,11 @@ async function routeSessions(page: Page, server: string, network: Network) {
       }
       upstream.send(message);
     });
-    upstream.onMessage((message) => route.send(message));
+    upstream.onMessage((message) => {
+      if (session.chain !== network.silent || !session.chain) {
+        route.send(message);
+      }
+    });
     route.onClose(() => {
       closed();
       upstream.close();
@@ -497,6 +515,7 @@ async function drive(page: Page) {
         }
         await counter("second", 2).click();
         await both(3);
+        expect(await page.evaluate(() => host.connections)).toEqual([]);
 
         // A lost connection moves each view to a new session and keeps what
         // it has drawn, also when the first attempts do not reach the server.
@@ -514,10 +533,24 @@ async function drive(page: Page) {
         };
         for (const session of lost) session.page.close();
         await retried.promise;
+        // The page learns of the loss once for each view, however often the
+        // view tries, and of the return.
+        const connections = () => page.evaluate(() => host.connections.sort());
+        expect(await connections()).toEqual([
+          ["first", false],
+          ["second", false],
+        ]);
         await counter("second", 3).click();
         await counter("first", 3).focus();
         network.down = false;
         await kept(4);
+        await page.waitForFunction(() => host.connections.length === 4);
+        expect(await connections()).toEqual([
+          ["first", false],
+          ["first", true],
+          ["second", false],
+          ["second", true],
+        ]);
         expect(sessions.filter((s) => s.open).length).toBe(2);
         expect(await focusKept()).toBe(true);
 
@@ -533,6 +566,27 @@ async function drive(page: Page) {
         }
         await counter("first", 4).click();
         await kept(5);
+
+        // The page also learns of the loss when a renewal's new connection
+        // drops while the journal asks for the answer to a click.
+        await page.evaluate(() => {
+          host.connections.length = 0;
+        });
+        network.silent = detached(previous);
+        await counter("first", 5).click();
+        const last = delegation(owner, did, deployment.identity, 2_400_000n);
+        network.lost = detached(last);
+        await page.evaluate((s) => host.renew(s), last);
+        const heard = (connected: boolean) =>
+          page.waitForFunction(
+            (now) =>
+              host.connections.findLast(([id]) => id === "first")?.[1] === now,
+            connected,
+          );
+        await heard(false);
+        network.lost = undefined;
+        await heard(true);
+        await kept(6);
         expect(await page.evaluate(() => host.errors)).toEqual([]);
 
         // After a reload the page restores the renewed device.
@@ -541,7 +595,33 @@ async function drive(page: Page) {
         const restored = await page.evaluate(() => host.restore());
         expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
         await mount("first");
-        await counter("first", 5).waitFor();
+        await counter("first", 6).waitFor();
+
+        // A core that cannot read the pattern's plan ends its own mount, so
+        // that the host serves the newest build. When that build has the same
+        // core, the host learns that the page cannot be shown.
+        const refusing = refusingCore("invalid_plan");
+        served.set("/old.wasm", refusing);
+        await page.evaluate(
+          ([i, a, w]) => host.mount(i, a, w),
+          ["second", address, "/old.wasm"],
+        );
+        await endedAs("second", "update");
+        const core = build.manifest.files.find((f) =>
+          f.name === "commonfabric_core_wasm.wasm"
+        )!.path;
+        const readable = served.get(core)!;
+        served.set(core, refusing);
+        await mount("third");
+        await page.waitForFunction(() =>
+          host.errors.length === 1
+        );
+        expect(await page.evaluate(() => host.errors.splice(0))).toEqual([
+          expect.stringContaining("needs another version of Common Fabric"),
+        ]);
+        await page.evaluate(() => host.close("third"));
+        served.set(core, readable);
+        await counter("first", 6).waitFor();
 
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
@@ -555,7 +635,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 5).waitFor();
+        await counter("third", 6).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);

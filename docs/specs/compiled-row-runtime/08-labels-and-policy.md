@@ -358,6 +358,21 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
+- **LABEL-129.** `PromptSlotBound` in the integrity of a text is the evidence
+  that a person gave this text by a press. It names the person, the control, the
+  event of the press and the digest of the text. The interface section of a plan
+  can list the text fields in which the press of a control leaves this evidence
+  (`commands`). A server opens a space that has such a text, and runs a plan
+  that has such a list. Neither is made yet: the compiler writes no list, and no
+  press leaves the evidence.
+  The evidence is a claim about one value, as authorship is. An unchanged copy
+  that a firing writes keeps it (LABEL-108), and any other value and a join do
+  not. It adds no reader of the text. It goes to another space or server with
+  the rest of the label. It does not go to a harness: a press counts only for
+  the run that it started, and the request of a run does not say which press
+  that is. A harness that gets it takes no text as a command because of it.
+  [specs#169](https://github.com/commonfabric/specs/pull/169) proposes when the
+  text of a press is a command.
 - **LABEL-110.** When evaluating exchange rules and policy clauses that
   name a space, the kernel generates the `HasRole` point fact (`reader` or
   higher under
@@ -428,6 +443,35 @@ the meaning. In summary:
   another one is a new value too, and each field keeps what it had. A constant
   chosen by a condition has no author either, also where a person wrote what
   the condition reads.
+- **LABEL-117.** An array, a record, a `Map`, a `Set`, or an optional value that
+  a function makes has a label of its own, and each value in it keeps the label
+  it came with.
+  The container's own label covers how many values it holds and where they
+  are. It carries the labels of what decided that: the position given to
+  `list[i] = value`, the positions given to `fill`, the position and the count
+  given to `splice`, the key of a `Map`, and each value of a `Set`, which leaves
+  out a value that it holds already. The branch label covers a change under a
+  condition (LABEL-30). So `own.push(text)` leaves `own.length` public if `text`
+  is private, and `if (text === "x") own.push("a")` makes it private.
+  - A use of the whole container carries the label of everything in it at that
+    moment. Examples are a text from `join` or `JSON.stringify`, a stored field,
+    an argument of an event, and an argument of a new instance. An array inside
+    a record counts with what it holds then, not with what it held when the
+    record was made.
+  - What a view shows has the label of everything that was read for it, not only
+    of its result. A page that counts such an array is still refused for a
+    person who may not read an element.
+  - A value that is too deep to go into another fails with the label of
+    everything in it and of everything that the function has read. An element
+    that `pop`, `shift` or `list[i] = value` took away can still count toward
+    the depth ([open questions](#open-questions)).
+  - A value that is added takes away the container's own integrity that it does
+    not have too.
+  - CFC §8.5.6.1 keeps the confidentiality of a container's members apart from
+    that of its structure. This label is narrower than the join of all that the
+    function read, which §8.9.1 allows to a trusted implementation: the
+    interpreter in the core, which gives each operation its explicit inputs
+    (§8.9.1.2).
 - **LABEL-31.** Ending a branch's contribution where the branch ends is a
   narrowing, and this design has none (PLAN-40). A list of the values the
   arms assign is not enough to make one sound: an arm that returns, faults,
@@ -1356,7 +1400,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Delivering a person's gestures without a per-pattern cap, and rule wakes that are not shaped | A person's gestures have no cap per pattern and a bound per principal. Input a machine paces stays capped (D13). |
 | Release to cleared viewers | UI viewers can receive committed gesture updates immediately. Other deltas wait for the frame tick (LABEL-54). |
 | A request issued by a derived value | Permitted where the sink's binding allows requests that demand triggers. A response is keyed by the instance, the call site, the digest, the label class of the request, and the freshness bucket, within the budget of EFFECT-29 and charged to the payer of EFFECT-53 (D14). |
-| Verifying a trusted action by recomputing its disclosure set | The gesture signs `snapshot_digest` over the action's canonical labeled render slice at `rendered_positions` and `discloses_digest`, and at commit (requiring that the delivery of `render_seq` is the latest one of its subscription or was replaced at most `render_validity_ms` ago, and persisting the verified slice in `batch_log`) the core reconstructs that labeled slice from `(template_hash, action_node, instance, owning_row)` in the memory image in place of storing a full-page VDOM snapshot (§3.8.1, §6.3.1); ruled by the owner and pending filing with `commonfabric/specs` under the correspondence procedure (CLIENT-65, CLIENT-68, CLIENT-72). |
+| Verifying a trusted action by recomputing its disclosure set | The gesture signs `snapshot_digest` over the action's canonical labeled render slice at `rendered_positions` and `discloses_digest`, and at commit (requiring that the delivery of `render_seq` and the press are valid under CLIENT-68, and persisting the verified slice in `batch_log`) the core reconstructs that labeled slice from `(template_hash, action_node, instance, owning_row)` in the memory image in place of storing a full-page VDOM snapshot (§3.8.1, §6.3.1); ruled by the owner and pending filing with `commonfabric/specs` under the correspondence procedure (CLIENT-65, CLIENT-68, CLIENT-72). |
 | Gesture evidence signed by the session's signing key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
 | A label check performed by the kernel in the browser | Accepted for a value derived from session-scope rows, from redacted label entries. |
 | Guest frames as opaque functions | A guest frame's output carries the join of everything delivered to it. |
@@ -1478,6 +1522,14 @@ proposed.
   an owner may fetch it, and the row above asks for the ruling. Whether
   the principal that saved the plan may also fetch it, where that
   principal is no longer an owner, is not proposed.
+- **What the limit of 32 levels tells.** A function that nests a value close to
+  the limit (CORE-72) goes on if the value fits and fails if it does not. What
+  is nested in the value decides that, and a run that goes on does not carry its
+  label. A run that fails lacks the label of an element that is gone and that
+  the function never read. So a pattern written for this purpose can tell one
+  bit about a private value. A limit on the depth of the types would tell
+  nothing. The verifier admits types of up to 48 levels today, and whether a
+  value can be deeper than its type is not examined.
 - **Which kinds of atom are kept as they are.** LABEL-62 names exchange
   units. Whether other kinds belong in the kernel's table, and how often
   two labels of one class then get two identifiers in the pattern corpus,

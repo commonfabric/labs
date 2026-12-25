@@ -46,6 +46,17 @@ pub struct UiContract {
     pub required_event_integrity: Vec<String>,
 }
 
+record! {
+    /// A control whose press leaves evidence, with the handler that it sends to.
+    #[derive(Ord, PartialOrd)]
+    CommandControl {
+        handler: HandlerId,
+        action: Text,
+        surface: Text,
+        integrity: Vec<Text>,
+    }
+}
+
 impl PolicyDef {
     pub fn has_write_conditions(&self) -> bool {
         [
