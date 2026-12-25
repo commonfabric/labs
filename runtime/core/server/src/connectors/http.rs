@@ -207,13 +207,9 @@ impl HttpConnector {
         if !safe_target(&head.path) {
             return Err("the path must begin with one slash, without spaces and \"#\"".into());
         }
-        if let Some(name) = head
-            .response_headers
-            .difference(&self.response_headers)
-            .next()
-        {
-            let name: String = name.chars().take(100).collect();
-            return Err(format!("its \"response_headers\" do not list {name:?}"));
+        if !head.response_headers.is_subset(&self.response_headers) {
+            // The name can be a text of the space, so the log does not get it.
+            return Err("its \"response_headers\" do not list one that the request names".into());
         }
         let mut request = Request::builder().method(method).uri(head.path);
         for (name, value) in head.headers {

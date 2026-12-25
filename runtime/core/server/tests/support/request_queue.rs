@@ -126,12 +126,19 @@ pub fn home(dir: &Path) {
 }
 
 pub fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
+    install_pattern(dir, 10, "Work", source)
+}
+
+/// Installs an export of `source` in the space `n`. The first pattern of a
+/// space gives the lineage of its root. Patterns that one space holds need
+/// exports with different names, which give them different lineages.
+pub fn install_pattern(dir: &Path, n: u8, export: &str, source: &str) -> (ExecutablePlan, String) {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
     let compilation = compile_in_process(&CompileRequest {
-        entry: "main.ts".into(),
-        modules: [("main.ts".into(), source.into())].into(),
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -145,19 +152,19 @@ pub fn install_work(dir: &Path, source: &str) -> (ExecutablePlan, String) {
         panic!("{compilation:?}")
     };
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    installed::create(dir, 10, &key(1), &plan);
+    installed::create(dir, n, &key(1), &plan);
     let files = SourceFiles {
-        entry: "main.ts".into(),
-        modules: [("main.ts".into(), source.as_bytes().to_vec())].into(),
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
         lock: compiled.updated_lock.to_json().unwrap().into_bytes(),
     };
-    let mut store = Store::open(installed::path(dir, 10)).unwrap();
+    let mut store = Store::open(installed::path(dir, n)).unwrap();
     store
         .install_plans_with_source(
             &[SourcePlan {
                 plan: &plan,
-                entry: "main.ts",
-                export: "Work",
+                entry: "main.tsx",
+                export,
                 debug: Some(&compiled.debug_frame),
             }],
             &files.record("test").unwrap(),
