@@ -404,6 +404,16 @@ pub(crate) struct Rendered {
     pub providers: BTreeMap<[u8; 32], PlanHash>,
 }
 
+impl Rendered {
+    /// Whether a value or the rows of a list can still arrive.
+    pub fn syncing(&self) -> bool {
+        views::syncing(
+            &self.image,
+            self.policy.mounts.as_deref().unwrap_or_default(),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReadFailure {
     pub cause: commonfabric_core_exec::Refusal,

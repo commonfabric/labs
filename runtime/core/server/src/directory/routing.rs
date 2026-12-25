@@ -2921,7 +2921,7 @@ impl Shared {
                             .is_some_and(|r| r.dependencies.contains(handle.as_bytes()))
                     })
                 });
-                retained && entry.current(self.heads.get(source).as_ref())
+                retained && entry.current(self.latest_head(source).as_ref())
             });
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
@@ -2945,8 +2945,7 @@ impl Shared {
                     old.cut.image().is_none()
                         && (elsewhere
                             || self
-                                .heads
-                                .get(source)
+                                .latest_head(source)
                                 .is_none_or(|head| !old.cut.is_head(&head)))
                 });
             if changed {
@@ -3037,6 +3036,11 @@ impl Shared {
         if let Err(error) = self.invalidate_from(home, None) {
             crate::auth::log_error("Cannot invalidate home", error);
         }
+    }
+
+    /// The head of a space, or the one that it had when it closed.
+    fn latest_head(&self, id: SpaceId) -> Option<Arc<crate::exec_core::PublishedSpaceHead>> {
+        self.heads.get(id).or_else(|| self.heads.last(id))
     }
 
     fn unpublished_cut(&self, home: SpaceId) -> Option<(u64, u64)> {

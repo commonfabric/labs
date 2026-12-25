@@ -483,10 +483,11 @@ references to counters in other spaces and shows which of them it cannot read.
 The provider can be in a space on another server, whose value takes a moment to
 arrive. `isSyncing(state.board.title)` is true while the value is loading and
 while its server cannot be reached. It is also true while the server has closed
-the provider's space for a moment, as it does after a failure. `isUnavailable`
-is true then too, so test `isSyncing` first, and show "Loading…" for a value
-that is on its way. Every other reason, such as a reader without access, leaves
-`isSyncing` false.
+the provider's space for a moment, as it does after a failure. An open page
+usually keeps the value that it had read before that. `isUnavailable` is true
+whenever `isSyncing` is, so test `isSyncing` first, and show "Loading…" for a
+value that is on its way. Every other reason, such as a reader without access,
+leaves `isSyncing` false.
 
 A provider can itself read an instance in another space. Such a chain can
 pass through 16 spaces. An instance beyond that, or one that lies in a space

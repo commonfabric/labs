@@ -2592,6 +2592,7 @@ impl Shared {
         slot.record = Registration::Deleted;
         self.following.deleted(id);
         self.columns.remove_space(id);
+        self.heads.retain(|&other| other != id);
         self.file_deadlines.lock().unwrap().remove(&id);
         remove_deleted(&root, id, |revoked| {
             self.catalog.recover_revocations(id, revoked)

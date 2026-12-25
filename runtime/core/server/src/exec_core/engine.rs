@@ -181,17 +181,29 @@ impl<T> Slots<T> {
     }
 }
 
+#[derive(Default)]
+struct PublishedHeads {
+    slots: Slots<PublishedSpaceHead>,
+    last: Mutex<Option<Arc<PublishedSpaceHead>>>,
+}
+
 #[derive(Clone, Default)]
-pub struct HeadReader(Arc<Slots<PublishedSpaceHead>>);
+pub struct HeadReader(Arc<PublishedHeads>);
 
 impl HeadReader {
     /// Pins the latest complete head without entering the space turn.
     pub fn load(&self) -> Option<Arc<PublishedSpaceHead>> {
-        self.0.load()
+        self.0.slots.load()
     }
 
     fn publish(&self, head: Option<PublishedSpaceHead>) {
-        self.0.publish(head)
+        self.0.slots.publish(head)
+    }
+
+    /// Ends the publication, and keeps its last head for [`HeadTable::last`].
+    fn close(&self) {
+        *self.0.last.lock().expect("last head") = self.load();
+        self.publish(None);
     }
 }
 
@@ -206,6 +218,14 @@ pub(crate) struct HeadTable {
 impl HeadTable {
     pub fn get(&self, id: [u8; 32]) -> Option<Arc<PublishedSpaceHead>> {
         self.readers.load()?.get(&id)?.load()
+    }
+
+    /// The head that a space had when it closed. The table holds it until the
+    /// space opens again or leaves the server.
+    pub fn last(&self, id: [u8; 32]) -> Option<Arc<PublishedSpaceHead>> {
+        let readers = self.readers.load()?;
+        let last = readers.get(&id)?.0.last.lock().expect("last head");
+        last.clone()
     }
 
     pub fn insert(&self, id: [u8; 32], reader: HeadReader) {
@@ -257,7 +277,7 @@ pub(super) struct Publication {
 
 impl Drop for Publication {
     fn drop(&mut self) {
-        self.reader.publish(None);
+        self.reader.close();
     }
 }
 

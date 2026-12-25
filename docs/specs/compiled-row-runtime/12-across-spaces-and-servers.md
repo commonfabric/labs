@@ -81,11 +81,14 @@ a stated durable position ([Store and commit](06-store-and-commit.md)).
   give one result: `refused`, with no kind and no message
   ([ADDR-15](18-addresses.md#resolution), VIEW-83). No pattern tells
   the three apart. A source that is not loaded or cannot be reached
-  reads as `syncing`. A handler that reads through the reference is not
-  run while the target is unavailable (VIEW-84), and a handler that only
-  stores, passes, or compares the reference reads nothing and runs
-  (DATA-14). `principalOf` over the reference reads the label of the row
-  it names, across the boundary as XSPACE-42 carries it (LANG-123).
+  reads as `syncing`. An open view goes on with a value that the server
+  still has from before the source closed after a failure, because a
+  closed source cannot change. A handler that reads through the
+  reference is not run while the target is unavailable (VIEW-84), and a
+  handler that only stores, passes, or compares the reference reads
+  nothing and runs (DATA-14). `principalOf` over the reference reads the
+  label of the row it names, across the boundary as XSPACE-42 carries it
+  (LANG-123).
 
 ### Multi-hop derivations and parked catch-up
 
