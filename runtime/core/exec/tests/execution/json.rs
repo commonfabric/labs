@@ -1210,7 +1210,8 @@ fn a_handler_reads_a_large_mail_message() {
         type State = {{ out: Default<string, ""> }};
         const load = handler<{{raw: {argument}}}, State>(({{raw}}, s) => {{
             const mail = parseMail({raw});
-            s.out = `${{mail.subject}} ${{mail.text}} ${{mail.attachments[0]?.content.length}}`;
+            const size = JSON.stringify(mail.attachments[0]?.content.length ?? 0);
+            s.out = `${{mail.subject ?? ""}} ${{mail.text ?? ""}} ${{size}}`;
         }});
         export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
     "#
@@ -1273,7 +1274,7 @@ fn every_value_of_a_mail_counts_toward_the_memory_of_a_run() {
             const bytes = Uint8Array.fromBase64(raw);
             let count = 0;
             for (let i = 0; i < {times}; i++) count += parseMail(bytes).to.length;
-            s.out = `${{count}}`;
+            s.out = JSON.stringify(count);
         }});
         export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));
     "#

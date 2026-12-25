@@ -915,8 +915,11 @@ fn addresses(value: &[u8], list: &mut Vec<Address>, problems: &mut Problems) -> 
                 let (address, after) = after.split_at(end.unwrap_or(after.len()));
                 let closed = after.strip_prefix(b">");
                 complete &= closed.is_some() && add_address(list, &name, address, problems);
-                text.clear();
-                name.clear();
+                // Of two brackets in a row the second one opens the address.
+                if !(address.trim_ascii().is_empty() && after.starts_with(b"<")) {
+                    text.clear();
+                    name.clear();
+                }
                 closed.unwrap_or(after)
             }
             // The end of an address or of a group.
@@ -1584,7 +1587,7 @@ mod tests {
     /// Why a list of addresses is not the one that `mailparse` reads. It takes
     /// all up to the next `>` or comma as an address, and the comma after an
     /// empty entry as part of the next name.
-    fn other_addresses(found: &Value, expected: &Value) -> Option<&'static str> {
+    fn other_addresses(written: &str, found: &Value, expected: &Value) -> Option<&'static str> {
         let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
         let (mut merged, mut kept) = (false, Vec::new());
         for mut one in list(expected) {
@@ -1613,12 +1616,42 @@ mod tests {
             Some("mailparse keeps what is not an address")
         } else if merged && kept.iter().all(|one| found.contains(one)) {
             Some("mailparse reads two entries as one")
+        } else if stray_quote(written) {
+            Some("a quote opens a quoted text also inside other text")
         } else {
-            None
+            let same = |a: &Value, b: &Value| {
+                let words = |one: &Value| {
+                    let name = one["name"].as_str().unwrap_or_default();
+                    name.split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                };
+                a["address"] == b["address"] && words(a) == words(b)
+            };
+            if found.len() == kept.len() && found.iter().zip(&kept).all(|(a, b)| same(a, b)) {
+                return Some("a folded line keeps its white space");
+            }
+            other_words(written, &json!(""))
         }
     }
 
-    /// Why the words of a subject are not those that `mailparse` reads.
+    /// Whether a quote opens a text that nothing closes, or one inside a word.
+    fn stray_quote(written: &str) -> bool {
+        let (mut open, mut escaped, mut before) = (false, false, ' ');
+        for c in written.chars() {
+            if c == '"' && !escaped {
+                open = !open;
+                if open && !(before.is_whitespace() || before == ',') {
+                    return true;
+                }
+            }
+            escaped = c == '\\' && !escaped;
+            before = c;
+        }
+        open
+    }
+
+    /// Why the words of a header are not those that `mailparse` reads.
     fn other_words(written: &str, expected: &Value) -> Option<&'static str> {
         let reason = written.split_whitespace().find_map(|word| {
             let (before, inner) = word.split_once("=?")?;
@@ -1660,9 +1693,16 @@ mod tests {
         while let Some((before, after)) = rest.split_once('"') {
             let closed = after.split_once('"');
             let ends = |after: &str| matches!(after.trim_start().chars().next(), None | Some(';'));
+            let opens = |before: &str| {
+                let name = before
+                    .rsplit(';')
+                    .next()
+                    .and_then(|last| last.split_once('='));
+                name.is_some_and(|(_, value)| value.trim().is_empty())
+            };
             match closed {
-                Some((_, after)) if before.trim_end().ends_with('=') && ends(after) => rest = after,
-                _ => return Some("a quoted text ends at the next quote"),
+                Some((_, after)) if opens(before) && ends(after) => rest = after,
+                _ => return Some("a quoted text starts a value and ends at the next quote"),
             }
         }
         let names: Vec<_> = written
@@ -1752,7 +1792,7 @@ mod tests {
             if found == expected {
                 *same.entry(name).or_default() += 1;
             } else if let Some(reason) = match name {
-                "To" => other_addresses(&found, &expected),
+                "To" => other_addresses(&value.replace("\r\n", ""), &found, &expected),
                 "Subject" => other_words(&value.replace("\r\n", ""), &expected),
                 _ => other_parameters(&value.replace("\r\n", "")),
             } {

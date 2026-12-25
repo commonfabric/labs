@@ -3469,7 +3469,7 @@ fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out(
             field(files),
             field(addresses),
             field(addresses),
-            absent(NUMBER),
+            text(),
             field(addresses),
             field(headers),
             text(),
@@ -3513,7 +3513,7 @@ fn a_library_result_has_its_optional_fields_where_the_operation_leaves_them_out(
     for (ty, at, changed) in [
         (mail, 12, field(STRING)),
         (mail, 13, field(maybe)),
-        (mail, 3, absent(STRING)),
+        (mail, 3, absent(NUMBER)),
         (mail, 7, absent(strings)),
         (file, 2, field(STRING)),
         (popped, 0, absent(STRING)),
