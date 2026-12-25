@@ -289,7 +289,7 @@ impl SourceRead<'_> {
             .iter()
             .map(|(&id, observed)| (id, observed.cut.clone()))
             .collect();
-        heads.insert(space, SourceCut::Local(Arc::downgrade(&head)));
+        heads.insert(space, SourceCut::local(&head));
         let homes = self.homes(&installed);
         let mut dependencies: BTreeSet<_> = read.attempt.all().collect();
         dependencies.extend(

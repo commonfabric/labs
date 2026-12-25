@@ -126,21 +126,17 @@ async fn an_output_reads_alike_in_every_place() {
 /// The rule reads the pattern and stores each new total. It runs as the person
 /// who created its instance.
 ///
-/// In another space, labs#11112 wakes the rule. Its write is still refused: what it
-/// read is limited to the readers of the other space, and a field without
-/// declared readers counts as public. Change 2.5, which needs 2.3a, lets it store
-/// the total, because both spaces have the same readers. A rule does not read
-/// another server at all before change 9.8.
+/// In another space, the rule runs, and its write is refused: what it read is
+/// limited to the readers of the other space, and a field without declared
+/// readers counts as public. That exception stays until change 2.5, which needs
+/// 2.3a and lets the rule store the total, because both spaces have the same
+/// readers. A rule does not read another server at all before change 9.8.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rule_runs_alike_in_every_place() {
     let by = |by: u32| json!({ "by": by });
     let gaps = |step: Step| {
         step.except(OneSpace, Shown(json!(null)), "9.12")
-            .except(
-                TwoSpaces,
-                Refused(ReasonClass::Policy),
-                "labs#11112 and 2.5",
-            )
+            .except(TwoSpaces, Refused(ReasonClass::Policy), "2.5")
             .except(TwoServers, Shown(json!(null)), "9.8 and 9.9")
     };
     let steps = [
