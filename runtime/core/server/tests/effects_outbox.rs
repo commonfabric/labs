@@ -1130,7 +1130,7 @@ fn an_event_that_does_not_fit_takes_only_its_own_requests_with_it() {
                 ..Default::default()
             },
             |event, _| {
-                let large = (0..=binding::COMMIT_PAGES as u32 / 256).map(|ordinal| OutboxRequest {
+                let large = (0..=binding::COMMIT_PAGES as u64 / 256).map(|ordinal| OutboxRequest {
                     ordinal,
                     payload_bytes: [b"/".as_slice(), &[b'a'; 1024 * 1024]].concat(),
                     ..request()
