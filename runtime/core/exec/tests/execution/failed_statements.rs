@@ -459,3 +459,23 @@ fn a_condition_that_fails_before_a_throw_ends_the_row() {
     assert!(failed[0].0.contains("Reason") && !failed[0].1, "{failed:?}");
     assert_eq!(passed, [("large".into(), false)]);
 }
+
+/// A list can have two names. A check that reads it by one sees what was added by
+/// the other, also if a private value stands between them.
+#[test]
+fn a_check_sees_a_change_of_its_list_by_another_name() {
+    for (added, read) in [("m", "l"), ("l", "m")] {
+        for name in ["const", "let"] {
+            for between in ["", "const word = kind(t.text);"] {
+                let item = |most| {
+                    format!(
+                        r#"const l = ["x"]; {name} m = l; {between} add({added}); if ({read}.length > {most}) throw new Error("m"); return <div><i>{{{read}.join("")}}</i></div>;"#
+                    )
+                };
+                assert!(shown(&item(1), "a").is_empty(), "{}", item(1));
+                let expected = [("xa".to_owned(), true)];
+                assert_eq!(shown(&item(2), "a"), expected, "{}", item(2));
+            }
+        }
+    }
+}

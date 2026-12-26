@@ -164,13 +164,12 @@ impl Lower<'_, '_> {
             return Ok(Movable::default());
         };
         let first = before_ends(parts, &collections, ends);
-        // A variable that a statement reads is in `collections`, so what assigned it
-        // comes along.
-        if first.iter().any(|&at| depends_on_place(block, at, false)) {
+        let placed = |part: &Set<usize>| part.iter().any(|&at| depends_on_place(block, at));
+        if placed(&first) {
             return Ok(Movable::default());
         }
         for (field, _, part) in &needs {
-            if part.iter().any(|&at| depends_on_place(block, at, true)) {
+            if placed(part) {
                 columns.remove(field);
             }
         }
@@ -200,10 +199,10 @@ impl Lower<'_, '_> {
         })
     }
 
-    /// The collections and the variables that can change in a block, and the
-    /// instructions that can change a collection from before it. Nothing if there is
-    /// too much code to follow them. A view does not follow a failure further either,
-    /// and then takes every collection for changed.
+    /// The collections of a block that can change in it, and the instructions that
+    /// can change one from before the block. Nothing if there is too much code to
+    /// follow them. A view does not follow a failure further either, and then takes
+    /// every collection for changed.
     fn collections(
         &mut self,
         f: &Frame,
@@ -280,18 +279,6 @@ impl Lower<'_, '_> {
                 });
             }
         }
-        let mut variables: Map<LocalId, Collection> = Map::new();
-        for (at, ins) in block.instructions.iter().enumerate() {
-            let (reads, writes) = shared::locals(&ins.operation);
-            for local in reads.union(&writes) {
-                let variable = variables.entry(*local).or_default();
-                variable.used.push(at);
-                variable
-                    .changed
-                    .extend(writes.contains(local).then_some(at));
-            }
-        }
-        collections.extend(variables.into_values());
         let mut followed = true;
         for changes in &changes {
             let steps = changes.steps();
@@ -328,8 +315,7 @@ impl Lower<'_, '_> {
     }
 }
 
-/// A collection or a variable that a block can change.
-#[derive(Default)]
+/// A collection that a block can change.
 struct Collection {
     /// The columns that show the collection itself.
     columns: Vec<u32>,
@@ -472,12 +458,14 @@ fn read_locals(ins: &Instruction) -> Map<LocalId, TypeId> {
         .collect()
 }
 
-/// Whether an instruction acts, or uses a variable if those count.
-fn depends_on_place(block: &Block, index: usize, variables: bool) -> bool {
+/// Whether an instruction uses a variable, or acts.
+fn depends_on_place(block: &Block, index: usize) -> bool {
     use Operation::*;
-    let placed = |op: &Operation| match op {
-        LocalGet { .. } | LocalSet { .. } => variables,
-        op => matches!(op, Embedding { .. } | Issue { .. } | Request { .. }),
+    let placed = |op: &Operation| {
+        matches!(
+            op,
+            LocalGet { .. } | LocalSet { .. } | Embedding { .. } | Issue { .. } | Request { .. }
+        )
     };
     let op = &block.instructions[index].operation;
     let mut inner = nested(op).into_iter().flat_map(|block| &block.instructions);

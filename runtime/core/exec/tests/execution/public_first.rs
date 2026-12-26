@@ -322,6 +322,11 @@ fn a_list_shows_no_other_value_because_a_property_moves() {
             r#"const before = String(t.rank); let word = kind(t.text); if (word === "9") throw new Error("a"); return <div><cf-copy-button text={before} /><i>{word}</i></div>;"#.into(),
             vec!["3", "a"],
         ),
+        // A list has two names, and the check reads it after a change.
+        (
+            r#"const l = ["x"]; let m = l; const word = kind(t.text); add(m); if (l.length > 2) throw new Error("m"); return <div><i>{word}</i><i>{m.join("")}</i></div>;"#.into(),
+            vec!["a", "xa"],
+        ),
         // Private code changes what the statement reads, and moves with it.
         (
             format!(r#"const names = [String(t.rank)]; const more = add(names); const seen = new Set<string>(); seen.add(kind(t.text)); if (seen.size > 5 && more === "9") throw new Error("a"); return <div><cf-copy-button text={{names.join("")}} />{word}</div>;"#),
@@ -375,8 +380,8 @@ fn a_property_moves_with_the_lists_that_only_it_uses() {
     // property needs too.
     let item = r#"const word = kind(t.text); const names = [String(t.rank)]; const more = add(names); if (more === "9") throw new Error("a"); return <div><i>{word}</i><cf-copy-button text={names.join("")} /></div>;"#;
     assert_eq!(seen_by_others(item, "a"), [false, true]);
-    // The check reads a variable.
-    let item = r#"const word = kind(t.text); let rank = t.rank; if (rank > 9) throw new Error("many"); return <div><i>{word}</i><cf-copy-button text={size(t.rank)} /></div>;"#;
+    // The check reads a variable, which nothing assigns again.
+    let item = r#"const word = kind(t.text); let rank = t.rank; if (rank > 9) throw new Error("many"); return <div><i>{word}</i><cf-copy-button text={size(rank)} /></div>;"#;
     assert_eq!(seen_by_others(item, "a"), [false, true]);
     // Something changes the collection before the check reads it.
     let item = r#"const word = kind(t.text); const seen = new Set<string>(); seen.add("a"); if (seen.size > 3) throw new Error("many"); return <div><i>{word}</i><cf-copy-button text={size(t.rank)} /></div>;"#;
