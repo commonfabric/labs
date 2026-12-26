@@ -99,6 +99,9 @@ impl Machine<'_, '_, '_> {
 
     /// Finds out what the statements of a view's function can do.
     fn writes(&mut self, view: FunctionId) -> Step<Rc<Writes>> {
+        // The first row of a query pays for the answer.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.varies();
         if let Some(writes) = self.writes.borrow().get(&view) {
             return Ok(writes.clone());
         }

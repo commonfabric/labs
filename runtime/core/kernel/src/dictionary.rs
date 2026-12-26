@@ -744,6 +744,66 @@ mod tests {
         readers(&[Atom::Expires(deadline)])
     }
 
+    /// A run can join the labels of one part of its work first, and then add
+    /// them to the others. It must know whether a part has labels at all, since
+    /// a join with a public label or with itself drops claims about one value.
+    #[test]
+    fn a_join_does_not_depend_on_the_order_or_the_grouping_of_the_labels() {
+        use crate::{ExchangeUnit, IntegrityAtom, Operation, TransformedBy};
+        let mut labels = LabelDictionary::new();
+        let [alice, bob] = ["did:alice", "did:bob"].map(|name| Atom::User(name.into()));
+        let certified = |policy: &str| IntegrityAtom::PolicyCertified {
+            policy_id: policy.into(),
+            enforcer: None,
+        };
+        let author = IntegrityAtom::AuthoredBy {
+            sender: "did:alice".into(),
+            message_id: None,
+        };
+        let transformed = IntegrityAtom::TransformedBy(TransformedBy {
+            chain: vec![Operation::CustodySeal],
+        });
+        let with = |mut label: Label, integrity: &[IntegrityAtom]| {
+            label.integrity = integrity.to_vec();
+            label
+        };
+        let unit = ExchangeUnit::new(
+            vec![vec![alice.clone()]],
+            vec![vec![bob.clone()]],
+            vec![vec![Atom::Expires(100)]],
+        );
+        let unit = FactoredLabel::new(expires_at(40), vec![unit.unwrap()]).unwrap();
+        let mut all: Vec<_> = [
+            Label::default(),
+            readers(std::slice::from_ref(&alice)),
+            readers(&[alice.clone(), bob.clone()]),
+            with(readers(&[bob]), &[certified("a"), certified("b")]),
+            with(Label::default(), &[certified("a"), author.clone()]),
+            with(readers(&[alice]), &[author.clone(), transformed]),
+            with(expires_at(20), &[certified("b"), author.clone()]),
+            expires_at(30),
+        ]
+        .into_iter()
+        .map(|label| labels.intern(label).unwrap())
+        .collect();
+        all.push(labels.intern(unit).unwrap());
+        for a in &all {
+            for b in &all {
+                let joined = labels.join_ids(a, b).unwrap();
+                assert_eq!(labels.join_ids(b, a), Ok(joined.clone()));
+                for c in &all {
+                    let rest = labels.join_ids(b, c).unwrap();
+                    assert_eq!(labels.join_ids(&joined, c), labels.join_ids(a, &rest));
+                }
+            }
+        }
+        let written = labels.intern(with(Label::default(), &[author])).unwrap();
+        let public = labels.public();
+        for other in [&written, &public] {
+            assert_eq!(labels.join_ids(&written, other), Ok(public.clone()));
+        }
+    }
+
     #[test]
     fn rejects_disjunctive_expiry_before_normalizing_a_label() {
         let mut dictionary = LabelDictionary::new();

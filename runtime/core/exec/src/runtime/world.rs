@@ -575,7 +575,7 @@ pub struct World {
 }
 
 /// The explicit fields and complete upstream order saved at a window cursor.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct QueryCursor {
     pub fields: PlanTable<FieldId, Datum>,
     pub input_order: Rc<QueryOrder>,
@@ -583,7 +583,7 @@ pub struct QueryCursor {
 }
 
 /// The stable order position produced by an upstream query operator.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum QueryOrder {
     Scan {
         occurrence: Option<u64>,

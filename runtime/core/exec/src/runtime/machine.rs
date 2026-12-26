@@ -22,11 +22,15 @@ mod seek;
 use crate::eval::{EvalCounters, Evaluator};
 #[cfg(not(target_arch = "wasm32"))]
 mod projection;
+#[cfg(not(target_arch = "wasm32"))]
+mod repeated;
 mod state;
 pub(crate) use positions::Positions;
 use positions::Searched;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use projection::Projection;
+#[cfg(not(target_arch = "wasm32"))]
+pub use repeated::{CallCounts, RepeatedCalls};
 
 use commonfabric_core_ir::plan::MAX_CALLS;
 const MAX_FRAMES: usize = 64;
@@ -371,6 +375,12 @@ struct Machine<'p, 'e, 'k> {
     #[cfg(not(target_arch = "wasm32"))]
     display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     handed: Option<Handed>,
+    /// The calls whose results this run uses again.
+    #[cfg(not(target_arch = "wasm32"))]
+    repeated: Option<Rc<repeated::Calls>>,
+    /// Set by a call that depends on more than its arguments.
+    #[cfg(not(target_arch = "wasm32"))]
+    varies: std::cell::Cell<bool>,
 }
 
 /// What the statements of each function of a view can do, once something has
@@ -488,11 +498,18 @@ pub(crate) fn execute(
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
+        repeated: evaluator
+            .repeated_calls
+            .filter(|_| handler.is_none() && editor.is_none() && query.display_reads.is_none())
+            .map(|calls| calls.of(evaluator.plan.hash())),
+        #[cfg(not(target_arch = "wasm32"))]
         display_reads: query.display_reads,
         handed: query.handed,
         legacy_reasons,
         isolated: evaluator.isolated && handler.is_none(),
         reached: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        varies: Default::default(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -1121,7 +1138,12 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(result)
     }
 
+    #[cfg(target_arch = "wasm32")]
     fn evaluate(&mut self, function: FunctionId, args: Vec<Slot>, calls: usize) -> Step<Datum> {
+        self.compute(function, args, calls)
+    }
+
+    fn compute(&mut self, function: FunctionId, args: Vec<Slot>, calls: usize) -> Step<Datum> {
         if calls >= MAX_CALLS {
             return Err(RunFault::CallDepth.into());
         }

@@ -445,6 +445,8 @@ pub(crate) fn view_image(
         .map(|p| constant_datum(p, &labels.public()))
         .collect::<Vec<_>>();
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
+    let calls = Default::default();
+    let eval = &eval.with_repeated_calls(eval.repeated_calls.unwrap_or(&calls));
     let mut image = views::Image::new();
     let walked = views::walk(plan, request, |id, nested| {
         if let Some(window) = nested

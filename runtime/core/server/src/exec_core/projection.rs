@@ -789,6 +789,8 @@ impl Read<'_> {
             }
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
+            // The mounted instances are parts of the same page.
+            let calls = Default::default();
             let request = &demand.subscription.clone();
             let params = request
                 .params
@@ -891,6 +893,7 @@ impl Read<'_> {
                 evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
+                evaluator.repeated_calls = Some(&calls);
                 // The template walk returns only evaluator refusals. Carry a
                 // storage failure back to the enclosing snapshot unchanged.
                 let mut page_error = None;
@@ -1199,7 +1202,7 @@ impl Read<'_> {
                     && world.visible(&display, dictionary);
                 return Err(Box::new(failure.reached(bound, visible)));
             }
-            let evaluator = Evaluator::new(
+            let mut evaluator = Evaluator::new(
                 verified,
                 world,
                 &session,
@@ -1207,6 +1210,7 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
+            evaluator.repeated_calls = Some(&calls);
             let mut parts = Default::default();
             let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.

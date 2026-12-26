@@ -3,6 +3,7 @@ use super::*;
 use commonfabric_core_exec::{
     Reference,
     eval::{DerivationCounters, QueryOutput},
+    runtime::{Limit, RepeatedCalls},
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
@@ -160,6 +161,38 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         (output.unwrap(), skipped.into_inner())
     }
 
+    /// Evaluates the list as a paint does. Each function call that is equal to
+    /// one in `calls` uses its result. Returns the list, or its limit, and the
+    /// fuel that its functions used.
+    #[allow(clippy::type_complexity)]
+    pub fn paint(
+        &mut self,
+        calls: Option<&RepeatedCalls>,
+        fuel: u64,
+    ) -> (Result<Vec<(Id, Datum)>, Option<(Limit, u64)>>, u64) {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let mut evaluator = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        evaluator.repeated_calls = calls;
+        let query = self.query();
+        let mut counts = EvalCounters::default();
+        let output = evaluator.query(query, &[], &mut self.labels, fuel, &mut counts);
+        let rows = output.map(|output| {
+            let rows = output.rows.into_iter();
+            rows.map(|row| (row.id, row.record)).collect()
+        });
+        (rows.map_err(|_| counts.limit), counts.function_steps)
+    }
+
     /// Evaluates the list by the shortcuts, by plain interpretation, and by the
     /// reference interpreter, which have to agree.
     pub fn list(&mut self) -> Result<QueryOutput, Refusal> {
@@ -189,6 +222,14 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             (output.existence.clone(), rows.collect::<Vec<_>>())
         };
         assert_eq!(direct.as_ref().map(parts), plain.as_ref().map(parts));
+        evaluator.derivations = None;
+        let calls = RepeatedCalls::default();
+        evaluator.repeated_calls = Some(&calls);
+        for _ in 0..2 {
+            let repeated = run(&evaluator);
+            assert_eq!(direct.as_ref().map(parts), repeated.as_ref().map(parts));
+        }
+        evaluator.repeated_calls = None;
         let expected = oracle_query(&evaluator, query, &[], &mut self.labels).result;
         match (&direct, expected) {
             (Ok(output), Ok(expected)) => {

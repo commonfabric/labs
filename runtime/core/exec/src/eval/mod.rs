@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime::RepeatedCalls;
 use crate::runtime::{ExecutionOrigin, Limit, Run, RunFault, SnapshotReader, Staged, execute};
 use crate::{
     Datum, Refusal, RowKey, Value, VerifiedPlan, World,
@@ -226,6 +228,10 @@ pub struct Evaluator<'a> {
     pub(crate) instance_scoped: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_search: Option<&'a postings::Prepared>,
+    /// The calls that the paint has computed so far. Evaluators of the same
+    /// paint share them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub repeated_calls: Option<&'a RepeatedCalls>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) empty_rooms: Option<&'a PlanTable<QueryId, PlanKeys<FieldUse>>>,
     pub(crate) depth: usize,
@@ -241,6 +247,15 @@ impl<'a> Evaluator<'a> {
     pub fn with_postings<'b>(&'b self, postings: &'b postings::Postings<'b>) -> Evaluator<'b> {
         Evaluator {
             postings: Some(postings),
+            ..*self
+        }
+    }
+
+    /// Uses the results of equal calls that the same paint has computed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_repeated_calls<'b>(&'b self, calls: &'b RepeatedCalls) -> Evaluator<'b> {
+        Evaluator {
+            repeated_calls: Some(calls),
             ..*self
         }
     }
@@ -302,6 +317,8 @@ impl<'a> Evaluator<'a> {
             instance_scoped: false,
             #[cfg(not(target_arch = "wasm32"))]
             prepared_search: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            repeated_calls: None,
             delivered: None,
             empty_rooms: None,
             depth: 0,

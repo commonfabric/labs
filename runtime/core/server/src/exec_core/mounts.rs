@@ -701,6 +701,7 @@ fn mount(
         &bindings,
         &authority,
     );
+    child.repeated_calls = eval.repeated_calls;
     let sub = BrowserSubscription {
         id: request.id,
         space: request.space.clone(),

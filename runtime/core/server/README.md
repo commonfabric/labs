@@ -374,6 +374,14 @@ when measuring indexed read costs. It does not apply to projections over already
 resident inputs. The server reads the setting once at startup. It has no field
 in the configuration file.
 
+Within one paint of a page, the server computes a call of a pure function once
+and uses the result for each later call with the same arguments and labels. Set
+`CF_CHECK_CALLS` to any value to compute these later calls too. The server
+panics if one of them differs from the kept result in its value, labels, fuel or
+allocation. A build with debug assertions, such as that of the tests, always
+does so. Leave it unset when measuring what a page costs. It also has no field
+in the configuration file.
+
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
 origin such as `https://example.ts.net:8090` can be supplied with
