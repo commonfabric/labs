@@ -649,12 +649,23 @@ being current, such as a grant not having been revoked.
 
 An exported view has a _contract_: its fields by permanent identifier, with
 their types and whether each may be empty; what identifies a row; its
-parameters and their types; its order; its row mode; and the labels its
-fields may carry.
+parameters and their types; its row mode; and the labels its fields may
+carry. A row has the identity of the stored row that it comes from, or a key
+that an operator computes. An upgrade keeps which of the two it is, and for
+a key also the operator and the type of the key. How the key is computed and
+the order of the rows are not part of the contract. The label of each column
+is. Where it names the stored fields that the column is read from, a list
+that reads other fields does not fit. An element of a computed list is a
+value, and a consumer that keeps one keeps a copy and no reference. If the key
+is computed in another way, each element is a new one, without the state of an
+earlier element (DATA-41). The same can happen to a row that a union has more
+than once, for each time after the first ([VIEW-87](07-queries-views-and-rules.md)).
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
-  consumer's plan expects fails the binding. If a provider passes on the
+  consumer's plan expects fails the binding. The order of an exported list
+  is not part of the contract. An upgrade may change it, and a consumer that
+  needs an order sorts the rows itself. If a provider passes on the
   exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
   the space, or that the check cannot follow for another reason, an upgrade
   is checked against what the provider declares for that input. A verb whose
@@ -809,8 +820,10 @@ Label identifiers are local to a space
   or changes what identifies a row, fails the binding. Replacing a field
   of an exported record with another of the same type and position fails
   it too, and a save that would do so is refused with the name of a consumer
-  bound in the provider's space. A foreign left join distinguishes no match
-  from a match whose field is empty.
+  bound in the provider's space. An upgrade that changes the order of a view
+  is installed, and an open page of a consumer then shows each row once, in
+  the new order. A foreign left join distinguishes no match from a match
+  whose field is empty.
 - **T-XSPACE-3. Field labels.** A row with one field written by one author
   with verified integrity and another field written by a second author
   without it is read through a companion. The first field is shown and the

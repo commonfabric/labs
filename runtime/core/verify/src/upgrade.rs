@@ -1464,30 +1464,58 @@ pub fn same_parameters(
         })
 }
 
+/// The order of the rows is not part of the contract (XSPACE-37).
 fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
     let (a, b) = (&old.queries[&from], &new.queries[&to]);
-    a.identity == b.identity
-        && a.row_set_mode == b.row_set_mode
+    a.row_set_mode == b.row_set_mode
         && same_parameters(old, &a.parameters, new, &b.parameters)
-        && order(old, a).eq(order(new, b))
+        && same_identity(old, a, new, b)
 }
 
-#[derive(PartialEq)]
-enum OrderingRule<'a> {
-    Window(&'a [OrderKey], &'a Direction),
-    Sort(&'a Function),
-}
-
-// Compare the order independently of the input edge's local row type.
-fn order<'a>(
-    plan: &'a ExecutablePlan,
-    query: &'a QueryDef,
-) -> impl Iterator<Item = OrderingRule<'a>> {
-    query.nodes.iter().filter_map(|node| match &node.operator {
-        Operator::Window { spec, .. } => Some(OrderingRule::Window(&spec.order, &spec.direction)),
-        Operator::Sort { compare, .. } => {
-            Some(OrderingRule::Sort(&plan.functions[compare.0 as usize]))
-        }
-        _ => None,
-    })
+/// Compares what identifies the rows of two queries. A row that comes from a
+/// stored one has its identity, whichever step of the query reads it. If a union
+/// has the row again, that one gets a new identity when the step moves. A
+/// computed key is compared by its type. The numbers of steps and functions move
+/// when the pattern changes elsewhere.
+fn same_identity(old: &PlanSchema<'_>, a: &QueryDef, new: &PlanSchema<'_>, b: &QueryDef) -> bool {
+    use ElementIdentity::*;
+    let reads = |query: &QueryDef, node: &NodeId| {
+        let node = query.nodes.get(node.0 as usize);
+        node.is_some_and(|node| {
+            matches!(
+                node.operator,
+                Operator::Scan { .. } | Operator::Input { .. } | Operator::Union { .. }
+            )
+        })
+    };
+    let same_key = |x: &FunctionId, y: &FunctionId| {
+        let made = |plan: &PlanSchema<'_>, id: &FunctionId| {
+            let signature = plan.functions.get(id.0 as usize)?.signature;
+            match plan.types.get(signature.0 as usize)? {
+                TypeDef::Signature { result, .. } => Some(*result),
+                _ => None,
+            }
+        };
+        made(old, x)
+            .zip(made(new, y))
+            .is_some_and(|(x, y)| old.accepts_export(x, new, y) && new.accepts_export(y, old, x))
+    };
+    match (&a.identity, &b.identity) {
+        (Input { from: x }, Input { from: y }) => x == y || reads(a, x) && reads(b, y),
+        (Group { key: x, site: s }, Group { key: y, site: t })
+        | (Distinct { key: x, site: s }, Distinct { key: y, site: t }) => s == t && same_key(x, y),
+        (
+            SubKey {
+                from: v,
+                key: x,
+                site: s,
+            },
+            SubKey {
+                from: w,
+                key: y,
+                site: t,
+            },
+        ) => v == w && s == t && same_key(x, y),
+        (x, y) => x == y,
+    }
 }
