@@ -11,6 +11,10 @@ const fail = (names: string[]): string => { names.push("a"); if (names.length < 
 const longest = (a: string[], b: string[]): string => { let l = a; if (b.length > l.length) l = b; return l.join(""); };
 const long = (text: string): void => { const all: string[] = []; all.push(text); if (all.length > 3) throw new Error("long"); };
 const parse = (text: string): void => { parsed(text); };
+const list = (text: string): string[] => { if (text === "z") throw new Error("z"); return [text]; };
+const chars = (text: string): string[] => [...text];
+const named = (names: string[]): void => { let all = names; if (all.length > 3) throw new Error("long"); };
+const held = (names: string[]): void => { const all: string[][] = []; all.push(names); if (all.length > 3) throw new Error("long"); };
 const few = (numbers: number[], rank: number): void => { if (rank > 9) throw new Error("rank"); };
 "#;
 
@@ -117,6 +121,19 @@ fn the_values_of_a_row_stay_public_beside_a_statement_on_public_values() {
     }
 }
 
+/// A fault: no label requires that `rank` is private here. Whether the row ends
+/// depends on public data only, but the branch label also has the private values
+/// that were computed before that statement. It should be `[true, false]`.
+#[test]
+fn a_statement_on_public_values_after_a_private_one_takes_too_much() {
+    let item = "const rank = size(t.rank); const word = kind(t.text); check(String(t.rank)); return <div><b>{rank}</b><i>{word}</i></div>;";
+    for text in ["a", "z"] {
+        let columns = shown(item, text);
+        let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
+        assert_eq!(public, [false, false], "{text}");
+    }
+}
+
 /// Whether a statement can end the row does not depend on what a private value
 /// put into a collection or a variable.
 #[test]
@@ -196,12 +213,24 @@ fn a_list_that_nothing_changes_stays_public() {
 }
 
 /// A function that only checks its argument ends the row also if the argument
-/// is not available.
+/// is not available, and if the function gives it another name or puts it into a
+/// list of its own.
 #[test]
 fn a_check_of_an_unavailable_value_does_not_count_as_passed() {
-    for check in ["check(word);", "long(word);"] {
+    for (word, check) in [
+        ("strict(t.text)", "check(word);"),
+        ("strict(t.text)", "long(word);"),
+        ("list(t.text)", "named(word);"),
+        ("list(t.text)", "held(word);"),
+        // It fails itself.
+        (r#"chars(t.text === "z" ? "abcd" : "a")"#, "named(word);"),
+        (
+            "t.text",
+            "for (const one of [...word]) { if (one === \"z\") check(\"a\"); seen.add(one); }",
+        ),
+    ] {
         let item = format!(
-            "const word = strict(t.text); {check} return <div><b>{{size(t.rank)}}</b></div>;"
+            "const seen = new Set<string>(); const word = {word}; {check} return <div><b>{{size(t.rank)}}</b></div>;"
         );
         let fails = shown(&item, "z");
         assert!(
@@ -332,4 +361,18 @@ fn two_statements_tell_nothing_about_a_private_value() {
         }
     }
     assert!(open > 150, "{open}");
+}
+
+/// A statement with a `throw` of its own ends the row also if its condition is
+/// not available, although it could have changed something instead.
+#[test]
+fn a_condition_that_fails_before_a_throw_ends_the_row() {
+    let check = r#"if (strict(t.text) === "sa") { throw new Error("a"); } else { seen.add("x"); }"#;
+    let item = format!(
+        "const seen = new Set<string>(); {check} return <div><b>{{size(t.rank)}}</b></div>;"
+    );
+    let [thrown, failed, passed] = ["a", "z", "b"].map(|text| shown(&item, text));
+    assert_eq!(failed, thrown);
+    assert!(failed[0].0.contains("Reason") && !failed[0].1, "{failed:?}");
+    assert_eq!(passed, [("large".into(), false)]);
 }

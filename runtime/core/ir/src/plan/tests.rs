@@ -3092,15 +3092,30 @@ fn an_instruction_reports_the_variables_that_its_blocks_assign() {
     }
 }
 
-/// `Changes::may_end_view` for an instruction that another one or two enclose.
+/// `Writes::can_end` for an instruction that another one or two enclose.
 #[test]
 fn an_instruction_reports_whether_a_view_can_end_there() {
-    let types = [TypeDef::String];
+    let types = [TypeDef::Array { element: TypeId(1) }, TypeDef::String];
+    let functions = [Function {
+        signature: TypeId(0),
+        kind: FunctionKind::Pure,
+        locals: vec![],
+        body: ends(Exit::Return { value: None }),
+        effects: EffectSummary::default(),
+        calls: PlanKeys::default(),
+        result_label: LabelExpr::Join { terms: vec![] },
+    }];
     let ends_at = |result, operation: &Operation| {
-        let operation = operation.clone();
-        Changes::new(&[], &types).may_end_view(&Instruction { result, operation }, &[], &[])
+        let body = Block {
+            instructions: vec![Instruction {
+                result,
+                operation: operation.clone(),
+            }],
+            ..ends(Exit::Return { value: None })
+        };
+        Writes::of(&functions, &types, &body).can_end(&body.instructions[0])
     };
-    let string = Some(TypeId(0));
+    let string = Some(TypeId(1));
     let call = |result| Instruction {
         result,
         operation: Operation::Call {
@@ -3177,6 +3192,30 @@ fn an_instruction_reports_whether_a_view_can_end_there() {
     assert!(ends_at(None, &call(None).operation));
     assert!(!ends_at(string, &call(None).operation));
     assert!(!ends_at(None, &set().operation));
+    // Too much code to follow counts as code that can end the view.
+    for (length, ends) in [(100, false), (MAX_WRITE_STEPS as usize, true)] {
+        let mut long = vec![call(string); length];
+        long.push(set());
+        let outer = &enclosed(&block(long, done()))[0];
+        assert_eq!(ends_at(None, outer), ends, "{length}");
+    }
+    // It changes a list that a variable held before it, but not one of its own.
+    let list = |operation| Instruction {
+        result: Some(TypeId(0)),
+        operation,
+    };
+    let pop = || Instruction {
+        result: None,
+        operation: Operation::ArrayPop { array: value },
+    };
+    for (made, expected) in [
+        (Operation::LocalGet { local }, false),
+        (Operation::ArrayNew { elements: vec![] }, true),
+    ] {
+        for outer in enclosed(&block(vec![list(made), pop()], done())) {
+            assert_eq!(ends_at(None, &outer), expected, "{outer:?}");
+        }
+    }
 }
 
 // A policy on data names its module's rules by this digest. Rules that differ

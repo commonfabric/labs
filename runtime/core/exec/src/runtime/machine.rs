@@ -200,6 +200,8 @@ struct Frame<'a> {
     /// What decided that the function of a view goes on after its instructions
     /// that can end it. One that gives no value can (VIEW-79).
     reached: Option<TimedLabel>,
+    /// What the statements of a view can do, once something has asked for it.
+    writes: Option<Rc<Writes>>,
 }
 
 impl<'a> Frame<'a> {
@@ -223,6 +225,7 @@ impl<'a> Frame<'a> {
             control_dependent: false,
             view: false,
             reached: None,
+            writes: None,
         })
     }
 

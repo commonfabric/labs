@@ -116,16 +116,16 @@ impl Lower<'_, '_> {
 
     /// Whether an instruction can end the function (VIEW-79). Nobody gets what
     /// stands after it then, and what stands before it can show that it did not.
-    pub(super) fn can_end(&self, f: &Frame) -> bool {
-        let functions = &self.plan.functions;
-        let changes = || Changes::new(functions, &self.plan.types);
-        let locals = changes().holding(&functions[f.id.0 as usize].locals);
-        let mut held = changes().holding(&f.block.parameters);
-        f.block.instructions.iter().any(|ins| {
-            let ends = changes().may_end_view(ins, &held, &locals);
-            held.extend(ins.result.map(|ty| changes().holds(ty)));
-            ends
-        })
+    pub(super) fn can_end(&mut self, f: &Frame) -> Result<bool> {
+        let instructions = &f.block.instructions;
+        if instructions.iter().all(|ins| ins.result.is_some()) {
+            return Ok(instructions
+                .iter()
+                .any(|ins| ins.operation.may_leave_block()));
+        }
+        let writes = Writes::of(&self.plan.functions, &self.plan.types, &f.block);
+        self.graph.budget.charge(&f.file, writes.steps() as usize)?;
+        Ok(instructions.iter().any(|ins| writes.can_end(ins)))
     }
 
     /// Which of the `columns` can be computed before the rest of a block. `values`
@@ -143,7 +143,7 @@ impl Lower<'_, '_> {
         mut columns: Set<u32>,
     ) -> Result<Movable> {
         let block = &f.block;
-        if self.can_end(f) {
+        if self.can_end(f)? {
             return Ok(Default::default());
         }
         let needs: Vec<_> = values

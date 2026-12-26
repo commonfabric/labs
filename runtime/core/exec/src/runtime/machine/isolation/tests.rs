@@ -140,12 +140,21 @@ type Shown = { kept: string; list: string[]; word: string };
         // The function does not go on without the text.
         ("note(text);", [false, false, false]),
     ] {
-        let functions = format!(
+        let whole = format!(
             r#"{functions}const whole = (text: string): Shown => {{ const kept = "k"; const list = ["a"]; let word = "w"; {statements} return {{ kept, list, word }}; }};"#
         );
-        for text in ["a", "b"] {
-            let (shown, public) = run_whole(&functions, text, private.clone());
-            let Value::Record(fields) = &*shown.value else {
+        let rows = whole.replace("): Shown =>", "): Shown[] =>").replace(
+            "return { kept, list, word }",
+            "return [{ kept, list, word }]",
+        );
+        let texts = ["a", "b"].into_iter();
+        for (text, functions) in texts.flat_map(|text| [(text, &whole), (text, &rows)]) {
+            let (shown, public) = run_whole(functions, text, private.clone());
+            let row = match &*shown.value {
+                Value::Array(rows) => &rows[0],
+                _ => &shown,
+            };
+            let Value::Record(fields) = &*row.value else {
                 panic!("{statements}: {shown:?}")
             };
             let open: Vec<_> = fields.values().map(|v| v.label == public).collect();
