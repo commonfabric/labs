@@ -1,6 +1,7 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
+import { eventPlace } from "./place.ts";
 import {
   ownsActivationPath,
   type PressRefusal,
@@ -1843,10 +1844,9 @@ function payloadValue(
   name: string,
 ) {
   if (!element.localName.includes("-")) {
-    if (
-      event.type === "pointermove" && (name === "x" || name === "y") &&
-      typeof PointerEvent !== "undefined" && event instanceof PointerEvent
-    ) return event[name];
+    if (name === "fractionX" || name === "fractionY") {
+      return eventPlace(element, event)?.[name];
+    }
     return enteredValue(element, event, name);
   }
   if (!Object.is(event.target, element) || !(event instanceof CustomEvent)) {

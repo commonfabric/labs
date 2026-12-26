@@ -722,7 +722,9 @@ impl Runner<'_> {
         };
         let supplier = self.supplier(actor)?;
         let (view, projection) = self.control_projection(actor, index)?;
-        let plan = self.instances[index].plan.verified();
+        // A press can send several events, so the runner stays free for them.
+        let installed = self.instances[index].plan.clone();
+        let plan = installed.verified();
         let tree = Tree::render(&plan, &projection, view, self.labels.public())?;
         let mut found = tree
             .controls
@@ -760,6 +762,15 @@ impl Runner<'_> {
                 visible()
             ));
         }
+        // The remove button that a chip draws has no tag.
+        let component = tag.is_empty() || tag.contains('-');
+        if matches!(action, Activation::Press(Some(_))) && component {
+            return Err(format!(
+                "`at` needs a native element, and {} {name:?} belongs to a component, which sends \
+                 no place",
+                target.role
+            ));
+        }
         if let Some(contract) = review {
             let output = projection[&(plan.views[&view].query, 0)].as_ref();
             let root = &output.map_err(|_| "missing view")?.rows[0];
@@ -780,7 +791,7 @@ impl Runner<'_> {
             .values()
             .any(|binding| matches!(binding.target, EventBindingTarget::Reviewed { .. }));
         if reviewed
-            && matches!(action, Activation::Press)
+            && matches!(action, Activation::Press(_))
             && let Some(attr) = attributes.get(&Text::from("disabled"))
         {
             let disabled = match attr {
@@ -793,7 +804,48 @@ impl Runner<'_> {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
-        if let (Activation::Press, Some(presses), None) = (action, presses, review) {
+        // A pointer also goes down and up on a native element, at its place. The
+        // element's own click has that place too, and the click then toggles a
+        // collapsible. A reviewed click follows on its own path.
+        let mut presses = presses.clone();
+        let mut then_review = false;
+        if let Activation::Press(Some([x, y])) = action
+            && !tag.contains('-')
+        {
+            let place = Map::from([
+                ("fractionX".to_string(), json!(x)),
+                ("fractionY".to_string(), json!(y)),
+            ]);
+            let own = |event: &str| {
+                let binding = events.get(&Text::from(event))?;
+                let data = place.clone();
+                Some(PressEvent {
+                    binding,
+                    data,
+                    kept: None,
+                })
+            };
+            let mut pointed: Vec<_> = ["pointerdown", "pointerup"]
+                .into_iter()
+                .filter_map(own)
+                .collect();
+            if let Some(clicks) = presses {
+                pointed.extend(clicks.into_iter().map(|mut press| {
+                    if events.values().any(|e| std::ptr::eq(e, press.binding)) {
+                        press.data.clone_from(&place);
+                    }
+                    press
+                }));
+                presses = Some(pointed);
+            } else {
+                then_review = reviewed;
+                if !reviewed {
+                    pointed.extend(own("click"));
+                }
+                presses = (!pointed.is_empty()).then_some(pointed);
+            }
+        }
+        if let (Activation::Press(_), Some(presses), None) = (action, presses, review) {
             // Each event the press sends is its own gesture, as in the
             // browser. They read the row as the press found it, and the
             // first one refused ends the press.
@@ -828,10 +880,12 @@ impl Runner<'_> {
                                 next = json!(*state);
                                 &next
                             } else {
-                                press
-                                    .data
-                                    .get(&name)
-                                    .ok_or_else(|| format!("missing field {name}"))?
+                                match press.data.get(&name) {
+                                    Some(sent) => sent,
+                                    // As in the browser, the event has no such value.
+                                    None if fields[&id].optional => continue,
+                                    None => return Err(format!("missing field {name}")),
+                                }
                             };
                             value::datum(&plan, fields[&id].ty, v, &tree.public)?
                         }
@@ -850,10 +904,12 @@ impl Runner<'_> {
                 let committed = matches!(disposition, Disposition::Committed { .. });
                 outcome = Some(disposition);
                 if !committed {
-                    break;
+                    return Ok(outcome);
                 }
             }
-            return Ok(outcome);
+            if !then_review {
+                return Ok(outcome);
+            }
         }
         let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
         let draft = if send {
@@ -921,7 +977,7 @@ impl Runner<'_> {
                     handler,
                     node,
                     discloses,
-                } if matches!(action, Activation::Press) => {
+                } if matches!(action, Activation::Press(_)) => {
                     let definition = &plan.templates[template];
                     let (_, contract) = definition
                         .reviewed_action(*node, &plan.constants)
@@ -964,7 +1020,7 @@ impl Runner<'_> {
                     EventArgument::Column { field } => row.field(*field).map_err(debug)?.clone(),
                     EventArgument::Constant { value } => tree.constant(*value)?,
                     EventArgument::Payload { name } => {
-                        let v = match (&value, payload) {
+                        let sent = match (&value, payload) {
                             (Some(v), _) => Some(v),
                             (_, []) => self.staged.get(&(actor, index, Draft::Field(text(name)))),
                             (_, fields)
@@ -973,8 +1029,12 @@ impl Runner<'_> {
                                 self.staged.get(&key)
                             }
                             _ => None,
-                        }
-                        .ok_or_else(|| format!("missing field {}", text(name)))?;
+                        };
+                        let v = match sent {
+                            Some(sent) => sent,
+                            None if fields[&id].optional => continue,
+                            None => return Err(format!("missing field {}", text(name))),
+                        };
                         value::datum(&plan, fields[&id].ty, v, &supplier)?
                     }
                     _ => return Err("unresolved event argument".into()),

@@ -1439,6 +1439,94 @@ export const joined = test("joined", t => {
 }
 
 #[test]
+fn a_press_at_a_place_differs_from_one_with_the_keyboard() {
+    let main = r#"import {type Default, handler, pattern, type PatternState, type TrustedActionWrite, UI} from "@commonfabric/pattern-language";
+type State = {
+  log: Default<string, "">; pins: Default<number, 0>; folds: Default<number, 0>;
+  kept: TrustedActionWrite<Default<string, "">, typeof keep, "Keep", "Map">;
+};
+const pin = handler<{ x?: number; y?: number }, Pick<State, "log">>((e, s) => {
+  s.log = e.x === undefined ? "no place" : `${e.x} ${e.y ?? 0}`;
+});
+const down = handler<{ fractionX?: number }, Pick<State, "pins">>((e, s) => { s.pins = e.fractionX ?? 0; });
+const fold = handler<void, Pick<State, "folds">>((_, s) => { s.folds = s.folds + 1; });
+const keep = handler<void, Pick<State, "kept" | "log">>((_, s) => { s.kept = "kept"; });
+export default pattern((s: PatternState<State>) => {
+  const put = pin(s);
+  return {
+    log: s.log,
+    pins: s.pins,
+    folds: s.folds,
+    kept: s.kept,
+    [UI]: <main>
+      <button aria-label="Map" onPointerDown={down(s)}
+        onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+      <cf-collapsible oncf-toggle={fold(s)}>
+        <button slot="trigger" aria-label="Fold" onPointerDown={down(s)}
+          onClick={(e) => put({ x: e.fractionX, y: e.fractionY })} />
+      </cf-collapsible>
+      <section data-ui-pattern="Map" data-ui-event-integrity="Map">
+        <button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={keep(s)}>Keep</button>
+        <p>{s.log}</p>
+      </section>
+    </main>,
+  };
+});"#;
+    let tests = r#"import {button, test} from "@commonfabric/pattern-language/test";
+import Page from "./main.tsx";
+export const places = test("places", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Map"), { at: [0.25, 0.75] }),
+    ada.sees(page.log, "0.25 0.75"),
+    ada.sees(page.pins, 0.25),
+    ada.presses(button("Map")),
+    ada.sees(page.log, "no place"),
+    ada.sees(page.pins, 0.25),
+  ];
+});
+export const trigger = test("a trigger", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Fold"), { at: [0.5, 0.125] }),
+    ada.sees(page.log, "0.5 0.125"),
+    ada.sees(page.pins, 0.5),
+    ada.sees(page.folds, 1),
+  ];
+});
+export const reviewed = test("a reviewed button", t => {
+  const ada = t.owner("Ada");
+  const page = Page({});
+  return [
+    ada.presses(button("Keep"), { at: [0.5, 0.5] }),
+    ada.sees(page.kept, "kept"),
+    ada.sees(page.pins, 0.5),
+  ];
+});"#;
+    let report = list_test(main, tests);
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+
+    // A component sends no place, so the step does not pass without one.
+    let native = r#"<button data-ui-action="Keep" discloses={[s.log]} onPointerDown={down(s)}
+          onClick={keep(s)}>Keep</button>"#;
+    let component = r#"<cf-button data-ui-action="Keep" discloses={[s.log]}
+          onClick={keep(s)}>Keep</cf-button>"#;
+    // A chip draws its remove button itself.
+    let chip = r#"<cf-chip label="Keep" removable oncf-remove={fold(s)} />"#;
+    let chip = format!("{native}{chip}");
+    let removed = tests.replace(r#"button("Keep")"#, r#"button("Remove Keep")"#);
+    assert!(main.contains(native));
+    for (element, tests) in [(component, tests), (chip.as_str(), removed.as_str())] {
+        let report = list_test(&main.replace(native, element), tests);
+        let message = "`at` needs a native element";
+        assert!(report.to_string().contains(message), "{report}");
+    }
+}
+
+#[test]
 fn array_inputs_render_in_order_and_the_pressed_item_supplies_its_argument() {
     let main = r#"import {type Default, handler, pattern, type PatternState, UI} from "@commonfabric/pattern-language";
 type State = { labels: Default<string[], []>; scores: number[]; chosen: Default<string, ""> };

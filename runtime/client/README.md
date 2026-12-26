@@ -407,8 +407,11 @@ requests it.
 - A native `input`, `textarea` or `select` supplies the event's `type` on its
   own `input` and `change` events. Checkbox and radio inputs supply only
   `checked` and `type`. Other inputs, textareas and selects supply `value` and
-  `type`. Native pointer movement supplies `x` and `y` for presence. Clicking or
-  focusing a control supplies none of its contents.
+  `type`. A click and a pointer's press, release and move on a native element
+  supply `fractionX` and `fractionY`, the place in that element. An activation
+  with the keyboard, by a screen reader or through a label has no place. An
+  optional field of the handler is then absent. Clicking or focusing a control
+  supplies none of its contents.
 - A component supplies only its own event's fields listed in `EVENT_DATA` in
   [the renderer](src/render/renderer.ts). Other tags, events and fields supply
   no scalar detail. The renderer ignores a nested control's edits and custom
