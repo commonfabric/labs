@@ -75,10 +75,24 @@ impl Lower<'_, '_> {
         }
         let values: Vec<_> = computed.iter().map(|(field, v)| (*field, v.id)).collect();
         let may_move = columns.intersection(&public).copied().collect();
-        let (mut first, early) = self.movable(arm, &parts, &values, may_move)?;
+        let Movable {
+            columns: mut first,
+            early,
+            changes,
+        } = self.movable(arm, &parts, &values, may_move)?;
+        // The arm keeps what the first part does not need, and what that needs.
+        let mut kept: Set<_> = (0..parts.uses.len())
+            .filter(|index| !early.contains(index))
+            .collect();
+        let used = kept.iter().flat_map(|&index| &parts.uses[index]).copied();
+        let late = computed.iter().filter(|(field, _)| !first.contains(field));
+        kept.extend(parts.needed(used.chain(late.map(|(_, value)| value.id))));
+        // What both parts need runs twice. A collection from before the condition
+        // would then change twice. One that the arm makes is made twice also.
+        let twice = |index| early.contains(index) && kept.contains(index);
         // What no value needs can still fail, and with it a rule or a handler
         // that reads the row. It stays in the arm, which computes a value.
-        if first.len() == computed.len() {
+        if first.len() == computed.len() || changes.iter().any(twice) {
             first.clear();
         }
         // What stays with a private value cannot move out of the condition.
@@ -90,13 +104,6 @@ impl Lower<'_, '_> {
         if first.is_empty() {
             return Ok(None);
         }
-        // The arm keeps what the first part does not need, and what that needs.
-        let mut kept: Set<_> = (0..parts.uses.len())
-            .filter(|index| !early.contains(index))
-            .collect();
-        let used = kept.iter().flat_map(|&index| &parts.uses[index]).copied();
-        let late = computed.iter().filter(|(field, _)| !first.contains(field));
-        kept.extend(parts.needed(used.chain(late.map(|(_, value)| value.id))));
         let mut front = arm.clone();
         for (frame, part, is_first) in [(&mut front, early, true), (arm, kept, false)] {
             let ids = arrange(&mut frame.block, part)?;
@@ -107,8 +114,7 @@ impl Lower<'_, '_> {
         Ok(Some((front, first)))
     }
 
-    /// Which of the `columns` can be computed before the rest of a block, and the
-    /// instructions that they need. `values` has every value that leaves the
+    /// Which of the `columns` can be computed before the rest of a block. `values` has every value that leaves the
     /// block, with its column.
     ///
     /// Nothing moves if an instruction can end the function (VIEW-79): one without
@@ -122,7 +128,7 @@ impl Lower<'_, '_> {
         parts: &Parts,
         values: &[(u32, ValueId)],
         mut columns: Set<u32>,
-    ) -> Result<(Set<u32>, Set<usize>)> {
+    ) -> Result<Movable> {
         let block = &f.block;
         if can_end(block) {
             return Ok(Default::default());
@@ -146,24 +152,30 @@ impl Lower<'_, '_> {
             .collect();
         let results = block.instructions.iter().filter_map(|ins| ins.result);
         let kinds: Vec<_> = block.parameters.iter().copied().chain(results).collect();
-        // Two parameters can hold one collection. A result that holds one from
-        // before it is found there.
+        let locals: Vec<_> = block.instructions.iter().map(read_locals).collect();
+        // Parameters and variables can hold one collection, so they are followed
+        // together. A result that holds one from before it is found there.
         let parameters = block.parameters.len();
-        let results = (parameters..kinds.len()).map(|id| id..id + 1);
-        for from in std::iter::once(0..parameters).chain(results) {
+        let results = (parameters..kinds.len()).map(|id| (id..id + 1, false));
+        let mut from_before = vec![];
+        for (from, before) in std::iter::once((0..parameters, true)).chain(results) {
             if columns.is_empty() {
                 break;
             }
             let mut holds = Changes::new(functions, types);
-            let kinds = kinds[..from.end].iter().enumerate();
-            let mut held: Vec<_> = kinds
+            let of_kind = kinds[..from.end].iter().enumerate();
+            let mut held: Vec<_> = of_kind
                 .map(|(id, ty)| from.contains(&id) && holds.holds(*ty))
                 .collect();
-            if !held.contains(&true) {
+            if !held.contains(&true) && !before {
                 continue;
             }
             // The first instruction after the one that gives it.
-            let maker = parts.makers[from.start];
+            let maker = if before {
+                None
+            } else {
+                parts.makers[from.start]
+            };
             let start = maker.map_or(0, |at| at + 1);
             self.graph
                 .budget
@@ -171,16 +183,28 @@ impl Lower<'_, '_> {
             let (mut used, mut changed) = (vec![], 0);
             for at in start..parts.uses.len() {
                 let ins = &block.instructions[at];
-                let uses = parts.uses[at].iter().any(|id| held[id.0 as usize]);
+                let mut uses = parts.uses[at].iter().any(|id| held[id.0 as usize]);
+                let mut effect = changes[at].effect(&ins.operation, &held, None);
+                for (local, ty) in locals[at].iter().filter(|_| before) {
+                    if holds.holds(*ty) {
+                        uses = true;
+                        let other = changes[at].effect(&ins.operation, &held, Some(*local));
+                        effect.changes |= other.changes;
+                        effect.gives |= other.gives;
+                    }
+                }
                 if uses {
                     used.push(at);
                 }
-                if changes[at].operation(&ins.operation, &held, None) {
+                if effect.changes {
                     changed = used.len();
+                    if before {
+                        from_before.push(at);
+                    }
                 }
                 held.extend(
                     ins.result
-                        .map(|ty| uses && holds.passes(&ins.operation, ty)),
+                        .map(|ty| effect.gives && holds.passes(&ins.operation, ty)),
                 );
             }
             let (needed, _) = used.split_at(changed);
@@ -213,7 +237,11 @@ impl Lower<'_, '_> {
             .filter(|(field, ..)| columns.contains(field))
             .flat_map(|(_, _, part)| part)
             .collect();
-        Ok((columns, early))
+        Ok(Movable {
+            columns,
+            early,
+            changes: from_before,
+        })
     }
 
     /// Moves the instructions that `columns` of the returned record need to the
@@ -229,7 +257,7 @@ impl Lower<'_, '_> {
         let parts = Parts::of(&mut f.block)?;
         let row = parts.row(&f.block).iter();
         let values: Vec<_> = row.map(|entry| (entry.field, entry.value)).collect();
-        let (_, early) = self.movable(f, &parts, &values, columns.clone())?;
+        let early = self.movable(f, &parts, &values, columns.clone())?.early;
         let block = &mut f.block;
         let mut order: Vec<_> = (0..block.instructions.len()).collect();
         order.sort_by_key(|index| !early.contains(index));
@@ -239,6 +267,16 @@ impl Lower<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// What can be computed before the rest of a block.
+#[derive(Default)]
+struct Movable {
+    columns: Set<u32>,
+    /// The instructions that the columns need.
+    early: Set<usize>,
+    /// All instructions that could change a collection from before the block.
+    changes: Vec<usize>,
 }
 
 /// Whether an instruction can end the function. Nobody gets what stands after it
@@ -318,6 +356,20 @@ impl Parts {
         }
         found
     }
+}
+
+/// The variables that an instruction reads, also in its own blocks, and their
+/// types.
+fn read_locals(ins: &Instruction) -> Map<LocalId, TypeId> {
+    let inner = nested(&ins.operation);
+    let inner = inner.into_iter().flat_map(|block| &block.instructions);
+    std::iter::once(ins)
+        .chain(inner)
+        .filter_map(|ins| match ins.operation {
+            Operation::LocalGet { local } => Some((local, ins.result?)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether an instruction uses a variable, or acts.
