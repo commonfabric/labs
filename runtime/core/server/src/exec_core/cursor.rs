@@ -392,10 +392,10 @@ pub fn reads_call(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
 #[derive(Default)]
 pub(super) struct BrowserInputs {
     pub provider: bool,
-    pub predicts: bool,
+    pub predicted: BTreeSet<ViewId>,
 }
 
-fn inspect(
+pub(super) fn inspect(
     plan: &ExecutablePlan,
     root: ViewId,
     resolve_relations: bool,
@@ -425,10 +425,11 @@ fn inspect(
             if let TemplateNode::Element { events, .. }
             | TemplateNode::Component { events, .. }
             | TemplateNode::Guest { events, .. } = node
-            {
-                inputs.predicts |= events
+                && events
                     .values()
-                    .any(|event| matches!(event.prediction, Prediction::Predict { .. }));
+                    .any(|event| matches!(event.prediction, Prediction::Predict { .. }))
+            {
+                inputs.predicted.insert(template.view);
             }
             match node {
                 TemplateNode::Fragment { children }

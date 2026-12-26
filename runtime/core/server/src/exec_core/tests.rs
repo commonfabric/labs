@@ -625,6 +625,20 @@ fn prepared_plan(
     ActingSession,
     SubscribeMessage,
 ) {
+    prepared_view(dir, plan, VIEW.0)
+}
+
+fn prepared_view(
+    dir: &std::path::Path,
+    plan: &ExecutablePlan,
+    view: u32,
+) -> (
+    ExecSpaceCore,
+    Store,
+    LabelStore,
+    ActingSession,
+    SubscribeMessage,
+) {
     let hash = write(dir, plan);
     let plans = Arc::new(PlanAssets::catalog(dir, hash, &[]).unwrap());
     let actor = ActingSession {
@@ -642,7 +656,8 @@ fn prepared_plan(
         .unwrap();
     core.open(&mut store).unwrap();
     let labels = LabelStore::open(&store).unwrap();
-    let request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
+    let mut request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
+    request.view = view;
     core.prepare_view(&mut store, &labels, actor, &request)
         .unwrap();
     (core, store, labels, actor, request)
@@ -1828,6 +1843,329 @@ fn a_directory_refuses_an_installation_without_its_program_unless_it_was_removed
         } else {
             assert_eq!(result, Err("Missing installed lineage".into()));
         }
+    }
+    Ok(())
+}
+
+/// Two readers can see the same titles even when one may not read the
+/// notes beside them. Only the reader of the entire list gets stored rows.
+#[test]
+fn a_short_list_releases_every_field_or_only_the_finished_view() -> HostResult<()> {
+    let compiled = compile(
+        r#"
+import { type AllowListingSkip, type Default, listWithSkip, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface State {
+  items: AllowListingSkip<Default<{ title: string; note?: string }[], []>>;
+}
+export const Page = pattern((s: PatternState<State>) => ({
+  [UI]: <main>{listWithSkip(s.items).map(i => <input value={i.title} />)}</main>
+}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let (&number, fields) = lock
+        .fields
+        .iter()
+        .find(|(_, fields)| fields.active.contains_key("note"))
+        .unwrap();
+    let relation = RelationId(number);
+    let list = key(&plan, relation);
+    let view = lock.views.active["entry#Page.[UI]"];
+    // The row identifiers depend on the database's instance key. Both worlds
+    // start from the same empty store so that only hidden data differs.
+    let seed = tempfile::tempdir()?;
+    let database = seed.path().join("db");
+    Store::open(&database)?.park()?;
+    let subscribe =
+        |hidden: Option<&str>,
+         hidden_rows: u8,
+         count: u8,
+         added: u8,
+         siblings: bool|
+         -> HostResult<_> {
+            let dir = tempfile::tempdir()?;
+            std::fs::copy(&database, dir.path().join("db"))?;
+            let (mut core, mut store, mut labels, actor, mut request) =
+                prepared_view(dir.path(), &plan, view);
+            request.include_changes = true;
+            let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+            let hash = executable_hash(&plan).unwrap();
+            let state = core.bindings.installations.get_mut(&instance).unwrap();
+            Arc::make_mut(&mut state.selection).directory = Some(
+                install::DirectoryInputs::unbound(instance, actor.principal, hash),
+            );
+            let private = labels.intern_labels(&mut store, &[private(&did(&[2; 32]))])?[0];
+            let indexes = store.indexes(list)?;
+            let write = |store: &mut Store, id, hidden: Option<&str>, withhold| {
+                let mut row = empty([id; 32], instance, 0, &indexes);
+                row.version = 1;
+                row.occurrence = Some((u64::from(id) * 100).to_be_bytes().to_vec());
+                row.fields
+                    .insert(fields.active["title"], Stored::text(&"Read".into()));
+                if let Some(note) = hidden {
+                    if !note.is_empty() {
+                        row.fields
+                            .insert(fields.active["note"], Stored::text(&note.into()));
+                    }
+                    row.field_labels.insert(fields.active["note"], private);
+                }
+                if withhold {
+                    row.labels.existence = private;
+                }
+                store.write(|w| w.upsert(list, &row))
+            };
+            for id in 1..=count {
+                write(&mut store, id, if id == 1 { hidden } else { None }, false)?;
+            }
+            for id in 100..100 + hidden_rows {
+                write(&mut store, id, None, true)?;
+            }
+            if siblings {
+                // Force the in-memory path with more than a page of rows
+                // from a sibling instance in the same relation.
+                store.write(|w| {
+                    for id in 150..210 {
+                        let mut row = empty([id; 32], [3; 32], 0, &indexes);
+                        row.version = 1;
+                        row.occurrence = Some(vec![id]);
+                        row.fields
+                            .insert(fields.active["title"], Stored::text(&"Other".into()));
+                        w.upsert(list, &row)?;
+                    }
+                    Ok(())
+                })?;
+                world::promote(
+                    &core.bindings.publication.dependencies,
+                    core.image.as_mut().unwrap(),
+                    &store,
+                    &plan,
+                    [relation].into(),
+                )?;
+            }
+            let mut worlds = Worlds::default();
+            let sequencer = Sequencer::open(&mut store, Default::default())?;
+            let read = CoreRead {
+                worlds: &mut worlds,
+                sequencer: &sequencer,
+                labels: &mut labels,
+            };
+            let ViewReply::Delivery(first) = core.subscribe(read, actor, request)? else {
+                panic!("Missing page")
+            };
+            let peer = &core.bindings.peers[&actor.id];
+            let rows = peer.recipient.confirmed_rows(1).collect::<Vec<_>>();
+            let views = peer.recipient.views(1).unwrap();
+            let shown = views
+                .iter()
+                .filter(|((id, _), _)| id.0 != view)
+                .map(|(_, v)| v.rows.len())
+                .sum::<usize>();
+            let local = hidden.is_none() && hidden_rows == 0 && count <= 50;
+            if local {
+                assert_eq!(rows.len(), usize::from(count));
+                assert_eq!(shown, 0);
+                for (index, row) in rows.iter().enumerate() {
+                    assert_eq!(
+                        row.row.occurrence,
+                        Some((index as u64).to_be_bytes().to_vec())
+                    );
+                }
+            } else {
+                assert!(rows.is_empty());
+                assert_eq!(shown, usize::from(count));
+            }
+            if local && count == 1 {
+                // No input of an unavailable instance may stay on the page.
+                let state = core.bindings.installations.get_mut(&instance).unwrap();
+                Arc::make_mut(&mut state.selection)
+                    .directory
+                    .as_mut()
+                    .unwrap()
+                    .invalidate_inputs();
+                let delivery = core.bindings.refresh(
+                    actor.id,
+                    &sequencer,
+                    &mut labels,
+                    policy_time(&sequencer)?,
+                    None,
+                    vec![],
+                    &[],
+                    &mut worlds,
+                    &mut vec![],
+                )?;
+                assert_eq!(delivery.deltas.len(), 1);
+                let peer = &core.bindings.peers[&actor.id];
+                assert!(peer.demand[&1].withdrawn.is_some());
+                assert_eq!(peer.recipient.confirmed_rows(1).count(), 0);
+                assert!(
+                    peer.recipient
+                        .views(1)
+                        .unwrap()
+                        .values()
+                        .all(|v| v.rows.is_empty())
+                );
+            }
+            let mut withdrawal = None;
+            if local && added != 0 {
+                drop(sequencer);
+                for revision in 1..=3 {
+                    let ids = 100..100 + added;
+                    let changed: Vec<_> = match revision {
+                        1 => {
+                            for id in ids.clone() {
+                                write(&mut store, id, None, true)?;
+                            }
+                            ids.map(|id| (list, [id; 32])).collect()
+                        }
+                        2 => {
+                            write(&mut store, 120, None, true)?;
+                            vec![(list, [120; 32])]
+                        }
+                        _ => {
+                            for id in ids.clone().chain([120]) {
+                                store.write(|w| w.delete(list, &[id; 32]))?;
+                            }
+                            ids.chain([120]).map(|id| (list, [id; 32])).collect()
+                        }
+                    };
+                    worlds.mark_changed(changed.iter().copied());
+                    let head = core.image.as_ref().unwrap().sequenced().positions();
+                    let mut report = BatchReport::default();
+                    report.durable.generation = head.generation;
+                    report.durable.batch = head.batch + revision;
+                    worlds.committed(&report);
+                    core.bindings.revisions.insert(list, revision);
+                    let sequencer = Sequencer::open(&mut store, Default::default())?;
+                    let delivery = core.bindings.refresh(
+                        actor.id,
+                        &sequencer,
+                        &mut labels,
+                        policy_time(&sequencer)?,
+                        None,
+                        vec![],
+                        &changed,
+                        &mut worlds,
+                        &mut vec![],
+                    )?;
+                    if revision == 1 {
+                        assert_eq!(delivery.deltas.len(), 1);
+                        withdrawal = Some((delivery.deltas, delivery.dictionaries.labels));
+                    } else {
+                        // Neither another hidden arrival nor the last removal
+                        // changes the visible window or restarts the hold.
+                        assert!(delivery.deltas.is_empty());
+                    }
+                    let recipient = &core.bindings.peers[&actor.id].recipient;
+                    assert_eq!(recipient.confirmed_rows(1).count(), 0);
+                    assert!(
+                        recipient
+                            .views(1)
+                            .unwrap()
+                            .values()
+                            .any(|v| v.rows.len() == 2)
+                    );
+                }
+            }
+            Ok((
+                first.rows,
+                first.support_rows,
+                first.dictionaries.labels,
+                first.changes,
+                withdrawal,
+            ))
+        };
+    let open = |hidden: Option<&str>, hidden_rows, count, added| {
+        subscribe(hidden, hidden_rows, count, added, false)
+    };
+    assert_eq!(open(None, 0, 2, 0)?, subscribe(None, 0, 2, 0, true)?);
+    let hidden = open(Some("x"), 0, 2, 0)?;
+    assert_eq!(hidden, open(Some("a longer secret"), 0, 2, 0)?);
+    assert_eq!(hidden, open(Some(""), 0, 2, 0)?);
+    // With an output hold, an unseen row changes neither positions nor labels.
+    assert_eq!(hidden, open(Some("x"), 1, 2, 0)?);
+    assert_eq!(open(None, 1, 2, 0)?, open(None, 3, 2, 0)?);
+    assert_eq!(open(None, 0, 2, 1)?, open(None, 0, 2, 3)?);
+    open(None, 0, 1, 0)?;
+    open(None, 0, 50, 0)?;
+    open(None, 0, 51, 0)?;
+    Ok(())
+}
+
+/// A second view of a row must not send the source of a refused link.
+/// A component can require a public value even on the owner's page.
+#[test]
+fn a_short_list_keeps_checked_destinations_on_the_server() -> HostResult<()> {
+    for (body, protected) in [
+        (
+            r#"{s.items.map(i => <input value={i.name} />)}{s.items.map(i => <a href={i.url}>Open</a>)}"#,
+            false,
+        ),
+        (
+            r#"{s.items.map(i => <cf-input value={i.url} />)}{s.items.map(i => <p>{i.name}</p>)}"#,
+            true,
+        ),
+    ] {
+        let compiled = compile(
+            &r#"
+import { type Default, pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+interface State { items: Default<{ name: string; url: string }[], []>; }
+export const Page = pattern((s: PatternState<State>) => ({
+  [UI]: <main>BODY</main>
+}));"#
+                .replace("BODY", body),
+        );
+        let plan = decode_executable(&compiled.plan_bytes).unwrap();
+        let lock = &compiled.updated_lock;
+        let (&number, fields) = lock
+            .fields
+            .iter()
+            .find(|(_, fields)| fields.active.contains_key("url"))
+            .unwrap();
+        let list = key(&plan, RelationId(number));
+        let dir = tempfile::tempdir()?;
+        let (mut core, mut store, mut labels, actor, mut request) =
+            prepared_view(dir.path(), &plan, lock.views.active["entry#Page.[UI]"]);
+        request.include_changes = true;
+        let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+        let state = core.bindings.installations.get_mut(&instance).unwrap();
+        Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+            instance,
+            actor.principal,
+            executable_hash(&plan).unwrap(),
+        ));
+        let mut row = empty([1; 32], instance, 0, &store.indexes(list)?);
+        row.version = 1;
+        row.occurrence = Some(1u64.to_be_bytes().to_vec());
+        let url = fields.active["url"];
+        row.fields
+            .insert(fields.active["name"], Stored::text(&"Visible".into()));
+        row.fields
+            .insert(url, Stored::text(&"javascript:forbidden".into()));
+        if protected {
+            let label = labels.intern_labels(&mut store, &[private(&did(&actor.principal.0))])?[0];
+            row.field_labels.insert(url, label);
+        }
+        store.write(|w| w.upsert(list, &row))?;
+        let mut worlds = Worlds::default();
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let read = CoreRead {
+            worlds: &mut worlds,
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+            panic!("Missing page")
+        };
+        let peer = &core.bindings.peers[&actor.id];
+        assert_eq!(peer.recipient.confirmed_rows(1).count(), 0);
+        assert!(
+            peer.recipient
+                .views(1)
+                .unwrap()
+                .values()
+                .any(|v| !v.rows.is_empty())
+        );
     }
     Ok(())
 }

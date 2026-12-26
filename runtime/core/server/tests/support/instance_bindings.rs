@@ -2496,11 +2496,24 @@ async fn a_default_that_replaces_a_required_wish_is_used() {
     let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
     for (n, app, written) in [(0, app, "!"), (10, unwritten, "")] {
         let seen = |more: &str| format!("untitled nothing{written}{more}");
-        shows(open(&server, 1, app, &lock).await, &seen(""));
+        // The browser can receive the two fields and join them itself.
+        let check = async |more: &str| {
+            let expected = seen(more);
+            let (_, render) = part_lookups::Tab::open(&server, &expected, app, &lock).await;
+            let mut word = commonfabric_core_protocol::wire::Writer::payload();
+            word.text(&expected.encode_utf16().collect::<Vec<_>>())
+                .unwrap();
+            let word = word.finish();
+            assert!(
+                render.windows(word.len()).any(|part| part == word),
+                "{expected}"
+            );
+        };
+        check("").await;
         press_note(&server, app, &lock, 120 + n).await;
-        shows(open(&server, 1, app, &lock).await, &seen("!"));
+        check("!").await;
         invoke_unit(&mut owner, app, "note", 121 + n).await;
-        shows(open(&server, 1, app, &lock).await, &seen("!!"));
+        check("!!").await;
     }
     server.stop().await;
 }

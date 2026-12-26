@@ -401,7 +401,8 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   more shows the view of `~root` (ADDR-9, READ-2), which designates
   nothing where the space has no root. Where the instance it opens is
   unavailable (LIFE-98), the shell says so and that its data has not changed,
-  and offers no other root. The shell draws no profile, no
+  and offers no other root. It keeps asking at growing intervals, and opens
+  the page once the instance runs. The shell draws no profile, no
   chooser, and no list of what a home offers. Each of those is a view
   of a pattern, shown where a pattern's view places it.
 
@@ -759,6 +760,11 @@ the only source of confirmed state.
     for the server (CLIENT-50). This does not cover support rows and the rows
     that the page's inputs are bound to. The client cannot decode the page
     without them, so the page is refused if the person may not read one.
+  - A connected page can hold the complete rows of a short list
+    ([REPLICA-10](30-client-replica.md#holds)). If one row or field
+    becomes unreadable, that same frame removes the rows and supplies the
+    finished window. The page keeps using that window for the rest of the
+    subscription.
   - A view stage whose inputs the client holds is computed again by the
     recomputing evaluator.
   - A view stage the server evaluates, such as a count over rows the client

@@ -414,10 +414,16 @@ async fn signed(
 }
 
 async fn invoke(s: &mut Socket, m: EventMessage) -> FrameMessage {
-    let bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
-    let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
-    assert_eq!(frame.outcomes[0].client_event_id, m.client_event_id);
-    frame
+    let mut bytes = exchange(s, ClientMessage::Event(m.clone()).encode().unwrap()).await;
+    loop {
+        let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        if let Some(outcome) = frame.outcomes.first() {
+            assert_eq!(outcome.client_event_id, m.client_event_id);
+            return frame;
+        }
+        // A frame for a view that was read before can come first.
+        bytes = receive(s).await;
+    }
 }
 async fn commit(s: &mut Socket, target: Space, n: u8, verb: SpaceVerb<'_>) -> FrameMessage {
     commit_as(s, target, n, verb, 1).await

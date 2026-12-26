@@ -4943,6 +4943,36 @@ fn a_stored_plan_may_name_the_fields_of_a_linked_type_otherwise() {
     }
 }
 
+// Only the host reads stored plans.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_page_that_the_verifier_refuses_does_not_keep_a_stored_plan_from_an_upgrade() {
+    let stored = |plan: &ExecutablePlan| {
+        let expected = executable_hash(plan).unwrap();
+        PlanSchema::stored(plan, expected).map(|schema| schema.hash())
+    };
+    let mut hole = query_fixture();
+    hole.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: HoleId(9) };
+    let mut prediction = query_fixture();
+    event_mut(&mut prediction).prediction = Prediction::Predict {
+        holes: [HoleId(9)].into(),
+    };
+    for plan in [hole, prediction] {
+        verify_plan(&plan).unwrap_err();
+        stored(&plan).unwrap();
+    }
+
+    // The comparison reads queries and exports.
+    let mut query = query_fixture();
+    query.views.get_mut(&VIEW).unwrap().query = QueryId(9);
+    let mut export = query_fixture();
+    export.interface.sequences.insert(ViewId(9));
+    for (plan, reason) in [(query, UnknownQuery(QueryId(9))), (export, InvalidBinding)] {
+        assert_rejection(verify_plan(&plan).unwrap_err(), reason);
+        assert_rejection(stored(&plan).unwrap_err(), reason);
+    }
+}
+
 /// A plan whose handler creates an instance of the second plan and writes one
 /// row into its collection.
 fn creation_with_a_first_row() -> (ExecutablePlan, ExecutablePlan) {

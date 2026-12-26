@@ -1,22 +1,22 @@
 {
   "counter": {
     "load": {
-      "bytes": 67223,
+      "bytes": 68479,
       "rows": 322,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "+ Increment": {
-        "local": false,
-        "bytes": 5818,
+        "local": true,
+        "bytes": 5790,
         "rows": 22,
         "syncs": 1,
         "transactions": 1
       },
       "- Decrement": {
-        "local": false,
-        "bytes": 5818,
+        "local": true,
+        "bytes": 5790,
         "rows": 22,
         "syncs": 1,
         "transactions": 1
@@ -25,15 +25,15 @@
   },
   "habit-tracker": {
     "load": {
-      "bytes": 106662,
-      "rows": 326,
+      "bytes": 95241,
+      "rows": 328,
       "syncs": 0,
       "transactions": 0
     },
     "presses": {
       "Toggle Read": {
         "local": false,
-        "bytes": 6163.5,
+        "bytes": 5920,
         "rows": 23,
         "syncs": 1,
         "transactions": 1
@@ -103,14 +103,14 @@
       "green, 10 visitors": {
         "local": true,
         "bytes": 6343,
-        "rows": 1728,
+        "rows": 469,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote, 10 visitors": {
         "local": true,
         "bytes": 6260,
-        "rows": 1731,
+        "rows": 472,
         "syncs": 1,
         "transactions": 1
       }
@@ -296,14 +296,14 @@
       "Mark 1.3, 10 visitors": {
         "local": false,
         "bytes": 5861,
-        "rows": 274,
+        "rows": 714,
         "syncs": 1,
         "transactions": 1
       },
       "Count for me, 10 visitors": {
         "local": false,
         "bytes": 5796,
-        "rows": 42,
+        "rows": 69,
         "syncs": 1,
         "transactions": 1
       }

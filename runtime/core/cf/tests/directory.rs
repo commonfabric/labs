@@ -4292,6 +4292,18 @@ export const Room = pattern((s:PatternState<State>)=>({
 
 #[test]
 fn stored_references_stay_good_when_their_entity_takes_a_field() {
+    takes_a_time("number");
+}
+
+/// The server then says that the author's own event wrote the time. The text
+/// from before has none, so nobody has to say who wrote it.
+#[test]
+fn an_entity_in_use_takes_an_optional_field_that_only_its_author_writes() {
+    takes_a_time("AuthoredByCurrentUser<WriteAuthorizedBy<number,typeof post>>");
+}
+
+/// Texts in a room that is in use get the time at which they were posted.
+fn takes_a_time(time: &str) {
     let s = Server::start();
     let (space, app, saved) = install_newest(&s, ROOM);
     let send = |verb: &str, arguments: Value| {
@@ -4302,7 +4314,14 @@ fn stored_references_stay_good_when_their_entity_takes_a_field() {
     send("post", json!({"text":"First","time":1}));
 
     let next = ROOM
-        .replace("{ text:string }", "{ text:string; posted?:number }")
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type WriteAuthorizedBy,",
+        )
+        .replace(
+            "{ text:string }",
+            &format!("{{ text:string; posted?:{time} }}"),
+        )
         .replace("push({text})", "push({text,posted:time})")
         .replace(
             "  said:",
@@ -4331,6 +4350,70 @@ fn stored_references_stay_good_when_their_entity_takes_a_field() {
     );
     let times: Vec<_> = read("times").iter().map(Value::as_f64).collect();
     assert_eq!(times, [Some(0.0), Some(2.0), Some(2.0)]);
+}
+
+/// A row from before takes a value in the new field, but only from the person
+/// whose authorship the field requires.
+#[test]
+fn an_old_row_takes_the_new_field_from_its_author_and_from_nobody_else() {
+    let s = Server::start();
+    let (space, app, saved) = install_newest(&s, ROOM);
+    let stamp = |person: u8, time: u32, code: i32| {
+        let arguments = json!({"text":"First","time":time}).to_string();
+        s.run(person, &["call", &format!("{app}/stamp"), &arguments], code)
+    };
+    let times = || {
+        let read = column(&s.ok(&["read", &format!("{app}/times")]));
+        read.iter().map(Value::as_f64).collect::<Vec<_>>()
+    };
+    let first = json!({"text":"First","time":1}).to_string();
+    s.ok(&["call", &format!("{app}/post"), &first]);
+    s.ok(&["grant", &space, &did(2), "writer", "--confirm-stdin"]);
+
+    let field = format!(
+        r#"{{ text:string; posted?:AuthoredByCurrentUser<RequiresIntegrity<WriteAuthorizedBy<number,typeof stamp>,readonly [{{kind:"authored-by";subject:"{}"}}]>> }}"#,
+        did(1)
+    );
+    let next = ROOM
+        .replace(
+            "import {",
+            "import {type AuthoredByCurrentUser,type RequiresIntegrity,type WriteAuthorizedBy,",
+        )
+        .replace("{ text:string }", &field)
+        .replace(
+            "const repeat = ",
+            r#"const stamp = handler<{text:string;time:number},State>(({text,time},s)=>{
+  const body = s.bodies.find((body)=>body.text === text);
+  if (body === undefined) throw new Error("No text.");
+  body.posted = time;
+});
+const repeat = "#,
+        )
+        .replace(
+            "  said:",
+            "  stamp:stamp(s),\n  times:s.bodies.map((body)=>body.posted ?? 0),\n  said:",
+        );
+    fs::write(s.dir.path().join("lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(s.dir.path().join("main.tsx"), next).unwrap();
+    s.ok(&[
+        "save",
+        &space,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    let said = || column(&s.ok(&["read", &format!("{app}/said")]));
+    assert_eq!(said(), [json!("First")]);
+    assert_eq!(stamp(2, 5, 25)["class"], "policy");
+    assert_eq!(stamp(1, 6, 0)["status"], "committed");
+    assert_eq!(times(), [Some(6.0)]);
+    // The value that is there does not open the field to somebody else.
+    assert_eq!(stamp(2, 7, 25)["class"], "policy");
+    assert_eq!(times(), [Some(6.0)]);
+    assert_eq!(said(), [json!("First")]);
 }
 
 const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';

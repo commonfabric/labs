@@ -21,7 +21,9 @@ The `plan` and `reason` in that check identify the failing root or imported
 executable. A null result means a required plan was unavailable. A true result
 covers the root and its executable imports. Live bindings, permissions and
 provider availability are checked at use. Historical entries without an
-execution check carry no admission claim.
+execution check carry no admission claim. `recompile` tells what came of the
+server's last try to compile the plan again, and `recompile.refused` why there
+is no new plan.
 
 For directory spaces, `writerUpdates` lists changes to the authorized handlers
 and trusted controls on retained fields and collections. An update from a
