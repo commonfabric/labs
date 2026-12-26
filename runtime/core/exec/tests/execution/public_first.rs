@@ -26,6 +26,9 @@ const check = (text: string): void => {{ if (text === "a") throw new Error("a");
 const size = (rank: number): string => {{ if (rank > 2) return "large"; return "small"; }};
 const strict = (text: string): string => {{ if (text === "z") throw new Error("z"); return "s" + text; }};
 const uniq = (names: string[]): string => {{ const all = new Set<string>(names); all.add("x"); if (all.size < 3) throw new Error("few"); return String(all.size); }};
+const top = (names: readonly string[]): string => names.filter((name) => name !== "").sort().join(", ");
+const last = (names: readonly string[]): string => names.map((name) => name + ".").sort((a, b) => a.length - b.length).reverse().join("");
+const ranks = (names: readonly string[]): string => {{ const all = new Map<string, string>(names.map((name): [string, string] => [name, "x"])); all.set("b", "y"); return String(all.size); }};
 interface Contract {{ inputs: {{ roster: string[] }}; verbs: {{}} }}
 const Board = guest<Contract>({{ document: "./index.html", script: "./guest.js" }});
 interface Task {{ text: Private<string>; rank: number; parent?: Task }}
@@ -206,7 +209,6 @@ fn a_property_keeps_its_place_beside_a_function_that_changes_a_list() {
 #[test]
 fn a_list_shows_no_other_value_because_a_property_moves() {
     let word = "<i>{kind(t.text)}</i>";
-    let failed = "Reason(Error)";
     let under = |list: &str, elements: &str| {
         format!(
             r#"return <div>{{t.rank > 0 && ["x"].map((n) => {{ const l = {list}; return <div>{elements}{word}</div>; }})}}</div>;"#
@@ -232,7 +234,36 @@ fn a_list_shows_no_other_value_because_a_property_moves() {
             format!(
                 r#"const l = [String(t.rank)]; return <div><b>{{l.join("")}}</b>{word}<cf-copy-button text={{uniq(l)}} /></div>;"#
             ),
-            vec!["3", "a", failed],
+            vec!["3", "a", FAILED],
+        ),
+        // The condition reads the list through a variable too.
+        (
+            format!(r#"const names: string[] = [String(t.rank)]; let l = names; return <div>{{t.rank > 0 && <p><b>{{add(l)}}</b>{word}<cf-copy-button text={{names.join("")}} /></p>}}</div>;"#),
+            vec!["Bool(true)", "2", "a", "3a"],
+        ),
+        (
+            format!(r#"const names: string[] = [String(t.rank)]; let l = names; return <div>{{t.rank > 0 && <p>{word}<b>{{l.join("")}}</b><cf-copy-button text={{add(names)}} /></p>}}</div>;"#),
+            vec!["Bool(true)", "a", "3", "2"],
+        ),
+        (
+            format!(r#"const names: string[] = [String(t.rank)]; let l = names; return <div>{{t.rank > 0 && <p>{{t.rank > 1 && <b>{{add(l)}}</b>}}{word}<cf-copy-button text={{names.join("")}} /></p>}}</div>;"#),
+            vec!["Bool(true)", "Bool(true)", "2", "a", "3a"],
+        ),
+        // Two elements use one change of a list from before the condition.
+        (
+            r#"const names: string[] = [String(t.rank)]; return <div>{t.rank > 0 && ["x"].map((n) => { const size = add(names); return <div><cf-copy-button text={size} /><i>{size + kind(t.text)}</i></div>; })}<b>{names.join("")}</b></div>;"#.into(),
+            vec!["Bool(true)", "2", "2a", "3a"],
+        ),
+        // Both parts of a condition would need another one, in which a function
+        // fails.
+        (
+            r#"const names: string[] = [String(t.rank)]; return <div>{names.length > 0 && <div>{t.rank > 0 && <div><b>{names.join("")}</b><cf-copy-button text={String(t.rank)} /><b>{uniq(names)}</b></div>}<i>{t.text}</i></div>}</div>;"#.into(),
+            vec!["Bool(true)", "Bool(true)", "3", "3", FAILED, "a"],
+        ),
+        // Nothing shows the second use, which can fail.
+        (
+            r#"const names: string[] = [String(t.rank)]; return <div>{t.rank > 0 && ["x"].map((n) => { const size = add(names); strict(size); return <div><cf-copy-button text={size} />WORD</div>; })}<b>{names.join("")}</b></div>;"#.replace("WORD", word),
+            vec!["Bool(true)", "2", "a", "3a"],
         ),
     ] {
         let found = columns(&mut view_of(&item, "a"));
@@ -251,6 +282,11 @@ fn a_property_moves_with_the_lists_that_only_it_uses() {
         r#"cf-copy-button text={names.map((n) => n + "x").join("")}"#,
         r#"cf-copy-button text={names.filter((n) => n !== "").toSorted().join("")}"#,
         "cf-copy-button text={String(new Set(names).size)}",
+        // A copy is changed.
+        r#"cf-copy-button text={String(new Set(names).add("b").size)}"#,
+        "cf-copy-button text={top(names)}",
+        "cf-copy-button text={last(names)}",
+        "cf-copy-button text={ranks(names)}",
         "cf-copy-button text={strict(names[0] ?? \"\")}",
         r#"cf-copy-button text={[...names, "x"].join("")}"#,
         "Board roster={names}",
@@ -268,11 +304,6 @@ fn a_property_moves_with_the_lists_that_only_it_uses() {
             assert_eq!(seen.last(), Some(&true), "{item}");
         }
     }
-    // A view takes the list for changed if a changed copy of it fails.
-    let item = format!(
-        r#"{names} return <div><b>{{String(names.length)}}</b>{word}<cf-copy-button text={{String(new Set(names).add("b").size)}} /></div>;"#
-    );
-    assert_eq!(seen_by_others(&item, "a"), [true, false, false]);
     // Two properties share a list that is complete before both.
     let item = format!(
         r#"const shown = ["c", String(t.rank)].filter((n) => n !== "9"); return <div>{word}<cf-copy-button text={{shown.join("")}} /><p>{{String(shown.length)}}</p><Board roster={{shown}} /></div>;"#
@@ -435,12 +466,14 @@ const PUBLIC: &[&str] = &[
     r#"names.join("")"#,
     r#"names.map((name) => name + "x").join("")"#,
     "[...names, String(t.rank)].join(\"\")",
+    "top(names)",
+    r#"l.join("")"#,
     "rank",
     "strict(String(t.rank))",
     r#"String(seen.has("a"))"#,
     "String([...seen, ...names].length)",
     r#"String(new Set(names).add("b").size)"#,
-    r#"counts.get("a") ?? """#,
+    r#"counts.get("a") ?? "-""#,
     "String(names.toSorted((a, b) => strict(a).length - b.length).length)",
 ];
 /// Elements that use the list `LIST`. The first ones change it, or can fail where
@@ -456,12 +489,21 @@ const OF_A_LIST: &[&str] = &[
     "<COPY text={strict(LIST[0] ?? \"\")} />",
     "<BOARD roster={LIST.filter((one) => strict(one) !== one)} />",
 ];
+const SHARED: &[&str] = &[
+    "add(LIST)",
+    "add(LIST)",
+    "uniq(LIST)",
+    r#"LIST.join("")"#,
+    r#"String(seen.add("s").size)"#,
+    r#"counts.set("a", "s").get("a") ?? "-""#,
+];
 /// These change a collection that others read.
 const CHANGES: &[&str] = &[
     "add(names)",
+    "add(l)",
     r#"String(seen.add("a").size)"#,
     r#"String(seen.delete("a"))"#,
-    r#"counts.set("a", "x").get("a") ?? """#,
+    r#"counts.set("a", "x").get("a") ?? "-""#,
     r#"String(counts.delete("a"))"#,
     r#"names.map((name) => String(seen.add(name).size)).join("")"#,
     r#"String(names.filter((name) => counts.set("a", name).has("b")).length)"#,
@@ -527,10 +569,7 @@ impl Items {
             }
             2 | 3 => format!("<b>{{{}}}</b>", self.one(PUBLIC)),
             4 | 5 => format!("<COPY text={{{}}} />", self.one(PUBLIC)),
-            6 => {
-                let list = self.below(self.lists.len());
-                self.one(OF_A_LIST).replace("LIST", self.lists[list])
-            }
+            6 => self.of_a_list(OF_A_LIST),
             7 => {
                 let condition = self.one(CONDITIONS);
                 let elements = self.each("", depth);
@@ -549,20 +588,28 @@ impl Items {
         elements.collect()
     }
 
-    /// Elements for each of two constants, with a list of their own.
+    /// Elements for each of two constants, with a list of their own. A property and
+    /// a private element can share a value, which can change a list.
     fn each(&mut self, statement: &str, depth: usize) -> String {
         let list = ["[n]", "names.map((name) => name + n)"][self.below(2)];
         self.lists.push("own");
+        let shared = self.of_a_list(SHARED);
         let elements = self.elements(depth.saturating_sub(1));
         self.lists.pop();
+        let uses = ["", "<COPY text={shared} /><i>{shared + kind(t.text)}</i>"][self.below(2)];
         format!(
-            r#"{{["x", "y"].map((n) => {{ const own = {list}; {statement} return <div>{elements}</div>; }})}}"#
+            r#"{{["x", "y"].map((n) => {{ const own = {list}; const shared = {shared}; {statement} return <div>{uses}{elements}</div>; }})}}"#
         )
+    }
+
+    fn of_a_list(&mut self, texts: &[&'static str]) -> String {
+        let list = self.below(self.lists.len());
+        self.one(texts).replace("LIST", self.lists[list])
     }
 
     fn item(&mut self) -> String {
         format!(
-            "const names: string[] = [String(t.rank)]; const all = s.tasks.map((x) => String(x.rank)); const seen = new Set<string>(names); const counts = new Map<string, string>([[\"a\", \"b\"]]); const word = kind(t.text); const rank = size(t.rank); {} return <div>{}</div>;",
+            "const names: string[] = [String(t.rank)]; const all = s.tasks.map((x) => String(x.rank)); let l = names; const seen = new Set<string>(names); const counts = new Map<string, string>([[\"a\", \"b\"]]); const word = kind(t.text); const rank = size(t.rank); {} return <div>{}</div>;",
             self.one(STATEMENTS),
             self.elements(2)
         )
@@ -592,9 +639,11 @@ fn with_and_without_order(item: &str, text: &str) -> Option<[Columns; 2]> {
     }))
 }
 
-/// Whether a column has a list. No generated view shows an empty one.
+const FAILED: &str = "Reason(Error)";
+
+/// Whether a column has a list, or one that a failure made unavailable.
 fn is_list((value, _): &(String, bool)) -> bool {
-    value.ends_with(';')
+    value.ends_with(';') || value == FAILED
 }
 
 /// Whether the order changed no value and took none from another person.
@@ -602,9 +651,9 @@ fn same_or_more(ordered: &Columns, plain: &Columns) -> bool {
     match (ordered, plain) {
         (Some(ordered), Some(plain)) => {
             let kept = |(ordered, plain): (&(String, bool), &(String, bool))| {
-                // A view computes no list under a condition that is false. It can
-                // hand over one from before the condition, which nobody sees.
-                let unseen = plain.0.is_empty() && is_list(ordered);
+                // Nothing that a generated view shows is empty. A list from before a
+                // condition is there if the condition is false or fails too.
+                let unseen = plain.0.is_empty() || plain.0 == FAILED && is_list(ordered);
                 (unseen || ordered.0 == plain.0) && (ordered.1 || !plain.1)
             };
             ordered.len() == plain.len() && ordered.iter().zip(plain).all(kept)
@@ -657,9 +706,8 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
     };
     let (mut ran, mut gained) = (0, 0);
     let mut wrong = Vec::new();
-    for _ in 0..400 {
+    for _ in 0..600 {
         let item = items.item();
-        let ends = ["throw", "check("].iter().any(|end| item.contains(end));
         let [Some(first), Some(second)] = ["a", "z"].map(|text| {
             let [ordered, plain] = with_and_without_order(&item, text)?;
             if !same_or_more(&ordered, &plain) {
@@ -669,9 +717,9 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
                 let public = columns
                     .into_iter()
                     .flatten()
-                    // A list from before a statement that ends the view is public
-                    // in any order.
-                    .map(|column| (!(ends && is_list(&column)) && column.1).then_some(column.0));
+                    // A list that nothing changed is public in any order, also if a
+                    // private condition decided that.
+                    .map(|column| (!is_list(&column) && column.1).then_some(column.0));
                 public.collect::<Vec<_>>()
             }))
         }) else {
@@ -686,5 +734,5 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
     }
     wrong.sort_by_key(String::len);
     assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(4)]);
-    assert!(ran > 300 && gained > 15, "{ran} {gained}");
+    assert!(ran > 400 && gained > 15, "{ran} {gained}");
 }
