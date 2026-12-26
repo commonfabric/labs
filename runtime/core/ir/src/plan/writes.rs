@@ -57,7 +57,8 @@ impl Writes {
     }
 
     /// Reports whether this instruction, or one in it, can assign a variable or
-    /// change a collection that was made before it.
+    /// change a collection that was made before it. With too much code to follow,
+    /// nothing counts as a change, so each statement can end the function.
     pub fn changes(&self, instruction: &Instruction) -> bool {
         self.complete && self.changes.contains(&std::ptr::from_ref(instruction))
     }
@@ -65,7 +66,7 @@ impl Writes {
     /// Reports whether the function can end at this instruction of its own block,
     /// also in a run where it does not.
     pub fn can_end(&self, instruction: &Instruction) -> bool {
-        !self.complete || self.ends.contains(&std::ptr::from_ref(instruction))
+        self.ends.contains(&std::ptr::from_ref(instruction))
     }
 
     /// Reports whether a statement that is part of no expression can fail in this

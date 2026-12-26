@@ -1,5 +1,5 @@
 [workspace]
-members = ["ir", "kernel", "oplib", "reference", "testgen", "verify", "floors", "abi", "wasm", "workloads", "store", "server", "exec", "compiler", "cose", "identity", "address", "protocol", "client", "cf", "harness/records", "harness/audit", "harness/kit", "harness/store", "harness/loop", "harness/model", "harness/external-tools", "harness/fabric", "harness/knowledge", "harness/sandbox", "harness/web", "harness/browsing", "harness/skills", "harness/cf-harness", "harness/reference-endpoint"]
+members = ["ir", "kernel", "oplib", "reference", "testgen", "verify", "floors", "abi", "wasm", "workloads", "store", "server", "exec", "compiler", "cose", "identity", "address", "fetch", "protocol", "client", "cf", "harness/records", "harness/audit", "harness/kit", "harness/store", "harness/loop", "harness/model", "harness/external-tools", "harness/fabric", "harness/knowledge", "harness/sandbox", "harness/web", "harness/browsing", "harness/skills", "harness/cf-harness", "harness/reference-endpoint"]
 resolver = "3"
 
 [profile.wasm-release]
