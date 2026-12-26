@@ -82,7 +82,7 @@ async fn an_element_for_public_data_stands_beside_a_condition_on_a_private_value
         // Each row shows it.
         r#"const word = s.note === "" ? "none" : s.note;@@{s.items.map((item) => <p><b>{word}</b><cf-copy-button text={item.name} /></p>)}"#.into(),
         // One function computes both values for all rows.
-        r#"{s.items.map((item) => <p><b>{shown(s.note)}</b><cf-copy-button text={last(s.names)} /></p>)}"#.into(),
+        r#"{s.items.map((item) => <p><b>{shown(s.note)}</b><cf-copy-button text={last(s.names) + item.name} /></p>)}"#.into(),
         // A public condition shows both.
         format!("<main>{{s.names.length > 0 && <div>{note}{BOARD}</div>}}</main>"),
         format!("{note}{{s.names.length > 0 ? <div>{note}{BOARD}{COPY}</div> : <p>no names</p>}}"),
