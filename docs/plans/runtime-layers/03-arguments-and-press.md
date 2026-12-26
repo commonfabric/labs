@@ -302,7 +302,7 @@ plan 5 lands first, `exec_core.rs` drops out.
 | A "Like" button exists only if a private value is true, and does not show the value | `trigger` keeps its limits, and so does what the press writes |
 | A hidden value chooses which text or which of two controls is shown | A press can reveal it if a disclosed value has the same limits: one bit for a choice of control, more if the text holds invisible characters. Open in the specification |
 | The same evidence is sent twice | The claim is consumed with the first commit. A retry of the same event returns its outcome |
-| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
+| The draft or the audience changes during the press, or before the page shows the change | The digest differs. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
 | A rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them. The same holds for an agent, unless its event has a statement (plan 8, change 9) |
 | The plan changes between display and press | `PlanChanged`. The audience comes from the plan that drew the control |
 | The control exists only while there is a draft | The condition has the limits of the draft, which is disclosed, so the press releases it too |

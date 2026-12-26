@@ -505,7 +505,7 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
   },
 
   async "a control and a value that have just changed"(press, page) {
-    // A new page and a new value need no wait.
+    // A press counts on a page and a value that have just appeared.
     await press.click(share);
     await press.expect(sent);
     await press.apply([setHole(1, 0, "Send 900 euros")]);
@@ -515,6 +515,10 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     await press.apply([setHole(9, 0, "20 euros")]);
     await page.locator("form > button").press("Enter");
     await press.expect({ pressed: ["20 euros"] });
+    // Without the value, the control confirms nothing.
+    await press.apply([setHole(9, 0, null)]);
+    await page.locator("form > button").press("Enter");
+    await press.expect(changed);
   },
 
   async "a value that changes between the two halves of a press"(press, page) {
@@ -652,6 +656,13 @@ const cases: Record<string, (press: Press, page: Page) => Promise<void>> = {
     expect(await field.inputValue()).toBe("20 euros");
     await pay.press("Enter");
     await press.expect({ pressed: ["20 euros Ben"] });
+    // The page keeps a text that is being composed, and changes the other
+    // field that shows the amount.
+    await field.fill("30 euros");
+    await field.dispatchEvent("compositionstart");
+    await press.apply([setHole(9, 0, "5 euros")]);
+    expect(await field.inputValue()).toBe("30 euros");
+    expect(await page.locator("label > input").inputValue()).toBe("5 euros");
   },
 
   async "a value that waits until the person leaves the field"(press, page) {

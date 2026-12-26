@@ -132,8 +132,8 @@ draws such a value, and not the pattern.
 
 Whether a press counts is the rule for every press (CLIENT-65): the
 component that names the act is inside the pressed control, and everything
-inside the control is visible, uncovered and unchanged for a short time before
-the press. A control may hold several acts.
+inside the control is visible and uncovered. An act that changes during the press
+cancels it. A control may hold several acts.
 
 **How an act gets its person, role and space.** They are ordinary values.
 `cf-person-input` (labs#11033) finds a person by name or address and gives a
