@@ -222,6 +222,37 @@ describe("sinks", () => {
     ) expect(safeUrl(value), value).toBe(false);
   });
 
+  // The host draws the field for the address of a picture (CLIENT-92).
+  it("writes no part of the address field on <cf-file>", () => {
+    for (
+      const [property, accepted] of [
+        ["address", false],
+        ["value", false],
+        ["addPicture", false],
+        ["transfer", false],
+        ["downloadUrl", false],
+        ["name", true],
+      ] as const
+    ) {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Component",
+          component: "cf-file",
+          properties: new Map([[property, { kind: "Hole", hole: 0 }]]),
+          children: [],
+          events: new Map(),
+        }, [{ kind: "ComponentProperty", property }]),
+      );
+      const issues = renderer.apply([mount(1, 1), setHole(1, 0, "x")]);
+      expect(issues.length === 0, property).toBe(accepted);
+      for (const file of root.elements("cf-file")) {
+        expect(Reflect.get(file, property) === "x", property).toBe(accepted);
+      }
+    }
+  });
+
   // An address in `src` is requested as soon as the view is drawn, and can
   // carry row data to its host.
   for (const tag of ["img", "audio", "video", "cf-avatar", "cf-file"]) {

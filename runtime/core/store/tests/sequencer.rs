@@ -10,7 +10,7 @@ use commonfabric_core_ir::plan::{
     OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId, RelationSource, RowKind,
     Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
 };
-use commonfabric_core_store::schema::outcome::ReasonClass;
+use commonfabric_core_store::schema::outcome::{ReasonClass, Unsupported};
 use commonfabric_core_store::{
     binding::{
         Error, ReferenceLabels, Result, Row, RowLabels, SenderLimits, Store, WAL_BATCH_FRAMES,
@@ -770,12 +770,12 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         });
         overlay
     };
-    let record = |space| Value::Record(BTreeMap::from([(1, file(space))]));
+    let nested = |space| Value::Record(BTreeMap::from([(1, file(space))]));
     let mut overlays = [
         holds(1, 8, file(SPACE)),
         holds(2, 8, file([9; 32])),
-        holds(3, 9, record(SPACE)),
-        holds(4, 9, record([9; 32])),
+        holds(3, 9, nested(SPACE)),
+        holds(4, 9, nested([9; 32])),
         owned(SPACE),
         owned([9; 32]),
         put(row(5, 0, 1)),
@@ -786,7 +786,9 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
         BatchOptions::default(),
     )?;
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+        Unsupported::File,
+    )));
     let stored = EventOutcome::Accepted(vec![1]);
     assert_eq!(
         report.outcomes,
@@ -796,12 +798,23 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
             (3, stored.clone()),
             (4, refused.clone()),
             (5, stored.clone()),
-            (6, refused),
+            (6, refused.clone()),
             (7, stored),
         ]
     );
     drop(store);
-    let current = rows(&Store::open(&path)?);
+    let store = Store::open(&path)?;
+    // The log and the table of events state a class that earlier servers read.
+    let policy = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    assert_eq!(record(&store, 0, 1).events[1].outcome, policy);
+    let kept: Vec<u8> = Connection::open(&path)?.query_row(
+        "SELECT outcome FROM events WHERE ingress=2",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(kept, policy.encode()?);
+    assert_eq!(kept, refused.encode()?);
+    let current = rows(&store);
     assert_eq!(
         current[&RELATION].keys().copied().collect::<Vec<_>>(),
         [id(1), id(3), id(5)]
@@ -867,7 +880,8 @@ fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Re
         },
         BatchOptions::default(),
     )?;
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unavailable));
+    let class = ReasonClass::Unsupported(Unsupported::Tables);
+    let refused = EventOutcome::Refused(RefusalReason::class(class));
     let outcomes = (1..=8).map(|n| match n {
         1 | 8 => (n, EventOutcome::Accepted(vec![1])),
         _ => (n, refused.clone()),
@@ -1618,7 +1632,9 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
     // The bytes match their hash, and this build does not know their form.
     let mut bytes = encode_executable(&original)?;
     bytes.push(0);
-    let both = [(hash, lineage), (PlanHash(content_hash(&bytes)), lineage)];
+    let undecodable = PlanHash(content_hash(&bytes));
+    let mut both = [(hash, lineage), (undecodable, lineage)];
+    both.sort();
     let other = LineageId([9; 32]);
     for names_its_lineage in [true, false] {
         if !names_its_lineage {
@@ -1630,6 +1646,11 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
         )?;
         let store = Store::open(&path)?;
         assert_eq!(store.retained_lineages()?, both);
+        for plans in [[hash, undecodable], [undecodable, hash]] {
+            assert_eq!(store.first_decodable(&plans)?, Some(hash));
+        }
+        let none = store.first_decodable(&[undecodable])?;
+        assert_eq!(none, Some(undecodable));
         let declared = store.retained_declarations()?;
         assert!(!declared.complete(lineage));
         assert_eq!(declared.complete(other), names_its_lineage);
@@ -1700,7 +1721,7 @@ fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
     ));
     drop(destination);
     let mut destination = Store::open(&path)?;
-    assert!(destination.retained_lineages().is_err());
+    assert!(destination.retained_plans().is_err());
     assert_eq!(destination.read(|s| s.plan_bytes(hash))?, Some(conflict));
     assert!(rows(&destination)[&RELATION].is_empty());
     assert!(

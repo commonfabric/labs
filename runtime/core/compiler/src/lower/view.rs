@@ -6,6 +6,7 @@ use commonfabric_core_ir::plan::Function;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
 mod application;
+mod first;
 mod guest;
 mod list;
 mod presence;
@@ -74,6 +75,8 @@ struct Projection {
     deferred: Map<FieldId, TypeId>,
     /// Properties that take public data only, with their names and places.
     public: Vec<(FieldId, String, Error)>,
+    /// The columns of all properties that a private value makes the server refuse.
+    public_only: Set<u32>,
 }
 
 // Each spelling of item.title may emit another RowResolve and RowGet.
@@ -105,6 +108,7 @@ impl Projection {
             private_texts: vec![],
             deferred: Map::new(),
             public: vec![],
+            public_only: Set::new(),
         }
     }
 
@@ -654,7 +658,11 @@ impl<'a> Lower<'a, '_> {
             self.event_prediction(handler, h)
         };
         let argument_row_type = h.argument_row_type;
-        let mut session_reads = Set::new();
+        // The rows of a list have fields of their own.
+        let mut session_reads: Set<_> = (h.effects.reads.fields.iter())
+            .filter(|field| self.plan.relations[&field.relation].scope == Scope::PerSession)
+            .cloned()
+            .collect();
         for (param, fields) in &h.effects.reads.through_parameters {
             for slot in self.state.values() {
                 if slot.writable.as_ref() == h.state.get(param)
@@ -1372,6 +1380,7 @@ impl<'a> Lower<'a, '_> {
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
             p.public.extend(arm.public);
+            p.public_only.extend(arm.public_only);
             // Both arms share the delivered row. Keep a protected scalar
             // out of the inactive arm even when reading it emits no code.
             let mut computed = p.values[start..]
@@ -1381,7 +1390,6 @@ impl<'a> Lower<'a, '_> {
             if computed.is_empty() {
                 continue;
             }
-            let mut inactive = self.branch_frame(f, index as u32)?;
             let mut empty = vec![];
             for (field, v) in &mut computed {
                 if matches!(
@@ -1397,30 +1405,44 @@ impl<'a> Lower<'a, '_> {
                     *v = self.cast_value(&mut inner, v.clone(), ty, test.span())?;
                 }
                 let literal = self.inactive_value(f, v.ty)?;
-                let constant = self.constant(v.ty, literal);
-                empty.push(inactive.push(v.ty, Operation::Constant { constant }, Trace::new()));
+                empty.push(self.constant(v.ty, literal));
             }
-            let values = computed.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
-            let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
-            let record = self.value_record(&mut inner, ty, &values);
-            let blank = self.value_record(&mut inactive, ty, &empty);
-            let mut yes = Box::new(inner.arm(ty, Some(record.id)));
-            let mut no = Box::new(inactive.arm(ty, Some(blank.id)));
-            if index == 0 {
-                std::mem::swap(&mut yes, &mut no)
-            }
-            let selected = f.push(
-                ty,
-                Operation::If {
-                    condition: condition.id,
-                    yes,
-                    no,
-                },
-                condition.trace.clone(),
-            );
-            for (field, (_, v)) in computed.iter_mut().enumerate() {
-                v.id = f.column(&selected, field as u32, v.ty).id;
-                v.trace.extend(condition.trace.clone());
+            let mut computed = computed.into_iter().zip(empty).collect::<Vec<_>>();
+            let early = self.split_arm(&mut p.public_only, &mut inner, &mut computed)?;
+            let (frame, first) = early.unzip();
+            let (first, rest): (Vec<_>, Vec<_>) = computed
+                .into_iter()
+                .partition(|((field, _), _)| first.iter().any(|first| first.contains(&field.0)));
+            let parts = frame.map(|frame| (frame, first)).into_iter();
+            for (mut active, mut part) in parts.chain([(inner, rest)]) {
+                let values = part.iter().map(|((_, v), _)| v.clone()).collect::<Vec<_>>();
+                let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
+                let mut inactive = self.branch_frame(f, index as u32)?;
+                let empty = part.iter().map(|((_, v), constant)| {
+                    let constant = *constant;
+                    inactive.push(v.ty, Operation::Constant { constant }, Trace::new())
+                });
+                let empty = empty.collect::<Vec<_>>();
+                let blank = self.value_record(&mut inactive, ty, &empty);
+                let record = self.value_record(&mut active, ty, &values);
+                let mut yes = Box::new(active.arm(ty, Some(record.id)));
+                let mut no = Box::new(inactive.arm(ty, Some(blank.id)));
+                if index == 0 {
+                    std::mem::swap(&mut yes, &mut no)
+                }
+                let selected = f.push(
+                    ty,
+                    Operation::If {
+                        condition: condition.id,
+                        yes,
+                        no,
+                    },
+                    condition.trace.clone(),
+                );
+                for (field, ((_, v), _)) in part.iter_mut().enumerate() {
+                    v.id = f.column(&selected, field as u32, v.ty).id;
+                    v.trace.extend(condition.trace.clone());
+                }
             }
         }
         Ok(TemplateNode::Region {
@@ -2085,6 +2107,7 @@ impl<'a> Lower<'a, '_> {
                             let at = self.graph.error(&f.file, a.span, "D18", "");
                             let field = FieldId(p.values.len() as u32);
                             p.public.push((field, format!("{tag} {key}"), at));
+                            p.public_only.insert(field.0);
                         }
                         let private = match key {
                             "value" => self.private_text(f, tag, e, &value),
@@ -2809,6 +2832,7 @@ impl<'a> Lower<'a, '_> {
             let mut fields = Map::new();
             let mut template = None;
             let mut collection_type = None;
+            let mut public = Set::new();
             let (value, dynamic) = if presentation {
                 if !forwarding
                     && (target.is_none() || name == UiTarget::WEB)
@@ -2824,6 +2848,7 @@ impl<'a> Lower<'a, '_> {
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
+                public = self.public_columns(&mut projection);
                 self.record_public(&f.file, &mut projection)?;
                 (
                     projection
@@ -3014,6 +3039,7 @@ impl<'a> Lower<'a, '_> {
                     caller_slot,
                 )?
             };
+            self.compute_first(&mut f, &public)?;
             // A response projection also depends on its request and the
             // stored row selected by the request key.
             for rule in self.plan.rules.values() {

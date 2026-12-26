@@ -335,6 +335,36 @@ tools. It is a mediator for what a process in the container read.
 - **TOOL-32.** A skill acquired from a registry is fetched at a commit the
   provider pins, is identified by the digest of its content, and is kept in
   the harness's home. Acquiring one does not allow its scripts.
+- **TOOL-47.** `search_skills` searches the registry the configuration names
+  and returns metadata alone: a skill's identifier, name and source, and an
+  install count whose name says that nobody verified it. A description that
+  the registry sends is left out. Every string is bounded and loses its
+  terminal sequences, control characters and hidden characters, and a result
+  whose identifier has another form is counted and left out. A query can
+  hold what the model read, so a search is under AGENT-56.
+- **TOOL-48.** `acquire_skill` is a change, under AGENT-29 to AGENT-31 and
+  AGENT-56. It resolves the default branch of the skill's repository to a
+  commit once, and every later request names that commit. It checks each
+  file against the content that the commit's tree names. It admits the
+  regular files below the skill's directory, within bounds on their number,
+  size, depth and names. A link, a submodule, a hidden file, a path that a
+  file system could read as another, or a listing the host cut short refuses
+  the whole skill, and the refusal names its reason. So does a file under
+  `scripts/` that is not text, or a manifest that does not let a model start
+  the skill. It follows no redirect.
+  Its outcome holds the skill's metadata and none of the skill's text.
+- **TOOL-49.** The harness records the identifier, commit, source address
+  and digests of an acquired skill for the session that acquired it. That
+  session, and a child it started whose profile reads the same store, list
+  and read the skill; no other session does. A read compares the file with
+  its digest and refuses content that changed. The text carries the label of
+  an external ingest from its address (TOOL-8), whatever the label of the
+  provider's entry asserts.
+- **TOOL-50.** Searching and acquiring are a provider entry of their own,
+  labeled by origin and with a destination, and reading is another. A
+  session that may no longer send anything to the registry can still read
+  what it acquired. A store holds content of one label, and a session whose
+  conversation is above that label adds nothing to it.
 
 ### The knowledge provider
 
@@ -435,6 +465,8 @@ holds no name of either.
 | The address a fetch checked is not the address it connected to | TOOL-27 | T-TOOL-8 | G-027 |
 | A value behind a handle is typed into a site its label does not flow to | TOOL-37 | T-TOOL-11 | G-057 |
 | A skill a model found adds a tool or runs outside the sandbox | TOOL-30 to TOOL-32 | T-TOOL-12 | G-024 |
+| A search of a skill registry sends private text to it | TOOL-47, TOOL-50 | T-TOOL-12 | G-024 |
+| A skill's files are not the ones that were acquired | TOOL-48, TOOL-49 | T-TOOL-12 | G-024 |
 
 ## Tests
 
@@ -532,7 +564,14 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   sandbox through the shell tool. The tool that runs a script outside the
   sandbox is absent from a profile that does not name it, is
   absent from a parent whose child's profile names it, and is listed apart
-  from the sandbox's tools where it is present.
+  from the sandbox's tools where it is present. A model that a person told
+  to do so finds a skill on a registry the test runs, acquires it, reads it and
+  runs its script in the sandbox. A listing that TOOL-48 refuses is refused
+  before the skill is downloaded. After a private read, a search and an
+  acquisition are refused, nothing reaches the registry, and the acquired
+  skill is still read. Its content is changed on disk and the next read is
+  refused. A child reads what its parent acquired and another session does
+  not.
 - **T-TOOL-13. A handle to an endpoint.** A handle whose referent is in a
   space the endpoint's entry does not admit, and a handle whose referent
   is not of the type the position declares, are each refused before any
@@ -612,8 +651,13 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   which provider holds it, is not decided.
 - **How the pattern index learns of a saved pattern.** TOOL-34 leaves it
   to the index. The index's own move to this engine is not specified.
-- **Where an acquired skill is kept.** Today it is written into a space.
-  TOOL-32 keeps it in the harness's home. A skill a person wants on every
-  machine would need a pattern to hold it.
+- **An acquired skill on several machines.** TOOL-32 keeps it in one
+  harness's home. A skill a person wants on every machine would need a
+  pattern to hold it.
+- **One mount for all acquired skills.** The sandbox mounts a whole store,
+  so a command can list and read what other sessions of the same store
+  acquired. The files are public, and which ones are there is not. A mount
+  for each session would need the sandbox provider to take mounts from
+  another provider.
 - **Which built-in tools may run beside others.** See the open question of
   [module 26](26-agent-harness.md#open-questions).

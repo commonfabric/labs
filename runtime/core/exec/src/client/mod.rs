@@ -10,6 +10,7 @@ use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
     cfc::Session,
     eval::{EvalCounters, Evaluator, EventOrigin, OutputRow},
+    footprint::{Bound, Footprint},
     render::{self, Change, InstanceRef, RenderBatch},
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
@@ -26,6 +27,7 @@ pub mod presence;
 pub mod projected;
 mod slots;
 pub use slots::BrowserBatch;
+pub mod tab_lists;
 pub mod views;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Creation, Target};
@@ -36,6 +38,7 @@ pub use image::{
     storage_columns, update_rows, valid_input,
 };
 pub use session::{SessionResult, session_values};
+pub use tab_lists::{TabLists, TabValues};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -115,6 +118,13 @@ pub struct BrowserSubscription {
     pub params: Vec<Literal>,
     pub window: ViewWindow,
 }
+
+/// A verified plan that several subscriptions use. The threads of a server
+/// share it, and a browser's core has one thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedPlan = std::sync::Arc<InstalledPlan>;
+#[cfg(target_arch = "wasm32")]
+pub type SharedPlan = Rc<InstalledPlan>;
 
 /// Authoritative rows and positions from the server.
 #[derive(Clone)]
@@ -204,7 +214,7 @@ pub struct Event {
     pub handler: HandlerId,
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
-    pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    pub session_values: TabValues,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: PlanTable<u32, Datum>,
@@ -254,6 +264,9 @@ pub struct Submission {
     pub render: RenderBatch,
     pub children: Vec<render::Command>,
     pub event: Option<Event>,
+
+    /// The pending events of the same space that `event` can run before.
+    pub independent_of: Vec<Vec<u8>>,
 }
 
 struct SessionOverlay {
@@ -366,13 +379,17 @@ struct Pending {
     /// The session fields that the handler can write.
     session_writes: PlanKeys<FieldUse>,
     args: Vec<Datum>,
-    session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
+    session_values: SessionFields,
+    lists: TabLists,
     template: TemplateId,
     holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
     allocations: PlanTable<Id, Creation>,
     causes: PlanTable<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
+
+    /// What the event can read and change, if its plan states it.
+    footprint: Option<Footprint>,
 }
 
 impl Pending {
@@ -426,7 +443,7 @@ pub struct BrowserCore {
     local_models: local_model::Controls,
     labels: LabelDictionary,
     classes: PlanTable<u32, TimedLabel>,
-    plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: PlanMap<PlanHash, SharedPlan>,
     snapshots: PlanMap<u32, Snapshot>,
     presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
@@ -479,7 +496,7 @@ impl BrowserCore {
 
     fn install_plans(
         &mut self,
-        plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &mut PlanMap<PlanHash, SharedPlan>,
         incoming: Vec<PlanBytes>,
     ) -> Result<(), Refusal> {
         let result = install_plans(plans, incoming);
@@ -1202,10 +1219,12 @@ impl BrowserCore {
                 entry.dependencies.retain(|id| !completed.contains(id));
                 for (&old, &new) in &rekeys {
                     if entry.causes.remove(&old).is_some() {
+                        let rows = entry.lists.values_mut().flatten();
                         for arg in entry
                             .args
                             .iter_mut()
                             .chain(entry.session_values.values_mut())
+                            .chain(rows.flat_map(|row| row.fields.values_mut()))
                         {
                             rewrite_reference(arg, old, new);
                         }
@@ -1753,6 +1772,22 @@ impl BrowserCore {
                 }
             }
         }
+        let independent_of;
+        let mut lists = TabLists::new();
+        if !session_local {
+            let handler = match &target {
+                Target::Handler(id, _) => Some(*id),
+                _ => None,
+            };
+            lists = tab_lists::collect(
+                &evaluator,
+                &policy,
+                handler,
+                &mut session_fields,
+                &mut observed,
+                &mut self.labels,
+            );
+        }
         // A paint shows a pending event only through the holes that its binding
         // predicts and through its presence fields.
         let predicts = matches!(&binding.prediction, Prediction::Predict { holes } if !holes.is_empty())
@@ -1761,6 +1796,11 @@ impl BrowserCore {
                     if verified.relations[&key.relation].fields[field].storage
                         == StorageClass::Presence)
             });
+        let bound = Bound {
+            world: &world,
+            known: remote.is_none(),
+            home: request.space == session.home_space(),
+        };
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
@@ -1810,6 +1850,13 @@ impl BrowserCore {
                     values.insert((key.clone(), *field), value.clone());
                 }
             }
+            let changed = values.keys().map(|(key, field)| FieldUse {
+                relation: key.relation,
+                field: *field,
+            });
+            let footprint =
+                Footprint::of_fields(&verified, plan, &request.instance, changed, &bound);
+            independent_of = self.independent_of(&request.space, footprint.as_ref(), &[]);
             let values = session_payload(verified.executable(), values, &mut self.labels)?;
             let refresh = (!values.is_empty()).then(|| Event {
                 subscription: id,
@@ -1824,7 +1871,10 @@ impl BrowserCore {
                 arguments: Default::default(),
                 dependencies: vec![],
                 causes: Default::default(),
-                session_values: values,
+                session_values: TabValues {
+                    fields: values,
+                    ..Default::default()
+                },
             });
             self.session_local.push(SessionOverlay {
                 ordinal,
@@ -1845,13 +1895,32 @@ impl BrowserCore {
                     session_values.insert((row.clone(), *field), value.clone());
                 }
             }
-            let (dependencies, causes) = prediction::dependencies(
+            let (dependencies, mut causes) = prediction::dependencies(
                 &candidates,
                 &observed,
                 row.as_ref().map(|row| row.id),
                 &args,
                 &target,
             );
+            // A child can be bound to the state of its parent.
+            let footprint = match &target {
+                Target::Handler(handler, _) if root_event => {
+                    Footprint::of_handler(&verified, plan, &request.instance, *handler, &bound)
+                }
+                Target::Field(row, field) if root_event => {
+                    let changed = FieldUse {
+                        relation: row.relation,
+                        field: *field,
+                    };
+                    Footprint::of_fields(&verified, plan, &request.instance, [changed], &bound)
+                }
+                _ => None,
+            };
+            independent_of = self.independent_of(&request.space, footprint.as_ref(), &dependencies);
+            // The event states these rows itself. No answer lists them.
+            for row in lists.values().flatten() {
+                causes.remove(&row.id);
+            }
             let (destination, routed) = match binding.target {
                 EventBindingTarget::Handler { handler }
                 | EventBindingTarget::Reviewed { handler, .. } => (handler, None),
@@ -1868,8 +1937,11 @@ impl BrowserCore {
                 session_values.clone(),
                 &mut self.labels,
             )?;
+            let stated =
+                tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
             if !preview {
                 self.pending.push(Pending {
+                    footprint,
                     id: event_id.clone(),
                     subscription: id,
                     space: request.space.clone(),
@@ -1888,6 +1960,7 @@ impl BrowserCore {
                         .unwrap_or_default(),
                     args,
                     session_values,
+                    lists,
                     template,
                     holes: match &binding.prediction {
                         Prediction::Predict { holes } => holes.clone(),
@@ -1927,7 +2000,10 @@ impl BrowserCore {
                 arguments: fields,
                 dependencies,
                 causes,
-                session_values: payload,
+                session_values: TabValues {
+                    fields: payload,
+                    lists: stated,
+                },
             })
         };
         // Session-local edits have their own overlay, which every paint shows.
@@ -1937,6 +2013,7 @@ impl BrowserCore {
                 render: render.roots,
                 children: render.children,
                 event,
+                independent_of,
             })
         };
         if preview {
@@ -1958,6 +2035,26 @@ impl BrowserCore {
         let reply = result?;
         self.last_event = next_event;
         Ok(reply)
+    }
+
+    /// The pending events of a space that an event with this footprint can run
+    /// before (CLIENT-139).
+    fn independent_of(
+        &self,
+        space: &[u8],
+        footprint: Option<&Footprint>,
+        dependencies: &[Vec<u8>],
+    ) -> Vec<Vec<u8>> {
+        let Some(footprint) = footprint else {
+            return Vec::new();
+        };
+        let earlier = self.pending.iter().filter(|event| {
+            let other = event.footprint.as_ref();
+            event.space == space
+                && !dependencies.contains(&event.id)
+                && other.is_some_and(|other| footprint.independent(other))
+        });
+        earlier.map(|event| event.id.clone()).collect()
     }
 
     /// Whether a paint at `time` would show what the page shows. Time alone
@@ -2275,7 +2372,7 @@ impl BrowserCore {
             let event = &self.pending[index];
             if event.handler.is_none() {
                 let plan = self.plans[&event.plan].verified();
-                image::bind_write_only(
+                image::bind_written(
                     &mut root,
                     &policy,
                     &plan,
@@ -2300,8 +2397,10 @@ impl BrowserCore {
         let identity = prediction_identity(&self.first_session);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
-        let mut evaluator =
-            Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+        let world = tab_lists::as_stated(world, &event.lists, &session, &self.labels);
+        let mut evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
         evaluator.origin = EventOrigin::Session;
@@ -2317,7 +2416,11 @@ impl BrowserCore {
                 )?);
             }
         }
-        evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)
+        let run = evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)?;
+        if event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world) {
+            return Err(Refusal::Missing);
+        }
+        Ok(run)
     }
 
     /// Puts the session values of the server's run in the place of those that
@@ -2778,7 +2881,7 @@ fn advance(marks: &mut PlanMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {
 }
 
 fn install_plans(
-    plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
+    plans: &mut PlanMap<PlanHash, SharedPlan>,
     incoming: Vec<PlanBytes>,
 ) -> Result<(), Refusal> {
     let mut missing = PlanMap::new();
@@ -2793,10 +2896,10 @@ fn install_plans(
     }
     while !incoming.is_empty() {
         let mut admitted = Vec::new();
-        let imports = crate::map_vec(plans.values(), Rc::as_ref);
+        let imports = crate::map_vec(plans.values(), SharedPlan::as_ref);
         for (&hash, bytes) in &incoming {
             if let Ok(plan) = InstalledPlan::install_with_imports(bytes, hash, &imports) {
-                admitted.push((hash, Rc::new(plan)));
+                admitted.push((hash, SharedPlan::new(plan)));
             }
         }
         if admitted.is_empty() {
@@ -3147,18 +3250,32 @@ pub fn event_relations(
     ty: TypeId,
     event: &Datum,
 ) -> Option<PlanSet<RelationId>> {
+    let mut relations = PlanSet::new();
+    visit_event_rows(plan, ty, event, |row| {
+        relations.insert(row.relation);
+    })?;
+    Some(relations)
+}
+
+/// Visits the target of each row or field reference after checking the entire
+/// event argument against its declared type.
+pub fn visit_event_rows(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    event: &Datum,
+    mut visit: impl FnMut(&crate::RowKey),
+) -> Option<()> {
     crate::eval::types::check(plan, ty, event).ok()?;
-    let mut result = PlanSet::new();
     let mut stack = vec![event];
     while let Some(value) = stack.pop() {
         if let Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. }) =
             &*value.value
         {
-            result.insert(row.relation);
+            visit(row);
         }
         stack.extend(value.children());
     }
-    Some(result)
+    Some(())
 }
 
 #[cfg(test)]
