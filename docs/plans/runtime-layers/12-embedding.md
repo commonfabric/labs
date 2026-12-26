@@ -124,7 +124,7 @@ evaluation of other instances inside a page's delivery.
 | 3 | 1, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open says why |
 | 4 | 3 | +70, −330 | The converted one | The profile appears sooner, and one kept in Home itself appears at all |
 | 5 | 4, and measurements for 1 and 20 parts in one space: the time to a full first screen and the bytes for one change are not worse than before. Not at the same time as change 9 of plan 5. | +150, −1,500 | Rewrite `nested_member_mounts_reuse_verified_providers_on_main_and_branch` in `t_tgt_15.rs`, both `directory_delivered_member_view_…` in `routing.rs` and `exec/tests/execution/slots.rs` for two subscriptions. `cf read` prints the address of a part. | A page with many parts reacts faster |
-| 6 | 3, change 6 of plan 9 | +500, −30 | Those of change 3 with another server, which stops and returns; the browser connects to the page's server only; a press in a part counts there, and its evidence is refused for another instance; without a valid statement nothing is passed on; a file in a part opens. | A page from a friend's server appears in theirs |
+| 6 | 3, change 6 of plan 9 | +700, −30 | Those of change 3 with another server, which stops and returns; the browser connects to the page's server only; a press in a part counts there, and its evidence is refused for another instance; without a valid statement nothing is passed on; in a part, a picture opens, an upload is stored by the other server and its event is accepted there, a video starts in the middle, and a guest loads its files; a person without access gets the same answer as for a missing file. | A page from a friend's server appears in theirs |
 | 7 | Nothing. A trusted control inside such a part needs 1 | +900 | The four cases above | A list row can remember that it is unfolded |
 
 1. **A press names the place where the control was drawn.** _Which
@@ -174,10 +174,21 @@ evaluation of other instances inside a page's delivery.
    longer need rows of parts (`with_source`). Older sessions get
    `update-required`.
 6. **Parts on another server.** The page's server passes on what the page sends
-   for a space on another server: subscriptions, windows, events with their
-   evidence, uploads and downloads. It passes the answers back. A router does
-   the same today for the servers behind it (`server/src/interconnect.rs`): it
-   splits one session into a stream for each space. The page's server presents
+   for a space on another server: subscriptions, windows and events with their
+   evidence. It passes the answers back. A router does the same today for the
+   servers behind it (`server/src/interconnect.rs`): it splits one session into
+   a stream for each space. _Files_ take another way, because the page sends
+   them as HTTP requests: `/api/upload`, `/api/upload/address`, `/api/fetch` and
+   the files of a guest (`server/src/http.rs`, `client/src/render/files.ts`,
+   `client/src/guest/mount.ts`). Each names its space. If another server stores
+   that space, these handlers send the request over the stream for files of
+   `cf-peer/1` and answer with what comes back. Change 7 of plan 9 needs the
+   same stream, and whichever lands first adds it. The token of the page's
+   session is checked by the page's server and goes no further. The page's
+   server also downloads the picture at an address, once the other server has
+   said that the person may store files there, and passes on the bytes. The
+   other server checks the person's access and its own limits, and issues the
+   receipt that the event carries. For all of this the page's server presents
    the `CarriedSession` that the page signed, with itself as `through` (plan 9,
    change 6). Before the address leaves, it asks `admits_server`, and asks the
    other server, without naming the person, whether the target shows who is
