@@ -16600,6 +16600,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         })
     }
 
+    /// A run that starts on a server without an agent service ends with this error.
+    const NO_AGENT: &str = "unsupported";
+
     /// Why a run that waits for its allowance does not start.
     #[derive(Clone, Copy, PartialEq)]
     enum Held {
@@ -16679,7 +16682,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 assert_eq!(output[&1], Value::Bool(false));
                 errors.push(output[&0].clone());
             }
-            errors.sort_by_key(|error| format!("{error:?}"));
+            let started = Value::text(&NO_AGENT.into());
+            errors.sort_by_key(|error| error != &started);
             Ok((errors, store.read(|s| s.scan_relation(told))?.len()))
         };
         // The server has no agent, so a run that starts ends at once.
@@ -16687,7 +16691,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Held::Ended | Held::Stopped => "session",
             _ => "unavailable",
         };
-        let [started, refused] = ["policy", reason].map(|reason| Value::text(&reason.into()));
+        let [started, refused] = [NO_AGENT, reason].map(|reason| Value::text(&reason.into()));
         if matches!(
             held,
             Held::Followed | Held::Overtaken | Held::Replaced | Held::Unrun
@@ -16978,7 +16982,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     other => panic!("{other:?}"),
                 })
                 .collect();
-            errors.sort_by_key(|error| format!("{error:?}"));
+            let started = Value::text(&NO_AGENT.into());
+            errors.sort_by_key(|error| error != &started);
             Ok(errors)
         }
 
@@ -17021,7 +17026,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let mut turn = test.turn().await?;
         test.add_all(&mut turn, &limited)?;
         // The server has no agent, so a run that starts ends at once.
-        let [started, refused] = ["policy", "session"].map(|error| Value::text(&error.into()));
+        let [started, refused] = [NO_AGENT, "session"].map(|error| Value::text(&error.into()));
         assert_eq!(test.errors(&turn)?, std::slice::from_ref(&started));
         drop((lease, turn));
 
@@ -17075,7 +17080,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 Ok(fired.0)
             })
         };
-        let [started, refused] = ["policy", "session"].map(|error| Value::text(&error.into()));
+        let [started, refused] = [NO_AGENT, "session"].map(|error| Value::text(&error.into()));
         let mut errors = vec![started; 2];
         fire(&mut turn, Some(&limited), 1)?;
         assert_eq!(test.errors(&turn)?, errors);
@@ -17107,7 +17112,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         drop(turn);
         test.until(|turn| Ok(test.errors(turn)?.len() == 3 && test.settled(turn)?))
             .await?;
-        let [started, refused] = ["policy", "session"].map(|error| Value::text(&error.into()));
+        let [started, refused] = [NO_AGENT, "session"].map(|error| Value::text(&error.into()));
         let errors = test.errors(&test.turn().await?)?;
         assert_eq!(errors, [started, refused.clone(), refused]);
         Ok(())
@@ -23463,7 +23468,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 // A run starts after its rule has read the rows, and nothing read
                 // them for this one.
                 let next = Value::Int(4_000_000_000_000);
-                for (reason, refused) in [("policy", false), ("role", true)] {
+                for (reason, refused) in [(NO_AGENT, false), ("role", true)] {
                     let row = rows.iter().find(|row| (row.fields[&6] == next) == refused);
                     let row = row.unwrap();
                     let error = [(0, Value::text(&reason.into())), (1, Value::Bool(false))];
