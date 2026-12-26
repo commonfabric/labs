@@ -1393,7 +1393,9 @@ impl<'p> Machine<'p, '_, '_> {
             };
             frame.slots.push(slot);
         }
-        if self.isolated && frame.path.is_empty() && self.branch.is_some() {
+        let public = self.labels.public();
+        let private = self.branch.as_ref().is_some_and(|label| *label != public);
+        if self.isolated && frame.path.is_empty() && private {
             let changed = self.label_changes(frame, instruction)?;
             if instruction.may_end_view(changed) {
                 frame.reached = self.branch.clone();
