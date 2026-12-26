@@ -1,16 +1,15 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 09:53 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `3837154aeb` (**11 PRs merged today!**) · **Live on Watershed (`toolshed`):** `3ec8b9affa`
+> **Last updated:** 2026-12-26 10:10 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `3837154aeb` (**11 PRs merged today!**) · **Live on Watershed (`toolshed`):** `3ec8b9affa`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (11 PRs):**
->   - Security & upgrades: **`#11483`** (`7189613415`, SIDE-551), **`#11434`** (`359b99f234`, Homes w/ private rows), **`#11535`** (`99936dd98e`, branch-page privacy), **`#11511`** (`96ae0f0c00`, SIDE-538 verifier, WASM -357 B), **`#11398`** (`cc30b63b58`, SIDE-332 fixed-text keys).
->   - Speed & row-load wins: **`#11400`** & **`#11402`** (faster cold space wake), **`#11534`** (`9fbc731ddf`, SIDE-532: **2,001 -> 1 row** cold-open!), **`#11538`** (`3ec8b9affa`, `typed-field-check`: **20,004 -> 10,004 rows/keystroke**!), **`#11490`** (`4e710bed33`, 10k-row save 111 -> 104.5 ms), **`#11509`** (`3837154aeb`, **100-page update latency -68% [294 -> 94 ms] & RSS -56% [336 -> 149 MiB]**!).
-> - **Ready / queued for next merge & complete run:**
->   - **`#11351`** (already passed complete run `51949857526`; just merged `main` after `#11490` squash, waiting on final CI to merge!).
->   - **`#11541`** (`98cdee3a50`, **CI 23/23 + Cubic green** — cuts **`lunch-poll` 10-visitor vote 1,729 -> 469 rows [-72.9%]**!) + **`#11512`** (`94cff39412`, CI + Cubic green).
->   - *Isolated by complete runs for targeted fixes:* `#11187` (failed `previous deployment` on answered requests + 1 service test), `#11540` (failed `work_of_a_press` + 5 `instance_bindings` tests).
-> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W10** (`#11237` un-drafted + `#11226`), **W11** (opened **`#11542`** FabriChat Shared pieces + `#11460`), **W12** (`#11294` conflict fix + `#11519` multi-field index), **W13** (`codex/perf-consolidate-metadata` — 87 load-time schema checks & 51-row PerSession floor). Disk: 43 GB free.
+> - **Merged today (11 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%).
+> - **In complete run `51963995219` right now:** **`#11512`** + **`#11541`** (**`lunch-poll` 10-visitor vote 1,729 -> 469 rows, -72.9%!**).
+> - **W11 — Done (queued for next complete run, both CI + Cubic green, all threads resolved):**
+>   - **`#11460`** (`8c871328ea`, CI 19/19 green) — clause release synced to `specs#178`/`#179` (`1ff59ebb`), `SPEC-PENDING` removed, 657 Rust tests, WASM 639,882 B.
+>   - **`#11542`** (`29b54e6678`, CI 25/25 green) — **FabriChat "Shared pieces" & "Attach a piece" (§6.1)** working end-to-end from an empty room (116 pattern tests, 5 server tests, 9 Chrome scenarios, cross-space sharing & verb press verified!).
+> - **Also ready:** **`#11351`** (`2a1ae62801`, already passed complete run `51949857526`, checking final PR CI to merge).
+> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W10** (`#11237` + `#11226`), **W12** (`#11294` + `#11519`), **W13** (`codex/perf-consolidate-metadata`), **W14** (fixing `#11540` 6 tests + `#11187`/`#11301` upgrade & service test).
 
 ---
 
@@ -452,7 +451,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Verifier rejects answer handlers that can act (SIDE-538) | **Merged (`96ae0f0c00`)** | **`#11511`** (WASM -357 B) | Ensures answer receivers cannot execute unintended side effects |
 | Stricter labels on save & followed-release delete | **In Progress (W10, unblocked by `#11434`!)** | `#11226` | Authors can tighten a field's privacy and retroactively protect stored rows and branches |
 | Removed member can no longer press (SIDE-443, High) | **Next (Wave 2)** | `#11283`, `#11326`, `claude/role-list-with-11200` | Revoking someone from a space immediately cuts off their presses |
-| Release removes clause only when all alternatives released (specs#178/179) | **In Progress (W11)** | `#11460` | Brings kernel in sync with merged `specs#178`/`#179` (`1ff59ebb`) and drops `SPEC-PENDING` |
+| Release removes clause only when all alternatives released (specs#178/179) | **CI + Cubic Green (W11)** | **`#11460`** (`8c871328ea`, WASM 639,882 B) | Brings kernel in sync with merged `specs#178`/`#179` (`1ff59ebb`) and drops `SPEC-PENDING`; queued for next complete run |
 | Withheld field withholds only itself (change 1.5 + SIDE-437 + 1.6) | **Waiting on `top/5046` & `#11531`** | `#11165`, `claude/first-text`, `#11336` | One private field never blanks an entire page, card, or copy button; defaults show cleanly until written |
 | Layer plans Steps 0–7 (~106 unstarted changes across plans 1–15, updated by `#11539`) | **Planned (`#11539` docs open)** | Read `claude/plans-second-look` until `#11539` merges: `3.8` moved to step 6 (prereq for `9.5`); 12 new changes (`1.9`–`1.11`, `2.6`, `3.11`, `4.7` after `13.1`, `5.12`, `7.7`, `8.12`, `13.11`, `14.5` & `15.8` unblocked); 11 expanded changes (`1.3`, `2.2`, `6.7`, `8.7`, `8.11`, `9.2`, `9.8`, `10.4`, `10.5`, `11.8`, `15.3`); Dec 26 "Drop the check" ruling removes invitation source-label refusals (`11.8`/`11.10`, needs specs PR D before `11.8`) | Removes all remaining wrong-layer refusals and brings the entire runtime in line with `#11111` without breaking invitations or cross-space file/value passing |
 | Cross-server row, position hiding | **Waiting on Q6, Q12** | `#11362`, `#11164` | Closes remaining federation-handle and mutation-count leaks |
@@ -518,7 +517,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
-| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **PR Open (W11)** | **`#11542`** (`codex/fabrichat-shared-pieces`) | Users can actually attach, share, view, and remove pieces in FabriChat instead of empty/mock-only cards |
+| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **CI + Cubic Green (W11)** | **`#11542`** (`29b54e6678`, 25/25 CI, 9 Chrome tests) | Users can attach, share, view, and remove live pieces from Home in an empty FabriChat room; queued for next complete run |
 | `CF_CHECK_LOADS=1` comparison fixes + hanging `gesture_delivery` test diagnosis | **Planned** | `PLAN.md` §6 Faults | Makes load-check verification trustworthy on `main` and ensures no server rate-limit hang hits users |
 | Remaining ~25 showcase gaps (`plan-showcase.md` §2) | **Planned** | Various | Every real-world showcase pattern works cleanly end-to-end |
 | Review findings sweep (54 high, 312 medium, 353 low) | **High alongside speed; Med/Low after** | `tmp/row-review/REPORT.md` | Systematically burns down remaining runtime edge cases after speed goals are hit |
