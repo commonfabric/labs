@@ -1,12 +1,13 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 05:00 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `f5e9057905` · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
+> **Last updated:** 2026-12-26 05:16 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `f5e9057905` · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **W4 — Done:** `#11434` (`94047ed983`, **CI green** 33/33) + opened **`#11535`** (`codex/branch-page-declared-fields`, regression proved, **Cubic green**, CI running). Freed 9.1 GB target (disk now 56 GB free).
-> - **W5 — Running (PR opened):** **`#11534`** (`codex/sorted-window`, SIDE-532: 2,001 -> 1 row decoded) wrapping up final checks.
-> - **W1, W2, W3 — Running:** `codex/typed-field-check` (W1), `#11393`/`#11387`/`#11389` (W2), `#11400`/`#11402`/`#11511` (W3).
-> - **W6 — Launching now:** `#11512` + Step 1 of `show-changes-at-once.md` (flipping `local: false -> true` across ~70% of pages).
+> - **W4 — Done:** `#11434` (`94047ed983`, **CI + Cubic green**) + **`#11535`** (`7bebedc045`, **CI + Cubic green**, regression proved). Both are in joint complete run `51931727427`.
+> - **W3 — Done:** **`#11400`** (`c1f913b27d`), **`#11402`** (`68ad010433`), **`#11511`** (`43bd839952`, WASM -357 B, 211/211 plans identical) — **all 3 CI + Cubic green, 0 open comments**, queued for the next joint complete run.
+> - **W5 — Running (PR opened):** **`#11534`** (`codex/sorted-window`, SIDE-532: 2,001 -> 1 row decoded) running CI & Cubic.
+> - **W1, W2 — Running:** `codex/typed-field-check` (W1), `#11393`/`#11387`/`#11389` (W2).
+> - **W6, W7 — Running:** `#11512` + `show-changes-at-once` Step 1 (W6), `#11490` + `#11351` + `#11509` (W7). Disk: 59 GB free.
 
 ---
 
