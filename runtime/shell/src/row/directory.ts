@@ -234,6 +234,8 @@ export function personalDirectory(port: DirectoryPort) {
         }),
         id,
       ),
+    rename: (did: string, name: string) =>
+      write("renameSpace", payload(did, name)),
     remove: (run: Run, id: string) =>
       write(
         "removeMembership",

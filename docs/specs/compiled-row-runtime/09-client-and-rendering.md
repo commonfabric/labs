@@ -608,8 +608,8 @@ instance of the sub-pattern's template per item.
   place. The rest of the page is drawn, and the place shows a short text. The
   text is the same whether the instance is missing, refused or failed, and the
   surrounding pattern cannot read it. The server also draws no instance inside
-  itself, at any depth, and at most 12 levels of instances and sub-patterns.
-  The place where such a chain ends shows the same text.
+  itself, at any depth, and no chain of instances and sub-patterns past the
+  limit of XSPACE-59. The place where such a chain ends shows the same text.
 
 ### Pending events
 
@@ -987,6 +987,12 @@ require.
   gesture is handled if the core still has its row and its control, as
   after any update that arrives just before a press.
 
+  Gestures on the applied list enter the core in the order in which the
+  person made them. A separate confirmation opens when the turn of its
+  gesture comes. Later gestures, such as text typed after it, wait until the
+  person answers or cancels it, or the connection breaks. Until then a field
+  shows the typed text.
+
   A `subscribe` says whether the client needs this change list. It asks
   only for the first view of a worker that has rendered nothing yet, and
   only where the server confirmed `first-drawing`
@@ -1222,6 +1228,25 @@ collaboration were compared against the real-time targets:
   that the person did after it commits. A repeated activation ends without a
   message if that answer commits or refuses the first one, and the control is
   then gone or discloses something else. After any other answer it is refused.
+  A direct activation gives evidence only of what the person could see, so the
+  browser tests the page when a pointer or a key goes down, and at a click
+  without either, as a screen reader sends it. The drawn text of the pressed
+  control and each disclosed value has to be legible (at least 8 pixels high,
+  and at least 40% of its color not lost to transparency or to what lies over
+  it), neither mirrored nor upside down, and not cut off. All of this is judged
+  as `transform` draws it, so a turned or scaled page is no obstacle. The pulse of a control that waits for the server does
+  not count as a loss of color. The control has to be in the window. If it is
+  only scrolled away, the page scrolls to it and asks for another press. A
+  disclosed value outside of the control may be scrolled away. A change of a
+  disclosed value while the pointer or the key is down cancels the press. If a
+  value from the core replaces what the person entered into a disclosed field,
+  that is a change too. A value that waits (CLIENT-11) is a change once the
+  field shows it. Other text and other rows may change at any time. The message
+  says which of these happened. A control or a value that has just appeared or
+  changed needs no wait before a press. Text in the color of its background is
+  not recognized. If the pattern's label of a control leaves out a disclosed
+  value that the control shows, the renderer adds the value to the accessible
+  description.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -2177,8 +2202,12 @@ run in a native application in place of a browser.
   zero pre-flight messages. A scripted activation supplies no proof.
   Changing the disclosed title while the pointer or Space key is down
   cancels the press without signing or clearing the draft. A new press
-  succeeds. A press right after typing, before the server has answered,
-  commits the text that stood on the page at the press, and a letter typed
+  succeeds at once. A press on a control that is covered, transparent, cut off
+  or out of view, or that confirms such a value, signs nothing and names the
+  value, by pointer, by key and by a click without either. This holds too for a
+  key that submits the text of a field. A press right after typing, before the
+  server has answered, commits the text that stood on the page at the press, and
+  a letter typed
   after it stays in its field. Until then the page shows nothing of what the
   press does. This holds for a field whose edits the page predicts and for
   one whose edits it does not. A second press before the first one's answer is
