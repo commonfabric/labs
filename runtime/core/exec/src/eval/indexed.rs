@@ -303,9 +303,9 @@ impl WindowRead<'_> {
 
 use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
-    Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
-    OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
-    TypeId, ValueId, WindowAnchor,
+    Comparison, Direction, ExecutablePlan, Exit, FieldId, FunctionId, IndexDef, Operation,
+    Operator, OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope,
+    TypeDef, ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_verify::Operand;
@@ -673,6 +673,26 @@ pub enum Bound {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SortedWindow {
+    /// Finds a row that reaches the last test any row in this class reaches.
+    /// An arbitrary nonmatch could skip a confidential argument of a later
+    /// test and lose its label when the result is empty.
+    pub fn nonmatch(
+        prefix: &[Option<Value>],
+        mut first: impl FnMut(
+            &[Option<Value>],
+        ) -> commonfabric_core_store::binding::Result<
+            Vec<commonfabric_core_store::binding::Row>,
+        >,
+    ) -> commonfabric_core_store::binding::Result<Vec<commonfabric_core_store::binding::Row>> {
+        for length in (0..prefix.len()).rev() {
+            let rows = first(&prefix[..length])?;
+            if !rows.is_empty() {
+                return Ok(rows);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// Returns candidates for the ordinary evaluator from one pinned
     /// projection snapshot. The host checks both clearance and read bounds
     /// with the label dictionary at that position. A withheld contributor
@@ -804,7 +824,7 @@ impl SortedWindow {
                 // Strict membership observes existence and evaluates the
                 // predicate even when no row passes it. Carry one nonmatch
                 // through the evaluator to retain those observations.
-                batch = page(class, &[], 1)?;
+                batch = Self::nonmatch(prefix, |key| page(class, key, 1))?;
             }
             // The filter ends at the first test that a row fails, so only the
             // first one certainly reads its field of a nonmatch.
@@ -932,6 +952,12 @@ pub fn sorted_window_for(
     for test in read.filter.tests {
         let (argument, member) = match test.value {
             Operand::Argument { argument, member } => (argument, member),
+            Operand::NegatedZero => {
+                selection
+                    .tests
+                    .push((test.field, Bound::Value(Value::number(0.))));
+                continue;
+            }
             Operand::Flag(value) => {
                 let value = Bound::Value(Value::Bool(value));
                 selection.tests.push((test.field, value));
@@ -1162,10 +1188,36 @@ pub fn handler_reads(
     plan: &ExecutablePlan,
     handler: &commonfabric_core_ir::plan::HandlerDef,
 ) -> Option<HandlerReads> {
+    function_reads(plan, vec![handler.function], Some(handler))
+}
+
+/// Whether the functions of a scalar query can read rows only through
+/// references. A nested query can have its own collection sources.
+pub fn reads_by_reference(
+    plan: &ExecutablePlan,
+    query: &commonfabric_core_ir::plan::QueryDef,
+) -> bool {
+    let functions = query.dependencies(plan).functions;
+    functions.iter().all(|id| {
+        plan.functions[id.0 as usize]
+            .effects
+            .reads
+            .queries
+            .is_empty()
+    }) && function_reads(plan, functions.into_iter().collect(), None)
+        .is_some_and(|r| r.scans.is_empty() && r.seeks.is_empty())
+}
+
+/// Collects index lookups and scans across calls. In a scalar view a probe
+/// checks one field through its row reference. A handler also has to account
+/// for unavailable rows and moves in its write set.
+fn function_reads(
+    plan: &ExecutablePlan,
+    mut functions: Vec<FunctionId>,
+    handler: Option<&commonfabric_core_ir::plan::HandlerDef>,
+) -> Option<HandlerReads> {
     let mut seeks = BTreeSet::new();
     let mut mandatory = BTreeSet::new();
-    let effects = &handler.effects;
-    let mut functions = vec![handler.function];
     let mut visited = BTreeSet::new();
     while let Some(id) = functions.pop() {
         if !visited.insert(id) {
@@ -1182,10 +1234,11 @@ pub fn handler_reads(
                     } => {
                         seeks.insert((*relation, *index));
                     }
+                    Operation::RowProbe { .. } if handler.is_none() => {}
                     Operation::RowScan { relation } | Operation::RowProbe { relation, .. } => {
                         mandatory.insert(*relation);
                     }
-                    Operation::RowMoveAfter { .. } => mandatory.extend(&effects.removes),
+                    Operation::RowMoveAfter { .. } => mandatory.extend(&handler?.effects.removes),
                     Operation::Block { arm } => blocks.push(&arm.body),
                     Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
                     Operation::Loop { body, .. } => blocks.push(body),

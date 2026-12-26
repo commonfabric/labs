@@ -306,6 +306,184 @@
         "Mark 1.3",
         "Count for me"
       ]
+    },
+    {
+      "name": "bar-42",
+      "root": "showcase/bar-42",
+      "entry": "showcase/bar-42/main.tsx",
+      "setup": [
+        {
+          "press": "Open the score"
+        }
+      ],
+      "presses": [
+        "Bar 10*",
+        "Bar 11*",
+        "plans it",
+        "opens it"
+      ]
+    },
+    {
+      "name": "cuttings",
+      "root": "showcase/cuttings",
+      "entry": "showcase/cuttings/main.tsx",
+      "presses": [
+        "Jam jar",
+        "Clay pot"
+      ]
+    },
+    {
+      "name": "do-you-know-anyone-notebook",
+      "root": "showcase/do-you-know-anyone",
+      "entry": "showcase/do-you-know-anyone/notebook.tsx",
+      "setup": [
+        {
+          "press": "Try it with nine*"
+        }
+      ],
+      "presses": [
+        "Bartek*",
+        "Lena*"
+      ]
+    },
+    {
+      "name": "do-you-know-anyone",
+      "root": "showcase/do-you-know-anyone",
+      "entry": "showcase/do-you-know-anyone/main.tsx",
+      "presses": []
+    },
+    {
+      "name": "laundry-room",
+      "root": "showcase/laundry-room",
+      "entry": "showcase/laundry-room/main.tsx",
+      "setup": [
+        {
+          "press": "Flat 3*"
+        },
+        {
+          "press": "Add a dryer"
+        }
+      ],
+      "presses": [
+        "Put my wash in",
+        "Take my wash out"
+      ]
+    },
+    {
+      "name": "line-4-is-bruno",
+      "root": "showcase/line-4-is-bruno",
+      "entry": "showcase/line-4-is-bruno/main.tsx",
+      "presses": [
+        "season",
+        "year",
+        "Line 4, Bruno",
+        "Line 1, Amparo"
+      ]
+    },
+    {
+      "name": "line-4-blank-network",
+      "root": "showcase/line-4-is-bruno",
+      "entry": "showcase/line-4-is-bruno/blank-network.tsx",
+      "presses": [
+        "season",
+        "year"
+      ]
+    },
+    {
+      "name": "mikas-shop",
+      "root": "showcase/mikas-shop",
+      "entry": "showcase/mikas-shop/main.tsx",
+      "setup": [
+        {
+          "press": "Open with these nine samples"
+        }
+      ],
+      "presses": [
+        "The shop is open. Close it.",
+        "The shop is closed. Open it."
+      ]
+    },
+    {
+      "name": "nine-assumptions",
+      "root": "showcase/nine-assumptions",
+      "entry": "showcase/nine-assumptions/main.tsx",
+      "bindings": {
+        "owners": [
+          "$me"
+        ]
+      },
+      "presses": []
+    },
+    {
+      "name": "nine-part-machine",
+      "root": "showcase/nine-part-machine",
+      "entry": "showcase/nine-part-machine/main.tsx",
+      "presses": [
+        "Take the covers off",
+        "Put the covers*"
+      ]
+    },
+    {
+      "name": "nine-part-machine-box-office",
+      "root": "showcase/nine-part-machine",
+      "entry": "showcase/nine-part-machine/box-office.tsx",
+      "presses": []
+    },
+    {
+      "name": "oat-milk-court",
+      "root": "showcase/oat-milk-court",
+      "entry": "showcase/oat-milk-court/main.tsx",
+      "presses": []
+    },
+    {
+      "name": "one-paragraph",
+      "root": "showcase/one-paragraph",
+      "entry": "showcase/one-paragraph/main.tsx",
+      "presses": []
+    },
+    {
+      "name": "oven-2-is-lying",
+      "root": "showcase/oven-2-is-lying",
+      "entry": "showcase/oven-2-is-lying/main.tsx",
+      "bindings": {
+        "bakers": [
+          "$me"
+        ],
+        "repairers": [
+          "$me"
+        ]
+      },
+      "presses": []
+    },
+    {
+      "name": "shadow-line",
+      "root": "showcase/shadow-line",
+      "entry": "showcase/shadow-line/main.tsx",
+      "presses": [
+        "5 minutes on",
+        "5 minutes back"
+      ]
+    },
+    {
+      "name": "snowed-at-christmas",
+      "root": "showcase/snowed-at-christmas",
+      "entry": "showcase/snowed-at-christmas/main.tsx",
+      "presses": [
+        "Next week",
+        "Previous week",
+        "Every Christmas",
+        "Every winter",
+        "One week"
+      ]
+    },
+    {
+      "name": "two-sleeves",
+      "root": "showcase/two-sleeves",
+      "entry": "showcase/two-sleeves/main.tsx",
+      "presses": [
+        "One round up",
+        "One round down"
+      ]
     }
   ]
 }

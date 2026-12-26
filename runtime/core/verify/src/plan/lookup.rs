@@ -26,6 +26,37 @@ pub struct Equality {
 }
 
 impl Lookup {
+    /// Whether the plan's interface names the index of this lookup, or `None` if no
+    /// index serves the query.
+    pub fn declares_read(&self, plan: &ExecutablePlan, query: QueryId) -> Option<bool> {
+        let relation = &plan.relations[&self.relation];
+        let nodes = &plan.queries[&query].nodes;
+        let projects = matches!(
+            nodes.last().map(|n| &n.operator),
+            Some(Operator::Project { filter: false, .. })
+        );
+        let one_test = match self.filter.tests.as_slice() {
+            [] => true,
+            [test] => {
+                !relation.fields[&test.field].ty.optional
+                    && matches!(test.value, Operand::Argument { .. })
+                    && (!projects || self.window.is_some())
+            }
+            _ => false,
+        };
+        if !one_test || self.filter.conditional {
+            // An older verifier refuses a declared read of these forms. The server
+            // finds the index without the entry, but only for such a list.
+            let served = relation.scope == Scope::PerSpace && plain_columns(plan, relation);
+            return served.then_some(false);
+        }
+        // The same holds for a window whose rows are mapped before the view draws
+        // them.
+        let mapped = matches!(nodes.as_slice(), [.., before, _]
+        if matches!(before.operator, Operator::Map { .. }));
+        Some(!(mapped && projects))
+    }
+
     pub fn keys(&self) -> Vec<OrderKey> {
         if self.grouped.is_some() && self.sort.is_none() {
             return self.group_keys.clone();
@@ -254,15 +285,23 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                 from,
                 function,
                 sub_key: None,
-            } if rest[i + 1..].iter().all(|n| {
-                matches!(
-                    n.operator,
-                    Operator::Map { .. } | Operator::Project { filter: false, .. }
-                )
-            }) =>
-            {
+            } => {
+                // Only the terminal projection can follow the maps of a window.
+                let mut suffix = &rest[i + 1..];
+                if let [maps @ .., last] = suffix
+                    && matches!(last.operator, Operator::Project { filter: false, .. })
+                {
+                    suffix = maps;
+                }
+                if !suffix
+                    .iter()
+                    .all(|n| matches!(n.operator, Operator::Map { .. }))
+                {
+                    return None;
+                }
                 let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
-                if reads.relations.iter().any(|r| *r != relation)
+                if (!read.filter.tests.is_empty() && filter::lists_rows(plan, *function)?)
+                    || reads.relations.iter().any(|r| *r != relation)
                     || reads.fields.iter().any(|r| r.relation != relation)
                     || !reads.queries.is_empty()
                     || !reads.inputs.is_empty()
@@ -289,8 +328,10 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
     .then_some(read)
 }
 
-/// Whether every field of the relation is a scalar, or a union of scalars and
-/// `null`, which the index's reader materializes as the loader does.
+/// Whether every field of the relation holds only scalars, possibly inside
+/// records, arrays, optional values and unions. A row of such a relation is
+/// decoded without any other row, so the index's reader materializes it as the
+/// loader of the whole relation does.
 pub fn plain_columns(plan: &ExecutablePlan, definition: &RelationDef) -> bool {
     definition.fields.values().all(|f| {
         f.ty.requires_integrity.is_none()
@@ -300,31 +341,42 @@ pub fn plain_columns(plan: &ExecutablePlan, definition: &RelationDef) -> bool {
     })
 }
 
-/// Whether a value of the type is a scalar or absent, or a union of scalars.
+/// Whether a capture can be decoded without looking up another row.
 pub fn plain_type(plan: &ExecutablePlan, ty: TypeId) -> bool {
-    let scalar = |ty: TypeId| {
-        matches!(
-            plan.types[ty.0 as usize],
+    // An interface can contain an array of itself.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut types = vec![ty];
+    while let Some(ty) = types.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match &plan.types[ty.0 as usize] {
             TypeDef::Int
-                | TypeDef::Unit
-                | TypeDef::Null
-                | TypeDef::Decimal { .. }
-                | TypeDef::Number
-                | TypeDef::Bool
-                | TypeDef::Time
-                | TypeDef::Date
-                | TypeDef::String
-                | TypeDef::Bytes
-                | TypeDef::Enum { .. }
-                | TypeDef::Opaque
-                | TypeDef::Principal
-        )
-    };
-    match &plan.types[ty.0 as usize] {
-        TypeDef::Union { cases } => cases.values().all(|&case| scalar(case)),
-        TypeDef::Optional { value } => scalar(*value),
-        _ => scalar(ty),
+            | TypeDef::Unit
+            | TypeDef::Null
+            | TypeDef::Decimal { .. }
+            | TypeDef::Number
+            | TypeDef::Bool
+            | TypeDef::Time
+            | TypeDef::Date
+            | TypeDef::String
+            | TypeDef::Bytes
+            | TypeDef::Enum { .. }
+            | TypeDef::Opaque
+            | TypeDef::Principal => {}
+            TypeDef::Union { cases } => types.extend(cases.values()),
+            TypeDef::Optional { value } => types.push(*value),
+            TypeDef::Array { element } => types.push(*element),
+            TypeDef::Record { fields } => {
+                if fields.values().any(|f| f.requires_integrity.is_some()) {
+                    return false;
+                }
+                types.extend(fields.values().map(|f| f.ty));
+            }
+            _ => return false,
+        }
     }
+    true
 }
 
 /// Recognizes just the leading predicate of a provider method. The caller

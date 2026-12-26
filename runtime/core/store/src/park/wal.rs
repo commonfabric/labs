@@ -339,8 +339,10 @@ mod tests {
         assert!((MIB as u64..=MIB as u64 + 64 * 1024).contains(&growth));
 
         // Each extra frame pays for strict validation and SQLite's index rebuild.
+        // The first source also creates a table, whose entry can start another
+        // page of the database schema.
         assert!(
-            extra <= 2 * growth,
+            extra <= 2 * growth + 4096,
             "{extra} extra bytes for {growth} bytes of WAL"
         );
     }

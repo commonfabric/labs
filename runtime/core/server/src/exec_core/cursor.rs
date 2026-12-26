@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
+    client::ConfirmedRow,
     eval::indexed::{Bound, SortedWindow, plain_type, sorted_window_for},
     issues::markers,
 };
@@ -31,7 +32,7 @@ use commonfabric_core_store::{
 
 use crate::{
     directory::Peer,
-    exec_core::demand::{collections, include_targets, include_type_targets},
+    exec_core::demand::{collections, dependencies, include_targets, include_type_targets},
 };
 
 /// The relations a request names and the indexes that can supply them.
@@ -75,13 +76,14 @@ impl Named {
         self.windows.keys().copied()
     }
 
-    /// Each collection needs its own bounded order. A second use of a
-    /// collection removes its window in `view`. Scalar bindings are loaded
-    /// separately, before the viewer's equality keys are resolved.
+    /// Each collection needs its own bounded order or a complete equality
+    /// range. A second use removes its window in `view`. The reader binds
+    /// scalars before resolving the viewer's equality keys.
     pub(crate) fn independent_windows(&self) -> bool {
         self.relations.iter().all(|r| {
             self.windows.get(r).is_some_and(|window| {
-                window.sorted && window.rows.is_some() && window.first.is_none()
+                window.first.is_none()
+                    && (window.sorted && window.rows.is_some() || filter_range(window))
             })
         })
     }
@@ -218,6 +220,131 @@ fn sources<'a>(
         }
     }
     Some(collections(plan, seen.into_iter().cloned()))
+}
+
+/// Of the relations that `sources` finds for `inputs`, those of which only rows
+/// are read that an input of the plan refers to, or that such a row refers to.
+fn followed(plan: &ExecutablePlan, inputs: &[&ViewInput]) -> BTreeSet<RelationId> {
+    let row = |ty: TypeId| {
+        let mut ty = ty;
+        while let Some(TypeDef::Optional { value } | TypeDef::Available { value }) =
+            plan.types.get(ty.0 as usize)
+        {
+            ty = *value;
+        }
+        matches!(
+            plan.types.get(ty.0 as usize),
+            Some(TypeDef::Reference {
+                kind: RefKind::RowRef { .. },
+            })
+        )
+    };
+    let inputs = dependencies(plan, inputs.iter().copied().cloned());
+    let mut followed = BTreeSet::new();
+    let mut listed = BTreeSet::new();
+    let mut fields = vec![];
+    for input in &inputs {
+        match input {
+            ViewInput::BindingRelation { input, relation }
+                if plan.inputs.get(input).is_some_and(|i| row(i.ty)) =>
+            {
+                followed.insert(*relation);
+            }
+            ViewInput::ThroughField { field, target } => fields.push((field, *target)),
+            input => listed.extend(collections(plan, [input.clone()])),
+        }
+    }
+    fields.retain(|(field, target)| {
+        let relation = plan.relations.get(&field.relation);
+        let field_type = relation.and_then(|r| r.fields.get(&field.field));
+        let of_row = field_type.is_some_and(|f| row(f.ty.ty));
+        if !of_row {
+            listed.extend([field.relation, *target]);
+        }
+        of_row
+    });
+    // A row can be reached by several steps, in any order of the fields.
+    for _ in 0..fields.len() {
+        for (field, target) in &fields {
+            if followed.contains(&field.relation) {
+                followed.insert(*target);
+            }
+        }
+    }
+    for _ in 0..fields.len() {
+        for (field, target) in &fields {
+            if listed.contains(&field.relation) || !followed.contains(&field.relation) {
+                listed.extend([field.relation, *target]);
+            }
+        }
+    }
+    followed.retain(|r| !listed.contains(r));
+    followed
+}
+
+/// The relations of which a view reads only rows that an input of the plan
+/// refers to, although it names each of them as a whole (`s.selected?.title`).
+fn point_reads(plan: &ExecutablePlan, view: ViewId) -> BTreeSet<RelationId> {
+    let mut points = BTreeSet::new();
+    let mut listed = BTreeSet::new();
+    let mut views = vec![view];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = views.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let def = &plan.views[&id];
+        let query = &plan.queries[&def.query];
+        let mut named = BTreeSet::new();
+        for input in def.inputs.iter().chain(&query.inputs) {
+            match input {
+                ViewInput::Relation { relation } => {
+                    named.insert(*relation);
+                }
+                ViewInput::View { view } => views.push(*view),
+                ViewInput::Binding { .. } => {}
+                input => listed.extend(collections(plan, [input.clone()])),
+            }
+        }
+        // The compiler lowers a field of a selected row to a function
+        // applied to the scalar bindings. Its read summary names the whole
+        // relation. Caller parameters and nested queries can supply other rows.
+        let mut types = Vec::new();
+        let mut known = query.parameters.iter().all(|p| {
+            if let ParameterSource::Input { input } = p.source
+                && plan.inputs.get(&input).is_some_and(|i| i.wish.is_none())
+            {
+                types.push(p.ty);
+                return true;
+            }
+            false
+        });
+        let mut read = BTreeSet::new();
+        known &= include_type_targets(plan, types, &mut read).is_some();
+        for node in &query.nodes {
+            match &node.operator {
+                Operator::PointRead { relation, .. } => {
+                    read.insert(*relation);
+                }
+                Operator::Apply { sources, .. } | Operator::ApplyWithArguments { sources, .. }
+                    if sources.is_empty() => {}
+                _ => known = false,
+            }
+        }
+        let known = known
+            && !named.is_empty()
+            && commonfabric_core_exec::eval::indexed::reads_by_reference(plan, query);
+        for relation in named {
+            if known && read.contains(&relation) {
+                points.insert(relation);
+            } else {
+                listed.insert(relation);
+            }
+        }
+    }
+    include_targets(plan, &mut listed);
+    points.retain(|point| !listed.contains(point));
+    points
 }
 
 /// Direct reads bind both principal and session key to the viewer. The
@@ -492,6 +619,7 @@ pub(super) fn browser_view(
 ) -> Option<(Named, BrowserInputs)> {
     let mut browser = BrowserInputs::default();
     let (views, mut relations) = inspect(plan, root, true, &mut browser)?;
+    let mut references = BTreeSet::new();
     let mut shared = BTreeSet::new();
     let mut windows = BTreeMap::new();
     let mut search = None;
@@ -510,15 +638,26 @@ pub(super) fn browser_view(
         // An item template can bind the response without naming its stored
         // relation. Keep that row available to the same join as a full load.
         relations.extend(super::window::response_relations(plan, id));
-        let inputs = view.inputs.iter().chain(&query.inputs);
+        let inputs: Vec<_> = view.inputs.iter().chain(&query.inputs).collect();
+        let mut followed = followed(plan, &inputs);
+        followed.extend(point_reads(plan, id));
         for relation in sources(plan, inputs)? {
-            if !relations.insert(relation) {
+            if followed.contains(&relation) {
+                references.insert(relation);
+            } else if !relations.insert(relation) {
                 shared.insert(relation);
             }
         }
         let arguments = if id == root { caller } else { &[] };
         if let Some(mut window) = sorted_window_for(plan, view.query, arguments)
             .or_else(|| projected.get(&view.query).cloned())
+            // Only forms omitted for verifier compatibility may infer an
+            // unbounded read. A different query can own the same index.
+            && (window.rows.is_some()
+                || window.first.is_some()
+                || plan.interface.index_reads.contains_key(&view.query)
+                || commonfabric_core_verify::row_lookup(plan, view.query)
+                    .and_then(|read| read.declares_read(plan, view.query)) == Some(false))
             && shared_order(plan, &window)
             && !plan.relations[&window.relation].allow_skip
         {
@@ -549,7 +688,7 @@ pub(super) fn browser_view(
         posting_query,
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
-        references: BTreeSet::new(),
+        references,
         arguments: BTreeSet::new(),
         evaluates: true,
     };
@@ -612,6 +751,7 @@ pub(crate) fn handler(
     // A relation used solely by the review can use the mounted view's
     // index. Keep the complete relation for every independent writer use.
     let mut windows = BTreeMap::new();
+    let used = used(effects);
     if reviewed {
         // The review adds references to the argument that the event does not
         // hold, and it evaluates a view with the values of the session.
@@ -623,8 +763,8 @@ pub(crate) fn handler(
         }
         let root = crate::http::root_view(plan)?;
         let display = view(plan, root, &[], None, &projected_windows(plan))?;
+        mandatory.extend(display.references);
         windows = display.windows;
-        let used = used(effects);
         windows.retain(|r, w| {
             w.first.is_none()
                 && w.rows.is_some()
@@ -643,14 +783,14 @@ pub(crate) fn handler(
             && plan.relations[r].scope == Scope::PerSpace
             && commonfabric_core_exec::eval::indexed::plain_columns(plan, &plan.relations[r])
     });
-    for relation in sought.union(&used(effects)).copied() {
+    for relation in sought.union(&used).copied() {
         if seeks.iter().any(|(r, _)| *r == relation) {
             continue;
         }
-        if reviewed || sought.contains(&relation) {
+        // Only the declared input and argument types establish that a row
+        // can be reached by following references.
+        if sought.contains(&relation) || !references.contains(&relation) {
             mandatory.insert(relation);
-        } else {
-            references.insert(relation);
         }
     }
     relations.extend(mandatory);
@@ -826,6 +966,67 @@ pub(crate) struct Loaded {
 impl Loaded {
     pub(crate) fn scan(&self, relation: RelationId, borrowed: bool) -> bool {
         borrowed || self.scanned.contains(&relation)
+    }
+
+    /// Follows the stored inputs and event argument in the same snapshot as
+    /// the window. A row already in the window is present only once. A removed
+    /// row is absent, as in a scan. False asks the caller to discard this
+    /// projection and load the whole one.
+    pub(crate) fn include_references(
+        &self,
+        rows: &mut Vec<ConfirmedRow>,
+        mut get: impl FnMut(
+            RelationId,
+            &[u8; 32],
+        ) -> commonfabric_core_store::binding::Result<
+            Option<commonfabric_core_store::image::Row>,
+        >,
+    ) -> commonfabric_core_store::binding::Result<bool> {
+        use super::demand::{SUPPORT_LOOKUPS, collect_up_to};
+
+        if self.arguments.len() > SUPPORT_LOOKUPS {
+            return Ok(false);
+        }
+        let mut known = BTreeSet::new();
+        let mut pending = self.arguments.clone();
+        let enqueue = |row: &commonfabric_core_store::image::Row, ids: &mut BTreeSet<_>| {
+            row.fields
+                .values()
+                .all(|v| collect_up_to(v, ids, SUPPORT_LOOKUPS))
+        };
+        for row in rows.iter() {
+            // A row already in the window can itself refer to another row.
+            let referenced = self.referenced.contains(&row.relation);
+            if referenced {
+                known.insert((row.relation, row.row.id));
+            }
+            if (referenced || self.singletons.contains(&row.relation))
+                && !enqueue(&row.row, &mut pending)
+            {
+                return Ok(false);
+            }
+        }
+        let mut remaining = SUPPORT_LOOKUPS;
+        while let Some(id) = pending.pop_first() {
+            // Stored references carry only an ID. The same ID can occur in
+            // different relations, so a hit in one cannot rule out another.
+            for &relation in &self.referenced {
+                if !known.insert((relation, id)) {
+                    continue;
+                }
+                if remaining == 0 {
+                    return Ok(false);
+                }
+                remaining -= 1;
+                if let Some(row) = get(relation, &id)? {
+                    if !enqueue(&row, &mut pending) {
+                        return Ok(false);
+                    }
+                    rows.push(ConfirmedRow { relation, row });
+                }
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1070,6 +1271,12 @@ impl Pages {
     }
 }
 
+/// A plain filter needs every match in input order. The evaluator restores
+/// that order after the reader has fetched the entire equal range.
+fn filter_range(window: &SortedWindow) -> bool {
+    !window.sorted && window.rows.is_none() && !window.tests.is_empty()
+}
+
 /// Configured collections span authors. Only the public class can use a
 /// single unscoped index page without merging label observations.
 pub(crate) fn configured_window(
@@ -1080,11 +1287,9 @@ pub(crate) fn configured_window(
     prefix: &[Option<Value>],
 ) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
     use commonfabric_core_store::binding::Window;
-    let filters = !window.tests.is_empty() && !window.sorted;
     let limit = match window.rows {
         Some(limit) if window.sorted => limit,
-        // The evaluator puts the rows of a filter into their input order.
-        None if filters => u32::MAX,
+        None if filter_range(window) => u32::MAX,
         _ => return Ok(None),
     };
     if window.first.is_some()
@@ -1117,7 +1322,7 @@ pub(crate) fn configured_window(
     if rows.is_empty() && !prefix.is_empty() {
         // A nonmatching row makes the evaluator observe the predicate's
         // input label even when the result has no members.
-        rows = page(&[], 1)?;
+        rows = SortedWindow::nonmatch(prefix, |key| page(key, 1))?;
     }
     Ok(rows
         .iter()
@@ -1160,7 +1365,15 @@ pub(crate) fn prefix(
         }
         row.fields.get(&addr.field.0).cloned().map(Some)
     };
-    window.tests.iter().map(bound).collect()
+    // The store orders both zeros together. A NaN key can find rows even
+    // though equality never succeeds, so it cannot prove that the evaluator
+    // reaches the next test or compares a sort key.
+    let prefix = window.tests.iter().map(bound).collect::<Option<Vec<_>>>()?;
+    let nan = prefix
+        .iter()
+        .flatten()
+        .any(|value| matches!(value, Value::Number(bits) if f64::from_bits(*bits).is_nan()));
+    (!nan).then_some(prefix)
 }
 
 struct Scanned {
@@ -1172,7 +1385,8 @@ struct Scanned {
 /// The relations a projection scans for a request that names `named`, and those
 /// of which it needs only the rows that an input or an argument refers to: the
 /// ones in `references`, and the ones that an input singleton can refer to. If
-/// one of `whole` is among them, it is scanned. A projection joins the responses of demand rules, so it needs what their
+/// one of `whole` is among them, it is scanned. A projection joins the responses
+/// of demand rules, so it needs what their
 /// queries read. The rule of a `once` or `agent` call has its own projection.
 fn scanned(
     plan: &ExecutablePlan,
@@ -1249,11 +1463,11 @@ fn scanned(
                 RelationSource::Interface { .. } => return None,
             }
         }
-        // A view gets the values of the session after the load, so they cannot
-        // say which rows they refer to. An event has them in its argument.
+        // Views and handlers receive tab values after the load. A reference
+        // in the tab can name any row, independently of an event argument.
         let session = |r: &RelationId| plan.relations[r].scope == Scope::PerSession;
         let mut lists = named.clone();
-        lists.retain(|r| !inputs.contains(r) || evaluates && session(r));
+        lists.retain(|r| !inputs.contains(r) || session(r) || !local_fields(plan, *r));
         include_targets(plan, &mut lists);
         named.extend(lists);
         let mut referenced = references.clone();

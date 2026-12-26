@@ -16,6 +16,8 @@ pub enum Operand {
         argument: QueryArgument,
         member: Option<u32>,
     },
+    /// A negated zero literal shares the key of positive zero.
+    NegatedZero,
     Flag(bool),
     Absent,
 }
@@ -70,7 +72,8 @@ impl Filter {
         function: FunctionId,
         arguments: &[QueryArgument],
     ) -> Option<Self> {
-        let body = &plan.functions.get(function.0 as usize)?.body;
+        let function = plan.functions.get(function.0 as usize)?;
+        let body = &function.body;
         // A shared value is only calculated once a row reaches the projection.
         if body.parameters.len() != arguments.len() + 1
             || QueryArgument::shared_function(arguments).is_some()
@@ -95,7 +98,21 @@ impl Filter {
         for step in steps {
             filter.push(step);
         }
-        filter.valid().then_some(filter)
+        // Even an unused field read can contribute a label. Every field
+        // observed by the predicate must contribute to index visibility.
+        let covered = function.effects.reads.fields.iter().all(|read| {
+            read.relation == relation && filter.tests.iter().any(|t| t.field == read.field)
+        });
+        // A computed argument may inspect this list. It can be recognized
+        // as a bound (the host must resolve it), never as a fixed condition.
+        let fixed = !filter.conditional
+            || arguments.iter().all(|argument| {
+                matches!(
+                    argument,
+                    QueryArgument::Parameter { .. } | QueryArgument::Constant { .. }
+                )
+            });
+        (covered && fixed && filter.valid()).then_some(filter)
     }
 
     /// Adds the steps of a filter that runs on the rows of this one.
@@ -138,12 +155,16 @@ impl Reader<'_> {
         }
         let mut terms = parameters;
         for instruction in &block.instructions {
+            instruction.result?;
             let term = self.operation(&instruction.operation, &terms, depth)?;
             terms.push(term);
         }
-        let (Exit::Return { value: Some(value) } | Exit::Yield { value: Some(value) }) = block.exit
-        else {
-            return None;
+        // A return in an arm exits the whole predicate. It cannot be
+        // combined with any test following the branch.
+        let value = match block.exit {
+            Exit::Return { value: Some(value) } if depth == 0 => value,
+            Exit::Yield { value: Some(value) } if depth != 0 => value,
+            _ => return None,
         };
         terms.get(value.0 as usize).cloned()
     }
@@ -157,6 +178,24 @@ impl Reader<'_> {
                 argument: QueryArgument::Constant { id: *constant },
                 member: None,
             }))),
+            Operation::NumberNegate { value } => {
+                let Term::Fixed(Some(Operand::Argument {
+                    argument: QueryArgument::Constant { id },
+                    member: None,
+                })) = term(value)?
+                else {
+                    return None;
+                };
+                let Constant::Value {
+                    value: Literal::Number { value },
+                    ..
+                } = self.plan.constants.get(id.0 as usize)?
+                else {
+                    return None;
+                };
+                (f64::from_bits(value.bits()) == 0.0)
+                    .then_some(Term::Fixed(Some(Operand::NegatedZero)))
+            }
             Operation::RowResolve { relation, row }
                 if *relation == self.relation && *term(row)? == Term::Row =>
             {
@@ -164,8 +203,11 @@ impl Reader<'_> {
             }
             Operation::RowGet { row, field } if *term(row)? == Term::Resolved => {
                 let field_def = self.def.fields.get(field)?;
-                (field_def.nested_path.is_none() && field_def.ty.requires_integrity.is_none())
-                    .then_some(Term::Column(*field))
+                let ty = self.plan.types.get(field_def.ty.ty.0 as usize)?;
+                (field_def.nested_path.is_none()
+                    && field_def.ty.requires_integrity.is_none()
+                    && kind::accepts(ty, kind::ORDERED | kind::PRINCIPAL))
+                .then_some(Term::Column(*field))
             }
             Operation::RecordGet { record, field } => match term(record)? {
                 Term::Fixed(Some(Operand::Argument {
@@ -289,7 +331,7 @@ impl Reader<'_> {
                 let steps = self.steps(yes)?;
                 let of_value = matches!(
                     steps.first(),
-                    Some(Step::Test(Test { field: tested, value: Operand::Argument { .. } }))
+                    Some(Step::Test(Test { field: tested, value: Operand::Argument { .. } | Operand::NegatedZero }))
                         if *tested == field
                 );
                 return of_value.then_some(Term::All(steps));
@@ -297,7 +339,8 @@ impl Reader<'_> {
             test => self.steps(test)?,
         };
         steps.extend(self.steps(yes)?);
-        Some(Term::All(steps))
+        (steps.iter().filter(|s| matches!(s, Step::Test(_))).count() <= MAX_TESTS)
+            .then_some(Term::All(steps))
     }
 
     /// The steps of a value that decides whether a row stays.

@@ -23,6 +23,20 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+/// A page that shows its list in a part, and also opens cards of a pattern of its own.
+const PARTS: &str = r#"
+import {pattern,handler,UI,type InstanceRef,type PatternState,type Default} from "@commonfabric/pattern-language";
+const Part = pattern((s:PatternState<{amount:number}>)=>({[UI]:<b>{s.amount}</b>}));
+const Card = pattern((_:PatternState<{}>)=>({count:1, [UI]:<i>Card</i>}));
+type CardRef = InstanceRef<{count:number}>;
+type State = {items:Default<{title:string}[],[]>; cards:Default<{card:CardRef}[],[]>};
+const add = handler<void,State>((_,s)=>{s.items.push({title:"noted"});});
+const open = handler<void,State>((_,s)=>{const card:CardRef = Card({}); s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), open:open(s), count:s.items.length, [UI]:<p><Part amount={s.items.length}/></p>
+}));
+"#;
+
 /// Each entry has a text for the first owner of the space.
 const RESERVED: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type PerSession,type Confidential,type Verb,type JSX} from "@commonfabric/pattern-language";
@@ -108,6 +122,28 @@ async fn press_on_branch(desk: &mut Desk, target: Space, verb: &str, branch: u64
 async fn undone(desk: &mut Desk, n: u8) {
     let outcome = desk.undo(n).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+}
+
+/// The merge runs the event of the branch again, with the parts and cards that the plan
+/// of the page has.
+#[tokio::test]
+async fn a_merge_keeps_what_was_done_on_a_page_with_parts_and_cards() {
+    let (mut desk, _) = Desk::rooted(&PAGE.replace("NAME", "root")).await;
+    let page = desk.install(PARTS).await.address;
+    press(&mut desk, page, "add").await;
+    let branch = desk.branch().await;
+    press_on_branch(&mut desk, page, "add", branch).await;
+    shows(&mut desk, page, "count", Some(branch), 2).await;
+    shows(&mut desk, page, "count", None, 1).await;
+    // The new process has not loaded the plan yet.
+    let mut desk = desk.restart().await;
+    let n = desk.next();
+    let id = one(branch.to_le_bytes());
+    let merge = event(desk.space, n, SpaceVerbId::Merge, id, None);
+    let merge = invoke(&mut desk.owner, merge).await;
+    assert_merge(result(&merge), &[None]);
+    shows(&mut desk, page, "count", None, 2).await;
+    desk.server.stop().await;
 }
 
 /// `note` writes a shared row of the card and `mark` one of the person.

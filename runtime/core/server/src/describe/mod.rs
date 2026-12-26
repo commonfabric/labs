@@ -13,7 +13,7 @@ use commonfabric_core_store::events::PrincipalId;
 use commonfabric_core_verify::{Operand, upgrade::Arguments};
 pub(crate) use delivery::Delivery;
 pub use space::{ROW, ReferencedRow};
-pub(crate) use space::{clearance, clearance_at, visible, visible_in};
+pub(crate) use space::{clearance, clearance_at, visible_in};
 
 fn name(text: &Text) -> Option<String> {
     String::from_utf16(&text.to_utf16()).ok()
@@ -633,6 +633,7 @@ pub(crate) fn describe_plan(
                     let member = member.map_or_else(String::new, |n| format!(".{n}"));
                     format!("{source}{member}")
                 }
+                Operand::NegatedZero => "-0".into(),
                 Operand::Flag(value) => value.to_string(),
                 Operand::Absent => "undefined".into(),
             };

@@ -21,9 +21,9 @@ pub use plan::{
     MemberColumn, MemberQuery, MemberResult, Operand, PlanRejection, PlanSchema, ReferenceLookup,
     Test, TextEditor, Translation, VerifiedPlan, computed_drawing_attribute, drawing_attribute,
     drawing_element, drawn_properties, emptied_property, member_lookup, numeric_window_sort,
-    plain_columns, plain_type, reference_lookup, row_field_sort, row_lookup, safe_preview_url,
-    safe_property, safe_url, sorted_window_key, url_parameter, verify_plan,
-    verify_plan_with_imports, viewer_property,
+    plain_columns, plain_type, reference_lookup, row_field_sort, row_lookup, safe_property,
+    safe_url, sorted_window_key, url_parameter, verify_plan, verify_plan_with_imports,
+    viewer_property,
 };
 #[cfg(feature = "measure")]
 pub use plan::{CHECKS, REFUSED, UNDECLARED};
