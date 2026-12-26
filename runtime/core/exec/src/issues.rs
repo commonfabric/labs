@@ -1,6 +1,6 @@
 //! The events that a rule's trigger query sends, and their identity. Issue
 //! identity excludes the payload, time, delivery and label class.
-use crate::{Datum, Refusal, Value, eval::order::Key};
+use crate::{Datum, eval::order::Key};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, IdentityKey, SpaceIdentity, mint},
     plan::{PlanTable, RuleId, SiteId},
@@ -38,14 +38,14 @@ impl Candidates {
     }
 }
 
-pub fn marker(
+pub(crate) fn marker(
     space: &SpaceIdentity,
     instance: Id,
     site: SiteId,
     owner: Option<Id>,
     user: Option<&[u8]>,
-    key: &Value,
-) -> Result<Id, Refusal> {
+    key: &Key<'_>,
+) -> Id {
     let source = mint(
         space,
         &Cause::Derived {
@@ -66,7 +66,7 @@ pub fn marker(
             },
         },
     );
-    Ok(Key::new(key)?.with(|key| {
+    key.with(|key| {
         mint(
             space,
             &Cause::Derived {
@@ -74,5 +74,5 @@ pub fn marker(
                 from: Derivation::SubKey { input, key },
             },
         )
-    }))
+    })
 }

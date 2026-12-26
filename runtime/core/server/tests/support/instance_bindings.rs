@@ -115,7 +115,7 @@ pub(super) async fn instance(
 
 /// Sends an event again for as long as another turn holds a provider's space.
 /// The server says when.
-async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
+pub(super) async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
     loop {
         let reply = invoke(owner, request.clone()).await;
         let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
@@ -270,7 +270,7 @@ async fn removing_a_collection_owner_only_blocks_the_borrower() {
     server.stop().await;
 }
 
-fn alice() -> Label {
+pub(super) fn alice() -> Label {
     Label {
         confidentiality: vec![vec![Atom::User(did(&id(1)))]],
         ..Default::default()
@@ -333,13 +333,13 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-struct FieldReference {
-    target: Space,
-    server: Server,
+pub(super) struct FieldReference {
+    pub target: Space,
+    pub server: Server,
     provider: Space,
     list: PlanLock,
     plan: [u8; 32],
-    consumer: Space,
+    pub consumer: Space,
     page: PlanLock,
 }
 
@@ -348,7 +348,7 @@ impl FieldReference {
         open(&self.server, viewer, self.consumer, &self.page).await
     }
 
-    async fn writer(&self) -> Socket {
+    pub(super) async fn writer(&self) -> Socket {
         let writer = socket::authenticate_url(format!("ws://{}/ws", self.server.addr), 1).await;
         socket::subscription(
             writer,
@@ -361,7 +361,7 @@ impl FieldReference {
         .0
     }
 
-    async fn write(&self, writer: &mut Socket, n: u8, handler: &str) {
+    pub(super) async fn write(&self, writer: &mut Socket, n: u8, handler: &str) {
         let mut write = event(self.provider, n, SpaceVerbId::Leave, vec![0; 4], None);
         write.handler = self.list.handlers.active[handler];
         write.plan = Some(self.plan);
@@ -434,7 +434,7 @@ import {pattern,type PatternState,type Text,UI} from "@commonfabric/pattern-lang
 export const Page = pattern((s:PatternState<{title:Text}>)=>({title:s.title,[UI]: <p>{s.title}</p>}));
 "#;
 
-async fn field_reference(
+pub(super) async fn field_reference(
     dir: &Path,
     edge_label: Label,
     field_label: Option<Label>,
@@ -1761,7 +1761,13 @@ fn gives(answer: &ServerMessage, title: &str) -> bool {
 }
 
 /// Calls a verb whose only argument is a text.
-async fn send_text(socket: &mut Socket, target: Space, verb: &str, value: &str, nonce: u8) {
+pub(super) async fn send_text(
+    socket: &mut Socket,
+    target: Space,
+    verb: &str,
+    value: &str,
+    nonce: u8,
+) {
     use commonfabric_core_protocol::{
         argument::{Argument, encode_arguments},
         describe::Type,

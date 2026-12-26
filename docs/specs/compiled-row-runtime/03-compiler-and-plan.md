@@ -654,8 +654,11 @@ The instructions, by group:
   could change it makes it unavailable by a failure too (VIEW-79). A
   property can leave an arm of a condition for a copy of the arm that holds
   only what it needs, unless both would change a collection from before the
-  condition. Nothing changes its place in a page, a list row or an arm of a
-  condition if a statement there can end the function.
+  condition. A statement that can end the function of a page or a list row
+  runs before all of this, because each value shows that it did not end the
+  function. With it moves what it needs, and what used one of its collections
+  before a change that it can see. If it cannot run first, or if it
+  stands in an arm of a condition, nothing changes its place there.
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues
