@@ -448,9 +448,9 @@ keeps.
   rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
   read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
-  with their recorded times and seeds, on a core with the data versions they
-  ran with (CORE-113), reproduces the rows and labels of the
-  head. Only inputs are logged: a value that can be recomputed from earlier
+  with their recorded times and seeds, reproduces the rows and labels of the
+  head when the core uses the same data versions (CORE-113) and identity
+  recipe (DATA-20). Only inputs are logged: a value recomputed from earlier
   records is not in a record. The log does not record data versions, and a
   core with later ones may compute other rows from the same events. So
   nothing that restores stored state depends on replay: undo, a rehearsal
