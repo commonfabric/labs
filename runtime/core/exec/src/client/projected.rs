@@ -190,6 +190,26 @@ pub fn sites(root: &TemplateNode) -> Vec<&TemplateNode> {
     result
 }
 
+/// The holes of `template` that name an instance to show.
+pub fn member_holes(template: &TemplateDef) -> impl Iterator<Item = HoleId> {
+    sites(&template.root)
+        .into_iter()
+        .filter_map(|site| match site {
+            TemplateNode::MemberView { member, .. } => Some(*member),
+            _ => None,
+        })
+}
+
+/// A template that the page shows, with the row that fills its holes.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Owner {
+    pub template: TemplateId,
+    pub row: crate::eval::OutputRow,
+    /// The labels of what selected the template: the rows around it, and the
+    /// selector of each region that it is in.
+    pub selected_by: Vec<commonfabric_core_kernel::TimedLabel>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Selects captures only in regions and lists actually mounted by the checked view.
 pub fn owners(
@@ -198,7 +218,7 @@ pub fn owners(
     display: Clearance,
     image: &views::Image,
     labels: &mut LabelDictionary,
-) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
+) -> Result<Vec<Owner>, Refusal> {
     let delivered = views::restore(eval.plan(), image, labels)?;
     let sub = Subscription {
         plan: request.plan,
@@ -226,13 +246,17 @@ pub fn owners(
 pub(super) fn scene_owners(
     plan: &ExecutablePlan,
     scene: render::Scene,
-) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
+) -> Result<Vec<Owner>, Refusal> {
     let mut result = vec![];
-    scene.visit_owners(|template, row| {
+    scene.visit_owners(plan, |template, row, selected_by| {
         if !plan.interface.reviewed_writers.is_empty()
             || !sites(&plan.templates[&template].root).is_empty()
         {
-            result.push((template, row));
+            result.push(Owner {
+                template,
+                row,
+                selected_by: selected_by.to_vec(),
+            });
         }
     });
     Ok(result)

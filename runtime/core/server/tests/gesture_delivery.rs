@@ -15,6 +15,8 @@ mod socket;
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/collection_reads.rs"]
+mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/missed_changes.rs"]

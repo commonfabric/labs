@@ -390,7 +390,13 @@ in the other.
 
 A child can also take an object that the view writes, as in
 `<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
-An input whose type is an `interface` refers to a stored row.
+An input whose type is an `interface`, as in `item: Item`, refers to a stored
+row if a page that uses the child has rows of that `interface`, in a list or as
+an input of its own. Pass one of these rows then. Without such a page, the input
+takes an object too. This holds for the whole program, so one page cannot pass a
+row to a child and another page an object. The compiler refuses that. If nothing
+in the program gives the child this input, the child stores a row of its own
+there. For `Part.bind(…)`, the inputs that the contract names count as given.
 
 A handler's state in a child holds stored fields of the page. To give such a
 handler another value, leave the field out of the type of its state and send the
@@ -535,7 +541,8 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing. The
+supply it. A rule does not run on a value that is missing. In a mapped list of
+instances, the test answers for each instance. The
 [counter list example](../../../patterns/examples/counter/list.tsx) stores
 references to counters in other spaces and shows which of them it cannot read.
 
@@ -1235,7 +1242,11 @@ in the draft too. To keep a value from others, declare its readers with
 A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
-the home of a person without a home reads as `undefined`.
+the home of a person without a home reads as `undefined`. While the server
+cannot open the home, `isSyncing` is true for the wish. An expression that reads
+the wish shows nothing until then, and the rest of the page stays. A page with a
+list that is filtered by the wish shows nothing at all until then. An event
+whose handler reads the wish waits.
 
 A handler can read a `PerSession` list and store what it finds there, as in
 `s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
@@ -2208,6 +2219,22 @@ the compiled language has no rule that releases the copy to everyone on
 a signed click. A [module policy](../../../runtime/core/compiler/README.md#module-exchange-declarations)
 can satisfy its own clause. It cannot remove the bakers' clause.
 Making the draft public and hiding it in the view leaves it unprotected.
+
+A pattern in a view can require integrity too. If its input has the type
+`RequiresIntegrity<string, Reviewed>` and gets a text without the claim, nothing
+is shown at its position. A list of texts counts as one value, so
+`RequiresIntegrity<string, Reviewed>[]` requires the claim of the whole list, as
+`RequiresIntegrity<string[], Reviewed>` does. A stored list can have the claim.
+A list that the view makes does not have it, even if each text in it does. Where
+the input requires an author, the compiler refuses such a list. Show one pattern
+for each text instead: `{texts.map((text) => <Quote text={text} />)}`. Each one
+then decides about its own text. A text that the view computes, such as
+`text.trim()`, has no author, so nothing is shown for it.
+
+For a list of stored rows, require the claim on a field of the `interface`, as
+in `interface Item { text: RequiresIntegrity<string, Reviewed> }`. If a text in
+one row does not have the claim, a view that shows these texts is refused as a
+whole, also with `listWithSkip`.
 
 The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path

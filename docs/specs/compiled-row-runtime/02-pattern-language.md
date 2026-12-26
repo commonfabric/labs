@@ -935,6 +935,11 @@ ends.
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
   and write the same field.
+  An input whose type is an `interface` refers to a row if a pattern that
+  uses this one has rows of that `interface`, in a list or in an input.
+  Otherwise it is a record if a use of the pattern gives it, or if a pattern
+  reference leaves it to be given. An input that no use gives is a row of
+  the pattern's own.
 - **LANG-60.** An input may be typed as a function from parameters to rows.
   The caller passes a closure over its own collections, such as
   `(route) => orders.filter((o) => o.route === route)`. The recipient calls
@@ -1040,11 +1045,13 @@ ends.
   apart a value that is pending, refused, or in error (LANG-92). An offer
   that is empty reads as `undefined` where `T` includes it. That is not
   the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none. The rest of the
-  view does not need the wish and is shown. An event whose handler uses
-  the wish is refused with a message that names it (VIEW-84), except that
-  an optional wish whose offer the caller may not read is `undefined` there
-  (DATA-93).
+  profile only where the person's home says there is none. While the server
+  cannot open the home, the input reads as syncing, and an event whose
+  handler uses it waits ([SERVER-36](11-server-host.md#faults)). The rest of
+  the view does not need the wish and is shown. An event whose handler uses
+  a wish that is refused or in error is refused with a message that names it
+  (VIEW-84), except that an optional wish whose offer the caller may not read
+  is `undefined` there (DATA-93).
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home
@@ -1172,14 +1179,20 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   R>` on an input, on a field of a row type a query reads, or on an event
   argument. A value that does not carry `R` is withheld from that reader
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
-  row falls under the read's row mode, so a list typed
-  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. A pattern that a view applies shows nothing at its position
-  where the view gives its input a value without `R`, and the rest of the
-  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
-  wants both cases: it is true when the value carries `R`, and where it is
-  true the value's type is `Integrity<T, R>`. Its spelling is a
-  placeholder. This requirement is proposed with LABEL-92.
+  row falls under the read's row mode, so a list of rows typed
+  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed kinds
+  only. An array of values is one value with the join of its elements' labels
+  (LABEL-90), so for a `T` that is no row `RequiresIntegrity<T, R>[]` requires
+  the same as `RequiresIntegrity<T[], R>`: one element without `R` withholds
+  the array. A pattern that a view applies shows nothing at its position where
+  the view gives its input a value without `R`, and the rest of the view is
+  shown. An author is a claim about one value, as every claim except a
+  certificate is, so no array of values that a view makes has it. The compiler
+  refuses such an array where the input requires such a claim (PLAN-63).
+  `hasIntegrity<R>(value)` is the guard for a reader that wants both cases: it
+  is true when the value carries `R`, and where it is true the value's type is
+  `Integrity<T, R>`. Its spelling is a placeholder. This requirement is
+  proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
   `isObsolete`, each a type guard over a value of any type, with `message`

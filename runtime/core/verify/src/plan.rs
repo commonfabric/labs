@@ -62,8 +62,8 @@ mod schema;
 mod sections;
 pub(crate) use sections::is_svg_number;
 pub use sections::{
-    computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
-    safe_property, safe_url, url_parameter,
+    computed_drawing_attribute, drawing_attribute, drawing_element, safe_property, safe_url,
+    url_parameter,
 };
 mod viewer;
 pub use viewer::{drawn_properties, emptied_property, viewer_property};

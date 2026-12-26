@@ -301,6 +301,11 @@ that a reader can skip
 A `subscribe` may also carry the flag `once`
 ([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
 and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)).
+A page does not know the plan of an instance that it shows (CLIENT-41), so a
+`subscribe` may name the export `[UI]` instead of a view. The server then
+chooses the view that a page shows for that instance, `first` states it, and the
+request is refused if the instance has none. It also says whether a private
+value selected the instance.
 Under the feature `replica`, a `subscribe` may carry the hold's kind, the
 plan hash and the generation and positions the client holds, an extent, and
 the flag `held`, and a `window` may carry an extent
@@ -413,11 +418,27 @@ states what a committed outcome and a refusal carry:
 | `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
-  sends that event again, and after it every later event it had sent to the
-  space, in order and with the same client event identifiers. An event the
-  server had already admitted returns its recorded outcome. The server
-  answers `busy`, and not a refusal, to an event that depends on one it
-  answered `busy`.
+  sends that event again, with the same client event identifier. For five
+  seconds after the outcome, and in the last second of the stated time, each
+  later event of the same space waits with it, so that a short delay changes no
+  order. In between, the client sends each later event that can run before every
+  event that waits (CLIENT-139). The others keep waiting. When the stated time
+  has passed, the client sends the events that wait in the order in which the
+  person made them. An event the server had already admitted returns its
+  recorded outcome. The server answers `busy`, and not a refusal, to an event
+  that depends on one it answered `busy`. An event that waits delays no event to
+  another space, also while the client asks for outcomes after a reconnection
+  (CALL-18). A stated time ends with its connection, because the server can have
+  been restarted to repair what the event waited for. On a new connection the
+  client sends the events and opens the views that were `busy` at once. Once an
+  event has had no outcome for ten seconds, the shell names its space, or the
+  person's home while the server cannot open that (SERVER-65). It says how many
+  events wait, and whether the server cannot open the named space now. If it
+  can, the text says that the space is busy or waits for another space, because
+  a `busy` does not name the space that an event waits for. A person can discard
+  the oldest one there. The client then removes that event and its dependents as
+  after a refusal, and sends the others. The server can have committed a
+  discarded event before the discard, and the page then shows its result.
 - **CLIENT-136.** The shell sends a gesture's events at most 16 ahead of what
   the server has read. The server reads the messages of a session in the
   order they were sent, so a reply to an event shows that it has read every
@@ -428,14 +449,18 @@ states what a committed outcome and a refusal carry:
   server holds 32 unread messages for a session, and ends the session with
   `restart` when another arrives. A page that closes first sends as many of
   its waiting events as fit into these 32 beside the messages that close its
-  views. Events beyond that are lost with the page.
+  views. Events beyond that are lost with the page, and so are those that wait
+  after a `busy` and those without a connection. While the page holds such an
+  event of a person, the shell lets the browser ask them before they leave.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget, or when a space that the view
   reads, such as the viewer's home, is in use or cannot be read at the
   moment. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
-  another server. The client then subscribes again in the same way.
+  another server. The client then subscribes again in the same way. A page
+  whose own space the server cannot open asks again until it opens, and says
+  so after ten seconds.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
@@ -610,6 +635,28 @@ instance of the sub-pattern's template per item.
   surrounding pattern cannot read it. The server also draws no instance inside
   itself, at any depth, and no chain of instances and sub-patterns past the
   limit of XSPACE-59. The place where such a chain ends shows the same text.
+  In a session with the feature `parts` (CONN-5), the server draws none of
+  these instances. In the place of each reference it sends the canonical
+  address of the instance, with its server, its space and the instance, and a
+  mark: the page opens the instance, or it asks the person first. The
+  page opens the instance with a subscription at that address, and the server
+  that stores the instance decides there what the person receives. The address
+  carries the labels of the reference, so a person who may not read the
+  reference gets no address. A person who may read it gets the address also when
+  the instance is deleted, or is one that they may not read.
+  The delivery does not list these places. A place whose reference has no
+  address shows the same text, except for an optional reference that is absent,
+  whose place stays empty.
+  If the instance's pattern shows who is present, opening it tells the readers
+  of its space that the page has the reference. The page then opens it without
+  asking only if those readers may read everything that selected the place: the
+  reference, the rows and regions that hold it, and the values that a
+  sub-pattern received. If nobody sees who opens the instance, the page opens
+  it.
+  The mark also says whether a private value selected the place. The
+  subscription for the instance repeats this, because the instance can show
+  others. Its page opens those without asking only if nobody sees who opens
+  them.
 
 ### Pending events
 
@@ -633,6 +680,28 @@ the only source of confirmed state.
   something this handler read, including rows they created. Those are the
   event's dependencies, and they are sent with it. An event does not depend
   on a pending event it read nothing from.
+- **CLIENT-139.** An event can run before an earlier one of the same space if
+  neither handler can change what the other reads or changes. The core decides
+  this from what the plan states of the two handlers, which its verifier has
+  checked ([Declared
+  effects](03-compiler-and-plan.md#label-derivations-and-declared-effects)): the
+  lists and fields that they read and write. It compares no single rows, so two
+  changes of the same field are dependent also in different rows. The plan does
+  not state which rows a handler changes. Once it does, the comparison can
+  become finer. The core does not run the handlers for this, because the browser
+  cannot run most handlers that write stored rows. It counts two events as
+  dependent if the plan does not tell. This is so if a handler sends another
+  event, creates an instance, or changes a field that a policy of the plan
+  names. It is also so if the event belongs to an instance that the page shows
+  inside another one, if it goes to a verb of another instance, for an edit of a
+  text, and for an event that was kept from before the page was loaded again.
+  Events of two instances are dependent if one of them uses values of another
+  instance. Two events that both ask for an effect outside of the server
+  (EFFECT-1) are dependent. What the earlier event starts after its commit, such
+  as an event of a `once` call or a change of a computed value, does not count.
+  The later event then runs before it, as an event of another person can. With
+  each event the core tells the host which of the earlier pending events it can
+  run before.
 - **CLIENT-45.** When a frame changes a row that a pending event's handler
   read, the core runs that handler again on the new visible state, and then
   the pending events after it. A pending event is never carried forward as a
@@ -1087,7 +1156,16 @@ the server and in the browser.
   file that was stored, each with its receipt. The progress of an upload
   is the control's own display and is no state of the pattern. A file
   whose upload is refused is left out, the control shows why, and no
-  event is sent where none was stored. An element that shows a file
+  event is sent where none was stored.
+  The control also has a field for the web address of a picture, which the
+  server downloads and stores (EFFECT-76). The pattern then receives the
+  same event as for one picked file, with a name that says only the type of
+  the picture. The host draws the field and sends the address to the server
+  itself. A pattern cannot fill the field, read it or submit it: no attribute
+  or property names it, and an element around the control receives no event
+  that tells what the person types or pastes. The server requests what the
+  field holds, so a pattern that could write there could send row data to
+  any host. An element that shows a file
   takes a `BlobRef` (LANG-124). The host fetches the bytes (EFFECT-59)
   and gives the element an object location that lasts as long as the
   element. It puts in the page no location that names the bytes or
@@ -1098,7 +1176,8 @@ the server and in the browser.
   as soon as the view is drawn, so an address there could carry row data
   to its host with no act of the person. A space takes no new plan whose
   `src` holds text, and the renderer never writes one. A picture elsewhere
-  is shown as an outside link, or stored first.
+  is shown as an outside link, or stored first by the person who adds its
+  address to a file control.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -1753,9 +1832,12 @@ presence.
   and the compilation of WebAssembly. It admits no other inline script, no
   event-handler attribute, no script from another origin or from a `data:` or
   `blob:` location, and no JavaScript made from a string. Workers, frames, and
-  connections come from the server's own origin. Images and media come from
-  any location, because a pattern may show them, and a file a person uploads is
-  shown from a `blob:` location. The policy admits no plugin, no `base`
+  connections come from the server's own origin. So do images and media, which
+  may also come from a `data:` or `blob:` location: a file a person uploads is
+  shown from a `blob:` location. A browser requests an image as soon as a page
+  names it, so an address on another server could carry data out of the page
+  with no act of the person. The one other source of images is the site that
+  serves the background of `cf-map`. The policy admits no plugin, no `base`
   element that changes the page's address, and no form target. It names no
   exception for a development server. A host that serves the shell's build from
   its own origin sets its own policy. The policy does not protect the page
@@ -2142,14 +2224,14 @@ run in a native application in place of a browser.
   its page embeds and by one in the server's holder document.
 - **T-CLIENT-37. The shell's page policy.** In each supported browser, markup
   added to the shell's page holds an inline script, an event-handler
-  attribute, a script from another origin, and one from a `data:` location,
-  and the page adds an inline script, a script from a `blob:` location, and a
-  `base` element while it runs. None of the scripts runs, no request reaches
-  the other origin, and the page's base address does not change. The same
-  markup runs on the same page sent with no policy. Under the policy, a person
-  signs in, a pattern with a guest frame is drawn and commits, and Members,
-  History, Inspector, an update of the build, and the embedded form of the
-  page work with no violation reported.
+  attribute, a script from another origin, one from a `data:` location, and an
+  image and a video from another origin, and the page adds an inline script, a
+  script from a `blob:` location, and a `base` element while it runs. None of
+  the scripts runs, no request reaches the other origin, and the page's base
+  address does not change. The same markup runs on the same page sent with no
+  policy. Under the policy, a person signs in, a pattern with a guest frame is
+  drawn and commits, and Members, History, Inspector, an update of the build,
+  and the embedded form of the page work with no violation reported.
 - **T-CLIENT-38. A long burst.** A page produces 45 events at once against a
   server that answers one at a time. The server never holds more than 16 of
   them unread, also after it answers some with `busy` and after the
@@ -2161,12 +2243,19 @@ run in a native application in place of a browser.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
   one frame at the median, measured from the DOM event to the element
   change, with the server's answer delayed by the injected round trip.
-- **T-CLIENT-19. Outcomes.** A `busy` outcome for the first of three events:
-  all three commit once, in order, after the stated time, and the screen
-  keeps the predictions meanwhile. A `fault` outcome removes the event and
-  its dependents and is not sent again. A `plan-changed` outcome loads the
-  new plan in one request, mounts the changed views again, and leaves the
-  refused action unapplied with a message to the person.
+- **T-CLIENT-19. Outcomes.** A `busy` outcome for the first of three events: all
+  three commit once, in order, after the stated time, and the screen keeps the
+  predictions meanwhile. If the connection is lost before that time, they are
+  sent at once on the next one. A `fault` outcome removes the event and its
+  dependents and is not sent again. A `plan-changed` outcome loads the new plan
+  in one request, mounts the changed views again, and leaves the refused action
+  unapplied with a message to the person. A first event waits because its
+  handler reads a home that cannot be opened. A later one that ticks an entry of
+  a list in the same space commits meanwhile, and another person sees the tick.
+  One that changes a title waits for the first, because the first reads that
+  title, and so does one that publishes a title which a waiting event has
+  changed. They commit in order when the home has opened. A `once` call that the
+  first event starts does not delay the tick.
 
 - **T-CLIENT-21. Two editors.** Two browsers type into one text field at
   the same offset and at different offsets, with one of them delayed by a
@@ -2259,7 +2348,14 @@ run in a native application in place of a browser.
   and a stored picture that holds a script, shown as an image and
   offered as a download, run no script in the shell's origin. A picture
   in an optional field is shown in the same way. A new plan that gives any
-  element a text `src` is refused.
+  element a text `src` is refused. A profile whose `avatar` is an address on
+  another server is drawn as its initial, with no request to that server. A
+  person adds a picture by its address: the pattern receives one event with one
+  entry, a second member sees the stored picture, and neither browser requests
+  the address. With a private address the control shows a reason and sends no
+  event. A plan that names a part of the address field is refused, and an
+  element around the control receives no event that tells what the person types
+  there.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
   shell's surface shows the principal and the role proposed, and the

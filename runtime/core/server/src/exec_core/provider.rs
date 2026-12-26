@@ -40,7 +40,9 @@ pub(crate) struct Provider<'a> {
     members: BTreeMap<(InterfaceId, Id, Id), Datum>,
     handles: BTreeSet<(InterfaceId, Id)>,
     mounted: BTreeMap<Id, (Id, PlanHash)>,
-    pub(crate) deferred: Vec<(TypeId, Datum)>,
+    deferred: Vec<(TypeId, Datum)>,
+    /// Whether the viewer lacks an export of a member, for a view that asks.
+    unavailable: BTreeMap<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
 }
 
 impl projection::Read<'_> {
@@ -100,8 +102,62 @@ impl projection::Read<'_> {
 }
 
 impl<'a> Provider<'a> {
-    /// Builds array inputs from the authenticated singleton for these views.
-    /// Empty arrays carry the same membership label as populated ones.
+    fn new(evaluator: &Evaluator<'a>, assets: &'a PlanAssets, labels: &LabelDictionary) -> Self {
+        Self {
+            plan: evaluator.plan(),
+            assets,
+            identity: evaluator.identity,
+            public: labels.public(),
+            inputs: Default::default(),
+            members: Default::default(),
+            handles: Default::default(),
+            mounted: Default::default(),
+            deferred: Default::default(),
+            unavailable: Default::default(),
+        }
+    }
+
+    /// Returns a world that also has what the members withhold from the viewer,
+    /// or `None` if `world` needs no addition.
+    pub(crate) fn scope(&self, world: &World) -> Option<World> {
+        if self.deferred.is_empty() && self.unavailable.is_empty() {
+            return None;
+        }
+        let mut scoped = world.clone();
+        scoped.deferred.extend_from_slice(&self.deferred);
+        for (slot, status) in &self.unavailable {
+            scoped.member_unavailable.insert(*slot, status.clone());
+        }
+        Some(scoped)
+    }
+
+    /// Provides the collections of an instance that has no members. Nothing
+    /// can add a member to an instance that was made in the space.
+    pub(crate) fn without_members(
+        evaluator: &Evaluator<'a>,
+        assets: &'a PlanAssets,
+        labels: &LabelDictionary,
+    ) -> Self {
+        let mut provider = Self::new(evaluator, assets, labels);
+        for (&input, def) in &provider.plan.inputs {
+            if let TypeDef::Reference {
+                kind: RefKind::Members { .. },
+            } = provider.plan.types[def.ty.0 as usize]
+            {
+                provider.inputs.insert(
+                    input,
+                    QueryOutput {
+                        rows: vec![],
+                        existence: labels.public(),
+                        cursors: Default::default(),
+                    },
+                );
+            }
+        }
+        provider
+    }
+
+    /// Provides the lists that these views read from array fields.
     pub(crate) fn arrays<'v>(
         evaluator: &Evaluator<'a>,
         assets: &'a PlanAssets,
@@ -109,30 +165,33 @@ impl<'a> Provider<'a> {
         labels: &mut LabelDictionary,
         views: impl Iterator<Item = &'v ViewDef>,
     ) -> HostResult<Self> {
-        let plan = evaluator.plan();
-        let mut provider = Self {
-            plan,
-            assets,
-            identity: evaluator.identity,
-            public: labels.public(),
-            inputs: BTreeMap::new(),
-            members: BTreeMap::new(),
-            handles: BTreeSet::new(),
-            mounted: Default::default(),
-            deferred: Default::default(),
-        };
+        let mut provider = Self::new(evaluator, assets, labels);
+        provider.add_arrays(evaluator, collection, labels, views)?;
+        Ok(provider)
+    }
+
+    /// Builds array inputs from the authenticated singleton for these views.
+    /// Empty arrays carry the same membership label as populated ones.
+    pub(crate) fn add_arrays<'v>(
+        &mut self,
+        evaluator: &Evaluator,
+        collection: Id,
+        labels: &mut LabelDictionary,
+        views: impl Iterator<Item = &'v ViewDef>,
+    ) -> HostResult<()> {
+        let plan = self.plan;
         for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.is_list(plan.inputs[input].ty)
-                    && !provider.inputs.contains_key(input)
+                    && !self.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
                 {
-                    provider.array(evaluator, labels, *input, collection)?;
+                    self.array(evaluator, labels, *input, collection)?;
                 }
             }
         }
-        Ok(provider)
+        Ok(())
     }
 
     fn array(
@@ -177,17 +236,7 @@ impl<'a> Provider<'a> {
         text: &mut MemberText<'_>,
     ) -> HostResult<Self> {
         let plan = evaluator.plan();
-        let mut provider = Self {
-            plan,
-            assets,
-            identity: evaluator.identity,
-            public: labels.public(),
-            inputs: Default::default(),
-            members: Default::default(),
-            handles: Default::default(),
-            mounted: Default::default(),
-            deferred: Default::default(),
-        };
+        let mut provider = Self::new(evaluator, assets, labels);
         for dep in demand::dependencies(plan, views.iter().map(|&view| ViewInput::View { view })) {
             match dep {
                 ViewInput::Binding { input }
@@ -305,6 +354,7 @@ impl<'a> Provider<'a> {
                 live_keys[a].0.cmp(&live_keys[b].0).then(a.cmp(b))
             });
         }
+        let tested = plan.reads_member_exports();
         for (id, row) in entries {
             let hash = PlanHash(row.plan);
             if let Some(asset) = self.assets.entries.get(&hash) {
@@ -391,6 +441,20 @@ impl<'a> Provider<'a> {
                 };
                 fields.insert(field.0, checked(packed.restore(plan, &column.ty, labels))?);
             }
+            if tested {
+                for (&field, value) in &fields {
+                    let mut status = composition::unavailable(Some(value), &label, labels)?;
+                    let slot = (instance, interface, Some(ExportFieldId(field)));
+                    // The collection can hold one instance more than once.
+                    if let Some(other) = self.unavailable.get(&slot) {
+                        status.label = labels.join_ids(&status.label, &other.label)?;
+                        if *other.value == Value::Bool(true) {
+                            status.value = other.value.clone();
+                        }
+                    }
+                    self.unavailable.insert(slot, status);
+                }
+            }
             self.handles.insert((interface, instance));
             self.members.insert(
                 (interface, id, instance),
@@ -432,6 +496,7 @@ impl<'a> Provider<'a> {
             handles: BTreeSet::new(),
             mounted: Default::default(),
             deferred: Default::default(),
+            unavailable: Default::default(),
         };
         let mut worlds = Worlds::default();
         let inputs = demand
@@ -1623,6 +1688,7 @@ mod tests {
             handles: Default::default(),
             mounted: Default::default(),
             deferred: Default::default(),
+            unavailable: Default::default(),
         };
         let reference = Datum::new(
             Value::Reference(Reference::Pattern {

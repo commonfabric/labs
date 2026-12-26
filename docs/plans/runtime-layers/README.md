@@ -65,7 +65,7 @@ These give people the most:
 | 6.7 | `agent()` works in every space | 6.1 |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
-| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 14.2, 2.3a, 2.5b, 3.1, 3.4, 4.1, 4.2 |
+| 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4, 4.1, 4.2 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
 | 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 5.4a, 10.1, 10.2 |
 | 11.4 | One incomplete entry no longer hides the chat | nothing |
@@ -99,7 +99,6 @@ only a part of the change needs it.
 | 6.1 | Services by name, no grant |  | specs#166 (in part) | All viewers of a call share `maxRequests` until 6.2a. Keep `sinks` readable |
 | 1.5 | A withheld field withholds itself |  | specs#161 (in part) | An argument of a click loses its limits until 3.5, as today |
 | 4.6 | A typed text keeps its mark through checks, loops and helpers |  | specs#172 (in part) | Topics opens its links with 4.3 |
-| 14.2 | A page loads from its own server | [labs#11033](https://github.com/commonfabric/labs/pull/11033) for faces |  | A face from an outside address is an initial until [labs#11033](https://github.com/commonfabric/labs/pull/11033) |
 | 3.1 | Carry provenance |  |  | Pages loaded before it reload |
 | 4.1 | `Observed`, `computed`, `passed_on` |  |  |  |
 | 2.1 | The atom `Space` |  |  |  |
@@ -181,9 +180,9 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 2.4 | Values leave with the clause | 2.3a | A | Open pages reload |
+| 2.4 | Values leave with the clause | 2.3a | A | Open pages reload. Until 3.6, a copy of a private note that a call made closes when its person leaves the space that it came from |
 | 2.5 | A write keeps the label of its value | 2.3a, 2.5a, 2.5b, 1.5, 4.1 | A | **Deploy on the same day as 3.5.** Alone, a click passes a private value of a shared row on without its limit |
-| 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.1, 4.2, 2.5, 14.2 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
+| 3.5 | Use provenance; remove rules 1 and 2 | 3.1, 3.4, 4.1, 4.2, 2.5 | A, specs#158 | Alone, one private argument refuses the whole event. Run `bin/cf test patterns/` before and after and compare the labels of written rows |
 | 5.4b | Calls and values of the tab | 5.4a, branch `claude/child-session-state-66b773` |  | A tab open before reloads |
 | 5.5 | Collaborative text in the directory | 5.2 |  |  |
 | 5.6 | Cost of the directory's path | 5.4a, 5.5 |  |  |
@@ -245,7 +244,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | --- | --- | --- | --- | --- |
 | 9.6 + 2.3b | The statement and the decision; membership on another server | 2.1, 2.2, 2.3a, 2.4; the router changes first | C | All servers need it before a client does. Pages reload |
 | 9.7 | Calls to another server | 9.2, 9.6 | C |  |
-| 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8 | C |  |
+| 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8, [labs#11186](https://github.com/commonfabric/labs/pull/11186) | C |  |
 | 9.9 | Rules that read another server | 9.8, [labs#11112](https://github.com/commonfabric/labs/pull/11112) | C |  |
 | 9.11 | A handler creates a space | 9.2, 10.3 | B |  |
 | 12.6 | Parts on another server | 12.3, 9.6 | C | `connect-src` opens. Check that no route relies on a cookie |
@@ -291,6 +290,7 @@ it follows. Nobody has decided these. The plans assume the first answer.
 | A person's own agent runs in the mode `observe` and sends out what only somebody else may release | The harness records it, and it goes out | This case is refused in that mode too | 8 |
 | How long a server may act for a person who signed in there | 30 days after they last opened a page. Then rules that read another server stop until they sign in | No end at the server that holds their Home, until they end it there. A rule then also reaches a space that is new to it | 9 |
 | The order of an own write and a call to another space | The own write commits first. A refusal over there does not take it back | They wait for each other | 9 |
+| Something is computed from a certified text of a stored row | The result is not certified, because the existence of the row has no certificate | Existence adds readers only, and the result stays certified if all its values are | 4 |
 | A link shows in a private page which of many it is | Following it may tell the site | The page asks first | 14 |
 
 ## Check these when building
@@ -321,4 +321,3 @@ The plans rely on these, and nobody has verified them:
    to stay below the limit of an event.
 9. 4.2: `same_visibility` and other comparisons of whole labels fail when one
    side gains an author.
-10. 14.2: that no deployed profile has a face at an outside address.

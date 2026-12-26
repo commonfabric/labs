@@ -1249,17 +1249,20 @@ impl<'a> Lower<'a, '_> {
                 && let Some(index) = self.names[&ty].iter().position(|n| *n == name)
                 && let Some(field) = fields.get_mut(&(index as u32))
                 && let Some(value) = self.local_type(f, &p.value)
-                && value != field.ty
-                && matches!(self.plan.types[field.ty.0 as usize], TypeDef::Record { .. })
-                && matches!(
-                    self.plan.types[value.0 as usize],
-                    TypeDef::Reference {
-                        kind: RefKind::RowRef { .. }
-                    }
-                )
+                && self.row_reference(value).is_some()
             {
-                field.ty = value;
-                changed = true;
+                // A field states apart from its type that its value can be missing.
+                let value = match self.plan.types[value.0 as usize] {
+                    TypeDef::Optional { value } => value,
+                    _ => value,
+                };
+                let record = self.nullable_payload(field.ty).unwrap_or(field.ty);
+                if value != field.ty
+                    && matches!(self.plan.types[record.0 as usize], TypeDef::Record { .. })
+                {
+                    field.ty = value;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -1827,13 +1830,14 @@ impl<'a> Lower<'a, '_> {
         evaluate.branch.extend(left.trace.iter().cloned());
         let mut trace = left.trace.clone();
         let null = self.admits_null(left.ty);
+        let row = self.row_reference(left.ty);
         let other = if truth {
             self.condition(&mut evaluate, right)?
         } else if self.undefined(f, right) {
-            let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            let ty = self.row_or_nothing(f, span, row)?;
             evaluate.push(ty, Operation::OptionalNone, Trace::new())
         } else if null && op == "??" {
-            let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            let ty = self.row_or_nothing(f, span, row)?;
             self.expected(&mut evaluate, right, ty)?
         } else {
             self.expr(&mut evaluate, right)?
@@ -1843,7 +1847,8 @@ impl<'a> Lower<'a, '_> {
             && matches!(self.plan.types[left.ty.0 as usize], TypeDef::Optional { value }
             if self.always_true(value));
         let ty = if (null && op != "||") || self.admits_null(other.ty) {
-            self.scalar(&self.graph.checked(&f.file, span)?.clone())?
+            let row = row.or_else(|| self.row_reference(other.ty));
+            self.row_or_nothing(f, span, row)?
         } else if absent {
             self.optional(other.ty)
         } else if and
