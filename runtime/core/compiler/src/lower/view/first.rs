@@ -73,7 +73,8 @@ impl Lower<'_, '_> {
             return Ok(None);
         }
         let (mut first, mut early) = (Set::new(), Set::new());
-        if !self.shows_order(&mut arm.block)? {
+        let values = computed.iter().map(|(_, value)| value.id);
+        if !shows_order(&self.plan.functions, &mut arm.block, values)? {
             for (field, value) in &computed {
                 if columns.contains(field) && public.contains(field) {
                     let part = parts.needed([value.id]);
@@ -119,48 +120,6 @@ impl Lower<'_, '_> {
         Ok(Some((front, first)))
     }
 
-    /// Whether a block shows its order. An instruction that has no result can end
-    /// the function (VIEW-79), and then nobody gets what stands after it. So can
-    /// one that leaves the block, which the compiler does not make in a view. An instruction can also change a collection
-    /// that others read: a view can call a function that changes a list, and it
-    /// can change a `Map` or a `Set` itself. One that only fills a new
-    /// collection for its own result, such as `new Set(names)`, shows nothing.
-    fn shows_order(&self, block: &mut Block) -> Result<bool> {
-        let mut uses = Map::<_, usize>::new();
-        for ins in &mut block.instructions {
-            let mut used = Set::new();
-            operands(&mut ins.operation, |id| {
-                used.insert(*id);
-            })?;
-            for id in used {
-                *uses.entry(id).or_default() += 1;
-            }
-        }
-        let mut effects = ProjectionEffects::writes(&self.plan.functions);
-        let mut own = Set::new();
-        let mut next = block.parameters.len() as u32;
-        for ins in &block.instructions {
-            if ins.operation.may_leave_block()
-                || ins.result.is_none() && !matches!(ins.operation, Operation::LocalSet { .. })
-            {
-                return Ok(true);
-            }
-            let std::ops::ControlFlow::Continue(new) =
-                effects.operation(&ins.operation, &|id| own.contains(id))
-            else {
-                return Ok(true);
-            };
-            if ins.result.is_some() {
-                let id = ValueId(next);
-                if new && uses.get(&id) == Some(&1) {
-                    own.insert(id);
-                }
-                next += 1;
-            }
-        }
-        Ok(false)
-    }
-
     /// Moves the instructions that `columns` of the returned record need to the
     /// front. A column moves with everything it depends on, or it stays. The
     /// instructions keep their order otherwise.
@@ -169,7 +128,11 @@ impl Lower<'_, '_> {
             .budget
             .charge(&f.file, f.block.instructions.len())?;
         let block = &mut f.block;
-        if columns.is_empty() || self.shows_order(block)? {
+        let returned = match block.exit {
+            Exit::Return { value } => value,
+            _ => None,
+        };
+        if columns.is_empty() || shows_order(&self.plan.functions, block, returned)? {
             return Ok(());
         }
         let parts = Parts::of(block)?;
@@ -212,6 +175,58 @@ pub(super) fn parameters_of(block: &mut Block, columns: &Set<u32>) -> Result<Set
     Ok(used
         .filter(|id| parts.makers[id.0 as usize].is_none())
         .collect())
+}
+
+/// Whether a block shows its order. An instruction that has no result can end
+/// the function (VIEW-79), and then nobody gets what stands after it. So can one
+/// that leaves the block, which the compiler does not make in a view. An
+/// instruction can also change a collection that others read: a view can call a
+/// function that changes a list, and it can change a `Map` or a `Set` itself.
+/// One that only fills a new collection for its own result, such as
+/// `new Set(names)`, shows nothing. `values` are those that leave the block.
+/// They count as uses, since one of them can be a collection that another
+/// instruction fills.
+fn shows_order(
+    functions: &[Function],
+    block: &mut Block,
+    values: impl IntoIterator<Item = ValueId>,
+) -> Result<bool> {
+    let mut uses = Map::<_, usize>::new();
+    for id in values {
+        *uses.entry(id).or_default() += 1;
+    }
+    for ins in &mut block.instructions {
+        let mut used = Set::new();
+        operands(&mut ins.operation, |id| {
+            used.insert(*id);
+        })?;
+        for id in used {
+            *uses.entry(id).or_default() += 1;
+        }
+    }
+    let mut effects = ProjectionEffects::writes(functions);
+    let mut own = Set::new();
+    let mut next = block.parameters.len() as u32;
+    for ins in &block.instructions {
+        if ins.operation.may_leave_block()
+            || ins.result.is_none() && !matches!(ins.operation, Operation::LocalSet { .. })
+        {
+            return Ok(true);
+        }
+        let std::ops::ControlFlow::Continue(new) =
+            effects.operation(&ins.operation, &|id| own.contains(id))
+        else {
+            return Ok(true);
+        };
+        if ins.result.is_some() {
+            let id = ValueId(next);
+            if new && uses.get(&id) == Some(&1) {
+                own.insert(id);
+            }
+            next += 1;
+        }
+    }
+    Ok(false)
 }
 
 /// What the instructions of a block use and give.
@@ -323,5 +338,55 @@ fn renumber<'a, 'b: 'a>(
     frame.types = types.collect();
     for value in values {
         value.id = ids[&value.id];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A block makes a set, and a second instruction fills it. The order shows
+    /// if the set itself leaves the block, and not if the filled one does.
+    #[test]
+    fn a_collection_that_leaves_the_block_before_it_is_filled_shows_the_order() {
+        let ty = TypeId(0);
+        let add = Instruction {
+            result: Some(ty),
+            operation: Operation::SetAdd {
+                set: ValueId(0),
+                value: ValueId(1),
+            },
+        };
+        let fill = Arm {
+            arguments: vec![ValueId(1), ValueId(0)],
+            body: Block {
+                parameters: vec![ty; 2],
+                result: Some(ty),
+                instructions: vec![add],
+                exit: Exit::Yield {
+                    value: Some(ValueId(2)),
+                },
+            },
+        };
+        let operations = [
+            Operation::SetNew { values: vec![] },
+            Operation::Block {
+                arm: Box::new(fill),
+            },
+        ];
+        let mut block = Block {
+            parameters: vec![ty],
+            result: None,
+            instructions: operations
+                .map(|operation| Instruction {
+                    result: Some(ty),
+                    operation,
+                })
+                .into(),
+            exit: Exit::Yield { value: None },
+        };
+        let mut shown = |id| shows_order(&[], &mut block, [ValueId(id)]).unwrap();
+        assert!(shown(1));
+        assert!(!shown(2));
     }
 }
