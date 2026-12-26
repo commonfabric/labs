@@ -634,17 +634,7 @@ impl Administration {
             if batch > head.batch {
                 continue;
             }
-            if batch >= floor
-                && !store.read(|s| {
-                    Ok(
-                        log::read_batch(s, head.generation, batch)?.is_some_and(|b| {
-                            b.events
-                                .iter()
-                                .any(|e| e.ingress == ingress && e.principal == actor.0)
-                        }),
-                    )
-                })?
-            {
+            if batch >= floor && store.read(|s| s.event_batch(ingress, actor))? != Some(batch) {
                 continue;
             }
             if let Some(prefix) = row.fields.get(&4) {

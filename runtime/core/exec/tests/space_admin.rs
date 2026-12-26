@@ -2167,6 +2167,48 @@ fn shortened_save_history_preserves_the_approved_revision_and_retry() {
 }
 
 #[test]
+fn opening_finds_retained_saves_without_decoding_their_batches() {
+    let f = Fixture::new("save-events");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "first");
+    let last = install(&mut space, 2, &handler(2), "second");
+    drop(space);
+    let db = rusqlite::Connection::open(f.0.join("space")).unwrap();
+    let damaged = db.execute(
+        "UPDATE batch_log SET record=x'00' WHERE batch=?",
+        [first.position],
+    );
+    assert_eq!(damaged.unwrap(), 1);
+    drop(db);
+    let reopened = f.open();
+    assert_eq!(reopened.running(LINEAGE), Some(last));
+    assert_eq!(
+        reopened.saved_receipt(OWNER, &[1; 16]).unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
+fn opening_leaves_out_a_retained_save_whose_event_differs() {
+    for change in [
+        "DELETE FROM events WHERE batch=?",
+        "UPDATE events SET principal=zeroblob(32) WHERE batch=?",
+        "UPDATE events SET batch=batch+1 WHERE batch=?",
+        "UPDATE events SET outcome=NULL WHERE batch=?",
+    ] {
+        let f = Fixture::new("save-without-event");
+        let mut space = f.create();
+        let first = install(&mut space, 1, &handler(1), "first");
+        let last = install(&mut space, 2, &handler(2), "second");
+        drop(space);
+        let db = rusqlite::Connection::open(f.0.join("space")).unwrap();
+        assert_eq!(db.execute(change, [last.position]).unwrap(), 1);
+        drop(db);
+        assert_eq!(f.open().running(LINEAGE), Some(first), "{change}");
+    }
+}
+
+#[test]
 fn expired_update_authority_cannot_install_or_consume_the_retry_key() {
     let f = Fixture::new("save-expiry");
     let mut space = f.create();
