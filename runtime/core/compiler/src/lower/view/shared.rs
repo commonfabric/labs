@@ -448,7 +448,7 @@ impl Lower<'_, '_> {
         // The last column can be a record that private values are packed in.
         let received = inputs..inputs + columns.len() as u32;
         // If the row can end, its values keep their order here also.
-        let early = if self.can_end(&f.block) {
+        let early = if self.can_end(f) {
             Set::new()
         } else {
             first::parameters_of(&mut f.block, public)?

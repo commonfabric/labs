@@ -8,6 +8,7 @@ const below = (text: string, rank: number): void => { if (rank > 9) throw new Er
 const when = (text: string, names: string[]): string => { if (text === "a") names.push("a"); return ""; };
 const order = (text: string, names: string[]): number => { if (text === "a") names.push("a"); return 1; };
 const fail = (names: string[]): string => { names.push("a"); if (names.length < 9) throw new Error("few"); return ""; };
+const long = (text: string): void => { const all: string[] = []; all.push(text); if (all.length > 3) throw new Error("long"); };
 const parse = (text: string): void => { parsed(text); };
 const few = (numbers: number[], rank: number): void => { if (rank > 9) throw new Error("rank"); };
 "#;
@@ -92,50 +93,6 @@ fn a_statement_that_all_rows_share_tells_nothing_about_a_private_value() {
     }
 }
 
-/// A list that an expression under a private condition can change shows nothing
-/// about the condition, whether or not it changed.
-#[test]
-fn a_list_tells_nothing_about_the_condition_of_a_change() {
-    let names = "const names: string[] = [String(t.rank)];";
-    let board = "<Board roster={names} />";
-    for change in [
-        r#"{t.text === "a" && <b>{add(names)}</b>}"#,
-        // The failure makes the list unavailable.
-        r#"{t.text === "a" && <b>{fail(names)}</b>}"#,
-        "<b>{when(t.text, names)}</b>",
-        r#"<b>{[t.text].filter((text) => text === "a" && add(names) !== "").length}</b>"#,
-        r#"<b>{[{ text: t.text, names }, { text: "b", names }].toSorted((a, b) => order(a.text, a.names)).length}</b>"#,
-    ] {
-        for body in [
-            format!("{change}{board}"),
-            format!("{board}{change}"),
-            format!("{{t.rank > 0 && {board}}}{change}"),
-        ] {
-            let item = format!("{names} return <div>{body}</div>;");
-            let public = |text| {
-                let columns = shown(&item, text).into_iter();
-                let lists = columns.filter(|(value, public)| *public && value.ends_with(';'));
-                lists.count()
-            };
-            assert_eq!([public("a"), public("z")], [0, 0], "{item}");
-        }
-    }
-    // Nothing under the condition can change the list, or nothing is private.
-    for other in [
-        r#"{t.text === "a" && <b>{names.join("")}</b>}"#,
-        // This function fails, but it only changes a copy.
-        r#"{t.text === "a" && <b>{uniq(names)}</b>}"#,
-        "<b>{kind(t.text)}</b>",
-        r#"{t.rank > 0 && <b>{add(names)}</b>}<i>{kind(t.text)}</i>"#,
-    ] {
-        let item = format!("{names} return <div>{other}{board}</div>;");
-        for text in ["a", "z"] {
-            let last = shown(&item, text).pop().expect("a list");
-            assert!(last.1 && last.0.ends_with(';'), "{item} {last:?}");
-        }
-    }
-}
-
 /// A statement that depends on public values only takes nothing away, and
 /// neither does a private value that cannot end the row.
 #[test]
@@ -156,6 +113,68 @@ fn the_values_of_a_row_stay_public_beside_a_statement_on_public_values() {
             let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
             assert_eq!(public, expected, "{statements} {text}");
         }
+    }
+}
+
+/// Whether a statement can end the row does not depend on what a private value
+/// put into a collection or a variable.
+#[test]
+fn a_collection_that_a_private_value_decides_tells_nothing_about_it() {
+    for (statements, open) in [
+        (
+            r#"const seen = t.text === "a" ? new Set<string>() : undefined; if (seen !== undefined) seen.add("x");"#,
+            true,
+        ),
+        (
+            r#"const seen = t.text === "a" ? null : new Set<string>(); for (const one of [t.text]) if (seen !== null) seen.add(one);"#,
+            true,
+        ),
+        (
+            r#"const seen = new Map<string, Set<string>>([["a", new Set<string>()]]); const one = seen.get(t.text); if (one !== undefined) one.add("x");"#,
+            true,
+        ),
+        // The statement in the loop is one of its own, and changes nothing else.
+        (
+            r#"const seen = new Set<string>(); for (const one of [t.text]) { if (strict(one) === "q") { kind(one); } seen.add("x"); }"#,
+            false,
+        ),
+        (
+            r#"const seen = new Set<string>(); for (const one of [t.text]) { if (strict(one) !== "q") { const own = new Set<string>(); own.add(one); } seen.add("x"); }"#,
+            false,
+        ),
+        // It ends the loop only.
+        (
+            r#"const seen = new Set<string>(); for (const one of [t.text]) { if (strict(one) === "q") continue; seen.add("x"); }"#,
+            true,
+        ),
+    ] {
+        let item = format!(
+            "const rank = size(t.rank); {statements} return <div><b>{{rank}}</b><i>{{t.text}}</i></div>;"
+        );
+        for text in ["a", "b", "z"] {
+            let columns = shown(&item, text);
+            let public = columns.iter().any(|(_, public)| *public);
+            assert_eq!(public, open, "{item} {text} {columns:?}");
+        }
+    }
+}
+
+/// A function that only checks its argument ends the row also if the argument
+/// is not available.
+#[test]
+fn a_check_of_an_unavailable_value_does_not_count_as_passed() {
+    for check in ["check(word);", "long(word);"] {
+        let item = format!(
+            "const word = strict(t.text); {check} return <div><b>{{size(t.rank)}}</b></div>;"
+        );
+        let fails = shown(&item, "z");
+        assert!(
+            fails
+                .iter()
+                .all(|(value, public)| !public && value.contains("Reason")),
+            "{fails:?}"
+        );
+        assert_eq!(shown(&item, "b").len(), 1);
     }
 }
 
@@ -230,4 +249,51 @@ fn a_property_moves_beside_a_loop_that_fills_a_collection() {
         let last = shown(&item, "b").pop().expect(&item);
         assert_eq!((last.0.as_str(), last.1), expected, "{item}");
     }
+}
+
+/// What is public of a row and of a page does not depend on the private text,
+/// for each statement alone and for each two after each other. The columns show
+/// values from before and after them, and a button for public data. No column
+/// shows a list that a statement can change.
+#[test]
+fn two_statements_tell_nothing_about_a_private_value() {
+    let start = r#"const rank = size(t.rank); const list: string[] = ["q"]; const seen = new Set<string>(["k"]); const map = new Map<string, string[]>([["k", list]]); const maybe = t.text === "a" ? new Set<string>() : undefined;"#;
+    let statements = [
+        "",
+        "check(t.text);",
+        "long(strict(t.text));",
+        "parse(t.text);",
+        "if (t.rank > 9) check(t.text);",
+        "when(strict(t.text), list);",
+        "when(t.text, map.get(t.text) ?? []);",
+        r#"for (const one of [t.text]) if (one === "a") seen.add(one);"#,
+        r#"for (const one of [t.text]) if (strict(one) === "a") map.delete("k");"#,
+        r#"for (const one of list) { if (t.text === "a") break; seen.add(one); }"#,
+        r#"for (const one of list) { if (strict(t.text) === "a") continue; seen.add(one); }"#,
+        r#"for (const one of list) if (one === "none") check(t.text);"#,
+        r#"for (const one of [t.text]) { if (strict(one) === "q") { kind(one); } seen.add("x"); }"#,
+        r#"for (const one of [t.text]) { if (strict(one) !== "q") { const own = new Set<string>(); own.add(one); } seen.add("x"); }"#,
+        r#"if (seen.has("k")) { seen.delete("k"); check(t.text); }"#,
+        r#"if (maybe !== undefined) maybe.add("x");"#,
+        r#"if (strict(t.text) !== "q" && maybe !== undefined) maybe.add("x");"#,
+        r#"if (map.has(t.text)) seen.delete("k");"#,
+        "map.set(strict(t.text), []);",
+        r#"seen.add([strict(t.text)][0] ?? "");"#,
+    ];
+    let row =
+        "<b>{rank}</b><b>{size(t.rank)}</b><i>{t.text}</i><cf-copy-button text={String(t.rank)} />";
+    let mut open = 0;
+    for first in statements {
+        for second in statements {
+            let item = format!("{start} {first} {second} return <div>{row}</div>;");
+            let [a, b, z] = ["a", "b", "z"].map(|text| {
+                let columns = shown(&item, text).into_iter();
+                columns.filter(|(_, public)| *public).collect::<Vec<_>>()
+            });
+            assert_eq!(a, b, "{item}");
+            assert_eq!(a, z, "{item}");
+            open += usize::from(!a.is_empty());
+        }
+    }
+    assert!(open > 150, "{open}");
 }

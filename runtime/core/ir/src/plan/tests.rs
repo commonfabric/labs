@@ -3092,49 +3092,91 @@ fn an_instruction_reports_the_variables_that_its_blocks_assign() {
     }
 }
 
+/// `Changes::may_end_view` for an instruction that another one or two enclose.
 #[test]
 fn an_instruction_reports_whether_a_view_can_end_there() {
-    let instruction = |result, operation| Instruction { result, operation };
-    let call = |result| {
-        let function = FunctionId(0);
-        let arguments = vec![];
-        instruction(
-            result,
-            Operation::Call {
-                function,
-                arguments,
-            },
-        )
+    let types = [TypeDef::String];
+    let ends_at = |result, operation: &Operation| {
+        let operation = operation.clone();
+        Changes::new(&[], &types).may_end_view(&Instruction { result, operation }, &[], &[])
     };
-    let with = |instruction| Block {
-        instructions: vec![instruction],
-        ..ends(Exit::Yield { value: None })
+    let string = Some(TypeId(0));
+    let call = |result| Instruction {
+        result,
+        operation: Operation::Call {
+            function: FunctionId(0),
+            arguments: vec![],
+        },
     };
-    let value = Some(TypeId(0));
-    // What each block does to the instruction that holds it: without a value,
-    // also if it changes a collection, and with a value.
-    for (body, passes, leaves) in [
-        (ends(Exit::Yield { value: None }), false, false),
-        (with(call(None)), true, false),
-        (with(call(value)), false, false),
-        (ends(Exit::Fault { reason: ValueId(0) }), true, false),
-        (ends(Exit::Return { value: None }), true, true),
+    let (local, value) = (LocalId(0), ValueId(0));
+    let set = || Instruction {
+        result: None,
+        operation: Operation::LocalSet { local, value },
+    };
+    let block = |instructions, exit| Block {
+        instructions,
+        ..ends(exit)
+    };
+    let inside = |body: &Block, result| Instruction {
+        result,
+        operation: enclosed(body)[0].clone(),
+    };
+    let done = || Exit::Yield { value: None };
+    let empty = ends(done());
+    let next = ends(Exit::Branch {
+        target: Branch {
+            depth: 1,
+            kind: BranchKind::Continue,
+            arguments: vec![],
+        },
+    });
+    let faulty = ends(Exit::Fault { reason: value });
+    // What each block does to an instruction around it that gives no value, and
+    // to one that gives a value.
+    for (body, statement, expression) in [
+        // A statement that changes nothing.
+        (block(vec![call(string)], done()), true, false),
+        // One that changes a variable, and what can fail in it.
+        (block(vec![set()], done()), false, false),
+        (block(vec![call(string), set()], done()), false, false),
+        (block(vec![call(None), set()], done()), true, false),
+        (
+            block(vec![inside(&empty, None), set()], done()),
+            true,
+            false,
+        ),
+        (
+            block(vec![inside(&empty, string), set()], done()),
+            false,
+            false,
+        ),
+        (
+            block(vec![inside(&next, None), set()], done()),
+            false,
+            false,
+        ),
+        (
+            block(vec![inside(&faulty, None), set()], done()),
+            true,
+            false,
+        ),
+        (
+            block(vec![set()], Exit::Fault { reason: value }),
+            true,
+            false,
+        ),
+        (block(vec![set()], Exit::Return { value: None }), true, true),
     ] {
         for outer in enclosed(&body) {
             for outer in enclosed(&holds(outer.clone())).into_iter().chain([outer]) {
-                let gives_nothing = instruction(None, outer.clone());
-                assert!(gives_nothing.may_end_view(false), "{outer:?}");
-                assert_eq!(gives_nothing.may_end_view(true), passes, "{outer:?}");
-                let gives_value = instruction(value, outer);
-                assert_eq!(gives_value.may_end_view(false), leaves, "{gives_value:?}");
+                assert_eq!(ends_at(None, &outer), statement, "{outer:?}");
+                assert_eq!(ends_at(string, &outer), expression, "{outer:?}");
             }
         }
     }
-    assert!(call(None).may_end_view(true));
-    assert!(!call(value).may_end_view(false));
-    let local = LocalId(0);
-    let value = ValueId(0);
-    assert!(!instruction(None, Operation::LocalSet { local, value }).may_end_view(false));
+    assert!(ends_at(None, &call(None).operation));
+    assert!(!ends_at(string, &call(None).operation));
+    assert!(!ends_at(None, &set().operation));
 }
 
 // A policy on data names its module's rules by this digest. Rules that differ

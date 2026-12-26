@@ -119,11 +119,6 @@ type Shown = { kept: string; list: string[]; word: string };
             r#"if (first(text) === "a") word = "x";"#,
             [true, true, false],
         ),
-        // The other arm changes the list.
-        (
-            r#"if (text === "a") word = "x"; else list.push("b");"#,
-            [true, false, false],
-        ),
         // The function ends here with other values.
         (
             r#"if (text === "a") return { kept, list, word };"#,
@@ -144,32 +139,6 @@ type Shown = { kept: string; list: string[]; word: string };
         ),
         // The function does not go on without the text.
         ("note(text);", [false, false, false]),
-        // The list has more than one name. The variable `word` is read under
-        // the branch, and has its label.
-        (
-            r#"let other = list; if (text === "a") other.push("b");"#,
-            [true, false, false],
-        ),
-        (
-            r#"const other = list; if (text === "a") { other.push("b"); }"#,
-            [true, false, false],
-        ),
-        (
-            r#"let other = [""]; other = list; const add = (): string => { if (text === "a") other.push("b"); return ""; }; word = add();"#,
-            [true, false, false],
-        ),
-        (
-            r#"const box = new Map<string, string[]>([["k", list]]); for (const one of box.values()) word = add(one, text);"#,
-            [true, false, false],
-        ),
-        (
-            r#"const box = [[list]]; if (text === "a") for (const one of box) for (const l of one) l.push("b");"#,
-            [true, false, false],
-        ),
-        (
-            r#"const box = [[list]]; const deep = (all: string[][][]): string => { for (const one of all) for (const l of one) add(l, text); return ""; }; word = deep(box);"#,
-            [true, false, false],
-        ),
     ] {
         let functions = format!(
             r#"{functions}const whole = (text: string): Shown => {{ const kept = "k"; const list = ["a"]; let word = "w"; {statements} return {{ kept, list, word }}; }};"#

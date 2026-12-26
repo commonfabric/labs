@@ -663,15 +663,14 @@ computation never receives an unavailable value as if it were data.
   of that row unavailable, and elsewhere the view. Where the function
   gives its values, every one of them shows that no such statement failed,
   also one that was computed before it. So each takes the branch label
-  from after the last such statement (LABEL-30). A collection that an
-  expression could have changed takes the branch label after that
-  expression, whether or not it did change, since one that is as before
-  shows that too. A list whose filter, order or number of rows is
-  unavailable has the reason in the place of its rows, and the rest of the
-  view stays. If the viewer may not learn the reason (VIEW-83), the view
-  is unavailable. A fault that no value of the view decides alone, such as
-  exhausted fuel, makes the view unavailable. A handler, an effect, and a
-  rule fail as a whole.
+  from after the last such statement (LABEL-30). The plan decides which
+  statements are such, not what a collection or a variable holds in a run,
+  because that can depend on a private value. A list whose filter, order or
+  number of rows is unavailable has the reason in the place of its rows, and
+  the rest of the view stays. If the viewer may not learn the reason
+  (VIEW-83), the view is unavailable. A fault that no value of the view
+  decides alone, such as exhausted fuel, makes the view unavailable. A
+  handler, an effect, and a rule fail as a whole.
 - **VIEW-80.** A computation one of whose inputs is unavailable does not
   run, and its result is unavailable. With several such inputs the result
   takes the reason that ranks first: error, obsolete, and refused before
