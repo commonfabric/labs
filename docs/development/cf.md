@@ -62,6 +62,9 @@ owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
+A home can have one collection of instances (`Members`) in each state that its
+space shares. Setup refuses an entry with a second one in the same state, or
+with one per person or session, and names the field before it makes the space.
 `cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
 source bundled with the CLI.
 

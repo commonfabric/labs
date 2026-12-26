@@ -699,7 +699,13 @@ export const browserCoreCodec: HostCoreCodec = {
     const subId = read.u32();
     const event = decodeClientMessage(read.blob());
     if (event.kind !== "event") throw new TypeError("Expected core event");
-    return { ...publications(render, read.rest()), subId, event };
+    const independentOf = read.list(() => read.identifier());
+    return {
+      ...publications(render, read.rest()),
+      subId,
+      event,
+      independentOf,
+    };
   },
 
   decodeChanges(payload: Bytes): RenderBatch {

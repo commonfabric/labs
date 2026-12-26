@@ -105,7 +105,8 @@ export class RowUnavailable extends Error {
  * or the space is moving or waking. The same request can succeed later.
  */
 export class DirectoryBusy extends Error {
-  constructor() {
+  /** `retryAfterMs` is the delay that the server named, if it named one. */
+  constructor(readonly retryAfterMs?: number) {
     super("Directory busy");
   }
 }
@@ -113,7 +114,7 @@ export class DirectoryBusy extends Error {
 /** Returns the error for a view that the server refused or cannot serve yet. */
 function refusedView(refusal: RefusalMessage) {
   return refusal.reason === "busy"
-    ? new DirectoryBusy()
+    ? new DirectoryBusy(refusal.retryAfterMs)
     : unavailable("View unavailable", refusal);
 }
 
@@ -285,6 +286,7 @@ type Uncertain =
 /** A space on a deployment session, with its own verified signing coordinates. */
 export class RowDriver {
   readonly #connection: Connection;
+  #preparing = 0;
   readonly #welcome?: Welcome;
   readonly #space: string;
   readonly #root?: Root;
@@ -562,7 +564,9 @@ export class RowDriver {
   async spaceInstance() {
     if (this.#reserved) return this.#reserved.instance;
     const target = await this.resolve(this.#reservedAddress());
-    if (target.kind === "unavailable") throw new DirectoryBusy();
+    if (target.kind === "unavailable") {
+      throw new DirectoryBusy(target.retryAfterMs);
+    }
     if (
       target.kind !== "found" || target.space !== this.#space ||
       target.target.kind !== "instance"
@@ -816,6 +820,11 @@ export class RowDriver {
     return this.invoke(this.event(handler, args, undefined, options));
   }
 
+  /** Whether an event or a save waits here for the space's key or a plan. */
+  get holdsWrites(): boolean {
+    return this.#preparing > 0;
+  }
+
   /** Returns the full receipt or admission response for this event. */
   invoke(event: EventMessage) {
     return this.#exchange(
@@ -897,16 +906,13 @@ export class RowDriver {
     }
   }
 
-  /** Looks up a main invocation on any session of its principal. */
+  /**
+   * Looks up a main invocation on any session of its principal, and waits
+   * while its space cannot answer.
+   */
   async queryOutcome(event: Uncertain) {
-    // The lookup envelope has no branch scope. The same ID can exist on main.
-    if (event.branch !== undefined) {
-      throw new Error(
-        "Retry the original branch event to retrieve its receipt",
-      );
-    }
     while (true) {
-      const answer = await this.#askOutcome(event);
+      const answer = await this.askOutcome(event);
       if (answer.kind !== "busy") return answer;
       await this.#pause(answer.retryAfterMs);
     }
@@ -934,7 +940,17 @@ export class RowDriver {
     }
   }
 
-  async #askOutcome(event: Uncertain) {
+  /**
+   * Looks up a main invocation once. The answer is `busy`, with the time to ask
+   * again, while its space cannot answer.
+   */
+  async askOutcome(event: Uncertain) {
+    // The lookup envelope has no branch scope. The same ID can exist on main.
+    if (event.branch !== undefined) {
+      throw new Error(
+        "Retry the original branch event to retrieve its receipt",
+      );
+    }
     const requestId = this.#nextRequest();
     const query = event.kind === "save"
       ? saveOutcomeQuery(requestId, event.space, event.clientEventId)
@@ -1132,12 +1148,14 @@ export class RowDriver {
       { kind: "resolve", requestId, address, coordinates: true },
       (m) => m.kind === "resolved" && m.requestId === requestId ? m : undefined,
     );
+    const { result } = reply;
     if (!reply.spaceKey) {
-      throw new RowUnavailable("Space signing coordinates unavailable");
+      throw result.kind === "unavailable"
+        ? new DirectoryBusy(result.retryAfterMs)
+        : new RowUnavailable("Space signing coordinates unavailable");
     }
     this.bindSpaceKey(reply.spaceKey);
     this.#reservedPlan = reply.reservedPlan;
-    const { result } = reply;
     if (
       !instance && result.kind === "found" && result.space === this.#space &&
       result.target.kind === "instance"
@@ -1267,21 +1285,26 @@ export class RowDriver {
     opening = false,
   ): Promise<T> {
     if (request.kind === "event" || request.kind === "save" && !request.check) {
-      const redeem = request.kind === "event" &&
-        request.handler === spaceVerbs.redeem && !request.planHash;
-      if (!this.#spaceKey || redeem && !this.#reservedPlan) {
-        this.#lookup ??= this.#coordinates(
-          redeem && request.kind === "event" ? request.instance : undefined,
-        ).finally(() => this.#lookup = undefined);
-        await this.#lookup;
-      }
-      if (request.kind === "event" && !request.planHash) {
-        const planHash = redeem
-          ? this.#reservedPlan
-          : request.instance === this.#reserved?.instance
-          ? this.#reserved.planHash
-          : (await this.describe(request.instance, request)).planHash;
-        request = { ...request, planHash };
+      this.#preparing++;
+      try {
+        const redeem = request.kind === "event" &&
+          request.handler === spaceVerbs.redeem && !request.planHash;
+        if (!this.#spaceKey || redeem && !this.#reservedPlan) {
+          this.#lookup ??= this.#coordinates(
+            redeem && request.kind === "event" ? request.instance : undefined,
+          ).finally(() => this.#lookup = undefined);
+          await this.#lookup;
+        }
+        if (request.kind === "event" && !request.planHash) {
+          const planHash = redeem
+            ? this.#reservedPlan
+            : request.instance === this.#reserved?.instance
+            ? this.#reserved.planHash
+            : (await this.describe(request.instance, request)).planHash;
+          request = { ...request, planHash };
+        }
+      } finally {
+        this.#preparing--;
       }
     }
     let index = opening ? 0 : this.#transcript.messages.length;
@@ -1298,7 +1321,9 @@ export class RowDriver {
         message.subId === 0
       ) {
         if (opening) this.#connection.engine?.abandonFirst();
-        if (message.reason === "busy") throw new DirectoryBusy();
+        if (message.reason === "busy") {
+          throw new DirectoryBusy(message.retryAfterMs);
+        }
         throw unavailable("Request refused", message);
       }
       if (

@@ -29,6 +29,10 @@ use std::{
     sync::Arc,
 };
 
+/// The delay after which files are collected again, if something else held the
+/// space or its files.
+const COLLECTION_RETRY_MS: u64 = 1000;
+
 pub(crate) struct Delivery {
     pub request: SubscribeMessage,
     pub file: BlobRef,
@@ -394,7 +398,7 @@ impl Shared {
         let _turn = super::remote::Active::enter();
         let id = turn.id;
         if turn.slot.wake(self, id).is_err() {
-            return Fetched::Refused;
+            return Fetched::Unavailable;
         }
         let Some(live) = turn.slot.live.as_deref() else {
             return Fetched::Refused;
@@ -575,10 +579,19 @@ impl Shared {
             {
                 continue;
             }
-            turn.slot.wake(self, id)?;
+            let retry = time.saturating_add(COLLECTION_RETRY_MS);
+            if turn.slot.wake(self, id).is_err() {
+                if !turn.slot.fenced() {
+                    self.file_deadlines.lock().unwrap().insert(id, retry);
+                }
+                continue;
+            }
             if let Some(live) = &turn.slot.live {
-                let next = collect(live.core.store(), self.policy.file_retention_ms, time)?;
-                self.file_deadlines.lock().unwrap().insert(id, next);
+                let next = collect(live.core.store(), self.policy.file_retention_ms, time);
+                let next = turn.slot.fence_failed(next).unwrap_or(retry);
+                if !turn.slot.fenced() {
+                    self.file_deadlines.lock().unwrap().insert(id, next);
+                }
             } else {
                 std::fs::remove_file(job.path())?;
             }

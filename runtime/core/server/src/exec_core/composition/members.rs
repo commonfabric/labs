@@ -1060,7 +1060,7 @@ impl Frame {
 /// Whether a reader finds an export unavailable. `value` is absent if the
 /// reader may not read it. The computation of a value that the reader may read
 /// could have failed or not, so either answer has the label of the value.
-fn unavailable(
+pub(crate) fn unavailable(
     value: Option<&Datum>,
     label: &TimedLabel,
     labels: &mut LabelDictionary,

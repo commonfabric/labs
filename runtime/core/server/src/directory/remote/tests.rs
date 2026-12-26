@@ -23,7 +23,7 @@ use commonfabric_core_protocol::{
 };
 use commonfabric_core_store::{
     instances::{Binding, Labeled, Source},
-    schema::{BlobRef, Value as Stored},
+    schema::{BlobRef, Value as Stored, admin::Subject},
 };
 use futures_util::FutureExt;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -78,6 +78,14 @@ export default pattern((s:PatternState<State>)=>({
 pub(crate) const PROFILE: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
 export default pattern((s:PatternState<{name:Default<string,"">}>)=>({name:s.name}));
+"#;
+
+/// A [`PROFILE`] that a verb names.
+const NAMED: &str = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {name:Default<string,"">};
+const rename = handler<{text:string},State>(({text},s)=>{s.name=text;});
+export default pattern((s:PatternState<State>)=>({rename:rename(s), name:s.name}));
 "#;
 
 /// Reads one element of a referenced list, and nothing else of it.
@@ -152,6 +160,9 @@ export default pattern((s:PatternState<{name:string;place:string}>)=>({
 }));
 "#;
 
+/// The seed of the key of each session here. A space with this key is the Home
+/// of that person.
+const PERSON: u8 = 2;
 /// The space of an instance on another server.
 const ELSEWHERE: SpaceId = [0x77; 32];
 const INSTANCE: [u8; 32] = [0x55; 32];
@@ -318,27 +329,7 @@ impl Client {
 
     /// Returns the text fields that the next delivery sets.
     async fn texts(&mut self) -> Vec<String> {
-        let (rows, delta) = match self.next().await {
-            ServerMessage::First(first) => (first.rows, false),
-            ServerMessage::Frame(mut frame) => (frame.deltas.remove(0).delta, true),
-            other => panic!("unexpected {other:?}"),
-        };
-        decode_projection(&rows, delta)
-            .unwrap()
-            .values()
-            .flatten()
-            .filter_map(|edit| match edit {
-                Edit::Update { fields, .. } => Some(fields),
-                _ => None,
-            })
-            .flat_map(|fields| fields.values().flatten())
-            .filter_map(|field| match &field.value {
-                Some(commonfabric_core_store::schema::Value::Text(bytes)) => {
-                    Some(String::from_utf8(bytes.clone()).unwrap())
-                }
-                _ => None,
-            })
-            .collect()
+        texts(self.next().await)
     }
 
     fn is_silent(&mut self) -> bool {
@@ -366,9 +357,10 @@ impl Place {
     ) -> HostResult<Self> {
         use commonfabric_core_identity::SigningKey;
         gate.open(&did(&SigningKey::from_seed(&[seed; 32]).did().digest()), 1);
-        let (home, _) = tests::create_seeded(directory, peer, seed)?;
         let plan = installed(&compiled);
         let lineage = plan.verified().header.lineage;
+        let root = (seed == PERSON).then_some(lineage);
+        let (home, _) = tests::create_rooted(directory, peer, seed, root)?;
         let owner = Binding {
             source: Source::Value(Labeled {
                 value: commonfabric_core_store::schema::Value::Text(
@@ -596,6 +588,11 @@ impl Host {
         self.event_with(verb, |fields| [(fields[0], argument)].into(), id)
     }
 
+    /// Calls a verb that takes nothing.
+    fn void(&self, verb: &str, id: u8) -> EventMessage {
+        self.event_with(verb, |_| Default::default(), id)
+    }
+
     /// Calls a verb with arguments for some of its fields, which come in the
     /// order of their names.
     fn event_with(
@@ -613,10 +610,10 @@ impl Host {
                 (plan.interface.verbs[&id].name.current == verb.into()).then_some((id, handler))
             })
             .unwrap();
-        let TypeDef::Row { fields } = &plan.types[handler.argument_row_type.0 as usize] else {
-            panic!("a verb takes a row")
+        let fields: Vec<_> = match &plan.types[handler.argument_row_type.0 as usize] {
+            TypeDef::Row { fields } => fields.keys().map(|field| field.0).collect(),
+            _ => vec![],
         };
-        let fields: Vec<_> = fields.keys().map(|field| field.0).collect();
         self.message(verb.0, &arguments(&fields), id)
     }
 
@@ -712,20 +709,24 @@ impl Host {
 
     /// Subscribes to a view and returns the texts it first shows.
     async fn show(&self, client: &mut Client, view: ViewId) -> HostResult<Vec<String>> {
-        self.request(client, view).await?;
-        Ok(client.texts().await)
+        Ok(texts(self.reply(client, view).await?))
     }
 
-    /// Subscribes to an output and returns the answer. The server asks a page
-    /// to repeat while other work holds a space that the view reads.
+    /// Subscribes to an output and returns the answer.
     async fn answer(&self, client: &mut Client, output: &str) -> HostResult<ServerMessage> {
+        self.reply(client, self.output(output)).await
+    }
+
+    /// Subscribes to a view and returns the answer. The server asks a page to
+    /// repeat while other work holds a space that the view reads.
+    async fn reply(&self, client: &mut Client, view: ViewId) -> HostResult<ServerMessage> {
         loop {
-            self.request(client, self.output(output)).await?;
+            self.request(client, view).await?;
             match client.next().await {
                 ServerMessage::Refusal(message)
                     if matches!(message.reason, Refusal::Busy { .. }) =>
                 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 reply => return Ok(reply),
             }
@@ -802,6 +803,42 @@ impl Host {
         })
         .await??;
         Ok(())
+    }
+}
+
+/// Returns the text fields that a delivery sets.
+fn texts(message: ServerMessage) -> Vec<String> {
+    let (rows, delta) = match message {
+        ServerMessage::First(first) => (first.rows, false),
+        ServerMessage::Frame(mut frame) => (frame.deltas.remove(0).delta, true),
+        other => panic!("unexpected {other:?}"),
+    };
+    decode_projection(&rows, delta)
+        .unwrap()
+        .values()
+        .flatten()
+        .filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        })
+        .flat_map(|fields| fields.values().flatten())
+        .filter_map(|field| match &field.value {
+            Some(commonfabric_core_store::schema::Value::Text(bytes)) => {
+                Some(String::from_utf8(bytes.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Checks that a client has to ask for its page again, and returns the delay.
+fn deferred(message: &ServerMessage) -> u32 {
+    match message {
+        ServerMessage::Refusal(answer) => match answer.reason {
+            Refusal::Busy { retry_after_ms } => retry_after_ms,
+            _ => panic!("the page was refused: {message:?}"),
+        },
+        _ => panic!("the page was shown: {message:?}"),
     }
 }
 
@@ -1553,6 +1590,496 @@ async fn a_view_reads_an_optional_field_that_another_space_exports() -> HostResu
     Ok(())
 }
 
+/// Offers one export to the wishes of other patterns.
+const ALIAS: &str = r#"
+import {pattern, handler, type PatternState, type Default}
+    from "@commonfabric/pattern-language";
+type State = {alias?:string; friends:Default<{name:string}[],[]>};
+const name = handler<{text:string},State>(({text},s)=>{s.alias=text;});
+export default pattern((s:PatternState<State>)=>({
+    name:name(s), alias:s.alias, friends:s.friends.map(f=>({name:f.name}))
+}));
+"#;
+
+/// Shows only the rows that have the name from the Home.
+const OWN: &str = r#"
+import {pattern, handler, UI, type PatternState, type Default, type Wish}
+    from "@commonfabric/pattern-language";
+type State = {alias?:Wish<string,"home","alias">; notes:Default<{text:string}[],[]>};
+const write = handler<{text:string},State>(({text},s)=>{s.notes.push({text});});
+export default pattern((s:PatternState<State>)=>({
+    write:write(s),
+    [UI]:<ul>{s.notes.filter(n=>n.text===s.alias).map(n=><li>{n.text}</li>)}</ul>
+}));
+"#;
+
+/// Makes something for a person whose Home offers nothing.
+const GUEST: &str = r#"
+import {pattern, handler, isSyncing, UI, type PatternState, type Default,
+    type Wish} from "@commonfabric/pattern-language";
+type State = {alias?:Wish<string,"home","alias">; made:Default<string,"nothing">;
+    note:Default<string,"empty">; notes:Default<{text:string}[],[]>};
+const make = handler<void,State>((_,s)=>{if (s.alias===undefined) s.made="an alias";});
+const write = handler<{text:string},State>(({text},s)=>{s.note=text; s.notes.push({text});});
+export default pattern((s:PatternState<State>)=>({
+    make:make(s), write:write(s), made:s.made,
+    signed:s.notes.filter(n=>n.text===s.alias).map(n=>n.text),
+    shown:isSyncing(s.alias) ? "syncing" : s.alias===undefined ? "none" : s.alias,
+    [UI]:<div><p>{s.note}</p>{s.alias===undefined
+        ? <button onClick={make(s)}>Make an alias</button> : <p>{s.alias}</p>}</div>
+}));
+"#;
+
+/// Keeps each topic with the alias of a person, in one call whose handler
+/// reads the Home, and in one whose event does.
+const RECORD: &str = r#"
+import {pattern, handler, once, type PatternState, type Default, type PerUser,
+    type Wish} from "@commonfabric/pattern-language";
+type State = {alias?:Wish<string,"home","alias">; topic:Default<string,"">;
+    kept:Default<{text:string}[],[]>};
+const write = handler<{text:string},State>(({text},s)=>{s.topic=text;});
+const sign = handler<{text:string},State>(({text},s)=>{
+    s.kept.push({text:`${text} by ${s.alias ?? "nobody"}`});
+});
+const keep = handler<{text:string},State>(({text},s)=>{s.kept.push({text});});
+export default pattern((s:PatternState<State>)=>({
+    write:write(s), sign:sign(s), keep:keep(s), kept:s.kept.map(k=>k.text),
+    signed:once<boolean>(sign(s), s.topic ? {text:s.topic} : undefined, s.topic).pending,
+    marked:once<PerUser<boolean>>(keep(s), s.topic
+        ? {text:`${s.topic} for ${s.alias ?? "nobody"}`} : undefined, s.topic).pending
+}));
+"#;
+
+/// Signs once when a friend in another space has a name. What is signed follows
+/// from the name, which only the readers of the friend's space may read. So the
+/// list declares its reader. A list without readers would refuse the event with
+/// `policy`, also while the Home is open.
+const FOLLOW: &str = r#"
+import {pattern, handler, once, type PatternState, type Default, type InstanceRef,
+    type Wish, type PerUser, type MaxConfidentiality, type CurrentPrincipal}
+    from "@commonfabric/pattern-language";
+type Private = readonly [{type:"https://commonfabric.org/cfc/atom/User";
+    subject:CurrentPrincipal}];
+type Friend = {friend:InstanceRef<{name:string}>};
+type State = {alias?:Wish<string,"home","alias">; friend?:InstanceRef<{name:string}>;
+    kept:PerUser<MaxConfidentiality<Default<{text:string}[],[]>,Private>>};
+const follow = handler<Friend,State>(({friend},s)=>{s.friend=friend;});
+const sign = handler<{text:string},State>(({text},s)=>{
+    s.kept.push({text:`${text} by ${s.alias ?? "nobody"}`});
+});
+export default pattern((s:PatternState<State>)=>({
+    follow:follow(s), sign:sign(s), kept:s.kept.map(k=>k.text),
+    signed:once<boolean>(sign(s), s.friend?.name ? {text:"seen"} : undefined, "seen").pending
+}));
+"#;
+
+impl Client {
+    /// Waits for a delivery that sets a field to `text`.
+    async fn shows(&mut self, text: &str) -> HostResult<()> {
+        let shown = async { while !self.texts().await.iter().any(|shown| shown == text) {} };
+        Ok(tokio::time::timeout(Duration::from_secs(60), shown).await?)
+    }
+}
+
+impl Host {
+    /// Sends an event as a client does, again for as long as it is `busy`.
+    async fn commit(&self, client: &mut Client, event: EventMessage) -> HostResult<()> {
+        let settled = async {
+            loop {
+                match self.settle(client, event.clone()).await? {
+                    Outcome::Busy { retry_after_ms } => {
+                        tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await;
+                    }
+                    outcome => return HostResult::Ok(outcome),
+                }
+            }
+        };
+        committed(tokio::time::timeout(Duration::from_secs(60), settled).await??);
+        Ok(())
+    }
+
+    async fn write(&self, client: &mut Client, text: &str, id: u8) -> HostResult<()> {
+        let write = self.event("write", Argument::Text(text.into()), id);
+        self.commit(client, write).await
+    }
+
+    /// Waits until the output `kept` has the entries `all`.
+    async fn keeps(&self, all: &[&str]) -> HostResult<()> {
+        let kept = async {
+            loop {
+                let mut client = self.connect();
+                let mut kept = self.subscribe(&mut client, "kept").await?;
+                kept.sort();
+                if kept == all {
+                    return HostResult::Ok(());
+                }
+                assert!(kept.len() <= all.len(), "{kept:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), kept).await?
+    }
+
+    /// The commits whose rules wait, each with the deadline that is stored.
+    async fn waiting(&self) -> HostResult<std::collections::BTreeMap<u64, u64>> {
+        let shared = &self.directory.shared;
+        let mut turn = shared.turn(self.home).await?;
+        turn.slot.wake(shared, self.home)?;
+        let live = turn.slot.live.as_ref().ok_or("No space")?;
+        Ok(live.application.issue_deadlines.clone())
+    }
+
+    async fn waits_for_nothing(&self) -> HostResult<()> {
+        let done = async {
+            while !self.waiting().await?.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(60), done).await?
+    }
+
+    /// Parks every space, until `space` is parked.
+    async fn park(&self, space: SpaceId) -> HostResult<()> {
+        let parked = async {
+            while self.directory.shared.heads.get(space).is_some() {
+                self.directory.park_idle(Duration::ZERO)?;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(20), parked).await?
+    }
+
+    /// Parks every space, and puts a directory where the database of `space`
+    /// was. The space cannot open until [`Self::repair`].
+    async fn obstruct(&self, space: SpaceId) -> HostResult<()> {
+        self.park(space).await?;
+        let file = self.database(space)?;
+        std::fs::rename(&file, file.with_extension("aside"))?;
+        Ok(std::fs::create_dir(file)?)
+    }
+
+    /// Waits until the server has tried `times` more times to open `space`.
+    async fn retries(&self, space: SpaceId, times: usize) -> HostResult<()> {
+        let tried = async {
+            let mut seen = std::collections::BTreeSet::new();
+            while seen.len() <= times {
+                // Each attempt that fails sets the time of the next one.
+                seen.extend(self.directory.shared.reopens_at(space));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(60), tried).await?)
+    }
+
+    fn repair(&self, space: SpaceId) -> HostResult<()> {
+        let file = self.database(space)?;
+        std::fs::remove_dir(&file)?;
+        Ok(std::fs::rename(file.with_extension("aside"), file)?)
+    }
+
+    fn database(&self, space: SpaceId) -> HostResult<std::path::PathBuf> {
+        let data = self._root.path().canonicalize()?.join("data");
+        Ok(crate::directory::sharded_path(&data, space).join("space.sqlite"))
+    }
+
+    /// Gives the person a Home with an [`ALIAS`], whose place it returns.
+    async fn beside_home(&mut self, client: &mut Client) -> HostResult<Place> {
+        let place = self.open(client, PERSON, ALIAS).await?;
+        self.designate(client).await?;
+        let set = self.event("name", Argument::Text("Ada".into()), 1);
+        committed(self.settle(client, set).await?);
+        Ok(std::mem::replace(&mut self.place, place))
+    }
+
+    /// Makes the current instance the root of its space.
+    async fn designate(&self, client: &mut Client) -> HostResult<()> {
+        let shared = &self.directory.shared;
+        let request = ClientMessage::DesignateRoot {
+            space: self.home.to_vec(),
+            instance: Some(self.people.to_vec()),
+            client_event_id: vec![200; 32],
+        };
+        shared.dispatch(
+            Some(shared.turn(self.home).await?),
+            Admission::default(),
+            &client.peer,
+            Request::View(request, Default::default()),
+            Options::default(),
+            Default::default(),
+        )?;
+        let (_, outcome) = client.outcome().await;
+        committed(outcome);
+        Ok(())
+    }
+
+    fn page(&self) -> ViewId {
+        crate::http::web_view(self.plan.verified().executable()).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_keeps_its_rows_while_another_space_cannot_open() -> HostResult<()> {
+    let mut host = Host::with(PEOPLE, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let people = host.open(&client, 4, NAMED).await?;
+    let set = host.event("rename", Argument::Text("Ada".into()), 1);
+    committed(host.settle(&mut client, set).await?);
+    let ada = host.open(&client, 5, NAMED).await?;
+    let set = host.event("rename", Argument::Text("Ben".into()), 2);
+    committed(host.settle(&mut client, set).await?);
+    let ben = host.open(&client, 6, NAMED).await?;
+    let eve = std::mem::replace(&mut host.place, people);
+    for (place, id) in [(&ada, 3), (&ben, 4)] {
+        let link = host.link("addProfile", place.home, place.people, id);
+        committed(host.settle(&mut client, link).await?);
+    }
+    host.obstruct(ben.home).await?;
+    host.obstruct(eve.home).await?;
+
+    let mut viewer = host.connect();
+    let shown = host.subscribe(&mut viewer, "names").await?;
+    assert_eq!(shown, ["Ada", "syncing"]);
+    let mut browser = host.browse();
+    let shown = host.show(&mut browser, host.page()).await?;
+    assert!(shown.contains(&"Ada".into()), "{shown:?}");
+    assert!(shown.contains(&"syncing".into()), "{shown:?}");
+
+    // This space has a reference to Ben's instance already.
+    let again = host.link("addProfile", ben.home, ben.people, 7);
+    committed(host.settle(&mut client, again).await?);
+
+    // An event that gives the address of an instance that is new to this space
+    // waits, and the session's later events wait behind it (SERVER-21). An event
+    // of another session does not.
+    let name = host.link("addProfile", eve.home, eve.people, 5);
+    let outcome = host.settle(&mut client, name.clone()).await?;
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    let mut other = host.connect();
+    host.commit(&mut other, host.sign("hello", 6)).await?;
+
+    host.repair(ben.home)?;
+    host.repair(eve.home)?;
+    viewer.shows("Ben").await?;
+    host.commit(&mut client, name).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_event_waits_for_a_home_that_cannot_open() -> HostResult<()> {
+    let mut host = Host::with(RECORD, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    drop(client);
+    host.obstruct(home.home).await?;
+
+    let mut client = host.connect();
+    let write = host.event("write", Argument::Text("figs".into()), 2);
+    committed(host.settle(&mut client, write).await?);
+    host.retries(home.home, 2).await?;
+    // Nobody has the page open while the Home is closed, and the server closes
+    // the files of its space.
+    drop(client);
+    host.park(host.home).await?;
+    host.retries(home.home, 1).await?;
+    let mut client = host.connect();
+    assert!(host.subscribe(&mut client, "kept").await?.is_empty());
+    drop(client);
+    host.repair(home.home)?;
+    host.keeps(&["figs by Ada", "figs for Ada"]).await
+}
+
+/// A commit can leave an event whose handler reads the Home beside a rule that
+/// cannot tell which of its events are due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_withdrawn_while_a_home_was_closed_can_come_later() -> HostResult<()> {
+    let personal = RECORD.replace("once<boolean>", "once<PerUser<boolean>>");
+    let mut host = Host::with(&personal, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    drop(client);
+    host.obstruct(home.home).await?;
+
+    let mut client = host.connect();
+    host.write(&mut client, "figs", 2).await?;
+    host.write(&mut client, "pears", 3).await?;
+    assert_eq!(host.waiting().await?.len(), 2);
+    host.repair(home.home)?;
+    host.keeps(&["pears by Ada", "pears for Ada"]).await?;
+    host.waits_for_nothing().await?;
+    host.write(&mut client, "figs", 4).await?;
+    host.keeps(&[
+        "figs by Ada",
+        "figs for Ada",
+        "pears by Ada",
+        "pears for Ada",
+    ])
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_that_wait_for_a_home_leave_one_scan_that_costs_nothing() -> HostResult<()> {
+    let signed =
+        "signed:once<boolean>(sign(s), s.topic ? {text:s.topic} : undefined, s.topic).pending,";
+    let mut host = Host::with(&RECORD.replace(signed, ""), RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    drop(client);
+    host.obstruct(home.home).await?;
+
+    let mut client = host.connect();
+    for (topic, id) in ["figs", "pears", "plums"].into_iter().zip(2..) {
+        host.write(&mut client, topic, id).await?;
+    }
+    let stored = |waiting: &std::collections::BTreeMap<u64, u64>| {
+        let ingress = *waiting.first_key_value().unwrap().0;
+        let scan = crate::directory::restore::deferred_scan(&host.database(host.home)?, ingress)?;
+        HostResult::Ok(scan.unwrap().deadline)
+    };
+    let first = host.waiting().await?;
+    assert_eq!(first.len(), 1);
+    let evaluated = stored(&first)?;
+    host.retries(home.home, 2).await?;
+    assert_eq!(host.waiting().await?, first);
+    assert_eq!(stored(&first)?, evaluated);
+
+    host.repair(home.home)?;
+    host.keeps(&["plums for Ada"]).await?;
+    host.waits_for_nothing().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_change_can_take_an_event_that_waits_for_a_home() -> HostResult<()> {
+    let mut host = Host::with(FOLLOW, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    let follower = host.open(&client, 4, NAMED).await?;
+    let friend = std::mem::replace(&mut host.place, follower);
+    let follow = host.link("follow", friend.home, friend.people, 2);
+    host.commit(&mut client, follow).await?;
+    drop(client);
+    host.obstruct(home.home).await?;
+
+    let mut client = host.connect();
+    let follower = std::mem::replace(&mut host.place, friend);
+    let mut tried_to = 0;
+    for (name, id) in [("Ben", 3), ("Cleo", 4)] {
+        let shared = &host.directory.shared;
+        let rename = host.event("rename", Argument::Text(name.into()), id);
+        host.commit(&mut client, rename).await?;
+        // The server tries the rule for this change before the next one.
+        let tried = async {
+            loop {
+                let rules = shared.catalog.pending_rules(None)?;
+                let last = rules.last().map_or(0, |rule| rule.id);
+                if last > tried_to && shared.waves.lock().unwrap().tried.contains(&last) {
+                    return HostResult::Ok(last);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tried_to = tokio::time::timeout(Duration::from_secs(60), tried).await??;
+    }
+    // Only the later change goes on waiting.
+    let one = async {
+        while host.directory.shared.catalog.pending_rules(None)?.len() > 1 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        HostResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), one).await??;
+    host.place = follower;
+    host.repair(home.home)?;
+    host.keeps(&["seen by Ada"]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
+    let mut host = Host::with(GUEST, RemoteLookup::Refused).await?;
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "shown").await?, ["none"]);
+    drop(viewer);
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    assert_eq!(host.subscribe(&mut client, "shown").await?, ["Ada"]);
+    let made = host.void("make", 9);
+    host.commit(&mut client, made.clone()).await?;
+    drop(client);
+    host.obstruct(home.home).await?;
+
+    // The first request finds that the Home cannot open. The next one finds it
+    // closed.
+    let mut viewer = host.connect();
+    assert_eq!(host.subscribe(&mut viewer, "shown").await?, ["syncing"]);
+    let mut browser = host.browse();
+    let shown = host.show(&mut browser, host.page()).await?;
+    assert!(shown.contains(&"empty".into()), "{shown:?}");
+
+    // An event that has its outcome does not wait for it again.
+    committed(host.settle(&mut host.connect(), made).await?);
+    // Nothing is made while nobody knows what the Home offers.
+    for (sender, make) in [
+        (&mut viewer, host.void("make", 2)),
+        (&mut browser, host.action("make", 2)),
+    ] {
+        let outcome = host.settle(sender, make).await?;
+        assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    }
+    let mut client = host.connect();
+    let write = host.event("write", Argument::Text("still here".into()), 3);
+    committed(host.settle(&mut client, write).await?);
+    assert_eq!(host.subscribe(&mut client, "made").await?, ["nothing"]);
+    // A client asks again for a view that shows nothing without the Home.
+    let mut list = host.connect();
+    host.request(&list, host.output("signed")).await?;
+    deferred(&list.next().await);
+
+    host.repair(home.home)?;
+    viewer.shows("Ada").await?;
+    browser.shows("Ada").await?;
+    let answer = host.answer(&mut list, "signed").await?;
+    assert!(matches!(answer, ServerMessage::First(_)), "{answer:?}");
+    host.commit(&mut viewer, host.void("make", 2)).await?;
+    let mut client = host.connect();
+    assert_eq!(host.subscribe(&mut client, "made").await?, ["nothing"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_that_needs_the_home_for_its_only_list_opens_after_the_home() -> HostResult<()> {
+    let mut host = Host::with(OWN, RemoteLookup::Refused).await?;
+    let mut client = host.connect();
+    let home = host.beside_home(&mut client).await?;
+    host.write(&mut client, "Ada", 2).await?;
+    let mut browser = host.browse();
+    assert_eq!(host.show(&mut browser, host.page()).await?, ["Ada"]);
+    drop((client, browser));
+    host.obstruct(home.home).await?;
+
+    let mut browser = host.browse();
+    for _ in 0..2 {
+        host.request(&browser, host.page()).await?;
+        deferred(&browser.next().await);
+    }
+    // The answer names the time until the server tries the Home again.
+    let shared = &host.directory.shared;
+    let grown = async {
+        while shared.fenced_for_ms(home.home).is_none_or(|ms| ms < 3500) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), grown).await?;
+    host.request(&browser, host.page()).await?;
+    let delay = deferred(&browser.next().await);
+    assert!(delay > 1000, "{delay}");
+    host.repair(home.home)?;
+    let shown = host.show(&mut browser, host.page());
+    let shown = tokio::time::timeout(Duration::from_secs(60), shown).await??;
+    assert_eq!(shown, ["Ada"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_fetch_waits_for_the_other_spaces_that_its_file_needs() -> HostResult<()> {
     let (host, mut client, cover) = Host::with_cover().await?;
@@ -1748,5 +2275,83 @@ async fn a_file_here_that_another_server_names_follows_the_label_it_states() -> 
     host.peers.answer(RemoteLookup::Unavailable);
     let fetched = fetch().await?;
     assert!(matches!(fetched, Fetched::Unavailable), "{fetched:?}");
+    Ok(())
+}
+
+/// A page with a shared text, whose events the page engine runs. Only `greet`
+/// reads the profile.
+const NOTEBOOK: &str = r#"
+import {pattern, handler, UI, type PatternState, type InstanceRef, type Default, type Text}
+    from "@commonfabric/pattern-language";
+type Entry = {profile:InstanceRef<{name:string}>};
+type State = {body:Default<Text,"">; profile?:InstanceRef<{name:string}>;
+    presses:Default<number,0>;
+    greeting:Default<string,"none">};
+const follow = handler<Entry,State>(({profile},s)=>{s.profile=profile;});
+const greet = handler<void,State>((_,s)=>{s.greeting=s.profile?.name ?? "nobody";});
+const count = handler<void,State>((_,s)=>{s.presses+=1;});
+export default pattern((s:PatternState<State>)=>({
+    follow:follow(s), greeting:s.greeting, presses:s.presses,
+    [UI]:<main><cf-code-editor $value={s.body}/><button onClick={greet(s)}>Greet</button>
+        <button onClick={count(s)}>Count</button><p>{s.presses}</p></main>
+}));
+"#;
+
+impl Host {
+    /// Lets everybody read a space, so that events can store its values in
+    /// other spaces.
+    fn publish(&self, space: SpaceId) -> HostResult<()> {
+        self.directory.park_idle(std::time::Duration::ZERO)?;
+        let tree = self._root.path().join("data");
+        let file = crate::directory::sharded_path(&tree, space).join("space.sqlite");
+        let mut store = commonfabric_core_store::binding::Store::open(file)?;
+        store.set_member(Subject::Everyone, Some(Role::Reader))?;
+        store.park()?;
+        Ok(())
+    }
+
+    /// Opens the page of the pattern in a browser session of its own.
+    async fn open_page(&self) -> HostResult<Client> {
+        let mut browser = self.browse();
+        let page = crate::http::web_view(self.plan.verified().executable()).unwrap();
+        self.request(&browser, page).await?;
+        let first = browser.next().await;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        Ok(browser)
+    }
+}
+
+/// Whether an event of a page or a call of a verb committed.
+fn saved(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Committed { .. } => true,
+        Outcome::Receipt(receipt) => {
+            matches!(receipt.disposition, Disposition::Committed { .. })
+        }
+        _ => false,
+    }
+}
+
+/// SERVER-21. A press on a page waits while another request uses the space that
+/// its handler reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_press_beside_a_shared_text_waits_for_a_space_in_use() -> HostResult<()> {
+    let mut host = Host::with(NOTEBOOK, RemoteLookup::Refused).await?;
+    host.peers.alone.store(true, Ordering::Relaxed);
+    let mut client = host.connect();
+    let notebook = host.open(&client, 4, PROFILE).await?;
+    let profile = std::mem::replace(&mut host.place, notebook);
+    host.publish(profile.home)?;
+    let follow = host.link("follow", profile.home, profile.people, 1);
+    committed(host.settle(&mut client, follow).await?);
+
+    let mut browser = host.open_page().await?;
+    let greet = host.action("greet", 2);
+    let held = host.directory.shared.turn(profile.home).await?;
+    let outcome = host.settle(&mut browser, greet.clone()).await?;
+    assert!(matches!(outcome, Outcome::Busy { .. }), "{outcome:?}");
+    drop(held);
+    let outcome = host.settle(&mut browser, greet).await?;
+    assert!(saved(&outcome), "{outcome:?}");
     Ok(())
 }

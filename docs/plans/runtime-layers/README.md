@@ -245,7 +245,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | --- | --- | --- | --- | --- |
 | 9.6 + 2.3b | The statement and the decision; membership on another server | 2.1, 2.2, 2.3a, 2.4; the router changes first | C | All servers need it before a client does. Pages reload |
 | 9.7 | Calls to another server | 9.2, 9.6 | C |  |
-| 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8 | C |  |
+| 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8, [labs#11186](https://github.com/commonfabric/labs/pull/11186) | C |  |
 | 9.9 | Rules that read another server | 9.8, [labs#11112](https://github.com/commonfabric/labs/pull/11112) | C |  |
 | 9.11 | A handler creates a space | 9.2, 10.3 | B |  |
 | 12.6 | Parts on another server | 12.3, 9.6 | C | `connect-src` opens. Check that no route relies on a cookie |

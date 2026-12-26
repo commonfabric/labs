@@ -1952,6 +1952,21 @@ async fn t_effect_20_only_a_writer_has_the_server_request_an_address() {
 }
 
 #[tokio::test]
+async fn t_effect_20_a_space_that_cannot_open_asks_for_its_address_again() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path(), 8, &gesture::compile(SOURCE));
+    let mut pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
+    let (writer, token, _) = pictures.site.connect(2).await;
+    std::fs::write(installed::path(dir.path(), 8), b"damaged").unwrap();
+    pictures.site.page.space = 8;
+    let address = "http://pictures.example/loaf";
+    assert_eq!(pictures.add(token, address).await.0, 503);
+    assert_eq!(pictures.dialed(), 0);
+    drop(writer);
+    pictures.stop().await;
+}
+
+#[tokio::test]
 async fn t_effect_20_one_download_at_a_time_for_each_person() {
     let dir = tempfile::tempdir().unwrap();
     let pictures = PictureSite::start(dir.path(), PICTURE.len()).await;
