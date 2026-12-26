@@ -43,9 +43,10 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     /// After how many milliseconds an event that needs `space` can be sent
     /// again, or `None` if this host cannot serve the space.
     fn returns_in_ms(&self, space: [u8; 32]) -> Option<u32>;
-    /// After how many milliseconds a view can open that shows nothing now,
+    /// After how many milliseconds to open a view again that shows nothing now,
     /// because another space that it reads is in use. `None` if no such space
-    /// can be read here later.
+    /// can be read here later. The view may not need all of these spaces, so
+    /// the first that returns counts.
     fn opens_in_ms(&self) -> Option<u32>;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
@@ -3303,13 +3304,15 @@ impl Bindings for BrowserBindings {
                 {
                     self.peers.remove(&actor.id);
                 }
-                let wish = error.downcast_ref::<roots::WishRefused>();
-                let links = self.directory_links.get(&actor.id);
                 // The client asks again for a page that shows nothing before a
-                // space has opened again, or while one is in use (CLIENT-25).
-                let waits = wish
-                    .and_then(|wish| wish.waits)
-                    .or_else(|| links?.opens_in_ms());
+                // space has opened again, or while one is in use (CLIENT-25). A
+                // wish does not read through the links.
+                let waits = match error.downcast_ref::<roots::WishRefused>() {
+                    Some(wish) => wish.waits,
+                    None => {
+                        (self.directory_links.get(&actor.id)).and_then(|links| links.opens_in_ms())
+                    }
+                };
                 if let Some(retry_after_ms) = waits {
                     return Ok(ViewReply::Refusal(Refusal::Busy { retry_after_ms }));
                 }

@@ -4822,6 +4822,101 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         Ok(parse_lenient(app["instance"].as_str().unwrap(), None)?)
     }
 
+    /// Opens pages that the queue delivers while the space of `note` is in use.
+    async fn open_queued(
+        client: &mut Client,
+        shared: &crate::directory::create::Shared,
+        endpoint: &str,
+        note: &Address,
+    ) -> HostResult<()> {
+        const SHOWING: &str = r#"
+import {pattern, handler, UI, type Default, type InstanceRef, type PatternState, type Text, type Wish} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type State={card?:Card;body:Default<Text,"">};
+const show=handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page=pattern((s:PatternState<State>)=>({
+    show:show(s),
+    [UI]:<main>EXTRA<p>{s.card===undefined?"none":s.card.title}</p></main>
+}));
+"#;
+        const EDITOR: &str = "<cf-code-editor $value={s.body}/>";
+        let wishing = SHOWING
+            .replace(
+                "type State={",
+                r#"type State={name:Wish<string,"home","title">;"#,
+            )
+            .replace("EXTRA", &format!("{EDITOR}<i>{{s.name}}</i>"));
+        // The first page is the root of the person's home. It has no title, so the
+        // last page lacks what it wishes for, no matter which space is in use.
+        for (n, root, wishes, source) in [
+            (20, true, false, SHOWING.replace("EXTRA", "")),
+            (30, false, false, SHOWING.replace("EXTRA", EDITOR)),
+            (40, false, true, wishing),
+        ] {
+            let (create, saved) = save_source(client, root, n, &source).await?;
+            let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":root});
+            let made = client
+                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(made["status"], "committed", "{made}");
+            let page = parse_lenient(made["instance"].as_str().unwrap(), None)?;
+            let show = parse_lenient(&format!("{page}/show"), None)?;
+            let args = json!({"card":note.to_string()});
+            let shown = client
+                .call(&show, args, [n + 3; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(shown["status"], "committed", "{shown}");
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let subscribe = SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 1,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }
+            .encode_read(&ReadOptions::default())
+            .unwrap();
+            let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let held = shared.turn(space(note)?).await?;
+            let reply = exchange(&mut tab, subscribe.clone()).await;
+            let ServerMessage::Refusal(refusal) = &reply else {
+                panic!("page {n}: {reply:?}")
+            };
+            assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
+            if wishes {
+                assert_eq!(refusal.reason, Refusal::Refused);
+                continue;
+            }
+            assert!(
+                matches!(refusal.reason, Refusal::Busy { .. }),
+                "page {n}: {reply:?}"
+            );
+            drop(held);
+
+            // The same request succeeds on the same connection.
+            let reply = exchange(&mut tab, subscribe).await;
+            let title: Vec<_> = "Before".encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert!(
+                matches!(&reply, ServerMessage::First(first)
+                    if first.rows.windows(title.len()).any(|bytes| bytes == title)),
+                "page {n}: {reply:?}"
+            );
+        }
+        Ok(())
+    }
+
     let root = tempfile::tempdir()?;
     let gate =
         matches!(check, Check::Diamond | Check::Profiles).then(|| Arc::new(Served::default()));
@@ -4868,76 +4963,7 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
     let intersecting = matches!(check, Check::Intersecting);
     let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
     if matches!(check, Check::Queued) {
-        const SHOWING: &str = r#"
-import {pattern, handler, UI, type Default, type InstanceRef, type PatternState, type Text} from "@commonfabric/pattern-language";
-type Card=InstanceRef<{title:string}>;
-type State={card?:Card;body:Default<Text,"">};
-const show=handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
-export const Page=pattern((s:PatternState<State>)=>({
-    show:show(s),
-    [UI]:<main>EDITOR<p>{s.card===undefined?"none":s.card.title}</p></main>
-}));
-"#;
-        for (n, root, editor) in [
-            (20, true, ""),
-            (30, false, "<cf-code-editor $value={s.body}/>"),
-        ] {
-            let source = SHOWING.replace("EDITOR", editor);
-            let (create, saved) = save_source(&mut client, root, n, &source).await?;
-            let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":root});
-            let made = client
-                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
-                .await?;
-            assert_eq!(made["status"], "committed", "{made}");
-            let page = parse_lenient(made["instance"].as_str().unwrap(), None)?;
-            let show = parse_lenient(&format!("{page}/show"), None)?;
-            let args = json!({"card":note.to_string()});
-            let shown = client
-                .call(&show, args, [n + 3; 32], &mut |_| Ok(false))
-                .await?;
-            assert_eq!(shown["status"], "committed", "{shown}");
-            let Some(Entity::Row(instance)) = page.entity() else {
-                panic!()
-            };
-            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
-            let subscribe = SubscribeMessage {
-                sub_id: 1,
-                request_id: 41,
-                space: space(&page)?.to_vec(),
-                instance: instance.to_vec(),
-                view: lock.views.active["entry#Page.[UI]"],
-                parameters: vec![],
-                window: ViewWindow {
-                    cursor: vec![],
-                    count: 1,
-                },
-                held_plan_hashes: vec![],
-                positions: None,
-                include_changes: false,
-                session_values: vec![],
-            }
-            .encode_read(&ReadOptions::default())
-            .unwrap();
-            let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
-            let held = shared.turn(space(&note)?).await?;
-            let reply = exchange(&mut tab, subscribe.clone()).await;
-            assert!(
-                matches!(&reply, ServerMessage::Refusal(m)
-                    if (m.sub_id, m.request_id) == (1, 41)
-                        && matches!(m.reason, Refusal::Busy { .. })),
-                "root {root}: {reply:?}"
-            );
-            drop(held);
-
-            // The same request succeeds on the same connection.
-            let reply = exchange(&mut tab, subscribe).await;
-            let title: Vec<_> = "Before".encode_utf16().flat_map(u16::to_le_bytes).collect();
-            assert!(
-                matches!(&reply, ServerMessage::First(first)
-                    if first.rows.windows(title.len()).any(|bytes| bytes == title)),
-                "root {root}: {reply:?}"
-            );
-        }
+        Box::pin(open_queued(&mut client, &shared, &endpoint, &note)).await?;
         stop.cancel();
         server.await??;
         return Ok(());
