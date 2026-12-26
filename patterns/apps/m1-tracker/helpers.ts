@@ -9,6 +9,7 @@ import type {
   DecisionStatus,
   MilestoneTrack,
   PriorityLevel,
+  RunScorecardRow,
   StepStatus,
   TopicRollupRow,
   TopicsBoardActivityRow,
@@ -48,7 +49,7 @@ export function semanticPillStyle(tone: SemanticTone): string {
     "background-color: #f1f5f9; color: #475569; border: 1px solid #cbd5e1;";
 }
 
-export function trackLabel(track: TrackId): string {
+export function trackLabel(track: string): string {
   if (track === "m0") return "M0 Baseline";
   if (track === "s1") return "Story 1 · Japan Trip";
   if (track === "s2") return "Story 2 · Milo's School";
@@ -275,4 +276,63 @@ export function parsePrUrlOrKey(
     }
   }
   return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Scorecard Grouping (Latest Per Track + Expandable History)
+// ---------------------------------------------------------------------------
+
+function isoDateKey(value: string): string {
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) return trimmed.slice(0, 10);
+  return "";
+}
+
+function isScorecardStrictlyNewer(
+  other: RunScorecardRow,
+  candidate: RunScorecardRow,
+): boolean {
+  // Strict total order on (isoDateKey, updatedAt, id): valid ISO dates always
+  // sort ahead of free-form dates (""), preventing cycles when formats mix.
+  const otherDate = isoDateKey(other.date);
+  const candidateDate = isoDateKey(candidate.date);
+  if (otherDate !== candidateDate) {
+    return otherDate > candidateDate;
+  }
+  if (other.updatedAt !== candidate.updatedAt) {
+    return other.updatedAt > candidate.updatedAt;
+  }
+  return other.id > candidate.id;
+}
+
+export function isLatestScorecardForTrack(
+  rows: readonly RunScorecardRow[],
+  candidate: RunScorecardRow,
+): boolean {
+  return !rows.some(
+    (other) =>
+      other.track === candidate.track &&
+      isScorecardStrictlyNewer(other, candidate),
+  );
+}
+
+export function isEarlierScorecardForTrack(
+  rows: readonly RunScorecardRow[],
+  candidate: RunScorecardRow,
+  expandedTrack: string,
+): boolean {
+  return (
+    expandedTrack !== "" &&
+    candidate.track === expandedTrack &&
+    !isLatestScorecardForTrack(rows, candidate)
+  );
+}
+
+export function countEarlierScorecards(
+  rows: readonly RunScorecardRow[],
+  track: string,
+): number {
+  const total = rows.filter((row) => row.track === track).length;
+  return total > 1 ? total - 1 : 0;
 }

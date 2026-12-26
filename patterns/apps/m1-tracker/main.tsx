@@ -54,6 +54,7 @@ import {
   setSearchQueryHandler,
   setTrackFilterHandler,
   toggleEditorHandler,
+  toggleScorecardHistoryHandler,
 } from "./ui-handlers.ts";
 import { DecisionsView } from "./view-decisions.tsx";
 import {
@@ -103,6 +104,7 @@ export const M1Tracker = pattern(
     const updateDecision = updateDecisionHandler(state);
     const selectView = selectViewHandler(state);
     const toggleEditor = toggleEditorHandler(state);
+    const toggleScorecardHistory = toggleScorecardHistoryHandler(state);
 
     return {
       [TITLE]: state.title,
@@ -150,6 +152,8 @@ export const M1Tracker = pattern(
       addDecision,
       updateDecision,
       toggleEditor,
+      toggleScorecardHistory,
+      expandedScorecardTrack: state.expandedScorecardTrack,
 
       [UI]: (
         <cf-theme theme={{ density: "comfortable", borderRadius: "8px" }}>
@@ -457,7 +461,9 @@ export const M1Tracker = pattern(
                   trackFilter={state.trackFilter}
                   needle={state.searchQuery.trim().toLowerCase()}
                   editingStepId={state.draftId}
+                  expandedScorecardTrack={state.expandedScorecardTrack}
                   onToggleEditor={toggleEditor}
+                  onToggleScorecardHistory={toggleScorecardHistory}
                 />
               </div>
 
