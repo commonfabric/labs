@@ -83,7 +83,8 @@ commit, for example where its last releases failed. It then skips the versions
 between, and an update that the check accepts can be refused there. And a Home
 can hold data that the calls of the check do not make, and that does not fit the
 update. For each pattern that the update changed, the output says how many
-relations had rows. The check fails if no relation had rows.
+relations had rows. The check fails if any changed pattern had no rows in any
+of its relations.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
