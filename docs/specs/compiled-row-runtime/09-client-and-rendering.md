@@ -893,7 +893,11 @@ server's durable store (DATA-24).
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft. If the person has
-  changed the same field since, the later change stays. A client can lack
+  changed the same field since, the later change stays. A component that keeps
+  its draft itself, such as `cf-message-input`, follows the same rule and shows
+  a returned draft beside the later text. It gets the draft back also when the
+  client refuses the press before it makes an event. A draft whose component
+  has left the page by then is lost. A client can lack
   stored rows that the handler reads, and its own run could then write
   another value or none. The committed outcome therefore comes with the
   values that the server's run wrote to session-scope fields, and the client
@@ -986,6 +990,12 @@ require.
   gesture is refused with the message that the page changed. Another
   gesture is handled if the core still has its row and its control, as
   after any update that arrives just before a press.
+
+  Gestures on the applied list enter the core in the order in which the
+  person made them. A separate confirmation opens when the turn of its
+  gesture comes. Later gestures, such as text typed after it, wait until the
+  person answers or cancels it, or the connection breaks. Until then a field
+  shows the typed text.
 
   A `subscribe` says whether the client needs this change list. It asks
   only for the first view of a worker that has rendered nothing yet, and
@@ -1599,9 +1609,11 @@ collaboration were compared against the real-time targets:
   `me` shows a role that does not admit the act. A guest frame holds no
   such control and opens no such surface. The shell then sends the
   control's event to the verb it is bound to: for `create` a reference
-  to the new root and the subjects that were granted, for `grant` and
-  `revoke` the subject and the role, and for the others an event with
-  no argument. That event is a step of a run (SHARE-18) and is sent
+  to the new root and the subjects that were granted, and, if the verb's
+  event has an optional `texts` list of `id` and `value`, each text
+  that the run gave an input of the new root. For `grant` and `revoke` it
+  sends the subject and the role, and for the others an event with no
+  argument. That event is a step of a run (SHARE-18) and is sent
   once. Where the act ends the person's role in the space that holds the
   pattern's instance, the step comes before the act, and in every other
   case after it. The event's arguments are arguments a client supplied
