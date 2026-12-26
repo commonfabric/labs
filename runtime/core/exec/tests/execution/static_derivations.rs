@@ -316,12 +316,7 @@ fn replay(
     case: Case,
     bit: u8,
     depth: u8,
-) -> (
-    VisibleRun,
-    VisibleRun,
-    VisibleRun,
-    Result<Vec<Change>, Refusal>,
-) {
+) -> (VisibleRun, VisibleRun, VisibleRun, Vec<Change>) {
     let mut first = baseline(plan);
     let installed = InstalledPlan::install(&first.plans[0].bytes, first.subscription.plan).unwrap();
     let verified = installed.verified();
@@ -550,12 +545,15 @@ fn replay(
         handles: Default::default(),
         payload: Default::default(),
     };
-    let submitted = browser.submit(gesture, 0.0).map(|s| {
-        assert_eq!(s.event.unwrap().handler, HANDLER);
-        s.render.changes
-    });
-    assert_eq!(submitted.is_err(), exhausted, "{case:?} {submitted:?}");
-    (low, high, partial, submitted)
+    let submitted = browser.submit(gesture, 0.0).unwrap();
+    if exhausted {
+        assert!(submitted.event.is_none());
+        let text = "The handler reached the fuel limit (1000000).".into();
+        assert_eq!(submitted.render.changes, [Change::Threw { text }]);
+    } else {
+        assert_eq!(submitted.event.unwrap().handler, HANDLER);
+    }
+    (low, high, partial, submitted.render.changes)
 }
 
 #[test]
