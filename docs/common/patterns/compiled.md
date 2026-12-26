@@ -537,10 +537,10 @@ while its server cannot be reached. `isUnavailable` is true then too, so test
 `isSyncing` first, and show "Loading…" for a value that is on its way. Every
 other reason, such as a reader without access, leaves `isSyncing` false.
 
-A provider can itself read an instance in another space. Such a chain can
-pass through 16 spaces. An instance beyond that, or one that lies in a space
-the chain already passed through, is unavailable to its reader. For example,
-when two pages in different spaces read each other, each page shows the
+A provider can itself read an instance, in its own space or in another one. Such
+a chain can have 16 instances after the page. An instance beyond that, or one
+that lies in a space the chain already left, is unavailable to its reader. For
+example, when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
 
 The root of a space and a page with a text editor cannot read an instance of
@@ -549,13 +549,6 @@ same holds for any instance of the space that a handler made of a pattern other
 than the first one in its source, or that stays on an earlier version. Its members
 are unavailable there, while an ordinary page shows them. Save such a pattern as a
 lineage of its own to read it from a root.
-
-When the instances on such a page read further instances, the server makes at
-most 2,048 of these further reads for one update of the page. It follows a chain
-of such instances for at most 12 of them. A value beyond either limit is
-unavailable, and so is one that leads back to the page or to an instance on the
-way to it. What shows the value stays empty, the rest of the page stays, and only
-the server's log names a limit.
 
 ## Choose with a switch
 
@@ -683,6 +676,12 @@ If the instance was removed, the reader has no access to it, or its view fails,
 its place shows "This item is not available." and the rest of the page stays.
 The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
+
+A page that shows or reads an instance can have up to 16 instances and
+sub-patterns inside each other, in all spaces and on all servers together. The
+place of a deeper one shows that text too. The same limit applies to a value that
+one instance reads from another, which reads it from a third, and so on. Past the
+limit, the value is unavailable.
 
 An instance of another space, on this server or on another one, shows that text
 too, because only instances of the page's own space are drawn. Its exported

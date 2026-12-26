@@ -168,12 +168,13 @@ and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
-that asked. Remove the role leases, which nothing uses: only
-`bind_remote_membership` adds one, and nothing calls it. That is `RoleLease`,
-`RoleCache`, `RoleCheck`, `Fence`, `bind_remote_membership`, and their test in
-`d51_cross_server.rs`. Between servers all stays as today: the list of people,
-and 15 seconds for exports (`LEASE`, `consumer/images.rs`). _Tests:_
-`server/tests/live_multi_space.rs`: joining, leaving. +250 −650. Depends on 2.
+that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Remove the
+role leases, which nothing uses: only `bind_remote_membership` adds one, and
+nothing calls it. That is `RoleLease`, `RoleCache`, `RoleCheck`, `Fence`,
+`bind_remote_membership`, and their test in `d51_cross_server.rs`. Between
+servers all stays as today: the list of people, and 15 seconds for exports
+(`LEASE`, `consumer/images.rs`). _Tests:_ `server/tests/live_multi_space.rs`:
+joining, leaving. +250 −650. Depends on 2.
 
 **3b. Membership on another server** comes with plan 9, change 6, and after 4.
 Add one question and one notice to the viewer's stream

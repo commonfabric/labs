@@ -45,10 +45,6 @@ pub(super) struct Demand {
     /// The same, for a page that itself reads the instances which its rows
     /// name. A page with a place for an instance that it cannot draw does not.
     pub reads_members: bool,
-    /// How many instances the last projection read for the ones that it shows.
-    pub nested: usize,
-    /// The instances from the page to the one that is being read.
-    pub path: Vec<[u8; 32]>,
     /// The last second for which the time inputs and the rows of the last
     /// projection are current.
     pub expiry: ProviderExpiry,
@@ -66,47 +62,13 @@ pub(super) struct ProjectedEditor {
 }
 
 impl Demand {
-    /// Instances that one projection reads for the instances that it shows.
-    /// References can lead to the same instance on many paths.
-    const NESTED: usize = 2048;
-
     /// Forgets what the previous projection read. Its cached results do not
     /// outlive its expiry, because a row expires with no change of position.
-    pub(super) fn begin(&mut self, instance: [u8; 32], time: u64) {
+    pub(super) fn begin(&mut self, time: u64) {
         self.targets_read.clear();
-        self.nested = 0;
-        self.path.clear();
-        self.path.push(instance);
         if std::mem::take(&mut self.expiry).passed(time as i64) {
             self.cache.park();
         }
-    }
-
-    /// Goes from an instance to one that it reads, unless that closes a cycle
-    /// (XSPACE-59). The caller goes back with [`Self::leave`] and the length that
-    /// the path had before.
-    pub(super) fn enter(&mut self, instance: [u8; 32]) -> bool {
-        let follows = !self.path.contains(&instance);
-        if follows {
-            self.path.push(instance);
-        }
-        follows
-    }
-
-    /// Counts an instance that is read for another one. The log has one line for
-    /// each projection that reaches the limit.
-    pub(super) fn count(&mut self) -> bool {
-        self.nested += 1;
-        if self.nested == Self::NESTED + 1 {
-            let error: Box<dyn std::error::Error + Send + Sync> =
-                "Too many instance references".into();
-            diagnostics::provider(&*error);
-        }
-        self.nested <= Self::NESTED
-    }
-
-    pub(super) fn leave(&mut self, before: usize) {
-        self.path.truncate(before);
     }
 
     /// The end of the period that the views of the page read at `time`. Every
@@ -789,8 +751,6 @@ impl Demand {
             targets_read: Default::default(),
             shows_exports,
             reads_members,
-            nested: 0,
-            path: Vec::new(),
             expiry: Default::default(),
             leaves: Default::default(),
             read: None,

@@ -217,12 +217,11 @@ impl Read<'_> {
     }
 
     fn check_existence(&self) -> HostResult<()> {
-        if !crate::describe::visible(
-            self.store,
-            self.actor.principal,
-            self.labels,
-            Id::from_bytes(self.policy.instance),
-        ) {
+        let instance = Id::from_bytes(self.policy.instance);
+        if !self
+            .roots
+            .sees(self.actor, self.store, self.labels, instance)
+        {
             return Err("Instance unavailable".into());
         }
         Ok(())
@@ -427,8 +426,6 @@ impl Read<'_> {
             links: _,
             leaves: _,
             waiting: _,
-            nested: _,
-            path: _,
         } = demand;
         let Read {
             roots,
@@ -601,7 +598,7 @@ impl Read<'_> {
             self.root,
             None,
         )?;
-        demand.begin(self.policy.instance, self.policy.time);
+        demand.begin(self.policy.time);
         if self.host.has_instances(self.policy.instance) {
             let read = demand.shows_exports.then_some(self);
             demand.cache.park();
@@ -612,10 +609,10 @@ impl Read<'_> {
                 self.policy,
                 self.labels,
                 columns::Source::Store(self.store),
-                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                &|id| self.roots.sees(self.actor, self.store, self.labels, id),
                 Some(demand),
-                0,
                 read,
+                &Trail::new(self.policy.instance),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -654,7 +651,7 @@ impl Read<'_> {
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
-        demand.begin(self.policy.instance, self.policy.time);
+        demand.begin(self.policy.time);
         self.evaluate_at(
             verified,
             demand,
@@ -707,12 +704,13 @@ impl Read<'_> {
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         self.host.bind_local_roles(
             plan,
+            self.roots.access(self.actor),
             self.policy,
             self.session,
             projection,
             self.labels,
             columns::Source::Store(self.store),
-            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+            |id| self.roots.sees(self.actor, self.store, self.labels, id),
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
@@ -784,7 +782,7 @@ impl Read<'_> {
                 worlds,
                 demand,
                 &|wish| has_editor || wishes.contains(&wish),
-                0,
+                (&Trail::new(self.policy.instance), false),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
