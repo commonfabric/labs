@@ -7455,7 +7455,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir()?;
         let gate = Arc::new(LocationGate::default());
         let policy = super::super::CreationPolicy {
-            default: Some(2),
+            default: Some(3),
             ..Default::default()
         };
         let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
