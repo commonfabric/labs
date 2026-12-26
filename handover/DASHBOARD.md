@@ -1,14 +1,13 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 10:18 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `3837154aeb` (**11 PRs merged today!**) · **Live on Watershed (`toolshed`):** `3ec8b9affa`
+> **Last updated:** 2026-12-26 10:22 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `9f0e5467bc` (**12 PRs merged today!**) · **Live on Watershed (`toolshed`):** `3ec8b9affa`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (11 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%).
-> - **In complete run `51963995219` right now:** **`#11512`** + **`#11541`** (**`lunch-poll` 10-visitor vote 1,729 -> 469 rows, -72.9%!**).
+> - **Merged today (12 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (`9f0e5467bc`, skips unrelated pages!).
+> - **In complete run `51963995219` right now:** **`#11512`** + **`#11541`** (**`lunch-poll` 10-visitor vote 1,729 -> 469 rows, -72.9%!** — `clippy` & `previous deployment` already green!).
 > - **Queued for next complete runs (CI + Cubic green, 0 open comments):**
 >   - **W2 (`#11393`, `#11387`, `#11389` — 15–26% fewer instructions/press):** `#11393` (`6742ed2b1c`, browser fuel bug fixed!, WASM 655,100 B), `#11387` (`f3dd6c1a1d`, +71 B), `#11389` (`cd9389a253`, +2,019 B). *Note: `#11533` raised `main` WASM to 653,892 B (ceiling 655,360 B), so `#11393`+`#11387` fit now and `#11389` needs ~2 KB WASM trim.*
 >   - **W11 (`#11460`):** `8c871328ea` (specs#178/#179 clause release, `SPEC-PENDING` removed, WASM 639,882 B).
->   - **`#11351`:** `2a1ae62801` (already passed complete run `51949857526`, final CI wrapping up to merge).
 > - **Running (5 slots):** **W10** (`#11237` + `#11226`), **W12** (`#11294` + `#11519`), **W13** (`codex/perf-consolidate-metadata`), **W14** (fixing `#11540` + `#11187`/`#11301`), **W15** (`#11542` 2 Cubic fixes + `#11348` SIDE-553 compose-once speed PR).
 
 ---
@@ -432,7 +431,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Wake spaces without decoding old sources / every stored plan | **Merged (`63f0e82768`, `662a5ac6ec`)** | **`#11400`, `#11402`** | Cold spaces open much faster without scanning historical save sources or unrelated plans |
 | Multi-condition filter via single index | **In Progress (W12, unblocked by `#11534`!)** | `#11519` | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
 | Local clicks for short lists & text fields (`show-changes-at-once`) | **PRs Ready (W6)** | `#11512` (CI+Cubic green) + **`#11540`** (Step 1, Cubic green) | **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`**; unlocks Step 2 for Habit Tracker, Topics, Two Sleeves |
-| Don't load every card on card-list press + per-user page compute + list sharing | **`#11490` & `#11509` Merged; `#11351` CI refresh; `#11294` W12** | **`#11490`** (`4e710bed33`), **`#11509`** (`3837154aeb`), `#11351`, `#11294` | **`#11509` cuts 100-page latency 68% (294 -> 94 ms) & RSS 56% (336 -> 149 MiB)**; `#11351` skips unrelated pages; `#11294` cuts 100-card `hit` **2,456 -> 31 `rows_read` (-98.7%)** |
+| Don't load every card on card-list press + per-user page compute + list sharing | **`#11490`, `#11509`, `#11351` Merged; `#11294` W12** | **`#11490`** (`4e710bed33`), **`#11509`** (`3837154aeb`), **`#11351`** (`9f0e5467bc`), `#11294` | **`#11509` cuts 100-page latency 68% (294 -> 94 ms) & RSS 56% (336 -> 149 MiB)**; **`#11351` skips unrelated pages**; `#11294` cuts 100-card `hit` **2,456 -> 31 `rows_read` (-98.7%)** |
 | Compose each linked instance once per read (SIDE-553) | **In Progress (W15)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
 | Skip old text edits on page load / press (`keep-view-results`) | **Next (Wave 2)** | `claude/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
 | Faster index rebuilds, append position, saves during imports | **Next (Wave 2)** | `#10976`, `#11448`, `#11266`, `keep-append-position`, `one-change-entry` | 10× faster text-index rebuild, 3× faster list appends after edits, unblocked saves during imports |
