@@ -8,9 +8,10 @@ impl Machine<'_, '_, '_> {
     /// it every collection and variable that the instruction could have
     /// changed. The failure passes to the enclosing instruction where this one
     /// could have left its block, since what follows may then not run, and
-    /// where it has nothing to make unavailable, as a call of a function that
-    /// only checks its arguments does, or has a `throw` of its own. Such a
-    /// failure ends at a result.
+    /// where it changes no collection from before it, as a call of a function
+    /// that only checks its arguments does, or has a `throw` of its own. Such a
+    /// failure ends at a result. Only the plan says what an instruction changes,
+    /// also if the collection is not there in this run.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn isolate(&mut self, stack: &mut Vec<Frame<'_>>, failure: Failure) -> Step<()> {
         let Some(reason) = failure.reason() else {
