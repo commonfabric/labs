@@ -772,7 +772,7 @@ async function page(
     leave: () => field.dispatch(new Event("change")),
 
     /** Enters a name, which is the input of a press that shows the old one. */
-    async enter(value: string) {
+    async enter(value: string, restore?: () => void) {
       const [target] = root.elements("cf-input");
       const component = Object.assign(new EventTarget(), {
         dispatchEvent: (event: Event) => target.dispatch(event),
@@ -782,7 +782,9 @@ async function page(
         repeat: false,
         isComposing: false,
       });
-      const submit = new CustomEvent("cf-submit", { detail: { value } });
+      const submit = new CustomEvent("cf-submit", {
+        detail: { value, restore },
+      });
       Object.defineProperty(submit, "currentTarget", { value: component });
       forwardActivation(component, trusted(down, component), submit);
       await settled();
@@ -1167,6 +1169,36 @@ describe("a press on a reviewed control", () => {
     expect(f.sent).toHaveLength(1);
     expect(f.refusals).toHaveLength(1);
     expect(f.field.value).toBe("Hello");
+  });
+
+  it("gives a sent text back when the connection breaks while it waits", async () => {
+    await using f = await page([0], "input", { withName: true });
+    f.type("Hello");
+    f.predictions.push([setHole(1, 1, "$20")]);
+    f.unrelated();
+    f.paint();
+    let restored = 0;
+    await f.enter("New", () => restored++);
+    expect(restored).toBe(0);
+    f.connected(false);
+    expect(f.sent).toHaveLength(2);
+    expect(f.refusals).toHaveLength(1);
+    expect(restored).toBe(1);
+  });
+
+  it("gives no text back to a view that ends while it waits", async () => {
+    await using f = await page([0], "input", { withName: true });
+    f.type("Hello");
+    f.predictions.push([setHole(1, 1, "$20")]);
+    f.unrelated();
+    f.paint();
+    let restored = 0;
+    await f.enter("New", () => restored++);
+    f.host.unmount(1);
+    f.paint();
+    expect(f.sent).toHaveLength(2);
+    expect(f.refusals).toEqual([]);
+    expect(restored).toBe(0);
   });
 
   it("ends without a message when the person leaves the view", async () => {

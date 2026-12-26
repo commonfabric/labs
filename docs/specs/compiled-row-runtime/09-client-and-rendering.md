@@ -893,7 +893,11 @@ server's durable store (DATA-24).
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft. If the person has
-  changed the same field since, the later change stays. A client can lack
+  changed the same field since, the later change stays. A component that keeps
+  its draft itself, such as `cf-message-input`, follows the same rule and shows
+  a returned draft beside the later text. It gets the draft back also when the
+  client refuses the press before it makes an event. A draft whose component
+  has left the page by then is lost. A client can lack
   stored rows that the handler reads, and its own run could then write
   another value or none. The committed outcome therefore comes with the
   values that the server's run wrote to session-scope fields, and the client
