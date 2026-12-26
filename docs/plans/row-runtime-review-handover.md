@@ -172,7 +172,7 @@ Both are about #11140, and it does not merge before they are answered:
 | #11448 | 709f864b76 | `main` merged in, complete run with `CF_CHECK_LOADS=1`, Clippy for `store` and `server`, the way back to 31261e72ff, one thread to resolve. |
 | #11409, #11367 | 45cdf7717d, 12c32f3a87 | Out of draft, green CI, complete run. |
 | #11490 | read at eb2b73bed4 | The head is now 757ef02439: read the difference. Out of draft, CI, complete run, figures for 100 and 10,000 rows. |
-| #11407 | 1c3020fa96 | The owner's yes (question 4), complete run, `row-entry` and `controls.browser`. |
+| #11407 | 10df16b00d | Complete run together with #11175, `row-entry` and `controls.browser`. The owner's yes is given for the time after that run. |
 | #11294 | read at a38a65236b | The head is now 2bb5383d53: read the difference. Complete run with `CF_CHECK_LOADS=1`. |
 
 ### Not ready
