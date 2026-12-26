@@ -79,6 +79,7 @@ const FILES: u32 = match u32::from_str_radix(env!("PLAN_CHANGE_FILES"), 10) {
 /// other file has reached `main` since, add one which says that installed
 /// patterns get the fix. The tests need an older compiler that has every fix.
 const INSTALLED_FIXES: &[(u32, &str)] = &[(
+    // The first numbered compiler already shares calculations between rows.
     1,
     "Each row of a list repeats work whose result all rows share.",
 )];

@@ -258,10 +258,9 @@ they exist:
   most plans do not have it, name the form in `outdated()` in
   `runtime/core/exec/src/space_instance/recompile.rs` instead.
 - Before a server with such a fix or a stricter verifier is deployed, check
-  which forms of plan the server before it knows. The new server gives a
-  recompiled plan every form of its compiler. After a rollback, the pattern is
-  unavailable if the earlier server does not know one of them, as after an
-  owner's save. It works again with the newer server.
+  which forms of plan the earlier server knows. The new server may install a
+  plan in a form the earlier server does not know. After a rollback, that
+  pattern is unavailable until the newer server is back.
 - Do not build a stricter rule as a stand-in for the missing parts.
 
 Four cases still have no solution. An owner's save does not help in the

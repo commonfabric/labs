@@ -331,12 +331,15 @@ impl Store {
             .pop())
     }
 
-    /// The version of the compiler that made a plan, or `None` for a plan
-    /// without source.
-    pub fn compiler_version(&self, hash: PlanHash) -> Result<Option<String>> {
+    /// The compiler version recorded for this plan and source bundle.
+    /// Different sources can give the same plan.
+    pub fn compiler_version(&self, hash: PlanHash, bundle: Hash) -> Result<Option<String>> {
         let sql = "SELECT compiler_version FROM plans
-                   WHERE hash=? AND compiler_version IS NOT NULL";
-        Ok(self.db.query(sql, [hash.0], |row| row.get(0))?.pop())
+                   WHERE hash = ? AND bundle_hash = ? AND compiler_version IS NOT NULL";
+        Ok(self
+            .db
+            .query(sql, [hash.0, bundle], |row| row.get(0))?
+            .pop())
     }
 
     /// The lock that was saved with a plan, or `None` for one without source.

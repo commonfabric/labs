@@ -446,7 +446,7 @@ impl SpaceInstance {
         };
         match release_compiler(&self.store, running.plan_hash, bundle)? {
             Some(version) => Ok(Some(version)),
-            None => self.store.compiler_version(running.plan_hash),
+            None => self.store.compiler_version(running.plan_hash, bundle),
         }
     }
 
