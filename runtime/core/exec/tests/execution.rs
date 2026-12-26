@@ -6790,6 +6790,9 @@ mod derived_requests;
 mod handler_admission;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failed_statements.rs"]
+mod failed_statements;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/public_first.rs"]
 mod public_first;
 
