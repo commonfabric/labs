@@ -1,15 +1,16 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 17:52 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `77202fd0da` (**30 PRs merged today!**) · **Live on Watershed (`toolshed`):** `755e267925`
+> **Last updated:** 2026-12-26 18:37 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `77202fd0da` (**30 PRs merged today!**) · **Live on Watershed (`toolshed`):** `755e267925`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
 > - **Merged today (30 PRs!):**
 >   - *Security & Upgrades:* `#11483`, `#11434`, `#11535`, `#11511`, **`#11237`** (LIFE-99 recompile), **`#11226`** (`d1b108510a`, stricter labels on upgrades + closes followed-release privacy leak on `main`!), `#11548` (1 MiB WASM ceiling).
 >   - *Speed & Instant Clicks:* `#11398`, `#11400`, `#11402`, **`#11534`** (2,001→1 row), **`#11538`** (20,004→10,004 rows/keystroke), `#11490`, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (skips unrelated pages), `#11512`, **`#11541`** (`lunch-poll` 10-visitor -72.9%), **`#11540`** (instant clicks Step 1 — Counter `local: true`!), **`#10976`** (arrival-order IDs), **`#11448`** (10× faster text-index rebuild), **`#11266`** (saves unblocked during imports), **`#11549`** (**-15.1 KB browser WASM!**), **`#11545`** (**text-edit open 1,027→27 rows, press 2,063→63 rows!**), **`#11389`** (repaint only changed embedded parts!), **`#11348`** (`1dc1d7c208`, SIDE-553 compose-once!), **`#11387`** (`77202fd0da`, cheaper style checks!).
 >   - *Core Language & Showcase:* **`#11343`**, **`#11236`**, **`#11281`** (compiler plan forms), **`#11542`** (`3aa33c9500`, **FabriChat "Shared pieces" & "Attach a piece"!**).
-> - **In complete run right now (7 active jobs <= 10, `868b800f4d`):**
->   - **`#11554`** (W24: SHOW-57 marked recompilation — **34–65% fewer instructions on existing spaces, 89.4% on synthetic 28-row bench!**), **`#11552`** (W24: Browser-created Homes auto-update!), **`#11553`** (W24: Proposals rows CI check!), **`#11393`** (`9269551b9e`, **15–26% fewer instructions/press!**).
-> - **Running (5 slots):** **W20** (fixing `#11543` `t_view_74`, `CF_CHECK_LOADS` mismatches, `#11187`/`#11301` sync), **W21** (`codex/show-changes-step2` — instant clicks Step 2!), **W22** (Embedding `12.3` Step 1 `watchers` + Runtime-Layers `14.5` & `15.8`), **W23** (`codex/keep-append-position` 3× faster list appends + `codex/one-change-entry` SIDE-513), **W25** (fix `#11547` SIDE-443 `T-VERIFY-5` browser boundary regression + `#11204` removed rows / `settle-fewer-references`).
+> - **In complete runs right now (9 active jobs <= 10):**
+>   - **4-PR batch `52019040580` (`#11554` SHOW-57 marked recompilation 34–65% fewer instructions, `#11552` browser Homes auto-update, `#11553` proposals CI check, `#11393` 15–26% fewer instructions/press):** `clippy`, `rust 1/2`, `previous deployment`, `servers` all passed; `rust 2/2` only single known `main` failure; `browser 1/2` & `browser 2/2` finishing!
+>   - **2-PR storage speedup batch `00e55aa7b4` (W23):** **`#11555`** (`codex/keep-append-position` — **3× faster list appends after edits, 637 → 13 / 573 → 12 SQLite pages read (-98%!)**), **`#11556`** (`codex/one-change-entry` SIDE-513 — **6-index add 20 rows 19.9 → 11.6 ms, 60k → 10k change records!**).
+> - **Running (5 slots):** **W20** (fixing `#11543` `t_view_74`, `CF_CHECK_LOADS` mismatches, `#11187`/`#11301` sync), **W21** (`codex/show-changes-step2` — instant clicks Step 2!), **W22** (Embedding `12.3` Step 1 `watchers` + Runtime-Layers `14.5` & `15.8`), **W25** (fix `#11547` SIDE-443 `T-VERIFY-5` browser boundary regression + `#11204` removed rows / `settle-fewer-references`), **W26** (SIDE-185 non-blocking reads quartet `#11217`, `#11494`, `#11497`, `#11479`).
 
 ---
 
