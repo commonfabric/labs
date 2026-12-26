@@ -75,6 +75,7 @@ interface DisplayTarget {
 interface Blueprint {
   readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
   readonly displays: readonly DisplayTarget[];
+  readonly cellLinks: readonly Path[];
   readonly spaceActs: readonly Path[];
 
   /** Elements that share a value with the page's URL, with their event. */
@@ -156,6 +157,7 @@ export function compileTemplate(
   const transitions: Path[] = [];
   const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const displays: DisplayTarget[] = [];
+  const cellLinks: Path[] = [];
   const spaceActs: Path[] = [];
   const urlParameters: { path: Path; name: string; change: number }[] = [];
   const rejectedConstants: (string | undefined)[] = [];
@@ -243,6 +245,7 @@ export function compileTemplate(
             `Template tag <${lowerTag}> is outside the HTML render surface`,
           );
         }
+        if (component && lowerTag === "cf-cell-link") cellLinks.push(path);
         if (lowerTag === "cf-space-act") {
           if (!component || node.children.length || node.events.size) {
             throw new TemplateCompileError("Invalid space control");
@@ -445,6 +448,7 @@ export function compileTemplate(
     constants: properties,
     guests,
     displays,
+    cellLinks,
     spaceActs,
     urlParameters,
     rejectedConstants,

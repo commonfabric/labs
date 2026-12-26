@@ -1,10 +1,11 @@
-/** Binds clipboard actions and local row links to renderer-delivered data. */
+/** Binds clipboard actions and row links to renderer-delivered data. */
 
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { forwardActivation } from "@commonfabric/ui-handles";
 
 import { parseAddressStrict, readRowPath, rowPath } from "../address/mod.ts";
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
+import { bindLinkPress } from "../render/links.ts";
 import { scalarText } from "../render/sinks.ts";
 import {
   distinctPeople,
@@ -37,8 +38,11 @@ function field(value: unknown, key: string): string {
 
 /** Returns a same-deployment route for a row address or instance handle. */
 export function linkPath(value: unknown, spaceName: string, page: URL) {
+  return linkTarget(value, spaceName, page)?.path;
+}
+
+function linkTarget(value: unknown, spaceName: string, page: URL) {
   const base = "cf://" + page.host + "/";
-  const embed = page.pathname.startsWith("/.embed/");
   let address = typeof value === "string"
     ? value
     : field(value, "address") || field(value, "handle") ||
@@ -59,10 +63,13 @@ export function linkPath(value: unknown, spaceName: string, page: URL) {
       if (!parseDid(space)) return;
       address = base + space + "/cfrow1:" + address.slice(-64);
     }
-    if (!address.startsWith(base)) return;
     const target = parseAddressStrict(address);
     if (!target.entity || target.tokens.length) return;
-    return rowPath(address, embed, page.host);
+    const embed = page.pathname.startsWith("/.embed/");
+    const path = address.startsWith(base)
+      ? rowPath(address, embed, page.host)
+      : undefined;
+    return { address, path };
   } catch (error) {
     if (!(error instanceof TypeError || error instanceof URIError)) throw error;
   }
@@ -1050,17 +1057,32 @@ export function registerRowControls() {
     }
   }
 
-  /** A native link that only targets an instance in this deployment. */
+  /** An instance link with a native path on the current server. */
   class CellLink extends Control {
     readonly #anchor = document.createElement("a");
     readonly #slot = document.createElement("slot");
     #cell: unknown;
+    #target: ReturnType<typeof linkTarget>;
+    #unbind?: () => void;
 
     /** Constructs an instance with native keyboard and new-tab behavior. */
     constructor() {
-      super("a { padding:.15em .45em; background:#8881 }");
+      super(`a { padding:.15em .45em; background:#8881 }
+        a[role=link] { color:var(--cf-theme-color-primary,#17574f);
+          text-decoration:underline; cursor:pointer }`);
       this.#anchor.append(this.#slot);
       this.shadowRoot!.append(this.#anchor);
+    }
+
+    /** Lets the host open the current address on a press. */
+    set openAddress(
+      open: ((address: string, newTab: boolean) => void) | undefined,
+    ) {
+      this.#unbind?.();
+      this.#unbind = open && bindLinkPress(this.#anchor, (newTab) => {
+        if (this.#target) open(this.#target.address, newTab);
+      }, () => this.#target?.path);
+      if (this.isConnected) this.render();
     }
 
     /** Instance handle supplied by the core. */
@@ -1100,7 +1122,16 @@ export function registerRowControls() {
     /** @inheritDoc */
     render() {
       const target = this.link ?? this.cell;
-      const path = linkPath(target, this.spaceName, new URL(location.href));
+      const link = linkTarget(target, this.spaceName, new URL(location.href));
+      const path = link?.path;
+      this.#target = link;
+      if (link && !path && this.#unbind) {
+        this.#anchor.setAttribute("role", "link");
+        this.#anchor.tabIndex = 0;
+      } else {
+        this.#anchor.removeAttribute("role");
+        this.#anchor.removeAttribute("tabindex");
+      }
       this.#slot.textContent = this.label || field(this.cell, "name") ||
         this.spaceName || this.link || "Open";
       if (path) this.#anchor.href = path;
