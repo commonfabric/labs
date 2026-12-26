@@ -522,12 +522,18 @@ struct Welcome {
   `features`, loads the newest build the description lists. Before it
   replaces itself it writes its unsettled events to storage that the new
   build reads, or, where it cannot, it tells the person which actions
-  were not confirmed and waits for the person. It never discards an
-  unsettled event without one of the two. An engine client whose core
-  cannot read a plan the server sends does the same, if the newest build
-  has another core. Each page does so at most once for each build, and
-  otherwise tells the person that it needs another version. A page that
-  embeds a pattern gets this message as an error and shows it itself.
+  were not confirmed and waits for the person. It does the same when the
+  server ends its session in any other way, and when it cannot connect
+  again. The next session of the same tab, or of the same embedded view, for
+  the same principal reads those events. It asks for the outcome of each
+  before it sends one again, because the server may have received it. For a
+  page that the person closes or loads again,
+  [CLIENT-136](09-client-and-rendering.md#the-protocol) applies. An engine
+  client whose core cannot read a plan the server sends loads the newest
+  build in the same way, if that build has another core. Each page does so
+  at most once for each build, and otherwise tells the person that it needs
+  another version. A page that embeds a pattern gets this message as an
+  error and shows it itself.
 - **CONN-22.** What a client keeps between sessions, and when it stops
   being usable, is this and nothing more:
 
@@ -555,7 +561,7 @@ struct Welcome {
 | A deployment cannot retire a client: old tabs and old tools keep sending what the server no longer checks correctly | CONN-7, CONN-17 | T-CONN-3 | E-001 |
 | A build identifier or a version string decides compatibility, so a build that would work is refused and one that would not is accepted | CONN-5, CONN-8 | T-CONN-2 | E-001 |
 | An open tab cannot load a file of its own build after the server is upgraded | CONN-20 | T-CONN-9 | E-002 |
-| An upgrade reloads a page and the person's unconfirmed actions are lost without notice | CONN-21 | T-CONN-10 | E-002 |
+| An upgrade, another end that the server makes, or a failed reconnection replaces a page and the person's unconfirmed actions are lost without notice | CONN-21 | T-CONN-10 | E-002 |
 | A store restored from a backup serves a client that holds later rows, and the client merges two histories | CONN-16 | T-CONN-6 | E-003 |
 | A server restart is taken for a resume, and the client's position is accepted without the rows that back it | CONN-15, CONN-16 | T-CONN-5 | E-003 |
 | A client cannot tell that the server it reached holds the deployment's key | CONN-3, CONN-9 | T-CONN-4 | E-004 |
@@ -649,10 +655,14 @@ struct Welcome {
   unsettled events is told `update-required`. After it loads the new
   build, the three events are sent with their identifiers and settle
   once. With storage unavailable, the client shows the three actions and
-  does not reload until the person chooses. A client whose core refuses a
-  plan with a section it does not know loads the newest build once. It
-  stays and reports a message when that build has the same core, or when the
-  build cannot read the plan either.
+  does not reload until the person chooses. The same holds when the server
+  ends the session for another reason, or the client cannot connect again,
+  and the person reconnects. An event the server had committed before the
+  end is not sent again. When two connections in a row are lost and the
+  third opens, the events are sent without the person's help. A client whose
+  core refuses a plan with a section it does not know loads the newest build
+  once. It stays and reports a message when that build has the same core, or
+  when the build cannot read the plan either.
 - **T-CONN-11. A slow session.** A session stops reading while a space
   commits past the session's buffer. The session stays open, commits and
   other sessions are not delayed, and when it reads again it receives a

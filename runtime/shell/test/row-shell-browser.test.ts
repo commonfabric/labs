@@ -8,6 +8,8 @@ import { dirname, join } from "@std/path";
 import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
+  type Control,
+  decodeClientMessage,
   decodeControl,
   decodeServerMessage,
   encodeControl,
@@ -30,7 +32,10 @@ import {
   instantiate,
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
-import { commitGesture } from "../../client/scripts/browser-transfers.ts";
+import {
+  commitGesture,
+  sentEvent,
+} from "../../client/scripts/browser-transfers.ts";
 import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import {
   decodeDelegation,
@@ -427,6 +432,64 @@ async function exerciseInstance(
     "commonfabric-row-server",
     // The shell also creates the owner's personal space at sign-in.
     standalone ? 3 : 2,
+  );
+}
+
+/** Reads the subscription to a view that a page sends in `payload`. */
+function viewRequest(payload: string | Uint8Array) {
+  if (typeof payload === "string") return;
+  const bytes = new Uint8Array(payload);
+  // Handshakes and signed messages have formats of their own.
+  if (bytes[5] >= 13 && bytes[5] <= 19 || bytes[5] === 41) return;
+  const message = decodeClientMessage(bytes);
+  return message.kind === "subscribe" ? message : undefined;
+}
+
+/** Makes the browser refuse to store unconfirmed actions from the next load. */
+function failStorage(page: Page) {
+  return page.addInitScript(() => {
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (String(key).startsWith("cf.pending.")) {
+        throw new DOMException("Full", "QuotaExceededError");
+      }
+      return put.call(this, value, key);
+    };
+  });
+}
+
+/**
+ * Dismisses each question of the browser on the page, and records it. `close`
+ * tries to close the page and returns once the browser has asked. `reload`
+ * loads the page again, also where the browser asks.
+ */
+function browserQuestions(page: Page) {
+  const asked: string[] = [];
+  let leaving = false;
+  page.on("dialog", (dialog) => {
+    asked.push(dialog.type());
+    (leaving ? dialog.accept() : dialog.dismiss()).catch(() => {});
+  });
+  return {
+    asked,
+    async close() {
+      const question = page.waitForEvent("dialog");
+      await page.close({ runBeforeUnload: true });
+      await question;
+    },
+    async reload() {
+      leaving = true;
+      await page.reload();
+    },
+  };
+}
+
+/** Waits until the server has answered every action made on the page. */
+function settled(page: Page) {
+  return page.evaluate(() =>
+    (globalThis as typeof globalThis & {
+      commonfabric: { viewSettled(): Promise<void> };
+    }).commonfabric.viewSettled()
   );
 }
 
@@ -1391,6 +1454,406 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+  for (const received of [false, true]) {
+    const lost = received ? "answer to an action" : "action";
+    it(`keeps an unanswered action when the server ends the session, and commits it once after Reconnect, where the ${lost} is lost (T-CONN-10)`, async () => {
+      await exerciseInstance(
+        new URL("./session-list.fixture.tsx", import.meta.url),
+        async (page) => {
+          const input = page.locator("cf-input input");
+          await input.waitFor();
+          const questions = browserQuestions(page);
+          let events: string[] = [];
+          let withheld: PromiseWithResolvers<() => void> | undefined;
+          let blocked = false;
+          const instance = page.url().split("cfrow1:")[1];
+          const socket = new URL("/ws", page.url());
+          socket.protocol = "ws:";
+          await page.routeWebSocket(socket.href, (route) => {
+            const server = route.connectToServer();
+            const end = (message: Control = {
+              kind: "closing",
+              reason: "authority",
+            }) => {
+              route.send(Buffer.from(encodeControl(message)));
+              route.close();
+              server.close();
+            };
+            let sent: string | undefined;
+            route.onMessage((message) => {
+              if (blocked) {
+                end({
+                  kind: "refused",
+                  reason: "authentication",
+                  features: [],
+                });
+                return;
+              }
+              // The page also sends events to the person's home space.
+              const event = sentEvent(message);
+              const id = event?.instance === instance ? event?.id : undefined;
+              if (id) events.push(id);
+              if (withheld && id) {
+                sent = id;
+                if (!received) {
+                  withheld.resolve(end);
+                  return;
+                }
+              }
+              server.send(message);
+            });
+            server.onMessage((message) => {
+              if (withheld && sent && typeof message !== "string") {
+                const answer = decodeServerMessage(new Uint8Array(message));
+                if (
+                  answer.kind === "frame" &&
+                  answer.outcomes.some((o) => o.clientEventId === sent)
+                ) withheld.resolve(end);
+                return;
+              }
+              route.send(message);
+            });
+          });
+          await page.reload();
+          await input.pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+
+          await settled(page);
+          events = [];
+          withheld = Promise.withResolvers();
+          await page.getByRole("button", { name: "Add item" }).click();
+          const end = await withheld.promise;
+          withheld = undefined;
+          blocked = true;
+          end();
+          await page.getByText("Session ended (authority).").waitFor();
+          // The kept action goes with the tab.
+          await page.getByText("1 change is kept in this tab").waitFor();
+          await questions.close();
+          // The server still refuses this client.
+          await page.getByRole("button", { name: "Reconnect" }).click();
+          await page.getByText("Session ended (authentication).").waitFor();
+          blocked = false;
+          await page.getByRole("button", { name: "Reconnect" }).click();
+          const item = page.locator('p:text-is("Milk")');
+          await item.waitFor();
+          expect(await item.count()).toBe(1);
+          // Reconnect keeps the action, so the browser asks nothing.
+          expect(questions.asked).toEqual(["beforeunload"]);
+          const [id] = events;
+          expect(events).toEqual(received ? [id] : [id, id]);
+          // The page can still wait for the outcome of the action.
+          await questions.reload();
+          await item.waitFor();
+          expect(await item.count()).toBe(1);
+        },
+      );
+    });
+  }
+  it("sends an action once after two connections in a row are lost (T-CONN-10)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const add = page.getByRole("button", { name: "Add item" });
+        const instance = page.url().split("cfrow1:")[1];
+        const socket = new URL("/ws", page.url());
+        socket.protocol = "ws:";
+        const events: string[] = [];
+        let losing = false;
+        let lost = 0;
+        await page.routeWebSocket(socket.href, (route) => {
+          const server = route.connectToServer();
+          let open = true;
+          const lose = () => {
+            open = false;
+            lost++;
+            route.close();
+            server.close();
+          };
+          route.onMessage((message) => {
+            if (!open) return;
+            const event = sentEvent(message);
+            if (event?.instance === instance) events.push(event.id);
+            // The first connection is lost with the action, and the second
+            // one at its first message after the handshake.
+            const kind = Number(message[5]);
+            const opened = kind < 13 || kind > 19;
+            if (losing && (event?.instance === instance || lost && opened)) {
+              if (lost) losing = false;
+              lose();
+              return;
+            }
+            server.send(message);
+          });
+          server.onMessage((message) => {
+            if (open) route.send(message);
+          });
+        });
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await settled(page);
+        events.length = 0;
+        losing = true;
+        await add.click();
+        const milk = page.locator('p:text-is("Milk")');
+        await milk.waitFor();
+        expect(lost).toBe(2);
+        expect(new Set(events).size).toBe(1);
+        // The page that is drawn again accepts the next action.
+        await input.pressSequentially("Eggs");
+        await page.locator('span:text-is("Eggs")').waitFor();
+        await add.click();
+        await page.locator('p:text-is("Eggs")').waitFor();
+        expect(await milk.count()).toBe(1);
+      },
+    );
+  });
+  it("shows no error of a recovery that a newer one replaced (T-CONN-10)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const instance = page.url().split("cfrow1:")[1];
+        const socket = new URL("/ws", page.url());
+        socket.protocol = "ws:";
+        let state: "open" | "losing" | "lost" | "refused" = "open";
+        let lost = 0;
+        await page.routeWebSocket(socket.href, (route) => {
+          const server = route.connectToServer();
+          const drawing = state === "refused";
+          let open = true;
+          const lose = () => {
+            open = false;
+            lost++;
+            route.close();
+            server.close();
+          };
+          route.onMessage((message) => {
+            if (!open) return;
+            if (
+              state === "losing" && sentEvent(message)?.instance === instance
+            ) {
+              state = "lost";
+              return lose();
+            }
+            // The page draws itself again when the server refuses the view
+            // that it moves to the new connection.
+            const request = state === "lost" && viewRequest(message);
+            if (request && request.instance === instance) {
+              state = "refused";
+              route.send(Buffer.from(encodeMessage({
+                kind: "refusal",
+                seq: 1n,
+                subId: request.subId,
+                requestId: request.requestId,
+                reason: "refused",
+              })));
+              return;
+            }
+            // The connection that draws it is lost at its first message
+            // after the handshake.
+            const kind = Number(message[5]);
+            if (drawing && state === "refused" && (kind < 13 || kind > 19)) {
+              state = "open";
+              return lose();
+            }
+            server.send(message);
+          });
+          server.onMessage((message) => {
+            if (open) route.send(message);
+          });
+        });
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await settled(page);
+        state = "losing";
+        await page.getByRole("button", { name: "Add item" }).click();
+        const milk = page.locator('p:text-is("Milk")');
+        await milk.waitFor();
+        await settled(page);
+        expect(lost).toBe(2);
+        expect(await milk.count()).toBe(1);
+        // Everything that the page shows is in the frame that it drew last.
+        expect(await page.locator("body > p").allTextContents()).toEqual([]);
+      },
+    );
+  });
+  for (const stored of [true, false]) {
+    it(`stays ended when its connection closes after the page could not be drawn again, and ${stored ? "keeps" : "names"} the unanswered action (T-CONN-10)`, async () => {
+      await exerciseInstance(
+        new URL("./session-list.fixture.tsx", import.meta.url),
+        async (page) => {
+          const input = page.locator("cf-input input");
+          await input.waitFor();
+          const questions = browserQuestions(page);
+          const instance = page.url().split("cfrow1:")[1];
+          const socket = new URL("/ws", page.url());
+          socket.protocol = "ws:";
+          const withheld = Promise.withResolvers<() => void>();
+          const closing = Promise.withResolvers<() => void>();
+          let state: "open" | "withholding" | "lost" | "refused" = "open";
+          await page.routeWebSocket(socket.href, (route) => {
+            const server = route.connectToServer();
+            const close = () => {
+              route.close();
+              server.close();
+            };
+            if (state === "refused") {
+              route.onClose(() => closing.resolve(close));
+            }
+            route.onMessage((message) => {
+              if (
+                state === "withholding" &&
+                sentEvent(message)?.instance === instance
+              ) {
+                state = "lost";
+                withheld.resolve(close);
+                return;
+              }
+              // The page draws itself again when the server refuses the view
+              // that it moves to the new connection.
+              const request = state === "lost" && viewRequest(message);
+              if (request && request.instance === instance) {
+                state = "refused";
+                route.send(Buffer.from(encodeMessage({
+                  kind: "refusal",
+                  seq: 1n,
+                  subId: request.subId,
+                  requestId: request.requestId,
+                  reason: "refused",
+                })));
+              } else server.send(message);
+            });
+            server.onMessage((message) => route.send(message));
+          });
+          if (!stored) await failStorage(page);
+          await page.reload();
+          await input.pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+          await settled(page);
+          state = "withholding";
+          await page.getByRole("button", { name: "Add item" }).click();
+          const lose = await withheld.promise;
+          // The page cannot be drawn again on an open connection.
+          await page.evaluate(() => {
+            globalThis.IntersectionObserver = class {
+              constructor() {
+                throw new Error("Not drawn");
+              }
+            } as unknown as typeof IntersectionObserver;
+          });
+          lose();
+          if (!stored) {
+            const dialog = page.getByRole("dialog");
+            await dialog.getByText("could not be saved").waitFor();
+            const actions = dialog.getByRole("listitem");
+            expect(await actions.count()).toBe(1);
+            expect(await actions.textContent()).toContain(instance);
+            await questions.close();
+            await dialog.getByRole("button", {
+              name: "Continue without saving",
+            })
+              .click();
+          }
+          const why = page.getByText("Could not reconnect: Not drawn");
+          await why.waitFor();
+          const close = await closing.promise;
+          state = "open";
+          close();
+          await page.evaluate(() => new Promise(requestAnimationFrame));
+          expect(await page.getByText("Connection interrupted").count()).toBe(
+            0,
+          );
+          expect(await why.count()).toBe(1);
+          expect(await page.getByText("1 change is kept in this tab").count())
+            .toBe(stored ? 1 : 0);
+          await page.getByRole("button", { name: "Reconnect" }).click();
+          const milk = page.locator('p:text-is("Milk")');
+          await input.waitFor();
+          if (stored) await milk.waitFor();
+          expect(await milk.count()).toBe(stored ? 1 : 0);
+          expect(questions.asked).toEqual(stored ? [] : ["beforeunload"]);
+        },
+      );
+    });
+  }
+  for (
+    const cause of ["a build that cannot be verified", "a failed reconnect"]
+  ) {
+    for (const stored of [true, false]) {
+      it(`${stored ? "keeps" : "names"} an unanswered action after ${cause}, and offers Reconnect (T-CONN-10)`, async () => {
+        await exerciseInstance(
+          new URL("./session-list.fixture.tsx", import.meta.url),
+          async (page) => {
+            const input = page.locator("cf-input input");
+            await input.waitFor();
+            const instance = page.url().split("cfrow1:")[1];
+            const socket = new URL("/ws", page.url());
+            socket.protocol = "ws:";
+            let withheld: PromiseWithResolvers<() => void> | undefined;
+            await page.routeWebSocket(socket.href, (route) => {
+              const server = route.connectToServer();
+              route.onMessage((message) => {
+                if (!withheld || sentEvent(message)?.instance !== instance) {
+                  server.send(message);
+                  return;
+                }
+                withheld.resolve(() => {
+                  if (cause !== "a failed reconnect") {
+                    route.send(Buffer.from(
+                      encodeControl({ kind: "closing", reason: "features" }),
+                    ));
+                  }
+                  route.close();
+                  server.close();
+                });
+              });
+              server.onMessage((message) => route.send(message));
+            });
+            if (!stored) {
+              await failStorage(page);
+            }
+            await page.reload();
+            await input.pressSequentially("Milk");
+            await page.locator('span:text-is("Milk")').waitFor();
+            await settled(page);
+            withheld = Promise.withResolvers();
+            await page.getByRole("button", { name: "Add item" }).click();
+            const end = await withheld.promise;
+            withheld = undefined;
+            const description = "**/.well-known/cf-server*";
+            await page.route(
+              description,
+              (route) => route.fulfill({ status: 200, body: "{}" }),
+            );
+            end();
+            const kept = page.getByText("kept in this tab");
+            const again = page.getByRole("button", { name: "Reconnect" });
+            if (!stored) {
+              await page.getByRole("button", {
+                name: "Continue without saving",
+              })
+                .click();
+            }
+            await again.waitFor();
+            expect(await page.locator("dialog").count()).toBe(0);
+            expect(await kept.count()).toBe(stored ? 1 : 0);
+            await page.unroute(description);
+            await again.click();
+            await input.waitFor();
+            const milk = page.locator('p:text-is("Milk")');
+            if (stored) await milk.waitFor();
+            expect(await milk.count()).toBe(stored ? 1 : 0);
+          },
+        );
+      });
+    }
+  }
   it("shows its own message and navigation over a view that tries to cover them", async () => {
     await exerciseInstance(
       new URL("./covering-view.fixture.tsx", import.meta.url),
@@ -1452,6 +1915,7 @@ describe("directory instances", { ignore: unavailable }, () => {
       },
     );
   });
+
   it("opens and reloads a link without the deployment, and shortens one that names it (ADDR-21)", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),

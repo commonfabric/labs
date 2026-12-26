@@ -18,30 +18,29 @@ import {
   showLocation,
 } from "./location.ts";
 
-/** Keeps unsaved actions visible until a person explicitly chooses replacement. */
+/** Keeps unsaved actions visible until a person chooses to go on without them. */
 export function showUnconfirmed(
   actions: readonly UnconfirmedAction[],
   proceed: () => void,
 ) {
   const notice = document.createElement("dialog");
   const heading = document.createElement("h2");
-  heading.textContent =
-    "Update paused. These unconfirmed actions could not be saved.";
+  heading.textContent = "These unconfirmed actions could not be saved.";
   const list = document.createElement("ol");
   for (const { label, space, instance, clientEventId } of actions) {
     const item = document.createElement("li");
     item.textContent = [label, space, instance, clientEventId].join(" · ");
     list.append(item);
   }
-  const reload = document.createElement("button");
-  reload.textContent = "Reload without saving";
-  reload.onclick = (event) => {
+  const go = document.createElement("button");
+  go.textContent = "Continue without saving";
+  go.onclick = (event) => {
     if (!event.isTrusted || !navigator.userActivation.isActive) return;
-    reload.disabled = true;
+    notice.remove();
     proceed();
   };
   notice.oncancel = (event) => event.preventDefault();
-  notice.append(heading, list, reload);
+  notice.append(heading, list, go);
   document.body.append(notice);
   notice.showModal();
 }

@@ -20,6 +20,7 @@ import {
   type Described,
   encodeControl,
   encodeMessage,
+  type EndSession,
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
@@ -252,6 +253,15 @@ const updates = [
   { kind: "closing", reason: "features" },
 ] as const;
 
+/** Ends of a session that a newer build does not repair. */
+const endings = [
+  { kind: "refused", reason: "unavailable", features: [], retryAfterMs: 5 },
+  { kind: "refused", reason: "authentication", features: [] },
+  { kind: "refused", reason: "features", features: ["next"] },
+  { kind: "closing", reason: "authority" },
+  { kind: "closing", reason: "expired" },
+] satisfies EndSession[];
+
 /** Models a peer that commits before the acknowledgement reaches the client. */
 function run(
   storage: ReturnType<typeof disk>,
@@ -316,7 +326,8 @@ function run(
       prompts.push({ actions, proceed });
     },
   };
-  const open = () => new RowSession(server, "actor", "tab", peer, storage);
+  const open = (principal = "actor") =>
+    new RowSession(server, principal, "tab", peer, storage);
   const events: EventMessage[] = ["e1", "e2", "e3"].map((clientEventId, i) => ({
     kind: "event",
     clientEventId,
@@ -1688,15 +1699,138 @@ describe("Compiled-row shell", () => {
     );
   }
 
-  it("leaves the session intact when the verified manifest names a tampered file (CONN-20)", async () => {
-    const test = run(disk(), true);
+  for (const ending of endings) {
+    const name = ending.kind + " " + ending.reason;
+    it(
+      "saves three actions and asks for each outcome before it sends one after `" +
+        name + "` (T-CONN-10)",
+      async () => {
+        const storage = disk();
+        const test = run(storage);
+        await test.original.boot();
+        test.submit();
+        const wire = test.events.map(encodeMessage);
+        expect(await test.original.end(ending)).toBe(false);
+        expect([...storage.queues.values()].map((q) => q.map((r) => r.bytes)))
+          .toEqual([wire]);
+        expect(test.original.kept).toBe(3);
+        expect(() => test.submit()).toThrow("paused");
+        // The session has ended, so a later notice installs no build.
+        expect(await test.original.end(updates[0])).toBe(false);
+        expect(test.snapshots).toEqual([]);
+        expect(test.prompts).toEqual([]);
+
+        // Another principal in the same tab neither sees nor sends them.
+        test.sent.length = 0;
+        const stranger = test.open("stranger");
+        await stranger.boot();
+        expect(stranger.pending).toEqual([]);
+        expect(test.sent).toEqual([]);
+
+        // The server refuses the next session of the same principal too.
+        const refused = test.open();
+        await refused.end({
+          kind: "refused",
+          reason: "authentication",
+          features: [],
+        });
+        expect([...storage.queues.values()].map((q) => q.map((r) => r.bytes)))
+          .toEqual([wire]);
+
+        // The server ran the first action, and its receipt was lost.
+        test.peer.queryOutcome = ({ clientEventId, createdAtMs }) => {
+          test.order.push("ask " + clientEventId);
+          return Promise.resolve(
+            clientEventId === "e1"
+              ? {
+                kind: "found",
+                outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+              }
+              : {
+                kind: "not-recorded",
+                generation: 1n,
+                trimmedBeforeMs: BigInt(createdAtMs) - 1n,
+              },
+          );
+        };
+        test.order.length = 0;
+        const next = test.open();
+        await next.boot();
+        expect(test.order).toEqual([
+          "connect actor",
+          "fresh all",
+          "ask e1",
+          "ask e2",
+          "ask e3",
+          "e2",
+          "e3",
+        ]);
+        expect(test.sent).toEqual(wire.slice(1));
+        for (const receipt of test.receipts.values()) {
+          await next.settle(receipt);
+        }
+        expect(next.pending).toEqual([]);
+        expect(storage.queues.size).toBe(0);
+      },
+    );
+
+    it(
+      "names three actions that cannot be saved and waits after `" + name +
+        "` (T-CONN-10)",
+      async () => {
+        const storage = disk();
+        storage.write = () => {
+          throw new Error("quota");
+        };
+        const test = run(storage);
+        const prompted = Promise.withResolvers<void>();
+        const { warn } = test.peer;
+        test.peer.warn = (actions, proceed) => {
+          warn(actions, proceed);
+          prompted.resolve();
+        };
+        await test.original.boot();
+        test.submit();
+        let ended: boolean | undefined;
+        const settled = test.original.end(ending).then((replacing) => {
+          ended = replacing;
+        });
+        await Promise.race([prompted.promise, settled]);
+        expect(test.prompts.map((p) => p.actions.map((a) => a.label))).toEqual([
+          ["Action 0", "Action 1", "Action 2"],
+        ]);
+        expect(ended).toBeUndefined();
+        test.prompts[0].proceed();
+        await settled;
+        expect(ended).toBe(false);
+        expect(test.original.kept).toBe(0);
+      },
+    );
+  }
+
+  it("ends without a prompt when storage fails and no action waits", async () => {
+    const storage = disk();
+    storage.write = () => {
+      throw new Error("quota");
+    };
+    const test = run(storage);
+    await test.original.boot();
+    expect(await test.original.end(endings[0])).toBe(false);
+    expect(test.prompts).toEqual([]);
+  });
+
+  it("saves the actions and installs nothing when the verified manifest names a tampered file (CONN-20)", async () => {
+    const storage = disk();
+    const test = run(storage, true);
     test.submit();
-    expect(await test.original.end({ kind: "closing", reason: "authority" }))
-      .toBe(false);
+    expect(test.original.kept).toBe(0);
     await expect(test.original.end(updates[0])).rejects.toThrow(
       "digest mismatch",
     );
     expect(test.original.pending).toHaveLength(3);
+    expect(test.original.kept).toBe(3);
+    expect([...storage.queues.values()].map((queue) => queue.length))
+      .toEqual([3]);
     expect(test.snapshots).toEqual([]);
   });
 
@@ -1816,6 +1950,48 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots).toEqual([]);
     expect(test.prompts[0].actions.map((action) => action.clientEventId))
       .toEqual(["e1", "e2", "e3"]);
+  });
+
+  it("settles the actions, positions and refusals that a frame carries", async () => {
+    const { original, submit, order } = run(disk());
+    for (const subId of [1, 2, 3]) {
+      await original.receive("aa", first(1n, subId));
+    }
+    submit();
+    const frame = (space: bigint) => ({
+      ...first(1n),
+      kind: "frame" as const,
+      deltas: [{
+        subId: 1,
+        positions: { generation: 1n, space },
+        delta: Uint8Array.of(5),
+      }],
+      refusals: [{
+        subId: 2,
+        requestId: 1,
+        code: "not-found" as const,
+      }],
+      outcomes: [{
+        kind: "committed" as const,
+        clientEventId: "e1",
+        generation: 1n,
+        positions: { space },
+        result: { kind: "withheld" as const },
+        minted: [],
+      }],
+    });
+    expect(await original.receive("aa", frame(50n))).toBe(true);
+    expect(original.pending.map((action) => action.clientEventId))
+      .toEqual(["e2", "e3"]);
+    expect(original.baseline("aa", 1)).toEqual(Uint8Array.of(77));
+    expect(original.baseline("aa", 2)).toBeUndefined();
+    original.releaseBaseline("aa", 3);
+    expect(original.baseline("aa", 3)).toBeUndefined();
+
+    // The position of the frame counts from now on.
+    order.length = 0;
+    expect(await original.receive("aa", frame(49n))).toBe(false);
+    expect(order.slice(0, 2)).toEqual(["regression aa", "fresh aa"]);
   });
 
   it("reports a position regression and resubscribes without the stale image", async () => {

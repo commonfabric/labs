@@ -219,6 +219,38 @@ async function deployment(
   return server;
 }
 
+/**
+ * Replaces the page with why its session ended and a way to continue. `kept`
+ * is the number of actions that wait for the next session. A page that has no
+ * address of its own cannot `reconnect`.
+ */
+export function showEnd(
+  reason: string,
+  kept: number,
+  reconnect: (() => void) | undefined,
+) {
+  document.body.replaceChildren(element("p", reason));
+  if (kept) {
+    document.body.append(
+      element(
+        "p",
+        (kept === 1 ? "1 change is" : kept + " changes are") +
+          " kept in this tab. Keep it open and reconnect.",
+      ),
+    );
+  }
+  if (reconnect) {
+    action(document.body, "Reconnect", () => {
+      reconnect();
+      return Promise.resolve();
+    });
+  } else {
+    document.body.append(
+      element("p", "Reopen the invitation link to try again."),
+    );
+  }
+}
+
 /** Shares an in-flight handshake and its space drivers for one active identity. */
 export function identityConnections<
   T extends Pick<DeviceConnection, "driver" | "socket">,
@@ -338,6 +370,8 @@ async function browserRuntime(
   }
   let stopped = false;
   let ending = false;
+  // Ends the browser's question before the person leaves the page.
+  let stopAsking = () => {};
   // Whether the page has had content since it was last opened from the start.
   let shown = false;
   // The number of times that the page has lost its connection.
@@ -489,30 +523,24 @@ async function browserRuntime(
     ending = true;
     release();
     try {
-      if (!await session.end(message)) {
-        showEnd("Session ended (" + message.reason + ").");
-      }
+      if (await session.end(message)) return;
+      endPage("Session ended (" + message.reason + ").");
     } catch {
-      showMessage(
-        "Could not verify the replacement build. Your unconfirmed actions are still on this page.",
-      );
+      endPage("Could not verify the replacement build.");
     }
   }
 
-  /** Replaces the page with why it ended and how to open it again. */
-  function showEnd(why: string) {
-    document.body.replaceChildren(element("p", why));
+  /** Shows why the session has ended, after it has saved its actions. */
+  function endPage(reason: string) {
+    // The person has given up the actions that could not be saved.
+    if (!session.kept) stopAsking();
     // The tab keeps an open invitation, so a join page shows it again.
-    if (current || hasPendingInvitation()) {
-      action(document.body, "Reconnect", () => {
-        location.reload();
-        return Promise.resolve();
-      });
-    } else {
-      document.body.append(
-        element("p", "Reopen the invitation link to try again."),
-      );
-    }
+    const reopens = current || hasPendingInvitation();
+    const reconnect = () => {
+      stopAsking();
+      location.reload();
+    };
+    showEnd(reason, session.kept, reopens ? reconnect : undefined);
   }
 
   /** Says that the page has lost its connection, and opens it on another. */
@@ -525,15 +553,26 @@ async function browserRuntime(
       release();
       showInterruption();
     }
-    reconnect().catch((error) => {
+    reconnect().catch(async (error) => {
       // The new connection was lost as well, and that recovery goes on.
       if (turn !== interruptions) return;
       interruption()?.remove();
-      // A newer connection decides what the page shows.
-      if (primary !== previous || stopped || ending) return report(error);
+      // A newer connection decides what the page shows, unless this recovery
+      // opened it and could not draw the page.
+      if (
+        stopped || ending ||
+        primary !== previous &&
+          (panels || primary.socket.readyState >= WebSocket.CLOSING)
+      ) return report(error);
+      // A recovery that starts later must not use a frozen session.
+      ending = true;
       release();
-      showEnd("Could not reconnect.");
-      report(error);
+      primary?.socket.close();
+      await session.save();
+      endPage(
+        "Could not reconnect" +
+          (error instanceof Error ? ": " + error.message : "."),
+      );
     });
   }
 
@@ -715,7 +754,8 @@ async function browserRuntime(
     return here && title || "Space · " + did.slice(-6);
   }
 
-  const isConnected = () => primary?.socket.readyState === WebSocket.OPEN;
+  const isConnected = () =>
+    !ending && primary?.socket.readyState === WebSocket.OPEN;
 
   /** What the changes to a space wait for, or nothing without a connection. */
   async function obstacle(space: string) {
@@ -772,7 +812,7 @@ async function browserRuntime(
         () => document.querySelector(".row-shell") ?? document.body,
         report,
       );
-      const stopAsking = askBeforeLeaving(
+      stopAsking = askBeforeLeaving(
         session,
         () =>
           isConnected() && !holdsWrites(primary.socket) &&
@@ -1056,6 +1096,7 @@ async function browserRuntime(
         document.body.replaceChildren();
       },
       replace(build) {
+        stopAsking();
         const resume = current
           ? location.href
           : rowLocation(new URL(location.href), {

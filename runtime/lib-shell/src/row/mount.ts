@@ -546,23 +546,29 @@ export type MountEnd =
    * or a refusal: `authentication` for a chain that does not hold,
    * `unavailable`, or `features`.
    */
-  | { kind: "ended"; message: EndSession }
+  | { kind: "ended"; message: EndSession } & Unsettled
   /**
-   * The mount needs a newer build, which is verified here. The host
-   * serves it and mounts again with `journal`, which sends the actions saved
-   * under it again. `unconfirmed` lists actions that could not be saved.
+   * The mount needs a newer build, which is verified here and which the host
+   * serves before it mounts again.
    */
-  | {
-    kind: "update";
-    build: VerifiedBuild;
-    journal: string;
-    unconfirmed: readonly UnconfirmedAction[];
-  }
+  | { kind: "update"; build: VerifiedBuild } & Unsettled
   /**
    * Opening the address again failed, or the element left the page while
    * the mount opened it.
    */
-  | { kind: "failed"; error: unknown };
+  | { kind: "failed"; error: unknown } & Unsettled;
+
+/** What became of the actions a mount had not settled when it ended. */
+interface Unsettled {
+  /**
+   * The name they are saved under. The next mount of the address given this
+   * journal, for the same principal, settles them.
+   */
+  journal: string;
+
+  /** The actions that could not be saved. */
+  unconfirmed: readonly UnconfirmedAction[];
+}
 
 /** What a mount needs besides its element and address. */
 export interface MountOptions extends MountCallbacks {
@@ -592,8 +598,8 @@ export interface MountOptions extends MountCallbacks {
 
   /**
    * Names the journal of actions not yet confirmed. A mount given the
-   * journal of a mount that ended with `update` sends the actions saved
-   * there again. It defaults to a name of the mount's own.
+   * journal of a mount that ended settles the actions saved there. It
+   * defaults to a name of the mount's own.
    */
   journal?: string;
 }
@@ -635,8 +641,9 @@ export interface Mount {
  * address again and draws it from the start. Either way the journal checks
  * unconfirmed actions and retries eligible ordinary writes under their
  * original identifiers. Reviewed actions require a fresh gesture after a
- * conclusive miss. Any other end of a session ends the mount, and `ended`
- * says why, also when the server refused the first session.
+ * conclusive miss. Any other end of a session saves the unconfirmed actions
+ * and ends the mount, and `ended` says why, also when the server refused the
+ * first session.
  *
  * @throws Error when the address is on another deployment, the element is
  * not in a page, the server cannot be reached, or the address resolves to
@@ -721,14 +728,25 @@ export async function mountAddress(
       );
     }
     ending = true;
-    // An action made from now on could not be saved for the next build.
+    // An action made from now on could not be saved.
     release();
     return session.end(message).then(
       (replacing) => {
-        if (!replacing) finish({ kind: "ended", message });
+        if (!replacing) finish({ kind: "ended", message, ...unsettled() });
       },
-      (error) => finish({ kind: "failed", error }),
+      (error) => finish({ kind: "failed", error, ...unsettled() }),
     );
+  }
+
+  const unsettled = (): Unsettled => ({ journal, unconfirmed });
+
+  /** Saves the unsettled actions, then ends the mount with `error`. */
+  async function stop(error: unknown) {
+    if (done) return;
+    ending = true;
+    release();
+    await session.save();
+    await finish({ kind: "failed", error, ...unsettled() });
   }
 
   /**
@@ -780,7 +798,7 @@ export async function mountAddress(
 
   function reopen() {
     release();
-    open().catch((error) => finish({ kind: "failed", error }));
+    open().catch((error) => ending ? undefined : stop(error));
   }
 
   /** Moves the view to a new session when the socket it is on closes. */
@@ -912,10 +930,7 @@ export async function mountAddress(
             // A fresh subscription the session asked for mounted instead,
             // unless the element left the page.
             if (!pattern && !element.isConnected) {
-              finish({
-                kind: "failed",
-                error: new Error("The element left the page"),
-              });
+              await stop(new Error("The element left the page"));
             }
             return;
           }
@@ -947,7 +962,7 @@ export async function mountAddress(
         element.replaceChildren();
       },
       replace(build) {
-        finish({ kind: "update", build, journal, unconfirmed });
+        finish({ kind: "update", build, ...unsettled() });
       },
       warn(actions, proceed) {
         unconfirmed = actions;
@@ -966,7 +981,7 @@ export async function mountAddress(
   } catch (error) {
     // A session the server ended while opening reports through `ended`.
     if (!ending) {
-      finish({ kind: "failed", error });
+      await stop(error);
       throw error;
     }
     await ended.promise;

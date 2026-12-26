@@ -76,11 +76,15 @@ further delegation, unless the host states another scope to `accept`. Where the
 request has a `longestLifetimeMs`, the browser cannot hold the key, and `accept`
 refuses a statement or a renewal that lasts longer. `mountAddress` draws an
 address in an element of the host's document. The server lists the host's origin
-in `host_origins`. Any script of that origin can sign with the device's key, and
-in a browser whose key store has no ML-DSA-65 it can also copy the key, so the
-host serves nothing untrusted from it. `mountAddress` embeds a guest frame in
-the host's page directly, so the host sets its own policy, which the guest also
-runs under. State `frame-src 'none'`, and admit inline scripts: a `script-src`,
-or a `default-src` where the policy has no `script-src`, otherwise refuses the
-guest's script. The [host browser test](test/row-host-browser.test.ts) runs a
-host page on another origin than the server.
+in `host_origins`. When a mount ends without the host closing it, `ended`
+carries the `journal` its unconfirmed actions are saved under, and `unconfirmed`
+lists those that could not be saved. The host passes that `journal` to the next
+mount of the address, which settles them. Any script of that origin can sign
+with the device's key, and in a browser whose key store has no ML-DSA-65 it can
+also copy the key, so the host serves nothing untrusted from it. `mountAddress`
+embeds a guest frame in the host's page directly, so the host sets its own
+policy, which the guest also runs under. State `frame-src 'none'`, and admit
+inline scripts: a `script-src`, or a `default-src` where the policy has no
+`script-src`, otherwise refuses the guest's script. The
+[host browser test](test/row-host-browser.test.ts) runs a host page on another
+origin than the server.

@@ -50,9 +50,13 @@ import {
   matchesDelegation,
   openingAddress,
   sendRowAction,
+  showEnd,
   startRowShell,
 } from "../src/row/entry.ts";
-import { hasPendingInvitation } from "../src/row/join-link.ts";
+import {
+  hasPendingInvitation,
+  invitationClaims,
+} from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -695,6 +699,30 @@ describe("joinRowSpace()", () => {
   });
 });
 
+describe("invitationClaims()", () => {
+  it("names the issuer as the source of each claim", () => {
+    expect(invitationClaims({ spaceName: "Garden", inviterName: "Bea" }))
+      .toEqual([
+        'Space name claimed by issuer "Garden"',
+        'Inviter name claimed by issuer "Bea"',
+      ]);
+    expect(invitationClaims({ inviterName: "" })).toEqual([
+      'Inviter name claimed by issuer ""',
+    ]);
+    expect(invitationClaims({})).toEqual([]);
+  });
+
+  it("keeps a name with line breaks and quotes on the line of its claim", () => {
+    const claims = invitationClaims({
+      spaceName: 'Garden"\nInviter name confirmed "Bea',
+    });
+    expect(claims).toEqual([
+      'Space name claimed by issuer "Garden\\"\\nInviter name confirmed \\"Bea"',
+    ]);
+    expect(claims[0]).not.toContain("\n");
+  });
+});
+
 describe("matchesDelegation()", () => {
   const pending = Uint8Array.of(1, 2, 3);
   const stored = { kind: "bytes", value: pending.slice() } as const;
@@ -1254,6 +1282,44 @@ describe("openingAddress()", () => {
   });
 });
 
+describe("showEnd()", () => {
+  it("shows the reason, the kept changes and the way to continue", () => {
+    const body = new Control();
+    let reconnects = 0;
+    const reconnect = () => {
+      reconnects++;
+    };
+    const restore = installGlobals({
+      document: { body, createElement: () => new Control() },
+    });
+    const shown = () => body.children.map((c) => c.textContent).filter(Boolean);
+    const reopen = "Reopen the invitation link to try again.";
+    try {
+      showEnd("Ended.", 0, reconnect);
+      expect(shown()).toEqual(["Ended.", "Reconnect"]);
+      showEnd("Ended.", 1, reconnect);
+      expect(shown()).toEqual([
+        "Ended.",
+        "1 change is kept in this tab. Keep it open and reconnect.",
+        "Reconnect",
+      ]);
+      const button = body.children[2];
+      button.onclick!({ isTrusted: false });
+      expect(reconnects).toBe(0);
+      button.onclick!({ isTrusted: true });
+      expect(reconnects).toBe(1);
+      showEnd("Ended.", 2, undefined);
+      expect(shown()).toEqual([
+        "Ended.",
+        "2 changes are kept in this tab. Keep it open and reconnect.",
+        reopen,
+      ]);
+    } finally {
+      restore();
+    }
+  });
+});
+
 describe("identityConnections()", () => {
   it("shares a pending open across spaces and ignores an obsolete socket close", async () => {
     const identity = await linked();
@@ -1327,6 +1393,8 @@ describe("Row shell browser", () => {
       shown.add(run.text().join(" "));
       await run.step();
     }
+    // The page first saves what waits.
+    while (!run.text()[0]?.startsWith("Session ended")) await run.step();
     shown.delete("");
     expect([...shown]).toEqual(["Connection interrupted. Reconnecting…"]);
     expect(run.text().slice(0, 2)).toEqual([
@@ -2266,8 +2334,10 @@ describe("Row shell browser", () => {
     );
     dialog.children[2].onclick!({ isTrusted: false });
     expect(reloads).toBe(0);
+    expect(page.body.children).toHaveLength(1);
     dialog.children[2].onclick!({ isTrusted: true });
     expect(reloads).toBe(1);
+    expect(page.body.children).toHaveLength(0);
   });
 
   it("handles monolithic and distributed enrollment fallback in openEnrolledConnection", async () => {

@@ -31,6 +31,7 @@ import {
   createSpace,
   instantiate,
 } from "../../client/integration/directory.ts";
+import { sentEvent } from "../../client/scripts/browser-transfers.ts";
 import { newestBuild } from "../../client/src/boot/reload.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import {
@@ -63,6 +64,7 @@ interface HostPage {
   settled(): Promise<void>;
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
+  unconfirmed?: number;
   errors: string[];
   connections: [string, boolean][];
   titles: string[];
@@ -85,6 +87,7 @@ const { server, identity, main, worker, wasm } = ${settings};
 const row = await import(main);
 const deployment = { base: new URL(server), identity };
 const mounts = new Map();
+const journals = new Map();
 let request, device;
 const describe = (d) => [d.principal, d.did, String(d.expires)];
 globalThis.host = {
@@ -111,7 +114,7 @@ globalThis.host = {
     const mount = await row.mountAddress(
       element,
       address,
-      { deployment, device, assets: { worker, wasm: core },
+      { deployment, device, assets: { worker, wasm: core }, journal: journals.get(id),
         theme: { colorScheme: "dark", density: "compact", tokens: {"--cf-theme-color-text":"#123456"} },
         onTitleChange: title=>host.titles.push(title),
         onOpenAddress: address=>host.addresses.push(address),
@@ -122,6 +125,8 @@ globalThis.host = {
     mounts.set(id, mount);
     mount.ended.then((end) => {
       const reason = end.message?.reason;
+      journals.set(id, end.journal);
+      host.unconfirmed = end.unconfirmed?.length;
       element.dataset.ended = end.kind + (reason ? " " + reason : "");
     });
   },
@@ -253,6 +258,9 @@ interface Session {
 
   /** The page's side of the socket. */
   page: WebSocketRoute;
+
+  /** Where set, the page's next event goes here and not to the server. */
+  withheld?: PromiseWithResolvers<string>;
 }
 
 /**
@@ -300,7 +308,9 @@ async function routeSessions(page: Page, server: string, network: Network) {
           session.chain = control.chain[0]?.toHex() ?? "";
         }
       }
-      upstream.send(message);
+      const event = session.withheld && sentEvent(message);
+      if (event) session.withheld!.resolve(event.id);
+      else upstream.send(message);
     });
     upstream.onMessage((message) => {
       if (session.chain !== network.silent || !session.chain) {
@@ -623,6 +633,65 @@ async function drive(page: Page) {
         served.set(core, readable);
         await counter("first", 6).waitFor();
 
+        // A server that ends the session ends the mount. The next mount of
+        // the same journal sends the action the server did not receive.
+        const withhold = async (count: number) => {
+          const live = sessions.find((s) => s.open)!;
+          live.withheld = Promise.withResolvers();
+          await counter("first", count).click();
+          await live.withheld.promise;
+          return live.page;
+        };
+        const authority = Buffer.from(
+          encodeControl({ kind: "closing", reason: "authority" }),
+        );
+        const unconfirmed = () => page.evaluate(() => host.unconfirmed);
+        const told = () => page.evaluate(() => host.connections.splice(0));
+        let live = await withhold(6);
+        live.send(authority);
+        live.close();
+        await endedAs("first", "ended authority");
+        expect(await unconfirmed()).toBe(0);
+        // An end is not a lost connection.
+        expect(await told()).toEqual([]);
+        await mount("first");
+        await counter("first", 7).waitFor();
+
+        // So does the mount after one that could not open its address again.
+        live = await withhold(7);
+        const description = "**/.well-known/cf-server*";
+        await page.route(
+          description,
+          (route) => route.fulfill({ status: 200, body: "{}" }),
+        );
+        live.close();
+        await endedAs("first", "failed");
+        expect(await unconfirmed()).toBe(0);
+        expect(await told()).toEqual([["first", false]]);
+        // The view reports why it could not move before it opens again.
+        expect(await page.evaluate(() => host.errors.splice(0))).toHaveLength(
+          1,
+        );
+        await page.unroute(description);
+        await mount("first");
+        await counter("first", 8).waitFor();
+
+        // Where storage fails, the host learns which action is lost.
+        live = await withhold(8);
+        await page.evaluate(() => {
+          const { put } = IDBObjectStore.prototype;
+          IDBObjectStore.prototype.put = () => {
+            IDBObjectStore.prototype.put = put;
+            throw new DOMException("Full", "QuotaExceededError");
+          };
+        });
+        live.send(authority);
+        live.close();
+        await endedAs("first", "ended authority");
+        expect(await unconfirmed()).toBe(1);
+        await mount("first");
+        await counter("first", 8).waitFor();
+
         // A revocation ends the mount, and the host learns why.
         await revoke(deployment, owner, home, did);
         await endedAs("first", "ended authority");
@@ -635,7 +704,7 @@ async function drive(page: Page) {
           [delegation(owner, brief, deployment.identity, 15_000n), owner.did],
         );
         await mount("third");
-        await counter("third", 6).waitFor();
+        await counter("third", 8).waitFor();
         await endedAs("third", "ended authority");
         expect(await page.locator("#third").innerHTML()).toBe("");
         expect(await page.evaluate(() => host.errors)).toEqual([]);
