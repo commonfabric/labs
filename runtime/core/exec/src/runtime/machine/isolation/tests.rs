@@ -185,7 +185,7 @@ fn effect(operation: Operation) -> Instruction {
 
 /// Reports whether an operation can change the list in `LIST`.
 fn changes(plan: &ExecutablePlan, operation: &Operation) -> bool {
-    Changes::new(plan).operation(operation, &[true, false, false], None)
+    Changes::new(&plan.functions, &plan.types).operation(operation, &[true, false, false], None)
 }
 
 #[test]
@@ -434,7 +434,11 @@ fn a_value_that_can_hold_the_collection_is_followed() {
     };
     let operation = Block { arm: Box::new(arm) };
     for (index, held) in [(3, true), (4, false)] {
-        let changed = Changes::new(&plan).operation(&operation, &[], Some(LocalId(index)));
+        let changed = Changes::new(&plan.functions, &plan.types).operation(
+            &operation,
+            &[],
+            Some(LocalId(index)),
+        );
         assert_eq!(changed, held);
     }
 }
