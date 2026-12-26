@@ -1200,7 +1200,8 @@ the server and in the browser.
     no label binds. So they also hand out whether and when they are drawn.
     Everyone may have to know what decided that: the conditions around the
     element, a choice of the handler of an element around it, and why its row
-    is in the list. What else the row has does not count. The compiler refuses
+    is in the list, as well as each row around that list. What else the rows
+    have does not count. The compiler refuses
     the pattern where the declarations already say that nobody would get the
     element. A component that the verifier's lists do not name counts as one
     that hands out in this way.
@@ -1213,7 +1214,7 @@ the server and in the browser.
     shown. The answer comes from labels alone, never from a value. The server
     and the browser ask the same question, and the page draws the element once
     the labels allow it. The compiler gives each of them a condition of its
-    own. In a plan without them, the page leaves out what the nearest
+    own, and also a list with a guest or a map in its rows. In a plan without them, the page leaves out what the nearest
     condition around the element shows, and the view is refused if there is
     none.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value

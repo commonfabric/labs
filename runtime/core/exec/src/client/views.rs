@@ -11,6 +11,7 @@ use commonfabric_core_kernel::Label;
 #[cfg(not(target_arch = "wasm32"))]
 use commonfabric_core_kernel::links::may_follow;
 use commonfabric_core_store::schema::Value as Stored;
+use commonfabric_core_verify::{hands_out, hands_out_inside};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
@@ -47,8 +48,9 @@ pub type Image = PlanTable<Slot, Output>;
 pub type Changes = PlanTable<Slot, Vec<Edit>>;
 pub type Delivered = PlanTable<(QueryId, u32), Outcome<QueryOutput>>;
 
-/// Visits list windows in the plan's slot order, rightmost child first.
-fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
+/// Visits the lists of a template with the template of their rows, in the plan's
+/// slot order, rightmost child first.
+fn lists(root: &TemplateNode) -> impl Iterator<Item = (&Window, TemplateId)> {
     let mut nodes = vec![root];
     std::iter::from_fn(move || {
         while let Some(node) = nodes.pop() {
@@ -56,7 +58,7 @@ fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
                 TemplateNode::Fragment { children }
                 | TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. } => nodes.extend(children),
-                TemplateNode::List { window, .. } => return Some(window),
+                TemplateNode::List { window, item, .. } => return Some((window, *item)),
                 _ => {}
             }
         }
@@ -68,7 +70,7 @@ fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
 pub fn window_id(plan: &ExecutablePlan, window: &Window) -> Result<u32, Refusal> {
     let mut index = 0;
     for template in plan.templates.values() {
-        for candidate in windows(&template.root) {
+        for (candidate, _) in lists(&template.root) {
             index += 1;
             if candidate == window {
                 return Ok(index);
@@ -84,7 +86,7 @@ pub(super) fn list_windows(
     root: &TemplateNode,
 ) -> Result<Vec<u32>, Refusal> {
     let mut slots = Vec::new();
-    for window in windows(root) {
+    for (window, _) in lists(root) {
         slots.push(window_id(plan, window)?);
     }
     slots.reverse();
@@ -631,24 +633,28 @@ pub fn withhold_outside_links(
 }
 
 /// The columns that bring the elements of a view that hand out that they are
-/// there, and a template with such an element that no column brings by itself.
+/// there, and a template with such an element that no column brings by itself. A
+/// list with such an element in its rows counts as one.
 fn places(plan: &ExecutablePlan, view: ViewId) -> (PlanSet<FieldId>, Option<TemplateId>) {
-    let hands_out = |id: &TemplateId| {
+    let brings_one = |id: &TemplateId| {
         let template = plan.templates.get(id);
-        template.is_some_and(|t| commonfabric_core_verify::hands_out(&t.root))
+        template.is_some_and(|t| {
+            hands_out(&t.root)
+                || lists(&t.root).any(|(_, id)| hands_out_inside(&plan.templates, id))
+        })
     };
     let mut brings = PlanSet::new();
     let mut brought = PlanSet::new();
     let templates = || plan.templates.iter().filter(|(_, t)| t.view == view);
     for (_, template) in templates() {
         for (selector, arms) in render::regions(&template.root) {
-            for &arm in arms.values().filter(|id| hands_out(id)) {
+            for &arm in arms.values().filter(|id| brings_one(id)) {
                 brings.insert(template.holes[&selector].field);
                 brought.insert(arm);
             }
         }
     }
-    let bare = templates().find(|(id, _)| hands_out(id) && !brought.contains(id));
+    let bare = templates().find(|(id, _)| brings_one(id) && !brought.contains(id));
     (brings, bare.map(|(&id, _)| id))
 }
 
@@ -1213,7 +1219,8 @@ pub(super) fn restore_delta(
                 return Err(Refusal::InvalidInput);
             }
             output.rows.push(OutputRow {
-                // `project` has checked that every element may show it.
+                // The labels of the columns that bring a guest, a map or a list with
+                // one have why the row is there (`pack_output`).
                 existence: Some(labels.public()),
                 id: row.id,
                 record,

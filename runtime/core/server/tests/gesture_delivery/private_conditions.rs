@@ -279,22 +279,23 @@ async fn an_element_that_a_private_value_brings_is_left_out() {
 }
 
 /// The same pattern as an earlier compiler built it, where an element without any
-/// column has no template of its own.
+/// column, and a list, has no template of its own.
 fn with_elements_in_place(mut compiled: CompiledPlan) -> CompiledPlan {
     use commonfabric_core_ir::plan::*;
-    fn put_back(node: &mut TemplateNode, plan: &ExecutablePlan, gone: &mut Vec<HoleId>) {
-        if let TemplateNode::Region { selector, arms, .. } = node {
+    fn put_back(node: &mut TemplateNode, plan: &ExecutablePlan, gone: &mut Vec<TemplateNode>) {
+        if let TemplateNode::Region { arms, .. } = node {
             let shown = arms.values().map(|id| &plan.templates[id].root);
             let shown: Vec<_> = shown.collect();
             let element = |root: &&&TemplateNode| {
                 matches!(
                     root,
-                    TemplateNode::Component { .. } | TemplateNode::Guest { .. }
+                    TemplateNode::Component { .. }
+                        | TemplateNode::Guest { .. }
+                        | TemplateNode::List { .. }
                 )
             };
             if let Some(&root) = shown.iter().find(element) {
-                gone.push(*selector);
-                *node = root.clone();
+                gone.push(std::mem::replace(node, root.clone()));
             }
         } else if let TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } =
             node
@@ -306,11 +307,22 @@ fn with_elements_in_place(mut compiled: CompiledPlan) -> CompiledPlan {
     }
     let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
     let before = plan.clone();
+    let mut unused = vec![];
     for template in plan.templates.values_mut() {
         let mut gone = vec![];
         put_back(&mut template.root, &before, &mut gone);
-        template.holes.retain(|hole, _| !gone.contains(hole));
+        for region in gone {
+            let TemplateNode::Region { selector, arms, .. } = region else {
+                unreachable!()
+            };
+            template.holes.remove(&selector);
+            unused.extend(arms.into_values());
+        }
     }
+    plan.templates.retain(|id, _| !unused.contains(id));
+    plan.labels.retain(|target, _| {
+        !matches!(target, LabelTarget::TemplateExistence { template, .. } if unused.contains(template))
+    });
     assert_ne!(plan, before);
     compiled.plan_hash = executable_hash(&plan).unwrap().0;
     compiled.plan_bytes = encode_executable(&plan).unwrap();
@@ -593,6 +605,75 @@ async fn a_guest_or_a_map_does_not_stand_in_a_row_that_a_private_value_brings() 
     }
 }
 
+/// A list inside a row does not make the reason for that row public. The guest or
+/// the map in its rows is there only where everyone may know why the outer row is.
+#[tokio::test]
+async fn an_element_in_a_list_inside_a_row_needs_a_public_reason_for_that_row() {
+    let list = |element: &str| format!("s.names.map((n) => <li><i>{{n}}</i>{element}</li>)");
+    let plain = list(PLAIN);
+    for inside in [
+        plain.clone(),
+        list("<Team roster={[n]} />"),
+        list("<cf-map zoom={3} />"),
+        // The list has a condition around it, or another list.
+        format!(r#"s.title !== "" && {plain}"#),
+        format!(r#"s.title !== "" && <div>{{{plain}}}</div>"#),
+        format!("members().slice(0, 1).map((one) => <div>{{{plain}}}</div>)"),
+    ] {
+        for (test, there) in [
+            (r#"box.text !== """#, false),
+            (r#"s.title !== "none""#, true),
+        ] {
+            let body = format!(
+                "const box = {{ text: s.note, title: s.title }};@@<b>open</b>{{s.items.filter((item) => {test}).map((item) => <p>{{item.name}}<cf-copy-button text={{s.title}} />{{{inside}}}</p>)}}"
+            );
+            let count = |view: &View| handed(view) + view.all("cf-map").count();
+            let app = written(&body).await;
+            let (writer, other) = (app.view(0), app.view(1));
+            assert_eq!(writer.all("p").count(), 1, "{body}");
+            assert_eq!(other.all("p").count(), usize::from(there), "{body}");
+            for view in [writer, other] {
+                assert_eq!(texts(view, "b"), ["open"], "{body}");
+                // A button in the row keeps the public text of the page.
+                let rows = view.all("p").count();
+                assert_eq!(count(view), rows + usize::from(there), "{body}");
+            }
+            // Only the element is missing in the list.
+            assert_eq!(texts(writer, "i"), ["Ada"], "{body}");
+            app.shutdown().await;
+        }
+    }
+
+    // A plan from before has the same answer. What a condition inside the row shows
+    // goes with the element, and without a condition the page is refused.
+    let list = "members().slice(0, 1).map((one) => <i><Plain /></i>)";
+    let around = format!(r#"s.title !== "" && <div>{{{list}}}</div>"#);
+    for (test, there) in [
+        (r#"box.text !== """#, false),
+        (r#"s.title !== "none""#, true),
+    ] {
+        for (inside, opens) in [(list, there), (&around, true)] {
+            let body = format!(
+                "const box = {{ text: s.note, title: s.title }};@@{{members().slice(0, 1).filter((one) => {test}).map((one) => <p>{{{inside}}}</p>)}}"
+            );
+            let mut modules = modules("PerUser", "CurrentPrincipal", &body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            *source = source.replace(r#"Default<string, "">"#, r#"Default<string, "secret">"#);
+            let plan = with_elements_in_place(compile_modules(modules));
+            if !opens {
+                let app = Harness::unopened(plan, 1).await;
+                assert!(app.refusal(1).await.is_some(), "{body}");
+                app.shutdown().await;
+                continue;
+            }
+            let app = Harness::install(plan, &[1]).await;
+            let rows = [app.view(0).all("p").count(), handed(app.view(0))];
+            assert_eq!(rows, [1, usize::from(there)], "{body}");
+            app.shutdown().await;
+        }
+    }
+}
+
 /// A style refuses the page for a text that it does not take, also without such an
 /// element. The page then does not open without the element instead, which would
 /// be an answer to the text and not to its label.
@@ -852,6 +933,10 @@ fn the_compiler_refuses_an_element_that_a_private_value_brings() {
             (
                 r#"{s.items.filter((item) => s.note !== "").map((item) => <p>{item.name}"#,
                 "</p>)}",
+            ),
+            (
+                r#"{s.items.filter((item) => s.note !== "").map((item) => <p>{item.name}{s.items.map((one) => <i>"#,
+                "</i>)}</p>)}",
             ),
             // The number of public rows in a window over both lists tells how many
             // private ones are in it.

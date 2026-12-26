@@ -68,7 +68,7 @@ pub use sections::{
 mod viewer;
 pub use viewer::{
     component_hands_out, component_stands_alone, copies, drawn_properties, emptied_property,
-    hands_out, viewer_property,
+    hands_out, hands_out_inside, viewer_property,
 };
 
 pub use commonfabric_core_ir::plan::BOOTSTRAP_EXECUTION_PROFILE;

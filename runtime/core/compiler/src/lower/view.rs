@@ -5,7 +5,7 @@ use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
-use commonfabric_core_verify::{component_hands_out, component_stands_alone};
+use commonfabric_core_verify::{component_hands_out, component_stands_alone, hands_out_inside};
 mod application;
 mod first;
 mod guest;
@@ -1276,12 +1276,14 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Puts an element that hands out what it gets, or copies it, into a template
-    /// of its own, so that a page can leave it out and keep what is around it.
+    /// of its own, so that a page can leave it out and keep what is around it. A
+    /// list with such an element in its rows gets one too. The page gives the
+    /// rows of the list no other reason why the list is there.
     fn alone(
         &mut self,
         f: &mut Frame,
         p: &mut Projection,
-        x: &'a JSXElement<'a>,
+        content: impl FnOnce(&mut Self, &mut Frame, &mut Projection) -> Result<TemplateNode>,
     ) -> Result<TemplateNode> {
         let ty = self.ty(TypeDef::Bool);
         p.nodes += 1;
@@ -1301,7 +1303,7 @@ impl<'a> Lower<'a, '_> {
         own.item = p.item;
         own.gate = p.gate;
         own.values = std::mem::take(&mut p.values);
-        let root = self.element(f, &mut own, x)?;
+        let root = content(self, f, &mut own)?;
         let id = self.extra_template(f)?;
         self.install_template(Some(f), id, root, &mut own)?;
         for input in own.affected.into_keys() {
@@ -1733,7 +1735,7 @@ impl<'a> Lower<'a, '_> {
                 if id.name.starts_with("cf-")
                     && component_stands_alone(&id.name));
         if alone && (p.gate.is_none() || p.nodes > 0) {
-            return self.alone(f, p, x);
+            return self.alone(f, p, |this, f, own| this.element(f, own, x));
         }
         if let Some((declaration, contract)) = guest {
             return self.guest(
@@ -1779,7 +1781,6 @@ impl<'a> Lower<'a, '_> {
             let placed = self.placed.len();
             let mut shared = Projection::new(p.view);
             shared.item = p.item;
-            shared.gate = p.gate;
             shared.values = std::mem::take(&mut p.values);
             let node = self.element_body(f, &mut shared, x, id.name.as_str(), &mut choices)?;
             // A branch forwards outer values as parameters with the same IDs
@@ -1798,7 +1799,6 @@ impl<'a> Lower<'a, '_> {
                 }
             }
             p.values = std::mem::take(&mut shared.values);
-            p.gate = shared.gate;
             p.deferred.append(&mut shared.deferred);
             p.public.append(&mut shared.public);
             p.public_only.append(&mut shared.public_only);

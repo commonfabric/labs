@@ -1,7 +1,7 @@
 //! Component properties whose value can be private to the viewer, and elements that
 //! hand out what they get.
 
-use commonfabric_core_ir::plan::TemplateNode;
+use commonfabric_core_ir::plan::{PlanTable, PlanTemplate, TemplateId, TemplateNode};
 
 /// Properties that only change what the viewer's own page shows. The entry `*`
 /// holds for every component. The component does not load, open or send the
@@ -147,6 +147,34 @@ pub fn hands_out(node: &TemplateNode) -> bool {
         _ => return false,
     };
     children.iter().any(hands_out)
+}
+
+/// Whether the template `id` has an element that hands out what it gets, in a
+/// condition or in the rows of a list too.
+pub fn hands_out_inside(templates: &PlanTable<TemplateId, PlanTemplate>, id: TemplateId) -> bool {
+    let mut pending = vec![id];
+    while let Some(id) = pending.pop() {
+        let Some(template) = templates.get(&id) else {
+            continue;
+        };
+        if hands_out(&template.root) {
+            return true;
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. }
+                | TemplateNode::Fragment { children } => nodes.extend(children),
+                TemplateNode::Region { arms, default, .. } => {
+                    pending.extend(arms.values().chain(default));
+                }
+                TemplateNode::List { item, .. } => pending.push(*item),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Whether the server sends an empty list in place of an array that a

@@ -730,11 +730,11 @@ timing the engine reports, and an audit record.
   that a row only passes on keeps its own label too. That the row is there is in
   the label of the row, and an element that hands out also asks for that one
   (CLIENT-62). The label of the result as a whole, which covers its length and
-  its order, is the join over all rows, including those that a filter left out. This follows CFC §8.5.4.3,
-  which gives an element the label of its own reads and gives the container
-  the observations of membership, order, and length. Integrity follows the
-  same division: a field a row copies keeps its author, and a row never gains
-  evidence that only another row carries.
+  its order, is the join over all rows, including those that a filter left
+  out. This follows CFC §8.5.4.3, which gives an element the label of its own
+  reads and gives the container the observations of membership, order, and
+  length. Integrity follows the same division: a field a row copies keeps its author, and a row never
+  gains evidence that only another row carries.
 - **LABEL-119.** The label of a row covers every read that decided that the
   row is present. That a filter left another row out is part of the label of
   the whole result only, and nothing under a row's own label says so. A

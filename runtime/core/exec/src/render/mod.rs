@@ -909,4 +909,71 @@ mod tests {
         assert_eq!(batch.changes.len(), 50);
         assert!(hidden.lists[0].iter().all(|(_, m)| m.holes.is_empty()));
     }
+
+    /// A default stands for a value that no arm names. It says nothing about a map
+    /// that is left out, so it does not take its place.
+    #[test]
+    fn a_default_does_not_stand_for_an_element_that_is_left_out() {
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW);
+        let (map, other) = (TemplateId(1), TemplateId(2));
+        let root = plan.templates[&TemplateId(0)].clone();
+        let selector = *root.holes.keys().next().unwrap();
+        for (id, node) in [
+            (
+                map,
+                TemplateNode::Component {
+                    component: "cf-map".into(),
+                    properties: Default::default(),
+                    events: Default::default(),
+                    children: vec![],
+                },
+            ),
+            (other, TemplateNode::Fragment { children: vec![] }),
+        ] {
+            let mut arm = root.clone();
+            arm.holes.clear();
+            arm.root = node;
+            plan.templates.insert(id, arm);
+        }
+        let public = LabelDictionary::default().public();
+        let row = OutputRow {
+            existence: None,
+            id: Id::from_bytes([1; 32]),
+            record: Datum::new(
+                Value::Record([(fixture::KEY.0, Datum::new(Value::Int(1), public.clone()))].into()),
+                public,
+            ),
+            order: Rc::new(QueryOrder::Ordinal(0)),
+        };
+        for default in [None, Some(other)] {
+            plan.templates.get_mut(&TemplateId(0)).unwrap().root = TemplateNode::Region {
+                selector,
+                arms: [(1, map)].into(),
+                default,
+            };
+            for place in [true, false] {
+                let scene = scene(
+                    &plan,
+                    executable_hash(&plan).unwrap(),
+                    fixture::VIEW,
+                    std::slice::from_ref(&row),
+                    None,
+                    &mut |_, _| Err(Refusal::Missing),
+                    Show {
+                        hole: &mut |_, _, _, value| Ok(Some(value.clone())),
+                        place: &mut |_| place,
+                        fits: &mut |_, _, _, _| Ok(true),
+                    },
+                );
+                if place || default.is_none() {
+                    let root = scene.unwrap().root.unwrap();
+                    let shown = root.regions[0].1.as_ref().map(|node| node.template);
+                    assert_eq!(shown, place.then_some(map));
+                } else {
+                    assert!(scene.is_err());
+                }
+            }
+        }
+    }
 }

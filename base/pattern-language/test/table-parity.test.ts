@@ -555,8 +555,8 @@ describe("component names", () => {
         return text.replace(/^\s*\/\/.*/gm, "").match(/cf-[a-z0-9-]+/g)!;
       };
       const admitted = namesIn(
-        "runtime/core/verify/src/plan/sections.rs",
-        /const COMPONENTS: &str = "[^"]+"/,
+        "runtime/core/verify/src/plan/viewer.rs",
+        /const HAND_OUT: [^]+?const DRAW: &str = "[^"]+"/,
       );
       const registered = [
         ...namesIn(

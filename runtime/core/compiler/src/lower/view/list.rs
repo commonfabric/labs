@@ -2649,6 +2649,7 @@ impl<'a> Lower<'a, '_> {
         }
         let view = ViewId(self.lock.views.active[path]);
         let template = TemplateId(self.lock.templates.active[path]);
+        let brought = p.gate.is_some() && p.nodes == 0;
         p.nodes += 1;
         // A literal tuple has a fixed child count and captures the enclosing
         // item. Each child still computes its own event and attribute values.
@@ -2754,11 +2755,20 @@ impl<'a> Lower<'a, '_> {
                 guards: pipe.guards,
             },
         );
-        Ok(TemplateNode::List {
+        let list = TemplateNode::List {
             view,
             window: self.window(None, None),
             item: template,
             key,
+        };
+        if brought || !hands_out_inside(&self.plan.templates, template) {
+            return Ok(list);
+        }
+        // The node of the list moves into the new template.
+        p.nodes -= 1;
+        self.alone(f, p, |_, _, own| {
+            own.nodes += 1;
+            Ok(list)
         })
     }
 }
