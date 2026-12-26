@@ -53,14 +53,15 @@ use std::{
     fmt, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use commonfabric_core_ir::plan::{
-    CodecError, ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
-    decode_hashed_executable, encode_executable, executable_hash, executable_lineage,
+    CodecError, ExecutablePlan, FieldId, LineageId, MAX_HEADER_BYTES, PlanHash, PolicyDef,
+    PolicyId, RelationDef, RelationId, decode_hashed_executable, encode_executable,
+    executable_hash, executable_lineage,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -540,6 +541,11 @@ struct Undecoded {
     error: CodecError,
 }
 
+/// The index `plans_header` holds both columns. SQLite computes the header from
+/// the executable for every writer, also for one that does not know the index.
+const PLAN_HEADERS: &str = "SELECT hash, substr(executable, 1, 79) FROM plans";
+const _: () = assert!(MAX_HEADER_BYTES == 79);
+
 /// Reads the hash and executable at the start of a plan catalog row.
 fn retained_plan_row(row: &rusqlite::Row<'_>) -> Result<(PlanHash, Retained)> {
     let key = PlanHash(row.get(0)?);
@@ -609,9 +615,6 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     idle_projections: RefCell<Vec<Store>>,
-    /// The lineage of each retained plan, and whether this build decodes the
-    /// plan. The hash of a plan fixes both.
-    lineages: Arc<Mutex<BTreeMap<PlanHash, (LineageId, bool)>>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
@@ -666,8 +669,8 @@ fn active_plan(db: &Database, lineage: LineageId) -> Result<Option<PlanHash>> {
 }
 
 #[cfg(feature = "test-support")]
-static TEST_GATES: Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
-    Mutex::new(BTreeMap::new());
+static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 /// Pauses the running server's space until the test releases maintenance.
 #[cfg(feature = "test-support")]
@@ -729,7 +732,6 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
-            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
@@ -845,7 +847,6 @@ impl Store {
             readers: Arc::default(),
             idle_reader: RefCell::default(),
             idle_projections: RefCell::default(),
-            lineages: Arc::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges,
@@ -915,7 +916,23 @@ impl Store {
         if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
             checkpointer.truncate()?;
         }
-        Self::initialize(db, page_size, validate)
+        let head = Self::initialize(db, page_size, validate)?;
+        // An existing catalog can need more frames than a metadata batch.
+        // Keep parked readers on their snapshots while SQLite builds the index.
+        if !plan_headers_ready(db)? {
+            match bounded_transaction(db, page_size, COMMIT_PAGES, |db| {
+                db.batch(crate::schema::PLAN_HEADER_INDEX)
+            }) {
+                Ok(()) => {}
+                // The catalog only grows. Read headers from the table rather
+                // than repeat a failed bulk build each time the space opens.
+                Err(Error::WalBudgetExceeded) => transaction(db, page_size, |db| {
+                    db.batch("INSERT INTO meta (k, v) VALUES ('plans_header_too_large', X'01')")
+                })?,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(head)
     }
 
     fn initialize(
@@ -960,6 +977,7 @@ impl Store {
                 .query("SELECT 1 FROM plans LIMIT 1", [], |_| Ok(()))?
                 .is_empty()
             {
+                db.batch(crate::schema::PLAN_HEADER_INDEX)?;
                 db.execute(
                     "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
                     [],
@@ -1134,45 +1152,44 @@ impl Store {
         )
     }
 
-    /// Names each retained plan and its lineage. A plan is decoded, and its
-    /// hash checked, only the first time that this store names it. The plans
-    /// that this build cannot decode come last, without those whose header it
-    /// cannot decode either.
+    /// Names each retained plan and the lineage in its header, in the order of
+    /// their hashes. This finds plans without reading them. A caller that
+    /// decides something by a lineage needs another record of it, or the
+    /// checked plan. A plan whose header this build cannot decode is left out.
     pub fn retained_lineages(&self) -> Result<Vec<(PlanHash, LineageId)>> {
-        let hashes = self
-            .db
-            .query("SELECT hash FROM plans", [], |r| Ok(PlanHash(r.get(0)?)))?;
-        let mut lineages = self.lineages.lock().expect("plan lineages");
-        let mut retained = Vec::with_capacity(hashes.len());
-        for hash in hashes {
-            let (lineage, decodes) = match lineages.get(&hash) {
-                Some(&known) => known,
-                None => {
-                    let plans = self.db.query(
-                        "SELECT hash, executable FROM plans WHERE hash = ?",
-                        [hash.0],
-                        |row| Ok(retained_plan_row(row)),
-                    )?;
-                    let plan = plans.into_iter().next();
-                    let (_, plan) = plan.ok_or(Error::Format("Missing retained plan"))??;
-                    let known = match plan {
-                        Ok(plan) => (plan.header.lineage, true),
-                        Err(plan) => match plan.lineage {
-                            Some(lineage) => (lineage, false),
-                            None => continue,
-                        },
-                    };
-                    lineages.insert(hash, known);
-                    known
-                }
-            };
-            retained.push((!decodes, hash, lineage));
+        let mut lineages = Vec::new();
+        for (hash, header) in self.db.query(PLAN_HEADERS, [], |row| {
+            Ok((PlanHash(row.get(0)?), row.get::<_, Vec<u8>>(1)?))
+        })? {
+            match executable_lineage(&header) {
+                Ok(lineage) => lineages.push((hash, lineage)),
+                Err(_) => drop(self.retained_plan(hash)?),
+            }
         }
-        retained.sort_by_key(|(undecoded, ..)| *undecoded);
-        Ok(retained
-            .into_iter()
-            .map(|(_, hash, lineage)| (hash, lineage))
-            .collect())
+        lineages.sort_unstable_by_key(|(hash, _)| *hash);
+        Ok(lineages)
+    }
+
+    /// Returns the first of `plans` that this build can decode, or the first
+    /// one if it can decode none. The bytes of each plan that this reads must
+    /// match its hash.
+    pub fn first_decodable(&self, plans: &[PlanHash]) -> Result<Option<PlanHash>> {
+        for &hash in plans {
+            if self.retained_plan(hash)?.is_ok() {
+                return Ok(Some(hash));
+            }
+        }
+        Ok(plans.first().copied())
+    }
+
+    fn retained_plan(&self, hash: PlanHash) -> Result<Retained> {
+        let plans = self.db.query(
+            "SELECT hash, executable FROM plans WHERE hash = ?",
+            [hash.0],
+            |row| Ok(retained_plan_row(row)),
+        )?;
+        let plan = plans.into_iter().next();
+        Ok(plan.ok_or(Error::Format("Missing retained plan"))??.1)
     }
 
     /// Names the lineages that have an installation descriptor.
@@ -1944,7 +1961,6 @@ impl Store {
                 // can fall back to the space thread.
                 idle_reader: RefCell::new(Some(self.reader()?)),
                 idle_projections: RefCell::default(),
-                lineages: self.lineages.clone(),
                 retry_limits: self.retry_limits.clone(),
                 release_jobs: Default::default(),
                 text_merges: TextMerges::default(),
@@ -2051,7 +2067,18 @@ fn writable_metadata(db: &Database) -> Result<bool> {
         [],
         |_| Ok(()),
     )?;
-    Ok(!indexed.is_empty() && current_metadata(db)?)
+    Ok(!indexed.is_empty() && current_metadata(db)? && plan_headers_ready(db)?)
+}
+
+/// Whether the store has built its header index or recorded that it cannot fit.
+fn plan_headers_ready(db: &Database) -> Result<bool> {
+    let ready = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='plans_header'
+         UNION ALL SELECT 1 FROM meta WHERE k='plans_header_too_large'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(!ready.is_empty())
 }
 
 /// Legacy sparse heads can write a verified position during validation.
@@ -2705,29 +2732,61 @@ fn migrate(
     crate::labels::retire_bindings(db, key, previous, schema)
 }
 
-/// A stored field keeps its type and path until a migration function maps it.
+/// A stored field keeps its type and path until a migration function maps it. It
+/// can become optional without one.
 fn check_retained_fields(previous: &Schema, schema: &Schema, retirement: bool) -> Result<()> {
     if previous.fields.iter().any(|(id, field)| {
         schema
             .fields
             .get(id)
-            .map_or(!retirement, |next| !next.same_type(field))
+            .map_or(!retirement, |next| !next.keeps_values(field))
     }) {
         return Err(Error::Format(
             "Removing fields or changing their semantic type requires a lifecycle migration",
         ));
     }
-    if previous.fields.iter().any(|(id, field)| {
-        schema
-            .fields
-            .get(id)
-            .is_some_and(|next| next.path != field.path)
-    }) {
+    if changed_field(previous, schema).is_some() {
         return Err(Error::Format(
             "Changing an existing field path requires a lifecycle migration",
         ));
     }
     Ok(())
+}
+
+/// The first field of both layouts whose stored values the next one cannot hold.
+fn changed_field(previous: &Schema, schema: &Schema) -> Option<FieldId> {
+    let mut fields = previous.fields.iter();
+    fields
+        .find(|(id, field)| {
+            let next = schema.fields.get(id);
+            next.is_some_and(|next| !next.keeps_values(field) || next.path != field.path)
+        })
+        .map(|(&id, _)| FieldId(id))
+}
+
+/// Finds a field whose stored values `plan` cannot hold without a migration.
+/// `prior` is the plan of a branch. Without it, the tables of the space count.
+pub fn changed_type(
+    snapshot: &Snapshot<'_>,
+    prior: Option<&ExecutablePlan>,
+    plan: &ExecutablePlan,
+) -> Result<Option<(RelationId, FieldId)>> {
+    let prior = prior.map(Schema::derive).transpose();
+    let prior = prior.map_err(Error::Format)?;
+    for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
+        let previous = match &prior {
+            Some(prior) => prior.get(&relation),
+            None => snapshot.catalog.schemas.get(&RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            }),
+        };
+        let field = previous.and_then(|previous| changed_field(previous, &schema));
+        if let Some(field) = field {
+            return Ok(Some((relation, field)));
+        }
+    }
+    Ok(None)
 }
 
 /// Fits a stored row to the next layout. Each value keeps its label, and only
@@ -2746,7 +2805,7 @@ fn convert_row(
         .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
     let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
     schema
-        .normalize_values(&mut fields)
+        .normalize_values(&mut fields, &row.field_labels)
         .map_err(Error::Format)?;
     row.fields = fields.into_owned();
     for (name, index) in &schema.indexes {
@@ -3167,6 +3226,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_headers_of_the_plans_come_from_their_index() {
+        let store = Store::open_in_memory().unwrap();
+        let explain = |form: &str, column| {
+            let sql = format!("{form} {PLAN_HEADERS}");
+            let rows = store.db.query(&sql, [], |row| row.get::<_, String>(column));
+            rows.unwrap()
+        };
+        assert_eq!(
+            explain("EXPLAIN QUERY PLAN", 3),
+            ["SCAN plans USING INDEX plans_header"]
+        );
+        let computed = explain("EXPLAIN", 1)
+            .into_iter()
+            .filter(|step| step.contains("Func"))
+            .collect::<Vec<_>>();
+        assert!(
+            computed.is_empty(),
+            "substr runs in the query: {computed:?}"
+        );
+    }
+
+    #[test]
     fn memory_uses_the_deployment_schema_with_an_in_memory_pager() {
         let dir = tempfile::tempdir().unwrap();
         let disk = Store::open(dir.path().join("space.sqlite")).unwrap();
@@ -3496,6 +3577,7 @@ mod tests {
         for failure in failures {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("lost");
+            let other = scattered(&dir.path().join("other"));
             let mut store = scattered(&path);
             fill(&mut store, 1, 100, b'a').unwrap();
             let mut before = store.reader().unwrap();
@@ -3519,8 +3601,16 @@ mod tests {
             let copy = |store: &Store| store.checkpointer().unwrap().backfill();
             let refused = probe::with_failed_fullfsync(failure, || copy(&store));
             assert!(matches!(refused, Err(Error::Sqlite(_))), "{refused:?}");
-            // Its connection still has the lost pages in memory.
-            assert_eq!(filled(&store.db, b'z'), 50);
+            // SQLite shares one page memory between the connections of a process,
+            // so another one can take the pages that this one has. It then reads
+            // the rows from the log.
+            other.db.batch("PRAGMA shrink_memory").unwrap();
+            assert_eq!(
+                b"abz".map(|byte| filled(&store.db, byte)),
+                [50, 50, 0],
+                "{failure:?}"
+            );
+            // The store does not know which pages stayed in memory.
             let refused = fill(&mut store, 100, 100, b'c');
             assert!(
                 matches!(refused, Err(Error::CheckpointClosed)),

@@ -227,6 +227,79 @@ fn mutation(
     assert_rejection(verify_plan(&changed).unwrap_err(), expected);
 }
 
+/// The runtime fills in the declared default of a field that a new row's
+/// record leaves out. Nothing else can use such a record.
+#[test]
+fn a_new_row_can_leave_out_a_field_with_a_default() {
+    let mut plan = fixture();
+    let creation = |record| {
+        instruction(
+            Some(ROW_REF),
+            Operation::RowCreate {
+                relation: RELATION,
+                site: SITE,
+                record,
+            },
+        )
+    };
+    plan.functions[0].effects.creates.insert(RELATION);
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = plan.functions[0].effects.clone();
+    plan.functions[0].body.instructions = vec![
+        instruction(Some(ROW), Operation::RecordNew { fields: vec![] }),
+        creation(ValueId(3)),
+    ];
+    mutation(&plan, OperandType, |plan| {
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.fields.get_mut(&FIELD).unwrap().default = None;
+    });
+    mutation(&plan, OperandType, |plan| {
+        let instructions = &mut plan.functions[0].body.instructions;
+        instructions[1] = instruction(Some(ROW), Operation::Copy { value: ValueId(3) });
+        instructions.push(creation(ValueId(4)));
+    });
+
+    // A nested block receives the record too, and can only create the row.
+    let next = |arguments| Exit::Branch {
+        target: Branch {
+            depth: 0,
+            kind: BranchKind::Continue,
+            arguments,
+        },
+    };
+    plan.functions[0].body.instructions[1] = instruction(
+        None,
+        Operation::Loop {
+            initial: vec![ValueId(3), ValueId(0)],
+            body: Box::new(Block {
+                parameters: vec![ROW, ROW],
+                result: None,
+                instructions: vec![creation(ValueId(0))],
+                exit: next(vec![ValueId(0), ValueId(1)]),
+            }),
+        },
+    );
+    let refused = |reason, change: &dyn Fn(&mut Block)| {
+        mutation(&plan, reason, |plan| {
+            let Operation::Loop { body, .. } =
+                &mut plan.functions[0].body.instructions[1].operation
+            else {
+                unreachable!()
+            };
+            change(body);
+        });
+    };
+    refused(OperandType, &|body| {
+        body.instructions = vec![instruction(
+            Some(ROW),
+            Operation::Copy { value: ValueId(0) },
+        )];
+    });
+    // The second parameter was a complete record in the first iteration.
+    refused(LoopSignature, &|body| {
+        body.exit = next(vec![ValueId(0), ValueId(0)]);
+    });
+}
+
 #[test]
 fn t_share_13_rejects_ambiguous_or_missing_role_targets() {
     let mut plan = fixture();
@@ -2782,6 +2855,54 @@ fn array_push_and_pop_use_the_length_and_optional_element_result_types() {
 }
 
 #[test]
+fn the_comparison_of_a_sort_takes_two_elements_and_then_its_captures() {
+    let mut plan = fixture();
+    let array = TypeId(plan.types.len() as u32);
+    let elements_first = TypeId(array.0 + 1);
+    let captures_first = TypeId(array.0 + 2);
+    let signature = |parameters| TypeDef::Signature {
+        parameters,
+        result: INT,
+    };
+    plan.types.extend([
+        TypeDef::Array { element: INT },
+        signature(vec![INT, INT, STRING]),
+        signature(vec![STRING, INT, INT]),
+    ]);
+    let captured = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "".into() },
+    });
+    let compare = FunctionId(plan.functions.len() as u32);
+    let mut comparison = function(elements_first, vec![INT, INT, STRING], FunctionKind::Pure);
+    // This parameter is an element in either order.
+    comparison.body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+    plan.functions.push(comparison);
+    let caller = &mut plan.functions[2];
+    caller.calls.insert(compare);
+    caller.body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: captured }),
+        instruction(Some(array), Operation::ArrayNew { elements: vec![] }),
+        instruction(
+            Some(array),
+            Operation::ArraySort {
+                array: ValueId(1),
+                compare,
+                captures: vec![ValueId(0)],
+            },
+        ),
+    ];
+    mutation(&plan, FunctionSignature, |changed| {
+        let comparison = &mut changed.functions[compare.0 as usize];
+        comparison.signature = captures_first;
+        comparison.body.parameters = vec![STRING, INT, INT];
+    });
+}
+
+#[test]
 fn resolving_a_live_input_row_keeps_its_write_contract() {
     let mut plan = fixture();
     let caller = &mut plan.functions[0];
@@ -4665,6 +4786,7 @@ fn every_rejection_rule_has_a_mutation() {
         refuses_forged_reference_literals,
         schema_and_reference_mutations,
         query_export_and_template_mutations,
+        charges::a_reviewed_press_discloses_each_column_that_it_sends,
         bound_mark_must_match_direct_and_reference_bindings,
         all_handler_observations_are_required_directly_and_two_calls_down,
         recursive_calls_use_declared_contracts_and_check_argument_mapping,
@@ -6086,6 +6208,104 @@ fn private_detail_editor_requires_a_single_verified_write_destination() {
 }
 
 #[test]
+fn a_value_of_the_row_goes_with_files_and_with_a_selection() {
+    let mut plan = text_editor_plan(Scope::PerUser);
+    let base = plan.types.len() as u32;
+    let [selection, blob, file, files, shifted, argument] =
+        [0, 1, 2, 3, 4, 5].map(|i| TypeId(base + i));
+    let record = |types: &[TypeId]| TypeDef::Record {
+        fields: (0..).zip(types.iter().map(|&ty| field(ty))).collect(),
+    };
+    plan.types.extend([
+        record(&[NUMBER, BOOL, NUMBER, NUMBER]),
+        TypeDef::Blob,
+        record(&[blob, STRING]),
+        TypeDef::Array { element: file },
+        TypeDef::Record {
+            fields: (1..)
+                .zip([NUMBER, BOOL, NUMBER, NUMBER].map(field))
+                .collect(),
+        },
+        TypeDef::Row {
+            fields: [(FIELD, field(files))].into(),
+        },
+    ]);
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument, ROW_REF, WRITABLE],
+        result: UNIT,
+    };
+    plan.functions[0].body.parameters[0] = argument;
+    plan.handlers.get_mut(&HANDLE).unwrap().argument_row_type = argument;
+    // The event sends each name, and the last field takes a value of the row.
+    let verified = |event: &str, sent: &[(TypeId, &str)], row: bool| {
+        let mut plan = plan.clone();
+        let mut fields: Vec<_> = sent.iter().map(|&(ty, _)| field(ty)).collect();
+        let mut arguments: Vec<_> = sent
+            .iter()
+            .map(|&(_, name)| EventArgument::Payload { name: name.into() })
+            .collect();
+        if row {
+            fields.push(field(STRING));
+            arguments.push(EventArgument::Column { field: FIELD });
+        }
+        plan.types[argument.0 as usize] = TypeDef::Row {
+            fields: (0..).map(FieldId).zip(fields).collect(),
+        };
+        let binding = EventBinding {
+            target: EventBindingTarget::Handler { handler: HANDLE },
+            argument_row_type: argument,
+            arguments: (0..).map(FieldId).zip(arguments).collect(),
+            lookups: vec![],
+            session_reads: Default::default(),
+            prediction: Prediction::ConfirmedOnly,
+        };
+        let tag = if event == "cf-files" {
+            "cf-file"
+        } else {
+            "cf-code-editor"
+        };
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: tag.into(),
+            properties: Default::default(),
+            children: vec![],
+            events: [(event.into(), binding)].into(),
+        };
+        verify_plan(&plan).map(|_| ())
+    };
+    const FILES: &str = "cf-files";
+    const SELECTION: &str = "cf-selection-change";
+    let moved = [
+        (NUMBER, "to"),
+        (NUMBER, "version"),
+        (BOOL, "hasUnconfirmedBefore"),
+    ];
+    for (event, sent, row) in [
+        (FILES, &[(files, "files")][..], false),
+        (FILES, &[(files, "files")], true),
+        (SELECTION, &[(selection, "detail")], false),
+        (SELECTION, &[(NUMBER, "from")], true),
+        (SELECTION, &moved, true),
+    ] {
+        verified(event, sent, row).unwrap_or_else(|e| panic!("{event} {sent:?}: {e:?}"));
+    }
+    for (event, sent, row) in [
+        (FILES, &[(files, "files"), (files, "files")][..], false),
+        (FILES, &[(files, "other")], true),
+        (FILES, &[(STRING, "files")], true),
+        (FILES, &[], true),
+        (SELECTION, &[(selection, "detail")], true),
+        (SELECTION, &[(STRING, "detail")], false),
+        (SELECTION, &[(file, "detail")], false),
+        (SELECTION, &[(shifted, "detail")], false),
+        (SELECTION, &[(BOOL, "from")], true),
+        (SELECTION, &[(STRING, "text")], true),
+        (SELECTION, &[], true),
+    ] {
+        assert_rejection(verified(event, sent, row).unwrap_err(), InvalidEventBinding);
+    }
+}
+
+#[test]
 fn a_finder_hands_a_handler_one_principal_and_holds_no_children() {
     let mut plan = text_editor_plan(Scope::PerUser);
     let principal = TypeId(plan.types.len() as u32);
@@ -6132,6 +6352,31 @@ fn a_finder_hands_a_handler_one_principal_and_holds_no_children() {
         finder("cf-principal-input", "cf-change", pick("value")),
     );
     verify_plan(&input).unwrap();
+    // A value of the row can go with it, and a second value of the event cannot.
+    let mut wider = input.clone();
+    let TypeDef::Row { fields } = &mut wider.types[argument.0 as usize] else {
+        unreachable!()
+    };
+    let (second, third) = (FieldId(FIELD.0 + 1), FieldId(FIELD.0 + 2));
+    fields.insert(second, field(STRING));
+    let mut both = pick("value");
+    both.arguments
+        .insert(second, EventArgument::Column { field: FIELD });
+    root(
+        &mut wider,
+        finder("cf-principal-input", "cf-change", both.clone()),
+    );
+    verify_plan(&wider).unwrap();
+    mutation(&wider, InvalidEventBinding, |p| {
+        let TypeDef::Row { fields } = &mut p.types[argument.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(third, field(principal));
+        let name = "value".into();
+        both.arguments
+            .insert(third, EventArgument::Payload { name });
+        root(p, finder("cf-principal-input", "cf-change", both.clone()));
+    });
     // It is read from the pick and from nothing else the event could hold,
     // and no other event of either control carries one.
     for (tag, event, name) in [
@@ -6695,6 +6940,19 @@ fn exchange_verifies_the_policy_reference_and_bound_code_after_round_trip() {
     mutation(&plan, InvalidPolicy, |p| {
         p.interface.transformations.get_mut(&id).unwrap().symbol = "relay".into()
     });
+
+    // The host's own measurement endorses the operation. A plan cannot.
+    let hash = executable_hash(&plan).unwrap();
+    let mut installed = InstalledPlan::from_executable(plan, hash).unwrap();
+    assert!(!installed.endorses_operations());
+    installed.endorse_operations(hash, &[[0; 32]]).unwrap();
+    assert!(!installed.endorses_operations());
+    installed.endorse_operations(hash, &[binding]).unwrap();
+    assert!(installed.endorses_operations());
+    assert!(installed.verified().endorsed_operation(id).is_some());
+    let other = installed.endorse_operations(PlanHash([0; 32]), &[binding]);
+    assert!(matches!(other, Err(PlanRejection::HashMismatch)));
+    assert!(!installed.endorses_operations());
 }
 
 #[test]
@@ -6745,6 +7003,8 @@ fn templates_accept_only_known_html_components_and_drawings() {
         ("script", false),
         ("foreignObject", false),
         ("a", false),
+        ("image", false),
+        ("use", false),
     ] {
         plan.templates.get_mut(&TEMPLATE).unwrap().root =
             element("svg", vec![element(child, vec![])]);
@@ -6850,7 +7110,8 @@ fn drawings_take_checked_holes_regions_and_lists() {
         ("role", SinkClass::Attribute, false),
         ("style", SinkClass::Attribute, false),
         ("href", SinkClass::Attribute, false),
-        ("transform", SinkClass::Attribute, false),
+        ("transform", SinkClass::Attribute, true),
+        ("fill-rule", SinkClass::Attribute, false),
         ("class", SinkClass::Attribute, false),
         ("fill", SinkClass::Style, false),
         ("fill", SinkClass::Text, false),
@@ -6961,6 +7222,25 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
     }
 }
 
+/// The server runs the handler that receives an answer without the session that
+/// made the request. So a new plan may not let this handler do anything. A space
+/// that has such a plan still opens.
+#[test]
+fn a_new_plan_has_no_receiver_with_state_or_effects() {
+    let idle = fixture();
+    assert_eq!(verify_plan(&idle).unwrap().admit_new(), Ok(()));
+    let mut writes = idle.clone();
+    let receiver = writes.handlers.get_mut(&RECEIVE).unwrap();
+    receiver.effects.creates.insert(RELATION);
+    let mut binds = idle.clone();
+    binds.effects.get_mut(&EFFECT).unwrap().receiver = HANDLE;
+    assert_eq!(binds.handlers[&HANDLE].effects, Default::default());
+    for plan in [writes, binds] {
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new(), Err(InvalidBinding));
+    }
+}
+
 /// Whether a space takes this plan as a new one.
 fn admits_new(plan: &ExecutablePlan) -> bool {
     verify_plan(plan).is_ok_and(|plan| plan.admit_new().is_ok())
@@ -7044,6 +7324,31 @@ fn t_client_39_elements_take_only_the_attributes_listed_for_them() {
     }
 }
 
+/// The host draws a field for the address of a picture, and requests what the
+/// person puts in it. A plan names no part of that field, also a stored one.
+#[test]
+fn t_client_26_a_plan_cannot_set_the_address_field_of_a_file_picker() {
+    for (name, valid) in [
+        ("address", false),
+        ("value", false),
+        ("addPicture", false),
+        ("add-picture", false),
+        ("transfer", false),
+        ("downloadUrl", false),
+        ("name", true),
+        ("aria-label", true),
+    ] {
+        let plan = plan_with_constants(&[name], |properties| TemplateNode::Component {
+            component: "cf-file".into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties,
+        });
+        assert_eq!(admits_new(&plan), valid, "{name}");
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+    }
+}
+
 /// A space verifies its stored plans whenever it opens, so a plan from an
 /// earlier compiler must verify even where a new one is refused.
 #[test]
@@ -7065,6 +7370,47 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
     }
 
     let hole = HoleId(0);
+    // Components and properties that no client draws.
+    for (tag, bound, new) in [
+        ("cf-link-preview", &["url"][..], false),
+        ("cf-link-preview", &[][..], false),
+        (
+            "cf-cfc-authorship",
+            &["value", "author", "avatar"][..],
+            false,
+        ),
+        ("cf-cfc-authorship", &["value", "author"][..], true),
+    ] {
+        let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
+            component: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties: PlanTable::from_iter(
+                bound
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, id)| (Text::from(*name), Attribute::Hole { hole: HoleId(id) })),
+            ),
+        });
+        let holes = &mut plan.templates.get_mut(&TEMPLATE).unwrap().holes;
+        for (name, id) in bound.iter().zip(0..) {
+            let sink = SinkClass::ComponentProperty {
+                property: (*name).into(),
+            };
+            let field = FIELD;
+            holes.insert(
+                HoleId(id),
+                Hole {
+                    field,
+                    ty: INT,
+                    sink,
+                },
+            );
+        }
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new().is_ok(), new, "{tag} {bound:?}");
+    }
+
     let source = [(Text::from("src"), Attribute::Hole { hole })];
     for component in [false, true] {
         for (file, sink, stored, new) in [
@@ -7163,63 +7509,8 @@ fn attribute_holes_on_components_take_only_the_common_attributes() {
 }
 
 #[test]
-fn previews_accept_only_https_with_public_host_syntax_and_nonzero_ports() {
-    for url in [
-        "http://example.org",
-        "/local",
-        "https://example.org:0",
-        "https://example.org:65536",
-        "https://localhost",
-        "https://a.localhost",
-        "https://example.local",
-        "https://metadata.google.internal",
-        "https://router.home",
-        "https://router.home.arpa",
-        "https://127.0.0.1",
-        "https://127.255.1.9",
-        "https://127.1",
-        "https://0177.0.0.1",
-        "https://0x7f.0.0.0x1",
-        "https://2130706433",
-        "https://169.254.169.254",
-        "https://10.0.0.1",
-        "https://172.16.0.1",
-        "https://172.31.255.255",
-        "https://192.168.1.1",
-        "https://100.64.0.0",
-        "https://100.127.255.255",
-        "https://0.0.0.0",
-        "https://[::]",
-        "https://[::1]",
-        "https://[fe80::1]",
-        "https://[febf::1]",
-        "https://[fc00::1]",
-        "https://[fdff::1]",
-        "https://[::ffff:127.0.0.1]",
-        "https://[::ffff:8.8.8.8]",
-        "https://[2606:4700::1111]:0",
-        "https://example.org@localhost",
-        "https://localhost.",
-    ] {
-        assert!(!safe_preview_url(url), "{url}");
-    }
-    for url in [
-        "https://example.org",
-        "HTTPS://Example.org:443/a?b",
-        "https://8.8.8.8",
-        "https://[2606:4700::1111]:8443/",
-    ] {
-        assert!(safe_preview_url(url), "{url}");
-    }
-}
-
-#[test]
-fn static_component_properties_check_preview_urls_and_guest_capabilities() {
+fn static_component_properties_check_styles_and_guest_capabilities() {
     for (tag, name, text, valid) in [
-        ("cf-link-preview", "url", "https://example.org/", true),
-        ("cf-link-preview", "URL", "https://localhost", false),
-        ("cf-link-preview", "url", "http://example.org", false),
-        ("cf-link-preview", "url", "https://169.254.169.254", false),
         ("cf-iframe", "script", "x", false),
         ("cf-iframe", "srcdoc", "x", false),
         ("cf-input", "oninput", "x", false),

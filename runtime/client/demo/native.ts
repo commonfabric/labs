@@ -59,7 +59,7 @@ const host = new RowClientHost({
   renderer: {
     components: componentBindings,
     files: sub.instance && sub.branch === undefined
-      ? fileSession(new URL(origin), token, sub.space, sub.instance)
+      ? fileSession(new URL(origin), () => token, sub.space, sub.instance)
       : undefined,
     onRefused: () => console.warn("Action refused"),
   },

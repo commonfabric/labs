@@ -691,12 +691,6 @@ fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
         (hash(&next), source.bundle_hash)
     });
     assert_eq!(store.succession_history(lineage).unwrap(), versions);
-    let mut reader = store.reader().unwrap();
-    let mut before = |plan| reader.read(|s| s.versions_before(lineage, plan)).unwrap();
-    assert_eq!(before(versions[2].0), [versions[1].0, versions[0].0]);
-    assert!(before(versions[0].0).is_empty());
-    assert!(before(hash(&child())).is_empty());
-    drop(reader);
     let key = SigningKey::from_seed(&[7; 32]);
     let statement = |from: usize, to: usize| {
         Succession {

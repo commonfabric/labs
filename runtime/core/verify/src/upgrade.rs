@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel as kernel;
 
-use crate::{PlanSchema, VerifiedPlan, verify_plan};
+use crate::{PlanSchema, VerifiedPlan, plan::StoredTypes, verify_plan};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compare;
@@ -554,8 +554,10 @@ fn compare_plans(
             }
         }
     }
+    let stored = StoredTypes::new(old, new);
     for &id in new.relations.keys() {
-        report.relation(input, recompiled, locks, id, transformed.contains(&id))?;
+        let moved = transformed.contains(&id);
+        report.relation(input, recompiled, locks, &stored, id, moved)?;
     }
     Ok(report)
 }
@@ -566,6 +568,7 @@ impl UpgradePlan {
         input: &UpgradeCheckInput<'_>,
         recompiled: Option<&VerifiedPlan<'_>>,
         locks: LockUpgradeInput<'_>,
+        stored: &StoredTypes<'_>,
         id: RelationId,
         transformed: bool,
     ) -> Result<(), UpgradeRejection> {
@@ -621,7 +624,7 @@ impl UpgradePlan {
                 if !mapped
                     && (base.ty.optional && !slot.ty.optional
                         || base.nested_path != slot.nested_path
-                        || !old.accepts_export(base.ty.ty, new, slot.ty.ty))
+                        || !stored.accepts(base.ty.ty, slot.ty.ty))
                 {
                     return Err(IncompatibleTypeWithoutMigration(target));
                 }

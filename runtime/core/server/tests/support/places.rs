@@ -13,6 +13,7 @@ use std::{
 
 use commonfabric_core_abi::describe::Described;
 use commonfabric_core_abi::peer::ForwardedSession;
+use commonfabric_core_client::{Condition, Save, SourceBundle};
 use commonfabric_core_exec::space_instance::Role;
 use commonfabric_core_identity::{Delegation, Kind, Scope};
 use commonfabric_core_ir::{
@@ -109,6 +110,8 @@ pub use Answer::*;
 enum Act {
     /// Calls a verb with these fields.
     Call(Json),
+    /// Saves a new version of the pattern that the page uses.
+    Save(String),
     /// Reads an output.
     Read,
     /// Looks at the page of the instance, which shows the pattern's own page.
@@ -146,6 +149,14 @@ pub fn call(person: Person, verb: &'static str, event: Json) -> Step {
         answer: Done,
         gaps: vec![],
         away: None,
+    }
+}
+
+/// The owner saves another version of the pattern after creating the page.
+pub fn save(source: String) -> Step {
+    Step {
+        act: Act::Save(source),
+        ..call(Owner, "save", Json::Null)
     }
 }
 
@@ -252,6 +263,7 @@ impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { person, export, .. } = self;
         match &self.act {
+            Act::Save(_) => write!(f, "the owner saves a new version"),
             Act::Call(event) => write!(f, "{person:?} calls {export} with {event}"),
             Act::Read => write!(f, "{person:?} reads {export}"),
             Act::Look => write!(f, "{person:?} looks at the page"),
@@ -464,6 +476,7 @@ impl Stage {
         let instead = gap.map(|(_, answer, _)| answer);
         let expected = instead.unwrap_or(&step.answer);
         let answer = match &step.act {
+            Act::Save(source) => self.save(source).await,
             Act::Call(event) => self.calls(step, event, true).await,
             Act::Read | Act::Look => {
                 let better = instead.map(|_| &step.answer);
@@ -611,6 +624,34 @@ impl Stage {
                 .windows(text.len())
                 .any(|part| part == text.as_bytes())
         })
+    }
+
+    /// Saves against the lock of the pattern itself, wherever its page runs.
+    async fn save(&mut self, source: &str) -> Answer {
+        self.events += 1;
+        let (host, pattern) = self.at(false);
+        let mut owner = host.client(OWNER).await;
+        let description = owner.describe(&pattern.instance).await.unwrap();
+        let hash = description["plan_hash"].as_str().unwrap();
+        let hash = hex::decode(hash).unwrap().try_into().unwrap();
+        let current = owner.source(&pattern.base, hash).await.unwrap();
+        let lock = current["lock"].as_str().unwrap().as_bytes().to_vec();
+        let text = source.replace("OWNER", key(OWNER).did().as_ref());
+        let save = Save {
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), text)].into(),
+                lock: Some(lock),
+            },
+            condition: Condition::Revision(1),
+            check: false,
+            update_lock: true,
+            edits: vec![],
+            event_id: [self.events; 32],
+        };
+        let saved = owner.send_save(&pattern.base, save).await.unwrap();
+        assert_eq!(saved["status"], "committed", "{saved}");
+        Done
     }
 
     /// Sends the call of `step` to the page, or to the pattern itself.
@@ -796,6 +837,7 @@ impl Rows {
                     self.fields.entry(*id).or_default().extend(shown);
                 }
                 Edit::Existence(_) => {}
+                Edit::Reason(reason) => assert_eq!(*reason, None, "a list failed"),
             }
         }
     }

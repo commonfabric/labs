@@ -10,7 +10,6 @@ use crate::{
         application::{Controls, bindings},
         create::Shared,
         engine::{BrowserFrames, Engine},
-        follow,
         restore::Journal,
         routing::{RuleCause, RuleWriter},
         views::members_label,
@@ -318,8 +317,11 @@ impl Delivered {
 
 /// The event that a call becomes in the called space.
 pub(in crate::directory::application) struct Received<'a> {
-    /// The session that made the call, if its grant limits the call.
-    pub session: Option<&'a Peer>,
+    /// The session that made the call, if its grant limits the call. Any other call
+    /// has a session of this server, with the access that its person has now. An
+    /// instance that the call creates stores the identifier of the session, so the
+    /// session stays the same when the event is prepared again.
+    pub session: &'a Peer,
     pub key: &'a [u8],
     pub session_key: &'a str,
     pub argument: &'a Datum,
@@ -473,10 +475,10 @@ impl Execution<'_> {
         // A branch, a rule and an edit in the same event do not have a way to
         // wait for another space yet.
         let (Some(live), Input::Verb(peer, _, _, Origin::Live(_))) = (self.live, input) else {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Unsupported(Unsupported::Call));
         };
         if paired || installed.branch.is_some() || self.request.is_some() {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::Unsupported(Unsupported::Call));
         }
         live.application
             .directory
@@ -570,7 +572,7 @@ impl Execution<'_> {
             let ty = types.get(&FieldId(slot)).ok_or(ReasonClass::Invalid)?;
             // References and files do not cross yet.
             if !portable(value) {
-                return Err(ReasonClass::Policy);
+                return Err(ReasonClass::Unsupported(Unsupported::Argument));
             }
             let packed = Field::pack(plan, ty, value, labels)?;
             fields.insert(
@@ -915,12 +917,15 @@ impl Live {
             Source::Event(_) => return None,
         };
         // The page sends the session's fields with its event.
-        let session = Core::session_inputs(&event.session_values, &public, &Default::default())?;
-        if let Some((_, value)) = session
-            .iter()
+        let tab = Core::tab_values(&event.session_values, &public, &Default::default())?;
+        if let Some((_, value)) = (tab.fields.iter())
             .find(|((key, field), _)| key.relation == column.relation && *field == column.field)
         {
             return Some(value.instances());
+        }
+        if let Some(rows) = tab.lists.get(&column.relation) {
+            let named = rows.iter().filter_map(|row| row.fields.get(&column.field));
+            return Some(named.flat_map(Datum::instances).collect());
         }
         let rows = state.world.rows.iter();
         let rows = rows.filter(|(key, _)| key.relation == column.relation);
@@ -928,15 +933,37 @@ impl Live {
         Some(named.flat_map(Datum::instances).collect())
     }
 
-    /// Whether the called pattern reads the caller's Home space.
-    pub(in crate::directory) fn call_reads_home(&self, delivery: &Delivery) -> HostResult<bool> {
-        let id = Id::from_bytes(delivery.call.instance);
+    /// Whether the called verb reads the caller's Home space, or `None` if no
+    /// part of the called pattern does.
+    pub(in crate::directory) fn call_reads_home(
+        &self,
+        delivery: &Delivery,
+    ) -> HostResult<Option<bool>> {
+        let call = &delivery.call;
+        let id = Id::from_bytes(call.instance);
         let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
         let program = match row {
             Some(row) => self.program(row.plan)?,
             None => None,
         };
-        Ok(program.is_some_and(|program| reads_home(program.declaration().plan.executable())))
+        let Some(program) = &program else {
+            return Ok(None);
+        };
+        let provider = program.declaration();
+        let plan = provider.plan.executable();
+        if !reads_home(plan) {
+            return Ok(None);
+        }
+        let (interface, verb) = (InterfaceId(call.interface), VerbId(call.verb));
+        let source = delivery.program.as_ref().ok();
+        let receiver = source
+            .and_then(|source| provider.receiver(&source.declaration(), interface, verb))
+            // A verb that does not take the arguments does not run.
+            .filter(|receiver| receiver.fits);
+        let handler = receiver.and_then(|receiver| plan.handlers.get(&receiver.export.handler));
+        Ok(Some(handler.is_some_and(|handler| {
+            super::super::root::handler_reads_home(plan, handler)
+        })))
     }
 
     /// The readers of another space's unlabeled data, or `None` while it has
@@ -1005,7 +1032,8 @@ impl Live {
         mut edits: Option<Edits>,
     ) -> HostResult<(Self, Option<Outcome>)> {
         if !peer.active() || peer.verified.live(now()).is_err() {
-            return Ok((self, Some(rejected(ReasonClass::Policy))));
+            let ended = ReasonClass::ENDED;
+            return Ok((self, Some(rejected(ended))));
         }
         if effects
             .membership
@@ -1135,17 +1163,12 @@ impl Live {
     }
 
     /// The plan with the names of its lock, or `None` if the space no longer has
-    /// its source or this build refuses the plan.
+    /// the lock or this build refuses the plan.
     pub(in crate::directory) fn program(
         &self,
         hash: PlanHash,
     ) -> HostResult<Option<super::super::compose::Program>> {
-        let Some(files) = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.source_bundle(hash))?
-            .and_then(|bundle| bundle.files)
-        else {
+        let Some(lock) = self.core.plan_lock(hash)? else {
             return Ok(None);
         };
         let assets = match self.application.assets(self.core.store(), hash) {
@@ -1158,9 +1181,7 @@ impl Live {
             assets => assets?,
         };
         Ok(super::super::compose::Program::installed(
-            assets,
-            hash,
-            &files.lock,
+            assets, hash, &lock,
         ))
     }
 
@@ -1262,14 +1283,9 @@ impl Live {
             Some(peer) => peer.access(&self),
             None => self.core.role(actor),
         };
-        if let Some(peer) = session {
-            let plan = provider.plan.executable();
-            if !follow::permits(Some(&self.core), &peer.verified, plan, verb) {
-                return Ok((self, Delivered::refused(ReasonClass::NotFound)));
-            }
-            if peer.verified.live(now()).is_err() {
-                return Ok((self, Delivered::refused(ReasonClass::Policy)));
-            }
+        if session.is_some_and(|peer| peer.verified.live(now()).is_err()) {
+            let ended = ReasonClass::ENDED;
+            return Ok((self, Delivered::refused(ended)));
         }
         let installed = self.installation(id, actor, row.plan)?;
         let Some(installed) = installed else {
@@ -1279,9 +1295,18 @@ impl Live {
         if session.is_some_and(|peer| self.readable_instance(peer, id, None).is_none()) {
             return Ok((self, Delivered::refused(ReasonClass::NotFound)));
         }
+        if let Some(peer) = session
+            && let Err(class) = self.verb_access(peer, verb.0, provider.plan.executable())
+        {
+            return Ok((self, Delivered::refused(class)));
+        }
         if role.is_none_or(|role| role < required) || !self.core.admits_verb(actor, Some(required))
         {
-            return Ok((self, Delivered::refused(missing_role(required, role))));
+            let class = match session {
+                Some(peer) => peer.missing_role(&self, required),
+                None => ReasonClass::missing_role(role, required),
+            };
+            return Ok((self, Delivered::refused(class)));
         }
         if !receiver.fits {
             let answer = Answer::unchanged(Disposition::PlanChanged);
@@ -1307,8 +1332,8 @@ impl Live {
             delegated: session.is_some_and(|peer| peer.session.acts_for),
             signer: &call.session_key,
         };
-        if !self.system_admits(&registry, row.plan, call.instance, verb.0, acting) {
-            return Ok((self, Delivered::refused(ReasonClass::Policy)));
+        if let Err(class) = self.system_admits(&registry, row.plan, call.instance, verb.0, acting) {
+            return Ok((self, Delivered::refused(class)));
         }
         let mut labels = LabelDictionary::new();
         let received = receiver.arguments;
@@ -1328,7 +1353,8 @@ impl Live {
                     matches!(&*key.value, Value::Text(key) if *key == call.session_key.as_str().into())
                 })
         {
-            return Ok((self, Delivered::refused(ReasonClass::Policy)));
+            let refused = ReasonClass::Unsupported(Unsupported::Proposal);
+            return Ok((self, Delivered::refused(refused)));
         }
         let mut request = None;
         if registry.harness_target(call.instance).is_some() {
@@ -1360,6 +1386,17 @@ impl Live {
             )?;
             self.core = resume(store)?;
         }
+        let own;
+        let caller = match session {
+            Some(session) => session,
+            None => {
+                let Ok(peer) = Peer::detached(actor) else {
+                    return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
+                };
+                own = peer;
+                &*own
+            }
+        };
         self = self.with_ingress()?;
         let time = self.application.sequencing.event_time(self.core.store())?;
         let entry = match self
@@ -1390,7 +1427,7 @@ impl Live {
         execution.request = request;
         let prepared = execution.run(
             Input::Call(&Received {
-                session,
+                session: caller,
                 key: &delivery.key,
                 session_key: &call.session_key,
                 argument: &argument,

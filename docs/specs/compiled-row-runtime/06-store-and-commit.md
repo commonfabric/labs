@@ -260,7 +260,7 @@ CREATE TABLE upstream_watermarks (
 | `upstream_watermarks` | Each foreign export's last absorbed generation, source batch number, source space-partition position, durable export revision, next expiry or date-bucket bound, and transitive authority positions (STORE-87) | This module, read by [12](12-across-spaces-and-servers.md) |
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
-| `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82) | [03](03-compiler-and-plan.md) |
+| `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82). The index `plans_header` holds the start of each executable with its lineage. If building the index exceeds the bulk commit limit, the store records `plans_header_too_large` in `meta` and reads the headers from the table on each open. | [03](03-compiler-and-plan.md) |
 | `text_ops` | The committed edits of each text field: the row, the field, the version, the changes, and the position | [05](05-data-model.md) |
 | `anchors` | Each stored anchor by the text field it names, with its offset and side | [05](05-data-model.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
@@ -302,7 +302,8 @@ runs.
   is compared only with keys of the same principal and the same target. An
   event whose principal, target, and retry key match a recorded event is a
   redelivery: the handler does not run, and the sender receives the recorded
-  outcome. The same key from another principal or for another target is a
+  outcome. Its reason can be less exact than that of the first answer
+  (CALL-14). The same key from another principal or for another target is a
   new action.
 - **STORE-16.** An event with no matching record is a new action, whatever
   its content. Two events with identical arguments are two actions.
@@ -371,9 +372,13 @@ bounded (CORE-111), so the time one batch can take is bounded.
   allocator row, outbox entries, and rule firings. A refused or faulted
   event contributes none of them. It writes its outcome and nothing else.
   An event with a row that its table cannot hold is refused with
-  `unavailable`. Such a row lacks a required field, or has a value of another
+  `unsupported`. Such a row lacks a required field, or has a value of another
   type, a field that the table does not have, or not one visibility class for
-  each index.
+  each index. An input whose value comes from a wish or from another instance
+  has a label and no value in the row, which does not lack that field. If a
+  later save gives the field no such source, the row keeps the label until a
+  handler writes a value. If the save gives the required field a default, that
+  is its value.
 - **STORE-24.** A batch is an optimization. Its rows, labels, refusals,
   outcomes, and the firings of rules that fire for each occurrence are those
   of the same events committed one at a time in the same order. A rule that
@@ -887,9 +892,9 @@ Every table that only grows has a rule that shortens it.
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
   record is kept. A trim advances the floor by age on SERVER-16's clock
   (never by batch count alone, and never past any batch $B > B_{\text{render}}$
-  needed under STORE-31 by an open session's still-valid `render_seq`
-  delivery within `render_validity_ms`, CLIENT-68, so another principal's
-  private writes cannot shorten a confirmed render's lifetime, and never past
+  needed under STORE-31 by an open session's `render_seq` delivery no older
+  than `render_validity_ms`, CLIENT-68, so another principal's private writes
+  cannot take away the state that the record of a refusal holds, and never past
   the oldest batch that sent a request which has not expired and whose answer
   is not applied, since the answer runs in the plan that this batch records)
   and removes,
@@ -899,16 +904,25 @@ Every table that only grows has a rule that shortens it.
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does. The expiry of a request bounds how long it holds the floor,
+  content does. No event and no query waits for a trim that it caused. A trim
+  starts after the turn that finds old history, when nobody has used the space
+  for a second. A space that is always in use gets one short trim each second.
+  A trim that cannot go on comes again a minute later, also if nobody uses the
+  space.
+  The expiry of a request bounds how long it holds the floor,
   also in a space that no connector serves. An answer whose batch is gone does
   not run and settles alone. A row that waits for it takes the error of an
   expired request, so its view can ask again.
-- **STORE-65.** Both the retry window and the reviewed-render validity
-  window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
+  The history window is 30 days unless the deployment states another. A
+  removed row, an earlier value of a field and the rows of a removed instance
+  leave the space's file when the window has passed. An open branch keeps the
+  history that it began from, and the owner's list of branches says so.
+- **STORE-65.** Both the retry window and `render_validity_ms`
+  ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as
-  STORE-17 lets its event arrive and the historical render state needed by
-  CLIENT-72 is kept throughout `render_validity_ms` independent of private
-  activity in other partitions.
+  STORE-17 lets its event arrive, and the state that a delivery showed is kept
+  for the record of a refusal (CLIENT-72) throughout `render_validity_ms`,
+  independent of private activity in other partitions.
 - **STORE-66.** An integrity record is removed from the dictionary when no
   stored row and no retained log record refers to it. Confidentiality
   classes are kept.
@@ -1197,10 +1211,19 @@ after the database is closed and reopened.
   sequencer starts another while the sync is in flight is decided by the
   sustained-load figures, and it makes STORE-28 discard more than one
   batch.
-- **The retention windows.** The history window and the retry window have
-  no chosen values. Undo and owner recovery in
-  [Lifecycle and migration](13-lifecycle-and-migration.md) depend on the
-  first.
+- **The retry window** has no chosen value.
+- **A lifetime that a pattern declares.** The history window is one time for
+  a whole space. A value whose label has an expiry stops being readable at
+  that time (LABEL-64), but STORE-64 keeps its earlier copies until the
+  window has passed. How an author declares a lifetime, and whether the
+  history of such a value goes with it, is not designed.
+- **Verifying a store after a deletion.** The store keeps no hash chain
+  (STORE-2), so a deletion breaks none today. The signatures in the batch
+  log do go with their records, and what was signed before the history floor
+  can then no longer be checked. A scheme that makes the store verifiable has
+  to say what remains of a deleted value, so that the rest can still be
+  checked and nobody can recover or guess the value from what remains. A
+  plain digest of a short value can be guessed.
 - **When a relation is loaded.** STORE-38 loads on a pass or a join. A
   relation that receives many keyed lookups and is never scanned stays in
   SQLite. Whether a count of lookups should also load it is decided by the

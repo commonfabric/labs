@@ -482,8 +482,16 @@ pub struct World {
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
     pub instance_members: PlanTable<Id, (Text, super::MemberSnapshot)>,
-    /// Authenticated viewer, effective role and source space audience for each handle.
-    pub instance_roles: PlanTable<Id, (Text, commonfabric_core_store::schema::Role, TimedLabel)>,
+    /// Authenticated viewer, their own role if they have one, and source space audience
+    /// for each handle. A viewer can read for a person without a role (IDENT-24).
+    pub instance_roles: PlanTable<
+        Id,
+        (
+            Text,
+            Option<commonfabric_core_store::schema::Role>,
+            TimedLabel,
+        ),
+    >,
     pub references: RowTable<ReferenceRead>,
     /// Exact deferred leaves in a strict, query-local member projection.
     /// Projecting such a leaf refuses the read. Nothing is stored at this address.
@@ -508,10 +516,7 @@ pub struct World {
     /// Reader-scoped targets for parameterized queries. The client receives
     /// the projected result, never a provider's private execution frame.
     #[cfg(not(target_arch = "wasm32"))]
-    pub member_queries: PlanTable<
-        (Id, InterfaceId),
-        PlanTable<crate::eval::member::Member, Rc<crate::eval::member::QuerySource>>,
-    >,
+    pub member_queries: PlanTable<(Id, InterfaceId), crate::eval::member::QuerySources>,
     /// Bind a list input to the same projected value as a direct field read.
     #[cfg(not(target_arch = "wasm32"))]
     pub member_arrays: PlanTable<InputId, ArraySource>,
@@ -633,21 +638,26 @@ pub enum Change {
 
 impl Change {
     /// Replays in event order, retaining removed anchors until all moves have resolved.
+    /// A tab can have removed a row since a handler moved it, and then the
+    /// others stay where they are.
     pub(super) fn reorder(&self, keys: &mut Vec<RowKey>) {
         match self {
             Self::Create(key, _) => keys.push(key.clone()),
             Self::MoveAfter(key, anchor) => {
-                let index = keys.iter().position(|k| k == key).expect("live row");
+                let place = |keys: &[RowKey], row| keys.iter().position(|k| k == row);
+                let Some(index) = place(keys, key) else {
+                    return;
+                };
                 let row = keys.remove(index);
-                let at = keys.iter().position(|k| k == anchor).expect("live anchor");
-                keys.insert(at + 1, row);
+                let at = place(keys, anchor).map_or(index, |at| at + 1);
+                keys.insert(at, row);
             }
             _ => {}
         }
     }
 
     /// Returns the boundary values whose publication depends on admission.
-    pub(super) fn payloads(&mut self) -> impl Iterator<Item = &mut Datum> {
+    pub(crate) fn payloads(&mut self) -> impl Iterator<Item = &mut Datum> {
         let values = match self {
             Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
                 [Some(value), None, None, None]
@@ -884,7 +894,7 @@ impl World {
     }
 
     /// Resolves occurrence order with row identity as the final tie breaker.
-    pub(super) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
+    pub(crate) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
         let mut keys = Vec::new();
         for (key, _) in self.rows.range(RowKey::start(relation)..) {
             if key.relation != relation {

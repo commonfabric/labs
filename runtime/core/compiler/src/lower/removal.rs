@@ -143,6 +143,25 @@ impl Lower<'_, '_> {
         self.row_relation(value.ty).is_some()
     }
 
+    /// Says why two values of these types cannot be compared or added.
+    pub(super) fn unlike(&self, a: TypeId, b: TypeId) -> &'static str {
+        let row = |ty: TypeId| self.row_relation(ty).is_some();
+        let record = |ty: TypeId| {
+            let ty = match self.plan.types[ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => ty,
+            };
+            matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. })
+        };
+        match (row(a), row(b)) {
+            (true, true) => function::NEVER_ONE_ROW,
+            (true, false) if record(b) => function::NEVER_ONE_ROW,
+            (false, true) if record(a) => function::NEVER_ONE_ROW,
+            (false, false) if record(a) && record(b) => function::TWO_RECORDS,
+            _ => "mixed numeric operands",
+        }
+    }
+
     /// Finds the relation of a row, or of a row that can be absent.
     fn row_relation(&self, ty: TypeId) -> Option<RelationId> {
         let ty = match self.plan.types[ty.0 as usize] {
@@ -150,6 +169,57 @@ impl Lower<'_, '_> {
             _ => ty,
         };
         self.relation(ty).ok()
+    }
+
+    /// Whether a value of the type can be a row whose list the type does not name. The
+    /// state can have several lists of the type, or the type is written at the list.
+    pub(super) fn unlinked_row(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Optional(inner) | Ty::Nullable(inner) => self.unlinked_row(inner),
+            Ty::Row(key, _) => !self.row_types.contains_key(key),
+            Ty::Record(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The reference to a row in a type that can also be absent or `null`.
+    pub(super) fn row_reference(&self, ty: TypeId) -> Option<TypeId> {
+        match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => self.row_reference(value),
+            _ => match self.nullable_payload(ty) {
+                Some(value) => self.row_reference(value),
+                None => self.relation(ty).ok().map(|_| ty),
+            },
+        }
+    }
+
+    /// Lets a value be missing or `null` as the checked type does.
+    pub(super) fn with_absence(&mut self, checked: &Ty, value: TypeId) -> TypeId {
+        match checked {
+            Ty::Optional(inner) => {
+                let value = self.with_absence(inner, value);
+                self.optional(value)
+            }
+            Ty::Nullable(inner) => {
+                let value = self.with_absence(inner, value);
+                self.nullable(value)
+            }
+            _ => value,
+        }
+    }
+
+    /// The type of an expression at `span` that gives `row` or nothing.
+    pub(super) fn row_or_nothing(
+        &mut self,
+        f: &Frame,
+        span: Span,
+        row: Option<TypeId>,
+    ) -> Result<TypeId> {
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        match row {
+            Some(row) if self.unlinked_row(&checked) => Ok(self.with_absence(&checked, row)),
+            _ => self.scalar(&checked),
+        }
     }
 
     pub(super) fn row_place(&self, f: &Frame, e: &Expression) -> Option<RowPlace> {

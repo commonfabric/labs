@@ -475,11 +475,15 @@ fn install(space: &mut SpaceInstance, id: u8, p: &ExecutablePlan, text: &str) ->
     result
 }
 
-fn policy<T: std::fmt::Debug>(result: Result<T, AdminError>) {
+fn refused<T: std::fmt::Debug>(expected: ReasonClass, result: Result<T, AdminError>) {
     assert!(
-        matches!(result, Err(AdminError::Refused(ReasonClass::Policy))),
+        matches!(result, Err(AdminError::Refused(class)) if class == expected),
         "{result:?}"
     );
+}
+
+fn needs<T: std::fmt::Debug>(role: Role, result: Result<T, AdminError>) {
+    refused(ReasonClass::Role(role), result);
 }
 
 /// A plan whose one view draws an element with one constant attribute.
@@ -927,9 +931,31 @@ fn undo_before_a_column_addition_preserves_the_new_value_and_its_public_label() 
     assert_eq!(row.field_labels[&6], 0);
 }
 
+/// `with_note`, and a row needs no note.
+fn with_optional_note() -> ExecutablePlan {
+    let mut p = with_note("unused");
+    let field = &mut p.relations.get_mut(&R).unwrap().fields;
+    let field = field.get_mut(&FieldId(3)).unwrap();
+    field.default = None;
+    field.ty.optional = true;
+    let ty = field.ty.clone();
+    let TypeDef::Row { fields } = &mut p.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(3), ty);
+    p
+}
+
 #[test]
 fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
-    for (restore, keep) in [("undo", true), ("undo", false), ("recovery", true)] {
+    for (restore, keep, latest) in [
+        ("undo", true, with_note("second")),
+        ("undo", false, with_note("second")),
+        ("recovery", true, with_note("second")),
+        ("undo", true, with_optional_note()),
+        ("undo", false, with_optional_note()),
+        ("recovery", true, with_optional_note()),
+    ] {
         let f = Fixture::new(restore);
         let mut s = populated_with(&f, |n| {
             let mut change = edit(n);
@@ -944,9 +970,14 @@ fn a_restored_row_gets_the_introduced_default_without_writer_evidence() {
             change
         });
         install(&mut s, 2, &with_note("first"), "note");
-        install(&mut s, 3, &with_note("second"), "revision");
+        install(&mut s, 3, &latest, "revision");
         drop(s);
         let mut s = f.open();
+        // A branch from before the note reads its rows from the log.
+        let at = s.store().read(|snapshot| {
+            commonfabric_core_store::log::rebuild_at_batch(snapshot, 0, 5, &[REL])
+        });
+        assert!(!at.unwrap()[&REL][&[10; 32]].fields.contains_key(&3));
         if restore == "undo" {
             s.undo(session(WRITER), WRITER, &[20; 16], 120, None)
                 .unwrap();
@@ -1164,15 +1195,18 @@ fn checks_return_schema_work_and_refusals_without_changing_durable_state() {
             ..
         }))
     ));
-    policy(s.save(session(WRITER), req, || panic!()));
-    policy(s.save(
-        session(WRITER),
-        SaveRequest {
-            check: false,
-            ..req
-        },
-        || panic!(),
-    ));
+    needs(Role::Owner, s.save(session(WRITER), req, || panic!()));
+    needs(
+        Role::Owner,
+        s.save(
+            session(WRITER),
+            SaveRequest {
+                check: false,
+                ..req
+            },
+            || panic!(),
+        ),
+    );
     assert_eq!(
         before,
         (
@@ -1526,10 +1560,16 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
     let bindings = [(INPUT, binding(10))].into();
     let writer = session(WRITER);
     let owner = session(OWNER);
-    policy(s.instantiate(session(READER), LINEAGE, &bindings, false, 100));
-    policy(s.instantiate(writer, LINEAGE, &bindings, true, 100));
-    policy(s.instances(WRITER));
-    policy(s.lineages(READER));
+    needs(
+        Role::Writer,
+        s.instantiate(session(READER), LINEAGE, &bindings, false, 100),
+    );
+    needs(
+        Role::Owner,
+        s.instantiate(writer, LINEAGE, &bindings, true, 100),
+    );
+    needs(Role::Owner, s.instances(WRITER));
+    needs(Role::Owner, s.lineages(READER));
     let instance = s
         .instantiate(writer, LINEAGE, &bindings, false, 100)
         .unwrap();
@@ -1541,8 +1581,11 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
         s.forget(owner, LINEAGE, 101),
         Err(AdminError::Refused(ReasonClass::Guard))
     ));
-    policy(s.bind(session(OTHER), id, INPUT, &binding(11), 101));
-    policy(s.remove(session(OTHER), id, 101));
+    needs(
+        Role::Owner,
+        s.bind(session(OTHER), id, INPUT, &binding(11), 101),
+    );
+    needs(Role::Owner, s.remove(session(OTHER), id, 101));
     s.bind(writer, id, INPUT, &binding(12), 102).unwrap();
     assert_eq!(s.bound_by(OWNER, id, INPUT).unwrap(), WRITER);
     s.bind(owner, id, INPUT, &binding(13), 103).unwrap();
@@ -1737,7 +1780,10 @@ fn recovery_requires_a_direct_owner_and_a_fresh_gesture_for_that_batch() {
         review(&mut s, OWNER, SpaceVerbId::Recover, recovery_digest(5)),
         OWNER,
     );
-    policy(s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110));
+    needs(
+        Role::Owner,
+        s.recover(&Crypto, session(WRITER), 5, Some(&proof), 110),
+    );
     assert!(matches!(
         s.recover(&Crypto, agent, 5, Some(&proof), 110),
         Err(AdminError::Refused(ReasonClass::Evidence))
@@ -1778,7 +1824,7 @@ fn an_owner_cannot_replay_a_save_after_the_sender_loses_the_owner_role() {
     assert_eq!(report.outcomes.len(), 1);
     assert_eq!(
         report.outcomes[0].1,
-        EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
+        EventOutcome::Refused(RefusalReason::class(ReasonClass::Role(Role::Owner)))
     );
     assert_eq!(s.source(OTHER, LINEAGE).unwrap().0.revision, 1);
 }
@@ -1797,9 +1843,9 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
             time_ms: 110
         }
     );
-    policy(s.history(READER));
-    policy(s.branches(READER));
-    policy(s.branch(writer, 3));
+    needs(Role::Owner, s.history(READER));
+    needs(Role::Owner, s.branches(READER));
+    needs(Role::Owner, s.branch(writer, 3));
     let id = s.branch(owner, 5).unwrap();
     let clearance = Clearance::new(&make_principal(10, &[]), &[], Default::default());
     let read = |s: &SpaceInstance| {
@@ -1819,7 +1865,10 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
         principal: WRITER.0,
         expires_at_ms: 200,
     });
-    policy(s.branch_event(writer, id, event(30, OWNER), edit(40)));
+    refused(
+        ReasonClass::Invalid,
+        s.branch_event(writer, id, event(30, OWNER), edit(40)),
+    );
     s.branch_event(writer, id, event(30, WRITER), overlay)
         .unwrap();
     let req = SaveRequest {
@@ -1853,8 +1902,8 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     );
     assert_eq!(s.history(OWNER).unwrap()[..history.len()], history);
     assert_eq!(s.source(OWNER, LINEAGE).unwrap().0.revision, 1);
-    policy(s.discard_branch(writer, id));
-    policy(s.merge_branch(writer, id, 111, |_| panic!()));
+    needs(Role::Owner, s.discard_branch(writer, id));
+    needs(Role::Owner, s.merge_branch(writer, id, 111, |_| panic!()));
     let candidate = extended(true);
     let lock = lock(LINEAGE);
     let previous_lock = Some((s.lineages(OWNER).unwrap()[0].bundle_id, &lock));
@@ -1997,7 +2046,10 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
     let f = Fixture::new("undo");
     let mut s = populated(&f);
     grant(&mut s, OTHER, Role::Writer);
-    policy(s.undo(session(OTHER), WRITER, &[20; 16], 120, None));
+    needs(
+        Role::Owner,
+        s.undo(session(OTHER), WRITER, &[20; 16], 120, None),
+    );
     let report = s
         .undo(session(WRITER), WRITER, &[20; 16], 120, None)
         .unwrap();
@@ -2046,6 +2098,30 @@ fn reopening_adopts_the_active_plan_of_each_configured_lineage() {
         }
         store = space.into_store().unwrap();
     }
+}
+
+#[test]
+fn reopening_adopts_the_plan_that_decodes_among_those_never_installed() {
+    let f = Fixture::new("never-installed");
+    let mut store = f.create().into_store().unwrap();
+    let mut plan = handler(3);
+    plan.header.lineage = LineageId([6; 32]);
+    let hash = store.write(|w| w.retain_executable(&plan)).unwrap();
+    store.park().unwrap();
+    // These bytes match their hash, which comes first, and do not decode.
+    let bytes = (0u32..)
+        .map(|n| [encode_executable(&plan).unwrap(), n.to_le_bytes().to_vec()].concat())
+        .find(|bytes| content_hash(bytes) < hash.0)
+        .unwrap();
+    rusqlite::Connection::open(f.0.join("space"))
+        .unwrap()
+        .execute(
+            "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+            (content_hash(&bytes), &bytes),
+        )
+        .unwrap();
+    let running = f.open().running(plan.header.lineage).unwrap();
+    assert_eq!(running.plan_hash, hash);
 }
 
 #[test]
@@ -2121,19 +2197,64 @@ fn shortened_save_history_preserves_the_approved_revision_and_retry() {
 }
 
 #[test]
+fn opening_finds_retained_saves_without_decoding_their_batches() {
+    let f = Fixture::new("save-events");
+    let mut space = f.create();
+    let first = install(&mut space, 1, &handler(1), "first");
+    let last = install(&mut space, 2, &handler(2), "second");
+    drop(space);
+    let db = rusqlite::Connection::open(f.0.join("space")).unwrap();
+    let damaged = db.execute(
+        "UPDATE batch_log SET record=x'00' WHERE batch=?",
+        [first.position],
+    );
+    assert_eq!(damaged.unwrap(), 1);
+    drop(db);
+    let reopened = f.open();
+    assert_eq!(reopened.running(LINEAGE), Some(last));
+    assert_eq!(
+        reopened.saved_receipt(OWNER, &[1; 16]).unwrap(),
+        Some(first)
+    );
+}
+
+#[test]
+fn opening_leaves_out_a_retained_save_whose_event_differs() {
+    for change in [
+        "DELETE FROM events WHERE batch=?",
+        "UPDATE events SET principal=zeroblob(32) WHERE batch=?",
+        "UPDATE events SET batch=batch+1 WHERE batch=?",
+        "UPDATE events SET outcome=NULL WHERE batch=?",
+    ] {
+        let f = Fixture::new("save-without-event");
+        let mut space = f.create();
+        let first = install(&mut space, 1, &handler(1), "first");
+        let last = install(&mut space, 2, &handler(2), "second");
+        drop(space);
+        let db = rusqlite::Connection::open(f.0.join("space")).unwrap();
+        assert_eq!(db.execute(change, [last.position]).unwrap(), 1);
+        drop(db);
+        assert_eq!(f.open().running(LINEAGE), Some(first), "{change}");
+    }
+}
+
+#[test]
 fn expired_update_authority_cannot_install_or_consume_the_retry_key() {
     let f = Fixture::new("save-expiry");
     let mut space = f.create();
     let first = install(&mut space, 1, &handler(1), "first");
     let req = request(&[2; 16], SaveCondition::Revision(first.revision));
-    policy(save_if_current(
-        &mut space,
-        session(OWNER),
-        req,
-        &handler(2),
-        "second",
-        || false,
-    ));
+    refused(
+        ReasonClass::ENDED,
+        save_if_current(
+            &mut space,
+            session(OWNER),
+            req,
+            &handler(2),
+            "second",
+            || false,
+        ),
+    );
     assert_eq!(space.running(LINEAGE), Some(first));
     assert!(
         space

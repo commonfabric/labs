@@ -13,30 +13,9 @@ impl<'a> Checker<'a, '_> {
                     let Some(x) = e.expression.as_expression() else {
                         continue;
                     };
-                    let value = self.expr(x, None)?.present();
-                    let mut inner = &value;
-                    while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) = inner {
-                        inner = item;
-                    }
-                    if *inner == T::Opaque {
-                        return Err(self.error(x.span(), UNKNOWN));
-                    }
-                    if let T::Temporal(kind) = inner {
-                        return Err(self.error(x.span(), &kind.text()));
-                    }
-                    if matches!(value, T::Principal) {
-                        return Err(self.error(x.span(), "use cf-principal to display a principal"));
-                    }
-                    if let T::Array(item, _) = &value
-                        && item.admits_null()
-                        && item.present().printable()
-                    {
-                        return Err(self.error(
-                            x.span(),
-                            "A view cannot show a list that holds `null`. Write what to show \
-                             for `null`, as in xs.map((x) => x === null ? \"\" : x)",
-                        ));
-                    }
+                    self.place = Some(x.span());
+                    let value = self.expr(x, None)?;
+                    self.showable(x, &value)?;
                 }
                 JSXChild::Spread(x) => {
                     return Err(self.bad(x.span, "use an array expression as a child"));
@@ -45,6 +24,49 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+
+    /// Refuses a value for which a page would show nothing, and says what to
+    /// write instead.
+    pub(super) fn showable(&mut self, x: &'a Expression<'a>, value: &Ty) -> Result<()> {
+        // It stands for a list without rows.
+        if empty_list(x) {
+            return Ok(());
+        }
+        let value = value.present();
+        let mut inner = &value;
+        while let T::Array(item, _) | T::Optional(item) | T::Nullable(item) | T::Available(item) =
+            inner
+        {
+            inner = item;
+        }
+        if *inner == T::Opaque {
+            return Err(self.error(x.span(), UNKNOWN));
+        }
+        if let T::Temporal(kind) = inner {
+            return Err(self.error(x.span(), &kind.text()));
+        }
+        let inside = x.get_inner_expression();
+        let mapped = matches!(inside, Expression::CallExpression(call)
+            if call.callee.as_member_expression().and_then(|m| m.static_property_name())
+                == Some("map"));
+        if let T::Array(item, _) = &value
+            && item.shows_instance()
+            && mapped
+        {
+            let span = inside.span();
+            let place = (self.file.clone(), span.start, span.end);
+            self.facts.shown.insert(place);
+            return Ok(());
+        }
+        if let Some(message) = unshown(&value, inner) {
+            return Err(self.error(x.span(), message));
+        }
+        if matches!(inner, T::Principal | T::CurrentPrincipal) {
+            return Err(self.error(x.span(), "use cf-principal to display a principal"));
+        }
+        Ok(())
+    }
+
     /// Records static application targets by symbol, including namespace exports.
     pub(super) fn application(
         &mut self,
@@ -107,6 +129,198 @@ impl<'a> Checker<'a, '_> {
         Ok(())
     }
 
+    /// Checks an arrow that takes the event, such as `(e) => send({ text: e.value })`.
+    /// The host supplies each value that the arrow takes from the event, and the
+    /// core computes the others from the row. Nothing computes with both, so an
+    /// argument holds a value of the event unchanged (CLIENT-30).
+    fn event_arrow(
+        &mut self,
+        arrow: &'a ArrowFunctionExpression<'a>,
+        tag: &str,
+        open: &JSXOpeningElement,
+        sent: &Ty,
+    ) -> Result<()> {
+        let [parameter] = arrow.params.items.as_slice() else {
+            return Err(self.error(arrow.span, "take only the event in this arrow"));
+        };
+        let fields = sent.fields().filter(|fields| !fields.is_empty());
+        let Some(fields) = fields else {
+            let named = self.sending_events(tag, open);
+            return Err(self.error(
+                parameter.span,
+                &format!("This event sends no data, so use a parameterless event arrow. {named}"),
+            ));
+        };
+        if arrow.params.rest.is_some() || parameter.initializer.is_some() || parameter.optional {
+            return Err(self.error(parameter.span, "name the event without a default"));
+        }
+        if let Some(written) = &parameter.type_annotation {
+            let read = self.annotation(&written.type_annotation)?;
+            for name in read.fields().into_iter().flat_map(|fields| fields.keys()) {
+                if !fields.contains_key(name) {
+                    return Err(self.not_sent(name, sent, parameter.span));
+                }
+            }
+        }
+        let mut names = Map::new();
+        self.event_names(&parameter.pattern, vec![], &mut names)?;
+        let call = arrow
+            .expression
+            .then(|| crate::resolve::Body::arrow(arrow).returned())
+            .flatten()
+            .map(Expression::get_inner_expression);
+        let Some(Expression::CallExpression(call)) = call else {
+            return Err(self.error(arrow.body.span, "write one handler call in the event arrow"));
+        };
+        let uses = |c: &Self, span: Span| {
+            let refs = &c.source().refs;
+            let inside = refs.range(span.start..span.end);
+            inside
+                .filter(|(_, symbol)| names.contains_key(symbol))
+                .count()
+        };
+        let mut arguments = vec![];
+        for argument in &call.arguments {
+            match argument {
+                Argument::ObjectExpression(record) => {
+                    for property in &record.properties {
+                        if let ObjectPropertyKind::ObjectProperty(property) = property {
+                            arguments.push(&property.value);
+                        }
+                    }
+                }
+                _ => arguments.extend(argument.as_expression()),
+            }
+        }
+        let mut unchanged = 0;
+        for value in arguments {
+            let Some(path) = self.event_path(value, &names) else {
+                continue;
+            };
+            let whole = || {
+                self.error(
+                    value.span(),
+                    "Name each field that the handler takes, such as `{ text: e.value }`.",
+                )
+            };
+            let [name, inner @ ..] = path.as_slice() else {
+                return Err(whole());
+            };
+            let Some(field) = fields.get(name) else {
+                return Err(self.not_sent(name, sent, value.span()));
+            };
+            // The host sends one level of names. It reads those in `detail` as
+            // it reads the event's own, and sends `detail` itself only for the
+            // sake of the one value in it.
+            let several = field.ty.fields().is_some_and(|fields| fields.len() > 1);
+            let host = match inner {
+                [] if name == "detail" && several => return Err(whole()),
+                [] => name,
+                [inner] if name == "detail" && has_field(&field.ty, inner) => inner,
+                _ => return Err(self.event_unchanged(value.span())),
+            };
+            let span = value.span();
+            let place = (self.file.clone(), span.start, span.end);
+            self.facts.event_values.insert(place, host.clone());
+            unchanged += 1;
+        }
+        if uses(self, arrow.body.span) != unchanged {
+            return Err(self.event_unchanged(call.span));
+        }
+        let (ty, _) = self.arrow(arrow, std::slice::from_ref(sent), None)?;
+        if matches!(&ty, T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
+            return Err(self.error(arrow.span, SERVER_ONLY));
+        }
+        Ok(())
+    }
+
+    /// The names that an event arrow gives to the event and to its fields, each
+    /// with its place in the event.
+    fn event_names(
+        &self,
+        pattern: &BindingPattern,
+        path: Vec<String>,
+        names: &mut Map<SymbolId, Vec<String>>,
+    ) -> Result<()> {
+        match pattern {
+            BindingPattern::BindingIdentifier(id) => {
+                names.insert(self.key(id)?.1, path);
+                Ok(())
+            }
+            BindingPattern::ObjectPattern(object) if object.rest.is_none() => {
+                for property in &object.properties {
+                    let name = property.key.static_name().filter(|_| !property.computed);
+                    let Some(name) = name else {
+                        return Err(self.error(property.span, "name the field of the event"));
+                    };
+                    let mut path = path.clone();
+                    path.push(name.into_owned());
+                    self.event_names(&property.value, path, names)?;
+                }
+                Ok(())
+            }
+            _ => Err(self.error(
+                pattern.span(),
+                "name the event, or its fields without a default",
+            )),
+        }
+    }
+
+    /// The place in the event that `e` reads and nothing else.
+    fn event_path(
+        &self,
+        e: &Expression,
+        names: &Map<SymbolId, Vec<String>>,
+    ) -> Option<Vec<String>> {
+        match e.get_inner_expression() {
+            Expression::Identifier(id) => names.get(&self.symbol(id)?.1).cloned(),
+            Expression::StaticMemberExpression(member) if !member.optional => {
+                let mut path = self.event_path(&member.object, names)?;
+                path.push(member.property.name.to_string());
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
+    fn event_unchanged(&self, span: Span) -> Diagnostic {
+        self.error(
+            span,
+            "An event arrow passes a value of the event unchanged, such as `{ text: e.value }`. \
+             Compute with it in the handler.",
+        )
+    }
+
+    fn not_sent(&self, name: &str, sent: &Ty, span: Span) -> Diagnostic {
+        let fields = sent.fields().into_iter().flat_map(|fields| fields.keys());
+        let fields: Vec<_> = fields.map(|field| format!("`e.{field}`")).collect();
+        let fields = fields.join(", ");
+        self.error(
+            span,
+            &format!("the event sends no {name}. An event arrow can use {fields}."),
+        )
+    }
+
+    /// Names events that send data, of this element where it has any.
+    fn sending_events(&self, tag: &str, open: &JSXOpeningElement) -> String {
+        let component = self.table.components.get(tag);
+        let attributes = component.into_iter().flat_map(|c| c.attributes.keys());
+        let own: Vec<_> = attributes
+            .filter(|name| {
+                let sent = sent_data(tag, name, open);
+                sent.fields().is_some_and(|fields| !fields.is_empty())
+            })
+            .map(|name| format!("`{name}`"))
+            .collect();
+        if own.is_empty() {
+            "For example, `onChange` of an `<input>`, `oncf-send` of a `<cf-message-input>` and \
+             `oncf-files` of a `<cf-file>` send data."
+                .into()
+        } else {
+            format!("On `<{tag}>`, {} sends data.", own.join(" and "))
+        }
+    }
+
     // An event choice selects a binding, so its leaves need not take
     // the same payload. Each leaf is checked in its own narrowed scope.
     fn event_choices(
@@ -128,6 +342,13 @@ impl<'a> Checker<'a, '_> {
                 let no = c.event_choices(&branch.alternate, tag, attribute, open)?;
                 meet(&mut c.flow.facts, &yes_facts);
                 return Ok(yes + no);
+            }
+            if let Expression::ArrowFunctionExpression(arrow) = expr
+                && !arrow.params.items.is_empty()
+            {
+                let sent = sent_data(tag, attribute, open);
+                c.event_arrow(arrow, tag, open, &sent)?;
+                return Ok(1);
             }
             let ty = if let Expression::CallExpression(call) = expr {
                 c.call(call, None, true)?
@@ -181,11 +402,7 @@ impl<'a> Checker<'a, '_> {
             }
             // The view computes what such a function sends with the event.
             if matches!(ty.present(), T::Function(_, _, effect) if effect.has(Effect::SERVER)) {
-                return Err(c.error(
-                    expr.span(),
-                    "The browser computes what this event sends, and htmlToMarkdown runs only on \
-                     the server. Send the HTML, and convert it in the handler.",
-                ));
+                return Err(c.error(expr.span(), SERVER_ONLY));
             }
             if !matches!(
                 ty.present(),
@@ -240,6 +457,12 @@ impl<'a> Checker<'a, '_> {
         let mut special = Map::new();
         if tag.eq_ignore_ascii_case("cf-iframe") {
             return Err(c.error(open.span, "declare a guest<Contract> instead of cf-iframe"));
+        }
+        if tag == "cf-link-preview" {
+            return Err(c.error(
+                open.span,
+                "use <a href> instead of cf-link-preview, which draws nothing",
+            ));
         }
         if let Some(T::Guest(files, contract)) = &target {
             c.guest_attributes(x, contract)?;
@@ -497,6 +720,9 @@ impl<'a> Checker<'a, '_> {
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
                     }
+                    if tag == "cf-cfc-authorship" && k == "avatar" {
+                        return Err(c.error(a.span, "remove avatar, which draws nothing"));
+                    }
                     if tag == "cf-url-param"
                         && k == "name"
                         && !matches!(&a.value, Some(JSXAttributeValue::StringLiteral(l))
@@ -549,13 +775,16 @@ impl<'a> Checker<'a, '_> {
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
                             if special.contains_key(k) && k.starts_with("on") {
-                                if (tag == "cf-principal-input" && k == "oncf-change")
-                                    || (tag == "cf-person-input" && k == "oncf-pick-principal")
+                                if sends_principal(tag, k)
+                                    && !matches!(
+                                        expr.get_inner_expression(),
+                                        Expression::ArrowFunctionExpression(_)
+                                    )
                                 {
                                     let T::Verb(event) = c.expr(expr, None)? else {
                                         return Err(c.error(a.span, "bind a principal handler"));
                                     };
-                                    let expected = T::record([("value", T::Principal)]);
+                                    let expected = sent_data(tag, k, open);
                                     c.require(&event, &expected, a.span)?;
                                     c.require(&expected, &event, a.span)?;
                                     supplied.insert(k.into());
@@ -734,6 +963,10 @@ impl<'a> Checker<'a, '_> {
                 return Err(c.error(open.span, &format!("missing attribute {k}")));
             }
         }
+        let place = (c.file.clone(), open.span.start);
+        if c.facts.applications.contains_key(&place) {
+            c.facts.given.insert(place, supplied.clone());
+        }
         if let Some(component) = c.table.components.get(tag) {
             for (k, t) in &component.attributes {
                 if !t.starts_with('?') && !supplied.contains(*k) {
@@ -743,6 +976,52 @@ impl<'a> Checker<'a, '_> {
         }
         c.children(&x.children)?;
         Ok(T::View)
+    }
+}
+
+/// Whether `[]` is written here. As a child it shows nothing.
+pub(crate) fn empty_list(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
+}
+
+/// Says what to write instead of a child for which a page would show nothing.
+/// `item` is what `value` holds if it is a list.
+fn unshown(value: &Ty, item: &Ty) -> Option<&'static str> {
+    let listed = matches!(value, Ty::Array(..));
+    match item {
+        Ty::Row(..) | Ty::Ref(_) | Ty::Record(_) | Ty::Union(_) if !item.printable() => {
+            Some(if listed {
+                "A page cannot show a record. Write what to show of each one, as in \
+                 `items.map((item) => <li>{item.title}</li>)`"
+            } else {
+                "A page cannot show a record. Write the field to show, as in `{item.title}`"
+            })
+        }
+        Ty::Instance(_) if listed => {
+            Some("Write where each instance goes, as in `boards.map((board) => <li>{board}</li>)`")
+        }
+        Ty::Map(..) => Some(
+            "A page cannot show a `Map`. Make a list of its entries, as in \
+             `[...counts].map(([name, count]) => <li>{name}: {count}</li>)`",
+        ),
+        Ty::Set(_) => Some(
+            "A page cannot show a `Set`. Make a list of its entries, as in \
+             `[...tags].map((tag) => <li>{tag}</li>)`",
+        ),
+        Ty::Blob
+        | Ty::Bytes
+        | Ty::Vector(_)
+        | Ty::Regex(_)
+        | Ty::Match(_)
+        | Ty::Headers(_)
+        | Ty::Tuple(_)
+        | Ty::Function(..)
+        | Ty::Verb(_)
+        | Ty::Handler(..)
+        | Ty::Pattern(..) => Some(
+            "A page cannot show this value. Write a text, a number or an element that shows it",
+        ),
+        _ => None,
     }
 }
 
@@ -863,11 +1142,27 @@ fn accessibility_type(tag: &str, name: &str) -> Option<Ty> {
     })
 }
 
+const SERVER_ONLY: &str = "The browser computes what this event sends, and htmlToMarkdown runs \
+     only on the server. Send the HTML, and convert it in the handler.";
+
+fn has_field(ty: &Ty, name: &str) -> bool {
+    ty.fields().is_some_and(|fields| fields.contains_key(name))
+}
+
+/// Whether the event is a choice of a principal.
+fn sends_principal(tag: &str, attribute: &str) -> bool {
+    matches!(
+        (tag, attribute),
+        ("cf-principal-input", "oncf-change") | ("cf-person-input", "oncf-pick-principal")
+    )
+}
+
 /// Fields the browser host supplies for this binding (CLIENT-30). A handler
 /// can ignore fields or take no argument. Every unlisted event sends none.
 /// Never add a property that `commonfabric_core_verify::drawn_properties` lists.
 fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
     match (tag, attribute) {
+        _ if sends_principal(tag, attribute) => T::record([("value", T::Principal)]),
         ("input", "onInput" | "onChange") => match checkable(open) {
             Some(true) => T::record([("checked", T::Bool), ("type", T::String)]),
             Some(false) => T::record([("value", T::String), ("type", T::String)]),

@@ -353,24 +353,6 @@ impl Snapshot<'_> {
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
         read(self.db(), hash)
     }
-
-    /// Returns the versions that a lineage ran before the last installation of
-    /// `plan`, the latest first (LIFE-62). Versions from before the space kept a
-    /// history are not among them. No reader rule is lost with them: a save of that
-    /// time could make the label of stored rows stricter only by writing it into the
-    /// rows, and the history has every later save.
-    pub fn versions_before(&self, lineage: LineageId, plan: PlanHash) -> Result<Vec<PlanHash>> {
-        if !has_history(self.db())? {
-            return Ok(vec![]);
-        }
-        self.db().query(
-            "SELECT plan FROM plan_history WHERE lineage = ?1 AND position < (
-                 SELECT max(position) FROM plan_history WHERE lineage = ?1 AND plan = ?2
-             ) ORDER BY position DESC",
-            params![lineage.0, plan.0],
-            |row| Ok(PlanHash(row.get(0)?)),
-        )
-    }
 }
 
 pub(super) fn migrate(db: &Database) -> Result<()> {

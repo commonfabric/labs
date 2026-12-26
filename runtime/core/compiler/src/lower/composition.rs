@@ -24,6 +24,8 @@ pub(super) struct Application {
     pub inputs: Fields,
     pub contract: Option<Ty>,
     pub handler_fields: Set<String>,
+    /// The interfaces of the stored rows that the target refers to.
+    pub rows: Set<Key>,
     pub has_view: bool,
 }
 
@@ -359,10 +361,12 @@ pub(super) fn declarations<'a>(
                     .calls
                     .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
                 {
+                    let place = (module.clone(), *start, *end);
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && let Some(Ty::Array(item, _)) =
-                            graph.facts.expressions.get(&(module.clone(), *start, *end))
-                        && (matches!(&**item, Ty::View | Ty::Instance(_)) || item.nullable_view())
+                        && let Some(Ty::Array(item, _)) = graph.facts.expressions.get(&place)
+                        && (matches!(&**item, Ty::View)
+                            || item.nullable_view()
+                            || graph.facts.shown.contains(&place))
                     {
                         let list = format!("{path}/list/{list_index}");
                         list_index += 1;
@@ -493,6 +497,7 @@ pub(super) fn declarations<'a>(
             file: &body_file,
             body: span,
             state: sites::parameter(body.params, 0),
+            params: body.params,
         };
         let static_application = |position: &(String, u32)| {
             graph.facts.applications.get(position).is_some_and(|key| {
@@ -654,6 +659,7 @@ pub(super) fn declarations<'a>(
                     has_view: false,
                     contract: None,
                     handler_fields: Set::new(),
+                    rows: Set::new(),
                     site,
                     target,
                     inputs,
@@ -808,6 +814,7 @@ pub(super) fn declarations<'a>(
                 file: module,
                 body: callback.body.span,
                 state: sites::parameter(callback.params, 1),
+                params: callback.params,
             };
             let mut instances = Vec::new();
             let mut fetches = Vec::new();
@@ -909,6 +916,7 @@ pub(super) fn declarations<'a>(
                             inputs,
                             contract,
                             handler_fields: Set::new(),
+                            rows: Set::new(),
                             has_view: false,
                         },
                     );
@@ -921,18 +929,20 @@ pub(super) fn declarations<'a>(
                     && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Collection)))
                     && graph.writes(module, site)
                 {
-                    let target = site
-                        .callee
-                        .as_member_expression()
-                        .and_then(|m| m.object().as_member_expression())
-                        .and_then(|m| m.static_property_info())
-                        .map(|(_, n)| n)
+                    let list = site.callee.as_member_expression();
+                    let target = list
+                        .and_then(|m| {
+                            sites::state_field(graph, module, callback.params, m.object())
+                        })
                         .ok_or_else(|| {
                             graph.error(
                                 module,
                                 site.span,
                                 "PLAN-12",
-                                "name the allocated relation directly",
+                                "Add the row to a list of the state, as in `s.items.push(...)`, or \
+                                 as in `items.push(...)` in a handler that starts with \
+                                 `({ title }, { items }) =>`. A constant such as \
+                                 `const items = s.items` holds the rows that the list had then",
                             )
                         })?;
                     // Each row takes the next number of the site (DATA-17),
@@ -1047,6 +1057,7 @@ pub(super) fn storage(
     graph: &Graph,
 ) -> Result<()> {
     let mut owners = Map::<String, schema::Owners>::new();
+    let mut given = Map::<String, Set<String>>::new();
     for root in sequence.iter().rev() {
         let pattern = patterns.get_mut(root).unwrap();
         let sources = owners.remove(root).unwrap_or_default();
@@ -1054,17 +1065,47 @@ pub(super) fn storage(
             .applications
             .keys()
             .any(|key| graph.facts.instance_args.contains_key(key));
-        pattern.rows = schema::inventory(&sources, root, &pattern.state, decl, needs_owner)
-            .map_err(|message| {
-                let (file, start) = &pattern.origin;
-                graph.error(file, Span::new(*start, *start), "PLAN-50", message)
-            })?;
-        for app in pattern.applications.values() {
+        pattern.rows = schema::inventory(
+            &sources,
+            root,
+            &pattern.state,
+            decl,
+            &given.remove(root).unwrap_or_default(),
+            needs_owner,
+        )
+        .map_err(|message| {
+            let (file, start) = &pattern.origin;
+            graph.error(file, Span::new(*start, *start), "PLAN-50", message)
+        })?;
+        for (place, app) in &pattern.applications {
+            let all = given.entry(app.target.clone()).or_default();
+            all.extend(graph.facts.given.get(place).into_iter().flatten().cloned());
+            // Whoever gets a bound pattern gives the inputs that `bind` leaves out,
+            // and only those that the contract names.
+            if let Some(Ty::Pattern(inputs, _)) = &app.contract {
+                let names = inputs.fields().into_iter().flat_map(|f| f.keys().cloned());
+                all.extend(names);
+            }
             owners
                 .entry(app.target.clone())
                 .or_default()
                 .inherit(&pattern.rows);
         }
+    }
+    let rows: Map<_, Set<_>> = patterns
+        .iter()
+        .map(|(root, p)| {
+            (
+                root.clone(),
+                p.rows.iter().filter_map(|r| r.key.clone()).collect(),
+            )
+        })
+        .collect();
+    for app in patterns
+        .values_mut()
+        .flat_map(|p| p.applications.values_mut())
+    {
+        app.rows.clone_from(&rows[&app.target]);
     }
     Ok(())
 }

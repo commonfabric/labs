@@ -382,6 +382,9 @@ impl Context<'_> {
                                 | "evidence"
                                 | "budget"
                                 | "unavailable"
+                                | "role"
+                                | "session"
+                                | "unsupported"
                         ) {
                             return Err(m.error(x.span(), "unknown refusal class"));
                         }
@@ -546,7 +549,7 @@ impl Context<'_> {
             "maxConfidentiality" => Shape::Array(Box::new(Shape::Opaque)),
             "count" if !all => Shape::Number,
             "count" => return Err(self.module.error(e.span(), "use .count on the selector")),
-            "textContent" | "style" | "message" | "url" | "className" => Shape::String,
+            "textContent" | "style" | "message" | "className" => Shape::String,
             _ => Shape::Union(vec![Shape::String, Shape::Bool, Shape::Number]),
         };
         let shape = if all {

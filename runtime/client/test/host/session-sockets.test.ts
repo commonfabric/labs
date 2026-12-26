@@ -1,14 +1,20 @@
 /** Verifies the browser's session routing and connection lifetime. */
 
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
+  arrivedAt,
   rememberServerKey,
   SessionSockets,
   welcomeServerKey,
 } from "../../src/host/session-sockets.ts";
+import {
+  bindSigningQueue,
+  SigningQueue,
+} from "../../src/host/signing-queue.ts";
 import { PresenceBridge } from "../../src/presence/bridge.ts";
 import {
   type Bytes,
@@ -113,6 +119,16 @@ function fixture() {
   return { open, peers, pool };
 }
 
+/** Opens a session whose messages have an order, as a signing session's do. */
+function signing() {
+  const { open, ...rest } = fixture();
+  const { channel } = open();
+  rest.peers[0].authenticate(0);
+  const queue = new SigningQueue();
+  bindSigningQueue(channel, queue);
+  return { ...rest, open, channel, queue };
+}
+
 /** The key a server sends in the first `welcome` of a connection. */
 const serverKey = new Uint8Array(1952).fill(7);
 
@@ -192,6 +208,148 @@ describe("rememberServerKey()", () => {
 
 describe("SessionSockets", () => {
   describe("instance members", () => {
+    describe("prepare()", () => {
+      it("holds the challenge until a device session listens", async () => {
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        const [remote] = peers;
+        remote.deliver(challenge);
+        await Promise.resolve();
+        expect(remote.sent).toEqual([]);
+
+        const device = open();
+        expect(device.channel.readyState).toBe(WebSocket.CONNECTING);
+        await Promise.resolve();
+        expect(remote.sent).toEqual([proof]);
+        remote.deliver(encodeControl({ ...welcome, session: 0 }));
+        expect(decodeControl(device.received[0]).kind).toBe("welcome");
+
+        open();
+        expect(peers).toHaveLength(1);
+        expect(remote.sent.at(-1)).toEqual(encodeControl({ kind: "further" }));
+        pool.close();
+      });
+
+      it("passes on a challenge that arrives after the session listens", async () => {
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        open();
+        await Promise.resolve();
+        const [remote] = peers;
+        expect(remote.sent).toEqual([]);
+        remote.deliver(challenge);
+        expect(remote.sent).toEqual([proof]);
+        pool.close();
+      });
+
+      it("closes for a login or for another address, without a proof", async () => {
+        for (
+          const [address, login] of [
+            [url, true],
+            [new URL("wss://example.test/other"), false],
+          ] as const
+        ) {
+          const { peers, pool } = fixture();
+          pool.prepare(url);
+          const [remote] = peers;
+          remote.deliver(challenge);
+          pool.open(address, login).onmessage = () => {};
+          await Promise.resolve();
+          expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
+          expect(remote.sent).toEqual([]);
+          expect(peers.map(({ socket }) => socket.url)).toEqual([
+            url.href,
+            address.href,
+          ]);
+          pool.close();
+        }
+      });
+
+      it("closes when no session takes the connection within ten seconds", () => {
+        using time = new FakeTime();
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        const [remote] = peers;
+        remote.deliver(challenge);
+        time.tick(9_999);
+        expect(remote.socket.readyState).toBe(WebSocket.OPEN);
+        time.tick(1);
+        expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
+        open();
+        expect(peers).toHaveLength(2);
+        pool.close();
+      });
+
+      it("keeps a connection that a session took beyond the ten seconds", () => {
+        using time = new FakeTime();
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        open();
+        time.tick(10_000);
+        expect(peers[0].socket.readyState).toBe(WebSocket.OPEN);
+        pool.close();
+      });
+
+      it("opens a new connection where the prepared one is closing", () => {
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        const [remote] = peers;
+        remote.deliver(challenge);
+        remote.socket.readyState = WebSocket.CLOSING;
+        open();
+        expect(peers).toHaveLength(2);
+        expect(remote.sent).toEqual([]);
+        pool.close();
+      });
+
+      it("tells when a held message arrived", async () => {
+        const { peers, pool } = fixture();
+        pool.prepare(url);
+        const [remote] = peers;
+        const before = performance.now();
+        remote.deliver(challenge);
+        const after = performance.now();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+
+        const channel = pool.open(url);
+        const arrived: number[] = [];
+        channel.onmessage = ({ data }) => {
+          arrived.push(arrivedAt(channel));
+          if (new Uint8Array(data)[5] === 13) channel.send(proof);
+        };
+        await Promise.resolve();
+        const delivered = performance.now();
+        remote.deliver(encodeControl({ ...welcome, session: 0 }));
+        expect(arrived[0]).toBeGreaterThanOrEqual(before);
+        expect(arrived[0]).toBeLessThanOrEqual(after);
+        expect(arrived[1]).toBeGreaterThanOrEqual(delivered);
+        pool.close();
+      });
+
+      it("leaves nothing behind where the browser refuses the socket", () => {
+        let refuse = true;
+        const pool = new SessionSockets((url) => {
+          if (refuse) throw new DOMException("Refused", "SecurityError");
+          return peer(url).socket as WebSocket;
+        });
+        expect(() => pool.prepare(url)).toThrow("Refused");
+        expect(() => pool.open(url)).toThrow("Refused");
+        refuse = false;
+        expect(pool.open(url).readyState).toBe(WebSocket.CONNECTING);
+        pool.close();
+      });
+
+      it("opens a new connection where the server ended the prepared one", () => {
+        const { open, peers, pool } = fixture();
+        pool.prepare(url);
+        peers[0].socket.close();
+        const { channel } = open();
+        expect(peers).toHaveLength(2);
+        expect(channel.readyState).toBe(WebSocket.CONNECTING);
+        pool.close();
+      });
+    });
+
     describe("open()", () => {
       it("waits for the login release before using its connection for a device", () => {
         const { open, peers } = fixture();
@@ -516,6 +674,75 @@ describe("SessionSockets", () => {
           expect(channel.readyState).toBe(WebSocket.CLOSED);
         }
         expect(() => open()).toThrow();
+      });
+
+      it("sends a message that a session is still signing before it closes", async () => {
+        const { pool, open, peers: [remote], channel, queue } = signing();
+        const signed = Promise.withResolvers<Bytes>();
+        const sent = queue.next(
+          () => signed.promise,
+          (bytes) => channel.send(bytes),
+        );
+        const before = remote.sent.length;
+        const closed = new Promise((resolve) => {
+          channel.onclose = resolve;
+        });
+
+        pool.close();
+
+        expect(() => open()).toThrow();
+        expect(remote.socket.readyState).toBe(WebSocket.OPEN);
+
+        signed.resolve(encodeMessage({ kind: "unsubscribe", subId: 7 }));
+        await sent;
+        await closed;
+
+        expect(remote.sent.slice(before).map(decodeClientMessage))
+          .toMatchObject([{ kind: "unsubscribe", subId: 7 }]);
+        expect(channel.readyState).toBe(WebSocket.CLOSED);
+        expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
+      });
+
+      it("delivers nothing to a session while it waits for a signature", async () => {
+        const { pool, peers: [remote], channel, queue } = signing();
+        const signed = Promise.withResolvers<Bytes>();
+        const sent = queue.next(
+          () => signed.promise,
+          (bytes) => channel.send(bytes),
+        );
+        let delivered = 0;
+        channel.addEventListener("message", () => delivered++);
+        const reply = encodeControl({
+          kind: "renewed",
+          expires: 200n,
+          renewalNonce: nonce,
+        });
+        remote.deliver(reply);
+        expect(delivered).toBe(1);
+
+        pool.close();
+        remote.deliver(reply);
+
+        expect(delivered).toBe(1);
+        signed.resolve(encodeMessage({ kind: "unsubscribe", subId: 7 }));
+        await sent;
+      });
+
+      it("closes after a signature that fails", async () => {
+        const { pool, peers: [remote], channel, queue } = signing();
+        const failed = queue.next(
+          () => Promise.reject(new Error("No signature")),
+          (bytes) => channel.send(bytes),
+        );
+        const closed = new Promise((resolve) => {
+          channel.onclose = resolve;
+        });
+
+        pool.close();
+
+        await expect(failed).rejects.toThrow("No signature");
+        await closed;
+        expect(remote.socket.readyState).toBe(WebSocket.CLOSED);
       });
     });
   });

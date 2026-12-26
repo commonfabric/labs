@@ -14,7 +14,7 @@ use commonfabric_core_client::{
 use commonfabric_core_ir::plan::Text;
 use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, can_write, links::is_direct_event};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use harness_fabric::{Delegated, Settings};
+use harness_fabric::{Delegated, Settings, floor};
 use harness_loop::{Canceled, Clock};
 use harness_records::{
     Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice, ProfileName, PromptPart,
@@ -53,6 +53,13 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// The person whose requests the queue holds, if a run for them can use
+    /// the profile `name`.
+    pub(crate) fn person(&self, name: &ProfileName) -> Option<Result<String>> {
+        let listed = self.profiles.contains(name);
+        listed.then(|| Ok(self.fabric.person()?.to_string()))
+    }
+
     /// The profile that serves `row`: the one it names, or else the first.
     /// `None` where the queue does not list the name.
     fn profile(&self, row: &Request) -> Option<&ProfileName> {
@@ -94,6 +101,20 @@ fn default_unlisted() -> u64 {
 
 const PREFIX: &str = "cf-request:";
 
+/// Said to the requester where the run may not see what the space governs.
+const PRIVATE_QUEUE: &str = "Your agent did not run. Not everyone can read this space, and your \
+    agent's settings admit only what everyone can read. To let it work here, name yourself in \
+    the profile's `ceiling` and in the gateway's `service` label. The command `cf-harness config \
+    person` does both.";
+
+// A request that states a limit of its own holds nothing above that limit
+// (`stock`). So only the profile can be the reason for these two.
+const TEXT_ABOVE_CEILING: &str = "Your agent did not run. The text for it, in the field \
+    `promptParts`, holds something that its settings do not let it see. The profile's `ceiling` \
+    says what it may see.";
+const REQUEST_ABOVE_CEILING: &str = "Your agent did not run. Its request holds something that its \
+    settings do not let it see. The profile's `ceiling` says what it may see.";
+
 pub(crate) fn reserved(key: &IdempotencyKey) -> bool {
     key.as_str().starts_with(PREFIX)
 }
@@ -109,10 +130,17 @@ struct Worker {
     permits: Arc<Semaphore>,
     engine: Delegated,
     plan: Id,
+    /// Whether `plan` is the server's own request pattern. The server's
+    /// connector stores the requests there, and no handler of the pattern
+    /// does. So the worker believes what they say about who wrote their texts.
+    connector: bool,
     /// The bound of what the worker reads: every ceiling of the queue's
     /// profiles while it watches, and that of one run while it follows a
     /// request.
     ceiling: Label,
+    /// The label of what the queue's space governs, which is public where
+    /// everyone can read the space (D38).
+    governed: Label,
     /// The profile of the request, once it is known. `None` for a request
     /// whose profile the queue does not list, which only ends it.
     profile: Option<ProfileName>,
@@ -138,6 +166,9 @@ struct Request {
 #[derive(Clone)]
 struct Task {
     parts: Vec<(String, Label)>,
+    /// Whether everything that the row holds is quoted material, because
+    /// nothing says who wrote it.
+    quoted: bool,
     tools: Vec<String>,
     profile: String,
     schema: ResultSchema,
@@ -212,6 +243,18 @@ fn input_handle(
     })
 }
 
+impl Task {
+    /// The role of what the row holds without an author: the schema of the
+    /// result and the names of the inputs.
+    fn role(&self) -> PromptRole {
+        if self.quoted {
+            PromptRole::Quote
+        } else {
+            PromptRole::Context
+        }
+    }
+}
+
 impl Request {
     /// Whether a result was recorded or the requester canceled.
     fn ended(&self) -> bool {
@@ -242,10 +285,6 @@ async fn unclaimed(updates: &mut Updates, wait: u64) -> bool {
     }
 }
 
-fn unbounded(row: &Request) -> bool {
-    row.task.as_ref().is_some_and(|task| task.ceiling.is_none())
-}
-
 /// The conversation label belongs to the run even when the model
 /// supplied neither a structured result nor a final message.
 fn completed(
@@ -272,6 +311,19 @@ fn output_bound(response: &Label, conversation: &Label) -> Label {
     let mut label = commonfabric_core_kernel::join_labels(&response.0, &conversation.0);
     label.integrity.clear();
     Label(label)
+}
+
+/// Adds `confined`'s confidentiality to `label`, and keeps the integrity.
+fn confine(label: &Label, confined: &Label) -> Label {
+    if confined.is_public() {
+        return label.clone();
+    }
+    let mut label = label.clone();
+    label.0.confidentiality = commonfabric_core_kernel::join_confidentiality(
+        &label.0.confidentiality,
+        &confined.0.confidentiality,
+    );
+    label
 }
 
 /// The common read bound is the disjunction of the two CNFs. Distribute
@@ -302,11 +354,16 @@ fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
 
 /// Decode the stock projection separately from the direct queue protocol.
 /// The history and optional milestone each contribute nested labels.
+///
+/// Any pattern can certify its fields. So the row states the authors of its
+/// texts only if the queue belongs to the `connector`. In another queue each
+/// text has the label that the server gives the whole field.
 fn stock(
     field: &TypedField,
     row: &std::collections::BTreeMap<u32, Value>,
     issuer: &str,
     signer: &str,
+    connector: bool,
 ) -> Option<Request> {
     let text = |id| {
         if let Value::Text(s) = row.get(&id)? {
@@ -348,8 +405,9 @@ fn stock(
     };
     let mut response = label(13)?;
     let task = if [3, 6, 7, 9, 10, 14, 16].iter().any(|i| row.contains_key(i)) {
-        // The connector stamps the immutable request fields together. Only
-        // that authenticated projection can attest to the embedded labels.
+        // The immutable request fields have one certificate, which shows that
+        // they were written together. Any pattern can declare one, so it says
+        // nothing about the labels inside `promptParts`.
         let stamp = label(11)?;
         if !stamp.0.integrity.iter().any(|atom|matches!(atom,IntegrityAtom::PolicyCertified{policy_id,..} if !policy_id.is_empty()))
             || [3,6,7,9,10,12,14,16].into_iter().any(|i|!row.contains_key(&i)||label(i).as_ref()!=Some(&stamp)) {
@@ -363,7 +421,12 @@ fn stock(
         } else {
             Some(serde_json::from_str(&encoded).ok()?)
         };
-        let parts: Vec<(String, Label)> = serde_json::from_str(&text(9)?).ok()?;
+        let mut parts: Vec<(String, Label)> = serde_json::from_str(&text(9)?).ok()?;
+        if !connector {
+            for (_, label) in &mut parts {
+                label.clone_from(&response);
+            }
+        }
         if ceiling.as_ref().is_some_and(|l| l != &response)
             || parts
                 .iter()
@@ -373,6 +436,7 @@ fn stock(
         }
         Some(Task {
             parts,
+            quoted: !connector,
             inputs: serde_json::from_str(&text(3)?).unwrap_or_default(),
             tools: serde_json::from_str(&text(16)?).ok()?,
             schema: serde_json::from_str(&text(14)?).ok()?,
@@ -399,13 +463,13 @@ fn stock(
 /// The system pattern projects one record per row. Its field IDs are in
 /// name order. Labels are in preorder, so the five trailing scalar labels
 /// stay together regardless of the length of the claimant history.
-fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
+fn request(field: &TypedField, issuer: &str, signer: &str, connector: bool) -> Option<Request> {
     let Value::Record(row) = field.value.as_ref()? else {
         return None;
     };
     let principal = |id, did: &str| matches!(row.get(&id), Some(Value::Opaque(v)) if v == Text::from(did).index_key());
     if row.contains_key(&15) {
-        return stock(field, row, issuer, signer);
+        return stock(field, row, issuer, signer, connector);
     }
     if !principal(6, issuer) {
         return None;
@@ -453,6 +517,11 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
         progress,
         task: None,
     })
+}
+
+/// Whether `plan` is the request pattern that the deployment signed as its own.
+fn is_request_pattern(engine: &Delegated, plan: Id) -> bool {
+    engine.client.system_lineage("harness_requests_plan") == Some(plan)
 }
 
 /// The role of a prompt part labeled `label` in a run for `subject`. The
@@ -548,6 +617,37 @@ impl Worker {
         )
     }
 
+    /// Whether the request states no ceiling, so that each output carries the
+    /// label of its conversation. A request with no such field has the
+    /// profile's ceiling, except where the space's readers govern it.
+    fn unbounded(&self, row: &Request) -> bool {
+        match &row.task {
+            Some(task) => task.ceiling.is_none(),
+            None => !self.governed.is_public(),
+        }
+    }
+
+    /// The label of what this request's row holds: its own, and the space's.
+    fn held(&self, label: &Label) -> Label {
+        confine(label, &self.governed)
+    }
+
+    /// Opens a session on this queue that writes content labeled `written`.
+    async fn session(&self, written: &Label, journal: &str) -> Result<Delegated> {
+        let fabric = &self.queue.fabric;
+        let target = &self.engine.target;
+        let mut engine = if self.governed.is_public() {
+            fabric.connect(written, journal).await?
+        } else {
+            fabric.connect_private(written, journal, target).await?.0
+        };
+        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
+            return Err("Request identity changed".into());
+        }
+        engine.target = target.clone();
+        Ok(engine)
+    }
+
     /// A request key is local to the authenticated queue and requester.
     fn key(&self, row: &Request) -> IdempotencyKey {
         let namespace = format!("{}:{}", self.engine.target, self.engine.issuer);
@@ -559,11 +659,11 @@ impl Worker {
     fn parts(&self, row: &Request) -> Vec<PromptPart> {
         let subject = self.engine.issuer.to_string();
         let mut parts = vec![];
-        let mut context = |content: String| {
-            let mut label = row.response.clone();
+        let mut add = |role, content: String| {
+            let mut label = self.held(&row.response);
             label.0.integrity.clear();
             parts.push(PromptPart {
-                role: PromptRole::Context,
+                role,
                 content: content.into(),
                 label: (!label.is_public()).then_some(label),
                 evidence: None,
@@ -571,10 +671,12 @@ impl Worker {
             });
         };
         if row.claims > 1 {
-            context("An earlier run may have acted on this request.".into());
+            let text = "An earlier run may have acted on this request.";
+            add(PromptRole::Context, text.into());
         }
         if let Some(task) = &row.task {
-            context(format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text()));
+            let text = format!("{RESULT_SCHEMA_HEADING}\n{}", task.schema.text());
+            add(task.role(), text);
         }
         let direct = [(row.prompt.clone(), row.label.clone())];
         for (prompt, label) in row
@@ -582,15 +684,15 @@ impl Worker {
             .as_ref()
             .map_or(direct.as_slice(), |task| task.parts.as_slice())
         {
-            let mut label = label.clone();
-            if unbounded(row) && !can_write(&row.response.0, &label.0) {
-                label.0.confidentiality = commonfabric_core_kernel::join_confidentiality(
-                    &label.0.confidentiality,
-                    &row.response.0.confidentiality,
-                );
+            let mut label = self.held(label);
+            if self.unbounded(row) && !can_write(&row.response.0, &label.0) {
+                label = confine(&label, &row.response);
             }
             parts.push(PromptPart {
-                role: role(&label, &subject),
+                role: match &row.task {
+                    Some(task) if task.quoted => task.role(),
+                    _ => role(&label, &subject),
+                },
                 content: prompt.clone().into(),
                 label: (!label.is_public()).then_some(label),
                 evidence: None,
@@ -674,40 +776,38 @@ impl Worker {
                 self.ceiling.clone()
             }
         };
-        if row.task.is_none() && own == self.ceiling {
+        // The ceiling of the run's own profile decides what its model may see.
+        if profile.is_some() && !can_write(&self.governed.0, &own.0) {
+            eprintln!("cf-harness: request {}: {PRIVATE_QUEUE}", row.id);
+        }
+        if row.task.is_none() && !self.unbounded(&row) && own == self.ceiling {
             return self.follow(updates).await;
         }
         // RULING-PENDING(IDENT-26) Without a declared ceiling, claims
         // carry the request bound and each output binds its conversation.
+        // A declared one admits what the queue's space governs too.
         let declared = row.task.as_ref().and_then(|task| task.ceiling.as_ref());
-        let ceiling = narrow(&own, declared);
-        let queue_bound = if unbounded(&row) {
+        let declared = declared.map(|declared| self.held(declared));
+        let ceiling = narrow(&own, declared.as_ref());
+        let queue_bound = if self.unbounded(&row) {
             row.response.clone()
         } else {
             ceiling.clone()
         };
-        let mut engine = self
-            .queue
-            .fabric
-            .connect(
-                &queue_bound,
-                &format!(
-                    "requests:{}:{}:{:?}",
-                    self.engine.target, self.engine.issuer, queue_bound
-                ),
-            )
-            .await?;
-        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
-            return Err("Request identity changed".into());
-        }
-        engine.target = self.engine.target.clone();
+        let journal = format!(
+            "requests:{}:{}:{:?}",
+            self.engine.target, self.engine.issuer, queue_bound
+        );
+        let engine = self.session(&queue_bound, &journal).await?;
         let mut grant = self.grant.clone();
         grant.inline_profiles = row.task.is_some();
         Self {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
+            connector: self.connector,
             ceiling,
+            governed: self.governed.clone(),
             profile,
             queue: self.queue.clone(),
             service: self.service.clone(),
@@ -770,7 +870,8 @@ impl Worker {
                 continue;
             }
             if ours {
-                if !unbounded(&row) && !can_write(&self.ceiling.0, &row.response.0) {
+                let written = floor(&self.ceiling, &self.engine.target)?;
+                if !self.unbounded(&row) && !can_write(&written.0, &row.response.0) {
                     return Err("Request read bound exceeds the response label".into());
                 }
                 let lease = if let Some(active) = active {
@@ -884,20 +985,28 @@ impl Worker {
 
     fn choice(&self, row: &Request) -> Result<ProfileChoice> {
         use harness_records::{LoopTool, ProfileOwed, SchemaPlace};
-        let name = self.profile.as_ref().ok_or("Unlisted request profile")?;
+        let name = self
+            .profile
+            .as_ref()
+            .ok_or("Your agent did not run. It does not offer the profile that this asks for.")?;
+        // The profile's own ceiling, because the settings do not change what
+        // the request declares.
+        let own = &self.service.profile(name).ok_or("Missing profile")?.ceiling;
+        if !can_write(&self.governed.0, &own.0) {
+            return Err(PRIVATE_QUEUE.into());
+        }
         let Some(task) = &row.task else {
             return Ok(ProfileChoice::Name(name.clone()));
         };
         if task.parts.is_empty() {
             return Err("Missing prompt parts".into());
         }
-        if (unbounded(row) && !can_write(&row.response.0, &self.ceiling.0))
-            || task
-                .parts
-                .iter()
-                .any(|(_, label)| !can_write(&label.0, &self.ceiling.0))
-        {
-            return Err("Prompt exceeds requested ceiling".into());
+        let above = |label: &Label| !can_write(&label.0, &self.ceiling.0);
+        if task.parts.iter().any(|(_, label)| above(&self.held(label))) {
+            return Err(TEXT_ABOVE_CEILING.into());
+        }
+        if self.unbounded(row) && above(&row.response) {
+            return Err(REQUEST_ABOVE_CEILING.into());
         }
         let mut profile = self.service.profile(name).ok_or("Missing profile")?.clone();
         profile.ceiling = self.ceiling.clone();
@@ -911,7 +1020,9 @@ impl Worker {
                     || profile.model.native_tools.iter().any(|t| t == name)
             };
             if !task.tools.iter().all(|t| offered(t)) {
-                return Err("Unavailable request tool".into());
+                return Err(
+                    "Your agent did not run. Its profile lacks a tool that this asks for.".into(),
+                );
             }
             for provider in &mut profile.providers {
                 provider
@@ -960,7 +1071,7 @@ impl Worker {
         for (name, value) in task.inputs.as_object().ok_or("Invalid request inputs")? {
             inputs.insert(
                 name.clone(),
-                input_handle(&self.engine.target, value, &row.response)?,
+                input_handle(&self.engine.target, value, &self.held(&row.response))?,
             );
         }
         Ok(inputs)
@@ -969,8 +1080,8 @@ impl Worker {
     async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
         let profile = match self.choice(row) {
             Ok(profile) => profile,
-            Err(_) if row.task.is_some() => return self.record(row, String::new(), None).await,
-            Err(e) => return Err(e),
+            // The reason is no JSON, so it is no result of a typed request.
+            Err(reason) => return self.record(row, reason.to_string(), None).await,
         };
         let prompt = match &profile {
             ProfileChoice::Name(name) => self
@@ -980,7 +1091,8 @@ impl Worker {
             ProfileChoice::Inline(profile) => profile.prompt_confidentiality.clone(),
         };
         let Ok(inputs) = self.inputs(row) else {
-            return self.record(row, String::new(), None).await;
+            let reason = "Your agent did not run. It cannot use an input that this names.";
+            return self.record(row, reason.into(), None).await;
         };
         let caller = if inputs.is_empty() {
             None
@@ -1038,9 +1150,9 @@ impl Worker {
                     handles.insert(name, handle);
                 }
                 parts.push(PromptPart {
-                    role: PromptRole::Context,
+                    role: row.task.as_ref().map_or(PromptRole::Context, Task::role),
                     content: serde_json::to_string(&handles)?.into(),
-                    label: Some(row.response.clone()),
+                    label: Some(self.held(&row.response)),
                     evidence: None,
                     data: None,
                 });
@@ -1088,36 +1200,29 @@ impl Worker {
         args: serde_json::Value,
         id: Id,
     ) -> Result<bool> {
-        if !unbounded(row) {
+        if !self.unbounded(row) {
             return self.verb(name, args, id).await;
         }
         let bound = output_bound(
             &row.response,
             conversation.as_ref().unwrap_or(&self.ceiling),
         );
-        if bound == row.response {
+        let bound = floor(&bound, &self.engine.target)?;
+        if bound.0.confidentiality == row.response.0.confidentiality {
             return self.verb(name, args, id).await;
         }
-        let mut engine = self
-            .queue
-            .fabric
-            .connect(
-                &bound,
-                &format!(
-                    "output:{}:{}:{bound:?}",
-                    self.engine.target, self.engine.issuer
-                ),
-            )
-            .await?;
-        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
-            return Err("Request identity changed".into());
-        }
-        engine.target = self.engine.target.clone();
+        let journal = format!(
+            "output:{}:{}:{bound:?}",
+            self.engine.target, self.engine.issuer
+        );
+        let engine = self.session(&bound, &journal).await?;
         Self {
             permits: self.permits.clone(),
             engine,
             plan: self.plan,
+            connector: self.connector,
             ceiling: bound,
+            governed: self.governed.clone(),
             profile: self.profile.clone(),
             queue: self.queue.clone(),
             service: self.service.clone(),
@@ -1238,27 +1343,26 @@ impl Worker {
             Some(client::Entity::Row(queue)),
             vec![],
         )?;
-        let mut engine = self
+        let journal = format!("requests:{target}:{}:{id:?}", self.engine.issuer);
+        let (mut engine, governed) = self
             .queue
             .fabric
-            .connect(
-                &self.ceiling,
-                &format!("requests:{target}:{}:{id:?}", self.engine.issuer),
-            )
+            .connect_queue(&self.ceiling, &journal, &target)
             .await?;
         if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
             return Err("Request identity changed".into());
         }
         let plan = engine.client.describe_labeled(&target).await?.plan_hash.0;
-        if engine.client.system_lineage("harness_requests_plan") != Some(plan) {
+        if !is_request_pattern(&engine, plan) {
             return Err("Unrecognized request queue".into());
         }
-        engine.target = target;
         Self {
             permits: self.permits.clone(),
             engine,
             plan,
+            connector: true,
             ceiling: self.ceiling.clone(),
+            governed,
             profile: self.profile.clone(),
             queue: self.queue.clone(),
             service: self.service.clone(),
@@ -1383,6 +1487,10 @@ impl Worker {
             };
             let (stream, delivery, opened) = page?;
             if opened {
+                // The instance can get another plan after it was described.
+                if stream.plan() != Some(self.plan) {
+                    return Err("The request queue has another plan".into());
+                }
                 listing.unread -= 1;
             }
             pages.push(read(None, Some(stream)));
@@ -1406,7 +1514,12 @@ impl Worker {
                             .fields
                             .iter()
                             .find_map(|f| {
-                                request(f, self.engine.issuer.as_str(), &self.engine.signer)
+                                request(
+                                    f,
+                                    self.engine.issuer.as_str(),
+                                    &self.engine.signer,
+                                    self.connector,
+                                )
                             })
                             .filter(|r| client::fixed::<32>(&r.id).ok() == Some(update.id))
                         else {
@@ -1476,17 +1589,24 @@ async fn supervise(
     loop {
         let started = tokio::time::Instant::now();
         let attempt = async {
-            let discovery = if queue.home {
-                Label(commonfabric_core_kernel::Label {
+            // Only the person reads a home, and nothing it lists reaches a
+            // model. The session on each queue has its own bound.
+            let (mut engine, governed) = if queue.home {
+                let person = Label(commonfabric_core_kernel::Label {
                     confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
                         identity.1.clone(),
                     )]],
                     ..Default::default()
-                })
+                });
+                let engine = queue.fabric.connect(&person, &journal).await?;
+                (engine, Label::default())
             } else {
-                ceiling.clone()
+                let target = client::parse_lenient(&identity.0, None)?;
+                queue
+                    .fabric
+                    .connect_queue(&ceiling, &journal, &target)
+                    .await?
             };
-            let mut engine = queue.fabric.connect(&discovery, &journal).await?;
             if engine.target.to_string() != identity.0 || engine.issuer.as_str() != identity.1 {
                 return Err("Request delegation changed person".into());
             }
@@ -1503,7 +1623,9 @@ async fn supervise(
             let worker = Worker {
                 permits: permits.clone(),
                 plan,
+                connector: is_request_pattern(&engine, plan),
                 ceiling: ceiling.clone(),
+                governed,
                 profile: queue.profiles.first().cloned(),
                 engine,
                 service: service.clone(),
@@ -1566,6 +1688,18 @@ pub(crate) fn serve(
             .map_err(|e| e.to_string())?;
         if !subscriptions.insert(identity.clone()) {
             return Err("Duplicate request queue for one person.".into());
+        }
+        for name in &queue.profiles {
+            if service.profile(name).is_some_and(|p| p.ceiling.is_public()) {
+                eprintln!(
+                    "cf-harness: the profile `{name}` admits only what everyone can read, so a \
+                     request in a space that not everyone can read ends without a run. This \
+                     command names {} in the profile's `ceiling` and the gateway's `service` \
+                     label, so what they can read may go to the model provider:\n  cf-harness \
+                     config person --profile {name}",
+                    identity.1
+                );
+            }
         }
         queues.push(supervise(
             service.clone(),
@@ -1887,17 +2021,43 @@ mod stock_tests {
     #[test]
     fn uncertified_prompt_and_options_never_reach_a_run() {
         let mut field = fixture();
-        assert!(request(&field, "Ada", "worker").is_some());
+        assert!(request(&field, "Ada", "worker", true).is_some());
         for id in [9, 10, 6, 3, 7, 14, 16] {
             let Some(Value::Record(row)) = &field.value else {
                 panic!()
             };
             let index = 1 + row.range(..id).count();
             let stamp = std::mem::take(&mut field.labels[index].integrity);
-            assert!(request(&field, "Ada", "worker").is_none(), "{id}");
+            assert!(request(&field, "Ada", "worker", true).is_none(), "{id}");
             field.labels[index].integrity = stamp;
         }
     }
+    #[test]
+    fn only_the_connectors_queue_states_who_wrote_a_text() {
+        let mut authored = Label::default();
+        authored.0.integrity.push(IntegrityAtom::AuthoredBy {
+            sender: "Ada".into(),
+            message_id: None,
+        });
+        let mut private = Label::default();
+        private.0.confidentiality = vec![vec![Atom::User("Ada".into())]];
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        row.insert(9, Value::Text(json!([["do", authored]]).to_string()));
+        row.insert(10, Value::Text(json!(private).to_string()));
+        for label in &mut field.labels {
+            label.confidentiality.clone_from(&private.0.confidentiality);
+        }
+        for (connector, expected) in [(true, authored), (false, private)] {
+            let request = request(&field, "Ada", "worker", connector).unwrap();
+            let task = request.task.unwrap();
+            assert_eq!(task.quoted, !connector);
+            assert_eq!(task.parts, [("do".into(), expected)]);
+        }
+    }
+
     #[test]
     fn private_prompt_cannot_target_public_response() {
         let mut field = fixture();
@@ -1907,7 +2067,12 @@ mod stock_tests {
         let mut private = Label::default();
         private.0.confidentiality = vec![vec![Atom::User("Ada".into())]];
         row.insert(9, Value::Text(json!([["do", private]]).to_string()));
-        assert!(request(&field, "Ada", "worker").is_none());
+        assert!(request(&field, "Ada", "worker", true).is_none());
+        // Another queue cannot state the label of a part, so this is no reason
+        // to leave the request.
+        let request = request(&field, "Ada", "worker", false).unwrap();
+        let parts = request.task.unwrap().parts;
+        assert_eq!(parts, [("do".into(), Label::default())]);
     }
     #[test]
     fn omitted_ceiling_is_valid() {
@@ -1916,7 +2081,7 @@ mod stock_tests {
             panic!()
         };
         row.insert(10, Value::Text(String::new()));
-        assert!(request(&field, "Ada", "worker").is_some());
+        assert!(request(&field, "Ada", "worker", true).is_some());
     }
 
     #[test]
@@ -1926,7 +2091,7 @@ mod stock_tests {
             panic!()
         };
         row.insert(3, Value::Text("{".into()));
-        let request = request(&field, "Ada", "worker").expect("claimable for error delivery");
+        let request = request(&field, "Ada", "worker", true).expect("claimable for error delivery");
         assert!(!request.task.unwrap().inputs.is_object());
     }
 
@@ -1963,7 +2128,7 @@ mod stock_tests {
                 panic!()
             };
             row.insert(6, Value::Text(name.into()));
-            request(&field, "Ada", "worker").unwrap()
+            request(&field, "Ada", "worker", true).unwrap()
         };
         let one = queue(json!({"profile": "work"})).unwrap();
         let several = queue(json!({"profiles": ["work", "reader"]})).unwrap();

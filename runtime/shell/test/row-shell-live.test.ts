@@ -57,6 +57,7 @@ import {
 } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
+  DeviceKey,
   didFromDigest,
   didFromPublicKey,
   parseDid,
@@ -141,12 +142,12 @@ async function link(
   expect(statement.kind).toBe("represents");
   expect(statement.issuer).toBe(device.principal);
   expect(statement.delegate).not.toBe(device.principal);
-  expect(new SigningKey(saved.deviceSeed).did).toBe(
+  expect(DeviceKey.restore(saved.deviceKey).did).toBe(
     statement.delegate,
   );
   expect(saved).toEqual({
     principal: device.principal,
-    deviceSeed: saved.deviceSeed,
+    deviceKey: saved.deviceKey,
     chain: records,
   });
   for (const value of disk.writes) {
@@ -391,11 +392,12 @@ async function reload(
     // The server committed the first call, but the shell missed its receipt.
     const lost = committed(events[0], (await receipt(socket)).outcomes[0]);
     expect(session.pending.map((a) => a.clientEventId)).toEqual(ids);
+    const restored = (await DeviceIdentity.restore(disk))!;
     await using old = await connect(deployment);
     const end = await open(
       old.socket,
       identity,
-      (await DeviceIdentity.restore(disk))!,
+      restored,
       { ...browserSupport, formats: [99] },
     );
     if (end.kind !== "refused" || end.reason !== "update-required") {
@@ -874,9 +876,11 @@ describe("row-shell-live", () => {
         );
         const { device, delegate } = await newDevice(seed, b);
         firstDelegate = delegate;
+        // The challenge can arrive as soon as the socket opens, so the device
+        // comes first.
+        const { device: visitor } = await newDevice(seed, a);
         // The room server has no lease on the personal server's revocations.
         await using foreign = await connect(a);
-        const { device: visitor } = await newDevice(seed, a);
         expect(await open(foreign.socket, a.identity, visitor, null))
           .toMatchObject({
             kind: "refused",

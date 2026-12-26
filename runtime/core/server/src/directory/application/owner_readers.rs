@@ -6,7 +6,10 @@ use crate::{
     exec_core,
     plans::verified::{Declared, SpacePlans},
 };
-use commonfabric_core_exec::World;
+use commonfabric_core_exec::{
+    World,
+    space_instance::{SpaceInstance, following::executable_bytes},
+};
 use commonfabric_core_ir::plan::{ExecutablePlan, FieldId, PlanHash, PolicyDef, RelationId};
 use commonfabric_core_kernel::{Label, LabelDictionary};
 use commonfabric_core_store::{
@@ -130,7 +133,7 @@ impl OwnerReaders {
     /// reads the relation. A rule that cannot be resolved withholds its part from
     /// everyone.
     pub fn resolve(
-        snapshot: &Snapshot<'_>,
+        (snapshot, core): (&Snapshot<'_>, Option<&SpaceInstance>),
         plans: &SpacePlans,
         owner: &Instance,
         relation: RelationId,
@@ -145,15 +148,16 @@ impl OwnerReaders {
             return Ok(Self::default());
         };
         let version = |hash| -> Result<Option<Declared>> {
-            let bytes = snapshot.plan_bytes(hash)?;
+            let bytes = executable_bytes(snapshot, hash)?;
             Ok(bytes.and_then(|bytes| plans.declared_in_snapshot(hash, &bytes)))
         };
         search.visit(version(owner.plan)?.as_deref());
         let rules = if search.missing.is_empty() {
             Arc::new(search.finish(reads))
-        } else {
-            let earlier = snapshot.versions_before(owner.lineage, owner.plan)?;
-            let key = (owner.plan, earlier.len(), hash, relation);
+        } else if let Some((position, earlier)) =
+            core.and_then(|c| c.versions_before(owner.lineage, owner.plan))
+        {
+            let key = (owner.plan, position, hash, relation);
             plans.owner_rules(key, || -> Result<_> {
                 for earlier in earlier {
                     // Its rules for the rest are those that `reads` has.
@@ -164,6 +168,11 @@ impl OwnerReaders {
                 }
                 Ok(search.finish(reads))
             })?
+        } else {
+            // A replay can lack the history of the owner. Withhold only the
+            // parts whose rules would have to come from that history.
+            search.visit(None);
+            Arc::new(search.finish(reads))
         };
         if rules.is_empty() {
             return Ok(Self::default());

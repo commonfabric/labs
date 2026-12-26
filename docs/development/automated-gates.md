@@ -38,16 +38,18 @@ compilers refuses, and an earlier plan that the verifier now refuses. `code`
 stands for a difference that the comparison did not look into. The task fails
 where it cannot compare. It also fails where a plan differs, the changed
 compiler refuses a pattern or the lock of its earlier plan, or its verifier
-refuses an earlier plan, and the change adds no line to the list in
-`runtime/core/compiler/src/version.rs`. It fails as well where a line that the
-base has is missing, changed or moved.
+refuses an earlier plan, and the change adds no file to
+`runtime/core/compiler/plan-changes/`. The `README.md` in that folder says what
+to write. The task fails as well where a file that the base has is missing or
+changed, and where the closed list of `src/version.rs` beside it is not the one
+of the base.
 
-The new line has to name these effects at its end where an unchanged pattern
-shows them: `confidentiality relaxed`, `integrity relaxed`, `writers`,
+The line in the new file has to name these effects at its end where an unchanged
+pattern shows them: `confidentiality relaxed`, `integrity relaxed`, `writers`,
 `identifier retired`, `refused`, and `only on one side`. The last one stands for
 a plan that only one of the compilers makes, so its labels and writers were
 compared with nothing. An example is
-`"A list keeps its order. [refused, writers]"`. Naming an effect is enough. It
+`A list keeps its order. [refused, writers]`. Naming an effect is enough. It
 records that the effect is intended, and nobody has to approve it. The task
 prints the patterns and the line to use. Where a label of stored data becomes
 looser, it also advises to wait with the merge, because a handler can be refused
@@ -62,8 +64,11 @@ the save is refused, it keeps the earlier version, and only its log and
 `/health` say so. A test in `runtime/core/server/tests/system_update.rs`
 compiles the versions of the base commit with that commit's compiler, installs
 each in an empty deployment, and then updates it with the code that the start of
-the changed server runs. The task fails where an update is refused. It prints
-the pattern, the reason, and the fields and numbers that differ. It runs where a
+the changed server runs. It also makes an instance of the earlier version in a
+space of its own, calls each verb that takes plain values, and lets the space
+follow the update, which rewrites rows. The task fails where an update is
+refused. It prints the pattern, the reason, and the fields and numbers that
+differ. It runs where a
 change reaches the compiler, one of these patterns or the code that saves them,
 and like the comparison it finds nothing to do on `main`.
 
@@ -73,10 +78,12 @@ have it, or where the changed server would update the earlier plan but not
 install it. If the server cannot even read the earlier plan, the update is
 `refused`, as in a deployment.
 
-Two cases are not covered. A deployment can run a version from before the base
+Three cases are not covered. A deployment can run a version from before the base
 commit, for example where its last releases failed. It then skips the versions
 between, and an update that the check accepts can be refused there. And a Home
-can hold data that does not fit an update that the save accepts.
+can hold data that the calls of the check do not make, and that does not fit the
+update. The calls give an instance of Proposals no rows yet. For each pattern
+that the update changed, the output says how many relations had rows.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:

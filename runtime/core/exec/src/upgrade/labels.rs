@@ -102,35 +102,58 @@ impl Classes {
         Ok(())
     }
 
-    /// Projects `row` for `plan` and checks that its evidence meets each rule.
-    /// The row keeps the labels that its values brought. A rule that names the
-    /// people who may read is no part of them (LABEL-72).
+    /// Projects `row` for `plan` and checks the evidence its rules require.
+    ///
+    /// A copy under an unchanged rule keeps its labels and evidence (LIFE-7).
+    /// Reads apply the rule (LABEL-72), even when it names the current
+    /// principal and the migration has none. A default that the installed
+    /// plan already gives the row is copied without evidence (LIFE-6).
+    /// A new default, a computed row or a changed rule requires a fresh check.
     pub fn apply(
         &mut self,
+        current: &ExecutablePlan,
         plan: &ExecutablePlan,
         relation: RelationId,
         row: &mut Row,
+        copied: bool,
         indexes: &[Index],
     ) -> Result<()> {
-        project(plan, relation, row)?;
+        let defaults = project(plan, relation, row)?;
         let def = &plan.relations[&relation];
         let p = &def.policies;
-        for id in [
-            p.declared_floor,
-            p.write_ceiling,
-            p.authorship,
-            p.authorized_writers,
-            p.represented_principal,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let evidence = row.labels.integrity;
-            self.verify(plan, id, Target::Relation(relation), row.id, evidence)?;
+        let installed = current.relations.get(&relation).filter(|_| copied);
+        let rules = installed.map(|r| r.policies.clone()).unwrap_or_default();
+        let kept = |before: Option<PolicyId>, id: PolicyId| {
+            before == Some(id) && current.policies.get(&id) == plan.policies.get(&id)
+        };
+        for (id, before) in [
+            (p.declared_floor, rules.declared_floor),
+            (p.write_ceiling, rules.write_ceiling),
+            (p.authorship, rules.authorship),
+            (p.authorized_writers, rules.authorized_writers),
+            (p.represented_principal, rules.represented_principal),
+        ] {
+            let Some(id) = id else { continue };
+            if !kept(before, id) {
+                self.verify(
+                    plan,
+                    id,
+                    Target::Relation(relation),
+                    row.id,
+                    row.labels.integrity,
+                )?;
+            }
         }
-        if let Some(id) = p.existence {
-            let evidence = row.labels.existence;
-            self.verify(plan, id, Target::Existence(relation), row.id, evidence)?;
+        if let Some(id) = p.existence
+            && !kept(rules.existence, id)
+        {
+            self.verify(
+                plan,
+                id,
+                Target::Existence(relation),
+                row.id,
+                row.labels.existence,
+            )?;
         }
 
         // A label of the whole row restricts each part of it.
@@ -146,11 +169,24 @@ impl Classes {
             let stored = row.fields.contains_key(&field.0);
             let label = row.field_labels.get(&field.0).copied();
             let class = label.unwrap_or(if stored { row.labels.derived } else { 0 });
-            for id in [slot.floor, slot.write_ceiling, slot.ty.requires_integrity]
-                .into_iter()
-                .flatten()
-            {
-                self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
+            let before = installed.and_then(|r| r.fields.get(&field));
+            // An `undefined` default has a label but no stored value. Both
+            // plans can project it for the same row.
+            let default = defaults.contains(&field.0)
+                && (row.fields.contains_key(&field.0)
+                    || before.is_none_or(|f| f.default.is_none()));
+            for (id, before) in [
+                (slot.floor, before.and_then(|f| f.floor)),
+                (slot.write_ceiling, before.and_then(|f| f.write_ceiling)),
+                (
+                    slot.ty.requires_integrity,
+                    before.and_then(|f| f.ty.requires_integrity),
+                ),
+            ] {
+                let Some(id) = id else { continue };
+                if default || !kept(before, id) {
+                    self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
+                }
             }
             if label.is_some() {
                 let class = self.restrict(class, declared)?;
@@ -195,7 +231,12 @@ impl Classes {
 /// Reduces `row` to the fields and indexes of `plan` and supplies omitted
 /// defaults. A default comes from the source, so it has neither a label nor the
 /// evidence of the row's writer (LIFE-6). Each read adds the field's rule.
-pub(super) fn project(plan: &ExecutablePlan, relation: RelationId, row: &mut Row) -> Result<()> {
+/// Returns the identifiers of the fields that took a default.
+pub(super) fn project(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    row: &mut Row,
+) -> Result<BTreeSet<u32>> {
     let def = &plan.relations[&relation];
     row.fields
         .retain(|id, _| def.fields.contains_key(&FieldId(*id)));
@@ -209,15 +250,20 @@ pub(super) fn project(plan: &ExecutablePlan, relation: RelationId, row: &mut Row
         Index::Owner => true,
     });
     let missing = missing_defaults(plan, relation, |id| {
-        row.fields.contains_key(&id) || row.field_labels.contains_key(&id)
+        // A required field has a label and no value if a wish or a link
+        // supplied it. If it has a default now, that is its value.
+        row.fields.contains_key(&id)
+            || row.field_labels.contains_key(&id) && def.fields[&FieldId(id)].ty.optional
     })?;
+    let mut defaults = BTreeSet::new();
     for given in missing {
+        defaults.insert(given.field);
         if let Some(value) = given.value {
             row.fields.insert(given.field, value);
         }
         row.field_labels.insert(given.field, 0);
     }
-    Ok(())
+    Ok(defaults)
 }
 
 fn satisfies(expr: &IntegrityExpr, evidence: &[IntegrityAtom]) -> bool {
