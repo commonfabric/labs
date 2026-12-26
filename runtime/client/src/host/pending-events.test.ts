@@ -765,6 +765,74 @@ describe("pending-events", () => {
     );
   }
 
+  it("names only the actions that no earlier write stored when a later one fails", async () => {
+    const disk = storage();
+    const working = disk.write;
+    const open = () => new PendingEventsStore("server", "actor", "tab", disk);
+    const [first, second, third] = events();
+    const before = open();
+    before.track(first, labels[0]);
+    before.track(second, labels[1]);
+    await before.persist();
+
+    const store = open();
+    await store.load();
+    disk.write = () => {
+      throw new DOMException("Full", "QuotaExceededError");
+    };
+    // The answer to the first one arrives, and the record still has it.
+    await expect(store.settle(committed("01"))).rejects.toThrow("Full");
+    let reloads = 0;
+    const fail = () => {
+      throw new Error("Unexpected prompt");
+    };
+    await reloadForUpdate(update, store, () => reloads++, fail);
+    expect(reloads).toBe(1);
+
+    store.track(third, labels[2]);
+    const failed = await store.persist();
+    if (failed.saved) throw new Error("Expected a failure");
+    expect(failed.actions.map((a) => a.clientEventId)).toEqual(["03"]);
+    expect(store.actions.map((a) => a.clientEventId)).toEqual(["02", "03"]);
+
+    // The next session asks about both stored ones, and sends only the second.
+    disk.write = working;
+    const next = open();
+    await next.load();
+    const asked: string[] = [];
+    const wire: Bytes[] = [];
+    await next.resume(
+      ({ clientEventId }) => {
+        asked.push(clientEventId);
+        return Promise.resolve(
+          clientEventId === "01"
+            ? {
+              kind: "found",
+              outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+            }
+            : { kind: "not-recorded", generation: 1n, trimmedBeforeMs: 0n },
+        );
+      },
+      () => {},
+      () => {
+        next.replay((bytes) => {
+          wire.push(bytes);
+          return true;
+        });
+      },
+      fail,
+    );
+    expect(asked).toEqual(["01", "02"]);
+    expect(wire).toEqual([encodeMessage(second)]);
+
+    // An action that this session has stored is not named either.
+    expect((await store.persist()).saved).toBe(true);
+    disk.write = () => {
+      throw new DOMException("Full", "QuotaExceededError");
+    };
+    expect(await store.persist()).toMatchObject({ saved: false, actions: [] });
+  });
+
   it("preserves the original snapshot when stored routing metadata is inconsistent", async () => {
     const disk = storage();
     const open = () => new PendingEventsStore("server", "actor", "tab", disk);

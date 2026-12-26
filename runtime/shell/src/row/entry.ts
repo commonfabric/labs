@@ -482,10 +482,19 @@ async function browserRuntime(
     globalThis.addEventListener("hashchange", ({ newURL }) => {
       const url = new URL(newURL);
       if (!looksLikeDeviceLink(url.hash) && urlParameters.moved(url)) {
-        location.reload();
+        reload();
       }
     });
   }
+  /**
+   * Loads the page again. After the session has ended, the next one has the
+   * actions that this one kept.
+   */
+  function reload() {
+    if (session?.kept) stopAsking();
+    location.reload();
+  }
+
   async function end(message: EndSession) {
     if (ending || stopped) return;
     if (
@@ -536,11 +545,7 @@ async function browserRuntime(
     if (!session.kept) stopAsking();
     // The tab keeps an open invitation, so a join page shows it again.
     const reopens = current || hasPendingInvitation();
-    const reconnect = () => {
-      stopAsking();
-      location.reload();
-    };
-    showEnd(reason, session.kept, reopens ? reconnect : undefined);
+    showEnd(reason, session.kept, reopens ? reload : undefined);
   }
 
   /** Says that the page has lost its connection, and opens it on another. */
@@ -1096,7 +1101,6 @@ async function browserRuntime(
         document.body.replaceChildren();
       },
       replace(build) {
-        stopAsking();
         const resume = current
           ? location.href
           : rowLocation(new URL(location.href), {
@@ -1111,11 +1115,12 @@ async function browserRuntime(
           "",
           resume,
         );
+        stopAsking();
         location.reload();
       },
     },
     display(state) {
-      if (state.address !== current?.address) location.reload();
+      if (state.address !== current?.address) reload();
       else document.title = title || state.address;
     },
   };

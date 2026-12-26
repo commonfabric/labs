@@ -263,7 +263,7 @@ export class RowSession {
     return this.#store.actions;
   }
 
-  /** The number of unsettled actions that the last `save` stored. */
+  /** The number of unsettled actions in storage after the last `save`. */
   get kept() {
     return this.#kept;
   }
@@ -637,12 +637,12 @@ export class RowSession {
   async save() {
     this.#pause();
     const result = await this.#store.persist();
-    this.#kept = result.saved ? this.pending.length : 0;
-    if (!result.saved && result.actions.length) {
-      await new Promise<void>((proceed) =>
-        this.#peer.warn(result.actions, proceed)
-      );
+    const lost = result.saved ? [] : result.actions;
+    const kept = this.pending.length - lost.length;
+    if (lost.length) {
+      await new Promise<void>((proceed) => this.#peer.warn(lost, proceed));
     }
+    this.#kept = kept;
   }
 
   #pause() {

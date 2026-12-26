@@ -1808,6 +1808,38 @@ describe("Compiled-row shell", () => {
     );
   }
 
+  it("counts the actions that an earlier session stored when a later save fails", async () => {
+    const storage = disk();
+    const test = run(storage);
+    await test.original.boot();
+    test.submit();
+    await test.original.end(endings[0]);
+
+    // The server still runs each action, so none has its answer.
+    test.peer.queryOutcome = () => Promise.resolve({ kind: "admitted" });
+    const next = test.open();
+    await next.boot();
+    storage.write = () => {
+      throw new Error("quota");
+    };
+    next.submit({ ...test.events[0], clientEventId: "e4" }, "Action 3");
+    const prompted = Promise.withResolvers<void>();
+    const { warn } = test.peer;
+    test.peer.warn = (actions, proceed) => {
+      warn(actions, proceed);
+      prompted.resolve();
+    };
+    const ended = next.end(endings[0]);
+    await prompted.promise;
+    expect(test.prompts.map((p) => p.actions.map((a) => a.label))).toEqual([
+      ["Action 3"],
+    ]);
+    expect(next.kept).toBe(0);
+    test.prompts[0].proceed();
+    expect(await ended).toBe(false);
+    expect(next.kept).toBe(3);
+  });
+
   it("ends without a prompt when storage fails and no action waits", async () => {
     const storage = disk();
     storage.write = () => {

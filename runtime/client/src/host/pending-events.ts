@@ -687,6 +687,8 @@ export class PendingEventsStore {
   readonly #storage?: EventStorage;
   #queue = new PendingEvents();
   #restored = new Set<string>();
+  /** The actions in the stored record. */
+  #stored = new Set<string>();
   #cancelCheck?: () => void;
   #epoch = 0;
   #loaded = false;
@@ -780,11 +782,15 @@ export class PendingEventsStore {
     queue.append(this.#queue);
     if (text !== null) localStorage.removeItem(this.#key);
     this.#restored = restored;
+    this.#stored = new Set(restored);
     this.#queue = queue;
     this.#loaded = true;
   }
 
-  /** Writes an ordered snapshot or returns every action requiring a decision. */
+  /**
+   * Writes an ordered snapshot, or returns the actions that would be lost. An
+   * action that an earlier write stored is not among them.
+   */
   async persist() {
     try {
       await this.load();
@@ -792,7 +798,10 @@ export class PendingEventsStore {
       await this.#saveQueue();
       return { saved: true } as const;
     } catch (error) {
-      return { saved: false, actions: this.actions, error } as const;
+      const actions = this.actions.filter((action) =>
+        !this.#stored.has(action.clientEventId)
+      );
+      return { saved: false, actions, error } as const;
     }
   }
 
@@ -1003,10 +1012,11 @@ export class PendingEventsStore {
     );
   }
 
-  #write(records: ReturnType<PendingEvents["snapshot"]>) {
-    return (this.#storage ?? binaryRecords()).write(
+  async #write(records: ReturnType<PendingEvents["snapshot"]>) {
+    await (this.#storage ?? binaryRecords()).write(
       this.#key,
       records.length ? records : undefined,
     );
+    this.#stored = new Set(records.map((record) => record.clientEventId));
   }
 }

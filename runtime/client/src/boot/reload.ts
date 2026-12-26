@@ -167,7 +167,7 @@ export async function reloadForUpdate(
       : message.reason !== "update-required"
   ) return false;
   const result = await store.persist();
-  if (result.saved) reload();
+  if (result.saved || !result.actions.length) reload();
   else {
     let chosen = false;
     unconfirmed(result.actions, () => {

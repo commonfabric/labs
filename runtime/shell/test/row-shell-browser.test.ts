@@ -460,15 +460,13 @@ function failStorage(page: Page) {
 
 /**
  * Dismisses each question of the browser on the page, and records it. `close`
- * tries to close the page and returns once the browser has asked. `reload`
- * loads the page again, also where the browser asks.
+ * tries to close the page and returns once the browser has asked.
  */
 function browserQuestions(page: Page) {
   const asked: string[] = [];
-  let leaving = false;
   page.on("dialog", (dialog) => {
     asked.push(dialog.type());
-    (leaving ? dialog.accept() : dialog.dismiss()).catch(() => {});
+    dialog.dismiss().catch(() => {});
   });
   return {
     asked,
@@ -477,10 +475,67 @@ function browserQuestions(page: Page) {
       await page.close({ runBeforeUnload: true });
       await question;
     },
-    async reload() {
-      leaving = true;
-      await page.reload();
-    },
+  };
+}
+
+/**
+ * Prepares the page's next load, so that a test can lose an action. The
+ * returned function acts, keeps the first event of the page's instance from
+ * the server, and returns how to end the session. `cut` closes the connection
+ * without a message and leaves the next ones without an answer. It returns how
+ * to end the session on them.
+ */
+async function loseAction(page: Page) {
+  const instance = page.url().split("cfrow1:")[1].split("#")[0];
+  const socket = new URL("/ws", page.url());
+  socket.protocol = "ws:";
+  type End = (message: Control) => void;
+  let withheld: PromiseWithResolvers<{ end: End; cut(): Promise<End> }>;
+  let withholding = false;
+  let unanswered: PromiseWithResolvers<End> | undefined;
+  const silent: WebSocketRoute[] = [];
+  await page.routeWebSocket(socket.href, (route) => {
+    if (unanswered) {
+      silent.push(route);
+      unanswered.resolve((message) => {
+        unanswered = undefined;
+        for (const route of silent) {
+          route.send(Buffer.from(encodeControl(message)));
+          route.close();
+        }
+      });
+      return;
+    }
+    const server = route.connectToServer();
+    const close = () => {
+      route.close();
+      server.close();
+    };
+    route.onMessage((message) => {
+      if (!withholding || sentEvent(message)?.instance !== instance) {
+        server.send(message);
+        return;
+      }
+      withholding = false;
+      withheld.resolve({
+        end(message) {
+          route.send(Buffer.from(encodeControl(message)));
+          close();
+        },
+        cut() {
+          unanswered = Promise.withResolvers();
+          close();
+          return unanswered.promise;
+        },
+      });
+    });
+    server.onMessage((message) => route.send(message));
+  });
+  return async (act: () => Promise<void>) => {
+    withheld = Promise.withResolvers();
+    withholding = true;
+    await act();
+    return await withheld.promise;
   };
 }
 
@@ -1542,14 +1597,74 @@ describe("directory instances", { ignore: unavailable }, () => {
           expect(questions.asked).toEqual(["beforeunload"]);
           const [id] = events;
           expect(events).toEqual(received ? [id] : [id, id]);
-          // The page can still wait for the outcome of the action.
-          await questions.reload();
+          // The browser asks until the page has the outcome of the action.
+          await settled(page);
+          await page.reload();
           await item.waitFor();
           expect(await item.count()).toBe(1);
+          expect(questions.asked).toEqual(["beforeunload"]);
         },
       );
     });
   }
+  it("asks nothing when an update replaces the page with an unanswered action, and commits it once (T-CONN-10)", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        const input = page.locator("cf-input input");
+        await input.waitFor();
+        const questions = browserQuestions(page);
+        const lose = await loseAction(page);
+        await page.reload();
+        await input.pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await settled(page);
+        const { end } = await lose(() =>
+          page.getByRole("button", { name: "Add item" }).click()
+        );
+        end({ kind: "closing", reason: "features" });
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        await settled(page);
+        expect(await item.count()).toBe(1);
+        expect(questions.asked).toEqual([]);
+      },
+    );
+  });
+  it("asks before another fragment loads an interrupted page again, and not once the session has ended and kept the action", async () => {
+    await exerciseInstance(
+      new URL("../../../patterns/apps/topics/ui.tsx", import.meta.url),
+      async (page) => {
+        const questions = browserQuestions(page);
+        const lose = await loseAction(page);
+        const name = page.getByLabel("Display name").locator("input");
+        await name.waitFor();
+        await page.reload();
+        await name.waitFor();
+        await settled(page);
+        const { cut } = await lose(() => name.fill("Ada"));
+        const open = (topic: number) =>
+          page.evaluate((hash) => {
+            location.hash = hash;
+          }, "#topic=" + topic);
+        const end = await cut();
+        const asked = page.waitForEvent("dialog");
+        await open(2);
+        await asked;
+        end({ kind: "refused", reason: "authentication", features: [] });
+        const kept = page.getByText(/kept in this tab/);
+        await kept.waitFor();
+        await open(1);
+        await kept.waitFor({ state: "detached" });
+        await name.waitFor();
+        await settled(page);
+        expect(await name.inputValue()).toBe("Ada");
+        expect(questions.asked).toEqual(["beforeunload"]);
+      },
+      false,
+      ["audit.ts", "board.ts"],
+    );
+  });
   it("sends an action once after two connections in a row are lost (T-CONN-10)", async () => {
     await exerciseInstance(
       new URL("./session-list.fixture.tsx", import.meta.url),
