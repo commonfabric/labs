@@ -44,6 +44,14 @@ function showsChange(element: DomElement, { type }: Pick<Event, "type">) {
   return kind !== "checkbox" && kind !== "radio";
 }
 
+/** The opacity that each pulsing control has without its pulse. */
+const ownOpacities = new WeakMap<object, number>();
+
+/** Returns the opacity of a control without its pulse, while it pulses. */
+export function opacityBeforePulse(element: object): number | undefined {
+  return ownOpacities.get(element);
+}
+
 /** One press without an answer. */
 interface Wait {
   readonly element: DomElement;
@@ -141,6 +149,7 @@ export class PendingSigns {
     this.#shown.delete(wait.element);
     wait.element.removeAttribute("aria-busy");
     shown.pulse?.cancel();
+    ownOpacities.delete(wait.element);
   }
 
   /** Ends every wait, or that of each event which `waits` no longer names. */
@@ -167,6 +176,8 @@ export class PendingSigns {
     const style = view?.getComputedStyle?.(element as unknown as Element);
     const opacity = Number(style?.opacity ?? 1);
     const low = opacity * 0.7;
+    // Without an animation, the control shows its current opacity.
+    if (element.animate) ownOpacities.set(element, opacity);
     return view?.matchMedia("(prefers-reduced-motion: reduce)").matches
       ? element.animate?.({ opacity: low }, { duration: 200, fill: "forwards" })
       : element.animate?.({ opacity: [opacity * 0.9, low] }, {

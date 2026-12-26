@@ -40,6 +40,7 @@ words.
 | 11 | If Family is opened to everyone, does that open Cabin to everyone too? | Yes. The button that does it names each space that opens with Family | "ugh, that's a really good example, and i don't like the complexity it adds, so i'm leaning to 'Cabin opens too'. i wonder whether we can mitigate that at a different layer, e.g. making sure Eve knows what she is doing here." Then: "Name each space" |
 | 12 | Can one person be taken out of Cabin while Cabin is open to Family? | No. Entries only add | "No exceptions" |
 | 13 | Should Ana's button say who can change the list that she opens a space to? | No. The texts belong to patterns | "leave it out, rather that's a user-space operation anyway and not shell UI, so we can't control the UI that way for now and eventually govern that via trusted UI, which might do that." |
+| 14 | Can the sender of an offer to a Home see later what became of it? | No, as decision 5 says. The offer can name a place for the answer ([plan 10](10-membership.md), change 6) | "Offers: write only, but they can contain instance refs back to something mallory could read and by convention that's where results could be written." |
 
 The owner confirmed these consequences with "All six points fit":
 
@@ -66,11 +67,6 @@ The owner confirmed these consequences with "All six points fit":
   that he put into his Home, and a member can send a value that is declared for
   everyone to a public service. Otherwise `cfc::resolve` adds `Space(here)` to
   every declared label too, and leaving Cabin also closes these copies.
-- _Somebody without a role sends and reads nothing afterwards._ Change 5 of plan
-  10 lets the sender of an offer read the rows that name them. "Write only"
-  (decision 5) says no. The text of plan 10 stays until the owner has decided
-  this case. If the sender may read, a verb for `"anyone"` is an exception to
-  decision 4.
 - _Joining, as defined above, is a release, so it needs evidence_ (statement 9
   of the guide). Accepting an invitation needs none, as the owner has decided
   (plan 10). An invitation that was accepted without a press or a command gives
@@ -114,7 +110,9 @@ gets the answer of a space that does not exist: "This page does not exist, or
 you cannot open it." There are four exceptions, each for one kind of message:
 the preview of an invitation, `redeem`, a verb that declares `"anyone"` (plan
 10), and a publication for everyone, without which no space could get the
-releases of a pattern from a space that its owner is not in.
+releases of a pattern from a space that its owner is not in. Somebody without a
+role who sends an event to a verb for `"anyone"` gets the outcome of that event,
+and reads nothing afterwards (decision 14).
 
 A row belongs to whoever added it (plan 13), and that stays. Dan's private note
 in Cabin names Dan as its only reader. While Dan is in Cabin, Dan reads it, and
@@ -365,8 +363,8 @@ Tests run with the place as a parameter where that is possible (`places`, plan
 
 1. **The closed list.** The code already does it, so this change adds the tests
    that keep it, and changes the specifications ([below](#specification)). Two
-   texts in other plans change with it, once the owner has decided the first two
-   points under **Assumes**. Change 5 of plan 9 copies the bytes of a file into
+   texts in other plans change with it, once the owner has decided the first
+   point under **Assumes**. Change 5 of plan 9 copies the bytes of a file into
    the space that gets them, and then removes the check of the role in
    `fetch_from`: the check for the space that holds the bytes stays. Change 3 of
    plan 15 has XSPACE-6 ask only for the label of a row: the role stays beside
@@ -509,8 +507,8 @@ follows specs#174, and it changes prose, pseudocode and Lean:
 **Here**, with the changes in brackets:
 
 - Module 21: SPACE-9 and the type `Subject` (2, 4), SPACE-10, "rows whose label
-  names it" (1, after the decision on the sender), SPACE-11 (3), SPACE-13 and 22
-  (6), SPACE-16 with the view of open spaces (4), SPACE-18 (4).
+  names it" (1), SPACE-11 (3), SPACE-13 and 22 (6), SPACE-16 with the view of
+  open spaces (4), SPACE-18 (4).
 - Module 23: SHARE-1, which also names a grant to a person as a way in (1), and
   SHARE-7 (6). The row "Share one row or one view with a person who is not a
   member" goes (1).
