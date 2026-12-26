@@ -1,17 +1,22 @@
 import { expect } from "@std/expect";
 
 import type { ResultValue } from "@commonfabric/client/protocol";
-import { spaceVerbs } from "@commonfabric/client/protocol";
+import { FrameReader, spaceVerbs } from "@commonfabric/client/protocol";
 import {
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
+  newSpace,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import type { PersonalDirectory } from "../src/row/directory.ts";
-import { endDismissal, resumeInterrupted } from "../src/row/space-act.ts";
+import {
+  endDismissal,
+  resumeInterrupted,
+  resumeSpaceAct,
+} from "../src/row/space-act.ts";
 import { membershipTarget } from "../src/row/membership.ts";
 import { installGlobals } from "./browser-globals.ts";
 
@@ -690,5 +695,246 @@ describe("resumeInterrupted()", () => {
     state.listening = true;
     expect(await page.open()).toEqual([]);
     expect(state.acts).toEqual([]);
+  });
+});
+
+const member = didFromDigest(new Uint8Array(32).fill(7));
+const lineage = "0b".repeat(32);
+const text = { kind: "scalar", name: "string" };
+const number = { kind: "scalar", name: "number" };
+
+/** Type of the `texts` that a result verb can ask for. */
+const texts = (id: number, value: number) => ({
+  kind: "array",
+  element: {
+    kind: "record",
+    fields: [
+      { id, name: "id", type: number },
+      { id: value, name: "value", type: text },
+    ],
+  },
+});
+
+/** Reads one value of an event as the server does. */
+function readArgument(r: FrameReader): unknown {
+  const tag = r.u8();
+  switch (tag) {
+    case 3:
+      return r.f64();
+    case 4:
+      return r.text();
+    case 8:
+      return r.list(() => readArgument(r));
+    case 9:
+      return readFields(r);
+    case 29:
+      return [r.bytes(32).toHex(), r.bytes(32).toHex()];
+    default:
+      throw new Error("Unexpected tag " + tag);
+  }
+}
+
+/** Reads the fields of a record, in the order in which they were written. */
+const readFields = (r: FrameReader) => r.list(() => [r.u32(), readArgument(r)]);
+
+/**
+ * Finishes the creation of a room after a page that did everything except tell
+ * the control. Returns the event that the control's verb gets, whose optional
+ * fields are `extras`.
+ */
+async function finishRoom(extras: object[], found = true) {
+  const window = {};
+  const restore = installGlobals({
+    self: window,
+    top: window,
+    location: { host: "shell.invalid" },
+  });
+  try {
+    const genesis = newSpace(principal, lineage);
+    const room = didFromDigest(Uint8Array.fromHex(genesis.space));
+    const rows: Record<number, ResultValue[]> = {
+      3: [
+        { kind: "bytes", value: Uint8Array.fromHex(spaceDigest(member)) },
+        { kind: "enum", value: 2 },
+      ],
+      8: [lineage, planHash].map((hex) => ({
+        kind: "bytes",
+        value: Uint8Array.fromHex(hex),
+      })),
+    };
+    let asked = 0;
+    let event: Uint8Array<ArrayBuffer> | undefined;
+    const driver = {
+      spaceInstance: () => Promise.resolve(instance),
+      resolve(address: string) {
+        const space = address.split("/")[3]!;
+        // The room is there while it is installed, and can be gone later.
+        if (space === room && ++asked > 2 && !found) {
+          return { kind: "notFound" };
+        }
+        return {
+          kind: "found",
+          space: spaceDigest(space),
+          entity: instance,
+          target: { kind: "instance" },
+        };
+      },
+      describe: () => ({
+        lineage,
+        planHash,
+        exports: [
+          { kind: "rows", id: 3, name: "members" },
+          { kind: "rows", id: 8, name: "installed" },
+          {
+            kind: "verb",
+            name: "created",
+            id: told,
+            event: {
+              kind: "record",
+              fields: [
+                { id: 0, name: "root", type: text },
+                {
+                  id: 1,
+                  name: "subjects",
+                  type: {
+                    kind: "array",
+                    element: {
+                      kind: "record",
+                      fields: [
+                        { id: 0, name: "role", type: text },
+                        { id: 1, name: "subject", type: text },
+                      ],
+                    },
+                  },
+                },
+                ...extras.map((extra) => ({ ...extra, optional: true })),
+              ],
+            },
+          },
+        ],
+      }),
+      read: (view: number) => ({
+        hasMore: false,
+        edits: [{ kind: "place", id: "row" }, {
+          kind: "update",
+          id: "row",
+          fields: new Map(rows[view]!.map((value, i) => [i + 1, { value }])),
+        }],
+      }),
+      event: (_verb: number, args: Uint8Array<ArrayBuffer>) => event = args,
+      invoke: () => Promise.resolve({ kind: "committed" }),
+    };
+    const done = new Set(["create", "record-space", "offer/" + member]);
+    await resumeSpaceAct(
+      { principal, reviewBatch: () => [] } as unknown as DeviceIdentity,
+      () => Promise.resolve({ driver } as unknown as DeviceConnection),
+      {
+        principal,
+        receipts: () => Promise.resolve(done),
+        acknowledge: (_run: string, step: string) =>
+          Promise.resolve(done.add(step)),
+      } as unknown as PersonalDirectory,
+      {
+        runId,
+        proposal: JSON.stringify({
+          act: "create",
+          origin: { address: root, instance, planHash, verb: "created" },
+          genesis: { ...genesis, createdAtMs: String(genesis.createdAtMs) },
+          source: root,
+          planHash,
+          lineage,
+          subjects: [{ subject: member, role: "writer" }],
+          bindings: [
+            { id: 4, value: "Garden" },
+            { id: 5, value: 12 },
+            { id: 6, value: "" },
+          ],
+        }),
+      },
+    );
+    expect(done.has("complete")).toBe(true);
+    return {
+      fields: readFields(new FrameReader(event!, "payload")),
+      known: [
+        [0, `cf://shell.invalid/${room}/~root`],
+        [1, [[[0, "writer"], [1, member]]]],
+      ],
+      reference: [genesis.space, instance],
+    };
+  } finally {
+    restore();
+  }
+}
+
+describe("resumeSpaceAct()", () => {
+  it("tells the verb the texts that the run gave the new root", async () => {
+    const { fields, known } = await finishRoom([
+      { id: 2, name: "texts", type: texts(0, 1) },
+    ]);
+    // The number is not a text, and an empty text is one.
+    expect(fields).toEqual([
+      ...known,
+      [2, [[[0, 4], [1, "Garden"]], [[0, 6], [1, ""]]]],
+    ]);
+  });
+
+  it("writes the fields that the verb asks for in the order of their numbers", async () => {
+    const target = { name: "target", type: { kind: "instance" } };
+    const list = [[[0, "Garden"], [1, 4]], [[0, ""], [1, 6]]];
+    const before = await finishRoom([
+      { id: 2, name: "texts", type: texts(1, 0) },
+      { id: 3, ...target },
+    ]);
+    expect(before.fields).toEqual([
+      ...before.known,
+      [2, list],
+      [3, before.reference],
+    ]);
+
+    const after = await finishRoom([
+      { id: 2, ...target },
+      { id: 3, name: "texts", type: texts(1, 0) },
+    ]);
+    expect(after.fields).toEqual([
+      ...after.known,
+      [2, after.reference],
+      [3, list],
+    ]);
+  });
+
+  for (
+    const [name, extras] of [
+      ["has no such field", []],
+      ["asks for a list of another shape", [
+        { id: 2, name: "texts", type: { kind: "array", element: text } },
+      ]],
+      ["asks for fields of other types", [
+        {
+          id: 2,
+          name: "texts",
+          type: {
+            kind: "array",
+            element: {
+              kind: "record",
+              fields: [
+                { id: 0, name: "id", type: text },
+                { id: 1, name: "value", type: text },
+              ],
+            },
+          },
+        },
+      ]],
+    ] as const
+  ) {
+    it(`tells no texts to a verb that ${name}`, async () => {
+      const { fields, known } = await finishRoom([...extras]);
+      expect(fields).toEqual(known);
+    });
+  }
+
+  it("does not finish while the verb cannot be given the room that it asks for", async () => {
+    await expect(finishRoom([
+      { id: 2, name: "target", type: { kind: "instance" } },
+    ], false)).rejects.toThrow("Room unavailable");
   });
 });
