@@ -166,7 +166,7 @@ fn save_with_other_files(
         diagnostics: vec![],
     };
     let saved = space.save(session, request, || Ok(compiled)).unwrap();
-    let Kept::Saved(saved) = saved else {
+    let Kept::Saved(saved, _) = saved else {
         panic!("{saved:?}")
     };
     App {
