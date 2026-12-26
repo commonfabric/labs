@@ -1598,6 +1598,11 @@ fn a_call_repeats_only_if_all_that_it_reaches_follows_from_its_arguments() {
             value: Some(ValueId(1)),
         };
     });
+    let twice = add(&|caller| {
+        calls(exists)(caller);
+        let again = caller.body.instructions[0].clone();
+        caller.body.instructions.push(again);
+    });
     let labeled = add(&|function| {
         function.effects = EffectSummary::default();
         function.result_label = LabelExpr::Declared { policy: POLICY };
@@ -1614,7 +1619,7 @@ fn a_call_repeats_only_if_all_that_it_reaches_follows_from_its_arguments() {
     }
     let handler = FunctionId(0);
     let unknown = FunctionId(99);
-    for function in [far, near, exists, of_labeled, handler, unknown] {
+    for function in [far, near, exists, twice, of_labeled, handler, unknown] {
         assert!(!verified.repeats(function), "{function:?}");
     }
 }
