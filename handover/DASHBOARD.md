@@ -1,13 +1,11 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 05:50 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** includes `#11483`, `#11536`, `#11537` (`#11539` runtime-layers second-look docs open) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
+> **Last updated:** 2026-12-26 06:11 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `99936dd98e` (**merged:** `#11483`, `#11434`, `#11535`!) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **W4 — Done:** `#11434` (`94047ed983`) + **`#11535`** (`7bebedc045`, branch-page privacy fix) — both **CI + Cubic green**, in joint complete run `51931727427` (`clippy`, `previous deployment`, `rust 1/2` passed; 4 jobs finishing).
-> - **W3 — Done:** **`#11400`** (`c1f913b27d`), **`#11402`** (`68ad010433`), **`#11511`** (`43bd839952`, WASM -357 B, 211/211 plans identical) — all **CI + Cubic green, 0 open comments**, queued for next complete run.
-> - **W5 — Done:** **`#11534`** (`codex/sorted-window`, `f9ba0bc2a2`, SIDE-532) — **2,001 -> 1 row** cold-open hydration (**2,001 -> 21** w/ 20 visible rows; WASM 642,008 B), **CI + Cubic green, 0 open comments**, queued for next complete run.
-> - **W1 — Done:** **`#11538`** (`codex/typed-field-check`, `7dca01abf0`) — cuts typed-character row loads in half (**20,004 -> 10,004** at 10k rows; **2,004 -> 1,004** at 1k; **204 -> 104** at 100), 77 `CF_CHECK_LOADS=1` tests + 4 new behavior tests + `cf-review` passed, 3.9 GB target removed.
-> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W6** (`#11512` + `show-changes-at-once` Step 1), **W7** (`#11490`/`#11351`/`#11509`), **W8** (`#11294` + `#11187`/`#11301`/`#11398`), **W9** (`bench-pages` row-load profiling + new structural perf fix for SIDE-428 / 322-row floor).
+> - **Merged today:** **`#11483`** (`7189613415`, SIDE-551), **`#11434`** (`359b99f234`, Homes w/ private rows upgrade again — unblocks `#11226`!), **`#11535`** (`99936dd98e`, branch-page declared-fields privacy fix).
+> - **Queued for next joint complete run (all 5 CI + Cubic green, 0 open comments, clean trial-merge on `99936dd98e`):** **`#11400`**, **`#11402`**, **`#11511`** (WASM -357 B), **`#11534`** (`sorted-window`: 2,001 -> 1 row), **`#11538`** (`typed-field-check`: 20,004 -> 10,004 rows/keystroke). Waiting on active `checks-on-github` run `51935334746` to respect the 10-job cap.
+> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W6** (`#11512` + `show-changes-at-once` Step 1), **W7** (`#11490`/`#11351`/`#11509`), **W8** (`#11294` + `#11187`/`#11301`/`#11398`), **W9** (`bench-pages` row-load profiling + structural perf fix).
 
 ---
 
@@ -421,7 +419,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Selected row alongside sorted window (SIDE-532) | **CI + Cubic Green (W5)** | `#11534` (`f9ba0bc2a2`) | Cold-open hydration: **2,001 -> 1 row** (**21** w/ 20 visible rows; **23** w/ off-window selection; WASM 642,008 B) |
 | Skip loading all lists on keystroke (`typed-field-check`) | **PR Open (W1)** | `#11538` (`7dca01abf0`) | Cuts keystroke row loads in half (**20,004 -> 10,004** at 10k rows; **2,004 -> 1,004** at 1k; **204 -> 104** at 100) |
 | Evaluator steps + cheaper style check + repaint changed parts | **In Progress (W2)** | `#11393`, `#11387`, `#11389` | **15–26% fewer instructions** on every button press on the heaviest pages |
-| Wake spaces without decoding old sources / every stored plan | **In Progress (W3)** | `#11400`, `#11402` | Cold spaces open much faster without scanning historical save sources or unrelated plans |
+| Wake spaces without decoding old sources / every stored plan | **CI + Cubic Green (W3)** | `#11400`, `#11402` | Cold spaces open much faster without scanning historical save sources or unrelated plans; queued for next complete run |
 | Multi-condition filter via single index | **Next (Wave 2)** | `#11519` (builds on `#11534`) | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
 | Local clicks for short lists & text fields (`show-changes-at-once`) | **Next (Wave 2)** | `#11512` -> Step 1 | Turns **`local: false` -> `local: true`** on ~70% of pages (`counter`, `topics`, `habit-tracker`, `two-sleeves`) so clicks feel instant |
 | Don't load every card on card-list press + per-user page compute | **Next (Wave 2)** | `#11294`, `#11490`, `#11351`, `#11509` | Eliminates 24–30 rows/card read per press and stops recomputing unrelated users' pages |
@@ -439,8 +437,8 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
 | Runtime layers guide & 16 plans; own-server media; copies keep readers; instance addresses; web pictures; nullable-key lookup leak (SIDE-551) | **Merged** | `#11111`, `#11407`, `#11527`, `#11175`, `#11126`, `#11381`, **`#11483`** | Clear architectural contract across all 5 layers; safe media loading; users keep private copies saved to Home after leaving a space; private keys can no longer leak via nullable-column lookups |
-| Branch page sees only declared fields of its version | **PR Open (W4)** | `#11535` (`codex/branch-page-declared-fields`) | Closes branch-page field leak on `main` |
-| Verifier rejects answer handlers that can act (SIDE-538) | **In Progress (W3)** | `#11511` | Ensures answer receivers cannot execute unintended side effects |
+| Branch page sees only declared fields of its version | **Merged (`99936dd98e`)** | **`#11535`** (`codex/branch-page-declared-fields`) | Closed branch-page field leak on `main` (complete run `51931727427` passed) |
+| Verifier rejects answer handlers that can act (SIDE-538) | **CI + Cubic Green (W3)** | `#11511` (`43bd839952`, WASM -357 B) | Ensures answer receivers cannot execute unintended side effects; queued for next complete run |
 | Stricter labels on save & followed-release delete | **Next (Wave 2)** | `#11226` (after `#11434`) | Authors can tighten a field's privacy and retroactively protect stored rows and branches |
 | Removed member can no longer press (SIDE-443, High) | **Next (Wave 2)** | `#11283`, `#11326`, `claude/role-list-with-11200` | Revoking someone from a space immediately cuts off their presses |
 | Release removes clause only when all alternatives released (specs#178/179) | **Next (Wave 2)** | `#11460` | Brings kernel in sync with merged `specs#178`/`#179` (`1ff59ebb`) and drops `SPEC-PENDING` |
@@ -455,7 +453,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
-| Homes with private rows take releases again | **In Progress (W4)** | `#11434` | Unsticks pre-Dec-23 Homes and lets future upgrades add indexes/fields to private lists; unblocks `#11226` |
+| Homes with private rows take releases again | **Merged (`359b99f234`)** | **`#11434`** | Unstuck pre-Dec-23 Homes and lets future upgrades add indexes/fields to private lists; **unblocks `#11226`!** |
 | Server recompiles refused/outdated stored plans (LIFE-99) | **Next (Wave 2)** | `#11237` (Berni approved) | Existing spaces keep opening seamlessly when server/verifier versions advance |
 | Browser-created Homes auto-update + Proposals CI check | **Next (Wave 2)** | `claude/updates-compare-ci-browser-homes`, `...-proposals-rows` | Browser-created Homes automatically receive updates just like CLI-created Homes |
 | `"never-relax"` upgrade guard + save after instance removal | **After `#11226`/`#11237`** | `#11257`, `claude/save-after-removal` | Authors/owners can forbid runtime updates from loosening labels; deleted instances stop blocking saves |
