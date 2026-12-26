@@ -10,6 +10,7 @@ use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
     cfc::Session,
     eval::{EvalCounters, Evaluator, EventOrigin, OutputRow},
+    footprint::{Bound, Footprint},
     render::{self, Change, InstanceRef, RenderBatch},
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
@@ -263,6 +264,9 @@ pub struct Submission {
     pub render: RenderBatch,
     pub children: Vec<render::Command>,
     pub event: Option<Event>,
+
+    /// The pending events of the same space that `event` can run before.
+    pub independent_of: Vec<Vec<u8>>,
 }
 
 struct SessionOverlay {
@@ -383,6 +387,9 @@ struct Pending {
     allocations: PlanTable<Id, Creation>,
     causes: PlanTable<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
+
+    /// What the event can read and change, if its plan states it.
+    footprint: Option<Footprint>,
 }
 
 impl Pending {
@@ -872,7 +879,7 @@ impl BrowserCore {
         views::apply(&mut views, &changes)?;
         let delivered = views::restore(plan.executable(), &views, &mut self.labels)?;
         let (deadlines, classes) =
-            self.snapshot_labels(&decoded.index, &first.policy, &views, None)?;
+            self.snapshot_labels(&decoded.index, &first.policy, &views, None, &plans)?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let snapshot = Snapshot {
             views,
@@ -988,6 +995,7 @@ impl BrowserCore {
                 policy,
                 views.as_ref().map_or(&snapshot.views, |(next, _)| next),
                 Some(snapshot),
+                &plans,
             )?;
             let mut support = snapshot.support.clone();
             for edit in &delta.edits {
@@ -1765,6 +1773,7 @@ impl BrowserCore {
                 }
             }
         }
+        let independent_of;
         let mut lists = TabLists::new();
         if !session_local {
             let handler = match &target {
@@ -1788,6 +1797,11 @@ impl BrowserCore {
                     if verified.relations[&key.relation].fields[field].storage
                         == StorageClass::Presence)
             });
+        let bound = Bound {
+            world: &world,
+            known: remote.is_none(),
+            home: request.space == session.home_space(),
+        };
         let event = if session_local {
             if !edits.iter().all(|entry| entry.is_session(&verified)) {
                 return Err(Refusal::Refused);
@@ -1837,6 +1851,13 @@ impl BrowserCore {
                     values.insert((key.clone(), *field), value.clone());
                 }
             }
+            let changed = values.keys().map(|(key, field)| FieldUse {
+                relation: key.relation,
+                field: *field,
+            });
+            let footprint =
+                Footprint::of_fields(&verified, plan, &request.instance, changed, &bound);
+            independent_of = self.independent_of(&request.space, footprint.as_ref(), &[]);
             let values = session_payload(verified.executable(), values, &mut self.labels)?;
             let refresh = (!values.is_empty()).then(|| Event {
                 subscription: id,
@@ -1882,6 +1903,21 @@ impl BrowserCore {
                 &args,
                 &target,
             );
+            // A child can be bound to the state of its parent.
+            let footprint = match &target {
+                Target::Handler(handler, _) if root_event => {
+                    Footprint::of_handler(&verified, plan, &request.instance, *handler, &bound)
+                }
+                Target::Field(row, field) if root_event => {
+                    let changed = FieldUse {
+                        relation: row.relation,
+                        field: *field,
+                    };
+                    Footprint::of_fields(&verified, plan, &request.instance, [changed], &bound)
+                }
+                _ => None,
+            };
+            independent_of = self.independent_of(&request.space, footprint.as_ref(), &dependencies);
             // The event states these rows itself. No answer lists them.
             for row in lists.values().flatten() {
                 causes.remove(&row.id);
@@ -1906,6 +1942,7 @@ impl BrowserCore {
                 tab_lists::payload(verified.executable(), lists.clone(), &mut self.labels)?;
             if !preview {
                 self.pending.push(Pending {
+                    footprint,
                     id: event_id.clone(),
                     subscription: id,
                     space: request.space.clone(),
@@ -1977,6 +2014,7 @@ impl BrowserCore {
                 render: render.roots,
                 children: render.children,
                 event,
+                independent_of,
             })
         };
         if preview {
@@ -1998,6 +2036,26 @@ impl BrowserCore {
         let reply = result?;
         self.last_event = next_event;
         Ok(reply)
+    }
+
+    /// The pending events of a space that an event with this footprint can run
+    /// before (CLIENT-139).
+    fn independent_of(
+        &self,
+        space: &[u8],
+        footprint: Option<&Footprint>,
+        dependencies: &[Vec<u8>],
+    ) -> Vec<Vec<u8>> {
+        let Some(footprint) = footprint else {
+            return Vec::new();
+        };
+        let earlier = self.pending.iter().filter(|event| {
+            let other = event.footprint.as_ref();
+            event.space == space
+                && !dependencies.contains(&event.id)
+                && other.is_some_and(|other| footprint.independent(other))
+        });
+        earlier.map(|event| event.id.clone()).collect()
     }
 
     /// Whether a paint at `time` would show what the page shows. Time alone
@@ -2766,6 +2824,20 @@ impl Deadlines {
             .min()
     }
 
+    fn include_plan(&mut self, plan: &ExecutablePlan) {
+        for policy in plan.policies.values() {
+            for clause in &policy.confidentiality.clauses {
+                for atom in &clause.alternatives {
+                    if atom.kind == atom_kind::EXPIRES
+                        && let [AtomParameter::Time { ticks }] = atom.parameters.as_slice()
+                    {
+                        self.labels.insert(*ticks);
+                    }
+                }
+            }
+        }
+    }
+
     fn include_fields<'a>(&mut self, fields: impl Iterator<Item = &'a views::Field>) {
         for label in fields.flat_map(|field| &field.labels) {
             self.include(&label.confidentiality);
@@ -2793,6 +2865,7 @@ impl BrowserCore {
         policy: &BrowserPolicy,
         views: &views::Image,
         previous: Option<&Snapshot>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
     ) -> Result<(Deadlines, PlanTable<u32, TimedLabel>), Refusal> {
         let mut result = Deadlines {
             rows: index.expiry.clone(),
@@ -2823,7 +2896,15 @@ impl BrowserCore {
         }
         // Each mount carries its own child image as edits against an empty
         // view. Nested slots are entries in the same flat mount table.
+        let mut checked = crate::Seen::new();
         for mount in policy.mounts.iter().flatten() {
+            // A part can read a policy from its own plan, for example at
+            // a trusted hole. Its deadline need not occur in any row.
+            if checked.insert(mount.plan)
+                && let Some(plan) = plans.get(&mount.plan)
+            {
+                result.include_plan(plan.verified().executable());
+            }
             for edit in mount.changes.values().flatten() {
                 match edit {
                     views::Edit::Existence(label) => result.include(&label.confidentiality),
@@ -3219,18 +3300,32 @@ pub fn event_relations(
     ty: TypeId,
     event: &Datum,
 ) -> Option<PlanSet<RelationId>> {
+    let mut relations = PlanSet::new();
+    visit_event_rows(plan, ty, event, |row| {
+        relations.insert(row.relation);
+    })?;
+    Some(relations)
+}
+
+/// Visits the target of each row or field reference after checking the entire
+/// event argument against its declared type.
+pub fn visit_event_rows(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    event: &Datum,
+    mut visit: impl FnMut(&crate::RowKey),
+) -> Option<()> {
     crate::eval::types::check(plan, ty, event).ok()?;
-    let mut result = PlanSet::new();
     let mut stack = vec![event];
     while let Some(value) = stack.pop() {
         if let Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. }) =
             &*value.value
         {
-            result.insert(row.relation);
+            visit(row);
         }
         stack.extend(value.children());
     }
-    Some(result)
+    Some(())
 }
 
 #[cfg(test)]
@@ -3694,6 +3789,57 @@ mod tests {
         let inner = change_one(&mut core, &mut policy, 1, 2, 3000.);
         assert_ne!(inner, outer);
         assert_eq!(change_one(&mut core, &mut policy, 0, 3, 4000.), outer);
+    }
+
+    #[test]
+    fn a_part_expires_when_only_its_plan_names_the_deadline() {
+        use crate::browser_fixture as fixture;
+
+        let mut child = part_plan(7);
+        let policy = PolicyId(0);
+        child.policies.insert(
+            policy,
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: [PolicyClause {
+                        alternatives: [PolicyAtom {
+                            kind: atom_kind::EXPIRES,
+                            parameters: vec![AtomParameter::Time { ticks: 3 }],
+                            guards: Default::default(),
+                            evidence: Default::default(),
+                        }]
+                        .into(),
+                    }]
+                    .into(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        );
+        let view = child.views.get_mut(&fixture::VIEW).unwrap();
+        view.label = LabelExpr::Declared { policy };
+        view.inputs.insert(ViewInput::PolicyPosition);
+
+        let mut page = fixture::fixture();
+        fixture::scan_template(&mut page, fixture::REL, fixture::ROW);
+        embed(&mut page, &child, 1);
+        // The delivered row lasts much longer than the view that shows it.
+        let (mut core, policy) = page_with(&page, &[&child], vec![mount(&child, 1000)]);
+        core.tick_composed(1000.).unwrap();
+        assert_eq!(core.next_deadline(1000.), Some(4));
+        assert_eq!(paint(&mut core, &policy, 3000.), (vec![], 0));
+        assert_eq!(core.next_deadline(3000.), Some(4));
+        let batch = core.tick_composed(4000.).unwrap();
+        assert!(
+            matches!(
+                batch.children.as_slice(),
+                [render::Command::Render(Change::Unmount { .. })]
+            ),
+            "{:?}",
+            batch.children
+        );
     }
 
     #[test]

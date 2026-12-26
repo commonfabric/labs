@@ -902,7 +902,10 @@ impl<'a> Evaluator<'a> {
         let Some((row, field)) = self.world.inputs.get(&id) else {
             #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             if def.wish.is_some() {
-                return self.wish(id, labels).map_err(|_| Refusal::Refused);
+                return self.wish(id, labels).map_err(|error| {
+                    self.waits_for(error);
+                    Refusal::Refused
+                });
             }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };

@@ -176,7 +176,13 @@ impl<'a> Lower<'a, '_> {
                 continue;
             }
             self.fork_projection(&mut f);
-            self.share_row_work(&mut f, callback.span(), predicate, &mut arguments)?;
+            self.share_row_work(
+                &mut f,
+                callback.span(),
+                predicate,
+                &mut arguments,
+                &Set::new(),
+            )?;
             let function = self
                 .finish(f, empty.ty, false)
                 .map_err(|error| self.locate(&base.file, callback.span(), error))?;

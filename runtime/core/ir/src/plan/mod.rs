@@ -6,8 +6,8 @@ pub use commonfabric_core_oplib::text::Text;
 
 pub use crate::identity::SiteId;
 pub use codec::{
-    Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
-    decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
+    Bytes, CodecError, Component, DecodeError, FlowCheckLimits, MAX_HEADER_BYTES, Number,
+    decode_executable, decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
     decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
     executable_hash, executable_lineage, plan_hash, template_hash, transformation_binding,
 };
@@ -142,6 +142,7 @@ macro_rules! identifiers {
     )+};
 }
 
+mod changes;
 mod codec;
 mod exchange;
 mod function;
@@ -153,6 +154,7 @@ mod query;
 mod search;
 mod template;
 
+pub use changes::{Changes, MAX_CALLS, MAX_CHANGE_STEPS};
 pub use exchange::*;
 pub use function::*;
 pub use json::JsonError;
@@ -173,6 +175,10 @@ identifiers!([u8; 32];
     /// SHA-256 digest of the canonical executable frame.
     PlanHash, LineageId, ProfileHash,
 );
+
+/// The fields of a selection that a text editor sends, in the order in which a
+/// record holds them.
+pub const SELECTION: [&str; 4] = ["from", "hasUnconfirmedBefore", "to", "version"];
 
 /// SHA-256 of the versioned profile name `commonfabric.compiled-row.bootstrap.v1`.
 pub const BOOTSTRAP_EXECUTION_PROFILE: ProfileHash = ProfileHash([

@@ -3,8 +3,10 @@
 
 mod compose;
 pub use compose::Child;
-pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
+pub(in crate::directory) use compose::{Attempt, Blocked, Ended};
+pub(crate) use compose::{
+    Program, Trail, passed_on, unavailable_instance, unavailable_member, unavailable_members,
+};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -19,6 +21,7 @@ pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
 mod root;
+pub(super) use root::event_reads_home;
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
@@ -26,6 +29,7 @@ pub(crate) use cursor::prediction_windows;
 mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
+pub(crate) use windows::review_path;
 
 pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
 
@@ -45,12 +49,13 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
+    space_instance::SpaceInstance,
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
     binding::Store,
@@ -59,7 +64,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::VerifiedPlan;
-pub(super) use event::{RuleKey, RuleRetry, Setter};
+pub(super) use event::{ISSUE_SCANS, RuleKey, RuleRetry, Setter};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -93,9 +98,17 @@ pub(super) struct Worker {
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
+    /// After this server time the oldest history can be old enough to remove.
+    trim_after: i64,
+    #[cfg(test)]
+    pub(super) trim_time: Option<i64>,
     /// Runs once after a trigger query has read, before the catalog knows it.
     #[cfg(test)]
     pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
+    /// Asks for the comparison of `CF_CHECK_LOADS` for one trigger query, and
+    /// runs between its two evaluations.
+    #[cfg(test)]
+    pub(super) between_rule_reads: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
@@ -143,8 +156,6 @@ pub(super) struct Worker {
     /// The edges the current read did not complete, because of `held` or
     /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The number of edges on the longest path the current read followed.
-    pub height: std::cell::Cell<usize>,
     /// How often `project_with()` ran since the work log last took the number.
     pub projections: std::cell::Cell<u64>,
     pub homes: crate::exec_core::roots::Homes,
@@ -341,6 +352,56 @@ impl Worker {
         self.next_sweep = (!more).then(|| Instant::now() + DAY);
     }
 
+    fn trim_time(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(time) = self.trim_time {
+            return time;
+        }
+        now() as i64
+    }
+
+    /// Whether the space can hold history that no retry needs any more. The end of
+    /// each turn asks, so this does not read the store, which can be busy.
+    pub(super) fn has_old_history(&self) -> bool {
+        self.trim_time() > self.trim_after
+    }
+
+    /// Finds out when the next history is old enough. A space that keeps only its
+    /// newest batch has none before a later one is as old as that.
+    pub(super) fn schedule_trim(&mut self, core: &SpaceInstance) -> HostResult<()> {
+        let window = AdmissionConfig::default()
+            .retry_window_ms
+            .saturating_add(self.receipts.clock_lead_ms);
+        let oldest = core.oldest_history_ms()?;
+        self.trim_after = oldest
+            .unwrap_or_else(|| self.trim_time())
+            .saturating_add_unsigned(window);
+        Ok(())
+    }
+
+    /// Removes old history (STORE-64), for a short time because the turn makes
+    /// writers wait. If old history is left, this returns how long the next trim
+    /// waits: not at all if the time was up, and longer if something still needs
+    /// the oldest batch.
+    pub(super) fn trim_history(
+        &mut self,
+        core: &mut SpaceInstance,
+    ) -> HostResult<Option<Duration>> {
+        const PASS: Duration = Duration::from_millis(25);
+        let started = Instant::now();
+        let time = self.trim_time();
+        let wait = loop {
+            if !core.retain_outcomes(time, self.receipts.clock_lead_ms)? {
+                break super::create::TRIM_RETRY;
+            }
+            if started.elapsed() >= PASS {
+                break Duration::ZERO;
+            }
+        };
+        self.schedule_trim(core)?;
+        Ok(self.has_old_history().then_some(wait))
+    }
+
     pub(super) fn needs_maintenance(&self) -> bool {
         self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
     }
@@ -415,8 +476,13 @@ impl Worker {
             rule_sources: None,
             #[cfg(test)]
             issue_time: None,
+            trim_after: i64::MAX,
+            #[cfg(test)]
+            trim_time: None,
             #[cfg(test)]
             after_rule_read: None,
+            #[cfg(test)]
+            between_rule_reads: None,
             changed: None,
 
             plans: Default::default(),
@@ -435,7 +501,6 @@ impl Worker {
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),
-            height: Default::default(),
             projections: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
@@ -604,9 +669,34 @@ struct Execution<'a> {
     request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
+    store: &'a Store,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
     generation: u64,
+}
+
+/// The audiences that the policies of a plan name for this person and that the store
+/// has no class for. Every projection for the person looks for all of them.
+fn unregistered_audiences(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+    actor: commonfabric_core_store::events::PrincipalId,
+    labels: &LabelStore,
+) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+    let mut missing = Vec::new();
+    let Some(roles) = inputs::roles(plan, bindings, Some(labels)) else {
+        return Ok(missing);
+    };
+    let name = did(&actor.0);
+    for def in plan.policies.values() {
+        let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
+            continue;
+        };
+        if labels.find_class(&label.clone().try_into()?).is_none() {
+            missing.push(label);
+        }
+    }
+    Ok(missing)
 }
 
 impl Live {
@@ -654,8 +744,8 @@ impl Live {
         self.prepare_actor(actor, instance, &plan, settings)
     }
 
-    /// Internal events also need the principal-dependent policy classes
-    /// when no viewer has opened the destination instance.
+    /// Registers the audiences that a projection for `actor` needs. Nobody may have
+    /// opened a page of the instance yet.
     fn prepare_actor(
         mut self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -663,27 +753,11 @@ impl Live {
         plan: &InstancePlan,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        let name = did(&actor.0);
         if plan.plan.policies.is_empty() {
             return Ok(self);
         }
-        let bindings = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.bindings(Id::from_bytes(instance)))?;
         let mut labels = LabelStore::open(self.core.store())?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
-            return Ok(self);
-        };
-        let mut missing = Vec::new();
-        for def in plan.plan.policies.values() {
-            let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
-                continue;
-            };
-            if labels.find_class(&label.clone().try_into()?).is_none() {
-                missing.push(label);
-            }
-        }
+        let missing = self.missing_audiences(actor, instance, plan, &labels)?;
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
@@ -702,6 +776,29 @@ impl Live {
             settings.configure(&mut self.core);
         }
         Ok(self)
+    }
+
+    /// The [`unregistered_audiences`] of an instance, with the bindings that `plan` reads.
+    fn missing_audiences(
+        &self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        instance: [u8; 32],
+        plan: &InstancePlan,
+        labels: &LabelStore,
+    ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+        if plan.plan.policies.is_empty() {
+            return Ok(vec![]);
+        }
+        let id = Id::from_bytes(instance);
+        let bindings = match &plan.branch {
+            // The projection reports that these bindings cannot be read.
+            Some((view, _)) => match self.core.bindings_at(actor, id, view.base_batch) {
+                Ok(bindings) => bindings,
+                Err(_) => return Ok(vec![]),
+            },
+            None => self.reader.borrow_mut().read(|s| s.bindings(id))?,
+        };
+        unregistered_audiences(&plan.plan, &bindings, actor, labels)
     }
 
     /// Reserves application ingress under the exclusive space turn when the
@@ -726,26 +823,11 @@ impl Live {
             request: None,
             live: Some(self),
             core: Some(&self.core),
+            store: self.core.store(),
             reader: &self.reader,
             application: &self.application,
             generation: self.generation,
         }
-    }
-
-    fn projection(
-        &self,
-        peer: &Peer,
-        instance: [u8; 32],
-        installed: &InstancePlan,
-        skip: bool,
-    ) -> Option<Projection> {
-        self.execution().composed(
-            peer,
-            installed,
-            skip,
-            &mut LabelDictionary::new(),
-            &Trail::new(instance),
-        )
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -970,6 +1052,8 @@ impl Execution<'_> {
             })
             .transpose()
             .ok()?;
+        // Empty while the request can need every relation.
+        let scanned = std::cell::OnceCell::<std::collections::BTreeSet<RelationId>>::new();
         // Only the independent load oracle and historical replay read a full
         // relation from the snapshot. Live reads share the sequenced root. With
         // an `owner`, only that instance's rows are decoded.
@@ -1013,7 +1097,8 @@ impl Execution<'_> {
             };
             let (root, work) = live
                 .with_space_engine(|engine| {
-                    engine.directory_root(live.core.store(), table, key.relation, &head)
+                    let scans = |r| scanned.get().is_none_or(|s| s.contains(&r));
+                    engine.directory_root(live.core.store(), table, key.relation, scans, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
@@ -1054,7 +1139,7 @@ impl Execution<'_> {
                 })
                 .collect()
         };
-        let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
+        let belongs = |key: RelationKey, row: &commonfabric_core_store::image::Row| {
             let scope = plan.relations[&key.relation].scope;
             let marker = plan
                 .rules
@@ -1069,16 +1154,9 @@ impl Execution<'_> {
                     .get(&RuleId(key.relation.0))
                     .is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
             {
-                if row.owner == instance
+                return row.owner == instance
                     && row.partition == partition
-                    && row.issuer == Some(principal)
-                {
-                    rows.push(ConfirmedRow {
-                        relation: key.relation,
-                        row,
-                    });
-                }
-                return;
+                    && row.issuer == Some(principal);
             }
             let belongs = if marker {
                 use commonfabric_core_store::schema::Value;
@@ -1088,14 +1166,16 @@ impl Execution<'_> {
             } else {
                 owns(key.relation, row.owner)
             };
-            if belongs
+            belongs
                 && row.partition
                     == if scope == Scope::PerSpace {
                         0
                     } else {
                         partition
                     }
-            {
+        };
+        let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
+            if belongs(key, &row) {
                 rows.push(ConfirmedRow {
                     relation: key.relation,
                     row,
@@ -1224,6 +1304,7 @@ impl Execution<'_> {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
+                        || !load.referenced.is_empty()
                         || load.windows.is_empty() && load.search.is_none() && load.seeks.is_empty()
                     {
                         return None;
@@ -1237,6 +1318,9 @@ impl Execution<'_> {
                 }
                 Some(load)
             });
+            if let Some(loaded) = &loaded {
+                let _ = scanned.set(loaded.scanned.clone());
+            }
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
@@ -1481,6 +1565,17 @@ impl Execution<'_> {
             }
             rows = visible;
         }
+        let person = delegated
+            .map(|person| crate::describe::clearance_at(person, &store, time))
+            .zip(peer);
+        let admits = |label: &FactoredLabel| {
+            clearance.allows(label)
+                || person.as_ref().is_some_and(|(person, peer)| {
+                    person.allows(label)
+                        && bindings::portable(label)
+                            .is_some_and(|l| peer.verified.admits_read_label(&l))
+                })
+        };
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
@@ -1504,21 +1599,13 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                // The session reads with its own access or with that of the
-                // person it reads for (IDENT-24), as it reads a row.
-                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
-                    reference.readable(&did(&actor.0), clearance, policy.time)
-                };
-                if !readable(&clearance)
-                    && !delegated
-                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
-                {
+                if !reference.readable(&did(&actor.0), admits, policy.time) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, &clearance)?;
+                inputs::readable(binding, &store, admits)?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
@@ -1716,9 +1803,44 @@ impl Execution<'_> {
             rows.extend(
                 selected
                     .into_iter()
-                    .filter(|row| owns(relation, row.owner) && row.partition == 0)
+                    .filter(|row| belongs(key, row))
                     .map(|row| ConfirmedRow { relation, row }),
             );
+        }
+        if let Some(loaded) = &loaded
+            && !loaded.referenced.is_empty()
+        {
+            let complete = reader
+                .read(|s| {
+                    // A release can introduce a relation that has no table yet.
+                    let stored = s.relations();
+                    loaded.include_references(&mut rows, |relation, id| {
+                        let key = RelationKey {
+                            lineage: plan.header.lineage,
+                            relation,
+                        };
+                        if !stored.contains(&key) {
+                            return Ok(None);
+                        }
+                        let row = match &historical {
+                            Some(render) => render
+                                .state
+                                .rows
+                                .get(&key)
+                                .and_then(|rows| rows.get(id))
+                                .cloned(),
+                            None => s.get(key, id)?,
+                        };
+                        Ok(row.map(Into::into).filter(|row| belongs(key, row)))
+                    })
+                })
+                .ok()?;
+            if !complete {
+                // A long chain is cheaper to scan. Retry the full projection
+                // with every normal admission check.
+                drop(reader);
+                return self.project_with(actor, peer, instance, installed, skip, labels, None);
+            }
         }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
@@ -2146,7 +2268,7 @@ impl Execution<'_> {
                     dependencies.insert(*root.as_bytes());
                 }
             }
-            if let Some(person) = delegated.or(fallback.person) {
+            if let Some(person) = delegated.or_else(|| fallback.reader()) {
                 let permitted = crate::describe::clearance_at(person, &store, time);
                 let auth = &peer?.verified;
                 let direct = self.core.is_some_and(|core| {

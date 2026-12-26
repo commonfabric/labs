@@ -69,6 +69,8 @@ pub(crate) struct Subscription {
     /// The bound the last refused release reached, where this session may
     /// be told it.
     pub(in crate::directory) limit: Option<(call::Limit, u64)>,
+    /// The space that the last refused release needed and could not read.
+    pub(in crate::directory) unread: std::cell::Cell<Option<[u8; 32]>>,
 }
 
 type DeliveredRow<'a> = (Id, &'a PlanTable<u32, Option<views::Field>>);
@@ -310,6 +312,7 @@ impl Subscription {
             expiry: Default::default(),
             dependencies: Default::default(),
             limit: None,
+            unread: Default::default(),
         })
     }
 
@@ -455,6 +458,7 @@ impl Subscription {
         let _display = live.application.display(peer);
         let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
+        self.unread.take();
         self.missing_requests.clear();
         self.deferred = false;
         // Each peer reopens the installation under its own live authority,

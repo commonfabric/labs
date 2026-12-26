@@ -54,7 +54,7 @@ of plan 5 ends that. `editor_rows` sends only the fields that a control shows.
 
 ### Changes to the CFC specification, in order
 
-A to F are new, and A is written. The first six serve the changes that give
+A to G are new, and A is written. The first six serve the changes that give
 people the most. B and F come next, because 10.2 and 8.9 land early. The others
 are written when their plan starts.
 
@@ -73,6 +73,7 @@ are written when their plan starts.
 | 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
 | 12 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 |
 | 13 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 |
+| 14 | G | A space answers only people who have a role in it. An entry in its member list can name a group. The fact that admitted a write is part of what decided it, and joining releases it ([plan 16](16-groups.md)) | 16.1, 16.3 to 16.9 |
 
 Most changes follow specs#158, so it states only what 3.2 and 3.4 need.
 specs#157 is based on `codex/cfc-chain-proofs`, not on `main`; its author says
@@ -104,11 +105,11 @@ that CFC already forbids needs neither a ruling nor a marker.
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
 3. **Requirements that contradict the guide.** This change edits text only:
-   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the label
-   of the row", not "the grant check"), and DATA-57 (the owner of a space
-   removes a statement if the pattern declares it). Remove the repeats LANG-24,
-   EFFECT-2, XSPACE-42 and VIEW-28. The other texts change in the pull request
-   that changes the code:
+   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the role
+   of the viewer in the space, and the label of the row", not "the grant
+   check"), and DATA-57 (the owner of a space removes a statement if the pattern
+   declares it). Remove the repeats LANG-24, EFFECT-2, XSPACE-42 and VIEW-28.
+   The other texts change in the pull request that changes the code:
 
    | With | Requirement | New text |
    | --- | --- | --- |

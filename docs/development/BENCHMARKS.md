@@ -144,6 +144,13 @@ opens the page several times and presses the listed controls. The network has no
 delay. A `!` in its table marks an opening that takes longer than 300 ms, and a
 press whose first change takes longer than 50 ms.
 
+The list holds small pages that measure one thing each, some of the shipped apps,
+and the larger patterns in `patterns/showcase/`. Those have big pictures, many
+rows and longer code, so they show costs that a small page hides.
+Some of them, such as `bar-42`, `cuttings`, `laundry-room` and `shadow-line`,
+also show something that follows from the current date, so their bytes can differ
+a little between days.
+
 To add a page, add it to the list. `calls` names the exported verbs that fill it
 with data before its first opening. A call can repeat (`times`, with `$n` for
 its number), run once for each row of an exported list (`rows`, with `$row` for
@@ -224,6 +231,7 @@ in more groups, which changes `writer_rows_read`.
 | Lists cards and shows only their titles, which the page holds itself. Each card is an instance with rows of its own. | Adds 1 to a number of the page (`hit`), adds a plain row (`note`), makes a card (`add`) | The cards, 10 and 100 |
 | Lists the same cards and shows a number that each card holds | The three above, and one that adds 1 to the number of one card (`like`) | The cards, 10 and 100 |
 | Lists plain rows | Adds 1 to a number of the page (`hit`), adds a row (`add`) | The rows, 10 and 100 |
+| Shows a draft beside a list of rows | Types a second character in the draft (`type`) | The rows, 10 and 100 |
 | Lists ten plain rows | Adds 1 to a number of the page (`hit`) | The other people who have the page open, 1 and 4 |
 
 The first page shows the work that a press does for cards which its handler does
@@ -238,6 +246,10 @@ The counts come from the line that `CF_WORK_LOG` holds for the press:
 - `rows_read`: the rows that the server read to compute pages.
 - `writer_rows_read`, `transactions` and `syncs`: the work of saving the change.
   `writer_rows_read` also grows with the people who have the page open.
+
+For `type`, the server's projection observer also counts `rows_loaded` during
+the press, including rows already in memory. The test checks that opening the
+page loads the list and that the refresh uses a directory projection.
 
 The test needs no browser. It is part of the server's tests, so it runs on `main`
 and in `deno task test-gap`. A pull request runs it only if it changes the test,

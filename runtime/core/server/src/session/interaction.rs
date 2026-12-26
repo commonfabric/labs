@@ -9,7 +9,7 @@ use commonfabric_core_protocol::{
     source::{SaveResult, SourceMessage},
     wire::Writer,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Lease;
 
@@ -467,7 +467,7 @@ impl Sequences {
     }
 }
 
-use crate::protocol::{ClientMessage, FrameMessage, Positions, ServerMessage};
+use crate::protocol::{Choice, ClientMessage, FrameMessage, Positions, ServerMessage};
 use commonfabric_core_kernel::trusted::interaction::Review;
 
 #[derive(Default)]
@@ -476,6 +476,9 @@ pub(crate) struct Renders {
 
     /// Deliveries by subscription and sequence number.
     history: BTreeMap<(u32, u64), Render>,
+
+    /// The subscriptions to an instance that a private value chose.
+    private: BTreeSet<u32>,
 }
 
 #[derive(Clone)]
@@ -502,6 +505,7 @@ impl Renders {
         let id = match request {
             ClientMessage::Subscribe(m) => {
                 self.subscriptions.remove(&m.sub_id);
+                self.private.remove(&m.sub_id);
                 if main && self.subscriptions.len() < 65536 {
                     self.subscriptions
                         .insert(m.sub_id, (m.space.clone(), m.instance.clone(), m.view));
@@ -510,11 +514,31 @@ impl Renders {
             }
             ClientMessage::Unsubscribe(m) => {
                 self.subscriptions.remove(&m.sub_id);
+                self.private.remove(&m.sub_id);
                 m.sub_id
             }
             _ => return,
         };
         self.history.retain(|(sub, _), _| *sub != id);
+    }
+
+    /// Records the view that the server chose for a subscription to the page of
+    /// an instance, and what the subscription says of the choice.
+    pub(crate) fn page(&mut self, sub: u32, view: u32, choice: Choice) {
+        if let Some(subscription) = self.subscriptions.get_mut(&sub) {
+            subscription.2 = view;
+        }
+        if choice == Choice::Private && self.private.len() < 65536 {
+            self.private.insert(sub);
+        }
+    }
+
+    pub(crate) fn choice(&self, sub: u32) -> Choice {
+        if self.private.contains(&sub) || self.private.len() >= 65536 {
+            Choice::Private
+        } else {
+            Choice::Public
+        }
     }
 
     pub(crate) fn delivered(&mut self, bytes: &[u8], seq: u64, at: u64, validity: u64) {

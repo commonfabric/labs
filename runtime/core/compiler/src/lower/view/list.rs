@@ -724,7 +724,11 @@ impl<'a> Lower<'a, '_> {
         Some((key, init))
     }
 
-    fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    pub(super) fn list_initializer(
+        &self,
+        file: &str,
+        mut e: &'a Expression<'a>,
+    ) -> &'a Expression<'a> {
         for _ in 0..64 {
             let Some((_, init)) = self.list_alias(file, e) else {
                 break;
@@ -1119,6 +1123,16 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
+            // An older verifier refuses a declared read of a window whose
+            // rows are mapped before the view draws them. The server finds
+            // the index without it.
+            let nodes = &self.plan.queries[&id].nodes;
+            if let [.., before, last] = nodes.as_slice()
+                && matches!(before.operator, Operator::Map { .. })
+                && matches!(last.operator, Operator::Project { .. })
+            {
+                continue;
+            }
             self.plan
                 .interface
                 .index_reads
@@ -2473,6 +2487,7 @@ impl<'a> Lower<'a, '_> {
         }
         let callback = f.block.instructions.len();
         let start = f.callback_start();
+        let mut public = Set::new();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -2494,6 +2509,7 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
             self.install_template(Some(&f), template, root, &mut projection)?;
+            public = self.public_columns(&mut projection);
             self.record_public(&f.file, &mut projection)?;
             self.item = outer;
             let fields = projection
@@ -2533,7 +2549,7 @@ impl<'a> Lower<'a, '_> {
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
             && let Some(function) =
-                self.share_row_work(&mut f, arg.span(), callback, &mut arguments)?
+                self.share_row_work(&mut f, arg.span(), callback, &mut arguments, &public)?
         {
             // The shared function receives the same guarded inputs.
             for argument in &arguments {
@@ -2546,6 +2562,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        self.compute_first(&mut f, &public)?;
         let file = f.file.clone();
         let function = self
             .finish(f, value.ty, false)
