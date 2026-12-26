@@ -75,7 +75,14 @@ permanent identifiers, and a reader and a writer agree by identifier
   derivation as any computation. It cannot produce a row with a label lower
   than its inputs' or with integrity its inputs lacked. Whoever may know that
   the new row exists may know the same of each row it came from, by the
-  rules of those rows' relations too.
+  rules of those rows' relations too. A row that is copied for a new index,
+  field, or layout keeps its labels and its evidence. A rule that the installed
+  plan has in the same place is neither worked out nor checked again for it. So
+  it can name the current principal, although a migration has none, and it can
+  require a claim of the writer. A value that comes from a function, or from a
+  default that only the new plan has, is checked against each rule. A default
+  that the installed plan already gives the row is copied without evidence
+  when the migration can determine the default's label without a session.
 - **LIFE-8.** A migration runs as logged batches in background turns of
   about one millisecond
   ([SERVER-4](11-server-host.md#the-process)), followed by one cutover
