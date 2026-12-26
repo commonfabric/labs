@@ -52,8 +52,13 @@ adds the list of findings and what the review read.
   51846933652). **#11483**: every named test and Clippy passed (run 51846889858).
 - The device-key test of #11468 needs no download. The checks on GitHub run the
   pinned WebKit.
-- #11175 is at 3264965a55. Read `watchers` in `mounts.rs`: it now asks
-  `roots.sees`, and the earlier review covered 428cacede3.
+- #11175 is merged (5f1af8037f), read up to f3afdf8c65. Repair one thing before
+  a client asks for `parts` (step 12.3): when the label of an instance cannot be
+  read, `watchers` answers that nobody sees who opens it. It has to answer that
+  the readers are not known. Both page engines have this fault.
+- #11126 is merged (ed17a81b76), read whole. specs#170 is still open, and the
+  code has its `SPEC-PENDING` marker. No test covers the 30-second limit of a
+  download.
 - #11140 is at 194ac2e235, with #11200 merged in. It is a draft and nobody has
   reviewed this version. Read `exec_core/provider.rs` (`provider_frame`,
   `compose_inputs`, `Neighbors::project`, `exports`). Its session estimates that
@@ -163,7 +168,6 @@ Both are about #11140, and it does not merge before they are answered:
 | #11163 | 12e881b749 | Nothing else. |
 | #11483 | c23fec18f2 | Out of draft, green CI, complete run, Clippy for `exec` and `server`. Repairs the leak SIDE-551, so it comes early. |
 | #11186, #11250, #11297 | 940324082d, e597b7dd51, c85287c159 | The ordered complete run. Merge them directly after one another. #11332 and #11328 follow. |
-| #11175 | 01c50db42f | Green CI, coverage, complete run. |
 | #11400, #11402, #11511 | abc7d5b32e, cf79ea0799, 75265775d0 | One joint complete run with Clippy for `store`, `exec`, `ir` and `server`, the check with the previous deployment in both directions, and a comparison of the plans of all entries. |
 | #11393 | 0973c35907 | A complete run, joined with #11387 and #11389, and an answer on the fuel credit: if the server refuses an event for which the browser counts one credit too few, repair that first. Lands before #11470. |
 | #11387, #11389 | 71a3715096, 741c1cd78e | The joined run with #11393. |
@@ -172,7 +176,7 @@ Both are about #11140, and it does not merge before they are answered:
 | #11448 | 709f864b76 | `main` merged in, complete run with `CF_CHECK_LOADS=1`, Clippy for `store` and `server`, the way back to 31261e72ff, one thread to resolve. |
 | #11409, #11367 | 45cdf7717d, 12c32f3a87 | Out of draft, green CI, complete run. |
 | #11490 | read at eb2b73bed4 | The head is now 757ef02439: read the difference. Out of draft, CI, complete run, figures for 100 and 10,000 rows. |
-| #11407 | 10df16b00d | Complete run together with #11175, `row-entry` and `controls.browser`. The owner's yes is given for the time after that run. |
+| #11407 | 10df16b00d | The complete run 51907858315 passed. The coverage check used an old baseline: merge `main` in after the new baselines are out, then merge. The owner's yes is given. |
 | #11294 | read at a38a65236b | The head is now 2bb5383d53: read the difference. Complete run with `CF_CHECK_LOADS=1`. |
 
 ### Not ready
