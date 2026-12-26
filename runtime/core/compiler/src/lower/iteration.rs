@@ -1353,13 +1353,16 @@ impl<'a> Lower<'a, '_> {
             _ => return Ok(None),
         };
         // The checker can know that a row is present although its declaration
-        // allows `undefined`.
+        // allows `undefined`. A handler cannot read a wished list, so an optional
+        // reference is not looked up in one.
+        let wished = self.plan.inputs[&self.state[source].input].wish.is_some();
         let ty = match self.plan.types[ty.0 as usize] {
             TypeDef::Optional { value }
-                if self
-                    .graph
-                    .checked(&f.file, target.get_inner_expression().span())?
-                    .excludes_absence() =>
+                if !wished
+                    && self
+                        .graph
+                        .checked(&f.file, target.get_inner_expression().span())?
+                        .excludes_absence() =>
             {
                 value
             }

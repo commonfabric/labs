@@ -2692,6 +2692,29 @@ fn a_reference_that_a_test_found_present_is_looked_up_by_itself() {
     }
 }
 
+/// A handler cannot read a wished list, also not to look for a row that it was sent.
+#[test]
+fn an_optional_reference_is_not_looked_up_in_a_wished_list() {
+    let src = r#"
+        import {handler, pattern, type PatternState, type Wish} from '@commonfabric/pattern-language';
+        interface Item {name:string}
+        interface State {wished:Wish<Item[],"space","items">; present:boolean}
+        const check=handler<{other?:Item},State>(({other},s)=>{
+            s.present=other!==undefined && CALL;
+        });
+        export const List=pattern((s:PatternState<State>)=>({check:check(s),present:s.present}));
+    "#;
+    for call in [
+        "s.wished.includes(other)",
+        "s.wished.some(item=>item===other)",
+        "s.wished.find(item=>item===other)!==undefined",
+        "s.wished.findLast(item=>item===other)!==undefined",
+    ] {
+        let message = "handle refusal before reading a wished collection";
+        refused_with(&request(&src.replace("CALL", call)), message, call);
+    }
+}
+
 #[test]
 fn a_guarded_selection_cannot_narrow_a_second_use_of_the_collection() {
     use commonfabric_core_ir::plan::Operator;
