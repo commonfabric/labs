@@ -116,14 +116,14 @@ impl Lower<'_, '_> {
 
     /// Whether an instruction can end the function (VIEW-79). Nobody gets what
     /// stands after it then, and what stands before it can show that it did not.
-    pub(super) fn can_end(&self, block: &Block) -> bool {
-        let mut changes = Changes::new(&self.plan.functions, &self.plan.types);
-        let holds = |ty: &TypeId| changes.holds(*ty);
-        let mut held: Vec<_> = block.parameters.iter().map(holds).collect();
-        block.instructions.iter().any(|ins| {
-            let changed = ins.result.is_none() && changes.operation(&ins.operation, &held, None);
-            let ends = ins.may_end_view(changed);
-            held.extend(ins.result.map(|ty| changes.holds(ty)));
+    pub(super) fn can_end(&self, f: &Frame) -> bool {
+        let functions = &self.plan.functions;
+        let changes = || Changes::new(functions, &self.plan.types);
+        let locals = changes().holding(&functions[f.id.0 as usize].locals);
+        let mut held = changes().holding(&f.block.parameters);
+        f.block.instructions.iter().any(|ins| {
+            let ends = changes().may_end_view(ins, &held, &locals);
+            held.extend(ins.result.map(|ty| changes().holds(ty)));
             ends
         })
     }
@@ -143,7 +143,7 @@ impl Lower<'_, '_> {
         mut columns: Set<u32>,
     ) -> Result<Movable> {
         let block = &f.block;
-        if self.can_end(block) {
+        if self.can_end(f) {
             return Ok(Default::default());
         }
         let needs: Vec<_> = values

@@ -195,8 +195,10 @@ struct Frame<'a> {
     slots: Vec<Slot>,
     next: usize,
     control_dependent: bool,
-    /// What decided that the function goes on after its instructions that can
-    /// end it. In a view, one that gives no value can (VIEW-79).
+    /// Whether this is the function of a view itself.
+    view: bool,
+    /// What decided that the function of a view goes on after its instructions
+    /// that can end it. One that gives no value can (VIEW-79).
     reached: Option<TimedLabel>,
 }
 
@@ -219,6 +221,7 @@ impl<'a> Frame<'a> {
             slots: arguments,
             next: 0,
             control_dependent: false,
+            view: false,
             reached: None,
         })
     }
@@ -1123,7 +1126,8 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate(def.locals.len().saturating_mul(32))?;
         self.charge(2)?;
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
-        let root = Frame::new(function, &def.body, locals, vec![], args)?;
+        let mut root = Frame::new(function, &def.body, locals, vec![], args)?;
+        root.view = self.isolated && calls == self.environment.depth;
         let handed = self.handed.take();
         let caller = self.place.take();
         let mut stack = vec![root];
@@ -1147,7 +1151,7 @@ impl<'p> Machine<'p, '_, '_> {
                 &mut prefix,
             );
             match step {
-                Err(failure) if self.isolated && calls == self.environment.depth => {
+                Err(failure) if stack.first().is_some_and(|root| root.view) => {
                     self.isolate(&mut stack, failure)?;
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -1351,12 +1355,11 @@ impl<'p> Machine<'p, '_, '_> {
                     _ => return Err(Failure::invalid_plan()),
                 }
             };
-            if leave == 0 && self.isolated && calls == self.environment.depth {
-                let root = &stack[0];
+            if leave == 0 && stack[0].view {
                 self.reached = if stack.len() > 1 {
                     self.branch.clone()
                 } else {
-                    root.reached.clone()
+                    stack[0].reached.clone()
                 };
             }
             stack.truncate(leave);
@@ -1394,12 +1397,11 @@ impl<'p> Machine<'p, '_, '_> {
             frame.slots.push(slot);
         }
         let public = self.labels.public();
-        let private = self.branch.as_ref().is_some_and(|label| *label != public);
-        if self.isolated && frame.path.is_empty() && private {
-            let changed = self.label_changes(frame, instruction)?;
-            if instruction.may_end_view(changed) {
-                frame.reached = self.branch.clone();
-            }
+        if frame.view
+            && self.branch.as_ref().is_some_and(|label| *label != public)
+            && self.can_end(frame, instruction)?
+        {
+            frame.reached = self.branch.clone();
         }
         Ok(())
     }

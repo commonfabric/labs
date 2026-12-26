@@ -27,7 +27,12 @@ impl Machine<'_, '_, '_> {
                 .and_then(|at| frame.block.instructions.get(at))
                 .filter(|instruction| !instruction.operation.may_leave_block());
             if let Some(instruction) = failed {
-                let changed = self.spoil_changes(frame, &instruction.operation, &result)?;
+                let operation = &instruction.operation;
+                self.spoil_changes(frame, operation, &result)?;
+                let changed = instruction.result.is_none()
+                    && self.from_plan(frame, |changes, held, locals| {
+                        changes.any(operation, held, locals)
+                    })?;
                 checked |= instruction.operation.may_throw();
                 if instruction.result.is_some() || (changed && !checked) {
                     return self.publish(frame, Some(result));
@@ -42,13 +47,13 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Makes each collection and variable unavailable that the instruction
-    /// could have changed. Reports whether there was one.
+    /// could have changed.
     fn spoil_changes(
         &mut self,
         frame: &Frame<'_>,
         operation: &Operation,
         reason: &Slot,
-    ) -> Step<bool> {
+    ) -> Step<()> {
         let mut changes = Changes::new(&self.plan.functions, &self.plan.types);
         let mut held = vec![false; frame.slots.len()];
         let mut found = Vec::new();
@@ -79,107 +84,40 @@ impl Machine<'_, '_, '_> {
         for slot in &found {
             self.spoil(slot, &reason.datum)?;
         }
-        Ok(!found.is_empty() || !assigned.is_empty())
+        Ok(())
     }
 
-    /// Gives each collection that code under a branch could have changed the
-    /// label of the branch. Without a change it would show that there was none.
-    /// Reports whether the instruction could have changed a collection or a
-    /// variable.
+    /// Reports whether the function of a view can end at the last instruction
+    /// (VIEW-79). Only the plan decides this, so the answer tells nothing.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(super) fn label_changes(
+    pub(super) fn can_end(&mut self, frame: &Frame<'_>, instruction: &Instruction) -> Step<bool> {
+        if instruction.result.is_some() {
+            return Ok(instruction.operation.may_leave_block());
+        }
+        self.from_plan(frame, |changes, held, locals| {
+            changes.may_end_view(instruction, held, locals)
+        })
+    }
+
+    /// Asks which of the values and variables before the last instruction can
+    /// hold a collection by their type.
+    fn from_plan(
         &mut self,
         frame: &Frame<'_>,
-        instruction: &Instruction,
+        ask: impl FnOnce(&mut Changes<'_>, &[bool], &[bool]) -> bool,
     ) -> Step<bool> {
-        use Operation::*;
-        let operation = &instruction.operation;
-        let Some(branch) = self.branch.clone() else {
-            return Ok(false);
-        };
-        let mut certain = false;
-        let mut passed: Vec<ValueId> = match operation {
-            Block { arm } => arm.arguments.clone(),
-            If { yes, no, .. } => [&yes.arguments[..], &no.arguments].concat(),
-            Switch { arms, default, .. } => arms
-                .values()
-                .chain(default.as_deref())
-                .flat_map(|arm| arm.arguments.iter().copied())
-                .collect(),
-            Loop { initial, .. } => initial.clone(),
-            Call { arguments, .. } => arguments.clone(),
-            ArraySort {
-                array, captures, ..
-            } => [&[*array][..], captures].concat(),
-            // What has no code of its own changes its collection in any case, and
-            // has labelled it.
-            _ if instruction.result.is_none() => {
-                certain = true;
-                let mut operands = vec![];
-                operation.clone().visit_operands(|id| operands.push(*id));
-                operands
-            }
-            _ => return Ok(false),
-        };
-        passed.sort_unstable();
-        passed.dedup();
+        let block = frame.block;
+        let before = &block.instructions[..frame.next - 1];
+        let values = block.parameters.iter().copied();
+        let values: Vec<_> = values
+            .chain(before.iter().filter_map(|instruction| instruction.result))
+            .collect();
+        let locals = &self.plan.functions[frame.function.0 as usize].locals;
         let mut changes = Changes::new(&self.plan.functions, &self.plan.types);
-        let mut held = vec![false; frame.slots.len()];
-        let mut found = Vec::new();
-        for id in passed {
-            let slot = frame.slot(id)?;
-            if slot.has_collections() {
-                held[id.0 as usize] = true;
-                if changes.operation(operation, &held, None) {
-                    found.push(slot.clone());
-                }
-                held[id.0 as usize] = false;
-            }
-        }
-        for (index, local) in frame.locals.borrow().iter().enumerate() {
-            if let Some(slot) = local
-                && slot.has_collections()
-                && changes.operation(operation, &held, Some(LocalId(index as u32)))
-            {
-                found.push(slot.clone());
-            }
-        }
+        let (held, locals) = (changes.holding(&values), changes.holding(locals));
+        let answer = ask(&mut changes, &held, &locals);
         self.charge(changes.steps())?;
-        let changed = !found.is_empty() || !operation.assigned_locals().is_empty();
-        if certain {
-            return Ok(changed);
-        }
-        for slot in &found {
-            for cell in self.cells(slot)? {
-                let label = &mut cell.borrow_mut().datum.label;
-                *label = self.labels.observe(label, &branch)?;
-            }
-        }
-        Ok(changed)
-    }
-
-    /// The collections that a slot holds, also inside each other.
-    fn cells(&mut self, slot: &Slot) -> Step<Vec<Rc<RefCell<LocalCollection>>>> {
-        let mut cells: Vec<_> = slot.mutable.iter().cloned().collect();
-        let mut held = vec![slot.datum.clone()];
-        let mut next = 0;
-        loop {
-            while let Some(datum) = held.pop() {
-                self.charge(1)?;
-                if datum.has_aliases() {
-                    let cell = datum.alias.as_ref().and_then(std::rc::Weak::upgrade);
-                    cells.extend(
-                        cell.filter(|cell| !cells.iter().any(|other| Rc::ptr_eq(other, cell))),
-                    );
-                    held.extend(datum.children().cloned());
-                }
-            }
-            let Some(cell) = cells.get(next) else {
-                return Ok(cells);
-            };
-            held.push(cell.borrow().datum.clone());
-            next += 1;
-        }
+        Ok(answer)
     }
 
     /// Reports whether a function asks if this parameter is available
@@ -220,13 +158,9 @@ impl Machine<'_, '_, '_> {
 }
 
 impl Slot {
-    /// Reports whether a mutable collection can be reached from this slot, or
-    /// could be if it were available. A change of an unavailable one leaves it
-    /// so, and what follows runs.
+    /// Reports whether a mutable collection can be reached from this slot.
     fn has_collections(&self) -> bool {
-        self.mutable.is_some()
-            || self.datum.has_aliases()
-            || matches!(*self.datum.value, Value::Reason(_))
+        self.mutable.is_some() || self.datum.has_aliases()
     }
 }
 
