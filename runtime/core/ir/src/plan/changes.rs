@@ -16,10 +16,36 @@ pub const MAX_CHANGE_STEPS: u64 = 10_000;
 pub struct Changes<'p> {
     functions: &'p [Function],
     types: &'p [TypeDef],
-    /// The parameters of each enclosing block that hold the collection.
-    blocks: Vec<Vec<bool>>,
+    blocks: Vec<Entered>,
     calls: Vec<FunctionId>,
     steps: u64,
+}
+
+/// A block that the analysis is in.
+struct Entered {
+    /// The parameters that hold the collection.
+    held: Vec<bool>,
+    /// Whether the block can give the collection as its result.
+    gives: bool,
+}
+
+/// What an operation can do with the collection.
+pub struct Effect {
+    pub changes: bool,
+    /// Its result can be the collection, or hold it.
+    pub gives: bool,
+}
+
+impl Effect {
+    const NONE: Self = Self {
+        changes: false,
+        gives: false,
+    };
+    /// What the analysis does not follow can do both.
+    const UNKNOWN: Self = Self {
+        changes: true,
+        gives: true,
+    };
 }
 
 impl<'p> Changes<'p> {
@@ -45,28 +71,46 @@ impl<'p> Changes<'p> {
         held: &[bool],
         local: Option<LocalId>,
     ) -> bool {
+        self.effect(operation, held, local).changes
+    }
+
+    /// Follows the collection through an operation and all code in it.
+    pub fn effect(
+        &mut self,
+        operation: &Operation,
+        held: &[bool],
+        local: Option<LocalId>,
+    ) -> Effect {
         use Operation::*;
         self.steps += 1;
         if self.steps > MAX_CHANGE_STEPS {
-            return true;
+            return Effect::UNKNOWN;
         }
         let at = |id: &ValueId| held.get(id.0 as usize).copied().unwrap_or(true);
         let passed = |ids: &[ValueId]| ids.iter().map(at).collect::<Vec<_>>();
-        match operation {
-            Block { arm } => self.block(&arm.body, passed(&arm.arguments), local),
-            If { yes, no, .. } => {
-                self.block(&yes.body, passed(&yes.arguments), local)
-                    || self.block(&no.body, passed(&no.arguments), local)
+        let mut run = |arms: &mut dyn Iterator<Item = &Arm>| {
+            let (mut changes, mut gives) = (false, false);
+            for arm in arms {
+                let arm = self.block(&arm.body, passed(&arm.arguments), local);
+                changes |= arm.changes;
+                gives |= arm.gives;
             }
-            Switch { arms, default, .. } => arms
-                .values()
-                .chain(default.as_deref())
-                .any(|arm| self.block(&arm.body, passed(&arm.arguments), local)),
-            Loop { initial, body } => self.block(body, passed(initial), local),
+            Effect { changes, gives }
+        };
+        match operation {
+            Block { arm } => return run(&mut [&**arm].into_iter()),
+            If { yes, no, .. } => return run(&mut [&**yes, no].into_iter()),
+            Switch { arms, default, .. } => {
+                return run(&mut arms.values().chain(default.as_deref()));
+            }
+            Loop { initial, body } => return self.block(body, passed(initial), local),
             Call {
                 function,
                 arguments,
-            } => self.call(*function, passed(arguments)),
+            } => return self.call(*function, passed(arguments)),
+            _ => {}
+        }
+        let changes = match operation {
             LocalSet { value: id, .. }
             | ArrayPop { array: id }
             | ArrayShift { array: id }
@@ -89,62 +133,87 @@ impl<'p> Changes<'p> {
                 array, captures, ..
             } => at(array) || captures.iter().any(at),
             _ => false,
+        };
+        let mut gives = matches!(operation, LocalGet { local: id } if local == Some(*id));
+        if !gives && held.contains(&true) {
+            operation.clone().visit_operands(|id| gives |= at(id));
         }
+        Effect { changes, gives }
     }
 
-    fn call(&mut self, id: FunctionId, held: Vec<bool>) -> bool {
+    fn call(&mut self, id: FunctionId, held: Vec<bool>) -> Effect {
         if !held.contains(&true) {
-            return false;
+            return Effect::NONE;
         }
         // A view cannot nest calls deeper than this when it runs.
         if self.calls.len() >= MAX_CALLS || self.calls.contains(&id) {
-            return true;
+            return Effect::UNKNOWN;
         }
         let Some(function) = self.functions.get(id.0 as usize) else {
-            return true;
+            return Effect::UNKNOWN;
         };
         self.calls.push(id);
         let blocks = std::mem::take(&mut self.blocks);
-        let changed = self.block(&function.body, held, None);
+        let effect = self.block(&function.body, held, None);
         self.blocks = blocks;
         self.calls.pop();
-        changed
+        effect
     }
 
-    fn block(&mut self, block: &Block, held: Vec<bool>, local: Option<LocalId>) -> bool {
-        self.blocks.push(held.clone());
-        let changed = self.instructions(block, held, local);
-        self.blocks.pop();
-        changed
+    fn block(&mut self, block: &Block, held: Vec<bool>, local: Option<LocalId>) -> Effect {
+        self.blocks.push(Entered {
+            held: held.clone(),
+            gives: false,
+        });
+        let changes = self.instructions(block, held, local);
+        let gives = self.blocks.pop().is_none_or(|block| block.gives);
+        Effect {
+            changes,
+            gives: gives || changes,
+        }
     }
 
     fn instructions(&mut self, block: &Block, mut held: Vec<bool>, local: Option<LocalId>) -> bool {
         for Instruction { operation, result } in &block.instructions {
-            if self.operation(operation, &held, local) {
+            let effect = self.effect(operation, &held, local);
+            if effect.changes {
                 return true;
             }
             if let Some(ty) = *result {
-                let reached = held.contains(&true) || local.is_some() && operation.merges_values();
-                held.push(match operation {
-                    Operation::LocalGet { local: id } => local == Some(*id),
-                    _ => reached && self.passes(operation, ty),
-                });
+                held.push(effect.gives && self.passes(operation, ty));
             }
         }
-        // A loop starts again with the arguments of its branch.
-        let moves = |branch: &Branch| {
-            branch.kind == BranchKind::Continue
-                && branch.arguments.iter().enumerate().any(|(index, id)| {
-                    let before = self.blocks.iter().rev().nth(branch.depth as usize);
-                    held.get(id.0 as usize) != Some(&false)
-                        && before.and_then(|held| held.get(index)) != Some(&true)
-                })
+        let at = |id: &ValueId| held.get(id.0 as usize) != Some(&false);
+        let last = self.blocks.len() - 1;
+        // The block that a value goes to, and the value.
+        let (to, value) = match &block.exit {
+            Exit::Yield { value: Some(value) } => (last, value),
+            Exit::Return { value: Some(value) } => (0, value),
+            Exit::Branch { target } => return self.leaves(target, at),
+            Exit::BranchIf { yes, no, .. } => {
+                return self.leaves(yes, at) || self.leaves(no, at);
+            }
+            _ => return false,
         };
-        match &block.exit {
-            Exit::Branch { target } => moves(target),
-            Exit::BranchIf { yes, no, .. } => moves(yes) || moves(no),
-            _ => false,
+        self.blocks[to].gives |= at(value);
+        false
+    }
+
+    /// Follows a branch. A loop starts again with its arguments, which counts as a
+    /// change if another parameter holds the collection then.
+    fn leaves(&mut self, branch: &Branch, at: impl Fn(&ValueId) -> bool) -> bool {
+        let to = self.blocks.iter_mut().rev().nth(branch.depth as usize);
+        let mut arguments = branch.arguments.iter();
+        let Some(to) = to else {
+            return arguments.any(at);
+        };
+        if branch.kind == BranchKind::Continue {
+            return arguments
+                .enumerate()
+                .any(|(index, id)| at(id) && to.held.get(index) != Some(&true));
         }
+        to.gives |= arguments.any(at);
+        false
     }
 
     /// Reports whether the result of an operation can hold a collection that
