@@ -49,7 +49,8 @@ machine does not use presence, because a page cannot combine live entries with
 stored people.
 
 The machine shows the first letter of a name. The bench shows the picture from
-the builder's profile over that letter.
+the builder's profile over that letter, or only the letter when the profile has
+no picture or cannot be read.
 
 ## Write a panel
 

@@ -33,6 +33,8 @@ connect<PaperContract>().then((shop) => {
   let sent: string[] = [];
   /** The newest drawing that still has to reach the shop. */
   let unsent: string | undefined;
+  /** Ends the pause before a drawing goes out again. */
+  let hurry = () => {};
   let sending = false;
   let stored = "";
   let undone = shop.inputs.undone ?? 0;
@@ -75,13 +77,15 @@ connect<PaperContract>().then((shop) => {
       layers = writeLayers(strokes.flat());
     }
     unsent = layers.join("|");
-    if (!sending) void deliver();
+    if (sending) hurry();
+    else void deliver();
   }
 
   /**
    * Hands over one drawing at a time, and always the newest. A child cannot
-   * read why a stroke was not stored, so a refused drawing goes out again until
-   * the shop takes it or a newer one.
+   * read why a stroke was not stored, so a drawing that did not arrive goes out
+   * again, after longer and longer pauses of up to a minute, until the shop takes
+   * it or a newer one.
    */
   async function deliver() {
     sending = true;
@@ -95,9 +99,12 @@ connect<PaperContract>().then((shop) => {
         continue;
       }
       if (outcome.kind === "closed") break;
-      refusals = Math.min(refusals + 1, 6);
+      const pause = Math.min(400 * 2 ** refusals++, 60_000);
       unsent ??= picture;
-      await new Promise((resume) => setTimeout(resume, 400 * refusals));
+      await new Promise<void>((resume) => {
+        hurry = resume;
+        setTimeout(resume, pause);
+      });
     }
     sending = false;
   }

@@ -78,7 +78,8 @@ cf call "$zofia/connect" "{\"laundry\":\"$board\"}"
 cf call "$lena/connect" "{\"laundry\":\"$board\"}"
 ```
 
-`lena/laundry.sh` reads the address in `$lena` from `LAUNDRY_LINE`.
+`lena/laundry.sh` reads the address of the installed line from `LAUNDRY_LINE`,
+so run `export LAUNDRY_LINE="$lena"` before you use it.
 
 ## Test
 
