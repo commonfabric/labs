@@ -80,10 +80,9 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const status = filterMembership(state);
   const kind = filterKind(state);
   const selectForSharing = selectPiece(state);
-  const selected = state.selectedPiece ?? state.savedPieces.at(0);
-  const shareablePieces = state.savedPieces.filter(() =>
-    viewer === state.owner
-  );
+  const selected = viewer === state.owner
+    ? state.selectedPiece ?? state.savedPieces.at(0)
+    : undefined;
   const forget = forgetPiece(state);
   const registerProfile = addProfile(state);
   const selectProfile = chooseProfile(state);
@@ -123,8 +122,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       retired: row.retired,
       isDefault: row === chosen,
     })),
-    shareablePieces,
-    shareablePiece: viewer === state.owner ? selected?.item : undefined,
+    shareablePiece: selected?.item,
     selectPiece: selectForSharing,
     savePiece: savePiece(state),
     forgetPiece: forget,
@@ -451,10 +449,10 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                     )}
                     <section>
                       <h3>Pieces for sharing</h3>
-                      {shareablePieces.length === 0 && (
+                      {state.savedPieces.length === 0 && (
                         <p>No pieces saved for sharing.</p>
                       )}
-                      {shareablePieces.map((piece) => {
+                      {state.savedPieces.map((piece) => {
                         const title = isUnavailable(piece.item.title)
                           ? "Unavailable piece"
                           : piece.item.title;

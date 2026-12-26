@@ -157,11 +157,9 @@ interface HomeInput extends InboxState {
   spaceLabel: Draft;
 
   /** References saved for reuse. The provider controls access to its content. */
-  savedPieces: PerSpace<
-    MaxConfidentiality<Default<SavedPiece[], []>, readonly []>
-  >;
+  savedPieces: PerSpace<Private<Default<SavedPiece[], []>>>;
 
-  selectedPiece?: PerSpace<MaxConfidentiality<SavedPiece, readonly []>>;
+  selectedPiece?: PerSpace<Private<SavedPiece>>;
 
   pieces: PerSpace<Private<Default<Piece[], []>>>;
   favorites: PerSpace<Private<Default<Favorite[], []>>>;

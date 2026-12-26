@@ -328,6 +328,7 @@ export async function install(
   profile?: Awaited<ReturnType<typeof compile>>,
   piece?: Awaited<ReturnType<typeof compile>>,
 ) {
+  if (piece && !home) throw new Error("Saving a piece requires Home.");
   const source = join(base, "parked"), data = join(base, "sample");
   const bound = await bindPlans(build.fixture, app);
   const boundHome = home && await bindPlans(build.fixture, home);

@@ -15,13 +15,11 @@ export const library = controlTest(
     const poll = Poll({});
     const second = Poll({ pinned: true });
     return [
-      owner.sees(home.shareablePieces, []),
       visitor.sends(home.savePiece, { item: poll }).refused("role"),
       owner.sends(home.savePiece, { item: poll }),
       owner.sends(home.savePiece, { item: poll }),
-      visitor.sees(home.shareablePieces, []),
 
-      reopened.sees(home.shareablePieces, [{ item: poll }]),
+      reopened.sees(button("Forget · Best day?", home).count, 1),
       visitor.sees(home.shareablePiece, undefined),
       visitor.lacks(button("Forget · Best day?", home)),
       owner.sends(home.savePiece, { item: second }),
@@ -33,7 +31,6 @@ export const library = controlTest(
       owner.sees(home.shareablePiece, poll),
       reopened.presses(button("Forget · Best day?", home)),
       owner.sees(home.shareablePiece, undefined),
-      owner.sees(home.shareablePieces, []),
     ];
   },
 );

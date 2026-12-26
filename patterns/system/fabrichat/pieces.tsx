@@ -21,10 +21,13 @@ export interface Attachment {
 
 interface Pin {
   pinned: Default<boolean, false>;
+  /** A pin and its counter change in the same provider action. */
+  pinChanges: Default<number, 0>;
 }
 
 const toggle = handler<void, Pin>((_, s) => {
   s.pinned = !s.pinned;
+  s.pinChanges = s.pinChanges + 1;
 });
 
 interface NoteInput extends Pin {
@@ -34,14 +37,18 @@ interface NoteInput extends Pin {
 /** Labels a note independently of its Markdown content. */
 export const Note = pattern((s: PatternState<NoteInput>) => ({
   title: s.title,
+  pinChanges: s.pinChanges,
   toggle: toggle(s),
   [UI]: (
-    <strong
-      title={s.title}
-      style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#215468;background-color:#dbf2f5"
-    >
-      {s.pinned ? "Note · Pinned" : "Note"}
-    </strong>
+    <span>
+      <strong
+        title={s.title}
+        style="display:inline-block;padding:3px 7px;border-radius:7px;font-size:12px;margin-right:5px;color:#215468;background-color:#dbf2f5"
+      >
+        {s.pinned ? "Note · Pinned" : "Note"}
+      </strong>
+      <small>Pin changes · {s.pinChanges}</small>
+    </span>
   ),
 }));
 

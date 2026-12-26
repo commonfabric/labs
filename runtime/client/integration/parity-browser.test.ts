@@ -799,6 +799,8 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await bob.click("Toggle pin · Garden notes");
           await alice.page.locator("nav").getByText("Note · Pinned", exact)
             .waitFor();
+          await peer.locator("cf-vscroll").getByText("Pin changes · 1", exact)
+            .waitFor();
           await alice.click("Remove · Garden notes");
           await peer.locator("cf-vscroll").getByText("Piece removed", exact)
             .waitFor();
