@@ -472,8 +472,6 @@ impl Shared {
         let taken = std::mem::take(&mut *attempt.taken.lock().unwrap());
         let (causes, deferred) = (taken.causes, taken.deferred);
         let mut waves = self.waves.lock().unwrap();
-        #[cfg(test)]
-        waves.tried.extend(causes.iter().map(|cause| cause.id));
         let queued = self.unowned_rules(&waves, key);
         if self.fenced(consumer) || self.fenced(source) {
             let run = waves.runs.waiting.remove(&key);
@@ -486,6 +484,10 @@ impl Shared {
         }
         #[cfg(test)]
         let ran = matches!(refreshed, Refreshed::Done);
+        #[cfg(test)]
+        if ran {
+            waves.tried.extend(causes.iter().map(|cause| cause.id));
+        }
         let mut failed = None;
         let causes = match refreshed {
             // The fence has ended since. Reopening the space resumed no rules of a

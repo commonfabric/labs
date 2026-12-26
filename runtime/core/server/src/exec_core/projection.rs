@@ -1154,7 +1154,9 @@ impl Read<'_> {
                     .iter()
                     .chain(&demand.wishes)
                     .filter_map(|id| plan.inputs.get(id)?.wish.as_ref())
-                    .any(|wish| world.wishes.waits(wish, &session));
+                    .filter_map(|wish| world.wishes.waits(wish, &session))
+                    .map(|home| self.roots.homes.closed.retry_ms(home))
+                    .max();
                 return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(

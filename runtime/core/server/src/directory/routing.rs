@@ -7464,6 +7464,21 @@ pub(super) mod tests {
         gate.table.open(&name(5), 1);
         let (source, _) = create_seeded(&directory, &peer, 3)?;
         let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+        // A space that is closed, and that the server is about to open.
+        gate.table.open(&name(7), 1);
+        let (closed, _) = create_seeded(&directory, &peer, 7)?;
+        let shared = &directory.shared;
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        shared
+            .turn(closed)
+            .await?
+            .slot
+            .fence(&std::io::Error::other("test fault"));
+        while shared.fenced_for_ms(closed) != Some(50) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let mut turn = directory.shared.turn(consumer).await?;
         let live = turn.slot.live.as_mut().unwrap();
         let unread = live.before_admission(&peer, ReasonClass::Unavailable);
@@ -7474,7 +7489,19 @@ pub(super) mod tests {
             ),
             "{unread:?}"
         );
+        live.application.busy_sources.get_mut().insert(closed);
+        let delay = |live: &super::super::Live| match live
+            .before_admission(&peer, ReasonClass::Unavailable)
+        {
+            Outcome::Busy { retry_after_ms } => retry_after_ms,
+            other => panic!("the event does not wait: {other:?}"),
+        };
+        // The event needs both sources, so it waits for the longer delay.
+        let soon = peer.limits.retry_after_ms;
+        assert!(delay(live) < soon);
         live.application.busy_sources.get_mut().insert(source);
+        assert_eq!(delay(live), soon);
+        live.application.busy_sources.get_mut().remove(&closed);
         let outcome = || live.before_admission(&peer, ReasonClass::Unavailable);
 
         assert!(matches!(outcome(), Outcome::Busy { .. }));

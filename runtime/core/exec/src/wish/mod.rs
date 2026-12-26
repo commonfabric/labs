@@ -136,13 +136,12 @@ impl Sources {
         }
     }
 
-    /// Whether `wish` waits for a space that cannot be opened now.
-    pub fn waits(&self, wish: &WishSpec, session: &cfc::Session) -> bool {
-        let space = self.space(wish, session);
-        matches!(
-            space.map(|s| self.roots.get(&s)),
-            Some(Some(Offers::Closed(_)))
-        )
+    /// The space that `wish` waits for, if that cannot be opened now.
+    pub fn waits(&self, wish: &WishSpec, session: &cfc::Session) -> Option<[u8; 32]> {
+        match self.roots.get(&self.space(wish, session)?)? {
+            Offers::Closed(holder) => Some(*holder),
+            _ => None,
+        }
     }
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {

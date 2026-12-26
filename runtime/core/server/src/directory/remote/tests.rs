@@ -832,11 +832,14 @@ fn texts(message: ServerMessage) -> Vec<String> {
 }
 
 /// Checks that a client has to ask for its page again.
-fn deferred(message: &ServerMessage) {
-    let ServerMessage::Refusal(answer) = message else {
-        panic!("the page was shown: {message:?}")
-    };
-    assert!(matches!(answer.reason, Refusal::Busy { .. }), "{message:?}");
+fn deferred(message: &ServerMessage) -> u32 {
+    match message {
+        ServerMessage::Refusal(answer) => match answer.reason {
+            Refusal::Busy { retry_after_ms } => retry_after_ms,
+            _ => panic!("the page was refused: {message:?}"),
+        },
+        _ => panic!("the page was shown: {message:?}"),
+    }
 }
 
 /// The space position at which an event committed.
@@ -2028,9 +2031,18 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     committed(host.settle(&mut client, write).await?);
     assert_eq!(host.subscribe(&mut client, "made").await?, ["nothing"]);
     // A client asks again for a view that shows nothing without the Home.
+    // The answer names the time until the server tries the Home again.
     let mut list = host.connect();
+    let shared = &host.directory.shared;
+    let grown = async {
+        while shared.fenced_for_ms(home.home).is_none_or(|ms| ms < 1500) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), grown).await?;
     host.request(&list, host.output("signed")).await?;
-    deferred(&list.next().await);
+    let delay = deferred(&list.next().await);
+    assert!(delay > 1000, "{delay}");
 
     host.repair(home.home)?;
     viewer.shows("Ada").await?;
