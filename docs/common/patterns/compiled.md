@@ -510,8 +510,9 @@ with `items: state.items.map(item => ({ title: item.title }))`. Do not publish
 the collection itself with `items: state.items`: its rows are references and no
 records, so neither a wish nor an `InstanceRef` for `{ title: string }[]`
 matches it. The reader then shows nothing in its place, or what it gives for
-`isUnavailable`. `cf test` reports this as `Unfit`. Recompile the provider to
-publish names and keyed result shapes.
+`isUnavailable`. For an `InstanceRef`, `cf test` reports this as `Unfit`. A wish
+has no provider in `cf test`, so a test cannot find this. Recompile the provider
+to publish names and keyed result shapes.
 
 A list, an argument or a result of a query in such an interface has one record
 type. For notes with a text or an image, declare
