@@ -5,6 +5,7 @@ use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
+use super::composition::SpaceAccess;
 use crate::lifecycle::chain::Verified;
 use std::sync::{Mutex, RwLock};
 
@@ -1145,6 +1146,59 @@ impl Roots {
         let auth = self.sessions.get(&actor.id)?;
         (role(person, &self.roles)?.can_read() && auth.admits_read_space(&self.roles))
             .then_some(person)
+    }
+
+    /// How a page or a handler of this space reads it for a session, if it may. A
+    /// stated bound does not limit the session's own role here. The server checks the
+    /// bound when it sends something, and what a handler writes stays in the space
+    /// (IDENT-17).
+    pub(super) fn access(&self, actor: ActingSession) -> Option<SpaceAccess> {
+        let auth = self.sessions.get(&actor.id);
+        let for_person = auth.is_some_and(|auth| auth.live(crate::lifecycle::now()).is_ok())
+            && self.reader(actor).is_some();
+        SpaceAccess::new(role(actor.principal, &self.roles), for_person)
+    }
+
+    /// The labels that the session may read here: as itself, or as the person
+    /// whom it reads for, within the bound of that grant (IDENT-24).
+    pub(super) fn admits(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        time: u64,
+    ) -> impl Fn(&FactoredLabel) -> bool + use<'_> {
+        let clearance = |reader| crate::describe::clearance_at(reader, labels, time);
+        let own = clearance(actor.principal);
+        let person = self
+            .reader(actor)
+            .map(clearance)
+            .zip(self.sessions.get(&actor.id));
+        move |label| {
+            own.allows(label)
+                || person.as_ref().is_some_and(|(person, auth)| {
+                    person.allows(label)
+                        && portable_shape(label).is_ok_and(|l| auth.admits_read_label(&l))
+                })
+        }
+    }
+
+    /// Whether the session may know of an instance.
+    pub(super) fn sees(
+        &self,
+        actor: ActingSession,
+        store: &Store,
+        labels: &LabelStore,
+        instance: Id,
+    ) -> bool {
+        let Ok(class) = store.read_accounted(|s| s.instance_label(instance)) else {
+            return false;
+        };
+        class.is_none_or(|class| {
+            labels
+                .label(class)
+                .and_then(|label| labels.dictionary().resolve(label).ok())
+                .is_some_and(self.admits(actor, labels, crate::lifecycle::now() / 1000))
+        })
     }
 
     /// The person whom a policy names as the current one: the actor, or the person
