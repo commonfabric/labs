@@ -1672,13 +1672,19 @@ fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> R
     Ok(value)
 }
 
+/// What `refs` is for a value that nothing refers to (STORE-76). SQLite writes a
+/// whole value again if its count takes another number of bytes, as 1 and 2 do.
+/// From this number on a count keeps its width, so a change writes one page. An
+/// older server counts from zero, and keeps a value that it finds with this number.
+const UNHELD: i64 = 1 << 40;
+
 /// Adds a durable reference to a blob, checking its identity and reference count.
 pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
     if db.execute(
-        "INSERT INTO blobs (hash, refs, bytes) VALUES (?, 1, ?)
-         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1
+        "INSERT INTO blobs (hash, refs, bytes) VALUES (?1, ?3 + 1, ?2)
+         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1 + iif(refs = 1, ?3, 0)
          WHERE bytes = excluded.bytes AND refs < 9223372036854775807",
-        params![hash, bytes],
+        params![hash, bytes, UNHELD],
     )? != 1
     {
         return Err(Error::Format(
@@ -1688,6 +1694,33 @@ pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Resul
     Ok(())
 }
 
+/// Adds a durable reference to a blob that the store has.
+pub(crate) fn retain_existing(db: &Database, hash: &[u8; 32]) -> Result<()> {
+    if db.execute(
+        "UPDATE blobs SET refs = refs + 1 + iif(refs = 1, ?2, 0)
+         WHERE hash = ?1 AND refs < 9223372036854775807",
+        params![hash, UNHELD],
+    )? != 1
+    {
+        return Err(Error::Format("Missing blob or reference count overflow"));
+    }
+    Ok(())
+}
+
+/// Removes a value that an older server left without a reference. Returns
+/// whether there was one.
+pub(super) fn remove_unheld(db: &Database) -> Result<bool> {
+    // The index `blobs_unheld` has the same condition, with the number in it.
+    let removed = db.execute(
+        &format!(
+            "DELETE FROM blobs WHERE hash =
+             (SELECT hash FROM blobs WHERE refs = {UNHELD} LIMIT 1)"
+        ),
+        [],
+    )?;
+    Ok(removed != 0)
+}
+
 /// Releases one durable blob reference and removes the blob when it is unheld.
 pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
     release_references(db, hash, 1)
@@ -1695,12 +1728,13 @@ pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
 
 pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> Result<()> {
     if db.execute(
-        "DELETE FROM blobs WHERE hash = ? AND refs = ?",
-        params![hash, refs],
+        "DELETE FROM blobs WHERE hash = ?1 AND refs % ?3 = ?2",
+        params![hash, refs, UNHELD],
     )? == 0
         && db.execute(
-            "UPDATE blobs SET refs = refs - ?1 WHERE hash = ?2 AND refs > ?1",
-            params![refs, hash],
+            "UPDATE blobs SET refs = refs - ?2 + iif(refs - ?2 = 1, ?3, 0)
+             WHERE hash = ?1 AND refs % ?3 > ?2",
+            params![hash, refs, UNHELD],
         )? == 0
     {
         return Err(Error::Format("A row references an unknown large value"));

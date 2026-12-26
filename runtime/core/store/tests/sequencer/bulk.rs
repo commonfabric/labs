@@ -121,7 +121,11 @@ fn t_store_27_one_sync_recovers_every_row_key_and_posting() {
     assert_eq!(secure, 1);
     assert_eq!(count(&db, "blobs"), ROWS);
     let held: usize = db
-        .query_row("SELECT count(*) FROM blobs WHERE refs=2", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM blobs WHERE refs % (1 << 40) = 2",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(held, ROWS);
     store
@@ -245,6 +249,39 @@ impl DeriveHook for Postings {
     }
 }
 
+/// The rows whose text holds a word that everyone may read.
+fn found(store: &Store, word: &str) -> Vec<Vec<u8>> {
+    let mut dictionary = LabelDictionary::new();
+    let mut access = search::Access {
+        known_existence: &[2].into(),
+        readable: &[(2, dictionary.public())].into(),
+        dictionary: &mut dictionary,
+        mode: search::RowMode::Strict,
+    };
+    let result = store.read(|s| {
+        Ok(s.search_text(
+            &[search::Source {
+                index: TEXT,
+                equality: &[],
+            }],
+            &mut access,
+            &Text::from(word),
+            &Default::default(),
+            search::Window {
+                offset: 0,
+                limit: ROWS,
+                after: None,
+            },
+            |_, _, _| Ok(vec![Text::from(word)]),
+        )
+        .unwrap())
+    });
+    let hits = result.unwrap().hits.into_iter();
+    let mut rows: Vec<_> = hits.map(|hit| hit.cursor.row.id).collect();
+    rows.sort();
+    rows
+}
+
 fn check_rollback(with_hook: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guard");
@@ -316,48 +353,124 @@ fn check_rollback(with_hook: bool) {
     assert_eq!(count(&db, "blobs"), 0);
     assert_eq!(count(&db, "outbox"), 0);
     assert_eq!(count(&db, "search_members"), 1);
-    store
-        .read(|s| {
-            let mut dictionary = LabelDictionary::new();
-            let mut access = search::Access {
-                known_existence: &[2].into(),
-                readable: &[(2, dictionary.public())].into(),
-                dictionary: &mut dictionary,
-                mode: search::RowMode::Strict,
-            };
-            for (term, expected) in [("accepted", vec![id(1).to_vec()]), ("refused", vec![])] {
-                let result = s
-                    .search_text(
-                        &[search::Source {
-                            index: TEXT,
-                            equality: &[],
-                        }],
-                        &mut access,
-                        &Text::from(term),
-                        &Default::default(),
-                        search::Window {
-                            offset: 0,
-                            limit: ROWS,
-                            after: None,
-                        },
-                        |_, _, _| Ok(vec![Text::from("accepted")]),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    result
-                        .hits
-                        .into_iter()
-                        .map(|hit| hit.cursor.row.id)
-                        .collect::<Vec<_>>(),
-                    expected
-                );
-            }
-            Ok(())
-        })
-        .unwrap();
+    assert_eq!(found(&store, "accepted"), [id(1).to_vec()]);
+    assert!(found(&store, "refused").is_empty());
     let refusal = EventOutcome::Refused(RefusalReason::CommitPages);
     assert_eq!(stored_outcomes(&path)[1].1, refusal);
     assert_eq!(record(&store, 0, 1).events[1].outcome, refusal);
+}
+
+/// STORE-76. The copies hold more bytes than a commit can write.
+#[test]
+fn one_event_copies_stored_texts_of_any_size() {
+    const TEXTS: u64 = 100;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copies");
+    let mut store = indexed(&path);
+    let mut copies = Vec::new();
+    for n in 0..TEXTS {
+        let mut original = row(n, 0, n as i64);
+        let text = format!("copied {n}{}", " ".repeat(1 << 20));
+        original.fields.insert(4, Value::text(&Text::from(&*text)));
+        store.write(|w| w.upsert(RELATION, &original)).unwrap();
+        original.id = id(TEXTS + n);
+        copies.push(original);
+    }
+    store.take_work();
+    let mut postings = Postings::default();
+    let mut overlay = accepted();
+    let written = copies.iter().map(|row| (RELATION, row.clone()));
+    overlay.upserts.extend(written);
+    let report = Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(1)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.clone()),
+            BatchOptions {
+                derive: Some(&mut postings),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.accepted, 1, "{:?}", report.outcomes);
+    let written = store.take_work().bytes_written;
+    assert!(written < 4 << 20, "{written}");
+    let expected: Vec<_> = copies.iter().map(|row| row.id.to_vec()).collect();
+    assert_eq!(found(&store, "copied"), expected);
+    let stored = rows(&store);
+    for copy in &copies {
+        assert_eq!(stored[&RELATION][&copy.id].fields[&4], copy.fields[&4]);
+    }
+    let db = Connection::open(&path).unwrap();
+    let twice = "blobs WHERE refs % (1 << 40) = 2";
+    assert_eq!(count(&db, twice) as u64, TEXTS);
+}
+
+/// STORE-76. A server that counts from zero can run on the store in between.
+#[test]
+fn an_older_server_keeps_the_values_that_are_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("older");
+    let [kept, dropped, added] = b"kda".map(|byte| vec![byte; 1 << 13]);
+    let holding = |n, bytes: &Vec<u8>| {
+        let mut row = row(n, 0, 1);
+        row.fields.insert(2, Value::Bytes(bytes.clone()));
+        row
+    };
+    let write = |row: &Row| {
+        let mut store = Store::open(&path).unwrap();
+        store.write(|w| w.upsert(RELATION, row)).unwrap();
+        store.park().unwrap();
+    };
+    let older = |sql: &str, bytes: &Vec<u8>| {
+        let db = Connection::open(&path).unwrap();
+        let hash: [u8; 32] = Sha256::digest(bytes).into();
+        db.execute(sql, params![hash, bytes]).unwrap()
+    };
+    let retain = "INSERT INTO blobs (hash, refs, bytes) VALUES (?1, 1, ?2)
+        ON CONFLICT(hash) DO UPDATE SET refs = refs + 1 WHERE bytes = excluded.bytes";
+    let remove = "DELETE FROM blobs WHERE hash = ?1 AND refs = 1 AND ?2 IS NOT NULL";
+    let release = "UPDATE blobs SET refs = refs - 1
+        WHERE hash = ?1 AND refs > 1 AND ?2 IS NOT NULL";
+    installed(&path).park().unwrap();
+    write(&holding(1, &kept));
+    write(&holding(2, &dropped));
+
+    assert_eq!(older(retain, &kept), 1);
+    assert_eq!(older(retain, &dropped), 1);
+    assert_eq!(older(retain, &added), 1);
+    // This server stores one of the values again, and drops its use of another.
+    write(&holding(3, &added));
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.write(|w| w.delete(RELATION, &id(2))).unwrap());
+    store.park().unwrap();
+    for bytes in [&kept, &dropped, &added] {
+        assert_eq!(older(remove, bytes), 0);
+        assert_eq!(older(release, bytes), 1);
+    }
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "blobs"), 3);
+    db.execute("DROP INDEX blobs_unheld", []).unwrap();
+    drop(db);
+
+    let mut store = Store::open(&path).unwrap();
+    let policy = binding::Retention {
+        keep_from: 0,
+        now_ms: 1000,
+        retry_window_ms: 100,
+        vacuum_pages: 64,
+    };
+    while store.retain_and_reclaim(policy).unwrap().cleanup_pending {}
+    let stored = rows(&store);
+    assert_eq!(stored[&RELATION][&id(1)].fields[&2], Value::Bytes(kept));
+    assert_eq!(stored[&RELATION][&id(3)].fields[&2], Value::Bytes(added));
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "blobs WHERE refs % (1 << 40) = 1"), 2);
+    assert_eq!(count(&db, "blobs"), 2);
+    for n in [1, 3] {
+        assert!(store.write(|w| w.delete(RELATION, &id(n))).unwrap());
+    }
+    assert_eq!(count(&db, "blobs"), 0);
 }
 
 #[test]
@@ -489,8 +602,10 @@ fn logged_utf16_shares_row_hash_until_trim() {
     assert_eq!(record(&store, 0, 1).events[0].arguments, input.arguments);
     assert_eq!(count(&db, "blobs"), 1);
     let refs = || {
-        db.query_row("SELECT refs FROM blobs", [], |r| r.get::<_, u64>(0))
-            .unwrap()
+        db.query_row("SELECT refs % (1 << 40) FROM blobs", [], |r| {
+            r.get::<_, u64>(0)
+        })
+        .unwrap()
     };
     assert_eq!(refs(), 2);
     assert_eq!(trim_batch_log(&mut store, 2).unwrap(), 1);

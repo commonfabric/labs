@@ -1128,9 +1128,11 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
     let db = Connection::open(&path).unwrap();
     assert_eq!(count(&db, "blobs"), 2);
     let refs: u64 = db
-        .query_row("SELECT refs FROM blobs WHERE hash = ?", [hash], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT refs % (1 << 40) FROM blobs WHERE hash = ?",
+            [hash],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(refs, 2);
     let changes: Vec<(u32, i32)> = db.prepare(
@@ -1232,7 +1234,11 @@ fn incomplete_wire_record_is_retained_as_one_opaque_argument() {
     let db = Connection::open(&path).unwrap();
     assert_eq!(count(&db, "blobs"), 1);
     let bytes: Vec<u8> = db
-        .query_row("SELECT bytes FROM blobs WHERE refs = 1", [], |r| r.get(0))
+        .query_row(
+            "SELECT bytes FROM blobs WHERE refs % (1 << 40) = 1",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(bytes, input.arguments[0].value);
 }
@@ -1266,7 +1272,7 @@ fn logged_text_uses_the_row_byte_threshold() {
     assert_eq!(count(&db, "blobs"), 1);
     let refs: usize = db
         .query_row(
-            "SELECT refs FROM blobs WHERE length(bytes) = 513",
+            "SELECT refs % (1 << 40) FROM blobs WHERE length(bytes) = 513",
             [],
             |r| r.get(0),
         )
@@ -1316,13 +1322,17 @@ fn t_store_29_argument_bytes_written_once() {
         let db = Connection::open(&path).unwrap();
         assert_eq!(count(&db, "blobs"), 1);
         let stored = db
-            .query_row("SELECT hash, length(bytes), refs FROM blobs", [], |r| {
-                Ok((
-                    r.get::<_, [u8; 32]>(0)?,
-                    r.get::<_, usize>(1)?,
-                    r.get::<_, usize>(2)?,
-                ))
-            })
+            .query_row(
+                "SELECT hash, length(bytes), refs % (1 << 40) FROM blobs",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, [u8; 32]>(0)?,
+                        r.get::<_, usize>(1)?,
+                        r.get::<_, usize>(2)?,
+                    ))
+                },
+            )
             .unwrap();
         assert_eq!(stored, (hash, MIB, refs));
     };
@@ -1494,7 +1504,7 @@ fn large_packed_prior_values_are_retained_by_hash_after_update_and_delete() {
                     );
                 }
                 let retained: (u64, Vec<u8>) = db.query_row(
-                    "SELECT refs, bytes FROM blobs WHERE hash = ?",
+                    "SELECT refs % (1 << 40), bytes FROM blobs WHERE hash = ?",
                     [hash],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;

@@ -82,7 +82,7 @@ pub(crate) use retention::retire_blob;
 pub use retention::{Retention, RetentionProgress};
 pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
-    release_blob, retain_blob,
+    release_blob, retain_blob, retain_existing,
 };
 pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, Window};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
@@ -2046,12 +2046,13 @@ fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
 /// Whether a writer can use the store without a migration. A read lease can be
 /// promoted to a writer, so it has the same condition.
 fn writable_metadata(db: &Database) -> Result<bool> {
-    let indexed = db.query(
-        "SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index'",
+    let indexes = db.query(
+        "SELECT count(*) FROM sqlite_schema
+         WHERE type='index' AND name IN ('waiting_batch','blobs_unheld')",
         [],
-        |_| Ok(()),
+        |row| row.get::<_, i32>(0),
     )?;
-    Ok(!indexed.is_empty() && current_metadata(db)?)
+    Ok(indexes == [2] && current_metadata(db)?)
 }
 
 /// Legacy sparse heads can write a verified position during validation.

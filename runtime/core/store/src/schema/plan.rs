@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS retiring_blobs (hash BLOB PRIMARY KEY,
 -- index separate so medium values do not each need an overflow page.
 CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY NOT NULL, refs INTEGER NOT NULL CHECK(refs > 0),
     bytes BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS blobs_unheld ON blobs (hash) WHERE refs = 1099511627776;
 CREATE TABLE IF NOT EXISTS label_dict (id INTEGER PRIMARY KEY, class BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS label_atoms (id INTEGER PRIMARY KEY, atom BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS policies (id INTEGER PRIMARY KEY, policy BLOB NOT NULL);

@@ -180,18 +180,23 @@ struct Packed<'a> {
   its label beside it as any field's is (LABEL-3, LABEL-90).
 - **STORE-76.** A variable-width value longer than a stated threshold,
   proposed at 512 bytes, is stored once in `blobs` under the hash of its
-  bytes, with a count of the rows that hold it, and the row holds the
-  hash. A change to another field of the row writes none of the value's
-  bytes, to the table or to the log. The memory image holds such a value by
-  its hash and not by its bytes, so a loaded relation's memory does not
-  grow with its large values, and a change to one row copies no other
-  row's large value. An operator that reads the field reads the bytes from
-  `blobs`, and the space keeps the values read most recently in a cache
-  that is counted against its memory budget (STORE-84). No pattern, query,
-  or client can ask whether a hash is present. The address identifies the
-  exact stored bytes. A store upgrade keeps those bytes readable under the
-  original address for as long as a row, index or retained log entry refers
-  to them. This includes the prior value of a deleted row.
+  bytes, with a count of the rows that hold it, and the row holds the hash.
+  The count starts at 2^40, so that it keeps its width as rows are added and
+  removed. SQLite then writes only the page with the count, and a copy of a
+  stored value writes none of its bytes. A smaller number was written by a
+  version that counts from zero, and gets 2^40 added when a row more or less
+  holds the value. Such a version keeps a value without a holder at 2^40,
+  and retention removes it. A change to another field of the row writes none
+  of the value's bytes, to the table or to the log. The memory image holds
+  such a value by its hash and not by its bytes, so a loaded relation's
+  memory does not grow with its large values, and a change to one row copies
+  no other row's large value. An operator that reads the field reads the
+  bytes from `blobs`, and the space keeps the values read most recently in a
+  cache that is counted against its memory budget (STORE-84). No pattern,
+  query, or client can ask whether a hash is present. The address identifies
+  the exact stored bytes. A store upgrade keeps those bytes readable under
+  the original address for as long as a row, index or retained log entry
+  refers to them. This includes the prior value of a deleted row.
 - **STORE-82.** A bundle is stored as its canonical encoding and its
   modules, each a value in `blobs` under its hash, whatever its length. A
   module that two bundles list is stored once, and it is counted as held
@@ -229,8 +234,10 @@ CREATE TABLE change_index (
   op INTEGER NOT NULL,  -- entered or left this key
   PRIMARY KEY (relation, idx, part, vis, key, position, id)
 ) WITHOUT ROWID;
-CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
-                         bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE blobs      (hash BLOB PRIMARY KEY,
+                         refs INTEGER NOT NULL,  -- 2^40 and the holders
+                         bytes BLOB NOT NULL);
+CREATE INDEX blobs_unheld ON blobs (hash) WHERE refs = 1099511627776;
 CREATE TABLE signers    (signer_id INTEGER PRIMARY KEY AUTOINCREMENT,
                          public_key BLOB NOT NULL UNIQUE);
 CREATE TABLE upstream_watermarks (

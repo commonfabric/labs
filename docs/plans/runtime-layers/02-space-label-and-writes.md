@@ -209,18 +209,18 @@ ordinary. The same with Ana's agent, and with a Family that everyone may read
 until that role is removed (`Request::public`). _Person:_ the first sentence of
 this plan. +250 −350. Depends on 3a.
 
-**5a. The store takes a copy of any size.** `commit_batch`
-(`server/src/directory/application/event.rs`) has no byte bound of its own, but
-the store undoes a commit of more than 48 MiB of changed pages (`COMMIT_PAGES`,
-`store/src/binding/mod.rs`), and the event is refused. A value over 512 bytes
-lies once in `blobs` under its hash, so a copy adds 512 bytes and the hash. Two
-things still grow with the text. The reference count lies in the row of the
-bytes, and going from 1 to 2 writes them again (`store/src/log/arguments.rs`):
-give it a table of its own. The text index is written in the same commit: repeat
-a commit that passes the bound without it, and fill it in parts, as after an
-upgrade (SEARCH-17). _Tests:_ `store/tests/sequencer.rs`: an event that copies
-100 texts of 1 MiB, all of them stored before, into a searched field is stored,
-and the search finds them. +250 −50. Depends on nothing.
+**5a. The store takes a copy of any size.** The store undoes a commit of more
+than 48 MiB of changed pages (`COMMIT_PAGES`, `store/src/binding/mod.rs`), and
+the event is refused. A value over 512 bytes lies once in `blobs` under its
+hash, so a copy adds 512 bytes and the hash. The entries of the text index still
+grow with the text: 100 texts of 1 MiB in a person's language need about 40 MiB.
+If the rows fit and the entries do not fit beside them, commit the rows without
+the entries, and build the index in turns between other work, as after an
+upgrade (SEARCH-17). Entries of the rows that a commit only adds can be added to
+the index that is there. _Tests:_ `store/tests/sequencer/bulk.rs`: such an event
+is stored, and the search finds the rows after a crash too. A commit leaves
+entries out while the same index is being built. +150 −10. Depends on the index
+in turns (branch `claude/text-index-turns`).
 
 **5b. A replaced value does not limit the other writes.** A handler that sets
 the title and the private price of an existing item is refused with `policy`,
@@ -320,13 +320,13 @@ constant or a stored value. Otherwise an amount can depend on the condition.
 
 ## Stored data and running clients
 
-Class 0 means the label of the place, so stored rows need nothing. Opening a
-store moves the reference counts once (5a). A copy of a store under another
-space identifier (clone, branch, restore) changes who may read: whoever copies
-accepts that, or writes `Space(S)` into every such row. The update gate treats a
-pattern update that removes the space from a field's declared label as a release
-of all its values. Copies that list people keep it. Open pages need a reload
-after changes 2 and 4, and two servers that exchange data both need 3b.
+Class 0 means the label of the place, so stored rows need nothing. A copy of a
+store under another space identifier (clone, branch, restore) changes who may
+read: whoever copies accepts that, or writes `Space(S)` into every such row. The
+update gate treats a pattern update that removes the space from a field's
+declared label as a release of all its values. Copies that list people keep it.
+Open pages need a reload after changes 2 and 4, and two servers that exchange
+data both need 3b.
 
 ## Risks
 
@@ -350,7 +350,7 @@ after changes 2 and 4, and two servers that exchange data both need 3b.
 
 In XSPACE-65, an answer holds for the stated time, and only an act needs a fresh
 one. XSPACE-68 names the clause and not a list. PLAN-76, PLAN-80 and PLAN-87
-change with change 5, and CORE-73 (fuel) with its constant charge. STORE-76 and
+change with change 5, and CORE-73 (fuel) with its constant charge. SEARCH-16 and
 STORE-83 change with 5a. D12, LABEL-31 and PLAN-40 stay.
 
 CFC §8.12.5 gets the two labels of a write from

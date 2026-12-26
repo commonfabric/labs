@@ -103,7 +103,7 @@ only a part of the change needs it.
 | 3.1 | Carry provenance |  |  | Pages loaded before it reload |
 | 4.1 | `Observed`, `computed`, `passed_on` |  |  |  |
 | 2.1 | The atom `Space` |  |  |  |
-| 2.5a | The store takes a copy of any size |  |  |  |
+| 2.5a | A commit can leave out entries of the text index | the text index in turns |  |  |
 | 7.5 | A dialog's approval is evidence |  |  |  |
 | 11.2 | Remove what no deployment sets |  |  |  |
 | 11.3 | Agents are named as the writer |  |  |  |
