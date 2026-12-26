@@ -1838,15 +1838,23 @@ fn remove_moved(root: &Path) -> HostResult<()> {
 /// the others, and the directory is then not empty. Another pass removes such a
 /// file. No later open finds the directory, so few files can come.
 fn remove_tree(path: &Path) -> io::Result<()> {
-    const PASSES: usize = 8;
-    for _ in 1..PASSES {
-        match fs::remove_dir_all(path) {
+    remove_in_passes(|| fs::remove_dir_all(path))
+}
+
+/// Calls `remove` again while it finds the directory not empty at its end. The
+/// last pass returns that error.
+fn remove_in_passes(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 1..REMOVAL_PASSES {
+        match remove() {
             Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
             result => return result,
         }
     }
-    fs::remove_dir_all(path)
+    remove()
 }
+
+/// How often the removal of a directory runs at most.
+const REMOVAL_PASSES: usize = 8;
 
 /// Rewinds the rows in `id`'s files under `root`, the server's root or one
 /// of the space's own, to their state as of `target_ms`
@@ -3598,29 +3606,54 @@ fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
     Ok(())
 }
 
-/// The removal must also remove files that arrive after it has listed the others.
+/// Every early pass here removes the files that it has listed, and another file
+/// arrives before it removes the directory.
 #[test]
-fn a_directory_goes_although_a_few_files_arrive_during_its_removal() -> HostResult<()> {
-    const FILES: usize = 4_000;
+fn a_directory_goes_although_files_arrive_during_its_removal() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
-    let moved = dir.path().join("moved");
-    fs::create_dir(&moved)?;
-    for n in 0..FILES {
-        File::create(moved.join(n.to_string()))?;
-    }
-    std::thread::scope(|scope| {
-        let removal = scope.spawn(|| remove_tree(&moved));
-        // The removal reads the names in batches of more than a thousand. With
-        // fewer files left, it has read the last batch and misses new names.
-        while !removal.is_finished()
-            && fs::read_dir(&moved).is_ok_and(|files| files.count() > FILES / 4)
-        {}
-        for n in 0..5 {
-            let _ = File::create(moved.join(format!("late-{n}")));
-        }
-        removal.join().unwrap()
-    })?;
-    assert!(!moved.exists());
+    let remove = |late_files: usize| -> HostResult<(io::Result<()>, usize, bool)> {
+        let moved = dir.path().join("moved");
+        fs::create_dir_all(&moved)?;
+        File::create(moved.join("space.sqlite"))?;
+        let mut passes = 0;
+        let removed = remove_in_passes(|| {
+            passes += 1;
+            if passes > late_files {
+                return fs::remove_dir_all(&moved);
+            }
+            for file in fs::read_dir(&moved)? {
+                fs::remove_file(file?.path())?;
+            }
+            File::create(moved.join("space.sqlite-shm"))?;
+            fs::remove_dir(&moved)
+        });
+        Ok((removed, passes, moved.exists()))
+    };
+    let (removed, passes, left) = remove(2)?;
+    removed?;
+    assert_eq!((passes, left), (3, false));
+
+    // Files that never stop arriving end the removal with an error.
+    let (removed, passes, left) = remove(usize::MAX)?;
+    assert_eq!(
+        removed.unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!((passes, left), (REMOVAL_PASSES, true));
+    Ok(())
+}
+
+/// Another pass would not help against any other error.
+#[test]
+fn a_removal_stops_at_an_error_that_no_late_file_causes() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let mut passes = 0;
+    let removed = remove_in_passes(|| {
+        passes += 1;
+        fs::remove_dir_all(dir.path().join("missing"))
+    });
+    assert_eq!(removed.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(passes, 1);
     Ok(())
 }
 
