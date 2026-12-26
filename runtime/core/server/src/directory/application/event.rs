@@ -6138,7 +6138,17 @@ impl Live {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }
-        let projection = self.projection(peer, instance, installed, false)?;
+        // The mounted views and their input bindings identify the session
+        // fields. A refresh neither selects a list row nor reads its values.
+        let projection = self.execution().project_with(
+            peer.session.principal,
+            Some(peer),
+            instance,
+            installed,
+            false,
+            &mut commonfabric_core_kernel::LabelDictionary::new(),
+            Some(super::cursor::Named::rows(Default::default())),
+        )?;
         let plan = &installed.plan;
         let controllers = self
             .subscribers

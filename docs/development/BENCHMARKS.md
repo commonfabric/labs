@@ -231,6 +231,7 @@ in more groups, which changes `writer_rows_read`.
 | Lists cards and shows only their titles, which the page holds itself. Each card is an instance with rows of its own. | Adds 1 to a number of the page (`hit`), adds a plain row (`note`), makes a card (`add`) | The cards, 10 and 100 |
 | Lists the same cards and shows a number that each card holds | The three above, and one that adds 1 to the number of one card (`like`) | The cards, 10 and 100 |
 | Lists plain rows | Adds 1 to a number of the page (`hit`), adds a row (`add`) | The rows, 10 and 100 |
+| Shows a draft beside a list of rows | Types a second character in the draft (`type`) | The rows, 10 and 100 |
 | Lists ten plain rows | Adds 1 to a number of the page (`hit`) | The other people who have the page open, 1 and 4 |
 
 The first page shows the work that a press does for cards which its handler does
@@ -245,6 +246,10 @@ The counts come from the line that `CF_WORK_LOG` holds for the press:
 - `rows_read`: the rows that the server read to compute pages.
 - `writer_rows_read`, `transactions` and `syncs`: the work of saving the change.
   `writer_rows_read` also grows with the people who have the page open.
+
+For `type`, the server's projection observer also counts `rows_loaded` during
+the press, including rows already in memory. The test checks that opening the
+page loads the list and that the refresh uses a directory projection.
 
 The test needs no browser. It is part of the server's tests, so it runs on `main`
 and in `deno task test-gap`. A pull request runs it only if it changes the test,
