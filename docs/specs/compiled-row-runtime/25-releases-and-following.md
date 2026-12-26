@@ -321,10 +321,12 @@ following space has none in the publisher's.
   event changes nothing, in any instance: where one row of one instance
   cannot be migrated, every instance of the lineage stays on the plan it
   ran. The follow's state becomes `refused`, with the class and what a
-  `check` reports (LIFE-67), readable by owners. The same release is not
-  submitted again until an owner sends `apply` or a later release is
-  staged. Nothing about the refusal is sent to the source or the
-  publisher.
+  `check` reports (LIFE-67), readable by owners. The space records which
+  version of the comparison refused it. The same release is not submitted
+  again until an owner sends `apply`, a later release is staged, or the server
+  has a later version of the comparison. The core raises that version in a
+  change that can accept a release which was refused before. Nothing about the
+  refusal is sent to the source or the publisher.
 - **FOLLOW-25.** The verb `apply` takes a lineage and a release number. It
   is admitted from an owner, with or without a follow. It installs the
   staged release as that owner's own upgrade: the owner is the acting
@@ -806,7 +808,8 @@ claim that a follower is safe from a publisher it chose to follow.
   on a branch changes the branch alone. A release that one instance's row
   cannot pass is refused: every instance runs the earlier plan, the state
   is `refused` with the class, the source's log is unchanged, and the
-  release is not submitted again on the next ten occasions. After the
+  release is not submitted again on the next ten occasions. A server with
+  a later version of the comparison submits it once more. After the
   row is corrected, an owner's `apply` of the same release runs the
   upgrade and commits, and does not return the recorded refusal. In a
   second run, a later release that the row passes is installed

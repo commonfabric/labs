@@ -52,6 +52,7 @@ import {
   sendRowAction,
   startRowShell,
 } from "../src/row/entry.ts";
+import { hasPendingInvitation } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -125,9 +126,20 @@ class Control {
     this.parentNode = undefined;
   }
 
+  setAttribute() {}
+
   querySelector() {
     return null;
   }
+
+  get isConnected() {
+    return this.parentNode !== undefined;
+  }
+}
+
+/** Finds a button of the join page by its label. */
+function joinButton(body: Control, label: string) {
+  return body.children.find((control) => control.textContent === label)!;
 }
 
 /** Installs a top-level shell document and a single replaceable history entry. */
@@ -1024,7 +1036,7 @@ describe("LoadingNotice", () => {
 describe("whenRunnable()", () => {
   const stopped = new RowUnavailable("Request refused", "unavailable");
 
-  /** Answers each call with the next of `answers`. */
+  /** Returns the next result for each call. */
   function server(answers: (Error | Described)[]) {
     const describe = () => {
       const answer = answers.shift()!;
@@ -1052,6 +1064,18 @@ describe("whenRunnable()", () => {
     await time.tickAsync(8_000);
     await done;
     expect(reopened).toBe(1);
+  });
+
+  it("resolves the address again when the instance is gone", async () => {
+    using time = new FakeTime();
+    const asked = server([new RowUnavailable("Request refused")]);
+    let reopened = false;
+    const done = whenRunnable(asked, "page", { isConnected: true }, () => {
+      reopened = true;
+    });
+    await time.tickAsync(2_000);
+    await done;
+    expect(reopened).toBe(true);
   });
 
   it("stops when the message has left the page", async () => {
@@ -1830,7 +1854,7 @@ describe("Row shell browser", () => {
     expect(page.entries).toEqual(["https://shell.invalid/join"]);
     expect(page.location.href).toBe(page.entries[0]);
     await boot;
-    const join = page.body.children[3];
+    const join = joinButton(page.body, "Join");
     await join.onclick!({ isTrusted: false });
     expect(wire).toEqual([]);
     expect(page.requests).toEqual([]);
@@ -1845,13 +1869,10 @@ describe("Row shell browser", () => {
     expect(page.requests).toEqual([]);
   });
 
-  it("previews explicitly and clears the secret even if redemption fails (T-SHARE-5)", async () => {
+  it("previews explicitly and clears the secret after a join (T-SHARE-5)", async () => {
     using page = browser(link + "#" + fragment);
     const { client, wire, buffers, terms } = invitations();
-    const join = consumeRowJoin({
-      ...client,
-      join: () => Promise.reject(new Error(fragment)),
-    })!;
+    const join = consumeRowJoin(client)!;
     expect(page.location.hash).toBe("");
     expect(await join.preview()).toEqual(terms);
     expect(wire).toEqual([{
@@ -1859,10 +1880,89 @@ describe("Row shell browser", () => {
       address,
       arguments: { invitationId, secret },
     }]);
-    await expect(join.join()).rejects.toThrow("Invitation unavailable");
+    await join.join();
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
     await expect(join.join()).rejects.toThrow("Invitation unavailable");
     expect(page.logs).toEqual([]);
+  });
+
+  it("keeps the invitation when a preview or a join fails (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client, wire } = invitations();
+    let connected = false;
+    const lost = () => Promise.reject(new Error(fragment));
+    await bootRowShell({
+      preview: (request) => connected ? client.preview(request) : lost(),
+      join: (request) => connected ? client.join(request) : lost(),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const [preview, join, cancel] = ["Preview invitation", "Join", "Cancel"]
+      .map((label) => joinButton(page.body, label)!);
+    const problem = () =>
+      page.body.children.some(({ textContent }) =>
+        textContent.startsWith("Invitation unavailable. ")
+      );
+
+    for (const button of [preview!, join!]) {
+      await button.onclick!({ isTrusted: true });
+      expect(problem()).toBe(true);
+      expect([preview, join, cancel].map((b) => b!.disabled)).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      expect(hasPendingInvitation()).toBe(true);
+    }
+    connected = true;
+    await join!.onclick!({ isTrusted: true });
+
+    expect(wire).toEqual([{
+      address,
+      arguments: { invitationId, secret },
+    }]);
+    expect(problem()).toBe(false);
+    expect(page.session.size).toBe(0);
+    expect(hasPendingInvitation()).toBe(false);
+    expect(page.logs).toEqual([]);
+  });
+
+  it("ends the invitation when a join fails after its expiry (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { terms } = invitations();
+    await bootRowShell({
+      preview: () => Promise.resolve({ ...terms, expires: 500n }),
+      join: () => Promise.reject(new Error("Refused")),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const join = joinButton(page.body, "Join")!;
+    await joinButton(page.body, "Preview invitation")!
+      .onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(1);
+    await join.onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(0);
+    expect(joinButton(page.body, "Join")).toBeUndefined();
+    expect(page.body.children.map((node) => node.textContent)).toContain(
+      "Invitation ended. Ask for a new one.",
+    );
+  });
+
+  it("opens the invitation again when the browser brings the join page back", async () => {
+    // The pages of earlier cases still listen, and do so only once.
+    globalThis.dispatchEvent(new Event("pagehide"));
+    using page = browser(link + "#" + fragment);
+    globalThis.dispatchEvent(new Event("pageshow"));
+    let reloads = 0;
+    Object.assign(page.location, { reload: () => reloads++ });
+    await bootRowShell(invitations().client, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    expect(reloads).toBe(0);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    globalThis.dispatchEvent(new Event("pageshow"));
+    expect(reloads).toBe(1);
+    expect(page.session.size).toBe(1);
   });
 
   it("refuses path, query, duplicate and short secrets without starting a session", () => {

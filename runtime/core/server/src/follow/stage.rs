@@ -762,7 +762,7 @@ fn look(
         .map_or(0, |v| v.revision);
     let target = history.and_then(|h| h.target(f, None));
     let previous = target
-        .map(|r| live.core.store().release_refusal(f.follow_id, r.digest))
+        .map(|r| live.core.release_refusal(f.follow_id, r.digest))
         .transpose()?
         .flatten();
     drop(turn);
@@ -771,9 +771,7 @@ fn look(
         && let Some(r) = target
     {
         v.number = Some(r.number);
-        // Recheck a cached predecessor rejection against the stored schema.
-        // Other refusals still bind this release to the same decision.
-        if let Some(refusal) = previous.filter(|r| r.reason != "Invalid prior executable") {
+        if let Some(refusal) = previous {
             v.changes = refusal.changes;
             v.difference = refusal.difference;
             refused(v, refusal.reason);

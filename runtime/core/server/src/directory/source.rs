@@ -1846,6 +1846,7 @@ impl Live {
     pub(crate) fn install_recompiled(
         &mut self,
         running: Saved,
+        installed: binding::StoredSourceBundle,
         request: CompileRequest,
         compiled: Box<CompiledPlan>,
     ) -> HostResult<Result<Saved, Declined>> {
@@ -1858,11 +1859,10 @@ impl Live {
                 return declined(error.rsplit(": ").next().unwrap_or_default());
             }
         };
-        let installed = self
-            .core
-            .installed_source(running.plan_hash)?
-            .ok_or("Missing source of a running plan")?;
-        if !commonfabric_core_compiler::is_older(&installed.compiler_version, &prepared.version) {
+        if running.bundle_id != Some(installed.bundle_hash) {
+            return declined("The bundle differs from the running plan's source");
+        }
+        if !is_older(&installed.compiler_version, &prepared.version) {
             return declined("The plan is not from an older compiler");
         }
         if prepared.hash == running.plan_hash.0 {

@@ -110,6 +110,13 @@ struct Lower<'a, 'b> {
     public_properties: Vec<flow::PublicProperty>,
     /// Reads that belong to some of the parts of a record or list, but not to all.
     partial_reads: Set<flow::ReadPlace>,
+    /// The inputs that a pattern around this one binds.
+    bound: Set<InputId>,
+    /// Reads that are dynamic only because some paths do not make them.
+    path_reads: Set<flow::ReadPlace>,
+    /// Reads of a row's field that can lead to another row. The label of that
+    /// row is known only at run time.
+    reference_reads: Set<flow::ReadPlace>,
     /// The value of each child input, without the conditions around the child.
     passed: Map<InputId, Trace>,
     /// The list item that is being lowered.
@@ -512,6 +519,9 @@ pub(crate) fn build(
             guest_writes: vec![],
             public_properties: vec![],
             partial_reads: Set::new(),
+            bound: inputs.keys().copied().collect(),
+            path_reads: Set::new(),
+            reference_reads: Set::new(),
             passed: Map::new(),
             item: None,
             private_texts: vec![],

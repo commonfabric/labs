@@ -116,18 +116,18 @@ fn wanted(
         );
         return Ok(None);
     }
-    // A person who may not read the source of a published pattern can create a
-    // room from it only if the publisher runs the plan of a release. No room
-    // can run a refused one.
-    if !refused && is_released(live, running)? {
-        log_error(&plan, "it still runs, and the space has released it");
+    if keep_release(live, running)? {
         return Ok(None);
     }
     Ok(wait(&last(live, running)?))
 }
 
-/// Whether the space offers the plan of `running` as a release.
-fn is_released(live: &Live, running: &Saved) -> HostResult<bool> {
+/// A reader can create a room from a published pattern while its publisher
+/// runs the plan of a release. No room can run a refused plan (LIFE-99).
+fn keep_release(live: &Live, running: &Saved) -> HostResult<bool> {
+    if live.application.plans.refusal(running.plan_hash).is_some() {
+        return Ok(false);
+    }
     let store = live.core.store();
     let mut actions = vec![];
     for record in store.list_release_statements(running.lineage.0)? {
@@ -136,7 +136,12 @@ fn is_released(live: &Live, running: &Saved) -> HostResult<bool> {
             actions.push((p.number, p.action));
         }
     }
-    Ok(offers(actions, running.plan_hash.0))
+    let offered = offers(actions, running.plan_hash.0);
+    if offered {
+        let plan = format!("Plan {} stays as it is", hex(&running.plan_hash.0));
+        log_error(&plan, "it still runs, and the space has released it");
+    }
+    Ok(offered)
 }
 
 /// Whether a release of `plan` is left after `actions`. The page that proposes
@@ -368,17 +373,25 @@ fn finish(
     compiled: Compiled,
     counted: bool,
 ) -> HostResult<Option<()>> {
+    // Publishing during the compile leaves the running revision unchanged.
+    if keep_release(live, &running)? {
+        return Ok(None);
+    }
     if !counted && count(live, &running)?.is_none() {
         return Ok(None);
     }
     let quoted = compiled.is_err();
     let installed = match compiled {
         Ok((request, plan)) => {
-            if let Err(error) = stage::retain_recompiled(dir, live, running.lineage, &plan) {
+            let source = live
+                .core
+                .installed_source(running.plan_hash)?
+                .ok_or("Missing source of a running plan")?;
+            if let Err(error) = stage::retain_recompiled(dir, live, running, &source, &plan) {
                 log_error("Keeping a plan for a restore failed", error);
                 return Ok(None);
             }
-            live.install_recompiled(running, request, plan)?
+            live.install_recompiled(running, source, request, plan)?
         }
         Err(reason) => Err(reason.into()),
     };

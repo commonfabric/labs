@@ -4,6 +4,7 @@
 use super::*;
 use crate::source::stored_request;
 use commonfabric_core_compiler::CompiledPlan;
+use commonfabric_core_exec::space_instance::Saved;
 use commonfabric_core_identity::releases::verify_statement;
 use commonfabric_core_ir::plan::encode_executable;
 use commonfabric_core_kernel::succession::{Evidence, FollowInstallation, SuccessionLink};
@@ -72,6 +73,11 @@ pub(in crate::directory::follow) fn lacks_releases(
     Ok(!api::has_release_link(live.core.store(), head)?)
 }
 
+/// One executable can come from different source bundles.
+fn recompile_key(plan: Hash, bundle: Hash) -> Hash {
+    content_hash(&[plan, bundle].concat())
+}
+
 /// Keeps the plan that the host is about to install for a followed lineage
 /// (LIFE-90). The record of the next release names it as the replaced plan, so
 /// a restore installs it again before that release. Another plan can hold
@@ -79,14 +85,39 @@ pub(in crate::directory::follow) fn lacks_releases(
 pub(in crate::directory::follow) fn retain_recompiled(
     dir: &Shared,
     live: &Live,
-    lineage: LineageId,
+    running: Saved,
+    source: &StoredSourceBundle,
     compiled: &CompiledPlan,
 ) -> HostResult<()> {
-    if active(live, lineage)?.is_none() {
+    let Some(follow) = active(live, running.lineage)? else {
         return Ok(());
-    }
-    let input = rmp_serde::to_vec_named(compiled)?;
-    retain(dir, live.core.space_id(), compiled.plan_hash, &input)
+    };
+    // A backup can predate the comparison of the release with its source.
+    // Keep that comparison even after further compiles of the same bundle.
+    // A new follow can still be running a version installed before it began.
+    let bundle = source.bundle_hash;
+    let (original, version) = if follow.installed_number == 0 {
+        (running.plan_hash.0, source.compiler_version.clone())
+    } else {
+        let records = live.core.store().list_upgrade_records(follow.follow_id)?;
+        let Some(Statement::Upgrade(release)) = records.last().map(|r| &r.statement) else {
+            return Err("Missing installed release".into());
+        };
+        let released = live
+            .core
+            .installed_source(PlanHash(release.new_plan))?
+            .filter(|stored| stored.bundle_hash == bundle)
+            .ok_or("Missing source of a recompiled release")?;
+        (release.new_plan, released.compiler_version)
+    };
+    let key = recompile_key(compiled.plan_hash, bundle);
+    let input = (original, bundle, version, compiled);
+    retain(
+        dir,
+        live.core.space_id(),
+        key,
+        &rmp_serde::to_vec_named(&input)?,
+    )
 }
 
 /// Installs `prior` again if the host had compiled it from the running plan's
@@ -101,15 +132,20 @@ fn restore_recompiled(
     let Some(running) = running.filter(|r| r.plan_hash.0 != prior) else {
         return Ok(());
     };
-    let input = std::fs::read(path(dir, live.core.space_id(), prior))?;
     let source = live.core.installed_source(running.plan_hash)?;
-    let source = source.ok_or("Missing source of a recompiled plan")?;
-    let request = stored_request(&source).map_err(|error| format!("{error:?}"))?;
-    let compiled: Box<CompiledPlan> = Box::new(rmp_serde::from_slice(&input)?);
-    if compiled.plan_hash != prior {
-        return Err("Another plan was kept for a restore".into());
+    let mut source = source.ok_or("Missing source of a recompiled plan")?;
+    let key = recompile_key(prior, source.bundle_hash);
+    let input = std::fs::read(path(dir, live.core.space_id(), key))?;
+    let (original, bundle, version, compiled): (Hash, Hash, String, Box<CompiledPlan>) =
+        rmp_serde::from_slice(&input)?;
+    if compiled.plan_hash != prior || bundle != source.bundle_hash {
+        return Err("Another plan or bundle was kept for a restore".into());
     }
-    live.install_recompiled(running, request, compiled)?
+    if original == running.plan_hash.0 && live.core.uncompared_release(&running)? {
+        source.compiler_version = version;
+    }
+    let request = stored_request(&source).map_err(|error| format!("{error:?}"))?;
+    live.install_recompiled(running, source, request, compiled)?
         .map_err(|declined| declined.reason)?;
     live.retire_engine()
 }

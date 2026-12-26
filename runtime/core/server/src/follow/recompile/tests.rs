@@ -301,18 +301,9 @@ async fn a_plan_that_something_names_by_its_hash_stays() {
     host.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir(root.path().join("public")).unwrap();
-    let mut host = Host::start(root.path()).await;
-    let source = host.create(None, 10).await;
-    let draft = host.create(None, 9).await;
-    let draft = save(&mut host, draft, PAGE, None, 0).await;
-    let lineage = draft["lineage"].as_str().unwrap().to_owned();
-    // An older compiler gives the plan of the release. It has another text, so
-    // that this build does not give the plan that it refuses.
-    other_compiler::select(&lineage, "1", |plan| {
+/// Gives the page a different greeting so a recompile changes its plan.
+fn earlier_greeting(lineage: &str) {
+    other_compiler::select(lineage, "1", |plan| {
         for constant in &mut plan.constants {
             if let Constant::Value {
                 value: Literal::String { value },
@@ -324,6 +315,50 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
             }
         }
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_published_during_a_compile_keeps_its_runnable_plan() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("public")).unwrap();
+    let mut host = Host::start(root.path()).await;
+    let draft = host.create(None, 9).await;
+    let draft = save(&mut host, draft, PAGE, None, 0).await;
+    let space = host.create(None, 10).await;
+    let lineage = draft["lineage"].as_str().unwrap();
+    earlier_greeting(lineage);
+    let saved = save(&mut host, space, PAGE, draft["lock"].as_str(), 1).await;
+    other_compiler::clear(lineage);
+    let id = digest(&saved["lineage"]);
+    let (page, _) = versions(&host, space, id).await;
+    let shared = host.shared.clone();
+    let Ok(Ok(compiled)) = ask(&shared, space, page).await else {
+        panic!("The stored page must compile");
+    };
+    assert_ne!(compiled.1.plan_hash, page.plan_hash.0);
+
+    publish(&mut host, space, id, 1).await;
+    {
+        let mut turn = shared.turn(space).await.ok().unwrap();
+        let live = turn.slot.live.as_mut().unwrap();
+        assert_eq!(live.core.running(page.lineage), Some(page));
+        let installed = finish(&shared, live, page, Ok(compiled), true).unwrap();
+        assert_eq!(installed, None);
+        assert_eq!(live.core.running(page.lineage), Some(page));
+    }
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("public")).unwrap();
+    let mut host = Host::start(root.path()).await;
+    let source = host.create(None, 10).await;
+    let draft = host.create(None, 9).await;
+    let draft = save(&mut host, draft, PAGE, None, 0).await;
+    let lineage = draft["lineage"].as_str().unwrap().to_owned();
+    earlier_greeting(&lineage);
     let first = release(&mut host, source, PAGE, draft["lock"].as_str(), 1).await;
     assert_ne!(first["plan_hash"], draft["plan_hash"]);
     let (id, plan) = (digest(&first["lineage"]), digest(&first["plan_hash"]));
@@ -333,8 +368,12 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
         publisher: SigningKey::from_seed(&[1; 32]).did().clone(),
     };
 
+    let backup = root.path().join("backup.sqlite");
+    let shared = host.shared.clone();
+    let compiler = &shared.following.runtime().compiler;
     let mut followers = vec![];
     for n in [40, 50] {
+        let permit = compiler.turn().await.unwrap();
         let space = host.create(Some(id), n).await;
         host.follow(space, &publisher, Mode::Review, n + 1).await;
         let address = host.address(space);
@@ -350,17 +389,31 @@ async fn a_followed_plan_is_replaced_and_comes_back_after_a_restore() {
         let instance = made["instance"].as_str().unwrap();
         let path = instance.rsplit('/').next().unwrap().to_owned();
         shows(&mut host, space, &path, "good morning").await;
+        if followers.is_empty() {
+            // Take the backup after installation but before comparison.
+            let turn = shared.turn(space).await.ok().unwrap();
+            let core = &turn.slot.live.as_ref().unwrap().core;
+            let running = core.running(LineageId(id)).unwrap();
+            assert!(core.uncompared_release(&running).unwrap());
+            let file = layout::locate(&root.path().join("spaces/data"), space).unwrap();
+            rusqlite::Connection::open(file.join("space.sqlite"))
+                .unwrap()
+                .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+                .unwrap();
+        }
+        drop(permit);
         host.wait_for_compiler(space, plan, "1").await;
+        if !followers.is_empty() {
+            // A new follow keeps the installed plan until its first release.
+            let stop = host.client.unfollow(&address, Some(id), [n + 4; 32]);
+            committed(stop.await.unwrap());
+            host.follow(space, &publisher, Mode::Review, n + 5).await;
+        }
         followers.push((space, path));
     }
     host.stop().await;
     let (restored, path) = followers[0].clone();
-    let file = layout::locate(&root.path().join("spaces/data"), restored).unwrap();
-    let backup = root.path().join("backup.sqlite");
-    rusqlite::Connection::open(file.join("space.sqlite"))
-        .unwrap()
-        .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
-        .unwrap();
+    drop(shared);
 
     // This build refuses the plan, and its compiler gives another one.
     let compiles = Arc::new(AtomicUsize::new(0));

@@ -319,13 +319,23 @@ impl SpacePlans {
 
     /// Whether the plan `root` is in `plans` or links a plan that is.
     pub(crate) fn reaches(&self, root: PlanHash, plans: &BTreeSet<PlanHash>) -> bool {
-        plans.contains(&root)
-            || self.held(root).is_some_and(|plan| {
-                plan.sub_plans.values().any(|part| match part.target {
-                    SubPlanTarget::Plan { hash } => self.reaches(hash, plans),
-                    SubPlanTarget::Reference { .. } => false,
-                })
-            })
+        let mut pending = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(hash) = pending.pop() {
+            if plans.contains(&hash) {
+                return true;
+            }
+            if seen.insert(hash)
+                && let Some(plan) = self.held(hash)
+            {
+                for part in plan.sub_plans.values() {
+                    if let SubPlanTarget::Plan { hash } = part.target {
+                        pending.push(hash);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Verifies the plan in `bytes` if it links no other one. A plan that does
