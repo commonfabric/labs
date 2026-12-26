@@ -5,6 +5,7 @@ use crate::plans::verified::intact;
 use commonfabric_core_exec::{
     InstalledPlan,
     eval::postings::{Document as Projected, Site},
+    space_instance::following::executable_bytes,
 };
 use commonfabric_core_store::{
     LabelClassId,
@@ -579,9 +580,8 @@ fn stored_plan(
     snapshot: &binding::Snapshot,
     hash: PlanHash,
 ) -> binding::Result<(Vec<u8>, ExecutablePlan)> {
-    let bytes = snapshot
-        .plan_bytes(hash)?
-        .ok_or(Error::Format("Missing application plan"))?;
+    let bytes =
+        executable_bytes(snapshot, hash)?.ok_or(Error::Format("Missing application plan"))?;
     if !intact(hash, &bytes) {
         return Err(Error::Format("Application plan does not match its hash"));
     }
@@ -589,19 +589,44 @@ fn stored_plan(
     Ok((bytes, plan))
 }
 
-/// Verifies a stored plan with the plans that it mounts, which are stored
-/// beside it.
+/// Verifies a stored plan with the plans that it mounts.
 fn checked_plan(snapshot: &binding::Snapshot, hash: PlanHash) -> binding::Result<InstalledPlan> {
-    let (bytes, plan) = stored_plan(snapshot, hash)?;
-    let mut imports = Vec::new();
-    for sub in plan.sub_plans.values() {
-        if let SubPlanTarget::Plan { hash } = sub.target {
-            imports.push(checked_plan(snapshot, hash)?);
-        }
+    check_with_parts(hash, |hash| stored_plan(snapshot, hash))
+}
+
+/// Verifies the plan `root` after the plans that it mounts. Each plan is loaded
+/// and verified once, however many places mount it.
+fn check_with_parts(
+    root: PlanHash,
+    mut load: impl FnMut(PlanHash) -> binding::Result<(Vec<u8>, ExecutablePlan)>,
+) -> binding::Result<InstalledPlan> {
+    let mut checked = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    let mut work = vec![(root, None)];
+    while let Some((hash, loaded)) = work.pop() {
+        let Some((bytes, parts)) = loaded else {
+            if !seen.insert(hash) {
+                continue;
+            }
+            let (bytes, plan) = load(hash)?;
+            let parts: BTreeSet<_> = plan
+                .sub_plans
+                .values()
+                .filter_map(|sub| match sub.target {
+                    SubPlanTarget::Plan { hash } => Some(hash),
+                    SubPlanTarget::Reference { .. } => None,
+                })
+                .collect();
+            work.push((hash, Some((bytes, parts.clone()))));
+            work.extend(parts.into_iter().map(|part| (part, None)));
+            continue;
+        };
+        let imports: Vec<_> = parts.iter().filter_map(|part| checked.get(part)).collect();
+        let plan = InstalledPlan::install_with_imports(&bytes, hash, &imports)
+            .map_err(|_| Error::Format(INVALID_PLAN))?;
+        checked.insert(hash, plan);
     }
-    let imports: Vec<_> = imports.iter().collect();
-    InstalledPlan::install_with_imports(&bytes, hash, &imports)
-        .map_err(|_| Error::Format(INVALID_PLAN))
+    Ok(checked.remove(&root).expect("the root is verified last"))
 }
 
 /// Maintains the published sites of every lineage whose rows a batch
@@ -903,7 +928,7 @@ pub(crate) mod tests {
                 assert_eq!(parts.len(), 1);
                 assert_eq!(parts[0].1, [0, 1]);
                 assert_eq!(s.text_numbers(site.index, &row.owner)?.len(), 2);
-                assert!(!s.projection_admitted(relation, &row.owner, |id| id != 2)?);
+                assert!(!s.projection_admitted(relation, &row.owner, |_| true, |id| id != 2)?);
                 Ok(())
             })
             .unwrap();

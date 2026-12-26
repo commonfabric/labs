@@ -1,7 +1,7 @@
 //! A part of a page that looks up the viewer's name or profile by itself.
 
 use super::{
-    instance_bindings::{instance, open_view, pattern},
+    instance_bindings::{address, instance, open_view, pattern},
     *,
 };
 use commonfabric_core_compiler::PlanLock;
@@ -146,7 +146,7 @@ const SHOWN: [&str; 12] = [
     "counted",
 ];
 
-/// Sends an event with named arguments to an exported verb.
+/// Sends an event with named arguments to an exported verb, which accepts it.
 pub(super) async fn call(
     caller: &mut Socket,
     target: Space,
@@ -154,6 +154,18 @@ pub(super) async fn call(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) {
+    assert_eq!(send(caller, target, verb, n, arguments).await, None);
+}
+
+/// Sends an event with named arguments to an exported verb. Returns the class of
+/// the refusal, if there is one.
+pub(super) async fn send(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Option<ReasonClass> {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -174,11 +186,13 @@ pub(super) async fn call(
     message.plan = Some(described.plan_hash.0);
     loop {
         let reply = invoke(caller, message.clone()).await;
-        match reply.outcomes[0].kind {
+        match &reply.outcomes[0].kind {
             Outcome::Busy { retry_after_ms } => {
-                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+                let time = std::time::Duration::from_millis((*retry_after_ms).into());
+                tokio::time::sleep(time).await;
             }
-            Outcome::Committed { .. } => return,
+            Outcome::Committed { .. } => return None,
+            Outcome::Refused { reason } => return Some(reason.class()),
             _ => panic!("{reply:?}"),
         }
     }
@@ -321,7 +335,7 @@ const PAGES: [Page; 15] = [
         name: "a value of another type, passed on",
         lookup: "",
         content: "<i>Kept</i><Passing/>",
-        shows: &["Kept"],
+        shows: &["empty", "Kept"],
         without_home: &["no name", "no name", "empty", "Kept"],
     },
     Page {
@@ -335,7 +349,7 @@ const PAGES: [Page; 15] = [
         name: "a profile beside failed lookups",
         lookup: "",
         content: "<i>Kept</i><ByProfile/><Passing/>",
-        shows: &["Grace", "Kept"],
+        shows: &["Grace", "empty", "Kept"],
         without_home: &["no name", "no name", "no profile", "empty", "Kept"],
     },
     Page {
@@ -369,8 +383,10 @@ impl Page {
 
 /// A page in the first viewer's browser.
 pub(super) struct Tab {
-    socket: Socket,
+    pub(super) socket: Socket,
     browser: commonfabric_core_abi::Core,
+    /// The message that opened the page.
+    pub(super) first: Vec<u8>,
 }
 
 impl Tab {
@@ -393,21 +409,33 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let shown = Self::attempt(socket, app, lock).await;
+        shown.unwrap_or_else(|reason| panic!("{page}: {reason:?}"))
+    }
+
+    /// The same, or the reason why the server does not open the page.
+    pub(super) async fn attempt(
+        socket: Socket,
+        app: Space,
+        lock: &PlanLock,
+    ) -> Result<(Self, Vec<u8>), Refusal> {
         let mut tab = Self {
             socket,
             browser: Default::default(),
+            first: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
-        assert!(
-            matches!(reply, ServerMessage::First(_)),
-            "{page}: {reply:?}"
-        );
-        let render = tab.paint(&reply.encode().unwrap());
-        (tab, render)
+        if let ServerMessage::Refusal(refusal) = reply {
+            return Err(refusal.reason);
+        }
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
+        tab.first = reply.encode().unwrap();
+        let render = tab.paint(&tab.first.clone());
+        Ok((tab, render))
     }
 
-    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+    pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         let reply = self.browser.deliver(message);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
         let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
@@ -417,7 +445,7 @@ impl Tab {
     }
 
     /// Waits until the open page has painted each text.
-    async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
+    pub(super) async fn follow(&mut self, page: &str, mut texts: Vec<&str>) {
         while !texts.is_empty() {
             let update = self.socket.next();
             let Ok(message) = timeout(std::time::Duration::from_secs(20), update).await else {
@@ -434,7 +462,7 @@ impl Tab {
     }
 }
 
-fn paints(render: &[u8], text: &str) -> bool {
+pub(super) fn paints(render: &[u8], text: &str) -> bool {
     times(render, text) > 0
 }
 
@@ -629,4 +657,116 @@ async fn a_part_finds_what_the_root_of_the_space_offers() {
     for (content, mut tab) in tabs {
         tab.follow(content, vec!["Carpe diem"]).await;
     }
+}
+
+/// The server composes the pages with an editor, and gives each instance that
+/// they show labels of its own.
+#[tokio::test]
+async fn every_instance_that_a_page_shows_reads_the_members_of_the_space() {
+    const TYPES: &str = r#"
+import {pattern,members,UI,type JSX,type PatternState,type InstanceRef,type Default,type Text} from "@commonfabric/pattern-language";
+type Shown = InstanceRef<{[UI]:JSX.Element}>;
+type Named = {name:Default<string,"">};
+const Count = pattern((s:PatternState<{name:string}>)=>({[UI]:<p>{`${s.name} ${members().length}`}</p>}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    let mut shown = vec![];
+    for (n, content) in [
+        (1, "<p>{`${s.name} ${members().length}`}</p>"),
+        (4, "<Count name={s.name}/>"),
+    ] {
+        let source = format!(
+            "{TYPES}const Page = pattern((s:PatternState<Named>)=>({{[UI]:{content}}}));
+export default Page;"
+        );
+        let lock = pattern(&mut owner, space, &source, n).await;
+        for n in [n + 1, n + 2] {
+            let name = Value::text(&format!("shown {n}").as_str().into());
+            shown.push(instance(&mut owner, space, &lock, n, &[("name", name)]).await);
+        }
+    }
+
+    let editor = "<cf-code-editor $value={s.note}/>";
+    let all = "<i>{`all ${members().length}`}</i>";
+    let part = "<Count name=\"part\"/>";
+    let mut failed = vec![];
+    for (n, content) in [
+        String::new(),
+        all.into(),
+        part.into(),
+        editor.into(),
+        [editor, all].concat(),
+        [editor, part].concat(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            "{TYPES}type State = {{note:Default<Text,\"abc\">;a:Shown;b:Shown;c:Shown;d:Shown}};
+const Page = pattern((s:PatternState<State>)=>({{[UI]:<main>{content}{{s.a}}{{s.b}}{{s.c}}{{s.d}}</main>}}));
+export default Page;"
+        );
+        let n = 10 * (n as u8 + 1);
+        let lock = pattern(&mut owner, space, &source, n).await;
+        let bound: Vec<_> = ["a", "b", "c", "d"]
+            .into_iter()
+            .zip(&shown)
+            .map(|(name, &instance)| (name, address(&server, instance)))
+            .collect();
+        let app = instance(&mut owner, space, &lock, n + 1, &bound).await;
+        let (_, painted) = Tab::open(&server, "Page", app, &lock).await;
+        let texts = ["shown 2 1", "shown 3 1", "shown 5 1", "shown 6 1"];
+        let shows = texts.map(|text| paints(&painted, text));
+        let own = [(all, "all 1"), (part, "part 1")];
+        let own = own.map(|(source, text)| paints(&painted, text) == content.contains(source));
+        if shows != [true; 4] || own != [true; 2] {
+            failed.push((content, shows, own));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The root of a Home, which offers a value of the person who looks at it.
+const COUNTER: &str = r#"
+import {pattern,handler,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {mine:PerUser<Default<number,0>>};
+const count = handler<void,State>((_,s)=>{s.mine += 1;});
+export const Page = pattern((s:PatternState<State>)=>({count:count(s), shown:`mine ${s.mine}`}));
+"#;
+
+/// Looks the value up from another instance in the Home. The instance that can
+/// be absent makes the directory compute the page.
+const LOOKUP: &str = r#"
+import {pattern,isUnavailable,UI,type InstanceRef,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type State = {topic?:InstanceRef<{title:string}>; shown?:Wish<string,"home","shown">};
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<main><b>{s.shown===undefined||isUnavailable(s.shown)?"nothing":`home ${s.shown}`}</b>
+        <p>{s.topic===undefined||isUnavailable(s.topic.title)?"no topic":s.topic.title}</p></main>
+}));
+"#;
+
+#[tokio::test]
+async fn an_open_page_in_a_home_follows_what_it_looks_up_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let modules = [("main.tsx", COUNTER)];
+    let made = install_instance(&server, 1, "main.tsx", &modules, |_| [].into(), true);
+    let (frame, _, space) = made.await;
+    let Value::Bytes(root) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let root: Space = (space.0, root.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let lock = pattern(&mut owner, space, LOOKUP, 21).await;
+    let app = instance(&mut owner, space, &lock, 22, &[]).await;
+    let page = "a page in the Home";
+    let (mut tab, first) = Tab::open(&server, page, app, &lock).await;
+    assert!(paints(&first, "home mine 0"));
+    for n in 1..=2 {
+        invoke_unit(&mut owner, root, "count", 30 + n).await;
+        tab.follow(page, vec![&format!("home mine {n}")]).await;
+    }
+    server.stop().await;
 }

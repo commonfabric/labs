@@ -935,7 +935,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 actor,
                 request.sub_id,
                 last,
-                replacement,
+                (!replacement).then_some(request.held_plan_hashes.as_slice()),
             )
             .ok()?
         };
@@ -985,19 +985,21 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             worlds: self.worlds,
         };
         let mut delivery = self.core.batch(resources, admitted)?;
-        // Rejected requests never enter the sequencer or consume a retry key.
+        // A rejected or busy request never enters the sequencer or consumes a
+        // retry key.
         let settled = delivery
             .outcomes
             .iter()
-            .any(|outcome| !matches!(outcome, Outcome::Rejected { .. }));
+            .any(|outcome| !matches!(outcome, Outcome::Rejected { .. } | Outcome::Busy { .. }));
         if prior.checked_add(u64::from(settled)) != Some(self.sequencer.durable().batch) {
             return Err("Expected one batch for settled events and none for rejections".into());
         }
         if admitted.len() != delivery.outcomes.len()
-            || delivery
-                .outcomes
-                .iter()
-                .any(|result| matches!(result, Outcome::Busy { .. }))
+            || settled
+                && delivery
+                    .outcomes
+                    .iter()
+                    .any(|result| matches!(result, Outcome::Busy { .. }))
         {
             return Err("The core returned invalid durable outcomes".into());
         }

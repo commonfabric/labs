@@ -121,8 +121,17 @@ cross-space queries (D51).
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
-  once, without recursion or waiting. A reference or a wish that closes a
-  cycle inside one space is unavailable to its reader in the same way.
+  once, without recursion or waiting. The same number limits how many
+  instances and sub-patterns one read has open inside each other, below its
+  page or below an instance that its event names. Each of them counts as one,
+  whether the read draws it or takes a value from it, and whether it is in the
+  same space, in another space or on another server. A sub-pattern that the
+  browser draws from the rows of its page opens no read. The limit protects the
+  stack of the thread that evaluates, because every level uses part of it. A
+  reference, a wish or a part that closes a cycle or goes past the limit is
+  unavailable to its reader in the same way, and what surrounds it stays. Where
+  an instance takes some of its fields from another one that the limit leaves
+  out, only these fields are unavailable.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
@@ -445,11 +454,18 @@ over authenticated peer connections as follows:
   the person is shown: one from a rule, a response, a branch or a replayed
   event, or from an event with a paired edit; one that is not its handler's
   only change; an argument that holds a reference, a file, an opaque value, a
-  vector, or reviewed text; a verb that needs a reviewed gesture, or that
-  calls another instance or reads its exports; and a space that this server
-  does not hold. A call waits without an outcome while the called space cannot
-  run it, or if that space leaves this server after the call is recorded. A
-  call to an instance whose plan the core cannot run does not wait (LIFE-98).
+  vector, or reviewed text; a verb that needs a reviewed gesture, or that calls
+  into a further space; and a space that this server does not hold. A called
+  verb can send one event to another instance of its space, if that is its only
+  change and the receiver has no effects. The runtime does not pass on a label
+  with such an event yet, so it refuses the call if its argument, or what decided
+  it, is not public. For example, data that the calling space has stored has the
+  readers of that space. As after a direct call, a called verb can read the
+  exports of other instances, create an instance, and store a pattern with
+  arguments.
+  A call waits without an outcome while the called space cannot run it, or if
+  that space leaves this server after the call is recorded. A call to an
+  instance whose plan the core cannot run does not wait (LIFE-98).
 
 ### Two commits
 
@@ -638,7 +654,19 @@ fields may carry.
 
 - **XSPACE-37.** A binding is checked against the contract when it is made
   and when either plan is upgraded. An export that does not satisfy what the
-  consumer's plan expects fails the binding.
+  consumer's plan expects fails the binding. If a provider passes on the
+  exports of an input ([LANG-61](02-pattern-language.md)) that leads out of
+  the space, or that the check cannot follow for another reason, an upgrade
+  is checked against what the provider declares for that input. A verb whose
+  arguments fit at an upgrade by their numbers alone, and not by name
+  (XSPACE-38), does not stop the upgrade. The binding stays, and a call of
+  that verb has the outcome `plan-changed` until one of the two plans has the
+  names of the other. A call has the same outcome wherever its verb no longer
+  takes its arguments or returns what the caller expects. A caller without the
+  role for the verb gets the same refusal as before the upgrade. The save, and
+  a check of it, have a notice for each binding of an input in the same space,
+  which names both patterns and the verb. There is no notice for a caller in
+  another space, for a reference in a row, or for a save on a branch.
 - **XSPACE-38.** When a binding is made, fields are matched by exported
   name and type as [DATA-34](05-data-model.md) says, and the binding stores
   the match. After that a field is matched by its identifier. It is never
@@ -649,6 +677,13 @@ fields may carry.
   record with the same field types in the same positions. That check does
   not tell a tuple from a record: a plan whose only records are tuples
   states no field names.
+
+  The arguments of a verb are matched by name at each call as well. A plan
+  states the names for each verb that it exports and for each verb of an
+  interface that it requires or provides. An optional argument that the caller
+  does not name arrives without a value. A plan without these names comes from
+  an earlier compiler. Its arguments are matched by their numbers, which follow
+  the order of the names in that plan.
 - **XSPACE-39.** A consumer's plan handles all three results of "What a
   source can answer". The compiler rejects a plan that reads a foreign input
   as rows without saying what a refusal and an unavailable source show.

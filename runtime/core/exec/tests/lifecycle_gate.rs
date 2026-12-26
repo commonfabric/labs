@@ -6,7 +6,7 @@
 #[path = "support/compiler.rs"]
 mod compiler;
 
-use commonfabric_core_exec::{Datum, Value, upgrade::*};
+use commonfabric_core_exec::{Value, upgrade::*};
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{
     Atom, Clearance, IntegrityAtom, Label, LabelDictionary, make_principal,
@@ -19,10 +19,7 @@ use commonfabric_core_store::{
     labels::{ConsumedClaim, Grant, LabelStore},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     members::{Role, Subject},
-    schema::{
-        Index, RelationKey, Value as Stored,
-        outcome::{Disposition, ReasonClass},
-    },
+    schema::{Index, RelationKey, Value as Stored, outcome::ReasonClass},
     sequencer::{EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer},
 };
 use commonfabric_core_verify::{
@@ -1001,15 +998,6 @@ fn every_static_refusal_preserves_the_durable_generation() {
     let mut input = change(&old, &new, &l, &l);
     input.consumers = &bound;
     reject(input, ConsumerContractBroken(OTHER));
-    let label = LabelDictionary::new().public();
-    let args = Datum::new(
-        Value::Record([(F.0, Datum::new(Value::Int(1), label.clone()))].into()),
-        label,
-    );
-    assert_eq!(
-        route_pending_event_after_cutover(&old, &new, HANDLER, &args).refusal(),
-        Some(Disposition::PlanChanged)
-    );
 }
 
 #[test]

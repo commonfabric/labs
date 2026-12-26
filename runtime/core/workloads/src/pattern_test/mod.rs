@@ -27,6 +27,7 @@ mod controls;
 mod effects;
 mod execution;
 mod gesture;
+mod parts;
 mod presence;
 mod rules;
 mod setup;
@@ -387,7 +388,12 @@ impl Runner<'_> {
                         target.instance,
                         handler,
                         arg,
-                        review.as_ref().map(gesture::Surface::Named),
+                        match &review {
+                            Some(review) => {
+                                execution::Cause::Reviewed(gesture::Surface::Named(review))
+                            }
+                            None => execution::Cause::Verb,
+                        },
                     )?
                 };
                 match (outcome, &result) {

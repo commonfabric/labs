@@ -1,6 +1,6 @@
 //! Some declarations depend on the current principal or invoking handler.
 //! The verified machine checks these at invocation. The store's generic
-//! history policy evaluator accepts only self-contained declarations, so
+//! history policy evaluator knows no invocation and cannot check them, so
 //! carry those row changes with the directory's branch event. Merge always
 //! replays the input and never imports these projections into main.
 

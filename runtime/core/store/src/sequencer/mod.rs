@@ -8,6 +8,7 @@ mod overlay;
 pub mod text;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ops::{Deref, DerefMut},
 };
@@ -15,7 +16,7 @@ use std::{
 use commonfabric_core_ir::plan::ExecutablePlan;
 
 use crate::binding::Row;
-use crate::schema::outcome::ReasonClass;
+use crate::schema::outcome::{ReasonClass, Unsupported};
 use crate::{
     LabelClassId,
     binding::{Error, Result, Snapshot, Store, Writer},
@@ -395,6 +396,8 @@ pub struct SequencerState {
     durable: SpacePositions,
     coarse_time_ms: i64,
     needs_reopen: bool,
+    /// The fields that the log already named for a refused row.
+    unfit: RefCell<BTreeSet<(RelationKey, Option<u32>)>>,
 }
 
 enum State<'a> {
@@ -437,6 +440,7 @@ impl SequencerState {
             durable: SpacePositions::default(),
             coarse_time_ms: 0,
             needs_reopen: true,
+            unfit: RefCell::default(),
         }
     }
 
@@ -450,6 +454,7 @@ impl SequencerState {
             durable,
             coarse_time_ms,
             needs_reopen: false,
+            unfit: RefCell::default(),
         })
     }
 
@@ -1151,7 +1156,17 @@ impl<'a> Sequencer<'a> {
                 derived: BTreeMap::new(),
             };
             let mut overlay = handler.run(&event, &mut view)?;
+            // A row that its table cannot hold costs the event. Later the
+            // sender's limits or the commit would fail, and with them the
+            // space. A replay repeats a commit that succeeded.
+            let unfit = match overlay.commit_decision.applied() {
+                true => {
+                    overlay::fit(&mut pending.rows.schemas, snapshot, &mut overlay.upserts)?.err()
+                }
+                false => None,
+            };
             if overlay.commit_decision.applied()
+                && unfit.is_none()
                 && let Some(limits) = overlay.sender_limits
                 && !snapshot.fits_sender(
                     limits,
@@ -1168,6 +1183,19 @@ impl<'a> Sequencer<'a> {
             let verdict = decide(&event, &view, &overlay, &mut options.check)?;
             if let Some(reason) = verdict {
                 overlay.commit_decision.refuse(reason);
+            }
+            if overlay.commit_decision.applied()
+                && let Some(unfit) = unfit
+            {
+                if !matches!(mode, BatchMode::Live) {
+                    return Err(Error::Format(unfit.reason));
+                }
+                let mut logged = self.state.unfit.borrow_mut();
+                if logged.insert((unfit.relation, unfit.field)) {
+                    eprintln!("Refused event with a row that its table cannot hold: {unfit}");
+                }
+                let class = ReasonClass::Unsupported(Unsupported::Tables);
+                overlay.commit_decision.refuse(RefusalReason::class(class));
             }
             // The last event is always discarded on overflow. A singleton
             // bulk event therefore never copies its rows for recovery.
@@ -1233,11 +1261,17 @@ impl<'a> Sequencer<'a> {
         }
 
         if let Some(derive) = options.derive.as_deref_mut() {
-            let derived = derive.finish(&BatchView {
+            let mut derived = derive.finish(&BatchView {
                 snapshot,
                 changes: &pending.rows.changes,
             })?;
             let handler_rows: BTreeSet<_> = pending.rows.changes.keys().copied().collect();
+            overlay::fit(
+                &mut pending.rows.schemas,
+                snapshot,
+                &mut derived.rows.upserts,
+            )?
+            .map_err(|unfit| Error::Format(unfit.reason))?;
             pending
                 .rows
                 .merge(snapshot, &self.state.durable, None, derived.rows)?;
@@ -1322,7 +1356,9 @@ fn decide(
             .map(|(relation, row)| (*relation, row)),
         overlay.owned.iter().map(|write| &write.value.value),
     )? {
-        return Ok(Some(RefusalReason::class(ReasonClass::Policy)));
+        return Ok(Some(RefusalReason::class(ReasonClass::Unsupported(
+            Unsupported::File,
+        ))));
     }
     Ok(checker
         .as_deref_mut()

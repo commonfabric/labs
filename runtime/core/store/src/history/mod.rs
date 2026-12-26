@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod branch;
+mod declarations;
 pub(crate) use branch::{replay_branch_inputs, step_blobs};
 mod policy;
 mod recovery;
@@ -31,7 +32,8 @@ use crate::{
 };
 
 pub use branch::{
-    Branch, BranchEvent, BranchPolicyOverrides, MergeReport, RecordedBranchEffect, merge_branch,
+    Branch, BranchEvent, BranchPolicyOverrides, BranchReader, MergeReport, RecordedBranchEffect,
+    merge_branch,
 };
 pub use policy::FloorFailure;
 pub use recovery::{RecoveryRefusalReport, RecoveryReport, recover, recover_event};

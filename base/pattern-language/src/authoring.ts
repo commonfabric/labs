@@ -13,6 +13,7 @@ declare const defaultValue: unique symbol;
 declare const statement: unique symbol;
 declare const field: unique symbol;
 declare const verb: unique symbol;
+declare const reads: unique symbol;
 declare const instance: unique symbol;
 
 /** A file in this space. Only its media type and byte length are readable. */
@@ -261,15 +262,28 @@ export interface HandlerContext {
   /** The authenticated signing key, including when it acts for the issuer. */
   readonly sessionKey: Principal;
 
+  /**
+   * The time of the event, in seconds since 1970. `new Date(time * 1000)` is
+   * its date.
+   */
   readonly time: number;
+
+  /** The day of the event in UTC, in days since 1970. */
   readonly utcDay: number;
+
   /** Draws the next admitted random value in [0, 1). */
   readonly random: () => number;
   readonly owner?: object;
 }
 
+/** What a bound handler reads, for a type that has no call signature. */
+type BoundReading<Event> = { readonly [reads]: (event: Event) => void };
+
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> = ((event: Event) => void) & { readonly [verb]: true };
+export type Verb<Event> =
+  & ((event: Event) => void)
+  & { readonly [verb]: true }
+  & BoundReading<Event>;
 
 /**
  * Reads the viewer's role in this space or the space containing `ref`.

@@ -83,6 +83,11 @@ following space has none in the publisher's.
   plan with source to everyone. The receiving space checks these statements
   like any other. It builds and signs no evidence it then verifies
   ([LABEL-25](08-labels-and-policy.md#the-acting-principal-and-evidence)).
+  A system pattern that does not compile over its installed lock, or whose
+  save is refused, keeps its installed version, and the deployment serves. It
+  logs the reason, and `/health` names the pattern and the rule that refused
+  it. The start fails if a pattern without an installed version cannot be
+  installed, if a release cannot be published, or if the storage fails.
 - **FOLLOW-4.** The verb `publish` of the source's space instance takes a
   release statement and, the first time, the audience. It is admitted from
   an owner of the source whose session's principal is the publisher and
@@ -446,7 +451,8 @@ rows is computed, recorded, and shown, and none of it is held back.
   difference in reach between the release before and the plan offered. An
   incompatible type and a broken consumer are refused for every upgrade
   (LIFE-12), an owner's included, and so is a loosened label where the
-  upgrade brings new source. None of them is reach.
+  upgrade brings new source. For an owner's save, a label counts as
+  loosened only where the source did it (LIFE-96). None of them is reach.
 
 ### What carries to a successor
 

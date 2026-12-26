@@ -11,7 +11,7 @@ import * as path from "@std/path";
  * and lifetimes left out: an identifier, keyword or number, a string
  * literal with its value, or one punctuation character.
  */
-type Token =
+export type Token =
   | { kind: "word"; text: string }
   | { kind: "string"; value: string; escaped: boolean }
   | { kind: "punct"; text: string };
@@ -175,7 +175,7 @@ interface Declaration {
 async function readFile(
   file: string,
 ): Promise<{ declared: Declaration[]; included: string[]; tests: boolean }> {
-  const tokens = tokensOf(await Deno.readTextFile(file), file);
+  const tokens = rustTokens(await Deno.readTextFile(file), file);
   const declared: Declaration[] = [];
   const included: string[] = [];
   let tests = false;
@@ -354,7 +354,7 @@ function closing(
 
 /**
  * One token of Rust source at the expression's `lastIndex`, or the opening
- * of a literal or comment whose end `tokensOf()` finds.
+ * of a literal or comment whose end `rustTokens()` finds.
  */
 const TOKEN = new RegExp(
   [
@@ -373,7 +373,7 @@ const TOKEN = new RegExp(
 );
 
 /** The tokens of `text`, the Rust source of `file`. */
-function tokensOf(text: string, file: string): Token[] {
+export function rustTokens(text: string, file: string): Token[] {
   const tokens: Token[] = [];
   TOKEN.lastIndex = 0;
   while (TOKEN.lastIndex < text.length) {

@@ -122,26 +122,47 @@ impl DirectoryInputs {
             .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
     }
 
-    pub fn reference_labels(&self) -> impl Iterator<Item = &FactoredLabel> {
-        self.references
-            .iter()
-            .flat_map(|refs| refs.values().map(|r| &r.label))
+    /// The labels of the linked values for one reader.
+    pub fn reference_labels(&self, reader: PrincipalId) -> Vec<Option<FactoredLabel>> {
+        let reader = subject(reader);
+        let references = self.references.iter().flat_map(|refs| refs.values());
+        references.map(|r| r.label(&reader)).collect()
     }
 
     pub fn available(&self) -> bool {
         self.references.is_some()
     }
 
-    pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
-        let clearance = crate::describe::clearance_at(principal, labels, time);
+    /// The members of the roles that `policies` use, unless a role has expired. They
+    /// are empty while the references of this instance cannot be resolved.
+    pub(super) fn members(
+        &self,
+        policies: &[&PolicyDef],
+        time: u64,
+    ) -> Option<&BTreeMap<InputId, Vec<String>>> {
+        self.references
+            .iter()
+            .all(|references| inputs::current(policies, references, time))
+            .then_some(&self.roles)
+    }
+
+    /// Whether `reader`, whose session has the labels that `admits` holds, may have
+    /// every input.
+    pub fn readable(
+        &self,
+        reader: &str,
+        admits: impl Fn(&FactoredLabel) -> bool,
+        labels: &LabelStore,
+        time: u64,
+    ) -> bool {
         let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
             return false;
         };
         bindings.iter().all(|(id, b)| match &b.source {
             Source::Reference(_) => references
                 .get(id)
-                .is_some_and(|r| r.readable(&clearance, time)),
-            _ => inputs::readable(b, labels, &clearance).is_some(),
+                .is_some_and(|r| r.readable(reader, &admits, time)),
+            _ => inputs::readable(b, labels, &admits).is_some(),
         })
     }
 
@@ -235,6 +256,7 @@ impl DirectoryInputs {
     pub fn apply_references(
         &self,
         plan: &ExecutablePlan,
+        reader: PrincipalId,
         world: &mut commonfabric_core_exec::World,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> HostResult<()> {
@@ -242,7 +264,7 @@ impl DirectoryInputs {
             .references
             .as_ref()
             .ok_or("Instance input unavailable")?;
-        inputs::apply_references(plan, references, world, labels)
+        inputs::apply_references(plan, references, &subject(reader), world, labels)
             .ok_or("Invalid reference input")?;
         Ok(())
     }
@@ -257,6 +279,8 @@ pub(super) struct State {
     pub inputs: BTreeMap<InputId, FieldUse>,
     pub rows: Vec<SeedRow>,
     pub bound: seed::Bound,
+    /// The last batch that bound an input again.
+    pub rebound: Option<u64>,
 }
 
 impl State {
@@ -303,7 +327,7 @@ pub(crate) fn installed(
 /// Reads the lock that the installed plan runs under. A release and a save
 /// can install one plan. The locks of a lineage extend each other (LIFE-2),
 /// so the later one is the one that extends the other.
-fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
+pub(crate) fn installed_lock(store: &Store, plan: PlanHash) -> HostResult<Option<PlanLock>> {
     let parse = |bytes: &[u8]| -> HostResult<PlanLock> {
         PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid installed lock".into())
     };
@@ -407,9 +431,72 @@ fn holds_rows(
     })?)
 }
 
-/// Finds the inputs that a root binds to a private member collection. The
-/// relation that declares the input identifies the collection, so a relation
-/// has one. Of several, only one that is `known` is bound.
+/// Why a root cannot have a collection of instances.
+enum Unsupported {
+    /// The space does not share the field.
+    Scope,
+
+    /// The state that declares the field declares another collection too.
+    Several,
+}
+
+/// Checks the collection of instances that an input names. The relation that
+/// declares the input identifies the collection, so a relation has one.
+/// Returns `None` for an input of another type.
+fn unsupported_collection(
+    plan: &ExecutablePlan,
+    inputs: &BTreeMap<InputId, FieldUse>,
+    id: InputId,
+) -> Option<Unsupported> {
+    member_interface(plan, id)?;
+    let relation = inputs[&id].relation;
+    if plan.relations[&relation].scope != Scope::PerSpace {
+        return Some(Unsupported::Scope);
+    }
+    inputs
+        .iter()
+        .any(|(&other, field)| {
+            other != id && field.relation == relation && member_interface(plan, other).is_some()
+        })
+        .then_some(Unsupported::Several)
+}
+
+/// The interface of the instances that an input collects.
+fn member_interface(plan: &ExecutablePlan, id: InputId) -> Option<InterfaceId> {
+    match plan.types[plan.inputs[&id].ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        } => Some(interface),
+        _ => None,
+    }
+}
+
+/// Says why the root of a new home cannot have one of the collections of
+/// instances in `plan`, and names the field. Returns `None` if it can have
+/// them all. `cf home setup` asks before it makes the home, because the server
+/// answers with a reason class alone. A root with a directory collection does
+/// not come here (`Inputs::directory_members`).
+pub fn collection_refusal(plan: &ExecutablePlan, lock: &PlanLock) -> Option<String> {
+    let inputs = crate::directory::application::input_columns(plan, lock, &Default::default())?;
+    inputs.keys().find_map(|&id| {
+        let reason = match unsupported_collection(plan, &inputs, id)? {
+            Unsupported::Scope => "the space does not share it, and a root's collection is shared",
+            Unsupported::Several => {
+                "the same state has another collection of instances, and a root can have one"
+            }
+        };
+        let name =
+            lock.exports.active.iter().find_map(|(path, &number)| {
+                path.strip_prefix("input:").filter(|_| number == id.0)
+            })?;
+        Some(format!(
+            "The root cannot have the collection of instances {name}: {reason}."
+        ))
+    })
+}
+
+/// Finds the inputs that a root binds to a private member collection. Of
+/// several in one relation, only one that is `known` is bound.
 fn member_collections(
     plan: &ExecutablePlan,
     inputs: &BTreeMap<InputId, FieldUse>,
@@ -417,24 +504,15 @@ fn member_collections(
     owner: Id,
     known: &BTreeMap<u32, MemberInput>,
 ) -> HostResult<BTreeMap<u32, MemberInput>> {
-    let interface = |id: InputId| match plan.types[plan.inputs[&id].ty.0 as usize] {
-        TypeDef::Reference {
-            kind: RefKind::Members { interface },
-        } => Some(interface),
-        _ => None,
-    };
     let mut members = BTreeMap::new();
     for (&id, field) in inputs {
-        let Some(required) = interface(id) else {
+        let Some(required) = member_interface(plan, id) else {
             continue;
         };
-        let sole = !inputs.iter().any(|(&other, f)| {
-            other != id && f.relation == field.relation && interface(other).is_some()
-        });
-        if plan.relations[&field.relation].scope != Scope::PerSpace
-            || !sole && !known.contains_key(&id.0)
-        {
-            continue;
+        match unsupported_collection(plan, inputs, id) {
+            None => {}
+            Some(Unsupported::Several) if known.contains_key(&id.0) => {}
+            Some(_) => continue,
         }
         let contract = plan
             .interface
@@ -550,6 +628,7 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
         self.programs.clear();
@@ -652,6 +731,7 @@ impl BrowserBindings {
                     descriptor: vec![],
                     rows: vec![],
                     bound: Default::default(),
+                    rebound: space.last_rebinding(instance.id),
                 },
             );
         }
@@ -666,7 +746,8 @@ impl BrowserBindings {
             .collect::<BTreeSet<_>>();
         for hash in plans {
             if let Some(asset) = self.assets.root(hash)
-                && let Some(lock) = space.lineage_lock(asset.installed.verified().header.lineage)?
+                && let Some(lock) =
+                    space.instance_lock(asset.installed.verified().header.lineage, hash)?
                 && let Some(program) = crate::directory::application::Program::installed(
                     self.assets.clone(),
                     hash,
@@ -1017,6 +1098,7 @@ impl BrowserBindings {
                         inputs,
                         rows: current.rows,
                         bound,
+                        rebound: None,
                     },
                 )
                 .is_some()
@@ -1227,6 +1309,9 @@ pub(crate) fn initial_state(
         .verified()
         .executable();
     let lock = PlanLock::parse(std::str::from_utf8(lock)?).map_err(|_| "Invalid installed lock")?;
+    if let Some(reason) = collection_refusal(plan, &lock) {
+        return Err(reason.into());
+    }
     let policy = resolve_inputs(&lock, plan, instance, bindings)?;
     let mut seed = Bootstrap::default();
     let identity = store.space_identity()?;
@@ -1237,18 +1322,6 @@ pub(crate) fn initial_state(
         instance.id,
         &Default::default(),
     )?;
-    if policy.inputs.iter().any(|(id, field)| {
-        matches!(
-            plan.types[plan.inputs[id].ty.0 as usize],
-            TypeDef::Reference {
-                kind: RefKind::Members { .. }
-            }
-        ) && (!seed.members.contains_key(&id.0)
-            || plan.relations[&field.relation].fields.len() != 1
-            || bindings.contains_key(id))
-    }) {
-        return Err("Expected a private member collection".into());
-    }
     seed.inputs = columns(&policy.inputs, &seed.members).collect();
     let name = subject(actor);
     let mut scalar_rows: BTreeMap<u32, (bool, BTreeMap<u32, serde_json::Value>)> = BTreeMap::new();

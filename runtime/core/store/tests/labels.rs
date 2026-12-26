@@ -14,10 +14,10 @@ use commonfabric_core_ir::plan::{
     RelationId, RelationSource, RowKind, Scope, StorageClass, Text, TypeDef, TypeId, atom_kind,
 };
 use commonfabric_core_kernel::{
-    Atom, Clearance, DeclaredPolicy, DerivedIntegrity, ExchangeUnit, ExternalIngest, FactoredLabel,
-    FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation, IntegrityPattern, Label,
-    LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment, can_write, check_flows,
-    make_principal,
+    Atom, Clearance, CommandCapture, DeclaredPolicy, DerivedIntegrity, ExchangeUnit,
+    ExternalIngest, FactoredLabel, FlowVerdict, IngestKind, IntegrityAtom, IntegrityDerivation,
+    IntegrityPattern, Label, LabelDictionary, LabelExpr, PinnedSource, RuntimeEnvironment,
+    can_write, check_flows, make_principal,
 };
 use commonfabric_core_store::{
     LabelClassId, LabelClasses,
@@ -1071,6 +1071,47 @@ fn store_11_locates_nested_atom_variant_and_type_errors() {
         assert!(error.detail.as_deref().unwrap().contains(detail), "{error}");
         assert_eq!(error.offset, offset, "{error}");
     }
+}
+
+/// LABEL-129. A server that cannot read these bytes cannot open the space, so
+/// their form may not change.
+#[test]
+fn the_stored_evidence_of_a_press_keeps_its_bytes() {
+    let claim = IntegrityAtom::PromptSlotBound(Box::new(CommandCapture {
+        kernel_name: "kernel".into(),
+        subject: "did:ada".into(),
+        surface: "bakery".into(),
+        event_id: "e1".into(),
+        value_digest: [2; 32],
+    }));
+    // The version of the record, the kind of atom, and a map in MessagePack.
+    let mut bytes = b"\x01\x01\x81\xb1prompt_slot_bound\x85".to_vec();
+    bytes.extend(b"\xabkernel_name\xa6kernel\xa7subject\xa7did:ada");
+    bytes.extend(b"\xa7surface\xa6bakery\xa8event_id\xa2e1");
+    bytes.extend(b"\xacvalue_digest\xdc\x00\x20");
+    bytes.extend([2; 32]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("press");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let label = Label {
+        confidentiality: vec![],
+        integrity: vec![claim.clone()],
+    };
+    let class = labels
+        .write(&mut store, |tx| tx.intern_class(label))
+        .unwrap();
+    let stored: Vec<u8> = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT atom FROM label_atoms", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, bytes);
+    drop((labels, store));
+    let store = Store::open(&path).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let label = labels.label(class).unwrap();
+    let shape = labels.dictionary().resolve(label).unwrap();
+    assert_eq!(shape.integrity(), [claim]);
 }
 
 #[test]

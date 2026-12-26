@@ -42,7 +42,13 @@ export type SubmitResult =
   & RenderBatch
   & (
     | { readonly event?: undefined }
-    | { readonly event: EventMessage; readonly subId: number }
+    | {
+      readonly event: EventMessage;
+      readonly subId: number;
+
+      /** The pending events that this one can run before (CLIENT-139). */
+      readonly independentOf?: readonly string[];
+    }
   );
 
 /**
@@ -77,7 +83,11 @@ export interface HostCoreCodec {
     mode: "live" | "mountReuse" | "replacement" | "replay" | "windowRefusal",
   ): Bytes;
 
-  /** Verifies the applied ordinal before returning the installed plans. */
+  /**
+   * Verifies the applied ordinal before returning the plans that the core
+   * holds. The reply to a first leaves out every other version of the pattern
+   * that its view shows. The reply to any other delivery has all of them.
+   */
   decodeDelivery(
     payload: Bytes,
     ordinal: bigint,

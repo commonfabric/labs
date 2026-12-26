@@ -24,7 +24,7 @@ use commonfabric_core_store::{
     instances::{Instance, Labeled, Source, StateKey},
     labels::LabelStore,
     members::{Members, Role},
-    schema::{Index, RelationKey, Value as Stored, outcome::Disposition},
+    schema::{Index, RelationKey, Value as Stored},
     sequencer::{
         BatchHandler, BatchLimits, BatchOptions, BatchReport, QueuedEvent, RowId, Sequencer,
         SequencerState,
@@ -36,8 +36,9 @@ use crate::{Datum, Refusal, space_instance::role};
 pub use cutover::{PublishedGeneration, UpgradeSpace};
 pub use succession::{UpgradeEngine, can_upgrade_plan};
 
-pub use bindings::rehearsal_bindings_fit;
+pub use bindings::{UnmatchedCall, rehearsal_bindings_fit, unmatched_calls};
 pub(crate) use bindings::{broken_binding, broken_branch_binding};
+pub use labels::{FieldDefault, missing_defaults};
 
 fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
     if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
@@ -137,37 +138,4 @@ pub struct UpgradeReport {
     pub retired_sites_count: usize,
     pub maintenance: Vec<Target>,
     pub cutover_batch: u64,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub enum PendingEventRoute {
-    RunUnderNewPlan,
-    RefusePlanChanged,
-}
-
-impl PendingEventRoute {
-    pub fn refusal(&self) -> Option<Disposition> {
-        (*self == Self::RefusePlanChanged).then_some(Disposition::PlanChanged)
-    }
-}
-
-/// Checks the actual argument record in both type tables. Type IDs are
-/// local to a plan. Execution still checks the caller and argument labels.
-pub fn route_pending_event_after_cutover(
-    old_plan: &VerifiedPlan<'_>,
-    new_plan: &VerifiedPlan<'_>,
-    handler_id: HandlerId,
-    argument: &Datum,
-) -> PendingEventRoute {
-    let accepts = |plan: &VerifiedPlan<'_>| {
-        plan.session_handler(handler_id).is_some_and(|handler| {
-            crate::eval::types::check(plan, handler.argument_row_type, argument).is_ok()
-        })
-    };
-    if old_plan.header.lineage == new_plan.header.lineage && accepts(old_plan) && accepts(new_plan)
-    {
-        PendingEventRoute::RunUnderNewPlan
-    } else {
-        PendingEventRoute::RefusePlanChanged
-    }
 }

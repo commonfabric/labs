@@ -4136,6 +4136,87 @@ fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
     }
 }
 
+/// A browser can tell a row that it gets from one that it does not get. So the
+/// row must have nothing that its person may not read: no stored label, no label
+/// that the plan declares, and no private field that the row lacks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_row_for_prediction_has_nothing_that_its_reader_may_not_read() {
+    let public = fixture();
+    let mut private = fixture();
+    let readers = |value: &str| PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [PolicyAtom {
+                    kind: atom_kind::USER,
+                    parameters: vec![AtomParameter::Principal {
+                        value: value.into(),
+                    }],
+                    guards: Default::default(),
+                    evidence: Default::default(),
+                }]
+                .into(),
+            }]
+            .into(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        authorized_writers: None,
+        represented_principal: None,
+    };
+    private.policies.insert(PolicyId(11), readers("ada"));
+    let relation = private.relations.get_mut(&REL).unwrap();
+    relation.fields.get_mut(&KEY).unwrap().floor = Some(PolicyId(11));
+
+    let plain = confirmed(1, 1);
+    let mut empty = plain.clone();
+    empty.row.fields.clear();
+    let mut labeled = plain.clone();
+    labeled.row.field_labels.insert(KEY.0, 1);
+    let mut unknown = plain.clone();
+    unknown.row.labels.existence = 2;
+    let mut evidence = plain.clone();
+    evidence.row.labels.integrity = 1;
+    let mut expired = plain.clone();
+    expired.row.expiry = Some(-1);
+    let class = |id| {
+        (id == 1).then(|| Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            integrity: vec![],
+        })
+    };
+    // The answers for Ada and for Ben.
+    for (plan, row, expected) in [
+        (&public, &plain, [true, true]),
+        (&public, &empty, [true, true]),
+        (&public, &labeled, [true, false]),
+        (&public, &unknown, [false, false]),
+        (&public, &evidence, [false, false]),
+        (&public, &expired, [false, false]),
+        (&private, &plain, [true, false]),
+        (&private, &empty, [true, false]),
+        (&private, &labeled, [true, false]),
+    ] {
+        let verified = verify_plan(plan).unwrap();
+        let mut first = baseline(plan);
+        for (person, expected) in ["ada", "ben"].into_iter().zip(expected) {
+            first.session.principal = person.into();
+            let release = release::Release {
+                plan: &verified,
+                policy: &first.policy,
+                session: &first.session,
+            };
+            let labels = LabelDictionary::new();
+            let (viewer, display) = first.policy.session(&first.session, 0, &labels).unwrap();
+            let clearances = [viewer.clearance(), &display];
+            let mut admission = release.admission(clearances, class).unwrap();
+            for _ in 0..2 {
+                assert_eq!(admission.admits(row), expected, "{person}, {row:?}");
+            }
+        }
+    }
+}
+
 fn linked_plan() -> ExecutablePlan {
     let mut plan = fixture();
     let ty = TypeId(9);
@@ -4866,7 +4947,25 @@ fn oracle_library() -> BTreeMap<LibraryOpId, LibraryOp> {
         (StringGreater, LibraryOp::String("greater")),
         (StringRepeat, LibraryOp::String("repeat")),
         (StringSlice, LibraryOp::String("slice")),
+        (StringSplit, LibraryOp::String("split")),
+        (StringSubstring, LibraryOp::String("substring")),
+        (StringCharAt, LibraryOp::String("charAt")),
+        (StringIndex, LibraryOp::String("index")),
+        (StringAt, LibraryOp::String("at")),
+        (StringCharCodeAt, LibraryOp::String("charCodeAt")),
+        (StringCodePointAt, LibraryOp::String("codePointAt")),
+        (StringIndexOf, LibraryOp::String("indexOf")),
+        (StringLastIndexOf, LibraryOp::String("lastIndexOf")),
+        (StringIncludes, LibraryOp::String("includes")),
+        (StringStartsWith, LibraryOp::String("startsWith")),
+        (StringEndsWith, LibraryOp::String("endsWith")),
+        (RegExpMatch, LibraryOp::RegExp("match")),
+        (RegExpMatchAll, LibraryOp::RegExp("matchAll")),
         (ArrayJoin, LibraryOp::Collection(Family::Array, "join")),
+        (
+            ArrayIncludes,
+            LibraryOp::Collection(Family::Array, "includes"),
+        ),
         (ArrayLength, LibraryOp::Collection(Family::Array, "length")),
         (
             ArrayToSorted,
@@ -6507,12 +6606,25 @@ mod editors;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    try_compile_pattern(source).unwrap_or_else(|refused| panic!("{refused}"))
+}
+
+/// Compiles a pattern, or says why the compiler refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_compile_pattern(
+    source: &str,
+) -> Result<Box<commonfabric_core_compiler::CompiledPlan>, String> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
+    let mut modules = BTreeMap::from([("main.tsx".into(), source.into())]);
+    if source.contains("./guest.js") {
+        modules.insert("guest.js".into(), "// Guest SDK".into());
+        modules.insert("index.html".into(), "<main></main>".into());
+    }
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
+        modules,
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -6523,9 +6635,9 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
         ..
     } = response
     else {
-        panic!("{response:?}")
+        return Err(format!("{response:?}"));
     };
-    compiled
+    Ok(compiled)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6535,6 +6647,10 @@ mod derived_requests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/public_first.rs"]
+mod public_first;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]
@@ -6549,8 +6665,16 @@ mod arrays;
 mod json;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/texts.rs"]
+mod texts;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/bytes.rs"]
 mod bytes;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/new_rows.rs"]
+mod new_rows;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/loops.rs"]

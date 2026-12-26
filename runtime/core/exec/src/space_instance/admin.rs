@@ -28,17 +28,17 @@ use commonfabric_core_store::{
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         RelationKey, Value,
-        outcome::{Disposition, ReasonClass},
+        outcome::{Disposition, ReasonClass, Unsupported},
     },
     sequencer::{BatchLimits, DeriveHook, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
     space::Provenance,
 };
 use commonfabric_core_verify::{
-    PlanRejection, PlanSchema,
+    PlanRejection, PlanSchema, VerifiedPlan,
     upgrade::{
-        Change as SchemaEdit, ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork,
-        SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
+        Change as SchemaEdit, ConsumerContract, LabelBasis, LockSnapshot, LockUpgradeInput,
+        RowWork, SchemaChange, UpgradeCheckInput, UpgradeRejection, verify_upgrade,
     },
     verify_plan,
 };
@@ -120,6 +120,11 @@ pub struct CompiledSave<'a> {
     pub compiler_version: &'a str,
     pub lock: &'a LockSnapshot<'a>,
     pub previous_lock: Option<(Option<Hash>, &'a LockSnapshot<'a>)>,
+
+    /// The hash of the installed version's bundle, and the plan that this
+    /// compiler makes of that bundle (LIFE-96).
+    pub recompiled: Option<(Hash, &'a VerifiedPlan<'a>)>,
+
     /// Additional contracts supplied by the host. The writer derives local
     /// contracts directly from the durable bindings in its snapshot.
     pub consumers: &'a [ConsumerContract<'a>],
@@ -155,6 +160,10 @@ impl SaveRefusal {
 pub struct SaveCheck {
     pub diagnostics: Vec<String>,
     pub changes: Vec<SchemaChange>,
+
+    /// The label changes among `changes` that the compiler made.
+    pub by_runtime: Vec<SchemaChange>,
+
     pub refusal: Option<SaveRefusal>,
 }
 
@@ -175,7 +184,8 @@ pub struct Saved {
 pub enum SaveResult {
     Saved(Saved),
     Checked(SaveCheck),
-    Rehearsed(Saved, Vec<SchemaChange>),
+    /// The changes, and those among them that the compiler made.
+    Rehearsed(Saved, Vec<SchemaChange>, Vec<SchemaChange>),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -508,6 +518,12 @@ impl SaveIdentity {
             ingress,
         })
     }
+}
+
+/// The role that changes something in a space. A writer changes what is their
+/// own.
+fn role_over(own: bool) -> Role {
+    if own { Role::Writer } else { Role::Owner }
 }
 
 fn principal(value: &Value) -> binding::Result<PrincipalId> {
@@ -1216,7 +1232,7 @@ impl SpaceInstance {
         self.plan(hash).map_err(undecodable)
     }
 
-    pub(super) fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
+    pub fn plan(&self, hash: PlanHash) -> binding::Result<ExecutablePlan> {
         let bytes = self.executable_bytes(hash)?.ok_or(INVALID)?;
         if content_hash(&bytes) != hash.0 {
             return Err(INVALID);
@@ -1244,6 +1260,43 @@ impl SpaceInstance {
             .copied()
             .transpose()
             .map_err(AdminError::Save)
+    }
+
+    /// The plan's hash and the source of the version of `lineage` that was
+    /// current at batch `base`, where the plan is known to come from the source.
+    pub fn compiled_version(
+        &self,
+        lineage: LineageId,
+        base: u64,
+    ) -> binding::Result<Option<(PlanHash, StoredSourceBundle)>> {
+        let Some(saved) = self.admin.version_at(lineage, base) else {
+            return Ok(None);
+        };
+        let Some(bundle) = saved.bundle_id else {
+            return Ok(None);
+        };
+        if !self.compiled_from_bundle(saved)? {
+            return Ok(None);
+        }
+        let source = self.saved_source(saved.plan_hash, bundle)?;
+        Ok(source.map(|source| (saved.plan_hash, source)))
+    }
+
+    /// Returns true if a server compiled this version's plan from its bundle.
+    /// A save did, and leaves a receipt that names both. A release brings the
+    /// two separately, so a server has to compile its bundle first (LIFE-97).
+    fn compiled_from_bundle(&self, saved: Saved) -> binding::Result<bool> {
+        if self.compared_release(&saved)? {
+            return Ok(true);
+        }
+        let id = content_hash(&saved.position.to_le_bytes());
+        let Some(row) = projection::get(&self.store, projection::SAVES, id)? else {
+            return Ok(false);
+        };
+        let receipt = SaveIdentity::read(&row)?;
+        Ok(receipt.lineage == saved.lineage
+            && receipt.hash == saved.plan_hash
+            && Some(receipt.bundle) == saved.bundle_id)
     }
 
     /// Restores the exact lock and linked hashes from a private installation.
@@ -1356,6 +1409,7 @@ impl SpaceInstance {
                 return Ok(SaveResult::Checked(SaveCheck {
                     diagnostics,
                     changes: vec![],
+                    by_runtime: vec![],
                     refusal: Some(SaveRefusal::Compile),
                 }));
             }
@@ -1389,7 +1443,7 @@ impl SpaceInstance {
             lineage,
             &candidate,
         ) {
-            return Err(ReasonClass::Policy.into());
+            return Err(ReasonClass::Role(Role::Owner).into());
         }
         let source = compiled.files.record(compiled.compiler_version)?;
         let claim = request
@@ -1496,6 +1550,30 @@ impl SpaceInstance {
                 .filter(|(bundle, _)| *bundle == saved.bundle_id)
                 .map(|(_, lock)| lock),
         };
+        let broken_binding = |plan: &VerifiedPlan<'_>| {
+            if branch.is_none() {
+                return crate::upgrade::broken_binding(&self.store, verified, plan);
+            }
+            crate::upgrade::broken_branch_binding(self, base, &removed, verified, plan, |peer| {
+                peers
+                    .get(&peer)
+                    .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
+                    .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
+            })
+        };
+        // A label that only the compiler loosened is no refusal, where the
+        // recompiled plan could itself be installed (LIFE-96, §8.15.12.1).
+        let labels = match (compiled.recompiled, previous) {
+            (Some((bundle, plan)), Some(saved))
+                if saved.bundle_id == Some(bundle)
+                    && !peers.contains_key(&lineage)
+                    && self.compiled_from_bundle(saved)?
+                    && broken_binding(plan)?.is_none() =>
+            {
+                LabelBasis::Recompiled(plan)
+            }
+            _ => LabelBasis::Installed,
+        };
         let comparison = prior_lock
             .ok_or(UpgradeRejection::InvalidLock)
             .and_then(|lock| {
@@ -1508,30 +1586,17 @@ impl SpaceInstance {
                     },
                 );
                 input.consumers = compiled.consumers;
+                input.labels = labels;
                 verify_upgrade(&input)
             });
         let broken = if comparison.is_err() || prior.is_none() {
             None
-        } else if branch.is_some() {
-            crate::upgrade::broken_branch_binding(
-                self,
-                base,
-                &removed,
-                verified,
-                &candidate,
-                |peer| {
-                    peers
-                        .get(&peer)
-                        .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
-                        .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
-                },
-            )?
         } else {
-            crate::upgrade::broken_binding(&self.store, verified, &candidate)?
+            broken_binding(&candidate)?
         };
         let comparison = broken.map_or(comparison, Err);
-        let (changes, mut refusal) = match comparison {
-            Ok(report) => (report.changes, None),
+        let (changes, by_runtime, mut refusal) = match comparison {
+            Ok(report) => (report.changes, report.by_runtime, None),
             Err(reason) => {
                 // The comparator stops before emitting a missing-default
                 // field. Include that declaration in the refused preview.
@@ -1549,7 +1614,7 @@ impl SpaceInstance {
                         },
                     });
                 }
-                (changes, Some(SaveRefusal::Upgrade(reason)))
+                (changes, vec![], Some(SaveRefusal::Upgrade(reason)))
             }
         };
         // A source installation can only apply changes that need no
@@ -1566,6 +1631,16 @@ impl SpaceInstance {
         {
             refusal = Some(SaveRefusal::MigrationRequired);
         }
+        // The comparison of the plans can accept what the tables cannot hold.
+        if refusal.is_none() && previous.is_some() {
+            use commonfabric_core_verify::upgrade::Target;
+            let earlier = branch.is_some().then(|| verified.executable());
+            let field = (self.store).read(|s| binding::changed_type(s, earlier, root.plan))?;
+            refusal = field.map(|(relation, field)| {
+                let target = Target::Field(relation, field);
+                SaveRefusal::Upgrade(UpgradeRejection::IncompatibleTypeWithoutMigration(target))
+            });
+        }
         let present_revision = previous.map(|s| s.revision);
         let matches = match request.condition {
             SaveCondition::None => true,
@@ -1576,13 +1651,14 @@ impl SpaceInstance {
             refusal = Some(SaveRefusal::Condition { present_revision });
         }
         if !(authority.current)() {
-            return Err(ReasonClass::Policy.into());
+            return Err(ReasonClass::ENDED.into());
         }
         let merger = authority.merger;
         if request.check {
             return Ok(SaveResult::Checked(SaveCheck {
                 diagnostics: compiled.diagnostics,
                 changes,
+                by_runtime,
                 refusal: claim.or(refusal),
             }));
         }
@@ -1678,7 +1754,7 @@ impl SpaceInstance {
                 signer.map(|s| *s),
                 provenance,
             )?;
-            return Ok(SaveResult::Rehearsed(saved, changes));
+            return Ok(SaveResult::Rehearsed(saved, changes, by_runtime));
         }
         let pending = Pending {
             actor,
@@ -2149,9 +2225,7 @@ impl SpaceInstance {
         actor: PrincipalId,
         lineage: LineageId,
     ) -> Result<(PlanHash, ExecutablePlan)> {
-        if !self.require_role(actor)?.can_write() {
-            return Err(ReasonClass::Policy.into());
-        }
+        self.require(actor, Role::Writer)?;
         let hash = self
             .admin
             .current(lineage)
@@ -2198,10 +2272,7 @@ impl SpaceInstance {
             operation,
         } = creation;
         let actor = session.principal;
-        let role = self.require_role(actor)?;
-        if !role.can_write() || is_root && !role.is_owner() {
-            return Err(ReasonClass::Policy.into());
-        }
+        self.require(actor, if is_root { Role::Owner } else { Role::Writer })?;
         if let Some((event, _)) = operation
             && let Some((instance, _)) = self.creation_receipt(actor, event)
         {
@@ -2392,10 +2463,10 @@ impl SpaceInstance {
 
     fn editable(&self, actor: PrincipalId, id: Id) -> Result<InstanceView> {
         let role = self.require_role(actor)?;
-        let instance = *self.admin.instances.get(&id).ok_or(ReasonClass::NotFound)?;
-        if !role.is_owner() && (instance.created_by != actor || !role.can_write()) {
-            return Err(ReasonClass::Policy.into());
-        }
+        // A sender does not learn which instances there are (DATA-61).
+        let instance = self.admin.instances.get(&id).filter(|_| role.can_read());
+        let instance = *instance.ok_or(ReasonClass::NotFound)?;
+        self.require(actor, role_over(instance.created_by == actor))?;
         Ok(instance)
     }
 
@@ -2475,6 +2546,20 @@ impl SpaceInstance {
                     .map(|instance| instance.created_at_position)
             })
             .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
+    }
+
+    /// The last batch that bound an input of this instance again after the
+    /// instance was created.
+    pub fn last_rebinding(&self, id: Id) -> Option<u64> {
+        let inputs = (id, InputId(0))..=(id, InputId(u32::MAX));
+        let versions = self
+            .admin
+            .binders
+            .range(inputs)
+            .map(|(_, versions)| versions);
+        // An input keeps every binding it ever had, the latest last.
+        let latest = versions.filter_map(|versions| versions.last());
+        latest.map(|&(batch, _)| batch).max()
     }
 
     /// Restores the scalar and instance bindings visible at a retained branch base.
@@ -2622,14 +2707,12 @@ impl SpaceInstance {
     }
 
     fn open_branch(&self, actor: PrincipalId, id: u64) -> Result<Branch> {
-        if !self.require_role(actor)?.can_read() {
-            return Err(ReasonClass::Policy.into());
-        }
+        self.require(actor, Role::Reader)?;
         if !self.admin.branches.contains_key(&id) {
             return Err(ReasonClass::NotFound.into());
         }
-        // Opening reconstructs the private store image. Branch::get checks
-        // the actual reader's live role and clearance for every row.
+        // Opening reconstructs the private store image. BranchReader checks
+        // the actual reader's live role.
         let owner = self.owners().next().ok_or(ReasonClass::Unavailable)?;
         Ok(Branch::open(&self.store, owner, id)?)
     }
@@ -2718,7 +2801,8 @@ impl SpaceInstance {
     }
 
     /// Resolves candidate keys against one private overlay and its immutable
-    /// base. Every returned row passes live membership and policy checks.
+    /// base, for a person who is still a member. A row can hold values that
+    /// this person may not see. Only a projection withholds those.
     pub fn branch_rows(
         &self,
         actor: PrincipalId,
@@ -2727,9 +2811,10 @@ impl SpaceInstance {
         keys: impl IntoIterator<Item = (RelationKey, RowId)>,
     ) -> Result<Vec<(RelationKey, Row)>> {
         let branch = self.open_branch(actor, id)?;
+        let mut reader = branch.reader(&self.store, actor, clearance)?;
         let mut rows = Vec::new();
         for (relation, key) in keys {
-            if let Some(row) = branch.get(&self.store, actor, clearance, relation, &key)? {
+            if let Some(row) = reader.get(relation, &key)? {
                 rows.push((relation, row.clone()));
             }
         }
@@ -2752,15 +2837,16 @@ impl SpaceInstance {
         )
     }
 
-    /// Records a trusted executor decision. Only the executor may build
-    /// the overlay, and the event principal must be the session principal.
+    /// Records a trusted executor decision and returns the outcome for the
+    /// sender. Only the executor may build the overlay, and the event
+    /// principal must be the session principal.
     pub fn branch_event(
         &mut self,
         session: Session,
         id: u64,
         event: QueuedEvent,
         overlay: EventOverlay,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let proof = self.call.as_ref().and(self.signer.as_deref()).cloned();
         let provenance = self.call.as_ref().and_then(|call| call.provenance.clone());
         self.branch_event_with_signer(session, id, event, overlay, proof, provenance)
@@ -2775,18 +2861,17 @@ impl SpaceInstance {
         overlay: EventOverlay,
         signed: Option<SignedBy>,
         provenance: Option<Provenance>,
-    ) -> Result<()> {
+    ) -> Result<EventOutcome> {
         let actor = session.principal;
-        if !self.require_role(actor)?.can_write()
-            || session.acts_for != provenance.is_some()
+        self.require(actor, Role::Writer)?;
+        if session.acts_for != provenance.is_some()
             || actor.0 != event.principal
             || event.target == REHEARSAL
         {
-            return Err(ReasonClass::Policy.into());
+            return Err(ReasonClass::Invalid.into());
         }
         let mut branch = self.open_branch(actor, id)?;
-        branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?;
-        Ok(())
+        Ok(branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?)
     }
 
     /// Replays inputs in order through the host's ordinary admission path.
@@ -2840,7 +2925,7 @@ impl SpaceInstance {
                     if self.role(PrincipalId(event.principal)) == Some(Role::Owner) {
                         execute(Replay::Apply(self, event))
                     } else {
-                        Err(ReasonClass::Policy.into())
+                        Err(ReasonClass::Role(Role::Owner).into())
                     }
                 } else {
                     self.replay_input(
@@ -2891,15 +2976,17 @@ impl SpaceInstance {
         execute: &mut impl FnMut(Replay<'_>) -> Result<EventOutcome>,
     ) -> Result<EventOutcome> {
         let sender = PrincipalId(event.principal);
-        let role = self.role(sender);
-        if !role.is_some_and(Role::can_write)
-            || (event.target == REHEARSAL && role != Some(Role::Owner))
-        {
-            return Err(ReasonClass::Policy.into());
+        let needed = if event.target == REHEARSAL {
+            Role::Owner
+        } else {
+            Role::Writer
+        };
+        if self.role(sender).is_none_or(|role| role < needed) {
+            return Err(ReasonClass::Role(needed).into());
         }
         if event.target == b"cf-space/remove" {
             if sender != session.principal {
-                return Err(ReasonClass::Policy.into());
+                return Err(ReasonClass::Unsupported(Unsupported::Branch).into());
             }
             let [arg] = event.arguments.as_slice() else {
                 return Err(ReasonClass::Invalid.into());
@@ -3021,10 +3108,7 @@ impl SpaceInstance {
         derive: Option<&mut dyn DeriveHook>,
     ) -> Result<UndoReport> {
         let actor = session.principal;
-        let role = self.require_role(actor)?;
-        if !role.is_owner() && (sender != actor || !role.can_write()) {
-            return Err(ReasonClass::Policy.into());
-        }
+        self.require(actor, role_over(sender == actor))?;
         let target=self.store.read(|s|{
             let head=s.image_positions()?;
             for position in (log::history_floor(s)?.max(1)..=head.batch).rev() {

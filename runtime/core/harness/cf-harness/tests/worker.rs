@@ -78,18 +78,62 @@ fn run_leased(pattern: &mut Pattern, world: &World, lease: u64) -> Worker {
 
 #[test]
 fn a_private_key_refuses_a_public_profile_before_dispatch() {
-    let pattern = Pattern::private_key();
-    let world = World::new(
-        vec![
-            calls("submit_result", json!({"result":"done"})),
-            says("done"),
-        ],
-        json!({}),
-    );
+    // The connector's row says that the text itself is public. In another queue
+    // the text has the label of the row.
+    for (connector, reason) in [
+        (
+            true,
+            "Your agent did not run. Its request holds something that its settings do not let it \
+             see. The profile's `ceiling` says what it may see.",
+        ),
+        (
+            false,
+            "Your agent did not run. The text for it, in the field `promptParts`, holds something \
+             that its settings do not let it see. The profile's `ceiling` says what it may see.",
+        ),
+    ] {
+        let mut pattern = Pattern::private_key();
+        pattern.connector = connector;
+        let world = World::new(
+            vec![
+                calls("submit_result", json!({"result":"done"})),
+                says("done"),
+            ],
+            json!({}),
+        );
+        let mut worker = pattern.start(&world, 2, 30_000);
+        let result = worker.event(RESULT);
+        assert!(world.gateway.recorded().is_empty());
+        pattern.check_arguments(&worker, &result, reason);
+        // At its start the worker names the command that lifts the public ceiling.
+        worker.reports("cf-harness config person --profile main");
+    }
+}
+
+/// A request of the direct protocol has no task. The scenario
+/// `a_public_profile_ends_a_request_of_a_private_space` has one.
+#[test]
+fn a_direct_request_ends_with_the_reason_when_its_profile_may_not_see_the_space() {
+    use commonfabric_core_kernel::{Atom, Label};
+    let readable = |people: &[u8]| Label {
+        confidentiality: people.iter().map(|&n| vec![Atom::User(did(n))]).collect(),
+        ..Default::default()
+    };
+    let mut pattern = Pattern::new();
+    pattern.history.push((2, commonfabric_core_client::now()));
+    pattern.until = commonfabric_core_client::now() + 30_000;
+    pattern.response = Some(readable(&[1]));
+    // The profile admits what person 1 may read, and not what person 4 has to
+    // agree to as well.
+    pattern.space = readable(&[1, 4]);
+    let mut world = World::new(vec![says("done")], json!({}));
+    world.profile.ceiling = harness_records::Label(readable(&[1]));
+    world.write_profiles();
+    world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
     let mut worker = pattern.start(&world, 2, 30_000);
     let result = worker.event(RESULT);
+    pattern.check_arguments(&worker, &result, PRIVATE_SPACE);
     assert!(world.gateway.recorded().is_empty());
-    pattern.check_arguments(&worker, &result, "");
 }
 
 #[test]
@@ -121,6 +165,80 @@ fn a_private_key_raises_the_conversation_of_a_request() {
         world.profile.ceiling.0.confidentiality
     );
     world.gateway.release(1);
+}
+
+// Any pattern can store a row in the form of the connector's, with a certificate
+// and a label that names the requester as the author of the text.
+#[test]
+fn a_text_from_a_queue_that_is_not_the_connectors_is_quoted() {
+    use harness_records::PromptRole::{Context, Quote};
+    for (connector, role) in [(true, Context), (false, Quote)] {
+        let mut pattern = Pattern::private_key();
+        pattern.connector = connector;
+        let mut world = World::new(vec![held(says("done"))], json!({}));
+        let private = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+        world.profile.ceiling.0.confidentiality = private.clone();
+        world.write_profiles();
+        world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
+        let _worker = pattern.start(&world, 2, 30_000);
+        assert!(world.gateway.wait_for_step(0, LIMIT));
+        let event = turn_started(&world);
+        let harness_records::EventBody::TurnStarted(start) = &event.body else {
+            panic!("{event:?}")
+        };
+        let mut parts = start.parts.iter();
+        let part = parts.find(|part| part.content.as_text() == Some(PROMPT));
+        let part = part.expect("the text of the request");
+        assert_eq!(part.role, role, "connector: {connector}");
+        let mut parts = start.parts.iter();
+        let schema = |text: &str| text.starts_with(harness_records::RESULT_SCHEMA_HEADING);
+        let schema = parts.find(|part| part.content.as_text().is_some_and(schema));
+        let schema = schema.expect("the schema of the result");
+        assert_eq!(schema.role, role, "connector: {connector}");
+        if !connector {
+            // The label is the server's and not the one in the row.
+            let label = &part.raw.as_ref().unwrap().label.0;
+            assert_eq!(label.confidentiality, private);
+            assert!(label.integrity.is_empty(), "{label:?}");
+        }
+        world.gateway.release(0);
+    }
+}
+
+#[test]
+fn a_queue_that_gets_another_plan_is_opened_again() {
+    let mut pattern = Pattern::new();
+    pattern.replaced = true;
+    let world = World::new(vec![says("done")], json!({}));
+    let mut worker = pattern.start(&world, 2, 10_000);
+    worker.reports("The request queue has another plan. Retrying");
+    assert!(world.gateway.recorded().is_empty());
+}
+
+#[test]
+fn a_request_in_a_private_space_carries_the_readers_of_the_space() {
+    let mut pattern = Pattern::private_key();
+    pattern.space.confidentiality = vec![vec![commonfabric_core_kernel::Atom::User(did(1))]];
+    let mut world = World::new(
+        vec![
+            calls("submit_result", json!({"result":"done"})),
+            says("done"),
+        ],
+        json!({}),
+    );
+    world.profile.ceiling = harness_records::Label(pattern.space.clone());
+    world.write_profiles();
+    world.configure(&json!({"gateways":{"kit":{"service":world.profile.ceiling}}}));
+    let mut worker = pattern.start(&world, 2, 30_000);
+    let result = worker.event(RESULT);
+    pattern.check_arguments(&worker, &result, "\"done\"");
+    let event = turn_started(&world);
+    let label = &first_part(&event).raw.as_ref().unwrap().label.0;
+    let named = json!(label.confidentiality).to_string();
+    assert!(named.contains("space_reader"), "{named}");
+    assert!(named.contains(did(1).as_str()), "{named}");
+    worker.reply(&result, true);
+    worker.stop();
 }
 
 #[test]
@@ -739,6 +857,9 @@ fn run_27_a_burst_waits_for_a_free_run_before_claiming_more() {
     let next = worker.event(CLAIM);
     assert!(pattern.apply(&mut worker, &next, ""));
     assert!(world.gateway.wait_for_step(8, LIMIT));
+    // The first run is over, and the stop leaves the others as they are.
+    worker.stop();
+    assert_eq!(in_flight(&world), 8);
 }
 
 #[test]

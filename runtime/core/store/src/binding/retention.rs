@@ -115,6 +115,7 @@ impl Store {
     // Readers are already paused. Each bounded commit uses the same WAL
     // guard as a batch, with a synchronous checkpoint at the final barrier.
     fn maintenance<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+        self.check_copies()?;
         if self.wal_at_high_water()? {
             self.truncate_wal()?;
         }

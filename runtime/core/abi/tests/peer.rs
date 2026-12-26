@@ -8,7 +8,7 @@ use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{PlanHash, RelationId, UnavailableReason},
 };
-use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_kernel::{Atom, CommandCapture, IntegrityAtom, Label};
 use commonfabric_core_store::schema::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +16,21 @@ fn readers(people: &[&str]) -> Label {
     Label {
         confidentiality: vec![people.iter().map(|p| Atom::User((*p).into())).collect()],
         integrity: vec![],
+    }
+}
+
+/// The label of a text that Alice gave as a command by a press (LABEL-129).
+fn commanded() -> Label {
+    let capture = CommandCapture {
+        kernel_name: "commonfabric-server".into(),
+        subject: "alice".into(),
+        surface: "bakery".into(),
+        event_id: "e1".into(),
+        value_digest: [7; 32],
+    };
+    Label {
+        integrity: vec![IntegrityAtom::PromptSlotBound(capture.into())],
+        ..readers(&["alice"])
     }
 }
 
@@ -87,7 +102,7 @@ fn image() -> Image {
                     wrapped: false,
                     reason: None,
                     value: Some(Value::text(&"Kettle".into())),
-                    labels: vec![readers(&["alice"])],
+                    labels: vec![commanded()],
                     references: [([2; 32], RelationId(4)), ([1; 32], RelationId(3))]
                         .into_iter()
                         .collect(),
@@ -121,6 +136,7 @@ fn requests() -> Vec<Request> {
             export_names: BTreeSet::from(["title".into(), "[UI]".into()]),
             last_cut: None,
             arguments: None,
+            open_levels: None,
         }),
         Request::Watch(Watch {
             watch_id: 0,
@@ -132,6 +148,7 @@ fn requests() -> Vec<Request> {
                 position: 3,
             }),
             arguments: Some(QueryArguments::new(vec![1, 2, 3])),
+            open_levels: Some(3),
         }),
         Request::Renew { seq: 9 },
         Request::Unwatch { watch_id: 9 },
@@ -277,6 +294,31 @@ fn t_xspace_18_unknown_fields_survive_or_fail() {
         extensions: BTreeMap::from([(2, vec![])]),
     };
     assert!(known.encode().is_err());
+}
+
+/// The open levels take one byte. A source that knows the field refuses any
+/// other length, and does not count from a part of it.
+#[test]
+fn t_xspace_59_a_watch_states_its_open_levels_in_one_byte() {
+    let watch = |levels: Vec<u8>| {
+        envelope(
+            97,
+            &[
+                (1, 7u64.to_le_bytes().to_vec()),
+                (2, vec![4; 32]),
+                (3, [&[1, 0, 0, 0, 1, 0, 0, 0][..], b"t"].concat()),
+                (FIRST_ADVISORY_TAG, levels),
+            ],
+        )
+    };
+    let read = Framed::<Request>::decode(&watch(vec![16])).unwrap();
+    let Request::Watch(open) = read.message else {
+        panic!("{read:?}")
+    };
+    assert_eq!(open.open_levels, Some(16));
+    for levels in [vec![], vec![16, 0]] {
+        assert!(Framed::<Request>::decode(&watch(levels)).is_err());
+    }
 }
 
 #[test]

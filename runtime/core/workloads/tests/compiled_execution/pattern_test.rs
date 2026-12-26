@@ -143,8 +143,8 @@ export const roles=test("roles",t=>{
   const s=Tasting({title:"poll"});
   return [
     t.stranger("outside").sends(s.suggest,{flavor:"pear"}).refused("not-found"),
-    reader.sends(s.vote,{flavor:"pear"}).refused("policy"),
-    sender.sends(s.vote,{flavor:"fig"}).refused("policy"),
+    reader.sends(s.vote,{flavor:"pear"}).refused("role"),
+    sender.sends(s.vote,{flavor:"fig"}).refused("not-found"),
     sender.sends(s.suggest,{flavor:"fig"}),
     reader.sees(s.tally,including([{name:"fig"}])),
     ada.sees(s.flavors,["fig"])
@@ -277,14 +277,16 @@ fn reviewed_chain_checks_each_copy_before_publication() {
     type State = {
         saved: Cfc<TrustedActionWriteWithIntegrity<Default<string,"">,typeof save,"Save","SaveSurface",["SaveSurface"]>,{ownerPrincipal:CurrentPrincipal}>;
         receipt: TrustedActionUiContract<Default<string,"">,"Save","SaveSurface">;
+        repeated: TrustedActionUiContract<RequiresIntegrity<Default<string,"">,["SaveSurface"]>,"Save","SaveSurface">;
         reviewed: TrustedActionWriteWithIntegrity<RequiresIntegrity<Default<string,"">,["SaveSurface"]>,typeof review,"Review","ReviewSurface",["ReviewSurface","Rendered"]>;
         published: TrustedActionWriteWithIntegrity<RequiresIntegrity<Default<string,"">,["ReviewSurface","Rendered"]>,typeof publish,"Publish","PublishSurface",["PublishSurface"]>;
         attempts: Default<number,0>;
     };
     const save = handler<{title:string},State>((e,s)=>{s.attempts+=1;s.receipt=e.title;s.saved=e.title;});
+    const repeat = handler<{},State>((_,s)=>{s.repeated=s.saved;});
     const review = handler<{},State>((_,s)=>{s.reviewed=s.saved;});
     const publish = handler<{},State>((_,s)=>{s.published=s.reviewed;});
-    export default pattern((s:PatternState<State>)=>({save:save(s),review:review(s),publish:publish(s),published:s.published,attempts:s.attempts,receipt:s.receipt}));"#;
+    export default pattern((s:PatternState<State>)=>({save:save(s),repeat:repeat(s),review:review(s),publish:publish(s),published:s.published,repeated:s.repeated,attempts:s.attempts,receipt:s.receipt}));"#;
     let test = r#"import {test} from "@commonfabric/pattern-language/test";
     import App from "./main.tsx";
     export const chain=test("reviewed edits", t=>{
@@ -301,6 +303,10 @@ fn reviewed_chain_checks_each_copy_before_publication() {
         a.reviews(s.save,{title:"draft"},"Save","SaveSurface",["SaveSurface"]),
         a.sees(s.attempts,1),
         a.sees(s.receipt,"draft"),
+        // `saved` already has the certificate that a press gives `repeated`.
+        a.sends(s.repeat,{}).refused("policy"),
+        a.reviews(s.repeat,{},"Save","SaveSurface",["SaveSurface"]),
+        a.sees(s.repeated,"draft"),
         a.reviews(s.publish,{},"Publish","PublishSurface",["PublishSurface"]).refused("not-found"),
         a.reviews(s.review,{},"Review","ReviewSurface",["ReviewSurface"]).refused("evidence"),
         a.reviews(s.review,{},"Review","ReviewSurface",["Rendered","ReviewSurface"]).refused("evidence"),
@@ -676,6 +682,38 @@ export const chat=test("review required",t=>{
         None,
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_dialog_tool_can_return_a_value_that_is_missing() {
+    for (input, title) in [("known", "known"), ("other", "other")] {
+        let report = run(
+            r#"import {pattern,handler,llmDialog,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={title:Default<string,"draft">};
+const rename=handler<{input:string},State>(({input},s)=>{s.title=input;return input==="known" ? "Known" : undefined;});
+export default pattern((s:PatternState<State>)=>{
+ const update=rename(s);
+ const d=llmDialog({tools:{rename:update}});
+ return {addMessage:d.addMessage,update,pending:d.pending,title:s.title};
+});"#,
+            &r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const chat=test("missing result",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+   mock("model",{ok:'{"text":"go","calls":[{"name":"rename","input":"INPUT"}]}'}),
+   mock("model",{ok:'{"text":"done"}'}),
+   a.sends(p.addMessage,{text:"hi"}),wait(1),a.sees(p.title,"TITLE")
+ ];
+});"#
+                .replace("INPUT", input)
+                .replace("TITLE", title),
+            1,
+            None,
+        );
+        assert_eq!(report.kind, ResultKind::Passed, "{input}: {report}");
+    }
 }
 
 #[test]

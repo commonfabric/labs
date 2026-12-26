@@ -1115,9 +1115,18 @@ async fn build_asset(State(state): State<Arc<HttpState>>, request: Request) -> R
     )
         .into_response();
     if let Some(policy) = &asset.policy {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy.clone());
+        // Opening a page tells no other site where it was opened from, and the
+        // browser looks up the host of a link only for a press (CLIENT-110).
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        headers.insert(
+            header::X_DNS_PREFETCH_CONTROL,
+            HeaderValue::from_static("off"),
+        );
     }
     if gzip {
         response
@@ -2143,6 +2152,20 @@ async fn open_turn(
     (!directory.fenced(space)).then_some(turn)
 }
 
+/// The answer for a space whose turn gave nothing: `otherwise`, unless the
+/// space could not open.
+fn without_space(
+    directory: &crate::directory::Shared,
+    space: [u8; 32],
+    otherwise: StatusCode,
+) -> Response {
+    if directory.fenced(space) {
+        unavailable()
+    } else {
+        otherwise.into_response()
+    }
+}
+
 /// Tells an HTTP client to repeat its request.
 fn unavailable() -> Response {
     (
@@ -2186,8 +2209,9 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     let Some(turn) = open_turn(&directory, space).await else {
         return unavailable();
     };
+    let host = directory.clone();
     match state
-        .lookup(move || directory.upload(turn, &peer, media, &bytes))
+        .lookup(move || host.upload(turn, &peer, media, &bytes))
         .await
     {
         Ok(Ok(Some(Ok(result)))) => {
@@ -2195,7 +2219,7 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
         }
         Ok(Ok(Some(Err(())))) => StatusCode::TOO_MANY_REQUESTS.into_response(),
         Ok(Err(_refusal)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        _ => StatusCode::FORBIDDEN.into_response(),
+        _ => without_space(&directory, space, StatusCode::FORBIDDEN),
     }
 }
 
@@ -2317,9 +2341,10 @@ async fn bootstrap(
     let Some(turn) = open_turn(&directory, id).await else {
         return unavailable();
     };
-    match state.lookup(move || directory.bootstrap(turn, &peer)).await {
+    let host = directory.clone();
+    match state.lookup(move || host.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
+        _ => without_space(&directory, id, StatusCode::NOT_FOUND),
     }
 }
 

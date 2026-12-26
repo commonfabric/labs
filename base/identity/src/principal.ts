@@ -137,6 +137,22 @@ function isStatement(payload: Uint8Array) {
 }
 
 /**
+ * Returns the bytes a `COSE_Sign1` signature over `statement` covers.
+ *
+ * @throws {Error} For a statement in the reserved namespace. The
+ *   `Sig_structure` around the statement would otherwise hide its first bytes
+ *   from the check a signer makes.
+ */
+export function coseSigningInput(
+  statement: Uint8Array,
+): Uint8Array<ArrayBuffer> {
+  if (isStatement(statement)) {
+    throw new Error("Unsupported identity statement");
+  }
+  return coseToBeSigned(statement);
+}
+
+/**
  * Holds a signing key and the identifier derived from its public key. Every
  * statement of the row protocol is signed under the empty FIPS 204 context:
  * the algorithm binds a signature to the key that made it, and a verifier
@@ -189,17 +205,13 @@ export class SigningKey {
    * it or not.
    *
    * @throws {Error} For a statement in the reserved namespace, as `sign()`
-   *   does. The `Sig_structure` around the statement would otherwise hide
-   *   its first bytes from that check.
+   *   does.
    */
   signCose(
     statement: Uint8Array,
     deterministic = false,
   ): Uint8Array<ArrayBuffer> {
-    if (isStatement(statement)) {
-      throw new Error("Unsupported identity statement");
-    }
-    return this.sign(coseToBeSigned(statement), deterministic);
+    return this.sign(coseSigningInput(statement), deterministic);
   }
 
   /**

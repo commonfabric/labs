@@ -1,9 +1,13 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
-import type { PendingEvents } from "../../client/src/host/pending-events.ts";
-import { changedReview } from "@commonfabric/client";
+import {
+  type PendingEvents,
+  PendingEventsStore,
+} from "../../client/src/host/pending-events.ts";
+import { changedReview, type UnseenReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
+import { spy, stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -23,7 +27,12 @@ import {
   jws,
   readCoseSign1,
 } from "@commonfabric/client/protocol";
-import { describe, it } from "@commonfabric/test-support/test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 
 import {
   assetPath,
@@ -36,6 +45,7 @@ import {
   decodeRevocation,
   descriptionStatement,
   detachDelegation,
+  DeviceKey,
   encodeDelegation,
   fullScope,
   issueDelegation,
@@ -55,10 +65,12 @@ import {
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   DirectoryBusy,
+  drawingFor,
   exchangeGenesis,
   guestChannel,
   hostChannel,
   interfaceView,
+  mountAddress,
   type RecoveryPeer,
   RowSession,
   signGenesis,
@@ -145,6 +157,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
   const listening = Promise.withResolvers<void>();
   const genesis = Promise.withResolvers<Bytes | undefined>();
   const closed = Promise.withResolvers<void>();
+  const renewed = Promise.withResolvers<string | undefined>();
+  let signingKey: Bytes | undefined;
   class Handshake extends EventTarget {
     override addEventListener(
       ...args: Parameters<EventTarget["addEventListener"]>
@@ -164,9 +178,19 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     },
     send(bytes: Bytes) {
       const open = decodeControl(bytes);
+      if (open.kind === "renew" && signingKey) {
+        const statement = encoder.encode("cf-row/renew-v2\0");
+        renewed.resolve(verifyCose(
+          signingKey,
+          Uint8Array.of(...statement, ...nonce),
+          open.signature,
+        ));
+        return;
+      }
       if (open.kind !== "open" || open.clientKind !== "engine") {
         throw new Error("Expected engine proof");
       }
+      signingKey = open.signingKey;
       genesis.resolve(open.home);
       deliver(boundWelcome(
         {
@@ -198,6 +222,8 @@ async function handshake(root = new SigningKey(), lifetimeMs = 30_000n) {
     listening: listening.promise,
     genesis: genesis.promise,
     closed: closed.promise,
+    /** The key that signed the renewal, as an identifier. */
+    renewed: renewed.promise,
     device,
     deliver,
     welcome: () =>
@@ -307,6 +333,7 @@ function run(
   const submit = () =>
     events.forEach((event, i) => original.submit(event, "Action " + i));
   return {
+    server,
     open,
     peer,
     original,
@@ -338,19 +365,64 @@ function first(generation: bigint, subId = 1): FirstMessage {
   };
 }
 
+const unseen = (unseen: UnseenReview["unseen"], value?: string) =>
+  ({ class: "evidence", unseen, value }) satisfies UnseenReview;
+
 describe("Compiled-row shell", () => {
   it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
+      "The page changed while you pressed. Look again and press once more.",
+    );
+    expect(refusalMessage(unseen("covered"))).toBe(
+      "Nothing happened, because a part of this control is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("covered", " 20 euros\n to Ana "))).toBe(
+      "Nothing happened, because “20 euros to Ana” is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("away", "a".repeat(80)))).toBe(
+      `Nothing happened, because “${
+        "a".repeat(59)
+      }…” was out of view. Look at it and press once more.`,
+    );
+    expect(refusalMessage({ class: "evidence" })).toBe(
       "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
-      "The action could not be completed (guard).",
+      "Something changed at the same time. Look again and try once more.",
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "Choose a room",
     );
+    expect(refusalMessage({ class: "evidence" })).toBe(
+      "The page changed before this action arrived. Check the page and try again.",
+    );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
+    );
+  });
+
+  it("says who may act, and tells a missing sign-in from a missing right", () => {
+    expect(refusalMessage({ class: "role", case: "owner" })).toBe(
+      "Only an owner of this space can do this.",
+    );
+    expect(refusalMessage({ class: "role", case: "writer" })).toBe(
+      "Only people who can edit this space can do this.",
+    );
+    expect(refusalMessage({ class: "session", case: "ended" })).toBe(
+      "You were signed out. Sign in to continue.",
+    );
+    expect(refusalMessage({ class: "session", case: "scope" })).toBe(
+      "The access that this session was given does not cover this action.",
+    );
+    expect(refusalMessage({ class: "unsupported", case: "branch" })).toBe(
+      "This action is not supported yet.",
+    );
+    // A later server can state something that this page does not know.
+    expect(refusalMessage({ class: "role" })).toBe(
+      "Your role in this space does not allow this.",
+    );
+    expect(refusalMessage({ class: "session" })).toBe(
+      "This session cannot do this.",
     );
   });
 
@@ -393,6 +465,14 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    // The page draws the server's changes before its worker is ready.
+    const drawn = interfaceView(page, api)!;
+    expect(drawn.includeChanges).toBe(true);
+    expect(drawingFor(drawn, ["first-view", "first-drawing"])).toEqual(drawn);
+    const plain = { ...drawn, includeChanges: false };
+    expect(drawingFor(drawn, ["first-view"])).toEqual(plain);
+    expect(drawingFor(drawn)).toEqual(plain);
+    expect(drawingFor(plain, ["first-drawing"])).toEqual(plain);
     const wrapped: Described = {
       ...api,
       delegated: true,
@@ -642,6 +722,79 @@ describe("Compiled-row shell", () => {
     await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
   });
 
+  it("sends no proof on a socket that closed while the device signed it", async () => {
+    const { server, device, socket, listening, welcome } = await handshake();
+    using opened = spy(device, "open");
+    using sent = spy(socket, "send");
+    const pending = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    socket.close();
+
+    await expect(pending).rejects.toThrow(DeviceHandshakeInterrupted);
+    await opened.calls[0].returned;
+    expect(sent.calls).toHaveLength(0);
+  });
+
+  it("renews a device session with the device's key halfway to its end", async () => {
+    const { server, device, socket, listening, renewed, welcome } =
+      await handshake();
+    using time = new FakeTime();
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    welcome();
+    await opening;
+
+    time.tick(15_000);
+
+    expect(await renewed).toBe(device.did);
+    socket.close();
+  });
+
+  it("rejects a mount that cannot open, and does not call that a lost connection", async () => {
+    const { server, device, socket, listening } = await handshake();
+    const connections: boolean[] = [];
+    const drawn = ["Loading"];
+    const element = (isConnected: boolean) =>
+      ({
+        isConnected,
+        replaceChildren: () => drawn.splice(0),
+      }) as unknown as HTMLElement;
+    const options = {
+      deployment: server,
+      device,
+      assets: { worker: "/worker.js", wasm: "/core.wasm" },
+      onConnectionChange: (connected: boolean) => connections.push(connected),
+    };
+    const address = "cf://" + origin.host + "/" + device.principal;
+    await expect(
+      mountAddress(
+        element(true),
+        "cf://other.invalid/" + device.principal,
+        options,
+      ),
+    ).rejects.toThrow("The address is not on this deployment");
+    await expect(mountAddress(element(false), address, options)).rejects
+      .toThrow("The element is not in a page");
+    expect(drawn).toEqual(["Loading"]);
+    const opening = mountAddress(element(true), address, options);
+    await listening;
+    socket.close();
+    await expect(opening).rejects.toThrow(DeviceHandshakeInterrupted);
+    expect(drawn).toEqual([]);
+    expect(connections).toEqual([]);
+  });
+
   it("rejects a device welcome that arrives before the challenge", async () => {
     const { server, device, socket, listening, deliver } = await handshake();
     const pending = connectDevice(
@@ -723,6 +876,55 @@ describe("Compiled-row shell", () => {
       ]
     ) expect(await port.receive(message)).toEqual({ kind: "refused" });
     expect(went).toEqual([]);
+  });
+
+  it("asks the device for one delegation and hides why it fails", async () => {
+    const statement = { payload: Uint8Array.of(7) };
+    const asked: unknown[] = [];
+    let fails = false;
+    const bindings = {
+      navigate() {},
+      device: {
+        delegate(...input: unknown[]) {
+          asked.push(input);
+          return fails
+            ? Promise.reject(new Error("sensitive diagnostics"))
+            : Promise.resolve(statement);
+        },
+      } as unknown as DeviceIdentity,
+      prompt: () => Promise.reject(new Error("Unexpected prompt")),
+      record: () => Promise.reject(new Error("Unexpected record")),
+      lifetimeMs: 1000n,
+    };
+    const request = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: Uint8Array.of(1),
+      signature: Uint8Array.of(2),
+    };
+    const { kind: _, ...input } = request;
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(await port.receive(request)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    expect(asked).toEqual([[
+      {
+        ...input,
+        origin: "https://host.invalid",
+        challenge: port.challenge,
+        lifetimeMs: 1000n,
+      },
+      bindings.prompt,
+      bindings.record,
+    ]]);
+    expect(await port.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(1);
+
+    fails = true;
+    const other = hostChannel("https://host.invalid", bindings);
+    expect(await other.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(2);
   });
 
   it("locates a guest holder on the page's origin only where one is named", () => {
@@ -848,6 +1050,153 @@ describe("Compiled-row shell", () => {
       "Invalid action",
     );
     expect(original.pending).toEqual([]);
+    original.close();
+  });
+
+  it("sends an action again when the server cannot open its space yet", async () => {
+    using time = new FakeTime();
+    const { original, peer, events } = run(disk());
+    let attempts = 0;
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind !== "event") throw new Error("Expected event");
+      return ++attempts === 1
+        ? Promise.reject(new DirectoryBusy(250))
+        : Promise.resolve({
+          kind: "undisclosed",
+          generation: 1n,
+          clientEventId: event.clientEventId,
+        });
+    };
+    await original.boot();
+    const receipt = original.invoke(events[0], "Edit");
+    await time.tickAsync(249);
+    expect([attempts, original.pending.length]).toEqual([1, 1]);
+    await time.tickAsync(1);
+    expect((await receipt).kind).toBe("undisclosed");
+    expect(attempts).toBe(2);
+    original.close();
+  });
+
+  it("answers a call whose action goes with an earlier one", async () => {
+    const { original, peer, events } = run(disk());
+    peer.send = () => true;
+    await original.boot();
+    const first = original.invoke(events[0], "Edit");
+    const later = original.invoke(events[1], "Edit");
+    expect(original.discard("e1")).toBe(2);
+    expect((await first).kind).toBe("rejected");
+    expect(await later).toEqual({
+      kind: "rejected",
+      clientEventId: "e2",
+      reason: { class: "dependency" },
+    });
+    original.close();
+  });
+
+  it("answers a call whose action goes with an earlier one after a reconnection", async () => {
+    const { original, peer, events } = run(disk());
+    peer.report = () => {};
+    peer.send = () => true;
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: {
+          kind: "refused",
+          clientEventId,
+          generation: 1n,
+          reason: { class: "handler", detail: "No" },
+        },
+      });
+    await original.boot();
+    const first = original.invoke(events[0], "Edit");
+    const later = original.invoke(events[1], "Edit");
+    await original.reconnected();
+    expect((await first).kind).toBe("refused");
+    expect(original.pending).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(await Promise.race([later, undefined])).toEqual({
+      kind: "rejected",
+      clientEventId: "e2",
+      reason: { class: "dependency" },
+    });
+    original.close();
+  });
+
+  it("reports the saved actions before there is a connection", async () => {
+    const storage = disk();
+    const { original, peer, events, server } = run(storage);
+    const saved = new PendingEventsStore(
+      server.identity,
+      "actor",
+      "tab",
+      storage,
+    );
+    saved.track(events[0], "Edit");
+    await saved.persist();
+
+    peer.connect = () => new Promise(() => {});
+    const seen: number[] = [];
+    original.watch(() => seen.push(original.waiting.length));
+    original.boot();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(seen).toEqual([1]);
+    original.close();
+  });
+
+  it("gives up one waiting action with those that depend on it, and sends the others", async () => {
+    using time = new FakeTime(1000);
+    const { original, peer, events } = run(disk());
+    const sent: string[] = [];
+    peer.send = (bytes) => {
+      const event = decodeClientMessage(bytes);
+      if (event.kind === "event") sent.push(event.clientEventId);
+      return true;
+    };
+    const shown: EventOutcome[] = [];
+    const detach = original.attach((outcome) => shown.push(outcome));
+    let changes = 0;
+    original.watch(() => changes++);
+    await original.boot();
+    expect(original.waiting).toEqual([]);
+    // The second action depends on the first.
+    for (const event of events) original.submit(event, "Edit");
+    original.submit(
+      { ...events[2], clientEventId: "e4", space: "cc" },
+      "Elsewhere",
+    );
+    await original.settle({
+      kind: "busy",
+      clientEventId: "e1",
+      retryAfterMs: 30_000,
+    });
+    time.tick(500);
+    // The first one waits after its answer, and the third one behind it.
+    expect(original.hasUnsent).toBe(true);
+    const [here, elsewhere] = original.waiting;
+    expect([here.space, here.first.clientEventId, here.count, here.since])
+      .toEqual(["aa", "e1", 3, 1000]);
+    expect([elsewhere.space, elsewhere.count]).toEqual(["cc", 1]);
+    expect(changes).toBeGreaterThan(0);
+
+    sent.length = 0;
+    changes = 0;
+    expect(original.discard("e1")).toBe(2);
+    expect(sent).toEqual(["e3"]);
+    expect(shown.map(({ kind, clientEventId }) => [kind, clientEventId]))
+      .toEqual([["rejected", "e1"]]);
+    expect([original.discarded("e1"), original.discarded("e3")]).toEqual([
+      true,
+      false,
+    ]);
+    expect(original.waiting.map(({ count }) => count)).toEqual([1, 1]);
+    // Both are on their way.
+    expect(original.hasUnsent).toBe(false);
+    expect(changes).toBeGreaterThan(0);
+
+    detach();
+    expect(original.discard("e1")).toBe(0);
+    expect(shown).toHaveLength(1);
     original.close();
   });
 
@@ -1081,8 +1430,7 @@ describe("Compiled-row shell", () => {
     const data = await savedDevice(storage);
     expect(data.chain).toEqual(records);
     expect(data.principal).toBe(root.did);
-    expect(data.deviceSeed).not.toEqual(seed);
-    const device = new SigningKey(data.deviceSeed);
+    const device = DeviceKey.restore(data.deviceKey);
     const link = decodeDelegation(records[0]);
     expect(link.kind).toBe("represents");
     expect(
@@ -1096,7 +1444,7 @@ describe("Compiled-row shell", () => {
     ).toBe(root.did);
     const restored = (await DeviceIdentity.restore(storage))!;
     const nonce = new Uint8Array(16);
-    const handshake = restored.open(origin, server.did, {
+    const handshake = await restored.open(origin, server.did, {
       kind: "challenge",
       identity: server.did,
       nonce,
@@ -1139,7 +1487,7 @@ describe("Compiled-row shell", () => {
       verifyCose(
         device.publicKey,
         Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
-        restored.renew(nonce).signature,
+        (await restored.renew(nonce)).signature,
       ),
     ).toBe(device.did);
     expect(prompts).toBe(1);
@@ -1158,18 +1506,32 @@ describe("Compiled-row shell", () => {
     expect(prompts).toBe(2);
     const key = "cf.row.device.v1";
     await DeviceIdentity.unlink(storage);
+    const oldSeed = crypto.getRandomValues(new Uint8Array(32));
+    const old = new SigningKey(oldSeed);
+    const statement = encodeDelegation(issueDelegation(new SigningKey(seed), {
+      ...link,
+      delegate: old.did,
+    }));
     storage.setItem(
       key,
       JSON.stringify({
-        ...data,
-        deviceSeed: data.deviceSeed.toHex(),
-        chain: [records[0].toBase64()],
+        principal: root.did,
+        deviceSeed: oldSeed.toHex(),
+        chain: [statement.toBase64()],
       }),
     );
-    expect((await DeviceIdentity.restore(storage))?.principal).toBe(root.did);
+    expect((await DeviceIdentity.restore(storage))?.did).toBe(old.did);
     expect(storage.getItem(key)).toBeNull();
-    expect(await savedDevice(storage)).toEqual(data);
-    await binaryRecords(storage).write(key, { ...data, deviceSeed: seed });
+    const moved = await savedDevice(storage);
+    expect(moved.principal).toBe(root.did);
+    expect(moved.chain).toEqual([statement]);
+    expect(DeviceKey.restore(moved.deviceKey).did).toBe(old.did);
+    // A record whose link names another key opens nothing.
+    await binaryRecords(storage).write(key, {
+      principal: root.did,
+      deviceSeed: seed,
+      chain: moved.chain,
+    });
     await expect(DeviceIdentity.restore(storage)).rejects.toThrow();
     storage.setItem(key, "unreadable");
     await DeviceIdentity.unlink(storage);
@@ -1338,6 +1700,110 @@ describe("Compiled-row shell", () => {
     expect(test.snapshots).toEqual([]);
   });
 
+  describe("a browser core that cannot read a plan", () => {
+    const old = "/assets/old/commonfabric_core_wasm.wasm";
+    beforeEach(() => sessionStorage.clear());
+    afterEach(() => sessionStorage.clear());
+
+    const unreadable = new Error("Refused", { cause: "invalid_plan" });
+    const message = "This page needs another version of Common Fabric";
+    /** Hands `error` to a page with the core at `core`, and tells what it does. */
+    async function handled(
+      session: RowSession,
+      core = old,
+      error: unknown = unreadable,
+      readyState: number | null = WebSocket.OPEN,
+    ) {
+      const done: string[] = [];
+      const connection = {
+        socket: { readyState } as unknown as WebSocket,
+        update() {
+          done.push("update");
+          return Promise.resolve();
+        },
+      };
+      await session.errors(
+        core,
+        () => readyState === null ? undefined : connection,
+        (error) => done.push(String(error)),
+      )(error);
+      return done;
+    }
+
+    it("loads a newer build once for each journal", async () => {
+      const { original, peer, server } = run(disk());
+      expect(await handled(original)).toEqual(["update"]);
+      // The build did not help, so the page does not load it again.
+      expect(await handled(original)).toEqual([
+        expect.stringContaining(message),
+      ]);
+      const other = new RowSession(server, "actor", "other", peer, disk());
+      expect(await handled(other)).toEqual(["update"]);
+    });
+
+    it("shows a message if the newest build has the same core", async () => {
+      const { original, server } = run(disk());
+      const { path } = server.manifest.files.find((f) =>
+        f.name === "commonfabric_core_wasm.wasm"
+      )!;
+      expect(await handled(original, path)).toEqual([
+        expect.stringContaining(message),
+      ]);
+    });
+
+    it("shows a message if the newest build cannot be verified", async () => {
+      const { original } = run(disk(), true);
+      expect(await handled(original)).toEqual([
+        expect.stringContaining(message),
+      ]);
+    });
+
+    for (
+      const [state, connection] of [
+        ["has closed", null],
+        ["reconnects", WebSocket.CLOSED],
+      ] as const
+    ) {
+      it(`does nothing for a page that ${state}`, async () => {
+        const { original } = run(disk());
+        expect(await handled(original, old, unreadable, connection))
+          .toEqual([]);
+        // The page that follows it can still load the build.
+        expect(await handled(original)).toEqual(["update"]);
+        sessionStorage.clear();
+        const { original: unverified } = run(disk(), true);
+        expect(await handled(unverified, old, unreadable, connection))
+          .toEqual([]);
+      });
+    }
+
+    it("reports every other error as it is", async () => {
+      const { original } = run(disk());
+      expect(await handled(original, old, new Error("Other"))).toEqual([
+        "Error: Other",
+      ]);
+    });
+
+    it("ends its session as a server does that needs a newer build", async () => {
+      const { server, device, socket, listening, welcome } = await handshake();
+      const ended: string[] = [];
+      const opening = connectDevice(
+        server,
+        device,
+        device.principal,
+        (message) => {
+          ended.push(message.kind + " " + message.reason);
+          return Promise.resolve();
+        },
+      );
+      await listening;
+      welcome();
+      await (await opening).update();
+      expect(ended).toEqual(["closing features"]);
+      expect(socket.readyState).toBe(WebSocket.CLOSED);
+    });
+  });
+
   it("retains new actions in memory when private storage throws on read", async () => {
     const storage = disk();
     storage.read = () => {
@@ -1362,6 +1828,33 @@ describe("Compiled-row shell", () => {
     expect(moved).toBe(false);
     expect(order).toEqual(["regression aa", "fresh aa"]);
     expect(original.baseline("aa", 1)).toBeUndefined();
+  });
+
+  it("follows the positions of a frame and drops refused and released baselines", async () => {
+    const { original, order } = run(disk());
+    for (const subId of [1, 2, 3]) {
+      await original.receive("aa", first(1n, subId));
+    }
+    const moved = { generation: 1n, space: 9n };
+    const applied = await original.receive("aa", {
+      ...first(1n),
+      kind: "frame",
+      deltas: [{ subId: 1, positions: moved, delta: Uint8Array.of(5) }],
+      refusals: [{ subId: 2, requestId: 7, code: "not-found" }],
+      outcomes: [],
+    });
+    expect(applied).toBe(true);
+    original.releaseBaseline("aa", 3);
+    expect([1, 2, 3].map((subId) => original.baseline("aa", subId)))
+      .toEqual([Uint8Array.of(77), undefined, undefined]);
+    // The next image starts below the frame's position, so it is a regression.
+    expect(
+      await original.receive("aa", {
+        ...first(1n),
+        positions: { ...moved, space: 8n },
+      }),
+    ).toBe(false);
+    expect(order).toEqual(["regression aa", "fresh aa"]);
   });
 
   for (const kind of ["first", "frame"]) {
@@ -1592,17 +2085,20 @@ describe("T-SHARE-14 room creation", () => {
 
     // 2. Persistent busy refusals stop once maxWaitMs expires.
     {
-      let attempts = 0;
+      using time = new FakeTime();
+      // `FakeTime` leaves the monotonic clock alone.
+      using _now = stub(performance, "now", () => Date.now());
+      const sent: number[] = [];
       const messages: unknown[] = [];
       const fakeSocket = {
         readyState: WebSocket.OPEN,
         send(bytes: Bytes) {
-          attempts++;
+          sent.push(Date.now() - time.start);
           const decoded = decodeSpaceMessage(bytes);
           if (decoded.kind !== "create") throw new Error("Expected create");
           messages.push({
             kind: "refusal",
-            seq: BigInt(attempts),
+            seq: BigInt(sent.length),
             subId: 0,
             requestId: decoded.requestId,
             reason: "busy",
@@ -1616,7 +2112,8 @@ describe("T-SHARE-14 room creation", () => {
         messages,
         receive: (index: number) => Promise.resolve(messages[index]),
       } as unknown as Parameters<typeof exchangeGenesis>[1];
-      await expect(
+      let waiting = true;
+      const ended = expect(
         exchangeGenesis(
           fakeSocket,
           fakeDriver,
@@ -1628,8 +2125,15 @@ describe("T-SHARE-14 room creation", () => {
           undefined,
           { maxWaitMs: 35 },
         ),
-      ).rejects.toThrow(DirectoryBusy);
-      expect(attempts).toBeGreaterThanOrEqual(2);
+      ).rejects.toThrow(DirectoryBusy).finally(() => waiting = false);
+      while (waiting) {
+        if (!await time.nextAsync() && waiting) {
+          throw new Error("The client waits for an answer that never comes");
+        }
+      }
+      await ended;
+      expect(sent).toEqual([0, 10, 20, 30]);
+      expect(Date.now() - time.start).toBe(35);
     }
   });
 

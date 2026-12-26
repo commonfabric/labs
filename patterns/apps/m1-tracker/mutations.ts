@@ -185,6 +185,9 @@ export function decisionActivityBody(
   return `Updated decision ${id} to ${status}`;
 }
 
+/** The fields of the editor, which all views of one browser tab share. */
+type Editor = "draftId" | "draftStatus" | "draftNote";
+
 function isOlderTimestamp(candidate: string, current: string): boolean {
   if (current === "") return false;
   return candidate < current;
@@ -585,9 +588,10 @@ export const publishTopicsSnapshotHandler = handler<
   });
 });
 
+/** Tracks a topic, or changes a tracked one, and empties the caller's editor. */
 export const addTopicHandler = handler<
   AddTopicEvent,
-  Pick<M1TrackerState, "trackedTopics" | "activity">
+  Pick<M1TrackerState, "trackedTopics" | "activity" | Editor>
 >((
   { number, label: rawLabelArg, role: rawRoleArg },
   state,
@@ -609,6 +613,9 @@ export const addTopicHandler = handler<
     actor: issuer,
     at: time,
   });
+  state.draftId = "";
+  state.draftStatus = "";
+  state.draftNote = "";
 });
 
 export const removeTopicHandler = handler<
@@ -626,9 +633,10 @@ export const removeTopicHandler = handler<
   }
 });
 
+/** Pins a question to a topic and empties the caller's editor. */
 export const addTopicQuestionHandler = handler<
   AddTopicQuestionEvent,
-  Pick<M1TrackerState, "topicQuestions" | "activity">
+  Pick<M1TrackerState, "topicQuestions" | "activity" | Editor>
 >((
   { topicNumber, question: rawQuestion, note },
   state,
@@ -654,6 +662,9 @@ export const addTopicQuestionHandler = handler<
     actor: issuer,
     at: time,
   });
+  state.draftId = "";
+  state.draftStatus = "";
+  state.draftNote = "";
 });
 
 export const toggleTopicQuestionHandler = handler<
@@ -674,9 +685,10 @@ export const toggleTopicQuestionHandler = handler<
   }
 });
 
+/** Adds a decision and empties the caller's editor. */
 export const addDecisionHandler = handler<
   AddDecisionEvent,
-  Pick<M1TrackerState, "decisions" | "activity">
+  Pick<M1TrackerState, "decisions" | "activity" | Editor>
 >(
   (
     { title: rawTitle, track: rawTrack, context, recommendation, relatedRef },
@@ -705,6 +717,9 @@ export const addDecisionHandler = handler<
       actor: issuer,
       at: time,
     });
+    state.draftId = "";
+    state.draftStatus = "";
+    state.draftNote = "";
   },
 );
 

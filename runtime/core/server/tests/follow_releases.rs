@@ -29,7 +29,7 @@ use commonfabric_core_store::{
     space::AdminChange,
 };
 use commonfabric_core_verify::{PlanRejection, PlanSchema, verify_plan};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use release_cli::{Server, database, did, setup};
 use serde_json::json;
 use std::{fs, path::Path};
@@ -48,6 +48,43 @@ const CONSUMER: &str = r#"
 import {pattern, type PatternState, type Wish} from '@commonfabric/pattern-language';
 type State = {title?: Wish<string,"home","title">};
 export const Page = pattern((s: PatternState<State>) => ({message: s.title ?? "Unavailable"}));
+"#;
+
+/// A board that keeps a card for each entry.
+const BOARD: &str = r#"
+import {handler, once, pattern, UI, type Default, type InstanceRef, type JSX, type PatternState} from '@commonfabric/pattern-language';
+interface Shown {title: string; copy: string; [UI]: JSX.Element}
+interface Entry {name: string; card?: InstanceRef<Shown>}
+type State = {entries: Default<Entry[], []>};
+"#;
+/// The rule of a card reads the name that the card was created with.
+const WITH_CARD: &str = r#"
+type Inside = {name: string; marks: Default<{text: string}[], []>; copy: Default<string, "none">};
+const mark = handler<{text: string}, Inside>(({text}, s) => {s.marks.push({text});});
+const copy = handler<{text: string}, Inside>(({text}, s) => {s.copy = text;});
+const Card = pattern((s: PatternState<Inside>) => {
+    const count = s.marks.length;
+    const event = count > 0 ? {text: s.name + (count > 1 ? " again" : " marked")} : undefined;
+    const send = copy(s);
+    const sent = once(send, event, count);
+    return {
+        title: s.name, copy: s.copy, mark: mark(s), send, pending: sent.pending,
+        [UI]: <b>{s.copy}</b>
+    };
+});
+const add = handler<{name: string}, State>(({name}, s) => {
+    const card: InstanceRef<Shown> = Card({name});
+    s.entries.push({name, card});
+});
+"#;
+const WITHOUT_CARD: &str = r#"
+const add = handler<{name: string}, State>(({name}, s) => {s.entries.push({name});});
+"#;
+const BOARD_PAGE: &str = r#"
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s),
+    entries: s.entries.map(e => ({name: e.name, copy: e.card?.copy ?? "no card"})),
+}));
 "#;
 
 const LIST_ONLY: &str = r#"
@@ -844,8 +881,7 @@ fn an_owner_removes_state_that_setup_supplied() {
     home.assert_reads("notes", 1.0);
 }
 
-/// `ROOT` with a title per person. A collection of instances is the only
-/// field of the state that a space shares, so the title cannot be in it.
+/// `ROOT` with a title per person, so that its space shares no field.
 fn personal() -> String {
     let (before, rest) = ROOT.split_once("title: Confidential<").unwrap();
     let (_, after) = rest.split_once("]>").unwrap();
@@ -905,6 +941,95 @@ fn an_owner_removes_a_collection_of_instances_that_setup_made() {
     let home = home.restart(&cli);
     home.assert_reads("title", "empty");
     home.assert_reads("notes", 1.0);
+}
+
+/// Sets up a home whose space shares a collection of instances and other
+/// state, which one relation declares.
+fn a_home_starts_with_a_collection_beside(source: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut home = RootSpace::home(root, &cli, &with_pieces(source));
+    home.assert_reads("title", "empty");
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    home.assert_reads("title", "Ada");
+    let marked = source
+        .replace(
+            "type State = {",
+            "type State = {mark: Default<string,\"unmarked\">; ",
+        )
+        .replace("title: s.title,", "title: s.title, mark: s.mark,");
+    home.save(&with_pieces(&marked));
+    home.assert_reads("mark", "unmarked");
+    let home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+    home.assert_reads("mark", "unmarked");
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_public_title() {
+    a_home_starts_with_a_collection_beside(&public());
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_title_with_a_policy() {
+    a_home_starts_with_a_collection_beside(ROOT);
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_its_bound_owner() {
+    a_home_starts_with_a_collection_beside(&owned());
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_list_and_a_title() {
+    a_home_starts_with_a_collection_beside(&listed(&public()));
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_list_and_personal_state() {
+    a_home_starts_with_a_collection_beside(&listed(&personal()));
+}
+
+/// The refusal comes before setup makes the home, so another root can be set
+/// up afterwards.
+#[test]
+fn setup_names_a_collection_of_instances_that_a_root_cannot_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let server = Server::start(root, &cli);
+    let one = with_pieces(&personal());
+    let several = one
+        .replace(
+            "pieces: Members<Piece>;",
+            "pieces: Members<Piece>; spares: Members<Piece>;",
+        )
+        .replace(
+            "pieces: s.pieces",
+            "spares: s.spares.map(p => ({name: p.name})), pieces: s.pieces",
+        );
+    let scoped = one.replace("Members<Piece>;", "PerUser<Members<Piece>>;");
+    let setup = ["home", "setup", "main.tsx"];
+    for (source, reason) in [
+        (
+            &several,
+            "the same state has another collection of instances",
+        ),
+        (&scoped, "the space does not share it"),
+    ] {
+        fs::write(root.join("main.tsx"), source).unwrap();
+        let output = server.command(1, &setup).output().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let message = reply["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("entry#Profile.pieces: {reason}")),
+            "{reply}"
+        );
+        assert!(!output.status.success());
+    }
+    fs::write(root.join("main.tsx"), one).unwrap();
+    assert_eq!(server.call(1, &setup)["status"], "committed");
 }
 
 #[test]
@@ -1017,6 +1142,53 @@ async fn a_branch_shows_a_home_whose_added_field_was_written_later() {
             "{scope:?} {reply:?}"
         );
     }
+}
+
+/// Adds a search over texts that a function makes and a part with a plan of its
+/// own to a source from `listed`.
+fn searched(source: &str) -> String {
+    source
+        .replace("import {", "import {searchText, ")
+        .replace(
+            "export const Profile",
+            "const Count = pattern((s: PatternState<{count: number}>) => ({[UI]: <b>{s.count}</b>}));\nexport const Profile",
+        )
+        .replace(
+            "title: s.title,",
+            "title: s.title, hits: searchText(s.notes.map(n => ({text: `note ${n.text}`})), \"first\", {fields: r => [r.text]}).length,",
+        )
+        .replace("</button>", "<Count count={s.notes.length}/></button>")
+}
+
+/// A space that follows a release keeps the plans of its parts with the release.
+#[test]
+fn a_followed_release_indexes_texts_that_a_function_makes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let source = personal();
+    let mut home = RootSpace::home(root, &cli, &source);
+    home.follow_release(&searched(&listed(&source)));
+    home.append("first");
+    let event = "5a".repeat(32);
+    let append = home.export("append");
+    let second = [
+        "call",
+        &append,
+        r#"{"text":"the first again"}"#,
+        "--event-id",
+        &event,
+    ];
+    home.server.call(1, &second);
+    home.assert_reads("notes", 2.0);
+    home.assert_reads("hits", 2.0);
+    let space = home.server.address(&home.path);
+    home.server.call(1, &["undo", &space, &event]);
+    home.assert_reads("notes", 1.0);
+    home.assert_reads("hits", 1.0);
+    let home = home.restart(&cli);
+    home.append("first after a restart");
+    home.assert_reads("hits", 2.0);
 }
 
 #[test]
@@ -1531,6 +1703,120 @@ fn writer_changes_follow_the_installers_auto_or_review_decision() {
                 .any(|link| link.record == admission.record && link.owner_applied == Some(manual))
         );
     }
+}
+
+/// Waits until a view shows `text`.
+async fn until_shown(
+    s: &Server<'_>,
+    (space, instance, view): ([u8; 32], [u8; 32], u32),
+    text: &str,
+) {
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let shows = |bytes: &[u8]| bytes.windows(text.len()).any(|part| part == text);
+    let tab = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let (mut tab, first) =
+        socket::subscription(tab, space.to_vec(), instance.to_vec(), false, view).await;
+    let mut shown = shows(&ServerMessage::First(first).encode().unwrap());
+    while !shown {
+        let update = tokio::time::timeout(std::time::Duration::from_secs(20), tab.next());
+        match update.await.expect("The view did not change") {
+            Some(Ok(Message::Binary(bytes))) => shown = shows(&bytes),
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The instances that a handler created keep the version that they have
+/// (LIFE-15). The space holds that version with the release that brought it.
+#[tokio::test]
+async fn a_followed_release_keeps_a_card_whose_pattern_it_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let file = root.join("main.tsx");
+    fs::write(&file, format!("{BOARD}{WITH_CARD}{BOARD_PAGE}")).unwrap();
+    let s = Server::start(root, &cli);
+    let catalog = s.call(1, &["create"]);
+    let source = catalog["address"].as_str().unwrap();
+    let first = s.call(1, &["save", source, "main.tsx", "--first"]);
+    let lineage = first["lineage"].as_str().unwrap();
+    let lock = first["lock"].as_str().unwrap();
+    fs::write(root.join("lock"), lock).unwrap();
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+
+    let space = s.call(1, &["create"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let follow = ["follow", &space, lineage, "--source", source, "--publisher"];
+    let settings = ["--mode", "auto", "--hold-ms", "0"];
+    s.call(1, &[&follow[..], &[&did(1)], &settings].concat());
+    s.wake(source, lineage, &json!({"current":1}));
+    let app = s.call(1, &["instantiate", &space, lineage]);
+    let app = app["instance"].as_str().unwrap();
+    s.call(1, &["call", &format!("{app}/add"), r#"{"name":"one"}"#]);
+
+    // The server that runs keeps the file locked for writing.
+    let path = database(root, &space);
+    let db =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let card: [u8; 32] = db
+        .query_row("SELECT id FROM linked_instances", [], |row| row.get(0))
+        .unwrap();
+    drop(db);
+    let id = space.rsplit('/').next().unwrap();
+    let id = id
+        .parse::<commonfabric_core_identity::MlDsa65Did>()
+        .unwrap();
+    let view = PlanLock::parse(lock).unwrap().views.active["entry#Card.copy"];
+    let copy = (id.digest(), card, view);
+    let mark = format!("{space}/cfrow1:{}/mark", hex::encode(card));
+    s.call(1, &["call", &mark, r#"{"text":"first"}"#]);
+    until_shown(&s, copy, "one marked").await;
+    let entries = |s: &Server<'_>| {
+        let read = s.call(1, &["read", &s.address(&format!("{app}/entries"))]);
+        read["edits"].to_string()
+    };
+    let shown = entries(&s);
+    assert!(shown.contains("one marked"), "{shown}");
+
+    fs::write(&file, format!("{BOARD}{WITHOUT_CARD}{BOARD_PAGE}")).unwrap();
+    let save = [
+        "save",
+        source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+    ];
+    s.call(1, &[&save[..], &["--revision", "1"]].concat());
+    s.call(1, &["publish", source, lineage, "--base", "1"]);
+    s.wake(source, lineage, &json!({"current":1}));
+    let shown = entries(&s);
+    assert!(shown.contains("one marked"), "{shown}");
+    s.call(1, &["call", &mark, r#"{"text":"second"}"#]);
+    until_shown(&s, copy, "one again").await;
+
+    drop(s);
+    let s = Server::start(root, &cli);
+    let shown = entries(&s);
+    assert!(shown.contains("one again"), "{shown}");
+    s.call(1, &["call", &s.address(&mark), r#"{"text":"third"}"#]);
+    s.call(
+        1,
+        &[
+            "call",
+            &s.address(&format!("{app}/add")),
+            r#"{"name":"two"}"#,
+        ],
+    );
+    let shown = entries(&s);
+    assert!(
+        shown.contains("one again") && shown.contains("no card"),
+        "{shown}"
+    );
 }
 
 // The store can contain a verified predecessor whose child identifies a

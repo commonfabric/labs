@@ -1,14 +1,21 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_exec::wish::Sources;
 use commonfabric_core_exec::wish::{Root, Unavailable, home_space};
 use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
 use std::sync::Arc;
 
 const ID: InputId = InputId(12);
 const FLOOR: PolicyId = PolicyId(0);
+/// The space that a closed wish waits for.
+const HOLDER: [u8; 32] = [9; 32];
 enum Payload {
     Number,
     #[cfg(not(target_arch = "wasm32"))]
     Text(&'static str),
+    /// A field that can be empty. Its policy holds for both cases.
+    #[cfg(not(target_arch = "wasm32"))]
+    Note(Option<&'static str>),
     Profile(&'static str),
     Link,
 }
@@ -33,6 +40,8 @@ impl Root for Source {
                 Payload::Number => Value::Int(*n),
                 #[cfg(not(target_arch = "wasm32"))]
                 Payload::Text(text) => Value::Text(text.into()),
+                #[cfg(not(target_arch = "wasm32"))]
+                Payload::Note(text) => Value::Text(text.unwrap_or_default().into()),
                 Payload::Profile(name) => Value::Record(
                     [(0, Datum::new(Value::Text(name.into()), labels.public()))].into(),
                 ),
@@ -46,17 +55,17 @@ impl Root for Source {
                 data.existence.insert(OFFER, labels.public());
                 data.field_labels.insert((OFFER, KEY), labels.public());
             }
-            data.rows.insert(
-                row,
-                Row {
-                    existence: labels.public(),
-                    fields: [(
-                        KEY,
-                        Datum::new(value, labels.intern(label.clone()).unwrap()),
-                    )]
-                    .into(),
-                },
-            );
+            let label = labels.intern(label.clone()).unwrap();
+            let fields = [(KEY, Datum::new(value, label.clone()))].into();
+            #[cfg(not(target_arch = "wasm32"))]
+            let fields = if let Payload::Note(note) = self.payload {
+                data.field_labels.insert((OFFER, KEY), label);
+                note.map_or_else(Default::default, |_| fields)
+            } else {
+                fields
+            };
+            let existence = labels.public();
+            data.rows.insert(row, Row { existence, fields });
         }
         Ok(data)
     }
@@ -110,20 +119,26 @@ fn offered_profile(payload: Payload, label: Label) -> Arc<Source> {
     let ty = match payload {
         Payload::Link => REF,
         #[cfg(not(target_arch = "wasm32"))]
-        Payload::Text(_) => {
+        Payload::Text(_) | Payload::Note(_) => {
             plan.types.push(TypeDef::String);
             TypeId(plan.types.len() as u32 - 1)
         }
         _ => profile_type(plan),
     };
+    let ty = field(ty);
+    #[cfg(not(target_arch = "wasm32"))]
+    let ty = FieldType {
+        optional: matches!(payload, Payload::Note(_)),
+        ..ty
+    };
     root.payload = payload;
     let row_type = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Row {
-        fields: [(KEY, field(ty))].into(),
+        fields: [(KEY, ty.clone())].into(),
     });
     let mut relation = plan.relations[&REL].clone();
     relation.row_type = row_type;
-    relation.fields.get_mut(&KEY).unwrap().ty = field(ty);
+    relation.fields.get_mut(&KEY).unwrap().ty = ty.clone();
     plan.relations.insert(OFFER, relation);
     let query = QueryId(2);
     let view = ViewId(2);
@@ -156,7 +171,7 @@ fn offered_profile(payload: Payload, label: Label) -> Arc<Source> {
     );
     let mut output = plan.interface.outputs.remove(&VIEW).unwrap();
     output.row_type = row_type;
-    output.fields.get_mut(&ExportFieldId(0)).unwrap().ty = field(ty);
+    output.fields.get_mut(&ExportFieldId(0)).unwrap().ty = ty.clone();
     plan.interface.outputs.insert(view, output);
     Arc::new(root)
 }
@@ -225,6 +240,19 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
         *read(&plan, &data, &mut labels).unwrap().value,
         Value::Undefined
     );
+    // Nobody knows what a space offers that cannot be opened now.
+    data.wishes.close(local, HOLDER);
+    assert_eq!(
+        read(&plan, &data, &mut labels).unwrap_err(),
+        Unavailable::Closed(HOLDER)
+    );
+    // Only a wish from that space waits for it.
+    let waits = |wish: &ExecutablePlan| {
+        let wish = wish.inputs[&ID].wish.as_ref().unwrap();
+        data.wishes.waits(wish, &viewer).is_some()
+    };
+    assert!(waits(&plan));
+    assert!(!waits(&reader(WishSource::Home, INT)));
     let private = Label {
         confidentiality: vec![vec![Atom::User("Alice".into())]],
         ..Default::default()
@@ -238,7 +266,7 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
     let plan = reader(WishSource::Space, INT);
     assert_eq!(
         read(&plan, &data, &mut labels).unwrap_err(),
-        Unavailable::Refused
+        Unavailable::Withheld
     );
     for n in [2, 5] {
         data.wishes
@@ -458,13 +486,40 @@ fn rule_outcomes(
     sent: &str,
     roots: Vec<Option<Arc<Source>>>,
 ) -> Vec<Result<usize, commonfabric_core_exec::issues::Failure>> {
+    use commonfabric_core_exec::wish::Sources;
+
+    let offer = |root: Option<Arc<Source>>| {
+        move |sources: &mut Sources, space| match root {
+            Some(root) => sources.designate(space, root),
+            None => sources.no_root(space),
+        }
+    };
+    let outcomes = outcomes(wishes, sent, roots.into_iter().map(offer));
+    outcomes.into_iter().map(|(sent, _)| sent).collect()
+}
+
+/// How many events a rule sent, and the closed space that it read from.
+#[cfg(not(target_arch = "wasm32"))]
+type RuleOutcome = (
+    Result<usize, commonfabric_core_exec::issues::Failure>,
+    Option<[u8; 32]>,
+);
+
+/// As [`rule_outcomes`], with a space that each of `offers` prepares, and with
+/// the closed space that the rule read from.
+#[cfg(not(target_arch = "wasm32"))]
+fn outcomes<F: FnOnce(&mut commonfabric_core_exec::wish::Sources, [u8; 32])>(
+    wishes: &str,
+    sent: &str,
+    offers: impl IntoIterator<Item = F>,
+) -> Vec<RuleOutcome> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
 
     let source = format!(
         r#"
-        import {{ handler, once, pattern, type Default, type PatternState, type Wish }} from "@commonfabric/pattern-language";
+        import {{ handler, isReady, once, pattern, type Default, type PatternState, type Wish }} from "@commonfabric/pattern-language";
         interface State {{ saved: Default<{{ note: string }}[], []>; {wishes} }}
         const save = handler<{{ note: string }}, State>(({{ note }}, s) => {{ s.saved.push({{ note }}); }});
         export const Notes = pattern((s: PatternState<State>) => {{
@@ -495,14 +550,11 @@ fn rule_outcomes(
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
     let local = [7; 32];
-    let evaluate = |root: Option<Arc<Source>>| {
+    let evaluate = |offer: F| {
         let mut data = world(&labels);
         data.wishes.reset(local);
-        match root {
-            Some(root) => data.wishes.designate(local, root),
-            None => data.wishes.no_root(local),
-        }
-        commonfabric_core_exec::issues::trigger(
+        offer(&mut data.wishes, local);
+        let sent = commonfabric_core_exec::issues::trigger(
             &verified,
             &mut data,
             &viewer,
@@ -510,9 +562,40 @@ fn rule_outcomes(
             rule,
             &mut labels,
         )
-        .map(|sent| sent.events.len())
+        .map(|sent| sent.events.len());
+        (sent, data.withheld.take_read())
     };
-    roots.into_iter().map(evaluate).collect()
+    offers.into_iter().map(evaluate).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_waits_for_a_wish_from_a_space_that_cannot_be_opened() {
+    use commonfabric_core_exec::{issues::Failure, wish::Sources};
+
+    let outcomes = outcomes(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        r#"once(send, { note: s.offer ?? "nobody" }).pending"#,
+        [|sources: &mut Sources, space| sources.close(space, HOLDER)],
+    );
+    assert_eq!(outcomes, [(Err(Failure::Waiting), Some(HOLDER))]);
+}
+
+/// A rule has to ask whether a list is ready, and then gets an answer. The host
+/// learns of the closed space all the same, and evaluates the rule again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_that_reads_a_list_names_the_space_that_cannot_be_opened() {
+    use commonfabric_core_exec::wish::Sources;
+
+    for some in ["\"some\"", "`${s.offers.length}`"] {
+        let outcomes = outcomes(
+            r#"offers: Wish<{ name: string }[], "space", "offers">"#,
+            &format!(r#"once(send, {{ note: isReady(s.offers) ? {some} : "none" }}).pending"#),
+            [|sources: &mut Sources, space| sources.close(space, HOLDER)],
+        );
+        assert_eq!(outcomes, [(Ok(1), Some(HOLDER))], "{some}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -552,6 +635,27 @@ fn a_rule_waits_for_an_unmatched_wish_and_fails_on_a_refused_one() {
     assert_eq!(outcomes, expected);
 }
 
+/// A rule goes on without an optional wish that Bob may not read. An offer of
+/// another type still fails it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_rule_reads_an_optional_wish_that_is_withheld_as_absent() {
+    use commonfabric_core_exec::issues::Failure;
+
+    let outcomes = rule_outcomes(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        r#"once(send, { note: s.offer ?? "none" }).pending"#,
+        vec![
+            None,
+            Some(source("profile", None)),
+            offered_text(Some("Alice")),
+            offered_text(None),
+        ],
+    );
+    let expected = [Ok(1), Err(Failure::Offer), Ok(1), Ok(1)];
+    assert_eq!(outcomes, expected);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_refused_wish_fails_a_rule_that_also_reads_an_unmatched_one() {
@@ -571,4 +675,209 @@ fn a_refused_wish_fails_a_rule_that_also_reads_an_unmatched_one() {
             assert_eq!(outcomes, expected, "{first}; {last}: {note}");
         }
     }
+}
+
+/// Renders `body` for Bob in a space with one saved row and each of `roots`. Returns the values
+/// that each page shows, or nothing for a page that is refused as a whole.
+#[cfg(not(target_arch = "wasm32"))]
+fn pages(wish: &str, body: &str, roots: &[Option<Arc<Source>>]) -> Vec<Option<Vec<String>>> {
+    let attach = |root: &Option<Arc<Source>>, sources: &mut Sources| match root {
+        Some(root) => sources.designate([7; 32], root.clone()),
+        None => sources.no_root([7; 32]),
+    };
+    pages_from(wish, body, roots, attach)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pages_from<T>(
+    wish: &str,
+    body: &str,
+    sources: &[T],
+    attach: impl Fn(&T, &mut Sources),
+) -> Vec<Option<Vec<String>>> {
+    let compiled = compile_pattern(&format!(
+        r#"
+import {{ isRefused, isUnavailable, pattern, type Default, type PatternState, UI, type Wish }} from "@commonfabric/pattern-language";
+interface State {{ saved: Default<{{ note: string }}[], []>; {wish} }}
+export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
+"#
+    ));
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let verified = verify_plan(&plan).unwrap();
+    let query = plan.views.values().next().unwrap().query;
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "Bob", 2);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let (bindings, authority) = Default::default();
+    let render = |source: &T| {
+        let mut data = world(&labels);
+        for (&relation, definition) in &plan.relations {
+            data.existence.insert(relation, labels.public());
+            for &field in definition.fields.keys() {
+                data.field_labels.insert((relation, field), labels.public());
+            }
+            // The one saved row, which holds the text of the offer.
+            if let [(&field, note)] = definition.fields.iter().collect::<Vec<_>>()[..]
+                && matches!(plan.types[note.ty.ty.0 as usize], TypeDef::String)
+            {
+                let note = Datum::new(Value::Text("Hello".into()), labels.public());
+                let row = RowKey {
+                    relation,
+                    id: commonfabric_core_ir::identity::Id::from_bytes([3; 32]),
+                };
+                let fields = [(field, note)].into();
+                let existence = labels.public();
+                data.row_order.insert(row.clone(), (0, existence.clone()));
+                data.rows.insert(row, Row { existence, fields });
+            }
+        }
+        data.wishes.reset([7; 32]);
+        attach(source, &mut data.wishes);
+        let evaluator = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let mut counts = EvalCounters::default();
+        let output = evaluator
+            .available_query(query, &[], &mut labels, 1_000_000, &mut counts)
+            .ok()?;
+        let [row] = output.rows.as_slice() else {
+            panic!("one row, not {}", output.rows.len())
+        };
+        let Value::Record(fields) = &*row.record.value else {
+            return None;
+        };
+        let shown = |value: &Datum| match &*value.value {
+            Value::Text(text) => String::from_utf8(text.index_key().to_vec()).unwrap(),
+            Value::Number(number) => f64::from_bits(number.bits()).to_string(),
+            Value::Reason(reason) => format!("{reason:?}"),
+            value => panic!("{value:?}"),
+        };
+        Some(fields.values().map(shown).collect())
+    };
+    sources.iter().map(render).collect()
+}
+
+/// A home that offers nothing, an offer of another type, one that Bob may not
+/// read, and one that he may.
+#[cfg(not(target_arch = "wasm32"))]
+fn offers() -> [Option<Arc<Source>>; 5] {
+    [
+        None,
+        Some(source("other", None)),
+        Some(source("profile", None)),
+        offered_text(Some("Alice")),
+        offered_text(None),
+    ]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_offer_that_cannot_be_read_leaves_the_rest_of_a_page() {
+    let page = |text: [&str; 2]| Some(text.map(String::from).to_vec());
+    let body =
+        r#"<main><i>{s.saved.length}</i><b>{s.offer === undefined ? "none" : s.offer}</b></main>"#;
+    assert_eq!(
+        pages(
+            r#"offer?: Wish<string, "space", "profile">"#,
+            body,
+            &offers()
+        ),
+        [
+            page(["1", "none"]),
+            page(["1", "none"]),
+            page(["1", "Error"]),
+            page(["1", "Error"]),
+            page(["1", "Hello"]),
+        ]
+    );
+    let body = "<main><i>{s.saved.length}</i><b>{s.offer}</b></main>";
+    assert_eq!(
+        pages(
+            r#"offer: Wish<string, "space", "profile">"#,
+            body,
+            &offers()
+        ),
+        [
+            None,
+            None,
+            page(["1", "Error"]),
+            page(["1", "Error"]),
+            page(["1", "Hello"]),
+        ]
+    );
+}
+
+/// The host leaves a source open if this session may not read it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_source_that_cannot_be_read_leaves_the_rest_of_a_page() {
+    let unguarded = "<main><i>{s.saved.length}</i><b>{s.offer}</b></main>";
+    let guarded =
+        r#"<main><i>{s.saved.length}</i><b>{isRefused(s.offer) ? "refused" : "read"}</b></main>"#;
+    for wish in [
+        r#"offer: Wish<string, "space", "profile">"#,
+        r#"offer?: Wish<string, "space", "profile">"#,
+    ] {
+        for (body, offer) in [(unguarded, "Error"), (guarded, "refused")] {
+            let unread = |(): &(), sources: &mut Sources| sources.unread([7; 32]);
+            let shown = pages_from(wish, body, &[()], unread);
+            assert_eq!(
+                shown,
+                [Some(vec!["1".into(), offer.into()])],
+                "{wish}: {body}"
+            );
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_count_of_filtered_rows_without_its_wish_leaves_the_rest_of_a_page() {
+    let body = "<main><i>{s.saved.length}</i><b>{s.saved.filter((row) => row.note === s.offer).length}</b></main>";
+    let shown = pages(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        body,
+        &offers(),
+    );
+    let expected = ["0", "0", "Error", "Error", "1"];
+    assert_eq!(shown, expected.map(|n| Some(vec!["1".into(), n.into()])));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_guard_tells_an_absent_offer_from_one_that_cannot_be_read() {
+    let body = r#"<main><i>{isRefused(s.offer) ? "refused" : isUnavailable(s.offer) ? "error" : s.offer === undefined ? "none" : s.offer}</i></main>"#;
+    let shown = pages(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        body,
+        &offers(),
+    );
+    let expected = ["none", "none", "error", "refused", "Hello"];
+    assert_eq!(shown, expected.map(|text| Some(vec![text.into()])));
+}
+
+/// VIEW-83: Bob may not learn whether Alice wrote a note.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_withheld_offer_looks_the_same_whether_it_is_empty() {
+    let note = |audience: &str, note| {
+        let clause = vec![Atom::User(audience.into())];
+        let confidentiality = [clause].into_iter().collect();
+        let label = Label {
+            confidentiality,
+            ..Default::default()
+        };
+        Some(offered_profile(Payload::Note(note), label))
+    };
+    let body = r#"<main><i>{isUnavailable(s.offer) ? "unavailable" : s.offer === undefined ? "none" : s.offer}</i></main>"#;
+    let shown = pages(
+        r#"offer?: Wish<string, "space", "profile">"#,
+        body,
+        &[
+            note("Alice", Some("Hello")),
+            note("Alice", None),
+            note("Bob", Some("Hello")),
+            note("Bob", None),
+        ],
+    );
+    let expected = ["unavailable", "unavailable", "Hello", "none"];
+    assert_eq!(shown, expected.map(|text| Some(vec![text.into()])));
 }

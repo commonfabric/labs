@@ -3,25 +3,49 @@
 use super::*;
 use crate::{
     Reference, RowKey,
+    availability::{Outcome, Unavailable},
     eval::{OutputRow, QueryOutput},
     runtime::QueryOrder,
 };
 use commonfabric_core_kernel::Label;
+#[cfg(not(target_arch = "wasm32"))]
+use commonfabric_core_kernel::links::may_follow;
 use commonfabric_core_store::schema::Value as Stored;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub existence: Label,
+    /// Why the list could not be computed. It then has no rows, and
+    /// `existence` is the label of the failure.
+    pub reason: Option<UnavailableReason>,
     pub rows: Vec<Row>,
     pub support: crate::runtime::RowTable<Row>,
     pub(super) members: crate::runtime::RowTable<Row>,
 }
+
+impl Output {
+    /// The output of a list whose place shows a reason.
+    pub fn failed(failure: &Unavailable, labels: &LabelDictionary) -> Result<Self, Refusal> {
+        Ok(Self {
+            existence: portable(labels, &failure.label)?,
+            reason: Some((&failure.reason).into()),
+            ..Default::default()
+        })
+    }
+}
+
+/// Whether a list of the image shows a reason. Only a page that understands
+/// `list-reason` can draw one (CONN-5).
+pub fn has_reason(image: &Image) -> bool {
+    image.values().any(|output| output.reason.is_some())
+}
+
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
 pub type Slot = (ViewId, u32);
 pub type Image = PlanTable<Slot, Output>;
 pub type Changes = PlanTable<Slot, Vec<Edit>>;
-pub type Delivered = PlanTable<(QueryId, u32), QueryOutput>;
+pub type Delivered = PlanTable<(QueryId, u32), Outcome<QueryOutput>>;
 
 /// Visits list windows in the plan's slot order, rightmost child first.
 fn windows(root: &TemplateNode) -> impl Iterator<Item = &Window> {
@@ -106,9 +130,10 @@ pub struct Mount {
     pub changes: Changes,
 }
 
-/// The slot of a member that the server could not draw (CLIENT-41). `parent`
-/// counts as in [`Mount`]. The reason stays on the server, so a viewer cannot
-/// tell an instance that is missing from one that is refused.
+/// The slot of a member that the server could not draw, or of a sub-pattern that
+/// is too deep (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on
+/// the server, so a viewer cannot tell an instance that is missing from one that
+/// is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undrawn {
     pub parent: u32,
@@ -189,7 +214,7 @@ impl Field {
         datum: &Datum,
         labels: &LabelDictionary,
     ) -> Result<Self, Refusal> {
-        // The projection carries only a site ID. Bound inputs stay in the
+        // The projection carries only a number. Bound inputs stay in the
         // originating world and never become caller-controlled arguments.
         let inner = match &*datum.value {
             Value::Some(v) => v,
@@ -441,72 +466,17 @@ fn has_nested_return(body: &Block) -> bool {
     false
 }
 
-/// The ambient space boundary at an outside destination (SPACE-21).
-/// A missing or fenced member relation grants no public access.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct LinkAudience {
-    everyone_reads: bool,
-    withheld_by_selector: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl LinkAudience {
-    pub fn new(members: &commonfabric_core_store::members::Members) -> Self {
-        use commonfabric_core_store::members::Subject;
-        Self {
-            withheld_by_selector: false,
-            everyone_reads: members
-                .get(Subject::Everyone)
-                .is_some_and(|m| m.role.can_read()),
-        }
-    }
-
-    /// A mounted destination also reveals the queries that selected its ancestors.
-    pub fn for_mount(self, plan: &ExecutablePlan, path: impl IntoIterator<Item = ViewId>) -> Self {
-        Self {
-            withheld_by_selector: self.withheld_by_selector
-                || path.into_iter().any(|view| !self.permits(plan, view)),
-            ..self
-        }
-    }
-
-    // Local membership reads rely on the space boundary during evaluation.
-    // At public egress the row must also fit that boundary. Check the
-    // producing query so unrelated views keep their own release decisions.
-    fn permits(self, plan: &ExecutablePlan, view: ViewId) -> bool {
-        if self.withheld_by_selector {
-            return false;
-        }
-        if self.everyone_reads {
-            return true;
-        }
-        let query = &plan.queries[&plan.views[&view].query];
-        let mut seen = query.dependencies(plan).functions;
-        let mut pending: Vec<_> = seen.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            let function = &plan.functions[id.0 as usize];
-            if function.body.reads_viewer_role() || function.body.reads_space_members() {
-                return false;
-            }
-            pending.extend(function.calls.iter().copied().filter(|id| seen.insert(*id)));
-        }
-        true
-    }
-}
-
 /// Replaces link columns with the checked display values before diffing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
     plan: &ExecutablePlan,
-    audience: LinkAudience,
+    viewer: &str,
     image: &mut Image,
     mut address: impl FnMut([u8; 32]) -> Option<String>,
     valid: impl Fn(&str) -> bool,
 ) {
     for (&(view, _), output) in image {
         let mut released = PlanSet::new();
-        let mut permits_outside = None;
         for hole in plan
             .templates
             .values()
@@ -529,18 +499,14 @@ pub fn release_links(
                 }
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
-                    (SinkClass::OutsideLink, Some(Stored::Text(bytes)))
-                        if *permits_outside.get_or_insert_with(|| audience.permits(plan, view))
-                            && commonfabric_core_kernel::links::can_release(
-                                &output.existence,
-                                &row.label,
-                                &field.labels,
-                                constant,
-                            ) =>
-                    {
+                    (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
+                        // A browser also ignores spaces around an address.
                         std::str::from_utf8(bytes)
                             .ok()
-                            .filter(|url| valid(url))
+                            .map(str::trim_ascii)
+                            .filter(|url| {
+                                valid(url) && may_follow(url, &field.labels, viewer, constant)
+                            })
                             .map(str::to_owned)
                     }
                     _ => None,
@@ -558,6 +524,31 @@ pub fn release_links(
                         ..withheld()
                     };
                 } else {
+                    *field = withheld();
+                }
+            }
+        }
+    }
+}
+
+/// Withholds each released outside address whose label `admits` refuses. A
+/// session with a limit on its reads still gets the rest of the view.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn withhold_outside_links(
+    plan: &ExecutablePlan,
+    image: &mut Image,
+    admits: impl Fn(&Label) -> bool,
+) {
+    for hole in plan.templates.values().flat_map(|template| {
+        let holes = template.holes.values().map(|hole| (template.view, hole));
+        holes.filter(|(_, hole)| hole.sink == SinkClass::OutsideLink)
+    }) {
+        let (view, hole) = hole;
+        for (_, output) in image.range_mut((view, 0)..=(view, u32::MAX)) {
+            for row in &mut output.rows {
+                if let Some(field) = row.fields.get_mut(&hole.field.0)
+                    && !field.labels.iter().all(&admits)
+                {
                     *field = withheld();
                 }
             }
@@ -701,6 +692,7 @@ fn pack_output(
         })
         .collect::<Result<_, Refusal>>()?;
     let packed = Output {
+        reason: None,
         support: Default::default(),
         existence: portable(labels, &existence)?,
         rows,
@@ -839,7 +831,7 @@ pub(super) fn support_row(
             return Err(Refusal::Refused);
         }
         let ty = &column.ty;
-        let value = crate::cfc::project_field(
+        let mut value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
@@ -850,6 +842,9 @@ pub(super) fn support_row(
             if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
                 return Err(Refusal::Refused);
             }
+        }
+        if crate::cfc::lost(plan, address, Some(&value)) {
+            value = Datum::new(Value::Reason(UnavailableReason::Error), value.label);
         }
         fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
     }
@@ -974,7 +969,7 @@ pub(super) fn restore_delta(
     labels: &mut LabelDictionary,
     previous: Option<(&Image, &Delivered, &Changes)>,
 ) -> Result<Delivered, Refusal> {
-    let mut outputs = PlanTable::new();
+    let mut outputs = Delivered::new();
     let mut sources = PlanTable::new();
     if let Some((before, _, _)) = previous {
         for &(id, window) in before.keys() {
@@ -991,7 +986,7 @@ pub(super) fn restore_delta(
             if sources.get(&key) != Some(&Some(id)) {
                 return None;
             }
-            let prior = delivered.get(&key)?;
+            let prior = delivered.get(&key)?.as_ref().ok()?;
             let mut changed = Vec::new();
             if let Some(changes) = edits.get(&(id, window)) {
                 for change in changes {
@@ -1007,11 +1002,23 @@ pub(super) fn restore_delta(
             Some((prior, crate::table(changed)))
         });
         let mut positions = None;
+        let existence = labels
+            .intern(rows.existence.clone())
+            .map_err(|_| Refusal::Refused)?;
+        if let Some(reason) = rows.reason {
+            let failure = Unavailable {
+                label: existence,
+                reason: reason.into(),
+            };
+            // Rows of another view of this query stay, as they do below.
+            if !matches!(outputs.get(&key), Some(Ok(shown)) if !shown.rows.is_empty()) {
+                outputs.insert(key, Err(failure));
+            }
+            continue;
+        }
         let mut output = QueryOutput {
             rows: Vec::new(),
-            existence: labels
-                .intern(rows.existence.clone())
-                .map_err(|_| Refusal::Refused)?,
+            existence,
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
@@ -1093,7 +1100,7 @@ pub(super) fn restore_delta(
             });
         }
         if !output.rows.is_empty() || !outputs.contains_key(&key) {
-            outputs.insert(key, output);
+            outputs.insert(key, Ok(output));
         }
     }
     Ok(outputs)
@@ -1197,7 +1204,7 @@ fn check_output(
                 }
                 for ((q, _), output) in delivered.iter_mut() {
                     if *q == query {
-                        for row in &mut output.rows {
+                        for row in output.iter_mut().flat_map(|o| &mut o.rows) {
                             if let Value::Record(fields) = Rc::make_mut(&mut row.record.value) {
                                 fields.remove(&field.0);
                             }
@@ -1237,9 +1244,10 @@ fn check_output(
 pub fn walk(
     plan: &ExecutablePlan,
     request: &BrowserSubscription,
-    mut read: impl FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal>,
+    mut read: impl FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal>,
 ) -> Result<(), Refusal> {
-    let root = read(request.view, None)?;
+    // Without its own row a page has no place for a reason.
+    let root = read(request.view, None)?.map_err(|_| Refusal::Refused)?;
     render::scene(
         plan,
         request.plan,
@@ -1296,6 +1304,10 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
             .unwrap_or_default();
         if old.get(&id).is_none_or(|o| o.existence != existence) {
             edits.push(Edit::Existence(existence));
+        }
+        let reason = after_output.and_then(|o| o.reason);
+        if before_output.and_then(|o| o.reason) != reason {
+            edits.push(Edit::Reason(reason));
         }
         let mut order = vec![];
         for r in before {
@@ -1420,6 +1432,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
         for edit in edits {
             match edit {
                 Edit::Existence(label) => output.existence = label.clone(),
+                Edit::Reason(reason) => output.reason = *reason,
                 Edit::Remove(id) => {
                     positions
                         .get(id)
@@ -1938,7 +1951,7 @@ pub(super) fn overlay(
             }
         }
         if !drafts.copies.is_empty() {
-            for row in &mut output.rows {
+            for row in output.iter_mut().flat_map(|o| &mut o.rows) {
                 replace(&drafts, body, root, &mut row.record, labels)?;
             }
         }
@@ -2303,12 +2316,12 @@ mod tests {
         let next =
             restore_delta(&plan, &staged, &mut labels, Some((&before, &old, &edits))).unwrap();
         let fresh = restore(&plan, &after, &mut labels).unwrap();
-        for (i, row) in next[&query].rows.iter().enumerate() {
-            let expected = &fresh[&query].rows[i];
+        for (i, row) in next[&query].as_ref().unwrap().rows.iter().enumerate() {
+            let expected = &fresh[&query].as_ref().unwrap().rows[i];
             assert_eq!(row.id, expected.id);
             assert_eq!(row.record, expected.record);
             assert!(matches!(*row.order, QueryOrder::Ordinal(n) if n == i as u64));
-            let prior = &old[&query].rows[(i + 49) % 50];
+            let prior = &old[&query].as_ref().unwrap().rows[(i + 49) % 50];
             assert_eq!(
                 Rc::ptr_eq(&row.record.value, &prior.record.value),
                 !matches!(i, 3 | 8)
@@ -2345,8 +2358,14 @@ mod tests {
         let next =
             restore_delta(&plan, &after, &mut labels, Some((&before, &old, &edits))).unwrap();
         let fresh = restore(&plan, &after, &mut labels).unwrap();
-        assert_ne!(next[&query].rows[0].record, old[&query].rows[0].record);
-        assert_eq!(next[&query].rows[0].record, fresh[&query].rows[0].record);
+        assert_ne!(
+            next[&query].as_ref().unwrap().rows[0].record,
+            old[&query].as_ref().unwrap().rows[0].record
+        );
+        assert_eq!(
+            next[&query].as_ref().unwrap().rows[0].record,
+            fresh[&query].as_ref().unwrap().rows[0].record
+        );
     }
 
     #[test]

@@ -243,6 +243,16 @@ pub(super) fn observation(entry: &outcome::ObservationLabel) -> Json {
     json!({"id":entry.id,"label":entry.label})
 }
 
+/// A class that states a case beside its name gives it as the detail.
+fn refused(status: &str, reason: &outcome::Reason) -> Json {
+    let class = reason.class();
+    let detail = match class.case() {
+        Some(case) => json!(case),
+        None => json!(reason.detail()),
+    };
+    json!({"status":status,"class":class.name(),"detail":detail})
+}
+
 pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
     let mut reply = match &r.disposition {
         Disposition::Committed {
@@ -260,9 +270,7 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
             };
             json!({"status":status,"result":value,"minted":rows,"position":positions.space,"user_position":positions.user})
         }
-        Disposition::Refused { reason } => {
-            json!({"status":"refused","class":reason.class().name(),"detail":reason.detail()})
-        }
+        Disposition::Refused { reason } => refused("refused", reason),
         Disposition::Undisclosed => json!({"status":"undisclosed"}),
         Disposition::PlanChanged => json!({"status":"plan-changed"}),
         Disposition::Fault => json!({"status":"fault"}),
@@ -282,9 +290,7 @@ pub fn receipt(r: &outcome::Outcome, address: &Address) -> Result<Json> {
 pub fn outcome(reply: &Outcome, address: &Address) -> Result<Json> {
     Ok(match reply {
         Outcome::Receipt(r) => receipt(r, address)?,
-        Outcome::Rejected { reason } => {
-            json!({"status":"rejected","class":reason.class().name(),"detail":reason.detail()})
-        }
+        Outcome::Rejected { reason } => refused("rejected", reason),
         Outcome::Busy { retry_after_ms } => {
             json!({"status":"busy","retry_after_ms":retry_after_ms})
         }
@@ -505,6 +511,11 @@ async fn input(
                 .iter()
                 .find(|f| v.as_str() == Some(&f.name) || v.get(&f.name).is_some())
                 .ok_or_else(invalid)?;
+            // The server takes the name alone where the case has no value of
+            // its own, and only there.
+            if v.is_string() != matches!(&f.ty, Type::Scalar(name) if name == "unit") {
+                return Err(invalid().into());
+            }
             if v.is_string() {
                 Input::Enum(f.id)
             } else {

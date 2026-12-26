@@ -59,7 +59,6 @@ kind of session:
 | `directory/routing.rs`: `prepare_view`, the tests beside `Editor`, `FetchSource` and `DesignateRoot`; `directory/create.rs`: `bootstrap`; `server/src/files/access.rs`: `plan_file` | Pages, shared text editing, pattern source, choosing a root, files of a plan | Goes: role and verbs |
 | `application/subscription.rs`: the test of `peer.engine`; `application/event.rs`: `authorize_mount`, `replay`; `directory/engine.rs`: `invocation` | A page with a template, and events from it | Goes: role and verbs |
 | `application/{mod,inputs,bindings}.rs`, `event/issues.rs`, `exec_core/roots.rs` | Composed instances, links in a template; an optional wish is empty, as if nothing existed | Goes. A wish says `scope` if the space is not covered |
-| `application/event.rs`: `verb_access` in the branch for `Change::SendMember` | An event that a verb or a `once` call sends to another instance of the space | Goes: role and verbs |
 | `event/calls.rs`: `limited` | A call into another space ends with the agent's connection | Goes: the call keeps its scope (plan 9) |
 | `routing.rs`: `Peer::permits` with `needs_person`; `store/src/invitations/mod.rs`; `exec/src/space_instance/{verbs,invitations}.rs` | Leave, withdraw, redeem, preview an invitation | Goes with change 2 of plan 10. None of them needs evidence |
 | `permits_follow`; `RecordDelegation` and `RevokeDelegation` | Publish; record a delegation | Goes. `identity/src/{delegation,releases}.rs` already refuse the signature of an agent |
@@ -146,6 +145,9 @@ struct Stated {
     because: String,             // the person's words, or the reason; at most 1 KiB
 }
 ```
+
+If the event was formed under an earlier plan, `upgraded_plan` moves each path
+in `releases` together with its argument.
 
 - _A released argument_ arrives as if the person had typed the same text. The
   session states its limits as for every other argument, and the server calls
@@ -301,7 +303,7 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
    covers all spaces creates one, redeems an invitation and withdraws one;
    nobody, person or agent, deletes an unshared space without evidence. _A
    person notices:_ `cf space delete` asks "Type yes" for an empty space too.
-   +100 −250. Depends on change 1 of plan 1 and change 2 of plan 10.
+   +100 −250. Depends on change 2 of plan 10.
 4. **A browser that belongs to an agent.** `runtime/lib-shell` opens a session
    with a chain that its host supplies, and with the limits of the conversation,
    which it states for every value (plan 3). The browsing provider opens fabric

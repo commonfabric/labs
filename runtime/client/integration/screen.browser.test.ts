@@ -51,7 +51,7 @@ describe("cold browser", { ignore: unitOnly }, () => {
       const rejected = unrelated.waitForEvent("pageerror");
       await unrelated.goto(page.url());
       expect((await rejected).message).toContain("Unrelated first screen");
-    }, true);
+    }, { redaction: true });
     const key = "https://private.invalid/" + crypto.randomUUID();
     const seen: number[] = [];
     const badges = await readVisible([1, 1, 3], (id) => {

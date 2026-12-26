@@ -14,6 +14,8 @@ pub(super) fn deployment(root: &Path, sinks: Value) -> Options {
     fs::write(root.join("server.json"), config.to_string()).unwrap();
     Options {
         base: root.to_owned(),
+        // A test program is not the compiler that an isolated compile starts.
+        compile_mode: Some(commonfabric_core_server::compile::CompileMode::InProcess),
         ..Default::default()
     }
 }

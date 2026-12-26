@@ -82,6 +82,7 @@ pub const KERNEL_FORMS: &[&str] = &[
     "PolicyRef",
     "Operation",
     "ExternalIngest",
+    "CommandCapture",
     "PromptSlotInfluence",
 ];
 
@@ -268,6 +269,7 @@ kernel_form!(IntegrityAtomForm, "IntegrityAtom", |generator| {
     let operation = generator.subschema_for::<OperationForm>();
     let ingest = generator.subschema_for::<ExternalIngestForm>();
     let influence = generator.subschema_for::<PromptInfluence>();
+    let capture = generator.subschema_for::<CommandCaptureForm>();
     json_schema!({
         "description": "An integrity atom of the kernel.",
         "oneOf": [
@@ -316,6 +318,7 @@ kernel_form!(IntegrityAtomForm, "IntegrityAtom", |generator| {
                 ),
             ),
             variant("prompt_slot_influence", json!(influence)),
+            variant("prompt_slot_bound", json!(capture)),
         ],
     })
 });
@@ -363,6 +366,28 @@ kernel_form!(ExternalIngestForm, "ExternalIngest", |_generator| {
             receipt(&["skill", "endpoint", "audience"]),
         ],
     })
+});
+
+kernel_form!(CommandCaptureForm, "CommandCapture", |_generator| {
+    let mut schema = object(
+        json!({
+            "kernel_name": string(),
+            "subject": string(),
+            "surface": string(),
+            "event_id": string(),
+            "value_digest": bytes32(),
+        }),
+        &[
+            "kernel_name",
+            "subject",
+            "surface",
+            "event_id",
+            "value_digest",
+        ],
+        true,
+    );
+    schema["description"] = "Evidence that a person gave this text by a press.".into();
+    Schema::try_from(schema).expect("an object is a schema")
 });
 
 impl JsonSchema for PromptInfluence {

@@ -13,11 +13,14 @@ import {
   claimsIdentity,
   type MeasuredSet,
   measuringInto,
+  type ReachedBy,
+  reachedByChange,
   type RecordSurface,
   type Suite,
   writeBatchSkipList,
 } from "../test-topology/suite.ts";
 import type { CargoPlan, IgnoredTests, PlannedCoverage } from "./plan.ts";
+import type { CrateReach } from "./reach.ts";
 import { type CargoTarget, featuresOff } from "./targets.ts";
 
 /** The driver a batch of a suite of Rust tests runs. */
@@ -31,6 +34,9 @@ const DRIVER = path.fromFileUrl(new URL("./run.ts", import.meta.url));
 export interface CargoBuild {
   /** The binaries it builds, by name. */
   bins: readonly string[];
+
+  /** The packages holding them. A change that reaches one reaches `for`. */
+  packages?: readonly string[];
 
   /**
    * The units whose tests need what it builds. A batch holding none of them
@@ -107,6 +113,16 @@ export interface CargoSuiteOptions {
   /** What its coverage is gated on, where anything is. */
   measured?: readonly MeasuredSet[];
 
+  /**
+   * What makes every test of a unit mandatory, by unit. Of a unit that none
+   * of these names, a change makes mandatory only the tests that are written
+   * in a file it changes.
+   */
+  reachedBy?: ReadonlyMap<string, ReachedBy>;
+
+  /** How far a change is from the workspace's crates. */
+  reach?: CrateReach;
+
   /** How many of its tests run at once. Absent, one for each processor. */
   jobs?: number;
 }
@@ -162,6 +178,15 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
       );
     }
   }
+  const reachedBy = options.reachedBy ?? new Map<string, ReachedBy>();
+  for (const unit of reachedBy.keys()) {
+    if (!byUnit.has(unit)) {
+      throw new Error(
+        `the suite ${options.id} says what reaches ${unit}, which it does ` +
+          "not run",
+      );
+    }
+  }
   const records = { ...options.records, qualifiedByFile: true };
   const targetOf = (unit: string): CargoTarget => {
     const target = byUnit.get(unit);
@@ -184,8 +209,107 @@ export function cargoSuite(options: CargoSuiteOptions): Suite {
     ),
     ...(options.measured === undefined ? {} : { measured: options.measured }),
 
+    unitsForChange(changed) {
+      return [...reachedBy].filter(([, paths]) =>
+        reachedByChange(paths, changed)
+      ).map(([unit]) => unit);
+    },
+
     sourcesOf(unit) {
       return byUnit.get(unit)?.sources ?? [];
+    },
+
+    stepsFrom(changed) {
+      const reached = options.reach?.(changed);
+      if (reached === undefined) return new Map();
+      const { crates, units } = reached;
+      const steps = new Map<string, number>();
+      const reach = (unit: string, at: number | undefined) => {
+        const was = steps.get(unit) ?? Infinity;
+        if (at !== undefined && at < was) steps.set(unit, at);
+      };
+      for (const target of options.targets) {
+        reach(target.unit, crates.get(target.package));
+        reach(target.unit, units.get(target.unit));
+      }
+      for (const { packages, for: units } of options.builds ?? []) {
+        for (const name of packages ?? []) {
+          const at = crates.get(name);
+          if (at === undefined) continue;
+          for (const unit of units) reach(unit, at + 1);
+        }
+      }
+      return steps;
+    },
+
+    // Integration tests are selected from the workspace, which builds them
+    // with the features a batch does. `--lib` would select every library so.
+    // The libraries and each other target are selected in their packages, with
+    // the features that the rest of the workspace turns on in them.
+    byHand(units) {
+      const chosen = new Set(units);
+      const targets = units.map(targetOf);
+      const env = Object.entries(options.env ?? {}).map(([name, value]) =>
+        `${name}=${value} `
+      ).join("");
+      const cargo = (verb: string, ...args: string[]) =>
+        `(cd ${options.workspace} && ${env}${
+          ["cargo", verb, ...options.cargoArgs ?? [], ...args].join(" ")
+        })`;
+      const needed = <Step extends { for: readonly string[] }>(
+        steps: readonly Step[] | undefined,
+      ) =>
+        (steps ?? []).filter((step) => step.for.some((at) => chosen.has(at)));
+      const test = (selection: string[], held: readonly CargoTarget[]) => {
+        const on = new Set([
+          ...features,
+          ...held.flatMap((target) =>
+            [
+              ...target.requiredFeatures,
+              ...selection.includes("--workspace") ? [] : target.memberFeatures,
+            ].map((name) =>
+              name.includes("/") ? name : `${target.package}/${name}`
+            )
+          ),
+        ]);
+        return cargo(
+          "test",
+          "--no-fail-fast",
+          ...selection,
+          ...(on.size === 0 ? [] : ["--features", [...on].join(",")]),
+          ...(options.ignored === undefined ? [] : ["--", "--ignored"]),
+        );
+      };
+      const kinds = Map.groupBy(targets, ({ kind }) => kind);
+      const tests = kinds.get("test") ?? [];
+      const libraries = kinds.get("lib") ?? [];
+      return [
+        ...needed(options.prepares).map(({ command }) =>
+          `${env}${command.join(" ")}`
+        ),
+        ...needed(options.builds).map(({ bins }) =>
+          cargo(
+            "build",
+            "--workspace",
+            ...bins.flatMap((bin) => ["--bin", bin]),
+          )
+        ),
+        ...(tests.length === 0 ? [] : [test(
+          ["--workspace", ...tests.flatMap(({ name }) => ["--test", name])],
+          tests,
+        )]),
+        ...(libraries.length === 0 ? [] : [test(
+          [...libraries.flatMap((target) => ["-p", target.package]), "--lib"],
+          libraries,
+        )]),
+        ...targets.filter(({ kind }) => kind !== "test" && kind !== "lib")
+          .map((target) =>
+            test(
+              ["-p", target.package, `--${target.kind}`, target.name],
+              [target],
+            )
+          ),
+      ];
     },
 
     // A target run whole is one test, written in all its files. Any other

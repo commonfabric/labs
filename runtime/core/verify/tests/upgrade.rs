@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use UpgradeRejection::*;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_verify::{
-    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, upgrade::*, verify_plan,
+    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, PlanRejection, upgrade::*, verify_plan,
 };
 
 const LINEAGE: LineageId = LineageId([1; 32]);
@@ -35,14 +35,23 @@ fn field(ty: TypeId) -> FieldType {
 }
 
 fn stored(plan: &mut ExecutablePlan, fields: &[(FieldId, FieldType)]) {
+    declare(plan, R, ROW, fields);
+}
+
+fn declare(
+    plan: &mut ExecutablePlan,
+    id: RelationId,
+    row_type: TypeId,
+    fields: &[(FieldId, FieldType)],
+) {
     let types: PlanTable<_, _> = fields.iter().cloned().collect();
-    plan.types[2] = TypeDef::Row {
+    plan.types[row_type.0 as usize] = TypeDef::Row {
         fields: types.clone(),
     };
     plan.relations.insert(
-        R,
+        id,
         RelationDef {
-            row_type: ROW,
+            row_type,
             kind: RowKind::Record,
             scope: Scope::PerSpace,
             fields: types
@@ -301,6 +310,294 @@ fn relation_and_field_renames_new_relations_and_background_indexes_leave_rows_al
             .iter()
             .all(|c| c.row_work() == RowWork::NoRowRewrite)
     );
+}
+
+const LINKS: RelationId = RelationId(9);
+const LINK: FieldId = FieldId(10);
+/// References to a row of `R`, and to a row of `LINKS`.
+const TO_ROW: TypeId = TypeId(3);
+const TO_LINKS: TypeId = TypeId(4);
+const LINKS_ROW: TypeId = TypeId(5);
+/// The first type that `linked` adds for its caller.
+const ADDED: TypeId = TypeId(6);
+
+/// A plan whose relation `LINKS` has one field, of type `link`, beside `R`
+/// with the fields of `rows`.
+fn linked(rows: &[(FieldId, FieldType)], added: &[TypeDef], link: TypeId) -> ExecutablePlan {
+    let mut p = plan();
+    stored(&mut p, rows);
+    p.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        },
+        TypeDef::Reference {
+            kind: RefKind::RowRef {
+                row_type: LINKS_ROW,
+            },
+        },
+        TypeDef::Unit,
+    ]);
+    p.types.extend(added.iter().cloned());
+    declare(&mut p, LINKS, LINKS_ROW, &[(LINK, field(link))]);
+    p
+}
+
+fn optional(ty: TypeId) -> FieldType {
+    FieldType {
+        optional: true,
+        ..field(ty)
+    }
+}
+
+fn links(extra: &[Entry]) -> LockSnapshot<'static> {
+    let own = [
+        (9, LockScope::Relation, Some("links")),
+        (10, LockScope::Fields(LINKS), Some("link")),
+    ];
+    lock(
+        &own.into_iter()
+            .chain(extra.iter().copied())
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[test]
+fn a_new_field_needs_nothing_where_a_stored_reference_names_its_row() {
+    let next = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let held = [
+        (vec![], TO_ROW),
+        (vec![TypeDef::Array { element: TO_ROW }], ADDED),
+        (vec![TypeDef::Optional { value: TO_ROW }], ADDED),
+        (
+            vec![TypeDef::Record {
+                fields: [(0, field(TO_ROW)), (1, field(INT))].into(),
+            }],
+            ADDED,
+        ),
+        (
+            vec![TypeDef::Union {
+                cases: [(0, TO_ROW), (1, INT)].into(),
+            }],
+            ADDED,
+        ),
+    ];
+    for (added, link) in held {
+        let a = linked(&[(F, field(INT))], &added, link);
+        let b = linked(&[(F, field(INT)), (G, optional(BOOL))], &added, link);
+        assert_eq!(
+            compare(&a, &b, &links(&[]), &next).unwrap().changes,
+            [SchemaChange {
+                target: Target::Field(R, G),
+                change: Change::AddedField {
+                    default: None,
+                    floor: None
+                }
+            }],
+            "{added:?}"
+        );
+        // The way back drops the field, which needs nothing either.
+        let retired = links(&[(3, LockScope::Fields(R), None)]);
+        assert_eq!(
+            compare(&b, &a, &next, &retired).unwrap().changes,
+            [SchemaChange {
+                target: Target::Field(R, G),
+                change: Change::RetiredForMaintenance
+            }],
+            "{added:?}"
+        );
+    }
+}
+
+#[test]
+fn a_row_that_refers_to_its_own_relation_takes_a_new_field() {
+    let to_itself = |rows: &[(FieldId, FieldType)]| linked(rows, &[], TO_ROW);
+    let before = [(F, field(INT)), (G, optional(TO_ROW))];
+    let after = [
+        (F, field(INT)),
+        (G, optional(TO_ROW)),
+        (FieldId(11), optional(BOOL)),
+    ];
+    let current = links(&[(3, LockScope::Fields(R), Some("reply"))]);
+    let next = links(&[
+        (3, LockScope::Fields(R), Some("reply")),
+        (11, LockScope::Fields(R), Some("h")),
+    ]);
+    let report = compare(&to_itself(&before), &to_itself(&after), &current, &next).unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].target, Target::Field(R, FieldId(11)));
+}
+
+#[test]
+fn a_field_becomes_optional_where_a_stored_reference_names_its_row() {
+    let lock = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let [required, optional] =
+        [field(BOOL), optional(BOOL)].map(|ty| linked(&[(F, field(INT)), (G, ty)], &[], TO_ROW));
+    let report = compare(&required, &optional, &lock, &lock).unwrap();
+    assert!(report.changes.is_empty(), "{report:?}");
+}
+
+/// Another pattern can supply the instance or the list that such a field holds.
+#[test]
+fn what_another_stored_reference_names_has_to_be_as_before() {
+    let shown = InterfaceId(0);
+    let next = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let instance = [TypeDef::Reference {
+        kind: RefKind::Instance { interface: shown },
+    }];
+    let list = [
+        TypeDef::Row {
+            fields: [(F, field(TO_ROW))].into(),
+        },
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ADDED },
+        },
+    ];
+    for (added, link) in [(&instance[..], ADDED), (&list[..], TypeId(7))] {
+        let holder = |rows: &[(FieldId, FieldType)]| {
+            let mut p = linked(rows, added, link);
+            p.interface.requires.insert(
+                shown,
+                MinimumInterface {
+                    inputs: Default::default(),
+                    outputs: [(
+                        ExportFieldId(0),
+                        ContractField {
+                            name: name("shown"),
+                            ty: field(TO_ROW),
+                        },
+                    )]
+                    .into(),
+                    queries: Default::default(),
+                    verbs: Default::default(),
+                    allow_skip: false,
+                },
+            );
+            p
+        };
+        let a = holder(&[(F, field(INT))]);
+        let b = holder(&[(F, field(INT)), (G, optional(BOOL))]);
+        assert!(compare(&a, &a, &links(&[]), &links(&[])).is_ok());
+        assert_eq!(
+            compare(&a, &b, &links(&[]), &next),
+            Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK))),
+            "{added:?}"
+        );
+    }
+}
+
+#[test]
+fn a_change_that_the_rows_refuse_is_refused_beside_a_reference_to_them() {
+    let lock = links(&[(3, LockScope::Fields(R), Some("g"))]);
+    let a = linked(&[(F, field(INT)), (G, optional(BOOL))], &[], TO_ROW);
+    for (field, rows) in [
+        (F, [(F, field(BOOL)), (G, optional(BOOL))]),
+        (G, [(F, field(INT)), (G, field(BOOL))]),
+    ] {
+        assert_eq!(
+            compare(&a, &linked(&rows, &[], TO_ROW), &lock, &lock),
+            Err(IncompatibleTypeWithoutMigration(Target::Field(R, field)))
+        );
+    }
+    let bare = linked(&[(F, field(INT))], &[], TO_ROW);
+    let missing = links(&[]);
+    let required = linked(&[(F, field(INT)), (G, field(BOOL))], &[], TO_ROW);
+    assert_eq!(
+        compare(&bare, &required, &missing, &lock),
+        Err(MissingDefault(Target::Field(R, G)))
+    );
+}
+
+#[test]
+fn a_stored_reference_does_not_turn_to_the_rows_of_another_relation() {
+    let lock = links(&[]);
+    let refused = Err(IncompatibleTypeWithoutMigration(Target::Field(LINKS, LINK)));
+    let to = |link| linked(&[(F, field(INT))], &[], link);
+    assert_eq!(compare(&to(TO_ROW), &to(TO_LINKS), &lock, &lock), refused);
+    assert_eq!(compare(&to(TO_LINKS), &to(TO_ROW), &lock, &lock), refused);
+
+    // Rows without fields are alike, but each belongs to its own relation.
+    let twins = |first: &[(FieldId, FieldType)], second: TypeId| {
+        let mut p = linked(
+            &[(F, field(INT))],
+            &[TypeDef::Unit, TypeDef::Unit],
+            TypeId(8),
+        );
+        p.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ADDED },
+        });
+        declare(&mut p, RelationId(12), ADDED, first);
+        declare(
+            &mut p,
+            RelationId(13),
+            second,
+            if second == ADDED { first } else { &[] },
+        );
+        p
+    };
+    let own = [
+        (12, LockScope::Relation, Some("first")),
+        (13, LockScope::Relation, Some("second")),
+    ];
+    let before = links(&own);
+    let after = links(&[
+        own[0],
+        own[1],
+        (14, LockScope::Fields(RelationId(12)), Some("h")),
+    ]);
+    let apart = twins(&[], TypeId(7));
+    let mut turned = apart.clone();
+    turned.types[8] = TypeDef::Reference {
+        kind: RefKind::RowRef {
+            row_type: TypeId(7),
+        },
+    };
+    assert!(compare(&apart, &apart, &before, &before).is_ok());
+    assert_eq!(compare(&apart, &turned, &before, &before), refused);
+
+    // A row type that both relations have does not say whose row a reference
+    // names. A reference to it fits only while both have it.
+    let same = twins(&[], ADDED);
+    assert!(compare(&same, &same, &before, &before).is_ok());
+    let split = twins(&[(FieldId(14), optional(BOOL))], TypeId(7));
+    assert_eq!(compare(&same, &split, &before, &after), refused);
+    let joined = links(&[
+        own[0],
+        own[1],
+        (14, LockScope::Fields(RelationId(12)), None),
+    ]);
+    assert_eq!(compare(&split, &same, &after, &joined), refused);
+}
+
+#[test]
+fn another_pattern_still_compares_the_rows_that_an_export_refers_to() {
+    // The verb takes a reference to a row of `R`.
+    let to_row = |rows: &[(FieldId, FieldType)]| {
+        let mut p = provider(&[(F, field(INT))], INT);
+        stored(&mut p, rows);
+        let to_row = TypeId(p.types.len() as u32);
+        p.types.push(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ROW },
+        });
+        let argument = p.handlers[&HANDLER].argument_row_type;
+        p.types[argument.0 as usize] = TypeDef::Row {
+            fields: [(F, field(to_row))].into(),
+        };
+        p
+    };
+    let rows = [(F, field(INT)), (G, field(BOOL))];
+    let a = to_row(&rows);
+    let b = to_row(&[rows[0].clone(), rows[1].clone(), (LINK, optional(INT))]);
+    let (current, candidate) = (verify_plan(&a).unwrap(), verify_plan(&b).unwrap());
+    let contract = ConsumerContract {
+        consumer: CONSUMER,
+        bound: &current,
+        verbs: [VERB].into(),
+        views: Default::default(),
+        read: Default::default(),
+        queries: Default::default(),
+    };
+    assert!(contract.accepts(&current));
+    assert!(!contract.accepts(&candidate));
 }
 
 #[test]
@@ -815,6 +1112,122 @@ fn provider(args: &[(FieldId, FieldType)], result: TypeId) -> ExecutablePlan {
     p
 }
 
+fn texts(names: &[&str]) -> Vec<Text> {
+    names.iter().map(|&name| name.into()).collect()
+}
+
+/// A plan whose verb has these arguments. Only `amount` is optional.
+fn naming(names: &[&str]) -> ExecutablePlan {
+    let row = (0..).zip(names).map(|(id, &name)| {
+        let ty = FieldType {
+            optional: name == "amount",
+            ..field(INT)
+        };
+        (FieldId(id), ty)
+    });
+    let mut plan = provider(&row.collect::<Vec<_>>(), INT);
+    plan.interface.verb_arguments = [(VERB, texts(names))].into_iter().collect();
+    plan
+}
+
+/// The same rules hold for a verb that the plan exports and for one that it
+/// calls.
+#[test]
+fn a_plan_states_one_name_for_each_argument_of_a_verb() {
+    let interface = InterfaceId(14);
+    let calling = || {
+        let mut plan = naming(&["from", "to"]);
+        let verb = ContractVerb {
+            name: name("set"),
+            argument_row_type: TypeId(3),
+            result: INT,
+            caller_requirements: None,
+        };
+        let contract = MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: [(VERB, verb)].into(),
+            allow_skip: false,
+        };
+        plan.interface.requires = [(interface, contract)].into();
+        plan
+    };
+    let checked = |plan: ExecutablePlan| verify_plan(&plan).map(drop);
+    let exported = |verb: VerbId, names: &[&str]| {
+        let mut plan = naming(&["from", "to"]);
+        plan.interface.verb_arguments = [(verb, texts(names))].into_iter().collect();
+        checked(plan)
+    };
+    let called = |verb: VerbId, names: &[&str]| {
+        let mut plan = calling();
+        let verbs = [(verb, texts(names))].into_iter().collect();
+        plan.interface.member_arguments = [(interface, verbs)].into_iter().collect();
+        checked(plan)
+    };
+    type Check<'a> = &'a dyn Fn(VerbId, &[&str]) -> Result<(), PlanRejection>;
+    let checks: [Check<'_>; 2] = [&exported, &called];
+    for check in checks {
+        assert_eq!(check(VERB, &["from", "to"]), Ok(()));
+        let wrong: [&[&str]; 4] = [&[], &["from"], &["from", "from"], &["from", "to", "by"]];
+        for names in wrong {
+            let refused = Err(PlanRejection::InvalidBinding);
+            assert_eq!(check(VERB, names), refused, "{names:?}");
+        }
+        let unknown = VerbId(99);
+        assert_eq!(
+            check(unknown, &["from", "to"]),
+            Err(PlanRejection::UnknownVerb(unknown))
+        );
+    }
+    let mut empty = calling();
+    empty.interface.member_arguments = [(interface, Default::default())].into_iter().collect();
+    assert_eq!(checked(empty), Err(PlanRejection::InvalidBinding));
+    // The names stand for the numbers from zero.
+    let mut other = provider(&[(F, field(INT))], INT);
+    other.interface.verb_arguments = [(VERB, texts(&["from"]))].into_iter().collect();
+    assert_eq!(checked(other), Err(PlanRejection::InvalidBinding));
+}
+
+/// XSPACE-37, XSPACE-38. A connection that fits only by the numbers and types
+/// stays, and its calls do not go through.
+#[test]
+fn a_call_finds_the_arguments_of_its_verb_by_name() {
+    let caller = naming(&["from", "to"]);
+    let old = verify_plan(&caller).unwrap();
+    let sent = Arguments::exported(&caller, VERB).unwrap();
+    for (names, slots) in [
+        (vec!["from", "to"], [Some(0), Some(1)]),
+        (vec!["amount", "from", "to"], [Some(1), Some(2)]),
+        (vec!["receiver", "sender"], [None, None]),
+        (vec!["from", "receiver"], [Some(0), None]),
+    ] {
+        let fits = !slots.contains(&None);
+        let called = naming(&names);
+        let next = verify_plan(&called).unwrap();
+        let received = Arguments::received(&called, HANDLER).unwrap();
+        let found = [0, 1].map(|id| Some(sent.slot(FieldId(id), &received)?.0));
+        assert_eq!(found, slots, "{names:?}");
+        assert_eq!(
+            accepts_arguments(&old, sent, &next, received),
+            fits,
+            "{names:?}"
+        );
+        assert!(keeps_arguments(&old, sent, &next, received), "{names:?}");
+    }
+
+    // A plan of an earlier compiler states no names, so the numbers decide.
+    let mut unnamed = naming(&["receiver", "sender"]);
+    unnamed.interface.verb_arguments = Default::default();
+    let next = verify_plan(&unnamed).unwrap();
+    let received = Arguments::received(&unnamed, HANDLER).unwrap();
+    assert_eq!(sent.slot(FieldId(1), &received), Some(FieldId(1)));
+    assert!(accepts_arguments(&old, sent, &next, received));
+    assert!(Arguments::received(&unnamed, HandlerId(99)).is_none());
+    let number = Arguments::unnamed(INT);
+    assert!(!accepts_arguments(&old, sent, &next, number));
+}
+
 #[test]
 fn installed_verbs_preserve_sender_admission_and_reject_unknown_handlers() {
     let mut plan = provider(&[(F, field(INT))], INT);
@@ -921,6 +1334,18 @@ fn bindings_follow_export_ids_and_allow_optional_inputs_and_additive_columns() {
         assert_eq!(check(&b, false), broken);
         assert!(check(&b, true).is_ok());
     }
+    // The consumer reads the column as one that always has a value. A field
+    // that becomes optional is an upgrade for the provider alone.
+    let mut b = a.clone();
+    let optional = FieldType {
+        optional: true,
+        ..field(INT)
+    };
+    stored(&mut b, &[(F, optional.clone()), (G, field(BOOL))]);
+    let output = b.interface.outputs.get_mut(&VIEW).unwrap();
+    output.fields.get_mut(&ExportFieldId(10)).unwrap().ty = optional;
+    assert_eq!(check(&b, false), broken);
+    assert!(check(&b, true).is_ok());
     let mut b = a.clone();
     b.interface.outputs.clear();
     assert_eq!(check(&b, false), broken);
@@ -1050,4 +1475,180 @@ fn a_field_type_integrity_requirement_needs_verification_without_a_type_conversi
         }]
     );
     assert_eq!(compare(&b, &a, &lock, &lock), Err(LoosenedIntegrity(FIELD)));
+}
+
+/// Judges a save where `recompiled` is what this compiler makes of the source
+/// of `installed`.
+fn judge(
+    installed: &ExecutablePlan,
+    recompiled: &ExecutablePlan,
+    candidate: &ExecutablePlan,
+) -> Result<UpgradePlan, UpgradeRejection> {
+    let lock = lock(&[
+        (4, LockScope::Policy, Some("floor")),
+        (5, LockScope::Policy, Some("ceiling")),
+    ]);
+    let current = verify_plan(installed).unwrap();
+    let recompiled = verify_plan(recompiled).unwrap();
+    let candidate = verify_plan(candidate).unwrap();
+    let mut input = UpgradeCheckInput::new(
+        &current,
+        &candidate,
+        LockUpgradeInput {
+            current: &lock,
+            candidate: &lock,
+        },
+    );
+    input.labels = LabelBasis::Recompiled(&recompiled);
+    verify_upgrade(&input)
+}
+
+const TARGETS: [Target; 3] = [FIELD, Target::Relation(R), Target::Existence(R)];
+
+fn both(users: &[&str]) -> IntegrityExpr {
+    IntegrityExpr::All {
+        terms: users.iter().map(|user| evidence(user)).collect(),
+    }
+}
+
+#[test]
+fn a_label_that_only_the_compiler_loosens_is_accepted_and_named_in_the_report() {
+    for target in TARGETS {
+        let strict = labeled(target, policy(&["a"], both(&["a", "b"])));
+        for (loose, change) in [
+            (
+                labeled(target, policy(&["a", "b"], both(&["a", "b"]))),
+                Change::LoosenedConfidentiality,
+            ),
+            (
+                labeled(target, policy(&["a"], evidence("a"))),
+                Change::LoosenedIntegrity,
+            ),
+        ] {
+            assert!(judge(&strict, &strict, &loose).is_err());
+            let report = judge(&strict, &loose, &loose).unwrap();
+            let expected = [SchemaChange { target, change }];
+            assert_eq!(report.changes, expected);
+            assert_eq!(report.by_runtime, expected);
+            assert_eq!(expected[0].row_work(), RowWork::NoRowRewrite);
+            assert_eq!(label_difference(&strict, &loose), LabelDifference::Looser);
+            assert_eq!(label_difference(&loose, &strict), LabelDifference::Stricter);
+        }
+        assert_eq!(label_difference(&strict, &strict), LabelDifference::None);
+    }
+}
+
+#[test]
+fn a_label_that_the_source_loosens_is_refused_whatever_the_compiler_did() {
+    for target in TARGETS {
+        let readers = |users: &[&str]| labeled(target, policy(users, evidence("a")));
+        let refused = Err(LoosenedConfidentiality(target));
+        // The compiler left the label alone, loosened it, and tightened it.
+        for (installed, recompiled) in [
+            (&["a"][..], &["a"][..]),
+            (&["a"], &["a", "b"]),
+            (&["a", "b"], &["a"]),
+        ] {
+            assert_eq!(
+                judge(
+                    &readers(installed),
+                    &readers(recompiled),
+                    &readers(&["a", "b", "c"])
+                ),
+                refused
+            );
+        }
+    }
+}
+
+#[test]
+fn undoing_what_the_compiler_tightened_is_no_loosening() {
+    for target in TARGETS {
+        let wide = labeled(target, policy(&["a", "b"], evidence("a")));
+        let narrow = labeled(target, policy(&["a"], evidence("a")));
+        assert!(judge(&wide, &narrow, &wide).unwrap().changes.is_empty());
+
+        // Existing rows need the tighter label even if no source changed.
+        let report = judge(&wide, &narrow, &narrow).unwrap();
+        assert_eq!(report.by_runtime, report.changes);
+        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+    }
+}
+
+#[test]
+fn the_report_keeps_the_changes_of_the_source_apart_from_those_of_the_compiler() {
+    let installed = labeled(FIELD, policy(&["a"], evidence("a")));
+    let recompiled = labeled(FIELD, policy(&["a", "b"], evidence("a")));
+    let candidate = labeled(FIELD, policy(&["a", "b"], both(&["a", "b"])));
+    let report = judge(&installed, &recompiled, &candidate).unwrap();
+    let change = |change| SchemaChange {
+        target: FIELD,
+        change,
+    };
+    assert_eq!(
+        report.changes,
+        [
+            change(Change::LoosenedConfidentiality),
+            change(Change::RaisedIntegrityFloor)
+        ]
+    );
+    assert_eq!(report.by_runtime, [change(Change::LoosenedConfidentiality)]);
+}
+
+#[test]
+fn a_relation_and_its_fields_are_judged_against_one_plan() {
+    let relation = Target::Relation(R);
+    let author = policy(&["a"], IntegrityExpr::None);
+    let on_field = labeled(FIELD, author.clone());
+    let on_relation = labeled(relation, author);
+
+    // The compiler moved the label from the field to its relation.
+    judge(&on_field, &on_relation, &on_relation).unwrap();
+    // The source then removed it. The field alone passes against the
+    // recompiled plan, and the relation alone against the installed one.
+    assert_eq!(
+        judge(&on_field, &on_relation, &plan()),
+        Err(LoosenedConfidentiality(relation))
+    );
+}
+
+#[test]
+fn readers_and_writers_are_judged_against_one_plan() {
+    let slot = |private: bool, limited: bool| {
+        let mut plan = plan();
+        if private {
+            plan.policies.insert(P, policy(&["a"], IntegrityExpr::None));
+        }
+        let ceiling = PolicyId(5);
+        if limited {
+            plan.policies.insert(ceiling, policy(&[], evidence("a")));
+        }
+        let relation = plan.relations.get_mut(&R).unwrap();
+        let slot = relation.fields.get_mut(&F).unwrap();
+        slot.floor = private.then_some(P);
+        slot.write_ceiling = limited.then_some(ceiling);
+        plan
+    };
+    // The compiler replaced one restriction by the other, and the source then
+    // removed the new one. Each plan alone lacks one of them.
+    let (private, limited, open) = (slot(true, false), slot(false, true), slot(false, false));
+    for (installed, recompiled, refusal) in [
+        (&private, &limited, LoosenedIntegrity(FIELD)),
+        (&limited, &private, LoosenedConfidentiality(FIELD)),
+    ] {
+        judge(installed, recompiled, recompiled).unwrap();
+        assert_eq!(judge(installed, recompiled, &open), Err(refusal));
+    }
+}
+
+#[test]
+fn a_field_that_the_recompiled_plan_lacks_is_judged_against_the_installed_plan() {
+    let strict = labeled(FIELD, policy(&["a"], evidence("a")));
+    let loose = labeled(FIELD, policy(&["a", "b"], evidence("a")));
+    let mut without = plan();
+    stored(&mut without, &[]);
+    assert_eq!(
+        judge(&strict, &without, &loose),
+        Err(LoosenedConfidentiality(FIELD))
+    );
 }

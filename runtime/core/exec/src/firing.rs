@@ -55,6 +55,17 @@ impl Passes {
         }
     }
 
+    /// The passes after a change that a chain of `depth` firings in other spaces
+    /// caused.
+    pub fn after(plan: &ExecutablePlan, depth: u32) -> Self {
+        let first = Self::new(plan);
+        Self {
+            depth: first.depth + depth,
+            last: first.last.max(first.last - HOP_LIMIT + depth),
+            ..first
+        }
+    }
+
     /// The passes of a retry, which sends the events that a commit left held
     /// and what they cause. A held event has a depth of at least one, so the
     /// pass before that sends nothing. It only finds the other events.
@@ -268,8 +279,9 @@ pub enum Outcome {
     /// The instance's creator, as whom the event would run, may no longer
     /// write to the space (VIEW-67). Holds the label class of that error.
     Stopped(u32),
-    /// The handler's result, and the label class of the call's value.
-    Returned(Stored, u32),
+    /// The handler's result, if it has one, and the label class of the call's
+    /// value.
+    Returned(Option<Stored>, u32),
 }
 
 /// Whether a rule's events run as the person whose act caused them (VIEW-90).
@@ -320,7 +332,7 @@ impl Marker {
                 result_class = label;
             }
             Outcome::Returned(value, label) => {
-                output.insert(2, value);
+                output.extend(value.map(|value| (2, value)));
                 result_class = label;
             }
         }
@@ -365,14 +377,25 @@ impl Marker {
     }
 }
 
-/// The value and label that a `once` call reads after its handler ran. An
-/// agent run has none until its response arrives.
+/// Whether a value of the type can be a boolean.
+fn includes_bool(plan: &ExecutablePlan, ty: TypeId) -> bool {
+    match &plan.types[ty.0 as usize] {
+        TypeDef::Bool => true,
+        TypeDef::Optional { value } => includes_bool(plan, *value),
+        TypeDef::Union { cases } => cases.values().any(|&case| includes_bool(plan, case)),
+        _ => false,
+    }
+}
+
+/// The value and label that a `once` call reads after its handler ran. The value
+/// is absent if the handler returned none. An agent run has neither until its
+/// response arrives.
 pub fn returned(
     plan: &ExecutablePlan,
     rule: RuleId,
     run: &Run,
     labels: &mut LabelDictionary,
-) -> Result<Option<(Stored, TimedLabel)>, Refusal> {
+) -> Result<Option<(Option<Stored>, TimedLabel)>, Refusal> {
     let definition = &plan.rules[&rule];
     let RulePrincipal::Writer {
         agent: false,
@@ -385,14 +408,30 @@ pub fn returned(
     let ty = member(plan, output, 2)?;
     let value = run.result.as_ref().map_err(|_| Refusal::InvalidInput)?;
     let handler = &plan.handlers[&definition.handler];
-    let result = if matches!(plan.types[handler.result.0 as usize], TypeDef::Unit)
-        && matches!(plan.types[ty.0 as usize], TypeDef::Bool)
-    {
-        Stored::Bool(true)
-    } else {
-        crate::client::encode_field(plan, ty, value)?
+    // The result of a call that names no type is a boolean. It reads `true` when
+    // the handler returned something else. A handler that never returns a boolean
+    // gives a `true` that says nothing about its value.
+    let untyped = match plan.types[ty.0 as usize] {
+        TypeDef::Optional { value } => matches!(plan.types[value.0 as usize], TypeDef::Bool),
+        ref ty => matches!(ty, TypeDef::Bool),
     };
-    let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
+    let (result, label) = if untyped && !includes_bool(plan, handler.result) {
+        (Some(Stored::Bool(true)), labels.public())
+    } else {
+        let label = native::disclosure(value, labels).ok_or(Refusal::Refused)?;
+        let unit = matches!(plan.types[ty.0 as usize], TypeDef::Unit);
+        let mut content = value;
+        while let Value::Some(inner) | Value::Union { payload: inner, .. } = &*content.value {
+            content = inner;
+        }
+        let stored = match &*content.value {
+            Value::Undefined if !unit => None,
+            Value::Bool(returned) if untyped => Some(Stored::Bool(*returned)),
+            _ if untyped => Some(Stored::Bool(true)),
+            _ => Some(crate::client::encode_result(plan, ty, value)?),
+        };
+        (stored, label)
+    };
     let label = labels
         .join_ids(&label, &run.branch_label)
         .map_err(|_| Refusal::Refused)?;
@@ -413,16 +452,27 @@ pub fn answer(
         return Err(Refusal::InvalidInput);
     };
     let label = LabelDictionary::new().public();
-    let decoded = answer.and_then(|bytes| {
+    let answer = answer.and_then(|bytes| {
         let text = Text::from_index_key(bytes).ok()?;
-        let json = serde_json::from_str(&String::from_utf16(&text.to_utf16()).ok()?).ok()?;
-        let result = native::decode(schema, &json, &label)?;
+        String::from_utf16(&text.to_utf16()).ok()
+    });
+    let json = answer
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    // A result is JSON. A harness that ends a request without one sends the
+    // reason as plain text.
+    let reason = answer
+        .as_deref()
+        .filter(|text| json.is_none() && !text.trim().is_empty())
+        .unwrap_or("Agent request failed");
+    let decoded = json.as_ref().and_then(|json| {
+        let result = native::decode(schema, json, &label)?;
         crate::client::encode_field(plan, ty, &Datum::new(result, label.clone())).ok()
     });
     value.insert(1, Stored::Bool(false));
     match decoded {
         Some(result) => value.insert(3, result),
-        None => value.insert(0, Stored::text(&"Agent request failed".into())),
+        None => value.insert(0, Stored::text(&reason.into())),
     };
     row.fields.insert(8, Stored::Int(1));
     Ok(())

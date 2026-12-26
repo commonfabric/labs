@@ -49,6 +49,9 @@ export interface ComponentBindingRegistry {
     name: string,
   ): HandleRead;
 
+  /** Reads the text that a component shows, which it may not have reported. */
+  readText?(element: DomElement): string | undefined;
+
   /** Supplies a scalar payload field or returns `undefined` for the DOM reader. */
   readPayload?(element: DomElement, event: Event, name: string): unknown;
 }

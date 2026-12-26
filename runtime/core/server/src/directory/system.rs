@@ -34,7 +34,7 @@ pub struct Pattern {
 }
 
 impl Pattern {
-    fn compile(
+    pub(super) fn compile(
         modules: &[(&str, &str)],
         lineage: Option<[u8; 32]>,
         lock_edits: BTreeMap<String, LockEdits>,
@@ -64,6 +64,18 @@ impl Pattern {
             plan,
             lock_edits,
         }
+    }
+
+    /// Another version of a pattern, which some compiler made of `request`.
+    #[cfg(feature = "measure")]
+    #[doc(hidden)]
+    pub fn version(request: CompileRequest, compiled: CompiledPlan) -> HostResult<Self> {
+        Ok(Self {
+            plan: decode_executable(&compiled.plan_bytes)?,
+            request,
+            compiled,
+            lock_edits: BTreeMap::new(),
+        })
     }
 
     /// Selects only the declared lock edits whose targets remain active in `lock`.
@@ -103,6 +115,13 @@ impl Pattern {
             }
         }
         applicable
+    }
+
+    /// The name that the pattern's source declares.
+    pub fn name(&self) -> &str {
+        // The lock names the declaration `entry#Name`.
+        let root = &self.compiled.root;
+        root.rsplit('#').next().unwrap_or(root)
     }
 
     pub fn hash(&self) -> PlanHash {
@@ -171,6 +190,9 @@ pub static REQUESTS: LazyLock<Pattern> =
 
 mod publication;
 pub(crate) use publication::publish;
+#[cfg(feature = "measure")]
+#[doc(hidden)]
+pub use publication::{publish_at, published};
 
 /// Whether an installation without a directory runs `plan` as an instance of
 /// its own beside the root.
@@ -301,6 +323,7 @@ pub(super) fn decides(surface: &Surface) -> bool {
 #[derive(Default)]
 pub struct Supplied {
     earlier: OnceLock<Vec<Proposals>>,
+    refused: OnceLock<BTreeMap<String, String>>,
 }
 
 impl Supplied {
@@ -310,6 +333,13 @@ impl Supplied {
             return Some(&CURRENT);
         }
         self.earlier.get()?.iter().find(|r| r.plan == plan)
+    }
+
+    /// The system patterns that this server could not update at its start, each
+    /// with the rule that refused the update. Their installed versions stay in
+    /// use.
+    pub(crate) fn refused(&self) -> Option<&BTreeMap<String, String>> {
+        self.refused.get().filter(|refused| !refused.is_empty())
     }
 
     pub(crate) fn contains(&self, plan: PlanHash) -> bool {
@@ -372,6 +402,7 @@ fn only_a_decision_on_a_proposal_names_the_view_that_shows_it() {
         reviewed_actions: propose.into(),
         supplied: Supplied {
             earlier: vec![release].into(),
+            ..Default::default()
         }
         .into(),
         ..Default::default()

@@ -438,8 +438,15 @@ fn t_run_9_a_closed_session_and_its_files_stay_until_its_required_export_succeed
     assert!(world.serve().end().success());
     assert!(source.exists() && !root.exists());
     world.configure(&json!({"retention":{"age_ms":0,"export_root":root}}));
+    // The root is missing, and then it is a file.
     assert!(!world.output("serve", &["--stdio"]).status.success());
+    fs::write(&root, b"").unwrap();
+    let refused = world.output("serve", &["--stdio"]);
+    assert!(!refused.status.success());
+    let problem = String::from_utf8_lossy(&refused.stderr);
+    assert!(problem.contains("is not a directory"), "{problem}");
     assert!(source.exists());
+    fs::remove_file(&root).unwrap();
     fs::create_dir(&root).unwrap();
     assert!(world.serve().end().success());
     assert!(!source.exists());
@@ -465,6 +472,48 @@ fn t_run_9_a_closed_session_and_its_files_stay_until_its_required_export_succeed
         fs::read(path.join("outputs").join(digest.as_str())).unwrap(),
         b"loaves"
     );
+}
+
+/// The first of two closed sessions has a file that its name does not match, so
+/// its archive fails the audit.
+#[test]
+fn a_session_without_a_valid_archive_stays_and_the_others_are_removed() {
+    let world = World::with_bakery(vec![says("Rye."), says("Wheat.")]);
+    world.configure(&json!({"command_line":{"surface":SURFACE,"subject":SUBJECT}}));
+    for _ in 0..2 {
+        let ran = world.output("run", &["--profile", "main", "Name a bread."]);
+        assert!(ran.status.success());
+    }
+    let sessions = |world: &World| -> Vec<String> {
+        let db = Connection::open(world.store()).unwrap();
+        let mut ids = db.prepare("SELECT id FROM session ORDER BY id").unwrap();
+        let ids = ids.query_map([], |row| row.get(0)).unwrap();
+        ids.map(Result::unwrap).collect()
+    };
+    let ids = sessions(&world);
+    let [damaged, _] = &ids[..] else {
+        panic!("{ids:?}")
+    };
+    let files = world.store().parent().unwrap().join(damaged);
+    fs::create_dir_all(&files).unwrap();
+    let file = files.join(Digest::of(b"loaves").as_str());
+    fs::write(&file, b"changed").unwrap();
+    let root = world.export_directory("archive");
+    fs::create_dir(&root).unwrap();
+    world.configure(&json!({"retention":{"age_ms":0,"export_root":root}}));
+    for _ in 0..2 {
+        let served = world.output("serve", &["--stdio"]);
+        let problem = String::from_utf8_lossy(&served.stderr);
+        assert!(served.status.success(), "{problem}");
+        assert!(problem.contains(damaged.as_str()), "{problem}");
+        assert_eq!(sessions(&world), std::slice::from_ref(damaged));
+        // The failed archive is gone, and the other one is there.
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+    fs::write(file, b"loaves").unwrap();
+    assert!(world.output("serve", &["--stdio"]).status.success());
+    assert!(sessions(&world).is_empty());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
 
 #[test]
@@ -530,6 +579,83 @@ fn a_context_write_carries_its_input_label_and_the_audit_checks_the_sink() {
     harness_audit::audit(&path, None).unwrap();
 }
 
+/// The tool of each call the gate refused, in the order of the decisions.
+fn refused_tools(files: &harness_kit::expect::Export) -> Vec<Value> {
+    let entries = event_lines(&files["transcript.jsonl"]);
+    let calls: Vec<&Value> = entries
+        .iter()
+        .filter_map(|entry| entry["body"]["calls"].as_array())
+        .flatten()
+        .collect();
+    event_lines(&files["decisions.jsonl"])
+        .iter()
+        .filter(|event| event["body"]["check"] == "gate" && event["body"]["verdict"] == "refused")
+        .map(|event| {
+            let call = &event["body"]["subject"]["call"];
+            calls.iter().find(|found| &found["call"] == call).unwrap()["tool"].clone()
+        })
+        .collect()
+}
+
+#[test]
+fn audit_counts_what_an_observing_run_did_that_an_enforcing_one_refuses() {
+    let order = || calls("place_order", json!({"loaves":2}));
+    let run = |mode| {
+        let mut world = World::with_bakery(vec![
+            order(),
+            calls("list_flavors", json!({})),
+            order(),
+            calls(
+                "delegate",
+                json!({"goal":"Order two loaves.","profile":"helper"}),
+            ),
+            // Under `observe` the child takes this step and the next one.
+            order(),
+            says("Ordered."),
+            says("Done."),
+        ]);
+        world.profile.enforcement = mode;
+        let helper = world.profile.clone();
+        world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
+        world.profile.child_profiles = vec!["helper".into()];
+        world.write_named(&[("main", &world.profile), ("helper", &helper)]);
+        let mut serving = world.serve();
+        let client = &mut serving.client;
+        let session = client.open(None).unwrap().session;
+        client.say(&session, "The shelf is empty.").unwrap();
+        client.after_runs(&session, 1);
+        let path = world.export_directory("observed");
+        let files = client.export(&session, &path);
+        let verified = harness_audit::audit(&path, None).unwrap();
+        let orders = world.endpoint.as_ref().unwrap().effects("place_order");
+        (
+            orders,
+            serde_json::to_value(&verified.gaps).unwrap(),
+            refused_tools(&files),
+        )
+    };
+
+    let (orders, gaps, refused) = run(harness_records::EnforcementMode::Observe);
+    assert_eq!(orders, 3);
+    assert_eq!(
+        gaps,
+        json!([
+            {"check":"gate","subject":"call","tool":"place_order","count":3},
+            {"check":"gate","subject":"call","tool":"delegate","count":1},
+        ])
+    );
+    assert_eq!(refused, Vec::<Value>::new());
+
+    // The parent makes the child's order itself, since no child starts.
+    let (orders, gaps, refused) = run(harness_records::EnforcementMode::EnforceExplicit);
+    assert_eq!(orders, 0);
+    assert_eq!(gaps, json!([]));
+    assert_eq!(
+        refused,
+        ["place_order", "place_order", "delegate", "place_order"]
+    );
+}
+
 #[test]
 fn export_and_audit_reopen_the_previous_store_revisions() {
     // The old writer had no assumption marker on an unvouched read.
@@ -568,15 +694,21 @@ fn export_and_audit_reopen_the_previous_store_revisions() {
         [serde_json::to_vec(&snapshot).unwrap()],
     )
     .unwrap();
+    let mut reports = 0;
     for mut event in events {
         event.schema.revision = 3;
         event.labels.as_mut().unwrap().label_assumed = false;
+        if let harness_records::EventBody::RunCompleted(ended) = &mut event.body {
+            ended.report.schema.revision = 2;
+            reports += 1;
+        }
         let updated = db.execute(
             "UPDATE event SET body=?1 WHERE row=(SELECT row FROM event ORDER BY key LIMIT 1 OFFSET ?2)",
             rusqlite::params![serde_json::to_vec(&event).unwrap(),event.position],
         ).unwrap();
         assert_eq!(updated, 1);
     }
+    assert_eq!(reports, 1);
     drop(db);
     let path = world.export_directory("previous");
     export(&world, id.as_str(), &path);
@@ -980,6 +1112,14 @@ fn audit_checks_the_provider_effect_and_reason_of_each_call() {
             json!({}),
             vec![("/body/record/outcome/view/text", json!("pla"))],
             "AUD-20: undisclosed omission",
+        ),
+        (
+            json!({}),
+            vec![(
+                "/body/raw/outcome/sources",
+                json!([{"kind":"page","url":"https://mill.example/","digest":"0".repeat(64),"whole":true}]),
+            )],
+            "TOOL-6: list of sources",
         ),
         (
             json!({}),
