@@ -199,6 +199,34 @@ async fn a_page_shows_a_list_that_the_root_of_the_space_offers() {
     check(&server, &mut owner, root(space, &frame), space, "space").await;
 }
 
+/// Gives each item of the list to a part.
+const PARTS: &str = r#"
+import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
+type Tag = {text:string;size:number};
+const Part = pattern((s:PatternState<{tag:Tag}>)=>({[UI]:<b>{`part ${s.tag.text} ${s.tag.size}`}</b>}));
+export const Page = pattern((s:PatternState<{tags:Wish<Tag[],"space","records">}>)=>({
+    [UI]:<main>{isReady(s.tags) && s.tags.map(tag=><p><Part tag={tag}/></p>)}</main>
+}));
+"#;
+
+#[tokio::test]
+async fn a_part_shows_an_item_of_a_wished_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let mut owner = server.connect(1).await;
+    let modules = [("main.tsx", ROOT)];
+    let (frame, _, space) =
+        install_instance(&server, 12, "main.tsx", &modules, |_| [].into(), true).await;
+    let root = root(space, &frame);
+    add(&mut owner, root, 90, "Red", 1.0).await;
+    let lock = pattern(&mut owner, space, PARTS, 20).await;
+    let app = instance(&mut owner, space, &lock, 21, &[]).await;
+    let (mut tab, first) = Tab::open(&server, "parts", app, &lock).await;
+    assert_eq!(times(&first, "part Red 1"), 1);
+    add(&mut owner, root, 91, "Blue", 2.0).await;
+    tab.follow("parts", vec!["part Blue 2"]).await;
+}
+
 /// Looks up a list in the viewer's home and one in the space. Its handlers write
 /// a field of the viewer, a field that everyone shares, and both.
 const BOTH: &str = r#"
