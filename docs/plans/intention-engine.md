@@ -1,7 +1,7 @@
 # What an intention engine needs from the harness
 
-Ana writes down "Keep in touch with my friends" and lets her agents do it for
-her. On Tuesday Dana asks in a message whether dinner on Thursday suits. An
+Ana writes down "My friends and I see each other often" and lets her agents see
+to it. On Tuesday Dana asks in a message whether dinner on Thursday suits. An
 agent reads Ana's calendar, answers Dana, and notes that a table still has to be
 booked. Ana did not ask for that run. It follows from what she wants and from
 what arrived.
@@ -22,19 +22,26 @@ same.
 
 ## Words
 
-An _intention_ is something that a person wants. It is not an order to an agent.
-Its _stance_ says which part the system takes in it:
+An _intention_ says what a person wants to be true. It is not an order to an
+agent, and it is not worded like one: "I have a dentist near work", and not
+"Find me a dentist". If Ana types an order, her words are kept, and the engine
+adds the sentence that says what she wants. Its _stance_ says which part the
+system takes in it:
 
 | Stance | The system | Ana's example |
 | --- | --- | --- |
-| Carry | Does it for her, to the end | "Find a date for dinner with Dana": it asks Dana, agrees on Thursday, and enters it in the calendar |
-| Scaffold | Prepares it, and she does the last step | "Thank Ben for the ride": it shows her a draft that she sends |
-| Guard | Leaves it to her, and sees that she can do it | "Practice the cello every evening": it keeps the hour free, and says on Monday that a string is missing |
+| Carry | Does it for her, to the end | "Dana and I have a date for dinner": it asks Dana, agrees on Thursday, and enters it in the calendar |
+| Scaffold | Prepares it, and she does the last step | "Ben knows how much the ride helped me": it shows her a draft that she sends |
+| Guard | Leaves it to her, and sees that she can do it | "I practice the cello every evening": it keeps the hour free, and says on Monday that a string is missing |
 
-Some intentions have an end ("find a dentist"), and others go on ("keep in
-touch"). Some start no work and only change how other work is done ("write short
-messages"). An intention can also come from another one. After Dana's message,
-"Answer Dana by Wednesday" comes from "Keep in touch with my friends".
+Some intentions have an end ("I have a dentist"), and others go on ("my friends
+and I see each other often"). Some start no work and only change how other work
+is done ("my messages are short"). An intention can also come from another one.
+After Dana's message, "Dana knows by Wednesday whether I come" comes from the
+one about friends. It is still Ana's, and it says what has to be true and not
+what an agent has to do. Instructions to agents are something else. The rules in
+a profile hold for every run and are nobody's intentions, and the task that a
+run gives to a child ends with the child.
 
 A _signal_ is anything that can lead to a run: a message, a date, a press, or
 the end of another run.
@@ -52,6 +59,10 @@ changes](runtime-layers/README.md).
 | `cf-harness` | One run: its instructions, tools, child runs, result and record. It knows no intention and no stance either |
 | CFS | What brings in mail, messages and the calendar, and what sends. The profile with the instructions of the engine. The recorded cases and their evaluation. In the beginning also the program that starts the runs |
 
+The table says where each part belongs in the end. In the first version CFS
+keeps the intentions, the open items and the records of the runs in a store of
+its own, and starts the runs. The harness needs the same for both.
+
 Two things stay out of the harness on purpose:
 
 - **A list of open items.** If the harness kept one, Ana could not see it and
@@ -65,25 +76,19 @@ Two things stay out of the harness on purpose:
 
 ### One signal, step by step
 
-1. Dana's message arrives. CFS stores a signal in the pattern in Ana's Home, as
-   Ana.
-2. A run with tools that only read gets the signal together with Ana's
-   intentions and their open items. It names the intentions that matter here,
-   weighs them, and writes one set of instructions. If none matters, it says so,
-   and nothing else happens. The answer is stored as a row, so Ana can read why
-   something was done.
-3. A second run starts with these instructions as its prompt. Dana's message
-   goes along as a quote, so the run can tell Dana's words from Ana's. The rules
-   that always hold, stances included, are in the `instructions` of its profile.
-   The run may give parts of the work to child runs. It records items and
-   progress through the verbs of the pattern while it works.
-4. The run ends with a judgment for each intention that has an end: "done", "not
-   yet" with what is missing or awaited, or "cannot tell", each with what it
-   relies on. The pattern stores the judgment, and Ana can overrule it.
-
-Whether step 2 needs a run of its own is not certain. CFS first tries both forms
-on the same cases: these two runs, and one agent that gets everything and does
-everything. The harness needs the same for either.
+1. Dana's message arrives. CFS stores it as a signal.
+2. A run starts. It gets the signal together with Ana's intentions and their
+   open items. Dana's message goes along as a quote, so the run can tell Dana's
+   words from Ana's. The rules that always hold, stances included, are in the
+   `instructions` of its profile.
+3. Before it acts, the run looks up what it needs, names the intentions that
+   matter here and weighs them. This is stored, so Ana can read why something
+   was done. If none matters, it says so, and nothing else happens.
+4. It does the work, and may give parts of it to child runs. It records items
+   and progress while it works.
+5. It ends with a judgment for each intention that has an end: "done", "not yet"
+   with what is missing or awaited, or "cannot tell", each with what it relies
+   on. The judgment is stored, and Ana can overrule it.
 
 A run does not wait for days. "Ask again if Dana has not answered by Wednesday"
 is an item with a date, and the date starts a new run.
@@ -207,13 +212,13 @@ one before you start.
    _Done when_ a rule in Ana's Home starts a run in her own harness, on a server
    with nothing but its usual setup.
 3. [x] **Several profiles for one person.** A harness follows the requests of a
-   person with a list of profiles. The engine has at least two: one that only
-   reads and writes the instructions, and one for the work. Ana's other patterns
-   use a third. A request names one of them or gets the first. Ana can have a
-   second harness with another list. So a request for a profile that is not in
-   the list waits, for a minute unless the configuration says otherwise. If no
-   other harness claims it in that time, it ends with an error. The log of the
-   harness names the profile, and the pattern gets the reason with item 4.
+   person with a list of profiles. The engine has one for its runs, and Ana's
+   other patterns use another. A request names one of them or gets the first. Ana
+   can have a second harness with another list. So a request for a profile that
+   is not in the list waits, for a minute unless the configuration says
+   otherwise. If no other harness claims it in that time, it ends with an error.
+   The log of the harness names the profile, and the pattern gets the reason
+   with item 4.
    _Done when_ one harness serves two requests of one person with two profiles,
    and a wrong name reaches the pattern as an error.
 4. [ ] **The reason of a failure.** The worker records a failed run as an empty
@@ -288,8 +293,8 @@ The cases and the bar belong to CFS. The harness has to make them possible:
   and the end of each run. Items 1 and 6 above add the gaps and what was read.
 - **Compare with an ordinary agent.** The same cases with one agent that gets
   all intentions in its instructions and no engine around it. This comes first,
-  before the pattern of the engine is built. If the engine is not better, it is
-  not worth its cost.
+  before anything of the engine is built. If the engine is not better, it is not
+  worth its cost.
 - **Check the judgments.** A second model reads the exported run of a case and
   says whether "done" was right. This costs nothing in daily use, and it shows
   whether a second judge would find anything there.
