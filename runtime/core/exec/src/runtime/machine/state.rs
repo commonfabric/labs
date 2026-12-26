@@ -1046,7 +1046,7 @@ impl Machine<'_, '_, '_> {
         }
         let site = InstructionSite {
             function: frame.function,
-            block_path: frame.path.clone(),
+            block_path: self.path(frame).to_vec(),
             instruction: (frame.next - 1) as u32,
         };
         if let Change::Create(key, _)
