@@ -31,7 +31,7 @@ impl Machine<'_, '_, '_> {
             if let Some(instruction) = failed {
                 let operation = &instruction.operation;
                 self.spoil_changes(frame, operation, &result)?;
-                let changed = instruction.result.is_none() && writes.changes(instruction);
+                let changed = writes.changes(instruction);
                 checked |= instruction.operation.may_throw();
                 if instruction.result.is_some() || (changed && !checked) {
                     return self.publish(frame, Some(result));
