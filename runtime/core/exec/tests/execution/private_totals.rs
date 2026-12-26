@@ -18,6 +18,7 @@ const names = (items: readonly Item[]): string => {{ let all = ""; for (const it
 const first = (items: readonly Item[], count: number): Item[] => items.slice(0, count);
 const copies = (items: readonly Item[]): {{ v: string }}[] => {{ const all: {{ v: string }}[] = []; for (const item of items) all.push({{ v: "x" }}); return all; }};
 const size = (count: number): number => {{ for (let i = 0; i < 2; i = i + 1) if (count === i) return i; return count; }};
+const sorted = (items: readonly Item[], other: readonly Item[]): Item[] => other.length > 1 ? items.toSorted((a, b) => a.count - b.count) : items.toSorted((a, b) => b.count - a.count);
 const some = (items: readonly Item[]): {{ v: string }}[] => {{ if (items.length > 1) return [{{ v: "x" }}]; return []; }};
 export const Work = pattern((s: PatternState<State>) => ({{ {output} }}));
 "#
@@ -182,6 +183,7 @@ fn a_computed_list_shows_only_what_does_not_depend_on_private_rows() {
         ("first(s.open, s.tasks.length)", 0),
         ("copies(s.tasks)", 0),
         ("some(s.tasks)", 0),
+        ("sorted(s.open, s.tasks)", 0),
         ("s.open.filter((o) => s.tasks.length > 1)", 0),
         (
             "s.open.filter((o) => s.tasks.length > 1).map((o) => ({ v: names(s.open) }))",

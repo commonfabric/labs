@@ -721,8 +721,9 @@ timing the engine reports, and an audit record.
   function that reads its row's index, the array itself, or an aggregate
   over the array gets the label of the whole array. A step has the labels of
   the steps that it takes its rows from, and of no other step. A list that
-  only the function of the step reads has a label of its own, unless the
-  function decides with it how many rows there are. A private total on a page
+  only the function of the step reads has a label of its own. If the function
+  decides with it how many rows there are, or their order, the list that the
+  function gives has the label, and so has every row. A private total on a page
   or in a row therefore leaves the other values there public. The label of the
   result as a whole, which covers its length and its order, is the join over
   all rows, including those that a filter left out. This follows CFC §8.5.4.3,

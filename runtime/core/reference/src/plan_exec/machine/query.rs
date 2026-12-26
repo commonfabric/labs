@@ -185,7 +185,7 @@ impl<'p> Machine<'p, '_, '_> {
             for (i, (node, needed)) in query.nodes.iter().zip(needed).enumerate() {
                 let mut shared = before.clone();
                 whole = before.clone();
-                for edge in feeds(self.plan, &node.operator) {
+                for edge in feeds(&node.operator) {
                     let [all, each] = depends
                         .get(edge.node.0 as usize)
                         .ok_or(RunFault::InvalidPlan)?;
@@ -1860,16 +1860,12 @@ impl OrderPosition<'_> {
 }
 
 /// Returns the edges whose labels an operator starts with. A list that only a
-/// function reads has a label of its own, unless the function decides with it
-/// how many rows there are.
-fn feeds<'a>(plan: &ExecutablePlan, operator: &'a Operator) -> Vec<&'a QueryEdge> {
+/// function reads has a label of its own, and the list that a function gives has
+/// the label of what decided it.
+fn feeds(operator: &Operator) -> Vec<&QueryEdge> {
     match operator {
         Operator::Project { from, .. } => vec![from],
-        Operator::Apply { function, .. } | Operator::ApplyWithArguments { function, .. }
-            if plan.literal_length(*function).is_some() =>
-        {
-            Vec::new()
-        }
+        Operator::Apply { .. } | Operator::ApplyWithArguments { .. } => Vec::new(),
         operator => inputs(operator),
     }
 }

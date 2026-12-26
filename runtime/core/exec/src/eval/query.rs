@@ -1367,8 +1367,8 @@ impl Read<'_, '_> {
         };
         match &node.operator {
             Operator::Project { from, .. } => depend(from),
-            Operator::Apply { function, .. } | Operator::ApplyWithArguments { function, .. }
-                if self.evaluator.plan.literal_length(*function).is_some() => {}
+            // The list that the function gives has the label of what decided it.
+            Operator::Apply { .. } | Operator::ApplyWithArguments { .. } => {}
             operator => operator.visit_inputs(depend),
         }
         result?;
