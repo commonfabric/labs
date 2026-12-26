@@ -495,18 +495,24 @@ shows "This list is not available." Use `isUnavailable` to show something else
 in either place. A handler that reads one of them is refused, and the
 message names the field or query. When the reader declares the exported value as
 optional, it reads `undefined` instead.
-Tuples and the members of a tagged union are matched whole, so adding a field
-to one member stops its readers in the same way. A wish also matches whole
-records. Keep the order and the tags of a union's members when you change it: a
-reader tells the members apart by their order. No check finds a new tag, or a
-swap of members whose fields have the same types. When a field of an exported
-record cannot be computed, a reader on the same server still gets the other
-fields. A reader on another server gets no part of the record.
+Tuples and the members of a tagged union are matched whole, so adding a field to
+one member stops its readers in the same way. A wish for a single record also
+matches it whole, and a wish for a list matches its records by name. The records
+of a wished list cannot have a field that requires integrity. Keep the order and
+the tags of a union's members when you change it: a reader tells the members
+apart by their order. No check finds a new tag, or a swap of members whose
+fields have the same types. When a field of an exported record cannot be
+computed, a reader on the same server still gets the other fields. A reader on
+another server gets no part of the record.
 
-To publish records from a stored collection, select their
-fields, for example with `state.items.map(item => ({ title: item.title }))`.
-A raw stored row reference and a record containing its title have different
-types. Recompile the provider to publish names and keyed result shapes.
+To publish records from a stored collection, select their fields, for example
+with `items: state.items.map(item => ({ title: item.title }))`. Do not publish
+the collection itself with `items: state.items`: its rows are references and no
+records, so neither a wish nor an `InstanceRef` for `{ title: string }[]`
+matches it. The reader then shows nothing in its place, or what it gives for
+`isUnavailable`. For an `InstanceRef`, `cf test` reports this as `Unfit`. A wish
+has no provider in `cf test`, so a test cannot find this. Recompile the provider
+to publish names and keyed result shapes.
 
 A list, an argument or a result of a query in such an interface has one record
 type. For notes with a text or an image, declare

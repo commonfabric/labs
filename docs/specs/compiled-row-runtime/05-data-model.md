@@ -415,8 +415,11 @@ core reads the wish from a _root instance_.
 - **DATA-93.** A wish writes no binding and stores nothing in either
   space. The match between the fields the wisher's plan asks for and the
   fields the root's plan exports (DATA-34) is a function of the two
-  plans, computed once for each pair of plan hashes. A wish takes the whole
-  value of a field, so a record inside it has exactly the wisher's type.
+  plans, computed once for each pair of plan hashes. A wish for a list
+  matches the records of the list by the names of their fields, as DATA-34
+  says, whether the root exports the list as one value or as a view with a
+  row for each item. Any other wish takes the whole value of a field, so a
+  record inside it has exactly the wisher's type.
   Where the source space does not exist, has no root instance, or exports
   no such name, the space offers nothing: the input reads as `undefined`
   if its type includes that, and is unavailable otherwise. Where the

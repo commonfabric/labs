@@ -41,7 +41,7 @@ needed for safety, with two exceptions.
 | A private value in a component that "takes public data only"; "`cf-input` would stay blank, because …" | `flow.rs:357`; `lower/view.rs:1514`, `lower/mod.rs:160` | no | Goes with plan 3 |
 | `listWithSkip` on a collection without permission | `lower/view/list.rs:1874` | no, `scan` checks it | Goes (3) |
 | A listing whose rows a function could count | `verify/src/plan/sections.rs:714` | **yes**: at run time nothing knows that a count is partial | Stays |
-| "handle refusal before reading a wished collection" | `lower/function.rs:1076`, `query.rs:180`, `iteration.rs`, `view.rs`, `view/list.rs:1937` | no | Goes (2) |
+| "handle refusal before reading a wished collection" | `lower/function.rs`, `arrays.rs`, `view.rs`, `view/list.rs` | no | Goes (2) |
 | Two calls of `fetch` that the lock cannot tell apart; an address that follows too many constants | `lower/sites.rs` | no, but the lock needs a name for each call | Stays: the text says how to name them |
 | "incompatible collection policy or shape", "unsupported event policy" and about 15 more | `lower/schema.rs:372`, `lower/function.rs:759` | no, but a plan cannot express them | New text (2) |
 | A static flow or derived label that does not fit | `verify/src/plan/flows.rs:29`, `derivations.rs:148` | a claim of integrity: **yes**; the rest: no | Stays for plans from elsewhere; for a compiled pattern it is a fault of the compiler and says so (2) |

@@ -6670,6 +6670,8 @@ mod saved_types;
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
+#[path = "support/wished_lists.rs"]
+mod wished_lists;
 #[path = "support/work_of_a_press.rs"]
 mod work_of_a_press;
 

@@ -152,18 +152,19 @@ fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {
 }
 
 /// Reports a wish for another type than the one on offer (VIEW-79). The page
-/// shows only a gap. The line has the input's number and not the wished name,
-/// because not everyone who reads the log may read the pattern's source.
-pub(super) fn misfit(plan: PlanHash, input: InputId) {
-    eprintln!("{}", misfit_line(plan, input));
+/// shows only a gap. The line has the numbers of the input and of a field whose
+/// required integrity nothing checks, and not their names, because not everyone
+/// who reads the log may read the pattern's source.
+pub(super) fn misfit(plan: PlanHash, input: InputId, unchecked: Option<u32>) {
+    eprintln!("{}", misfit_line(plan, input, unchecked));
 }
 
-fn misfit_line(plan: PlanHash, input: InputId) -> String {
+fn misfit_line(plan: PlanHash, input: InputId, unchecked: Option<u32>) -> String {
     let hash = crate::auth::hex(&plan.0[..6]);
-    format!(
-        "Wish unavailable plan={hash} input={} reason=shape",
-        input.0
-    )
+    let reason = unchecked.map_or("reason=shape".into(), |field| {
+        format!("field={field} reason=integrity")
+    });
+    format!("Wish unavailable plan={hash} input={} {reason}", input.0)
 }
 
 #[cfg(test)]
@@ -207,8 +208,12 @@ mod tests {
             "Instance unavailable plan=abababababab provider=cdcdcdcdcdcd reason=shape"
         );
         assert_eq!(
-            misfit_line(PlanHash([0xab; 32]), InputId(3)),
+            misfit_line(PlanHash([0xab; 32]), InputId(3), None),
             "Wish unavailable plan=abababababab input=3 reason=shape"
+        );
+        assert_eq!(
+            misfit_line(PlanHash([0xab; 32]), InputId(3), Some(7)),
+            "Wish unavailable plan=abababababab input=3 field=7 reason=integrity"
         );
         let private = std::io::Error::other("private row value");
         assert_eq!(

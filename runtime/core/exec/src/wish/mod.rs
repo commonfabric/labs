@@ -11,6 +11,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
+use commonfabric_core_verify::MemberResult;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -51,11 +52,13 @@ pub enum Unavailable {
     Closed([u8; 32]),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Match {
     view: ViewId,
     field: Option<FieldId>,
     optional: bool,
+    /// How to make the list that the reader's type names from the offer.
+    list: Option<Rc<MemberResult>>,
 }
 
 type Matches = BTreeMap<(PlanHash, PlanHash, InputId), Result<Match, Unavailable>>;
@@ -77,6 +80,8 @@ pub struct Misfit {
     pub plan: PlanHash,
     pub input: InputId,
     pub provider: PlanHash,
+    /// A field of the wished type whose required integrity nothing checks.
+    pub unchecked: Option<u32>,
 }
 
 /// Sources are attached by the authenticated host. No source identifier comes
@@ -164,6 +169,20 @@ fn resolve(
     if matches.next().is_some() {
         return Err(Unavailable::Shape);
     }
+    // A limit, and no rule: a reader may require integrity of a field
+    // (LABEL-92), but no later step checks it for a wish. The compiler refuses
+    // such a wish. A server also runs plans of other compilers.
+    if unchecked_field(reader, def.ty).is_some() {
+        return Err(Unavailable::Shape);
+    }
+    if let Some(list) = list(reader, def.ty, &output.name, provider) {
+        return Ok(Match {
+            view,
+            field: None,
+            optional: matches!(reader.types[def.ty.0 as usize], TypeDef::Optional { .. }),
+            list: Some(list.into()),
+        });
+    }
     let (ty, optional) = match reader.types[def.ty.0 as usize] {
         TypeDef::Optional { value } => (value, true),
         TypeDef::Array { element } => (element, false),
@@ -190,8 +209,70 @@ fn resolve(
         view,
         field,
         optional,
+        list: None,
     })
 }
+
+/// A field, at any depth of the type of a wish, that requires integrity.
+fn unchecked_field(plan: &ExecutablePlan, ty: TypeId) -> Option<u32> {
+    let mut seen = BTreeSet::new();
+    let mut open = vec![ty];
+    while let Some(ty) = open.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let fields: Vec<_> = match &plan.types[ty.0 as usize] {
+            TypeDef::Record { fields } => fields.iter().map(|(&id, field)| (id, field)).collect(),
+            TypeDef::Row { fields } => fields.iter().map(|(id, field)| (id.0, field)).collect(),
+            TypeDef::Array { element } | TypeDef::Set { element } => {
+                open.push(*element);
+                continue;
+            }
+            TypeDef::Optional { value } | TypeDef::Available { value } => {
+                open.push(*value);
+                continue;
+            }
+            TypeDef::Map { key, value } => {
+                open.extend([*key, *value]);
+                continue;
+            }
+            TypeDef::Union { cases } => {
+                open.extend(cases.values());
+                continue;
+            }
+            _ => continue,
+        };
+        for (id, field) in fields {
+            if field.requires_integrity.is_some() {
+                return Some(id);
+            }
+            open.push(field.ty);
+        }
+    }
+    None
+}
+
+/// Matches a list by the names of the fields that its records have in the two
+/// plans (DATA-34). The offer can be one value, or a view with a row for each
+/// item.
+fn list(
+    reader: &VerifiedPlan<'_>,
+    ty: TypeId,
+    name: &ExportName,
+    provider: &VerifiedPlan<'_>,
+) -> Option<MemberResult> {
+    if !reader.is_list(ty) {
+        return None;
+    }
+    let result = |ty| reader.member_result(name, ty, provider);
+    result(ty).or_else(|| match reader.types[ty.0 as usize] {
+        TypeDef::Optional { value } => result(value),
+        _ => None,
+    })
+}
+
+/// The most work that one read of an offer may take.
+const WORK: u64 = 1_048_576;
 
 fn name(wish: &WishSpec) -> String {
     String::from_utf8_lossy(wish.name.index_key()).into_owned()
@@ -222,7 +303,7 @@ impl Evaluator<'_> {
             return Err(Unavailable::Refused);
         }
         let provider = root.plan();
-        let shape = *sources
+        let shape = sources
             .matches
             .borrow_mut()
             .entry((self.plan.hash(), provider.hash(), id))
@@ -235,10 +316,12 @@ impl Evaluator<'_> {
                         plan: self.plan.hash(),
                         input: id,
                         provider: provider.hash(),
+                        unchecked: unchecked_field(self.plan, def.ty),
                     });
                 }
                 found
-            });
+            })
+            .clone();
         Ok((&**root, shape?))
     }
 
@@ -295,7 +378,7 @@ impl Evaluator<'_> {
             provider.views[&shape.view].query,
             &[],
             labels,
-            1_048_576,
+            WORK,
             &mut Default::default(),
         )
         .map_err(|_| Unavailable::Refused)?;
@@ -363,7 +446,16 @@ impl Evaluator<'_> {
             self.plan.types[self.plan.inputs[&id].ty.0 as usize],
             TypeDef::Array { .. }
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let listed = shape.list.as_deref().map(|list| {
+            crate::eval::member::result(list, &output, None, labels, &mut { WORK })
+                .map_err(|_| Unavailable::Refused)
+        });
+        // Only a host resolves a wish.
+        #[cfg(target_arch = "wasm32")]
+        let listed = shape.list.as_ref().map(|_| Err(Unavailable::Refused));
         let mut value = match output.rows.len() {
+            _ if let Some(list) = listed => list?,
             _ if collection && shape.field.is_none() => {
                 let rows = output.rows.into_iter().map(|r| r.record).collect();
                 Datum::new(Value::Array(rows), output.existence.clone())
@@ -475,18 +567,46 @@ impl Evaluator<'_> {
         }
     }
 
+    /// The items of a wished list as rows. An item of a view keeps the identity
+    /// that its row has there.
+    fn wished_items(
+        &self,
+        id: InputId,
+        labels: &mut LabelDictionary,
+    ) -> Result<QueryOutput, Refusal> {
+        let value = self.resolved(id, labels).map_err(|error| {
+            self.waits_for(error);
+            Refusal::Refused
+        })?;
+        let wish = self.plan.inputs[&id].wish.as_ref();
+        let space = wish.and_then(|wish| self.world.wishes.space(wish, self.session));
+        let space = Id::from_bytes(space.ok_or(Refusal::Refused)?);
+        // Whether there is a list decides whether there can be rows.
+        let list = match &*value.value {
+            Value::Undefined => Datum::new(Value::Array(vec![]), value.label.clone()),
+            Value::Some(list) => {
+                let label = cfc::observe(labels, &list.label, &value.label)?;
+                let mut list = list.clone();
+                list.label = label;
+                list
+            }
+            _ => value,
+        };
+        QueryOutput::array_rows(self.identity, space, id, &list, true).ok_or(Refusal::InvalidInput)
+    }
+
     pub(crate) fn wish_rows(
         &self,
         id: InputId,
         labels: &mut LabelDictionary,
     ) -> Result<QueryOutput, Refusal> {
-        let (shape, output) = self.offer(id, labels).map_err(|error| {
-            self.waits_for(error);
-            Refusal::Refused
-        })?;
-        if shape.field.is_some() {
-            return Err(Refusal::InvalidInput);
+        // An installed plan can take the rows of an offer as they are.
+        let rows = |shape: Match| shape.list.is_none() && shape.field.is_none();
+        let offered = self.matched(id).is_ok_and(|(_, shape)| rows(shape));
+        if !offered || self.world.inputs.contains_key(&id) {
+            return self.wished_items(id, labels);
         }
+        let (_, output) = self.offer(id, labels).map_err(|_| Refusal::Refused)?;
         let existence = Datum::new(Value::Undefined, output.existence.clone());
         if !cfc::readable(&existence, self.session.clearance(), labels).unwrap_or(false) {
             return Err(Refusal::Refused);
