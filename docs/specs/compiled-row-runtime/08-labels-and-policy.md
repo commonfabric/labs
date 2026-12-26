@@ -794,9 +794,11 @@ timing the engine reports, and an audit record.
   there too.
 - **LABEL-84.** An audit record is written durably with the read it
   describes and is readable only by the audience the policy names.
-- **LABEL-85.** Whether a strict read is refused depends only on rows whose
-  existence the viewer may know. A filter that a request supplies cannot
-  change whether a row the viewer may not know of causes a refusal.
+- **LABEL-85.** A withheld contributor refuses a strict read also when the
+  viewer may not know that it exists (LABEL-39). The refusal tells the
+  viewer that something is withheld and no more, which §8.17.2 accepts. A
+  filter that a request supplies cannot change whether a row the viewer may
+  not know of causes a refusal.
 
 ### Writes through a reference
 
@@ -997,7 +999,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | A read that skips withheld rows returns the number of withheld rows, in an audit record or in counters | LABEL-41 | T-LABEL-13 | C-086 |
 | A request loosens a row mode that an operator declared | LABEL-40 | T-LABEL-13 | C-087 |
 | Only some operators carry a row mode, and a compile-time check reads the skip policy of the wrong relation of a join | LABEL-83 | T-LABEL-13 | C-088, A-003 |
-| What a strict read reveals about a hidden contributor is not stated, and its result for a hidden row outside a window changes with the size of the data | LABEL-39, LABEL-44, and a ruling | T-LABEL-13 | C-089, C-090 |
+| What a strict read reveals about a hidden contributor is not stated, and its result for a hidden row outside a window changes with the size of the data | LABEL-39, LABEL-44, LABEL-85, and a ruling on windows | T-LABEL-13 | C-089, C-090 |
 | The audit log of skips is held in memory and is readable by any holder of the engine object | LABEL-84 | T-LABEL-13 | C-092 |
 | A filter supplied with a request runs before the label check and narrows which hidden row caused a refusal | LABEL-85 | T-LABEL-13 | C-093 |
 | A read names another user's private partition | LABEL-75 | T-LABEL-27 | C-094 |
@@ -1072,7 +1074,8 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   whose existence the viewer may not know returns what a lookup of a missing
   identifier returns.
 - **T-LABEL-13. Row-set reads.** A strict read with a withheld contributor
-  is refused. A `skip` read where the schema permits it returns the
+  is refused, with the same refusal whether or not the viewer may know that
+  the contributor exists. A `skip` read where the schema permits it returns the
   contributors and writes an audit record the viewer cannot read. A request
   that asks for `skip` where the schema forbids it is refused, and the
   refusal reaches a consumer in another space as a refusal. A plan whose

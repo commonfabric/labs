@@ -17,6 +17,7 @@ interface State {{ tasks: Item[]; open: Item[] }}
 const names = (items: readonly Item[]): string => {{ let all = ""; for (const item of items) all += item.what; return all; }};
 const first = (items: readonly Item[], count: number): Item[] => items.slice(0, count);
 const copies = (items: readonly Item[]): {{ v: string }}[] => {{ const all: {{ v: string }}[] = []; for (const item of items) all.push({{ v: "x" }}); return all; }};
+const size = (count: number): number => {{ for (let i = 0; i < 2; i = i + 1) if (count === i) return i; return count; }};
 const some = (items: readonly Item[]): {{ v: string }}[] => {{ if (items.length > 1) return [{{ v: "x" }}]; return []; }};
 export const Work = pattern((s: PatternState<State>) => ({{ {output} }}));
 "#
@@ -150,6 +151,9 @@ fn nothing_public_shows_how_many_private_rows_there_are_or_their_order() {
         // The private rows decide which public ones are here, or their order.
         "{s.open.filter((o) => s.tasks.some((t) => t.count === o.count)).map((o) => <b>{o.what}</b>)}",
         "{s.tasks.length > 1 && <b>{names(s.open)}</b>}",
+        // The value does not come from the row, but shows that the row is here.
+        "{s.open.filter((o) => s.tasks.length > 1).map((o) => <p><b>{names(s.open)}</b></p>)}",
+        "{s.tasks.map((t) => <b>{names(s.open)}</b>)}",
         "<b>{s.open.find((o) => s.tasks.some((t) => t.count === o.count))?.what}</b>",
     ] {
         for counts in [&[1][..], &[2, 1], &[5, 6, 7]] {
@@ -179,12 +183,55 @@ fn a_computed_list_shows_only_what_does_not_depend_on_private_rows() {
         ("copies(s.tasks)", 0),
         ("some(s.tasks)", 0),
         ("s.open.filter((o) => s.tasks.length > 1)", 0),
+        (
+            "s.open.filter((o) => s.tasks.length > 1).map((o) => ({ v: names(s.open) }))",
+            0,
+        ),
         ("[...s.tasks, ...s.open].map((o) => ({ v: 1 }))", 0),
     ] {
         for counts in [&[1][..], &[2, 1], &[1, 2, 3]] {
             let shown = listed(list, counts).concat();
             assert_eq!(shown.len(), public_values, "{list}: {shown:?}");
         }
+    }
+}
+
+/// All rows share a private total and a public one. A button that uses only the
+/// public one is public, although it stands after the other.
+#[test]
+fn a_public_total_that_a_property_uses_does_not_depend_on_a_private_one() {
+    let body = |shown: &str| {
+        format!(
+            r#"{{s.open.map((o) => {{ const own = size(s.tasks.length); const all = size(s.open.length); return <div><p>{{size(own)}}</p><cf-copy-button text={{String({shown})}} /></div>; }})}}"#
+        )
+    };
+    let few = seen(&body("size(o.count) + all"), &[1]);
+    assert_eq!(few.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    for counts in [&[][..], &[2, 1], &[1, 2, 3]] {
+        assert_eq!(seen(&body("size(o.count) + all"), counts), few);
+    }
+}
+
+/// A query inside a row does not make the result forget what the page read
+/// before it.
+#[test]
+fn a_page_with_a_query_in_each_row_depends_on_the_private_rows_it_read_before() {
+    let inner = "s.open.map((o) => s.open.filter((x) => x.count > o.count).length)";
+    for (body, open) in [
+        (format!("<b>{{{inner}.join(\"\")}}</b>"), true),
+        (
+            format!("<p>{{s.tasks.length}}</p><b>{{{inner}.join(\"\")}}</b>"),
+            false,
+        ),
+        (
+            format!("<b>{{{inner}.join(\"\")}}</b><p>{{s.tasks.length}}</p>"),
+            false,
+        ),
+    ] {
+        let mut page = filled(page(&body), &[1]);
+        let public = page.labels.public();
+        let output = page.view().unwrap_or_else(|_| panic!("{body}"));
+        assert_eq!(output.existence == public, open, "{body}");
     }
 }
 

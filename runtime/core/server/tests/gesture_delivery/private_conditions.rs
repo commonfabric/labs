@@ -10,15 +10,18 @@ type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cf
 interface State {
   note: SCOPE<Private<Default<string, "">>>;
   names: PerSpace<Default<string[], []>>;
+  title: PerSpace<Default<string, "Ada">>;
   items: PerSpace<Default<Item[], []>>;
   notes: SCOPE<Private<Default<Note[], []>>>;
 }
 interface Item { name: string; hint: Confidential<string, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: OWNER }]> }
 interface Note { text: string }
 const shown = (text: string): string => { for (const one of [text]) if (one !== "") return one; return "none"; };
+const fill = (names: string[]): string => { names.push("Ada"); return "one"; };
 const last = (names: readonly string[]): string => { let out = ""; for (const name of names) if (name !== "") out = name; return out; };
 interface Contract { inputs: { roster: string }; verbs: { add: { name: string } } }
 const Board = guest<Contract>({ document: "./index.html", script: "./guest.js" });
+const Team = guest<{ inputs: { roster: string[] }; verbs: {} }>({ document: "./index.html", script: "./guest.js" });
 const write = handler<void, State>((_, s) => { s.note = "secret"; s.notes.push({ text: "private" }); });
 const add = handler<void, State>((_, s) => { s.names = [...s.names, "Ada"]; s.items.push({ name: "Ada", hint: "secret" }); });
 const named = handler<{ name: string }, State>(({ name }, s) => { s.names = [...s.names, name]; });
@@ -81,6 +84,8 @@ async fn an_element_for_public_data_stands_beside_a_condition_on_a_private_value
         format!(r#"const word = s.note === "" ? "none" : s.note;@@<b>{{word}}</b>{COPY}"#),
         // Each row shows it.
         r#"const word = s.note === "" ? "none" : s.note;@@{s.items.map((item) => <p><b>{word}</b><cf-copy-button text={item.name} /></p>)}"#.into(),
+        // The property computes nothing, but its condition does.
+        format!(r#"{note}{{s.title !== "" && <cf-copy-button text={{s.title}} />}}"#),
         // One function computes both values for all rows.
         r#"{s.items.map((item) => <p><b>{shown(s.note)}</b><cf-copy-button text={last(s.names) + item.name} /></p>)}"#.into(),
         // A public condition shows both.
@@ -142,14 +147,19 @@ async fn an_element_for_public_data_stands_beside_a_total_over_private_rows() {
 /// Each row has a private field and the button for its public one.
 #[tokio::test]
 async fn a_row_shows_its_private_field_beside_an_element_for_public_data() {
-    let body = r#"{s.items.map((item) => <div>{item.hint !== "" && <i>{item.hint}</i>}<cf-copy-button text={item.name} /></div>)}"#;
-    let plan = compile_modules(modules("PerUser", "CurrentPrincipal", body));
-    let mut app = Harness::install(plan, &[1]).await;
-    app.fire(0, click("Add")).await;
-    assert_eq!(app.view(0).one("i").text, "secret");
-    assert!(app.receives(1, "Ada").await);
-    assert!(app.refusal(2).await.is_some());
-    app.shutdown().await;
+    let button = "<cf-copy-button text={item.name} />";
+    for button in [button, &format!(r#"{{item.name !== "" && {button}}}"#)] {
+        let body = format!(
+            r#"{{s.items.map((item) => <div>{{item.hint !== "" && <i>{{item.hint}}</i>}}{button}</div>)}}"#
+        );
+        let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
+        let mut app = Harness::everyone_writes(plan, &[1]).await;
+        app.fire(0, click("Add")).await;
+        assert_eq!(app.view(0).one("i").text, "secret");
+        assert!(app.receives(1, "Ada").await, "{body}");
+        assert!(app.refusal(2).await.is_some(), "{body}");
+        app.shutdown().await;
+    }
 }
 
 /// The order does not help where the private value decides whether the element
@@ -189,7 +199,7 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
         [COPY, total],
     ] {
         let plan = compile_modules(modules("PerSpace", &owner(), &body.concat()));
-        let mut app = Harness::install(plan, &[1]).await;
+        let mut app = Harness::everyone_writes(plan, &[1]).await;
         let mut answers = Vec::new();
         for button in ["Add", "Write"] {
             let result = app.fire(0, click(button)).await;
@@ -199,6 +209,70 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
         assert_eq!(app.view(0).one("b").text, "secret");
         assert_eq!(answers[0], answers[1], "{body:?}");
         app.shutdown().await;
+    }
+}
+
+/// The same for a list that a function changes only if somebody wrote a note,
+/// and for a loop over the note. The writer's page shows the change.
+#[tokio::test]
+async fn a_change_that_a_private_value_decides_tells_another_person_nothing() {
+    let names = "const names = s.names.map((name) => name); const seen = new Set<string>();";
+    let change = r#"{s.note !== "" && <i>{fill(names)}</i>}"#;
+    let count = "<b>{names.length}</b>";
+    let fill = r#"for (const one of [s.note]) if (one !== "") seen.add(one);"#;
+    for (body, shown) in [
+        (format!("{names}@@{change}{count}"), ["1", "2"]),
+        (
+            format!(r#"{names}@@<p>{{names.join(", ")}}</p>{change}{count}"#),
+            ["1", "2"],
+        ),
+        (
+            format!("{names} {fill}@@<b>{{seen.size}}</b>{COPY}"),
+            ["0", "1"],
+        ),
+    ] {
+        let plan = compile_modules(modules("PerSpace", &owner(), &body));
+        let mut app = Harness::everyone_writes(plan, &[1]).await;
+        let mut answers = Vec::new();
+        for (button, shown) in ["Add", "Write"].into_iter().zip(shown) {
+            app.fire(0, click(button)).await;
+            assert_eq!(app.view(0).one("b").text, shown, "{body}");
+            let refused = app.refusal(2).await;
+            let gets = refused.is_none() && app.receives(2, "Ada").await;
+            answers.push((refused, gets));
+        }
+        assert_eq!(answers[0], answers[1], "{body}");
+        app.shutdown().await;
+    }
+}
+
+/// An element for public data does not learn from such a list, or from a
+/// statement that did not fail, whether there is a note: the page of its writer
+/// is refused with and without one.
+#[tokio::test]
+async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_do() {
+    let names = r#"const names = ["Ada"];"#;
+    let change = r#"{s.note !== "" && <i>{fill(names)}</i>}"#;
+    let team = "<Team roster={names} />";
+    let check = r#"if (s.note !== "") throw new Error("note");"#;
+    for (body, opens) in [
+        (format!("{names}@@{change}{team}"), false),
+        (format!("{names}@@{team}{change}"), false),
+        (format!("{names} {check}@@{team}"), false),
+        (format!("{names}@@{team}<i>{{s.note}}</i>"), true),
+    ] {
+        for note in ["", "secret"] {
+            let mut modules = modules("PerSpace", &owner(), &body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            *source = source.replace(
+                r#"note: PerSpace<Private<Default<string, "">>>"#,
+                &format!("note: PerSpace<Private<Default<string, {note:?}>>>"),
+            );
+            let app = Harness::unopened(compile_modules(modules), 1).await;
+            let refused = app.refusal(1).await;
+            assert_eq!(refused.is_none(), opens, "{note} {body} {refused:?}");
+            app.shutdown().await;
+        }
     }
 }
 

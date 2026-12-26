@@ -660,12 +660,18 @@ computation never receives an unavailable value as if it were data.
   changes nothing, such as a call that only checks its argument, or if it
   contains a `throw`, since the statements after it may then not run. In a
   function that computes one row of a list, its failure makes each field
-  of that row unavailable, and elsewhere the view. A list whose filter, order
-  or number of rows is unavailable has the reason in the place of its rows,
-  and the rest of the view stays. If the viewer may not learn the reason
-  (VIEW-83), the view is unavailable. A fault that no value
-  of the view decides alone, such as exhausted fuel, makes the view
-  unavailable. A handler, an effect, and a rule fail as a whole.
+  of that row unavailable, and elsewhere the view. Where the function
+  gives its values, every one of them shows that no such statement failed,
+  also one that was computed before it. So each takes the branch label
+  from after the last such statement (LABEL-30). A collection that an
+  expression could have changed takes the branch label after that
+  expression, whether or not it did change, since one that is as before
+  shows that too. A list whose filter, order or number of rows is
+  unavailable has the reason in the place of its rows, and the rest of the
+  view stays. If the viewer may not learn the reason (VIEW-83), the view
+  is unavailable. A fault that no value of the view decides alone, such as
+  exhausted fuel, makes the view unavailable. A handler, an effect, and a
+  rule fail as a whole.
 - **VIEW-80.** A computation one of whose inputs is unavailable does not
   run, and its result is unavailable. With several such inputs the result
   takes the reason that ranks first: error, obsolete, and refused before
@@ -835,8 +841,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   can load every input is reported on its own. Where a commit of the same space
   asked for the evaluation, the record of that request says that it failed.
   An input that is pending or syncing (VIEW-80), or a wish without a match, is
-  not a failure: the rule waits for it. Where a change of another space asked
-  for the evaluation, a space that the rule or its handler reads and that is
+  not a failure: the rule waits for it. The same holds where the trigger query
+  or the handler reads a home that this server holds and cannot read now,
+  whatever asked for the evaluation. The store keeps that the events are due, as
+  it does for those over a budget (VIEW-69), and the server tries them again
+  when it next tries to open the home. Where a change of another space asked for
+  the evaluation, a space that the rule or its handler reads and that is
   occupied with other work is not a failure either. The rule is evaluated again
   once that space is free. If the changed space has a later change that asks for
   the same evaluation by the time the rule runs, the earlier one no longer sends

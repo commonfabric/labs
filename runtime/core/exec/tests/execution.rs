@@ -6617,9 +6617,14 @@ fn try_compile_pattern(
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
+    let mut modules = BTreeMap::from([("main.tsx".into(), source.into())]);
+    if source.contains("./guest.js") {
+        modules.insert("guest.js".into(), "// Guest SDK".into());
+        modules.insert("index.html".into(), "<main></main>".into());
+    }
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
+        modules,
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -6643,6 +6648,9 @@ mod derived_requests;
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/failed_statements.rs"]
+mod failed_statements;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/private_totals.rs"]
 mod private_totals;

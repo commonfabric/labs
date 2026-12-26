@@ -544,9 +544,9 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             // Each expression that uses a failed value fails by itself, and so
-            // does one that uses a wish whose offer is unavailable. Another
-            // value that is refused or not there yet stops the query, and so
-            // does a required wish that nothing answers.
+            // does one that uses a wish whose offer is unavailable or cannot be
+            // read now. Another value that is refused or not there yet stops
+            // the query, and so does a required wish that nothing answers.
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(input) = self.isolated_wish(query, parameter, &value) {
                 // If the view cannot be computed after all, this is why.
@@ -1579,11 +1579,17 @@ impl Read<'_, '_> {
                     let named;
                     let (handle, array, member) = match source {
                         ArraySource::Member(handle, interface, field, mark) => {
-                            let array = self
-                                .evaluator
-                                .world
+                            let world = self.evaluator.world;
+                            let slot = (*handle, *interface, Some(*field));
+                            let failed = || {
+                                // A list that failed is the reason that its rows have.
+                                let status = world.member_unavailable.get(&slot);
+                                status.filter(|status| status.failed())
+                            };
+                            let array = world
                                 .member_values
-                                .get(&(*handle, *interface, Some(*field)))
+                                .get(&slot)
+                                .or_else(failed)
                                 .ok_or(Refusal::Refused)?;
                             let mut value = array.clone();
                             value.label = self
@@ -1863,7 +1869,12 @@ impl Read<'_, '_> {
             // The row is here because of what its label covers, even if the
             // function does not read it.
             self.depend(&row.record.label)?;
-            self.transform_row(operator, row, (&args, &checked, &inputs), &mut output)?;
+            // A value that does not come from the row says in it that the row is here.
+            let mut own = args.clone();
+            for value in &mut own {
+                value.label = cfc::observe(self.labels, &value.label, &self.shared)?;
+            }
+            self.transform_row(operator, row, (&own, &checked, &inputs), &mut output)?;
             // Only the row changes after the first call. Checking a large
             // array again would cost its length for every row.
             if checked.len() != args.len() {
@@ -2102,7 +2113,11 @@ impl Read<'_, '_> {
         };
         // Each value has the label of what it was computed from.
         self.for_row(|read| read.call_observed(*function, args.clone(), checked, calculation))?;
-        let values = handed.0.take();
+        let (values, reached) = handed.0.take();
+        if let Some(label) = reached {
+            // Without these values there are no rows.
+            self.depend(&label)?;
+        }
         for argument in shared {
             let QueryArgument::Shared { field, .. } = argument else {
                 return Err(Refusal::InvalidInput);
