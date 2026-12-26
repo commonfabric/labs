@@ -31,6 +31,7 @@ use demand::Demand;
 pub(crate) mod install;
 pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
+    collection_refusal,
 };
 mod links;
 pub(crate) mod lookups;
