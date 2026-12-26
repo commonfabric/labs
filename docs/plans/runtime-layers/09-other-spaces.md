@@ -59,7 +59,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | Handler reads a value of another server | `project_remote`, `application/compose.rs:929` | Withheld | remove |
 | Role at another server | `peer_protocol/evidence.rs:96` | At most `reader` | remove |
 | Rows, parameters, a record with one failed field from another server | `directory/remote.rs`, `peer_protocol/stream.rs` | Nothing | build |
-| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Needs a role in the file's space; never from another server | remove, build |
+| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Refused unless the reader has a role in the file's space at that moment. This check stays ([plan 16](16-groups.md#who-gets-an-answer)). Never from another server | build |
 | Storing a file of another space | `store/src/binding/files.rs:47` | Refused at commit | build |
 | Home on another server | `load_home`, `directory/create.rs:2296` | `busy` for the whole page | build |
 | Rule that reads another server | `directory/routing.rs:2530`, `2602` | Never runs | build |
@@ -163,7 +163,7 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 | 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
 | 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
-| 5. Files | 2, the release of plan 3 | +450, −120 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused | Attaching works |
+| 5. Files | 2, the release of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
 | 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
@@ -224,8 +224,12 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
    in its own space a handle again. A reference to a row stays "not supported
    yet", because it names a relation of the caller's plan.
 5. Before `receive_call`, `deliver_along` copies the bytes into the called space
-   (`store_file`), and the stored `BlobRef` names that space. In `fetch_from`,
-   remove `sent_from` and the role check: the value's label decides.
+   (`store_file`), and the stored `BlobRef` names that space. A handler that
+   stores a file which it read from another space does the same, in place of the
+   refusal. `fetch_from` keeps asking for a role in the space that holds the
+   bytes, because a space answers only its members
+   ([plan 16](16-groups.md#who-gets-an-answer)). The label of the value decides
+   beside it.
 6. The server asks the client for the statements that an evaluation lacks.
    Inside one deployment the signed `open` is enough. Add `admits_server`.
    Remove `capped_at_reader`, `ReadRole`, `ForwardedSession` and
@@ -294,7 +298,8 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 - `12`: replace XSPACE-67 to 70 by the table of steps, and XSPACE-17 by
   `CarriedSession`. In XSPACE-66 a handler reads images. Remove XSPACE-20, 33 to
   36 and 62 to 64.
-- `10`: EFFECT-56 and EFFECT-59 lose the condition on the file's space. `20`,
+- `10`: EFFECT-56: storing a file of another space copies its bytes, and is not
+  refused. EFFECT-59 keeps the role in the space that holds the bytes. `20`,
   CALL-8: an event settles with its own commit, and each call has a receipt.
   `21`, SPACE-4: a handler can create a space.
 - `22`, IDENT-30: "A session also counts at another server if every delegation
