@@ -204,6 +204,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let (live, peer) = (self.live, self.peer);
         let actor = peer.session.principal;
@@ -260,7 +261,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             labels,
             &mut self.windows.dependencies,
             // A part can show the page that it is on.
-            &Trail::outside(),
+            &trail.apart(),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);
@@ -304,6 +305,9 @@ impl mounts::Source for DirectoryWindows<'_> {
     }
     fn places(&mut self) -> &mut mounts::Places {
         &mut self.windows.places
+    }
+    fn list_reasons(&self) -> bool {
+        self.peer.verified.list_reason
     }
 }
 
@@ -612,16 +616,11 @@ impl Live {
             projection.historical.as_deref_mut(),
             &mut projection.dependencies,
         )?;
-        let mut scoped;
-        if let Some(bindings::Members::Configured(provider)) = &members
-            && !provider.deferred.is_empty()
-        {
-            scoped = eval.world.clone();
-            scoped.deferred.extend_from_slice(&provider.deferred);
-            eval.world = &scoped;
-        }
-        if let Some(members) = &members {
-            eval.query_bindings = Some(members.bindings());
+        let scoped;
+        if let Some(provider) = &members {
+            scoped = provider.scope(eval.world);
+            eval.world = scoped.as_ref().unwrap_or(eval.world);
+            eval.query_bindings = Some(provider);
         }
         let image = projection
             .mounted

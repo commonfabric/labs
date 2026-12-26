@@ -107,7 +107,7 @@ export const send =
       wait(1),
       a.sees(chat.response, "4."),
       reader.sends(chat.ask, { detail: { message: "Change it" } }).refused(
-        "policy",
+        "role",
       ),
       a.sees(chat.question, "What is 2+2?"),
       mock("model", { error: "Timeout" }),

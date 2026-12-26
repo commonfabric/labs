@@ -443,19 +443,6 @@ impl Live {
     }
 }
 
-pub(super) enum Members<'a> {
-    Configured(crate::exec_core::Provider<'a>),
-    Directory(crate::exec_core::composition::Collection),
-}
-impl Members<'_> {
-    pub(super) fn bindings(&self) -> &dyn commonfabric_core_exec::eval::QueryBindings {
-        match self {
-            Self::Configured(p) => p,
-            Self::Directory(c) => c,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collection<'a>(
     classes: &LabelStore,
@@ -469,7 +456,7 @@ pub(super) fn collection<'a>(
     branch: Option<(&commonfabric_core_store::history::Branch, &context::Rows)>,
     mut historical: Option<&mut HistoricalRender>,
     dependencies: &mut BTreeSet<[u8; 32]>,
-) -> Option<Option<Members<'a>>> {
+) -> Option<Option<crate::exec_core::Provider<'a>>> {
     if installed.ui.as_ref().is_some_and(Ui::configured)
         && inputs::member_input(&installed.plan).is_some()
     {
@@ -685,22 +672,13 @@ pub(super) fn collection<'a>(
             },
         )
         .ok()?;
-        return Some(Some(Members::Configured(provider)));
+        return Some(Some(provider));
     }
-    if !is_directory(installed) {
+    if !is_directory(installed) || inputs::member_input(&installed.plan).is_none() {
         return Some(None);
     }
-    let Some(input) = inputs::member_input(&installed.plan) else {
-        return Some(None);
-    };
-    let program = compose::Program::load(live, installed)?;
-    Some(Some(Members::Directory(
-        crate::exec_core::composition::Collection::new(
-            &program.declaration(),
-            input,
-            labels.public(),
-        )
-        .ok()?,
+    Some(Some(crate::exec_core::Provider::without_members(
+        eval, assets, labels,
     )))
 }
 
@@ -1341,12 +1319,14 @@ impl Subscription {
                 &authority,
             );
             eval.prepared_search = prepared.as_ref();
+            // A list in a view reads its rows through an input operator. Resolve
+            // them in the viewer's snapshot for every client, because the
+            // server evaluates the views of a client without the engine too.
             let assets_for_members;
-            let members = if browser && inputs::member_input(plan).is_some() {
+            let views = crate::exec_core::demand::input_views(plan, request.view);
+            let members = if let Some(views) = views {
                 assets_for_members = windows.assets(live, installed.hash)?;
-                let mut views = super::cursor::mounted(plan, request.view, false)?.0;
-                views.insert(request.view);
-                collection(
+                let members = collection(
                     &projection.classes,
                     &views,
                     live,
@@ -1361,62 +1341,40 @@ impl Subscription {
                         .map(|b| (b, &projection.contextual)),
                     projection.historical.as_deref_mut(),
                     dependencies,
-                )?
-            } else if browser
-                && plan
-                    .inputs
-                    .values()
-                    .any(|input| input.wish.is_none() && plan.is_list(input.ty))
-            {
-                // A list over an array field reads through an input operator,
-                // even on a root without members. Resolve its rows in the
-                // viewer's snapshot so the membership label survives an empty list.
-                let (mut views, _) = super::cursor::mounted(plan, request.view, false)?;
-                views.insert(request.view);
-                let mut lists = views
-                    .iter()
-                    .map(|id| &plan.views[id])
-                    .filter(|view| {
-                        plan.queries[&view.query].nodes.iter().any(|node| {
-                            matches!(&node.operator, Operator::Input { input, arguments }
-                            if arguments.is_empty() && plan.inputs[input].wish.is_none())
-                        })
-                    })
-                    .peekable();
-                if lists.peek().is_some() {
-                    assets_for_members = windows.assets(live, installed.hash)?;
-                    Some(Members::Configured(
-                        crate::exec_core::Provider::arrays(
-                            &eval,
-                            &assets_for_members,
-                            Id::from_bytes(policy.instance),
-                            labels,
-                            lists,
-                        )
-                        .ok()?,
-                    ))
-                } else {
-                    None
-                }
+                )?;
+                let instance = Id::from_bytes(policy.instance);
+                let views = views.iter().map(|id| &plan.views[id]);
+                Some(match members {
+                    Some(mut provider) => {
+                        provider.add_arrays(&eval, instance, labels, views).ok()?;
+                        provider
+                    }
+                    None => crate::exec_core::Provider::arrays(
+                        &eval,
+                        &assets_for_members,
+                        instance,
+                        labels,
+                        views,
+                    )
+                    .ok()?,
+                })
             } else {
                 None
             };
-            let mut scoped;
-            if let Some(Members::Configured(provider)) = &members
-                && !provider.deferred.is_empty()
-            {
-                scoped = eval.world.clone();
-                scoped.deferred.extend_from_slice(&provider.deferred);
-                eval.world = &scoped;
-            }
-            if let Some(members) = &members {
-                eval.query_bindings = Some(members.bindings());
+            let scoped;
+            if let Some(provider) = &members {
+                scoped = provider.scope(eval.world);
+                eval.world = scoped.as_ref().unwrap_or(eval.world);
+                eval.query_bindings = Some(provider);
             }
             let image = projection
                 .mounted
                 .image(live, request, &eval, &display, labels, project, None)?
                 .inspect_err(|&error| {
-                    *failure = Some((error, error.visible(world, &display, labels)))
+                    *failure = Some((error, error.visible(world, &display, labels)));
+                    if error.cause != commonfabric_core_exec::Refusal::Limit {
+                        self.unread.set(eval.world.withheld.read());
+                    }
                 })
                 .ok()?;
             windows.add_origins(policy.instance, projection.origins);
@@ -1466,6 +1424,11 @@ impl Subscription {
             }
             image
         };
+        if browser && !peer.verified.list_reason && views::has_reason(&image) {
+            let cause = commonfabric_core_exec::Refusal::Refused;
+            *failure = Some((ReadFailure { cause, bound: None }, false));
+            return None;
+        }
         // Preserve the field identity across link release. A withheld
         // destination cannot authorize a raw reference for prediction.
         let mut links = BTreeMap::new();
@@ -1796,6 +1759,7 @@ impl Browser {
             let mut plans = vec![];
             let mut seen = BTreeSet::new();
             let mut pending = vec![(installed.hash, plan)];
+            let mut verified = vec![(installed.hash, installed.plan.installed.clone())];
             while let Some((hash, code)) = pending.pop() {
                 if !seen.insert(hash) {
                     continue;
@@ -1809,21 +1773,18 @@ impl Browser {
                 if !plan.sub_plans.is_empty() {
                     for link in code.sub_plans.values() {
                         if let SubPlanTarget::Plan { hash } = link.target {
-                            pending.push((
-                                hash,
-                                assets?
-                                    .entries
-                                    .get(&hash)?
-                                    .installed
-                                    .verified()
-                                    .executable(),
-                            ));
+                            let part = &assets?.entries.get(&hash)?.installed;
+                            verified.push((hash, part.clone()));
+                            pending.push((hash, part.verified().executable()));
                         }
                     }
                 }
             }
             for entry in extra {
                 if seen.insert(entry.hash) {
+                    if let Some(part) = assets.and_then(|a| a.entries.get(&entry.hash)) {
+                        verified.push((entry.hash, part.installed.clone()));
+                    }
                     plans.push(entry);
                 }
             }
@@ -1841,24 +1802,17 @@ impl Browser {
             // First paint is an optional cache of the client's render. The
             // checked baseline is still required if composition needs a mount
             // that has not yet been delivered on this connection.
-            let checked = if self.include_changes
-                && installed.branch.is_none()
-                && self.held.is_empty()
-            {
-                release
-                    .first_views(&first, &[], classes, true, image.clone())
-                    .or_else(|_| release.first_views(&first, &[], classes, false, image.clone()))
-            } else {
-                release.first_views(&first, &[], classes, false, image.clone())
-            }
-            .ok()?;
-            let ServerMessage::First(first) = ServerMessage::decode(
-                &commonfabric_core_abi::encode_first_for(&checked, &|label| {
+            let paint = self.include_changes && installed.branch.is_none() && self.held.is_empty();
+            let paint = paint.then_some(verified.as_slice());
+            let mut checked = release
+                .first_views(&first, &[], classes, paint, image.clone())
+                .ok()?;
+            let encoded = checked.encode_with(|checked| {
+                commonfabric_core_abi::encode_first_for(checked, &|label| {
                     peer.verified.redact(label.clone())
-                })?,
-            )
-            .ok()?
-            else {
+                })
+            })?;
+            let ServerMessage::First(first) = ServerMessage::decode(&encoded).ok()? else {
                 return None;
             };
             recipient.admit(&checked).ok()?;
@@ -2366,7 +2320,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
             let packed = views::pack(&eval, &display, view, &output, &mut labels).unwrap();
             let delivered =
                 views::restore(&plan, &[((view, 0), packed)].into(), &mut labels).unwrap();
-            let row = &delivered[&(query, 0)].rows[0];
+            let row = &delivered[&(query, 0)].as_ref().unwrap().rows[0];
             let field = row.fields().unwrap().values().next().unwrap();
             let Data::Some(inner) = &*field.value else {
                 panic!("missing {name}")
@@ -3160,7 +3114,9 @@ export const Links=pattern((s:PatternState<State>)=>({
                 bytes: encode_executable(release.plan.executable()).unwrap(),
             }],
         };
-        let checked = release.first_views(&first, &[], &[], true, image).unwrap();
+        let checked = release
+            .first_views(&first, &[], &[], Some(&[]), image)
+            .unwrap();
         commonfabric_core_abi::encode_first(&checked).unwrap()
     }
 
@@ -3171,6 +3127,130 @@ export const Links=pattern((s:PatternState<State>)=>({
             .collect::<Vec<_>>();
         bytes.windows(s.len()).any(|w| w == s.as_bytes())
             || bytes.windows(text.len()).any(|w| w == text)
+    }
+
+    #[test]
+    fn a_first_view_goes_without_changes_that_the_server_cannot_make_or_encode() {
+        use commonfabric_core_ir::plan::executable_hash;
+        use commonfabric_core_verify::InstalledPlan;
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,UI,exchangeRule,exchangeRules,THIS_POLICY,type PolicyOf,type Confidential,type PatternState} from '@commonfabric/pattern-language';
+export const release=exchangeRule({
+ appliesTo:THIS_POLICY,
+ pre:{integrity:[{
+  type:"https://commonfabric.org/cfc/atom/TransformedBy",
+  identity:{kind:"verified",moduleIdentity:THIS_POLICY.moduleIdentity,symbol:"tally"}
+ }]},
+ post:{dropClause:true}
+});
+export const rules=exchangeRules([release]);
+export const tally=(x:string):string=>x;
+type State={secret:Confidential<string,readonly [PolicyOf<typeof rules>]>};
+export const Page=pattern((s:PatternState<State>)=>({
+ result:tally(s.secret),
+ [UI]:<p>Hello</p>
+}));
+"#,
+        );
+        let hash = executable_hash(&plan).unwrap();
+        let install = || InstalledPlan::from_executable(plan.clone(), hash).unwrap();
+        let operations: Vec<_> = plan
+            .interface
+            .transformations
+            .values()
+            .map(|operation| operation.binding)
+            .collect();
+        let mut endorsed = install();
+        endorsed.endorse_operations(hash, &operations).unwrap();
+        assert!(endorsed.endorses_operations());
+        let [endorsed, installed] = [endorsed, install()].map(client::SharedPlan::new);
+
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let member = link_member(1);
+        let policy = BrowserPolicy {
+            policy_space: Some([1; 32]),
+            ..Default::default()
+        };
+        let mut labels = LabelDictionary::new();
+        let world =
+            client::materialize(&policy, &plan, vec![], &mut labels, &Default::default()).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let (viewer, display) = policy.session(&member, 0, &labels).unwrap();
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let subscription = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: policy.instance.to_vec(),
+            plan: hash,
+            view: ViewId(lock.views.active["entry#Page.[UI]"]),
+            params: vec![],
+            window: Default::default(),
+        };
+        let image = view_image(
+            &plan,
+            &subscription,
+            &eval,
+            &display,
+            &mut labels,
+            true,
+            None,
+        )
+        .unwrap();
+        let release = Release {
+            plan: &verified,
+            session: &member,
+            policy: &policy,
+        };
+        let first = |plans| client::First {
+            sequence: 1,
+            request_id: 1,
+            space_position: 1,
+            user_position: Some(1),
+            policy: policy.clone(),
+            session: member.clone(),
+            subscription: subscription.clone(),
+            rows: vec![],
+            plans,
+        };
+
+        // A browser endorses nothing. The server therefore takes such a plan
+        // from the message, as the browser does, and not from its own store.
+        let bytes = client::PlanBytes {
+            hash,
+            bytes: encode_executable(&plan).unwrap(),
+        };
+        let [without, with] = [first(vec![]), first(vec![bytes])];
+        for (message, plan, drawn) in [
+            (&without, &installed, true),
+            (&without, &endorsed, false),
+            (&with, &endorsed, true),
+        ] {
+            let paint = [(hash, plan.clone())];
+            let checked = release
+                .first_views(message, &[], &[], Some(&paint), image.clone())
+                .unwrap();
+            assert_eq!(checked.parts().3.is_some(), drawn);
+        }
+
+        let mut drawn = release
+            .first_views(&with, &[], &[], Some(&[]), image.clone())
+            .unwrap();
+        let whole = drawn.encode_with(commonfabric_core_abi::encode_first);
+        let plain = release.first_views(&with, &[], &[], None, image).unwrap();
+        let plain = commonfabric_core_abi::encode_first(&plain).unwrap();
+        assert_ne!(whole.as_ref(), Some(&plain));
+        // An encoder that has no room for the changes.
+        let small = drawn.encode_with(|first| {
+            let changes = first.parts().3;
+            changes
+                .is_none()
+                .then(|| commonfabric_core_abi::encode_first(first))?
+        });
+        assert_eq!(small, Some(plain));
+        assert_eq!(drawn.encode_with(|_| None::<Vec<u8>>), None);
     }
 
     #[test]

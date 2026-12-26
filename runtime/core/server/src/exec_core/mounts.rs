@@ -159,6 +159,13 @@ impl Places {
         Some(self.mounts.len() as u32)
     }
 
+    /// Leaves a slot without a window.
+    fn leave(&mut self, place: views::Undrawn) {
+        if self.undrawn.len() < MAX_WINDOWS {
+            self.undrawn.push(place);
+        }
+    }
+
     /// Replaces what `policy` shows. A read without places clears both lists.
     pub fn deliver(places: Option<Self>, policy: &mut BrowserPolicy) {
         (policy.mounts, policy.undrawn) = match places {
@@ -224,6 +231,7 @@ pub(crate) trait Source {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
@@ -239,6 +247,8 @@ pub(crate) trait Source {
         member: bool,
     ) -> Option<()>;
     fn places(&mut self) -> &mut Places;
+    /// Whether the viewer's page can show why a list has no rows.
+    fn list_reasons(&self) -> bool;
 }
 
 /// The viewer's session with the members of the space, for the parts of a page.
@@ -273,7 +283,8 @@ fn has_slots(plan: &ExecutablePlan) -> bool {
 }
 
 /// Collects the windows of every slot on the page. A member that cannot be
-/// drawn leaves its own slot without one. Any other failure ends the page.
+/// drawn, and a part where the trail ends, leaves its own slot without one. Any
+/// other failure ends the page.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect(
     source: &mut impl Source,
@@ -347,14 +358,12 @@ fn walk(
             let places = source.places();
             places.mounts.truncate(mounts);
             places.undrawn.truncate(undrawn);
-            if undrawn < MAX_WINDOWS {
-                places.undrawn.push(views::Undrawn {
-                    parent,
-                    template,
-                    row: row.id,
-                    slot: slot as u32,
-                });
-            }
+            places.leave(views::Undrawn {
+                parent,
+                template,
+                row: row.id,
+                slot: slot as u32,
+            });
         }
     }
     Some(())
@@ -379,7 +388,7 @@ fn mount(
     let host = eval.plan();
     let def = &host.templates[&template];
     let mut context = None;
-    let mut next = None;
+    let next;
     let mut looks_up = false;
     let mut member_parts = SharedParts::default();
     let mut unshared = None;
@@ -495,6 +504,16 @@ fn mount(
             {
                 return Some(());
             }
+            next = trail.application();
+            if next.is_none() {
+                source.places().leave(views::Undrawn {
+                    parent,
+                    template,
+                    row: row.id,
+                    slot: slot as u32,
+                });
+                return Some(());
+            }
             let open = lookups::open(&child, |id| {
                 captures.contains_key(id) || values.contains_key(id)
             })
@@ -509,7 +528,8 @@ fn mount(
                     } else {
                         let mut world = captured_world(eval.world, &Default::default());
                         own.enter(&mut world);
-                        match source.look_up(&child, open, eval, &mut world, labels) {
+                        match source.look_up(&child, open, eval, &mut world, labels, next.as_ref()?)
+                        {
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
@@ -637,6 +657,7 @@ fn mount(
     let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}
         if matches!(host.sub_plans[sub_plan].target,SubPlanTarget::Plan{..})
             && host.sub_plans[sub_plan].bindings.len()+bindings.len()==1);
+    let shows_reasons = source.list_reasons();
     let cache = if trail.depth() == 0
         && single_capture
         && !dynamic
@@ -676,12 +697,12 @@ fn mount(
         || window(&child, &sub, display, labels),
         |image| Ok(image.clone()),
     ) {
-        Ok(image) => image,
+        Ok(image) if shows_reasons || !views::has_reason(&image) => image,
         // A failed lookup empties only the part that reads it (LANG-92).
         // What a part looks up is another instance's to choose, so the
         // same holds for any error of such a part.
-        Err(_) if dynamic || looks_up => return Some(()),
-        Err(_) => return None,
+        _ if dynamic || looks_up => return Some(()),
+        _ => return None,
     };
     if let Some(((_, next), input)) = cache {
         next.remember(key, hash, view, input, &image);
@@ -703,9 +724,8 @@ fn mount(
     if verified.views[&view].template.is_none() || !has_slots(&verified) {
         return Some(());
     }
-    let trail = if member { next? } else { trail.application()? };
     walk(
-        source, &child, &sub, display, &image, labels, ordinal, &trail, roster, nested,
+        source, &child, &sub, display, &image, labels, ordinal, &next?, roster, nested,
     )
 }
 
@@ -754,26 +774,25 @@ fn window(
 ) -> Result<views::Image, commonfabric_core_exec::Refusal> {
     let plan = eval.plan();
     let mut image = views::Image::new();
-    let mut counters = Default::default();
+    let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     views::walk(plan, sub, |id, nested| {
-        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters)?;
+        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters);
         let slot = if let Some(w) = nested {
-            out = eval.template_window(
-                plan.views[&id].query,
-                w,
-                &[],
-                &out,
-                labels,
-                16_777_216,
-                &mut counters,
-            )?;
+            let query = plan.views[&id].query;
+            out = out.and_then(|rows| {
+                eval.template_window(query, w, &[], &rows, labels, 16_777_216, &mut counters)
+            });
             views::window_id(plan, w)?
         } else {
             0
         };
-        let packed = views::pack_window(eval, display, id, &out, labels)?;
+        let out = counters.listed(out, [eval.session.clearance(), display], labels)?;
+        let packed = match &out {
+            Ok(rows) => views::pack_window(eval, display, id, rows, labels)?,
+            Err(failure) => views::Output::failed(failure, labels)?,
+        };
         image.insert((id, slot), packed);
-        Ok(out.rows)
+        Ok(out.map(|out| out.rows))
     })?;
     let check = Evaluator::new(
         plan,
@@ -1069,8 +1088,7 @@ impl Source for Windows<'_, '_> {
 
     fn member(&mut self, id: Id, _: &mut LabelDictionary, trail: &Trail) -> Option<Member> {
         let read = self.read;
-        let visible =
-            |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
+        let visible = |id| read.roots.sees(read.actor, read.store, read.labels, id);
         if !visible(id) {
             return None;
         }
@@ -1108,7 +1126,7 @@ impl Source for Windows<'_, '_> {
                 source,
                 &visible,
                 Some(self.demand),
-                trail.depth(),
+                &trail.restart(*id.as_bytes()),
             )
             .ok()?;
         read.roots
@@ -1162,6 +1180,7 @@ impl Source for Windows<'_, '_> {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let read = self.read;
         let supplied = read
@@ -1204,6 +1223,7 @@ impl Source for Windows<'_, '_> {
                 .map(Arc::as_ref),
             &|id| Ok(read.store.read(|s| s.external_instance(id))?),
             Some((&mut self.demand.targets_read, &mut self.demand.expiry)),
+            trail,
         )
         .ok()?;
         Some(())
@@ -1242,6 +1262,10 @@ impl Source for Windows<'_, '_> {
     }
     fn places(&mut self) -> &mut Places {
         &mut self.places
+    }
+
+    fn list_reasons(&self) -> bool {
+        self.read.list_reasons()
     }
 }
 
@@ -1306,6 +1330,7 @@ mod tests {
             _: &Evaluator,
             world: &mut World,
             _: &mut LabelDictionary,
+            _: &Trail,
         ) -> Option<()> {
             self.lookups += 1;
             let space = [2; 32];
@@ -1326,6 +1351,10 @@ mod tests {
 
         fn places(&mut self) -> &mut Places {
             &mut self.places
+        }
+
+        fn list_reasons(&self) -> bool {
+            true
         }
     }
 

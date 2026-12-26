@@ -50,8 +50,8 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | What | Where | Today | Kind |
 | --- | --- | --- | --- |
 | Two calls, or a call and a write | `calls.rs:423` | Refused | build |
-| Call from a rule, a response or a branch | `calls.rs:453` | `policy` | build |
-| Argument with a reference, file or vector | `portable`, `calls.rs:326` | `policy` | build |
+| Call from a rule, a response or a branch | `calls.rs:453` | `unsupported` | build |
+| Argument with a reference, file or vector | `portable`, `calls.rs:326` | `unsupported` | build |
 | Call of an agent or a device after a restart | `limited`, `calls.rs:1197` | `unavailable` | build |
 | Run of an agent that waits in its own space after the tab was closed | `RuleWriter`, `directory/routing.rs:1141` | Refused | remove, build |
 | Call to a verb that asks for a signed act | `calls.rs:1240` | `evidence` | build |
@@ -237,7 +237,11 @@ Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
    a record states each failed field, and `Watch` accepts arguments. An image
    that cannot be renewed stays on the page for one day; one whose renewal is
-   refused goes at once. `load_home` delays only what needs Home.
+   refused goes at once. `load_home` delays only what needs a Home on another
+   server. labs#11186 did this for a Home on the same server that cannot open: a
+   wish from it reads as on its way (`Unavailable::Closed`), and an event that
+   reads it is answered `busy` (`home_closed_for_ms` in `dispatch`, and
+   `Live::before_admission`). Use the same two ways.
 9. `rule_sources` keeps sources on other servers, and `remote_changed`
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server

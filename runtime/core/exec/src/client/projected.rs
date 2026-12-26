@@ -130,6 +130,15 @@ pub fn member(value: &Datum) -> Option<Id> {
     }
 }
 
+/// Whether a value refers to an instance or to a pattern.
+fn refers(value: &Datum) -> bool {
+    let value = match &*value.value {
+        Value::Some(inner) => inner,
+        _ => value,
+    };
+    matches!(*value.value, Value::Reference(_))
+}
+
 /// Read the selected export under the same display ceiling as a text hole.
 pub(crate) fn slot_text(
     eval: &Evaluator,
@@ -305,21 +314,31 @@ fn hidden_region(
                     } else {
                         &[]
                     };
-                    let base = eval.delivered_slot(query, 0, args)?;
-                    let derived;
+                    let base = eval
+                        .delivered_slot(query, 0, args)?
+                        .and_then(|output| output.as_ref().ok());
+                    let mut derived = None;
+                    // Only a failure of this list may leave it out below.
+                    counters.unavailable = None;
                     let output = match eval
-                        .delivered_window(query, window, args, labels, BUDGET, counters)?
+                        .delivered_window(query, window, args, labels, BUDGET, counters)
                     {
-                        Some(output) => output,
-                        None => {
+                        Ok(Some(output)) => Ok(output),
+                        Err(error) => Err(error),
+                        Ok(None) => {
                             let Some(source) = base else {
                                 continue;
                             };
-                            derived = eval.window_from_rows(
+                            eval.window_from_rows(
                                 query, window, args, source, labels, BUDGET, counters,
-                            )?;
-                            &derived
+                            )
+                            .map(|rows| &*derived.insert(rows))
                         }
+                    };
+                    let output = match output {
+                        // A list that could not be computed has no rows.
+                        Err(_) if counters.unavailable.is_some() => continue,
+                        output => output?,
                     };
                     let owns_row = output.rows.iter().any(|r| r.id == target.row);
                     if *item == target.template {
@@ -368,7 +387,7 @@ impl Windows {
     pub(super) fn event(
         &self,
         gesture: &Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
         id: u32,
     ) -> Option<slots::EventSource> {
         let (key, node) = self.renderer.mounted(&gesture.instance)?;
@@ -432,7 +451,7 @@ impl Windows {
         id: u32,
         subscriptions: &BrowserMounts,
         root: &Subscription,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
@@ -469,7 +488,8 @@ impl Windows {
         let by_row = || {
             let mut rows = Confirmed::new();
             for ((query, _), output) in confirmed {
-                rows.extend(output.rows.iter().map(|row| ((*query, row.id), row)));
+                let shown = output.iter().flat_map(|o| &o.rows);
+                rows.extend(shown.map(|row| ((*query, row.id), row)));
             }
             rows
         };
@@ -772,12 +792,18 @@ impl Windows {
                 .get(&place.template)
                 .ok_or(Refusal::Missing)?;
             let slots = sites(&definition.root);
-            let Some(TemplateNode::MemberView { member: hole, .. }) =
-                slots.get(place.slot as usize)
-            else {
-                return Err(Refusal::InvalidInput);
+            let field = match slots.get(place.slot as usize) {
+                Some(TemplateNode::MemberView { member, .. }) => {
+                    Some(definition.holes[member].field)
+                }
+                Some(TemplateNode::Application { sub_plan, .. }) => {
+                    match host.interface.ref_sites.get(sub_plan) {
+                        Some(Binding::Column { field }) => Some(*field),
+                        _ => None,
+                    }
+                }
+                _ => return Err(Refusal::InvalidInput),
             };
-            let field = definition.holes[hole].field;
             let owner = self.addresses.iter().find(|(p, addr)| {
                 let node = if parent == 0 {
                     nodes.get(addr).copied()
@@ -792,8 +818,10 @@ impl Windows {
                             && node.row.as_ref().is_some_and(|row| {
                                 // A pending gesture can have cleared the reference.
                                 row.id == place.row
-                                    && row.fields().is_ok_and(|fields| {
-                                        fields.get(&field.0).and_then(member).is_some()
+                                    && field.is_none_or(|field| {
+                                        row.fields().is_ok_and(|fields| {
+                                            fields.get(&field.0).is_some_and(refers)
+                                        })
                                     })
                             })
                     })

@@ -21,14 +21,17 @@ pub(super) struct Inbox {
     pub(super) mailbox: mpsc::Receiver<Bytes>,
     next: Option<Bytes>,
     awaiting: Option<Awaiting>,
+    /// Whether the browser draws the changes that a first view can carry.
+    draws: bool,
 }
 
 impl Inbox {
-    pub(super) fn new(mailbox: mpsc::Receiver<Bytes>, first: Option<Bytes>) -> Self {
+    pub(super) fn new(mailbox: mpsc::Receiver<Bytes>, first: Option<Bytes>, draws: bool) -> Self {
         Self {
             mailbox,
             awaiting: first.as_ref().map(|_| Awaiting::Resolution),
             next: first,
+            draws,
         }
     }
 
@@ -115,7 +118,7 @@ impl Inbox {
                 },
                 held_plan_hashes: vec![],
                 positions: None,
-                include_changes: false,
+                include_changes: self.draws,
                 session_values: vec![],
             });
             self.next = Some(request.encode().map_err(|_| Closing::Restart)?.into());
