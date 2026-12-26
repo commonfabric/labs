@@ -322,7 +322,7 @@ struct Read<'a, 'b> {
     /// Labels the part of `observation` that every later row depends on. What
     /// was read for one row alone is only in that row's label (LABEL-118).
     shared: TimedLabel,
-    /// `observation` and `shared` of the nodes before the current one.
+    /// Those two labels of the nodes before the current one.
     nodes: Vec<[TimedLabel; 2]>,
     /// Labels everything that the current query has read for those nodes.
     seen: TimedLabel,
