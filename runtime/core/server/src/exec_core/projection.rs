@@ -294,7 +294,7 @@ impl Read<'_> {
     /// The batch of the last change to `relation`. A commit without a list of
     /// its rows makes the space load its image again, which counts as a change
     /// to each relation.
-    fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
+    pub(super) fn revision(&self, plan: &ExecutablePlan, relation: RelationId) -> u64 {
         let changed = self.revisions.get(&key(plan, relation)).copied();
         changed.unwrap_or(0).max(self.host.loaded)
     }

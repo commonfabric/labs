@@ -1938,7 +1938,7 @@ impl BrowserBindings {
         rows.extend(
             demand
                 .holds
-                .deliver(&query, &verified, &mut projected, false)?,
+                .deliver(&query, &verified, &mut projected, false, None)?,
         );
         rows.extend(demand.prediction_rows(
             Release {
@@ -2353,6 +2353,7 @@ impl BrowserBindings {
                         &verified,
                         &mut current,
                         reset.is_some() || unavailable,
+                        Some((&peer.recipient, sub)),
                     )?;
                     mounts::Places::deliver(mounts, &mut policy);
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();

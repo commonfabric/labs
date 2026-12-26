@@ -15,7 +15,11 @@ const MAX_INPUT_BYTES: usize = 512 * 1024;
 /// can leave this set during a subscription, but cannot enter it again. A
 /// finished window on the wire has no edit that turns it back into a query.
 #[derive(Clone, Default)]
-pub(super) struct Holds(BTreeMap<ViewId, BTreeSet<RelationId>>);
+pub(super) struct Holds {
+    views: BTreeMap<ViewId, BTreeSet<RelationId>>,
+    // Last complete list sent to this recipient, by generation and batch.
+    lists: BTreeMap<RelationId, (u64, u64)>,
+}
 
 impl Holds {
     pub fn new(
@@ -60,6 +64,15 @@ impl Holds {
         {
             return Self::default();
         }
+        // A page without a predicted control or checked text gains nothing from
+        // losing its resumable windows.
+        if demand.text_properties.is_empty() {
+            let mut browser = cursor::BrowserInputs::default();
+            cursor::inspect(plan, demand.subscription.view, false, &mut browser);
+            if !browser.predicts {
+                return Self::default();
+            }
+        }
         let controllers = views::controllers(
             plan,
             demand.subscription.view,
@@ -83,19 +96,22 @@ impl Holds {
                 holds.insert(id, inputs);
             }
         }
-        Self(holds)
+        Self {
+            views: holds,
+            lists: BTreeMap::new(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.views.is_empty()
     }
 
     pub fn relations(&self) -> impl Iterator<Item = RelationId> + '_ {
-        self.0.values().flatten().copied()
+        self.views.values().flatten().copied()
     }
 
     pub fn omit(&self, image: &mut views::Image) {
-        image.retain(|(view, _), _| !self.0.contains_key(view));
+        image.retain(|(view, _), _| !self.views.contains_key(view));
     }
 
     /// Rechecks the complete input set at the same cut as the finished views.
@@ -107,9 +123,11 @@ impl Holds {
         verified: &commonfabric_core_exec::VerifiedPlan,
         image: &mut views::Image,
         withdrawn: bool,
+        previous: Option<(&Recipient, u32)>,
     ) -> HostResult<Vec<ConfirmedRow>> {
         if withdrawn {
-            self.0.clear();
+            self.views.clear();
+            self.lists.clear();
         }
         if self.is_empty() {
             return Ok(vec![]);
@@ -129,6 +147,7 @@ impl Holds {
         let mut available = BTreeMap::new();
         let mut remaining = MAX_ROWS;
         let mut bytes = MAX_INPUT_BYTES;
+        let mut lists = BTreeMap::new();
         let requested = self.relations().collect::<BTreeSet<_>>();
         for relation in requested {
             let singleton = policy.inputs.values().any(|f| f.relation == relation);
@@ -137,9 +156,29 @@ impl Holds {
             }) {
                 continue;
             }
-            let Some(mut rows) = collect(read, plan, &reader, relation, remaining)? else {
+            // The recipient already has every stored field of an unchanged
+            // list. Check those rows against the current labels and size limits.
+            // A singleton needs its original absence labels before binding.
+            let revision = (
+                read.root.positions().generation,
+                read.revision(plan, relation),
+            );
+            let mut rows = if let Some((recipient, sub)) = previous
+                && self.lists.get(&relation) == Some(&revision)
+            {
+                recipient
+                    .confirmed_rows(sub)
+                    .filter(|r| r.relation == relation)
+                    .cloned()
+                    .collect()
+            } else if let Some(rows) = collect(read, plan, &reader, relation, remaining)? {
+                rows
+            } else {
                 continue;
             };
+            if !singleton {
+                lists.insert(relation, revision);
+            }
             if singleton && let Some(directory) = directory {
                 // Filling a default can erase the stored absence label. Both
                 // the stored field and the bound value must be readable.
@@ -189,13 +228,14 @@ impl Holds {
             }
             available.insert(relation, rows);
         }
-        self.0.retain(|view, inputs| {
+        self.views.retain(|view, inputs| {
             inputs.iter().all(|id| available.contains_key(id))
                 && image.iter().any(|((id, _), _)| id == view)
                 && image
                     .iter()
                     .all(|((id, _), output)| id != view || output.reason.is_none())
         });
+        self.lists = lists;
         self.omit(image);
         Ok(self
             .relations()

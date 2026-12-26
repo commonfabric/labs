@@ -1972,7 +1972,7 @@ export const Page = pattern((s: PatternState<State>) => ({
 fn a_short_list_keeps_checked_destinations_on_the_server() -> HostResult<()> {
     for (body, protected) in [
         (
-            r#"{s.items.map(i => <p>{i.name}</p>)}{s.items.map(i => <a href={i.url}>Open</a>)}"#,
+            r#"{s.items.map(i => <input value={i.name} />)}{s.items.map(i => <a href={i.url}>Open</a>)}"#,
             false,
         ),
         (

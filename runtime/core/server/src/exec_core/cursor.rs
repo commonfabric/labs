@@ -260,7 +260,7 @@ pub(super) struct BrowserInputs {
     pub predicts: bool,
 }
 
-fn inspect(
+pub(super) fn inspect(
     plan: &ExecutablePlan,
     root: ViewId,
     resolve_relations: bool,

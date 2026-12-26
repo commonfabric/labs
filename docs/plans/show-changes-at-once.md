@@ -178,7 +178,10 @@ server has to do these things:
   ordinary native text fields such as `value={item.title}`. A component
   that can require public text keeps the server's checked result.
 
-The server keeps its projection for checking the next change. It can omit a window on an added instance or a page that
+The server keeps its projection for checking the next change. A page
+without a predicted control or a checked text property keeps its resumable
+windows. For the other pages, the server can omit a window on an added
+instance or a page that
 otherwise gets only finished views. On an ordinary configured root, the
 exception is for a view with checked text. The other windows retain delta
 resume. Pages with checked addresses, reviewed controls, projected parts or
@@ -189,6 +192,11 @@ the server can always supply the right one when a hold ends.
 A reconnect tells the server the position of the page. That position
 cannot tell it whether an earlier frame replaced rows with a window.
 Where the choice can vary, the server sends a fresh first message.
+
+When a list's revision is unchanged in the same generation, the server
+checks the rows already confirmed for that reader against the current
+labels and limits. It reads a singleton before filling defaults so the
+check covers the stored absence of a field.
 
 A scan of the in-memory table visits at most 51 slots. If the scan
 cannot finish there, an ordinary root keeps its window. For an instance
