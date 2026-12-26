@@ -5186,15 +5186,16 @@ async fn binary_names_rows_sender_admission_and_delivery() {
     assert_eq!(rows(&mut sender, target, 1, None).await, me);
     let settled = Settled::decode(&exchange(&mut sender, query).await).unwrap();
     assert!(matches!(
-        settled.state,
+        &settled.state,
         SettledState::Found(call::Outcome {
+            not_kept,
             observation: None,
             disposition: Disposition::Committed {
                 result: Shown::Withheld,
                 ..
             },
             ..
-        })
+        }) if not_kept.is_empty()
     ));
     let denied = invoke(&mut sender, app.call(13, "record")).await;
     assert!(

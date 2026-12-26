@@ -67,6 +67,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
     for disposition in decisions {
         let event = Some(vec![8]);
         let reply = Response::Settled(Outcome {
+            not_kept: vec![],
             observation: None,
             event: event.clone(),
             request: None,
@@ -81,6 +82,7 @@ fn t_call_8_closed_classes_and_separate_observations() {
 #[test]
 fn t_call_13_only_visible_positions_and_no_sequencer_identifiers() {
     let reply = Response::Settled(Outcome {
+        not_kept: vec![],
         observation: None,
         event: Some(vec![1]),
         request: None,

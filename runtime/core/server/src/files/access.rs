@@ -23,19 +23,7 @@ impl Shared {
         // A parked space cannot have a live subscription.
         let live = turn.slot.live.as_ref()?;
         peer.verified.live(now()).ok()?;
-        if !peer.engine
-            || peer.closed.is_cancelled()
-            || !peer.read_access(live)?.can_read()
-            || !peer.verified.unrestricted()
-            || peer.session.acts_for
-        {
-            return None;
-        }
-        let engine = live
-            .engine
-            .as_ref()
-            .is_some_and(|e| e.delivered(peer, hash.0));
-        if !engine && !current_delivery(live, peer, hash) {
+        if peer.closed.is_cancelled() || !may_fetch_source(live, peer, hash) {
             return None;
         }
         let record = live.core.installed_source(hash).ok()??;
@@ -50,10 +38,25 @@ impl Shared {
     }
 }
 
+/// Whether the session may fetch the source of a plan now: it is a page of a
+/// person who may read the space, not narrowed by a delegation, and it receives
+/// the plan (LABEL-96).
+pub(super) fn may_fetch_source(live: &Live, peer: &Peer, hash: PlanHash) -> bool {
+    peer.engine
+        && peer.read_access(live).is_some_and(|role| role.can_read())
+        && peer.verified.unrestricted()
+        && !peer.session.acts_for
+        && (live
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.delivered(peer, hash.0))
+            || current_delivery(live, peer, hash))
+}
+
 /// Directory-rendered UI subscriptions can mount dynamic providers. Ask
 /// for the current release with an empty plan cache so a client-supplied
 /// held hash can neither grant nor suppress access (LABEL-96).
-pub(super) fn current_delivery(live: &Live, peer: &Peer, hash: PlanHash) -> bool {
+fn current_delivery(live: &Live, peer: &Peer, hash: PlanHash) -> bool {
     let Some(watcher) = live.subscribers.get(&peer.id) else {
         return false;
     };

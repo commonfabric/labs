@@ -1726,6 +1726,7 @@ fn submit(store: &mut Store, edit: impl Fn(i64) -> EventOverlay) {
                     overlay.commit_decision = EventOutcome::Invocation {
                         applied: true,
                         receipt: Box::new(Outcome {
+                            not_kept: vec![],
                             observation: None,
                             event: Some(vec![n as u8; 16]),
                             request: None,

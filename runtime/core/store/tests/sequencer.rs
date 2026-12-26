@@ -418,6 +418,7 @@ fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
     let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     let invocation = |disposition, applied| EventOutcome::Invocation {
         receipt: Box::new(Outcome {
+            not_kept: vec![],
             observation: None,
             event: Some(vec![1]),
             request: Some(7),

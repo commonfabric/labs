@@ -434,6 +434,33 @@ event settles when its batch is durable. The request leaves afterward
   detail. Each carries a nonzero session label identifier (u32) followed
   by its length-delimited kernel label (CLIENT-20). A lookup can thus
   be read without a subscription.
+- **CALL-31.** An event can write a value that the installed version has no
+  field for, because its instance runs an earlier version (LIFE-15). The
+  event commits without that value. The reply to it then carries tag 4. The
+  sender gets the tag only where the event itself wrote the value, the
+  value is not the default that the instance reads there, and the sender
+  may read the value's label and the row. A value whose label has a time
+  limit is not reported, because the time can pass before the reply is
+  delivered. A person with the role `sender`
+  may read a row only if its label names them (SHARE-15). A reply that is
+  not `committed` has no such tag, and no other session is told. Where a
+  handler calls a verb of such an instance, the call can lose a value too.
+  Then neither the handler nor the sender is told, and only the log of the
+  server names the field.
+
+  The tag names the lost fields for a session that may fetch the source of
+  the instance's plan at that moment (LABEL-96), which contains the names.
+  That is a page that shows the instance to a person who may read the space.
+  An agent, a session with a limited delegation, and a program without a
+  page, such as `cf call`, get the tag without a name. The content is then
+  empty. Otherwise it is a flag for a lost value that has no name here, and
+  one to 8 names, each of one to 128 UTF-8 bytes. A decoder refuses any
+  other content. The tag never holds the value.
+
+  The recorded outcome does not hold the tag, so a repeated event and a
+  lookup answer without it. A client that does not know the tag skips it.
+  The page shows a message where it shows a refusal and inserts the names
+  as text. The command line prints `not_kept`.
 
 ### Four callers
 
@@ -660,10 +687,15 @@ identifier and the step, and it keeps no journal.
   from a server that does not respond is refused with the class
   `unavailable`. The refusal is recorded, a redelivery returns it, and a
   new event sent after the server responds commits.
-- **T-CALL-15. Labels on outcomes.** Round-trip both tagged fields across
+- **T-CALL-15. Labels on outcomes.** Round-trip the tagged fields across
   clients. Resolve a committed result and a refusal detail in one
   session, repeat the lookup, and verify that a session below the
-  detail's clearance receives neither the detail nor its label atoms.
+  detail's clearance receives neither the detail nor its label atoms. An
+  instance on an earlier version writes to a field that a save removed. Only
+  the reply to that event says that a value is not kept (CALL-31). It names
+  the field for a page that shows the instance, and not for a program or a
+  session with a limited delegation. A `sender` whose row does not name them
+  gets no such notice. Refuse too many names and names that are too long.
 
 ## Interfaces to other modules
 

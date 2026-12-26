@@ -358,6 +358,52 @@ fn compound_depth_counts_values_and_excludes_presence_tags() {
     );
 }
 
+/// A server of the release before reads an outcome by the position of its parts.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+fn the_log_keeps_no_notice_of_a_dropped_value() {
+    use super::outcome::{Disposition, NotKept, Outcome};
+    let mut outcome = Outcome {
+        event: Some(vec![1]),
+        request: None,
+        generation: 2,
+        disposition: Disposition::PlanChanged,
+        not_kept: vec![],
+        observation: None,
+    };
+    let plain = rmp_serde::to_vec(&outcome).unwrap();
+    outcome.not_kept = vec![NotKept::Named("note".into())];
+    assert_eq!(rmp_serde::to_vec(&outcome).unwrap(), plain);
+    let read = rmp_serde::from_slice::<Outcome>(&plain).unwrap();
+    assert!(read.not_kept.is_empty());
+}
+
+#[test]
+fn a_withheld_outcome_tells_only_that_the_event_has_one() {
+    use super::outcome::{Disposition, NotKept, ObservationLabel, Outcome};
+    let mut outcome = Outcome {
+        event: Some(vec![1]),
+        request: Some(3),
+        generation: 2,
+        disposition: Disposition::PlanChanged,
+        not_kept: vec![NotKept::Named("note".into())],
+        observation: Some(Box::new(ObservationLabel {
+            id: 4,
+            label: commonfabric_core_kernel::Label::default(),
+        })),
+    };
+    outcome.withhold();
+    let told = Outcome {
+        event: Some(vec![1]),
+        request: Some(3),
+        generation: 2,
+        disposition: Disposition::Undisclosed,
+        not_kept: vec![],
+        observation: None,
+    };
+    assert_eq!(outcome, told);
+}
+
 #[test]
 fn an_upload_keeps_its_stored_form_and_a_picture_from_an_address_adds_one_item() {
     let file = |from_address| {

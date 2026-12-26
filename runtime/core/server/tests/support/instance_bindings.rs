@@ -3275,7 +3275,7 @@ export const Page = pattern((s:PatternState<{name:string}>):{title:Confidential<
     server.stop().await;
 }
 
-async fn describe_app(owner: &mut Socket, app: Space) -> Described {
+pub(super) async fn describe_app(owner: &mut Socket, app: Space) -> Described {
     let request = Describe {
         space: app.0,
         instance: app.1,

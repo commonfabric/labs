@@ -12,15 +12,20 @@ use crate::{
     describe::verb_role,
     directory::{
         CreationPolicy, SpaceId,
+        plan_files::may_fetch_source,
         routing::{NOBODY, Publication, RuleWriter},
         views::InstancePlan,
     },
     exec_core::{ExecSpaceCore, Retry},
     lifecycle::now,
     plans::verified::{SpacePlans, declared},
-    protocol::{Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported, call},
+    protocol::{
+        Disposition, EventMessage, Outcome, ReasonClass, SettledState, Unsupported,
+        call::{self, NotKept},
+    },
     queue::rejected,
 };
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Value,
     client::{self, BrowserSession},
@@ -714,6 +719,7 @@ impl Live {
         for ((peer, message), reply) in calls.iter().zip(&mut replies) {
             self.application
                 .filter_receipt(self.core.store(), peer, message, reply)?;
+            self.name_lost_fields(peer, reply)?;
         }
         Ok((self, replies, changed))
     }
@@ -853,6 +859,7 @@ impl Live {
             };
             controls.lock().expect("branch controls").write(edits, None);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
+                not_kept: vec![],
                 observation: peer.verified.entry(Default::default()).map(Box::new),
                 generation: self.generation,
                 event: Some(message.client_event_id.clone()),
@@ -1574,8 +1581,9 @@ impl Live {
                                 report.durable.batch,
                             )?;
                         }
-                        let Some((_, EventOutcome::Invocation { receipt, .. })) =
-                            std::mem::take(&mut report.outcomes).into_iter().last()
+                        let mut outcomes = std::mem::take(&mut report.outcomes);
+                        let Some((_, EventOutcome::Invocation { mut receipt, .. })) =
+                            outcomes.pop()
                         else {
                             return Err("Missing application receipt".into());
                         };
@@ -1584,6 +1592,13 @@ impl Live {
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
                         if applied {
+                            // The answer to a paired edit is read from the log,
+                            // which does not keep this notice (CALL-31).
+                            for (_, outcome) in &outcomes {
+                                if let EventOutcome::Invocation { receipt: edit, .. } = outcome {
+                                    receipt.not_kept.extend_from_slice(&edit.not_kept);
+                                }
+                            }
                             if let Some(flags) = session_columns
                                 && !flags.is_empty()
                             {
@@ -1679,6 +1694,7 @@ impl Live {
         }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+        self.name_lost_fields(peer, &mut outcome)?;
         if opened {
             self.open_reply(peer, &mut outcome);
         }
@@ -1760,6 +1776,47 @@ impl Live {
             client_event_id: edit.client_event_id,
             kind,
         }))
+    }
+
+    /// Names the fields whose value the event lost, for a session that may
+    /// fetch the source with these names now (LABEL-96). Any other session
+    /// learns only that a value is not kept (CALL-31).
+    fn name_lost_fields(&self, peer: &Peer, outcome: &mut Outcome) -> HostResult<()> {
+        let Outcome::Receipt(receipt) = outcome else {
+            return Ok(());
+        };
+        let mut locks = BTreeMap::new();
+        for lost in &mut receipt.not_kept {
+            let NotKept::Field {
+                plan,
+                relation,
+                field,
+                ..
+            } = *lost
+            else {
+                continue;
+            };
+            let lock =
+                match locks.entry(plan) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let hash = PlanHash(plan);
+                        let bytes = if may_fetch_source(self, peer, hash) {
+                            self.core.store().read(|s| s.source_lock(hash))?
+                        } else {
+                            None
+                        };
+                        e.insert(bytes.and_then(|bytes| {
+                            PlanLock::parse(std::str::from_utf8(&bytes).ok()?).ok()
+                        }))
+                    }
+                };
+            let name = lock
+                .as_ref()
+                .and_then(|lock| layout::own_name(lock, RelationId(relation), FieldId(field)));
+            *lost = name.map_or(NotKept::Unnamed, |name| NotKept::Named(name.into()));
+        }
+        Ok(())
     }
 
     fn open_reply(&self, peer: &Peer, outcome: &mut Outcome) {
@@ -4147,6 +4204,7 @@ impl Execution<'_> {
             policy.inputs.values().map(|f| f.relation).collect();
         let wished = super::wish_columns(plan, installed.lock.as_deref());
         let mut tables = BTreeMap::new();
+        let mut not_kept = vec![];
         for k in changed {
             if borrowed.contains(&k.relation) {
                 return Err(ReasonClass::Unsupported(Unsupported::Linked));
@@ -4409,6 +4467,45 @@ impl Execution<'_> {
                     )?)
                 }
             };
+            // A caller learns of a dropped value only if this event wrote it
+            // and the caller may read it (CALL-31). The delivery of the outcome
+            // checks the row and adds the name. It does not have the label, so a
+            // value with a time limit is not reported: the time can pass before.
+            if let Input::Verb(peer, ..) = input {
+                let wrote = |field| {
+                    run.changes.iter().any(|entry| match &entry.change {
+                        Change::Set(row, f, _) => *row == k && *f == field,
+                        Change::Create(row, _) => *row == k,
+                        _ => false,
+                    })
+                };
+                let reads = |label| {
+                    use commonfabric_core_kernel::Atom;
+                    let time = event.admitted_at_seconds();
+                    let clearance = crate::describe::clearance_at(actor, &classes, time);
+                    labels.resolve(label).is_ok_and(|shape| {
+                        let mut atoms = shape.confidentiality().iter().flatten();
+                        shape.exchange_units().is_empty()
+                            && !atoms.any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
+                            && clearance.allows(shape)
+                            && peer
+                                .verified
+                                .admits_label(&commonfabric_core_kernel::Label {
+                                    confidentiality: shape.confidentiality().to_vec(),
+                                    integrity: shape.integrity().to_vec(),
+                                })
+                    })
+                };
+                let lost = layout.dropped(&stored).filter(|field| {
+                    wrote(*field) && row.fields.get(field).is_some_and(|v| reads(&v.label))
+                });
+                not_kept.extend(lost.map(|field| NotKept::Field {
+                    plan: installed.hash.0,
+                    relation: k.relation.0,
+                    field: field.0,
+                    row: id,
+                }));
+            }
             let def = layout.fit(
                 def,
                 &mut stored,
@@ -4460,6 +4557,9 @@ impl Execution<'_> {
             }
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
             overlay.commit_decision.record_observation(observation);
+            if let EventOutcome::Invocation { receipt, .. } = &mut overlay.commit_decision {
+                receipt.not_kept = not_kept;
+            }
         } else if let Input::Call(call) = input {
             overlay.commit_decision = calls::receipt(self.generation, call.key, disposition, true);
             overlay.commit_decision.record_observation(observation);

@@ -289,6 +289,7 @@ fn call_18_restore_evidence_and_settled_stale_render() {
         disposition: Disposition::Refused {
             reason: Reason::new(ReasonClass::StaleRender),
         },
+        not_kept: vec![],
         observation: None,
     });
     for state in [

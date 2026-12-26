@@ -149,6 +149,84 @@ describe("protocol", () => {
     }]);
   });
 
+  it("reads that a committed event lost a value, and skips an unknown tag", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const committed = {
+      clientEventId: "62",
+      kind: "committed" as const,
+      generation: 1n,
+      positions: { space: 3n },
+      result: { kind: "withheld" as const },
+      minted: [],
+    };
+    const lost = { ...committed, notKept: { fields: [], others: true } };
+    const encoded = encodeMessage({ ...frame, outcomes: [lost] });
+    const read = () => {
+      const message = decodeServerMessage(encoded);
+      if (message.kind !== "frame") throw new Error("Missing event frame");
+      return message.outcomes;
+    };
+    expect(read()).toEqual([lost]);
+    // One extension without content, then the frame's own extension count.
+    const notice = encoded.length - (1 + 4 + 4);
+    expect(encoded.slice(notice - 4, notice + 5)).toEqual(
+      new Uint8Array([1, 0, 0, 0, 4, 0, 0, 0, 0]),
+    );
+    encoded[notice] = 200;
+    expect(read()).toEqual([committed]);
+  });
+
+  it("reads the names of the lost fields within their limits", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const reply = (fields: readonly string[], others = false) => ({
+      clientEventId: "62",
+      kind: "committed" as const,
+      generation: 1n,
+      positions: { space: 3n },
+      result: { kind: "withheld" as const },
+      minted: [],
+      notKept: { fields, others },
+    });
+    const write = (fields: readonly string[], others?: boolean) =>
+      encodeMessage({ ...frame, outcomes: [reply(fields, others)] });
+    const eight = Array.from({ length: 8 }, (_, n) => `${n}`);
+    for (
+      const [fields, others] of [
+        [["note"], false],
+        [["ü".repeat(64)], false],
+        [eight, true],
+      ] as const
+    ) {
+      const message = decodeServerMessage(write(fields, others));
+      expect(message.kind === "frame" && message.outcomes)
+        .toEqual([reply(fields, others)]);
+    }
+    for (const fields of [[...eight, "8"], [""], ["ü".repeat(65)]]) {
+      expect(() => write(fields)).toThrow(RangeError);
+    }
+    // Without a name, the notice itself says that something was lost.
+    expect(() => write([], false)).toThrow(TypeError);
+
+    // The bytes before the content end with its tag and its length.
+    const base = encodeMessage({ ...frame, outcomes: [reply(["a"])] });
+    const tail = [0, 1, 0, 0, 0, 1, 0, 0, 0, 97];
+    const at = base.lastIndexOf(97) - tail.length + 1;
+    expect([...base.slice(at, at + tail.length)]).toEqual(tail);
+    const refused: [number, number][] = [
+      [0, 2], // Not a flag.
+      [1, 0], // No name, and bytes after the list.
+      [1, 9], // More names than the limit.
+      [5, 0], // An empty name.
+      [6, 1], // A name that is longer than the content.
+      [9, 255], // Not UTF-8.
+    ];
+    for (const [offset, byte] of refused) {
+      const broken = base.slice();
+      broken[at + offset] = byte;
+      expect(() => decodeServerMessage(broken)).toThrow();
+    }
+  });
+
   it("keeps the class of a reason whose case it does not know", () => {
     const frame = messages.find((m) => m.kind === "frame")!;
     const encode = (reason: Reason) =>

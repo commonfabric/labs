@@ -56,6 +56,7 @@ fn vectors() -> Vec<RowMessage> {
             },
             |disposition| {
                 Outcome::Receipt(Box::new(call::Outcome {
+                    not_kept: vec![],
                     observation: None,
                     event: Some(vec![b'a' + index as u8]),
                     request: None,
@@ -446,6 +447,7 @@ fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
             event: None,
             request: Some(2),
             generation: 7,
+            not_kept: vec![],
             observation: None,
             disposition: Disposition::Committed {
                 positions: Default::default(),

@@ -468,6 +468,27 @@ pub struct ObservationLabel {
     pub label: commonfabric_core_kernel::Label,
 }
 
+/// The most names that one reply gives for the fields whose value it lost.
+pub const MAX_LOST_NAMES: usize = 8;
+/// The most UTF-8 bytes in one of them.
+pub const MAX_LOST_NAME_BYTES: usize = 128;
+
+/// A value that a commit did not keep (CALL-31).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotKept {
+    /// The place that the event wrote, under the plan of its instance. A
+    /// server has it until it knows whether the receiver may have the name,
+    /// and a reply says nothing of it.
+    Field {
+        plan: [u8; 32],
+        relation: u32,
+        field: u32,
+        row: [u8; 32],
+    },
+    Named(String),
+    Unnamed,
+}
+
 /// System installations have no client retry key. Request IDs are transport
 /// correlation only and never participate in retry lookup.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -477,10 +498,25 @@ pub struct Outcome {
     pub request: Option<u32>,
     pub generation: u64,
     pub disposition: Disposition,
+    /// The values that the event wrote and the commit dropped, because the
+    /// installed version has no field for them (LIFE-15). The log does not keep
+    /// this. Its outcomes are read by position, and a new part would make them
+    /// unreadable for a server of the release before.
+    #[cfg_attr(feature = "server", serde(skip))]
+    pub not_kept: Vec<NotKept>,
     /// The visible committed value or the visible refusal detail (CALL-28).
     #[cfg_attr(
         feature = "server",
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub observation: Option<Box<ObservationLabel>>,
+}
+
+impl Outcome {
+    /// Tells the receiver only that the event has an outcome (CALL-16).
+    pub fn withhold(&mut self) {
+        self.disposition = Disposition::Undisclosed;
+        self.not_kept.clear();
+        self.observation = None;
+    }
 }

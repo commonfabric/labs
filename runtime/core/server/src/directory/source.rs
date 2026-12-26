@@ -308,6 +308,7 @@ impl Reply<'_> {
         self.options.revision = Some(saved.revision);
         self.options.bundle_id = saved.bundle_id;
         let outcome = call::Outcome {
+            not_kept: vec![],
             observation: None,
             event: None,
             request: Some(self.id),
