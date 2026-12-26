@@ -456,9 +456,10 @@ the meaning. In summary:
   is private, and `if (text === "x") own.push("a")` makes it private.
   - A use of the whole container carries the label of everything in it at that
     moment. Examples are a text from `join` or `JSON.stringify`, a stored field,
-    an argument of an event, and an argument of a new instance. An array inside
-    a record counts with what it holds then, not with what it held when the
-    record was made.
+    an argument of an event, an argument of a new instance, the key by which a
+    query groups its rows, and a value by which a handler looks up a row. An
+    array inside a record counts with what it holds then, not with what it held
+    when the record was made.
   - What a view shows has the label of everything that was read for it, not only
     of its result. A page that counts such an array is still refused for a
     person who may not read an element.
