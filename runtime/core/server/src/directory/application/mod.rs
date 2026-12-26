@@ -602,7 +602,7 @@ impl ProviderExpiry {
 }
 
 enum Capture {
-    Window,
+    Window(Option<subscription::Publication>),
     Provider,
     Preview,
 }
@@ -640,6 +640,7 @@ struct Projection {
     home_inputs: BTreeMap<InputId, commonfabric_core_exec::Datum>,
     labels: LabelDictionary,
     classes: LabelStore,
+    publication: Option<subscription::PublicationRead>,
     positions: Positions,
     dependencies: std::collections::BTreeSet<[u8; 32]>,
     omissions: BTreeMap<(QueryId, commonfabric_core_exec::RowKey), (PlanHash, ViewId)>,
@@ -991,10 +992,13 @@ impl Execution<'_> {
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
-        let (store, head) = reader
-            .read(|s| Ok((LabelStore::load(s), s.image_positions()?)))
-            .ok()?;
-        let mut store = store.ok()?;
+        let publication = match &self.capture {
+            Some(Capture::Window(publication)) => publication.as_ref(),
+            _ => None,
+        };
+        let (mut store, head, mut publication) = reader
+            .read(|s| Ok(subscription::PublicationRead::load(s, publication)))
+            .ok()??;
         let mut rows = vec![];
         // One time decides which rows have expired, at the load and after it.
         let time = reader.snapshot_time().unwrap_or_else(|| now() / 1000);
@@ -1593,6 +1597,9 @@ impl Execution<'_> {
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
+                // Resolving a reference can intern joins and bind row deadlines.
+                // Keep that dictionary private to this projection.
+                publication = None;
                 let live = self.live?;
                 let peer = peer?;
                 if installed.branch.is_some()
@@ -1889,7 +1896,7 @@ impl Execution<'_> {
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
         // A window adds the periods of the views that its template can show.
-        let mut provider_expiry = if matches!(self.capture, Some(Capture::Window)) {
+        let mut provider_expiry = if matches!(self.capture, Some(Capture::Window(_))) {
             ProviderExpiry::default()
         } else {
             ProviderExpiry::plan(plan, policy.time)
@@ -2030,7 +2037,7 @@ impl Execution<'_> {
             && plan.inputs.values().all(|d| d.wish.is_none())
         {
             match capture {
-                Capture::Window => {}
+                Capture::Window(_) => {}
                 Capture::Provider => provider_rows = Some(rows.clone()),
                 Capture::Preview => {
                     let directory = self.application.directory.upgrade()?;
@@ -2050,7 +2057,7 @@ impl Execution<'_> {
         };
         // A self-contained page can be decoded and updated entirely on
         // the engine worker. Composed sources need the host's live turns.
-        let direct = matches!(self.capture, Some(Capture::Window))
+        let direct = matches!(self.capture, Some(Capture::Window(_)))
             && installed.branch.is_none()
             && historical.is_none()
             && self.application.directory.strong_count() > 0
@@ -2306,6 +2313,7 @@ impl Execution<'_> {
             world,
             labels: std::mem::take(labels),
             classes: store,
+            publication,
             session,
             home_inputs,
             dependencies,
