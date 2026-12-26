@@ -201,19 +201,21 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    item 4 at a save, merge, follow and restore; the owner's press. The server's
    log gets no text of a restricted revision: today it contains names from the
    source of a pattern (`report_trigger` in `event/issues.rs`,
-   `connectors/http.rs`, `fits` in `compose.rs`), and gets the hash of the plan
-   and the identifier in their place. Then `bounded` goes from `source_request`,
-   `permits_save` and `save_recorded`. Until change 9 an agent without a limit
-   saves as `Unknown`, and a save that needs a release is refused with the
-   reason `label`. _Tests:_ `source.rs`: an agent limited to the space saves,
-   and Ben gets it; an agent limited to Ada saves in Ada's private space, Ada
-   adds Ben without a question, and Ben sees "Not shown to you" for that pattern
-   and for its rows on another page, and reads the rest; an agent with a public
-   limit gets nothing; a second save of equal text keeps the label; two worlds
-   that differ in one word of restricted text give equal bytes to Ben in source,
-   plan, description, rows, compiler message, receipt, history, search and the
-   result of a call, and equal lines in the server's log. _A person notices:_ an
-   agent repairs a pattern without a press. +1,500 −250.
+   `connectors/http.rs`, `fits` in `compose.rs`), and gets the identifiers of
+   the instance and of the event in their place. It gets no hash of the plan
+   either, because the hash depends on the text. Then `bounded` goes from
+   `source_request`, `permits_save` and `save_recorded`. Until change 9 an agent
+   without a limit saves as `Unknown`, and a save that needs a release is
+   refused with the reason `label`. _Tests:_ `source.rs`: an agent limited to
+   the space saves, and Ben gets it; an agent limited to Ada saves in Ada's
+   private space, Ada adds Ben without a question, and Ben sees "Not shown to
+   you" for that pattern and for its rows on another page, and reads the rest;
+   an agent with a public limit gets nothing; a second save of equal text keeps
+   the label; two worlds that differ in one word of restricted text give equal
+   bytes to Ben in source, plan, description, rows, compiler message, receipt,
+   history, search and the result of a call, and equal lines in the server's
+   log. _A person notices:_ an agent repairs a pattern without a press. +1,500
+   −250.
 9. **Drafts and "Update for Family".** The branch of one author
    (`directory/branch.rs`) and the control, a declared release (plan 3, change
    4). The press binds the digest of the source, the revision it replaces and
