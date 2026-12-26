@@ -617,9 +617,14 @@ export const forgetFound = handler<void, Pick<State, "found" | "unread">>(
 export const offerLine = handler<
   void,
   & Network
-  & Pick<State, "chosen" | "year" | "owner" | "profile" | "letter" | "tool">
+  & Pick<
+    State,
+    "chosen" | "year" | "owner" | "profile" | "letter" | "tool" | "recipient"
+  >
 >((_, s, { issuer }) => {
   s.tool = "give";
+  // Whoever got another line does not get this one unasked.
+  s.recipient = undefined;
   const line = s.lines.find((row) => row.number === s.chosen);
   if (line === undefined) return;
   const own = profileName(s.profile, issuer);
@@ -632,7 +637,9 @@ export const setRecipient = handler<
   Pick<State, "recipient" | "giving" | "chosen">
 >(({ value }, s) => {
   s.recipient = value;
-  s.giving = s.chosen;
+  const begun = s.giving.find((row) => row.person === value);
+  if (begun === undefined) s.giving.push({ line: s.chosen, person: value });
+  else begun.line = s.chosen;
 });
 
 /** Keeps the line that the space control just made for its recipient. */
@@ -644,14 +651,13 @@ export const given = handler<
   },
   Pick<State, "gifts" | "giving">
 >(({ target, subjects }, s) => {
-  if (target === undefined || s.giving === 0) return;
-  if (s.gifts.some((gift) => gift.line === s.giving)) return;
-  s.gifts.push({
-    line: s.giving,
-    person: subjects.at(0)?.subject,
-    page: target,
-  });
-  s.giving = 0;
+  const person = subjects.at(0)?.subject;
+  const begun = s.giving.find((row) => row.person === person);
+  if (target === undefined || begun === undefined) return;
+  const line = begun.line;
+  s.giving.remove(begun);
+  if (s.gifts.some((gift) => gift.line === line)) return;
+  s.gifts.push({ line, person, page: target });
 });
 
 /** The level of the only line of a new network. */

@@ -62,9 +62,9 @@ export function sumOf(used: readonly Used[]): Sum {
   const weekend = find(used, WEEKEND);
   const growth = find(used, GROWTH);
   // What one customer spends, and how many come in a week. A week has five
-  // weekdays and two weekend days.
+  // weekdays, and two weekend days that each bring in `weekend` percent more.
   const basket = coffee.value + bread.value / 100 * loaf.value;
-  const days = 500 + 2 * weekend.value;
+  const days = 700 + 2 * weekend.value;
   const customers = passers.value * buyers.value * days / 10000;
   const start = customers * basket;
   return {

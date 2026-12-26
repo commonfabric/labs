@@ -21,6 +21,7 @@ import type { LinePage } from "./given-state.ts";
 import { networkView } from "./network.tsx";
 import type {
   Gift,
+  Giving,
   Line,
   Personal,
   Photo,
@@ -36,7 +37,7 @@ interface BlankState extends Personal, Session, Sources {
   stops: PerSpace<Default<Stop[], []>>;
   photos: PerSpace<Default<Photo[], []>>;
   gifts: PerSpace<Default<Gift[], []>>;
-  giving: PerSpace<Default<number, 0>>;
+  giving: PerSpace<Default<Giving[], []>>;
   free: PerSpace<Default<number, 1>>;
   start: Default<string, "">;
   started: PerSpace<Default<boolean, false>>;

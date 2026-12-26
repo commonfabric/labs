@@ -224,6 +224,44 @@ export const refuses = test("keeps only a gift that was begun here", (t) => {
   ];
 });
 
+export const matches = test("keeps each page with its own line", (t) => {
+  const carmen = t.owner("Carmen");
+  const bruno = t.writer("Bruno");
+  const amparo = t.writer("Amparo");
+  const map = Network({ people: [bruno, amparo] });
+  const brunos = Given({});
+  const amparos = Given({});
+  return [
+    carmen.sends(map.setNewLine, { value: "Bruno" }),
+    carmen.sends(map.addLine, { number: 1 }),
+    carmen.sends(map.setRecipient, ({ read }) => ({
+      value: read(map.people)[0],
+    })),
+    // The second gift begins before the page of the first one is there.
+    carmen.sends(map.setNewLine, { value: "Amparo" }),
+    carmen.sends(map.addLine, { number: 2 }),
+    carmen.sends(map.setRecipient, ({ read }) => ({
+      value: read(map.people)[1],
+    })),
+    carmen.sends(map.given, ({ read }) => ({
+      root: "",
+      subjects: [{ role: "writer", subject: read(map.people)[0] }],
+      target: brunos,
+    })),
+    carmen.sees(map.givenLines, [1]),
+    carmen.sends(map.given, ({ read }) => ({
+      root: "",
+      subjects: [{ role: "writer", subject: read(map.people)[1] }],
+      target: amparos,
+    })),
+    carmen.sees(map.givenLines, [1, 2]),
+    // The next line asks again who gets it.
+    carmen.sees(map.someoneGets, true),
+    carmen.sends(map.offerLine, undefined),
+    carmen.sees(map.someoneGets, false),
+  ];
+});
+
 export const signs = test("signs a gift with the name in the profile", (t) => {
   const carmen = t.owner("Carmen");
   const card = ProfileFixture({});

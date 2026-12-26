@@ -12,6 +12,7 @@ import {
   pattern,
   type PatternState,
   type PerSpace,
+  type Principal,
   UI,
 } from "@commonfabric/pattern-language";
 
@@ -38,6 +39,7 @@ import {
   setNewName,
   setNote,
   setPasted,
+  setRecipient,
   setZoom,
   share,
   startFrom,
@@ -48,6 +50,7 @@ import {
 } from "./handlers.ts";
 import type {
   Gift,
+  Giving,
   Line,
   Personal,
   Photo,
@@ -57,13 +60,15 @@ import type {
 } from "./state.ts";
 
 interface Network extends Personal, Session, Sources {
+  /** Whom a test gives lines to. */
+  people: Default<Principal[], []>;
   owner: PerSpace<Default<string, "">>;
   year: PerSpace<Default<number, 2026>>;
   lines: PerSpace<Default<Line[], []>>;
   stops: PerSpace<Default<Stop[], []>>;
   photos: PerSpace<Default<Photo[], []>>;
   gifts: PerSpace<Default<Gift[], []>>;
-  giving: PerSpace<Default<number, 0>>;
+  giving: PerSpace<Default<Giving[], []>>;
   free: PerSpace<Default<number, 1>>;
   start: Default<string, "">;
   started: PerSpace<Default<boolean, false>>;
@@ -76,6 +81,9 @@ export default pattern((s: PatternState<Network>) => ({
   unread: s.unread,
   letter: s.letter,
   gifts: s.gifts.length,
+  givenLines: s.gifts.map((gift) => gift.line),
+  people: s.people,
+  someoneGets: s.recipient !== undefined,
   photos: s.photos.length,
   given: given(s),
 
@@ -100,6 +108,7 @@ export default pattern((s: PatternState<Network>) => ({
   setNewName: setNewName(s),
   setNote: setNote(s),
   setPasted: setPasted(s),
+  setRecipient: setRecipient(s),
   setZoom: setZoom(s),
   share: share(s),
   startFrom: startFrom(s),

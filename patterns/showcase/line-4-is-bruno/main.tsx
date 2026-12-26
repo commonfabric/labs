@@ -21,7 +21,15 @@ import {
 import type { Lines, Stops } from "./carmens-year.ts";
 import type { LinePage } from "./given-state.ts";
 import { networkView } from "./network.tsx";
-import type { Gift, Personal, Photo, Session, Sources, Stop } from "./state.ts";
+import type {
+  Gift,
+  Giving,
+  Personal,
+  Photo,
+  Session,
+  Sources,
+  Stop,
+} from "./state.ts";
 
 interface CarmensState extends Personal, Session, Sources {
   owner: PerSpace<Default<string, "">>;
@@ -30,7 +38,7 @@ interface CarmensState extends Personal, Session, Sources {
   stops: PerSpace<Stops>;
   photos: PerSpace<Default<Photo[], []>>;
   gifts: PerSpace<Default<Gift[], []>>;
-  giving: PerSpace<Default<number, 0>>;
+  giving: PerSpace<Default<Giving[], []>>;
   free: PerSpace<Default<number, 8>>;
   start: Default<string, "">;
   started: PerSpace<Default<boolean, true>>;

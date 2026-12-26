@@ -39,6 +39,12 @@ export interface Gift {
   page: InstanceRef<LinePage>;
 }
 
+/** A line whose page is being made. */
+export interface Giving {
+  line: number;
+  person: Principal;
+}
+
 export interface Photo {
   stop: Stop;
   file: BlobRef;
@@ -162,8 +168,12 @@ export interface State extends Personal, Session, Sources {
   stops: PerSpace<Stop[]>;
   photos: PerSpace<Default<Photo[], []>>;
   gifts: PerSpace<Default<Gift[], []>>;
-  /** The line whose gift is being made. */
-  giving: PerSpace<Default<number, 0>>;
+  /**
+   * The lines whose pages are being made, one for each person who gets one. The
+   * space control reports a new page in a session of its own, maybe after a
+   * reload, and names the person but not the line.
+   */
+  giving: PerSpace<Default<Giving[], []>>;
   /** The number of the next new line. */
   free: PerSpace<number>;
   /** The text of a line to begin with. */
