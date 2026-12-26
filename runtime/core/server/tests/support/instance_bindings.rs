@@ -2,7 +2,7 @@
 
 use super::*;
 use super::{
-    cross_space_verbs::{holds, plan_changed, refused, reply},
+    cross_space_verbs::{described, holds, plan_changed, refused, reply},
     observations::created,
 };
 use commonfabric_core_abi::source::Diagnostic;
@@ -2905,6 +2905,80 @@ export const Page = pattern((s:PatternState<State>)=>({
 
 fn team(member: u8) -> Value {
     Value::Array(vec![Some(text(&did(&id(member))))])
+}
+
+/// The command line and an agent call a verb without opening the page. A policy that
+/// names people does not stop them: in a new instance, after a save that adds the policy,
+/// on a branch and at its merge. Each instance has a team of its own, so that no other one
+/// registers it. A branch keeps the team that it started with.
+#[tokio::test]
+async fn a_verb_can_be_the_first_use_of_a_page_with_a_team() {
+    let open = r#"
+import {handler,pattern,type Default,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
+type Lines = {team:Principal[]; lines:Default<{text:string}[],[]>};
+const add = handler<void,Lines>((_,s)=>{s.lines.push({text:"one"});});
+export const Page = pattern((s:PatternState<Lines>)=>({add:add(s), count:s.lines.length, [UI]:<p>{s.lines.length}</p>}));
+"#;
+    let closed = open
+        .replace(
+            "[],[]>}",
+            r#"[],[]>; note?:Confidential<string,readonly [UserRole<"team">]>}"#,
+        )
+        .replace("add:add(s),", "add:add(s), note:s.note,");
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, space) = setup(&server).await;
+    for (n, person) in [(60, 2), (61, 3)] {
+        let grant = SpaceVerb::Grant(crate::person(person), Role::Writer);
+        commit(&mut owner, space, n, grant).await;
+    }
+    let team = |people: &[u8]| {
+        let people = people.iter().map(|&n| Some(text(&did(&id(n)))));
+        ("team", Value::Array(people.collect()))
+    };
+    let note = ("note", text("For the team"));
+    let lock = pattern(&mut owner, space, &closed, 1).await;
+    let new = instance(&mut owner, space, &lock, 2, &[team(&[1, 2]), note]).await;
+    let first = pattern(&mut owner, space, open, 4).await;
+    let saved = instance(&mut owner, space, &first, 5, &[team(&[1, 2, 3])]).await;
+    let branched = instance(&mut owner, space, &first, 3, &[team(&[1, 4])]).await;
+    let save = upgrade(&mut owner, space, &closed, &first, 6, 1).await;
+    assert!(matches!(save, SaveResult::Accepted { .. }), "{save:?}");
+    for app in [new, saved] {
+        for person in [2, 1] {
+            let mut caller = server.connect(person).await;
+            invoke_unit(&mut caller, app, "add", 70 + person).await;
+        }
+        let exports = described(&mut owner, app).await.exports;
+        let count = exports.iter().find(|e| e.name == "count").unwrap().id;
+        let shown = rows(&mut owner, app, count, None).await;
+        assert_value(&shown, Value::Number(2f64.to_bits()));
+    }
+    // Somebody else still does not read what is for the team.
+    let mut other = server.connect(3).await;
+    let view = lock.views.active["entry#Page.note"];
+    let reply = open_view(&mut other, subscription(new.0, new.1, view)).await;
+    assert!(!matches!(reply, ServerMessage::First(_)), "{reply:?}");
+
+    let read = commonfabric_core_store::binding::ParkedRead::open(database(dir.path(), space.0));
+    let at = one(read.unwrap().head().batch.to_le_bytes());
+    let fork = invoke(&mut owner, event(space, 7, SpaceVerbId::Branch, at, None)).await;
+    let Value::Bytes(fork) = result(&fork).clone() else {
+        panic!("{fork:?}")
+    };
+    let branch = u64::from_le_bytes(fork.as_slice().try_into().unwrap());
+    let roster = first.exports.active["input:entry#Page.team"];
+    let other_team = team(&[1, 5]).1;
+    bind_input(&mut owner, space, branched.1, roster, 9, other_team).await;
+    let press = unit_event(&mut owner, branched, "add", 8).await;
+    let press = ClientMessage::Event(press).encode_scoped(Some(branch));
+    let reply = exchange(&mut owner, press.unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(result(&reply), &Value::Unit);
+    let merge = one(branch.to_le_bytes());
+    let merge = event(space, 10, SpaceVerbId::Merge, merge, None);
+    crate::assert_merge(result(&invoke(&mut owner, merge).await), &[None]);
+    server.stop().await;
 }
 
 #[tokio::test]
