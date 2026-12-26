@@ -88,7 +88,9 @@ Open the room and press **Share** beside the chosen title. The room lists it
 under **Shared pieces** and **Attach a piece**. Choose it in the composer and
 send with or without a message. **Toggle pin** calls the piece as the member who
 presses it. Sharing a reference grants no access to its space. Each member needs
-permission to read the title and run the verb there.
+permission to read the title and run the verb there. For a note created in the
+room, the shared card records the number of completed pins and unpins after the
+note saves each change.
 
 Removing a piece from the room clears its reference from the shared list and
 pending selections. Earlier messages show **Piece removed**. The provider and

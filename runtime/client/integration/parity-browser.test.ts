@@ -612,6 +612,11 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         bin,
         join(system, "profile/main.tsx"),
       );
+      const piece = await compile(
+        join(dir, "poll"),
+        bin,
+        join(system, "fabrichat/poll.fixture.tsx"),
+      );
       const space = await install(
         join(dir, "test"),
         join(bin, "commonfabric-row-server"),
@@ -622,11 +627,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         2,
         home,
         profile,
-        await compile(
-          join(dir, "poll"),
-          bin,
-          join(system, "fabrichat/poll.fixture.tsx"),
-        ),
+        piece,
       );
       await space.seed((url) =>
         chrome(async (page) => {
@@ -800,6 +801,12 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await alice.page.locator("nav").getByText("Note · Pinned", exact)
             .waitFor();
           await peer.locator("cf-vscroll").getByText("Pin changes · 1", exact)
+            .waitFor();
+          await bob.reload();
+          await peer.locator("cf-vscroll").getByText("Pin changes · 1", exact)
+            .waitFor();
+          await alice.click("Toggle pin · Garden notes");
+          await peer.locator("cf-vscroll").getByText("Pin changes · 2", exact)
             .waitFor();
           await alice.click("Remove · Garden notes");
           await peer.locator("cf-vscroll").getByText("Piece removed", exact)

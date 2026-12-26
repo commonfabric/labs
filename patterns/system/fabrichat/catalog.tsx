@@ -1,13 +1,16 @@
 /** Manages live pieces available to the members of one room. */
 
 import {
+  type BlobRef,
   handler,
   type InstanceRef,
+  isUnavailable,
   type PatternState,
 } from "@commonfabric/pattern-language";
 
-import { type Attachment, Note } from "./pieces.tsx";
-import type { Card, Chat, Message } from "./rows.tsx";
+import { Note } from "./note.tsx";
+import type { Attachment, RoomNote } from "./pieces.tsx";
+import type { Card, Chat, Message, PendingFile } from "./rows.tsx";
 
 /** Adds a live reference to the current room without changing its access. */
 export const share = handler<
@@ -35,9 +38,9 @@ export const createNote = handler<
 >(({ detail }, s) => {
   const title = detail.value.trim();
   if (title === "") throw new Error("Name the note first.");
-  const item: InstanceRef<Attachment> = Note({ title });
+  const note: InstanceRef<RoomNote> = Note({ title });
   s.cards.push({
-    item,
+    note,
     room: s.current,
     title,
     kind: "piece",
@@ -55,6 +58,7 @@ export const unshare = handler<
   if (s.picked === card) s.picked = undefined;
   // Other members' drafts and posted messages can still refer to this row.
   card.item = undefined;
+  card.note = undefined;
   card.title = "Piece removed";
   card.kind = "removed";
   card.value = "";
@@ -62,10 +66,10 @@ export const unshare = handler<
 });
 
 /** Calls the provider on a live message in this room. */
-export function pressPiece(
-  s: PatternState<Pick<Chat, "messages" | "current">>,
-  message: Message,
-) {
+export const togglePiece = handler<
+  { message: Message },
+  Pick<Chat, "messages" | "current">
+>(({ message }, s) => {
   const card = message.card;
   if (
     !s.messages.includes(message) || message.room !== s.current ||
@@ -73,10 +77,23 @@ export function pressPiece(
   ) {
     throw new Error("Attachment unavailable.");
   }
-  const item = card.item;
+  const item = card.note;
   if (item === undefined) throw new Error("No attachment provider.");
   item.toggle();
-}
+});
+
+/** Records only changes committed by the room's note provider. */
+export const recordPins = handler<{ card: Card }, Pick<Chat, "cards">>(
+  ({ card }, s) => {
+    if (!s.cards.includes(card) || card.kind !== "piece") return;
+    const count = card.note?.pinChanges;
+    if (
+      !isUnavailable(count) && count !== undefined && count > card.pinChanges
+    ) {
+      card.pinChanges = count;
+    }
+  },
+);
 
 /** Only current, shared cards can be picked or withdrawn. */
 export function requireCard(
@@ -90,3 +107,23 @@ export function requireCard(
     throw new Error("Attachment unavailable.");
   }
 }
+
+/** Adds a single file to the draft. */
+export const attach = handler<
+  { files: { file: BlobRef; name: string }[] },
+  Pick<Chat, "uploads">
+>(({ files }, s) => {
+  if (files.length + s.uploads.length > 1) {
+    throw new Error("Choose one file per message.");
+  }
+  for (const entry of files) {
+    s.uploads.push({ name: entry.name, file: entry.file });
+  }
+});
+
+/** Removes the file from the draft. */
+export const drop = handler<{ entry: PendingFile }, Pick<Chat, "uploads">>(
+  ({ entry }, s) => {
+    if (s.uploads.includes(entry)) s.uploads.remove(entry);
+  },
+);

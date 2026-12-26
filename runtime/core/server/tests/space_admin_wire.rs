@@ -1722,6 +1722,10 @@ fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
             include_str!("../../../../patterns/system/fabrichat/catalog.tsx"),
         ),
         (
+            "fabrichat/note.tsx",
+            include_str!("../../../../patterns/system/fabrichat/note.tsx"),
+        ),
+        (
             "fabrichat/pieces.tsx",
             include_str!("../../../../patterns/system/fabrichat/pieces.tsx"),
         ),

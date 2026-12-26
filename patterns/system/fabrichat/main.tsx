@@ -4,11 +4,11 @@
 /** FabriChat room manager, conversation and thread drawer. */
 
 import {
-  type BlobRef,
   handler,
   isReady,
   isUnavailable,
   myRole,
+  once,
   pattern,
   type PatternState,
   type Principal,
@@ -18,10 +18,13 @@ import {
 
 import { FilePreview } from "../fabrifile/main.tsx";
 import {
+  attach,
   createNote,
-  pressPiece,
+  drop,
+  recordPins,
   requireCard,
   share,
+  togglePiece,
   unshare,
 } from "./catalog.tsx";
 import { groupInvitation, removeMember, revokeAccess } from "./membership.ts";
@@ -39,7 +42,6 @@ import {
   type Message,
   MessageRow,
   obliterate,
-  type PendingFile,
   pieceTitle,
   Preview,
   quotedText,
@@ -83,24 +85,6 @@ const deleted = handler<RequiresOwner<void>, Pick<Conversation, "deleted">>(
   },
 );
 
-const attach = handler<
-  { files: { file: BlobRef; name: string }[] },
-  Pick<Chat, "uploads">
->(({ files }, s) => {
-  if (files.length + s.uploads.length > 1) {
-    throw new Error("Choose one file per message.");
-  }
-  for (const entry of files) {
-    s.uploads.push({ name: entry.name, file: entry.file });
-  }
-});
-
-const drop = handler<{ entry: PendingFile }, Pick<Chat, "uploads">>(
-  ({ entry }, s) => {
-    if (s.uploads.includes(entry)) s.uploads.remove(entry);
-  },
-);
-
 /** Expands the current session’s timeline up to one hundred messages. */
 export const earlier = handler<{ count: number }, Pick<Chat, "count">>(
   ({ count }, s) => {
@@ -121,14 +105,6 @@ const focus = handler<
   Pick<Chat, "current" | "messages" | "thread">
 >(({ target, close }, s) => {
   openThread(s, target, close);
-});
-
-/** Calls the live provider from a posted card. */
-const togglePiece = handler<
-  { message: Message },
-  Pick<Chat, "messages" | "current">
->(({ message }, s) => {
-  pressPiece(s, message);
 });
 
 /** Picks a card from the current room. */
@@ -217,6 +193,7 @@ export const FabriChat = pattern(
     const more = earlier(s);
     const pick = choose(s);
     const pin = togglePiece(s);
+    const record = recordPins(s);
     const library = s.library;
     const add = share(s);
     const withdraw = unshare(s);
@@ -261,6 +238,20 @@ export const FabriChat = pattern(
       share: add,
       unshare: withdraw,
       cards,
+      recordPins: record,
+      // A forwarded call is the only change of its event. Copy the count
+      // once the note has committed, even if several presses arrived together.
+      pendingPins: s.cards.map((card) => {
+        const count = card.kind === "piece" ? card.note?.pinChanges : undefined;
+        return once(
+          record,
+          !isUnavailable(count) && count !== undefined &&
+            count > card.pinChanges
+            ? { card }
+            : undefined,
+          count ?? 0,
+        ).pending;
+      }),
       uploads: s.uploads.map((u) => ({ name: u.name, file: u.file })),
       messages: s.messages,
       quoted,
@@ -382,23 +373,20 @@ export const FabriChat = pattern(
                       {m.status === "live" && m.card !== undefined && (
                         <div style="margin-left:48px;margin-top:8px">
                           {item !== undefined && !isUnavailable(item.title) && (
-                            m.card.kind === "reference"
-                              ? (
-                                <button
-                                  type="button"
-                                  onClick={() => item.toggle()}
-                                >
-                                  Toggle pin · {pieceTitle(m.card)}
-                                </button>
-                              )
-                              : (
-                                <button
-                                  type="button"
-                                  onClick={() => pin({ message: m })}
-                                >
-                                  Toggle pin · {pieceTitle(m.card)}
-                                </button>
-                              )
+                            <button
+                              type="button"
+                              onClick={() => item.toggle()}
+                            >
+                              Toggle pin · {pieceTitle(m.card)}
+                            </button>
+                          )}
+                          {m.card.note !== undefined && (
+                            <button
+                              type="button"
+                              onClick={() => pin({ message: m })}
+                            >
+                              Toggle pin · {pieceTitle(m.card)}
+                            </button>
                           )}
                           <Preview card={m.card} />
                         </div>

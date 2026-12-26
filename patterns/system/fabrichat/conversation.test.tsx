@@ -12,6 +12,7 @@ import {
 } from "@commonfabric/pattern-language/test";
 
 import { FabriChat } from "./main.tsx";
+import { Note } from "./note.tsx";
 import { People } from "./people.fixture.tsx";
 import { Poll } from "./poll.fixture.tsx";
 
@@ -761,6 +762,47 @@ export const attachments = controlTest(
       ben.lacks(button("Poll · Pinned", room)),
       ben.lacks(button("Poll · Pinned ×", room)),
       ben.lacks(button("Toggle pin · Poll · Pinned", room)),
+    ];
+  },
+);
+
+/** The room counts pins and unpins on the card that members share. */
+export const notePins = controlTest(
+  "keeps the room card in step with its note across members and sessions",
+  (t) => {
+    const ada = t.owner("Ada");
+    const reopened = ada.session("Reopened");
+    const ben = t.writer("Ben");
+    const people = People({});
+    const note = Note({ title: "Garden notes" });
+    const room = FabriChat({
+      attachments: [],
+      profile: people,
+      cards: [{
+        note,
+        room: "studio",
+        title: "Garden notes",
+        kind: "piece",
+        value: "",
+        pinChanges: 0,
+      }],
+    });
+    return [
+      ada.sends(people.rename, { displayName: "Ada" }),
+      ada.presses(button("Garden notes", room)),
+      ada.presses(button("Send", room)),
+      ben.sees(button("Toggle pin · Garden notes", room).count, 1),
+      ben.sees(room.cards, [{ pinChanges: 0 }]),
+      ben.sends(note.toggle, undefined),
+      // The pattern runner sends the room's follow-up separately.
+      ada.sends(room.recordPins, ({ read }) => ({ card: read(room.cards)[0] })),
+      ada.sends(room.recordPins, ({ read }) => ({ card: read(room.cards)[0] })),
+      reopened.sees(room.cards, [{ pinChanges: 1 }]),
+      reopened.sees(note.pinChanges, 1),
+      ada.sends(note.toggle, undefined),
+      ada.sends(room.recordPins, ({ read }) => ({ card: read(room.cards)[0] })),
+      ben.sees(room.cards, [{ pinChanges: 2 }]),
+      ben.sees(note.pinChanges, 2),
     ];
   },
 );

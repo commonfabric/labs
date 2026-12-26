@@ -25,7 +25,7 @@ import {
 
 import type { Entry } from "../fabrifile/main.tsx";
 import { isSingleEmoji } from "./logic.ts";
-import type { Attachment } from "./pieces.tsx";
+import type { Attachment, RoomNote } from "./pieces.tsx";
 import {
   displayName,
   type ProfileView,
@@ -45,6 +45,7 @@ type Posted<T> = AuthoredByCurrentUser<
 /** One piece in the shared attachment picker. */
 export interface Card {
   item?: InstanceRef<Attachment>;
+  note?: InstanceRef<RoomNote>;
   pinChanges: number;
   room: string;
   title: string;
@@ -267,6 +268,12 @@ export const Preview = pattern((s: PatternState<{ card: Card }>) => {
       <div style="padding:10px;box-shadow:0 2px 6px #dbe1ed;margin-top:6px;background-color:#ffffff;border-radius:9px;border-color:#dce4ef;border-width:1px;border-style:solid">
         {c.kind !== "reference" && c.item !== undefined && (
           <span>{c.item}</span>
+        )}
+        {c.note !== undefined && (
+          <span>
+            {c.note}
+            <small>Pin changes · {c.pinChanges}</small>
+          </span>
         )}
         <strong>{pieceTitle(c)}</strong>
         {c.kind === "note" && <cf-markdown content={c.value} />}
