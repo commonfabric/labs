@@ -330,14 +330,15 @@ source with the plan.
   A rule's event, a rule that another space's change fires, and an effect's
   reply wait as long as the lineage keeps that plan, and run when a build of
   the core runs it. Of several changes of one other space, only the last one
-  fires the rule. A rule that runs as the person who made the change (VIEW-90)
-  no longer does if that space has changed again without a person's event, for
-  example by a release that it follows. History keeps the batch of a request
-  only until the request expires (STORE-64), so a reply that waits longer can
-  be lost. An upgrade of the lineage treats waiting work as it treats that of
-  any instance: a reply to the replaced plan is refused, and its result is not
-  delivered. A rule on new members does not run for those who join while its
-  plan cannot run.
+  fires the rule. Where a call waited for an event of a person that an earlier
+  one had made due, it reads the error of VIEW-95 when such a build runs the
+  plan. A rule that runs as the person who made the change (VIEW-90) no longer
+  does if that space has changed again without a person's event, for example by
+  a release that it follows. History keeps the batch of a request only until the
+  request expires (STORE-64), so a reply that waits longer can be lost. An
+  upgrade of the lineage treats waiting work as it treats that of any instance:
+  a reply to the replaced plan is refused, and its result is not delivered. A
+  rule on new members does not run for those who join while its plan cannot run.
 
   An owner can save a new version of an unavailable instance, or of one that
   is bound to it. The comparison (LIFE-10) needs the replaced plan and its
@@ -522,7 +523,9 @@ anything in this section.
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged.
+  reports each outcome. Row states are never merged. A merge has no
+  evidence of a reviewed press, so it refuses a verb that needs one, whether
+  a field or the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations

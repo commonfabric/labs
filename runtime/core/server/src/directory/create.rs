@@ -61,6 +61,9 @@ pub struct CreationPolicy {
     pub composition: CompositionPolicy,
     #[serde(skip)]
     pub supplied: Arc<super::system::Supplied>,
+    /// Replaces the network of this machine in a test of downloads (EFFECT-76).
+    #[serde(skip)]
+    pub network: Option<Arc<dyn commonfabric_core_fetch::Network>>,
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]
@@ -994,6 +997,8 @@ pub(crate) struct Shared {
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
+    /// The timers for events that a read caused, with the sessions that wait.
+    pub(super) held_reads: Mutex<BTreeMap<super::routing::HeldRead, std::sync::Weak<super::Peer>>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
@@ -1389,6 +1394,7 @@ impl Directory {
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
+            held_reads: Default::default(),
             heads: homes.heads.clone(),
             homes,
             cold,

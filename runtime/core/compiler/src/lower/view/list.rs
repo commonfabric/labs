@@ -724,7 +724,11 @@ impl<'a> Lower<'a, '_> {
         Some((key, init))
     }
 
-    fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+    pub(super) fn list_initializer(
+        &self,
+        file: &str,
+        mut e: &'a Expression<'a>,
+    ) -> &'a Expression<'a> {
         for _ in 0..64 {
             let Some((_, init)) = self.list_alias(file, e) else {
                 break;

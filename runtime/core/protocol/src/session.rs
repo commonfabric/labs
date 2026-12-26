@@ -40,6 +40,10 @@ impl Further {
 pub const RELEASE: u8 = 44;
 pub const RELEASE_SESSION: &str = "release-session";
 
+/// The page opens the instances that it shows with subscriptions of their own,
+/// so the server sends their addresses and draws none of them (CLIENT-41).
+pub const PARTS: &str = "parts";
+
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
     Routing {
