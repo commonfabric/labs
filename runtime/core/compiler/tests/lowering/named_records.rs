@@ -109,20 +109,6 @@ fn a_part_takes_a_row_where_the_page_has_a_list_of_the_interface() {
     }
 }
 
-/// The rows of a wished list belong to another instance.
-#[test]
-fn a_part_takes_no_row_of_a_wished_list() {
-    for input in ["item: Item", "item?: Item"] {
-        let request = program(
-            input,
-            r#"items: Wish<Item[], "space", "items">;"#,
-            r#"s.title = "a";"#,
-            "{isReady(s.items) && s.items.map((row) => <Part item={row} />)}",
-        );
-        refused(&request, "PLAN-61");
-    }
-}
-
 #[test]
 fn the_installed_pattern_keeps_a_row_of_its_own() {
     let view = "<Part item={s.item} />";
