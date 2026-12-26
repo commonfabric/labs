@@ -18320,6 +18320,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// Closes a space. The sweeper can have its turn just now, to look at a
+    /// refused plan (LIFE-99).
+    async fn park(directory: &super::super::Directory, space: SpaceId) -> HostResult<()> {
+        loop {
+            directory.park_idle(std::time::Duration::ZERO)?;
+            if directory.shared.readers(space).is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_scan_waits_while_its_plan_cannot_run() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -18390,7 +18402,7 @@ export const Marks=pattern((s:PatternState<State>)=>{
             refusals.collect::<Vec<_>>()
         };
         drop(turn);
-        directory.park_idle(std::time::Duration::ZERO)?;
+        park(&directory, space.id).await?;
         refusals();
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;
@@ -18486,7 +18498,7 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
             turn.slot.wake(shared, source.id)?;
             source.submit(shared, &mut turn, n, &first, "add")?;
             drop(turn);
-            directory.park_idle(std::time::Duration::ZERO)?;
+            park(&directory, source.id).await?;
             let read = commonfabric_core_store::binding::ParkedRead::open(&path)?;
             let position = (read.head().generation, read.head().space_position);
             let cut = RuleCut {
@@ -18531,7 +18543,7 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
 
         // A change that can have installed another plan takes up the rule.
         refused.lock().unwrap().remove(&PlanHash(space.hash));
-        directory.park_idle(std::time::Duration::ZERO)?;
+        park(&directory, space.id).await?;
         let mut turn = shared.turn(space.id).await?;
         turn.slot.wake(shared, space.id)?;
         let live = turn.slot.live.as_mut().unwrap();
@@ -18609,7 +18621,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             } else {
                 refused.lock().unwrap().insert(hash);
             }
-            directory.park_idle(std::time::Duration::ZERO)?;
+            park(&directory, space.id).await?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             for _ in 0..2 {
@@ -22002,6 +22014,7 @@ export const Letter=pattern((s:PatternState<State>)=>({{send:send(s),sent:s.sent
         );
         register(7, &[(before, old, 1), (after, added, 2)])?;
         register(8, &[(after, old, 3)])?;
+        assert!(registry.names_plans());
 
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;

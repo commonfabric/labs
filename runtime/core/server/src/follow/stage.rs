@@ -84,6 +84,7 @@ mod migration;
 pub(super) use migration::Destination;
 mod replacement;
 mod replay;
+pub(super) use replay::{lacks_releases, retain_recompiled};
 
 impl History {
     fn read(records: &[RecordedStatement], key: Key) -> Option<Self> {
@@ -573,7 +574,7 @@ impl Prepared<'_> {
             restored_position: None,
             restored_admission: None,
         };
-        replay::retain(dir, f, proof.digest(), &cutover.input)?;
+        replay::retain(dir, f.follow_id, proof.digest(), &cutover.input)?;
         let receipt = core.cutover_release(
             cutover,
             owner.map(|o| (o.current(), o.peer.session.principal)),
