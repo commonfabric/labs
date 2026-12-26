@@ -397,7 +397,7 @@ const GATE_RETRY_MS: u32 = 1000;
 
 /// The delay for the clients of a fenced space that reopens at `at`, or only
 /// after a restart.
-fn retry_ms(at: Option<Instant>) -> u32 {
+pub(crate) fn retry_ms(at: Option<Instant>) -> u32 {
     let wait = at.map_or(super::fence::Faults::LONGEST_DELAY, |at| {
         at.saturating_duration_since(Instant::now())
     });
@@ -496,10 +496,10 @@ impl Registry {
 
     fn set_fenced(&mut self, id: SpaceId, fenced: bool) {
         if let Some(resident) = self.slots.get_mut(&id)
-            && resident.fenced != fenced
+            && (resident.fenced || fenced)
         {
             resident.fenced = fenced;
-            self.closed.set(id, fenced);
+            self.closed.set(id, fenced.then_some(resident.reopen_at));
         }
     }
 }

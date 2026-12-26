@@ -568,6 +568,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn files_that_something_else_holds_are_collected_later() -> HostResult<()> {
+        let space = Fixture::new()?;
+        let shared = &space.directory.shared;
+        let files = rusqlite::Connection::open(space.file("data")?.join("files.sqlite"))?;
+        files.execute_batch("BEGIN EXCLUSIVE")?;
+        let jobs = shared.root.join("file-jobs");
+        std::fs::create_dir_all(&jobs)?;
+        std::fs::write(jobs.join(crate::auth::hex(&space.id)), [])?;
+
+        let begun = crate::lifecycle::now();
+        // The server's own maintenance can have the turn of the space.
+        let next = || {
+            shared
+                .file_deadlines
+                .lock()
+                .unwrap()
+                .get(&space.id)
+                .copied()
+        };
+        let tried = async {
+            while next().is_none() {
+                space.directory.collect_files()?;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            HostResult::Ok(())
+        };
+        tokio::time::timeout(LIMIT, tried).await??;
+        assert!(!shared.fenced(space.id));
+        assert!(next().is_some_and(|at| at > begun && at < u64::MAX));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_space_with_damaged_files_stays_fenced() -> HostResult<()> {
         let mut space = Fixture::new()?;
         let grant = space.grant(5).await?;
