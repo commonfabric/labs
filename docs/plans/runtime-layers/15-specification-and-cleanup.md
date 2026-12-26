@@ -71,7 +71,7 @@ are written when their plan starts.
 | 9 | B | Members change by a press that showed person, role and space, or by what F accepts. An event may come from a person without a role if the code declares it | 10.2, 10.5 |
 | 10 | F | An agent's statement is evidence that its person asked for an act. It can release what the agent read, for now, with a reason, although §3.8.4 asks for more. It also releases that the agent acted, for this one act, and is accepted with an act that is not an event. It is weaker than a command, and the person's policy says for which acts it is enough (text in plan 8; §3.8.4, §4.9.6, §18.3.6) | 8.9 |
 | 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
-| 12 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 |
+| 12 | D | The label of a saved revision, the clause that names it on what it writes, and the evidence that a restored value keeps | 11.8, 11.11 |
 | 13 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 |
 | 14 | G | A space answers only people who have a role in it. An entry in its member list can name a group. The fact that admitted a write is part of what decided it, and joining releases it ([plan 16](16-groups.md)) | 16.1, 16.3 to 16.9 |
 
@@ -115,11 +115,15 @@ that CFC already forbids needs neither a ruling nor a marker.
    | --- | --- | --- |
    | 1.3 | LABEL-74 | A check that lacks an input ends with a fault, not with the reason `label` |
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
+   | 5.12 | T-EFFECT-20 | A reader can upload a file, and the commit that stores the reference decides |
    | 6.2a | EFFECT-46, LIFE-89 | The label of the request and the recipient decide, not a ceiling, also in `cf test` |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
    | 8.1 | LABEL-54 | An agent's session gets changes when a person's does |
    | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
+   | 8.7 | AGENT-30, 39, 49 and 55, AH-TOOL-4, T-AGENT-4, 7 and 19 | As plan 8 says under Specification |
+   | 8.11 | TOOL-17 and 18 | Each outcome of a call has a label, also a refusal |
+   | 8.12 | TOOL-20, TOOL-48 to 50 | An agent lists what its person sees. A skill belongs to the person |
    | 9.5 | EFFECT-58 | The receipt also holds in another space, which gets the bytes |
    | 10.4 | CLIENT-73, CLIENT-126 | A declared control in the pattern suffices, without a surface of the shell |
    | 11.6 | LABEL-103 | The template belongs to the handler's plan. No deployment policy admits it |
@@ -155,6 +159,15 @@ that CFC already forbids needs neither a ruling nor a marker.
    protects. Without either it is Blocking. A changed rule has a test with two
    people: one for whom the act works, and one who may not see the value."
    Depends on nothing.
+
+8. **Remove the second engine for rules.** `Engine` in
+   `exec/src/rules/scheduler.rs` runs rules on its own terms, and a search finds
+   only `runtime/core/tests/across_spaces/native.rs` as its user. Check that,
+   move what the test covers to `live_multi_space.rs`, and delete it with
+   `trigger.rs`. Two documents name `trigger.rs` and change with it: the entry
+   "Events" of the conformance statement, which then describes the engine of the
+   server, and the first table of [plan 4](04-passing-on.md). Depends on
+   nothing.
 
 ## Stored data and running clients
 

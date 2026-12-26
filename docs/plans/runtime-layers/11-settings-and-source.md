@@ -12,13 +12,14 @@ guide.
 Changes 7 to 10 carry them out. They ask for one press for source stored before
 labels. After an agent had read something private they ask for one press too,
 and the ruling of 2026-12-24 lets the agent state a release instead (plan 8,
-change 9).
+change 9). On 26 December 2026 the owner dropped a part of them ("Drop the
+check"): nobody is refused an invitation because of the label of a pattern's
+source.
 
 **Assumes:**
 
 - Anyone with a link may join once, until the link expires (SHARE-4). If not,
   change 5 leaves `invitation_by_secret` out, and the shell stops offering it.
-
 
 ## Today
 
@@ -86,24 +87,46 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
 2. **Who reads a revision:** `readable_revision` alone decides, for source,
    guest files, plans, descriptions, receipts and releases. The viewer satisfies
    the label, and an instance of the pattern is visible to them or they are an
-   owner. Everybody else gets the answer for an unknown hash.
-3. **Where it is installed:** where every reader of the space, and everybody an
-   open invitation could add, satisfies the label. Rows then need no label from
-   the plan. The plan's label is joined to what the pattern sends to a service,
-   to another space, and to a person who may send but not read.
-4. **Otherwise the agent states a release, or it is a draft.** With a release
-   and its reason (plan 8, change 9) the revision loses the limits that the
-   agent's person may lift, and is installed at once. Without one only its
-   author sees and can run it. A trusted control says "Update for Family? Your
-   agent read your calendar." One press by the person whose data it was releases
-   that revision and installs it. The changes to the source can be opened there.
-   A release for everyone shows them.
-5. **Adding a person:** in a space with one reader, a narrower revision is
-   installed at once. The control that invites somebody names it, and the same
-   press or statement releases it. Otherwise the invitation is refused.
-6. **A release for members of a space** has that space's label. A space with
-   other readers does not install it, and the page says why. A fork keeps the
-   label of its original, so the same rules apply to it.
+   owner. For a release, belonging to its audience takes the place of the
+   visible instance (FOLLOW-7). Everybody else gets the answer for an unknown
+   hash.
+3. **What a restricted revision does:** a revision is restricted if its label
+   has a limit that its space does not have. Whatever such a revision writes,
+   computes, sends or reports in a fault carries a clause that names the
+   revision, because it can contain something of the source. The clause is
+   looked up when somebody reads, like `Space(S)` of plan 2: whoever may read
+   the revision satisfies it. When the revision is released, its rows open too,
+   and none is rewritten. For a call, the clause joins the label of the result
+   and of the detail of a refusal. Whoever does not meet that label gets
+   `Withheld` or `Undisclosed`, as today, and that answer carries no clause.
+   Every other revision, which is nearly every one, adds no clause.
+4. **A save that would close a pattern for somebody who can read its current
+   revision** is installed only with a release, or it is a draft. Members who
+   cannot read the current revision (item 5) do not count. The same holds for a
+   merge, a followed release and the restoring of a revision. An agent can state
+   the release and its reason (plan 8, change 9). Then the revision loses the
+   limits that the agent's person may lift, and is installed at once. Without a
+   release only its author sees the draft and can run it. A trusted control says
+   "Update for Family? Your agent read your calendar." One press by the person
+   whose data it was releases that revision and installs it. The changes to the
+   source can be opened there. A release for everyone shows them.
+5. **Somebody who comes into the space later** is let in, by an invitation or
+   through a group ([plan 16](16-groups.md)). Nothing about its patterns is
+   checked then, because nobody receives a value at that moment. Where they may
+   not read a revision, they see "Not shown to you" in the place of that
+   pattern, and in the place of its rows elsewhere. That tells them nothing
+   about the source, since they may see that the instance is there. A request
+   for the hash still gets the answer of item 2. The rest of the space opens.
+   Whoever may release the revision can do so at any time: "Show Trip list to
+   Family? Your agent read your calendar." The control that invites somebody can
+   offer this too, and works without it.
+6. **A release of a pattern for the members of a space** has that space's label.
+   An owner of another space can install it there if they may read the release
+   themselves. A follow reads each release as that person (FOLLOW-17 and 42), so
+   the server needs no access of its own. Items 3 to 5 then hold there for
+   everybody else. An update that would close the pattern for somebody there is
+   not installed, and the page says why. A fork keeps the label of its original,
+   so the same rules apply to it.
 7. **Source stored before labels is `Unknown`.** People and sessions without a
    limit read and save as today. A session with a limit does neither until an
    owner presses once for the whole space, on a list of its patterns that says
@@ -179,19 +202,27 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    removed member, a member's agent and a session with a limit get the bytes of
    an unknown hash. _A person notices:_ `cf` and "New room" work for a member.
    +250 −250.
-8. **Revisions have a label.** Items 1 to 3 and 7 of the target: the class in
-   the admin log, branch log and release material; the test of all readers at a
-   save, merge, follow, invitation, new member and restore; the join at
-   services, other spaces and senders; the owner's press. Then `bounded` goes
-   from `source_request`, `permits_save` and `save_recorded`. Until change 9 an
-   agent without a limit saves as `Unknown`, and a shared space refuses a
-   narrower save with the reason `label`. _Tests:_ `source.rs`: an agent limited
-   to the space saves, and Ben gets it; an agent limited to Ada saves in Ada's
-   private space, and an agent with a public limit gets nothing; a second save
-   of equal text keeps the label; two worlds that differ in one word of
-   restricted text give equal bytes to Ben in source, plan, description, rows,
-   compiler message, receipt, history, search and the result of a call. _A
-   person notices:_ an agent repairs a pattern without a press. +1,300 −250.
+8. **Revisions have a label.** Items 1 to 5 and 7 of the target, without the
+   draft and the release: the class in the admin log, branch log and release
+   material; the clause of item 3 in the kernel, and its lookup; the test of
+   item 4 at a save, merge, follow and restore; the owner's press. The server's
+   log gets no text of a restricted revision: today it contains names from the
+   source of a pattern (`report_trigger` in `event/issues.rs`,
+   `connectors/http.rs`, `fits` in `compose.rs`), and gets the identifiers of
+   the instance and of the event in their place. It gets no hash of the plan
+   either, because the hash depends on the text. Then `bounded` goes from
+   `source_request`, `permits_save` and `save_recorded`. Until change 9 an agent
+   without a limit saves as `Unknown`, and a save that needs a release is
+   refused with the reason `label`. _Tests:_ `source.rs`: an agent limited to
+   the space saves, and Ben gets it; an agent limited to Ada saves in Ada's
+   private space, Ada adds Ben without a question, and Ben sees "Not shown to
+   you" for that pattern and for its rows on another page, and reads the rest;
+   an agent with a public limit gets nothing; a second save of equal text keeps
+   the label; two worlds that differ in one word of restricted text give equal
+   bytes to Ben in source, plan, description, rows, compiler message, receipt,
+   history, search and the result of a call, and equal lines in the server's
+   log. _A person notices:_ an agent repairs a pattern without a press. +1,500
+   −250.
 9. **Drafts and "Update for Family".** The branch of one author
    (`directory/branch.rs`) and the control, a declared release (plan 3, change
    4). The press binds the digest of the source, the revision it replaces and
@@ -203,13 +234,21 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    release the draft; an agent that states its reason installs without a
    question, the history says that Ada's agent released it, and only Ada reads
    the reason. _A person notices:_ the question. +700 −100.
-10. **Adding people, publishing, following.** Items 5 and 6. The signed act of
-    plan 10 carries the revisions that it releases. `follow/exchange.rs` asks
-    `readable_revision`. _Tests:_ `space_admin_wire.rs`, `exec/tests/follow/`:
-    Ada invites Ben, the control names her diary, and Ben reads the source;
-    without the release nobody is added (so it is from change 8 on); a release
-    for members reaches no space with another reader. _A person notices:_ one
-    more line when they invite. +500 −100.
+10. **Publishing and following, and a release beside an invitation.** Item 6,
+    and the offer in item 5. `follow/exchange.rs` asks `readable_revision` for
+    the person who recorded the follow. The control that invites somebody can
+    offer the release of change 9. It is an act of its own beside the signed act
+    of plan 10, and a person can invite without it. _Tests:_
+    `space_admin_wire.rs`, `exec/tests/follow/`: Ada invites Ben and accepts the
+    offer, and Ben opens the pattern; without it Ben is in the space, and after
+    a later release Ben reads the pattern and its old rows, of which none was
+    written again; an owner who is also a member of the source installs a
+    release for members in a space with another reader, and that reader sees
+    "Not shown to you"; an owner who is no member of the source gets the answer
+    for a pattern without releases; an update that would close a pattern for its
+    reader is not installed. When change 5 of plan 16 has landed, the same with
+    Ben in a group. _A person notices:_ one more line when they invite. +450
+    −100.
 11. **A restored value keeps its author.** `Action::Restore` keeps the recorded
     evidence, joins today's limits as now, and tests that evidence against
     today's requirements. A row that does not meet them, or a statement that
@@ -235,8 +274,10 @@ and the CFC text. 9 needs 8 and plan 8, change 9. 10 needs 9 and plan 10, change
 
 ## Cost
 
-Change 8 adds one label check to each delivery of a plan and one check for each
-reader to a save, and nothing to rows. Measure the time and processor time to
+Change 8 adds one label check to each delivery of a plan. A save of a restricted
+revision gets one check for each person who can open the pattern. A row that
+such a revision writes gets one clause, with one lookup for each reader and
+revision, and other rows get nothing. Measure the time and processor time to
 load a room with 200 lineages, and to save in a space with 1,000 members.
 
 ## Risks
@@ -245,14 +286,19 @@ load a room with 200 lineages, and to save in a space with 1,000 members.
   its test with two worlds.
 - **Equal text with two labels.** A cache by hash must not answer for a revision
   that the viewer may not read. The server calls `readable_revision` first.
+- **A handler writes a row without the clause.** Then a row can tell Ben what
+  Ada's agent read. The kernel adds the clause for the running plan, and not the
+  code that writes. The test with two worlds covers rows.
 - **An agent that states no limit** needs a press or a statement in a shared
   space from change 9 on. The harness and `cf` state the space as the limit for
   work in it.
 
 ## Specification
 
-- CFC §18.6.2 and a new section "Stored program text", before change 8. LIFE-19
-  and LIFE-24 change with 11; ask there whether kept evidence needs a ruling.
+- CFC §18.6.2 and a new section "Stored program text", before change 8. It
+  states the clause that names a revision, and when it counts as satisfied.
+  LIFE-19 and LIFE-24 change with 11; ask there whether kept evidence needs a
+  ruling.
 - Withdrawn: LABEL-97, CLIENT-70, FOLLOW-37, SHARE-16, D41, and the trust
   statements in PLAN-59. FOLLOW-36, 38, 56 to 58 and D42 keep what data can
   name: the handlers of a field and the verbs of a delegation.

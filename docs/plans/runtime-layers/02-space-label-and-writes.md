@@ -100,7 +100,7 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   Of these three declarations an author can write only `AllowListingSkip` today.
   The compiler accepts a release only to the readers of the space that the
   policy is in (`compiler/src/types/exchange.rs`), and no space as a limit in
-  `Confidential`. The other two need a form in the language.
+  `Confidential`. Change 6 gives the other two a form in the language.
 
 ## Changes
 
@@ -144,6 +144,14 @@ on the server, from where `exec_core/composition` copies it, and `bind_space` in
 `exchange.rs` for the browser. `bind_space` goes too. Nothing under
 `server/src/directory` sets it. So on a space server a list with an exported
 policy is refused to everybody, also to its owner and while it is empty.
+
+_Views of the space itself:_ the rows of the members, the invitations and the
+history leave with an empty label today (`server/src/directory/views.rs`). The
+server states their label apart from them, in the description of the space
+(`space_label`), and only the harness joins the two, in `readers::govern`. From
+this change on, an empty label means everyone. So the server puts the label on
+the rows themselves: `Space(here)`, or their readers if only some members may
+read them, and `readers::govern` goes.
 
 _Agents:_ a session with an empty read bound now reads only what everyone may
 read. So the default profile (`harness/cf-harness/src/init.rs`) names its
@@ -309,6 +317,20 @@ _Person:_ the private price. +500 −250. Depends on 2,
 3a, 5a, 5b, change 5 of plan 1 and change 1 of plan 4. Merge on the same day as
 plan 3, change 5: until then a button stores a private value that it passes on
 without its limits. Change 3 of plan 4 follows.
+
+**6. An author can name the readers of another space.** `MembersOf<"orders">`
+stands in `Confidential` for "whoever may read the space of `orders`", an input
+that refers to an instance there. In a rule of `PolicyOf` it stands for the
+people to whom the rule releases. These are the two missing declarations of the
+[example](#target). Until they exist, the rule of the shopping list has only one
+way out, `AllowListingSkip`. [Plan 16](16-groups.md#open) uses the same form
+with a role, `MembersOf<"family", "writer">`. _Where:_
+`compiler/src/types/annotations.rs`, which gives the atom `Space(S)` of the
+input, `compiler/src/types/exchange.rs`, and the check of rules in the verifier.
+The refusal of the rule names both declarations. _Tests,_ in the four places:
+the example with Carl, once without a declaration and once with each of the
+three. _Person:_ an item for each order, in a list that more people read. +450
+−40. Depends on 4 and 5.
 
 ## Later
 

@@ -306,6 +306,24 @@ An ordinary pattern needs only these declarations:
       waits for 2. Fields stored before with their default keep it, and others
       see "Not shown to you" there.
 
+11. **A handler goes through a list row by row, without the rows that its
+    person may not read.** Today a handler that goes through a collection with
+    `AllowListingSkip` is refused if one row is private to somebody else
+    (`relation_existence` in `exec/src/runtime/machine/state.rs`), and says "not
+    found". So "Mark all as read" works until another member adds a private row.
+    Only two forms leave rows out: `for (const row of list)` and `filter` before
+    it, where the loop writes or removes the row that it is at. Everything that
+    needs the whole list stays strict and is refused with `label`: `length`,
+    `reduce`, `find`, an index, a sorted order, and a loop that writes anything
+    else than its own row. So no partial total is stored, and no write elsewhere
+    depends on a row that was left out. Without `AllowListingSkip`, LABEL-85
+    keeps the refusal. Decide in the specification first whether CFC §8.17.2
+    covers a handler. _Tests:_ `exec/tests/execution/row_labels.rs` and the four
+    places: Ana marks all rows, and Ben's private row stays as it is; a count of
+    the rows in a handler is refused; two worlds that differ in Ben's row give
+    Ana equal bytes. _Person:_ a button for the whole list works. +250 −30.
+    After change 3.
+
 ## Stored data and running clients
 
 Rows stored before change 1 keep their labels, since nothing tells who typed

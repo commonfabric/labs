@@ -150,7 +150,14 @@ and `invalid` if an input or a contract does not fit (`capture` in
 verb that runs in another pattern of the same event returns its `Disposition` as
 it is, because it was made for the same person. The test of the declared writers
 (`writer_allowed` in `exec/src/runtime/machine/state.rs`) becomes a fourth check
-of the kernel, so that it gives a `Denied` too. `Answer`, for a call into another
+of the kernel, so that it gives a `Denied` too. Two results of a handler
+(`exec/src/runtime/invocation.rs`) change as well. A computation that fails in
+it, such as a division by zero or `BigInt("12a")`, ends as `Fault` today, and
+the page shows nothing. It gets the reason `handler`, and the page says that the
+pattern failed. `is_computation` already tells it from a fault of the server. A
+read that is refused (`RunFault::ReadRefused`) says "not found" today, whatever
+the cause. It says `label`, `evidence` or `unsupported`. Only a row that the
+person may not know about stays `not-found`. `Answer`, for a call into another
 space, carries the `Reason` with its label. *Removed:* `From<Refusal> for ReasonClass`,
 `Reason::new`, `RefusalReason::class`, and `cfc::Cause` where `Denied` says the
 same. `cfc::Access` is another type than the kernel's: it is renamed to
@@ -244,6 +251,59 @@ version, all events are back in their order. *A person notices:* on a branch
 where they tried a change, the other pages still open. +350. Depends on
 labs#11040.
 
+**9. An input, a role and a row opened by its address withhold only
+themselves.** Change 5 does this for a value that an input links to. Three cases
+are left:
+
+- _An input names an instance or a verb that the person may not follow._ Today
+  the whole page is refused, also if it never shows that input (`readable` in
+  `server/src/directory/application/inputs.rs` and in
+  `server/src/exec_core/install.rs`). The input becomes a marked value with its
+  reason, as plan 5 has it under Target.
+- _A role that nobody has._ While no baker is named, a declaration with
+  `UserRole<"baker">` closes the page for everybody, also where it says
+  `AnyOf<[UserRole<"baker">, Me]>` (`resolve_roles` in `inputs.rs`, `readers` in
+  `exec/src/cfc/mod.rs`). With this change, a role without people adds no reader
+  to its clause, and the other alternatives stay: in the second declaration each
+  person reads their own value. A clause without any reader admits nobody
+  (`can_access` in `kernel/src/decisions/mod.rs` decides so already), and
+  withholds that value alone. No code may drop such a clause, because a label
+  without clauses is public.
+- _A row that is opened by its address_ reads "not found" if one field of it is
+  private, or if a policy names readers through an input (`describe/space.rs`,
+  `RowAccess::effective` in `exec_core.rs`). It opens, and the field says "Not
+  shown to you". A row that the person may not know about stays "not found".
+
+_Tests:_ `server/tests/describe_read.rs`, `exec/tests/execution/row_labels.rs`:
+each case with two people; with an empty role list, nobody reads the value of
+the first declaration, and Ana reads hers of the second and not Ben's, in
+memory, after a restart and on another server. _A person notices:_ a new bakery
+opens before its baker is named. +300 −200. Depends on 5 and 6.
+
+**10. A component says that a value is withheld.** After change 5 the property
+of a component stays at its default. So an input or a chart looks empty, and a
+person who may write there replaces a value without knowing that there is one.
+The renderer sets a common property `withheld` on the element, and `runtime/ui`
+draws "Not shown to you" in the place of the value. A field that the person may
+write stays open, with "Not shown to you. What you type replaces it." An
+attribute that nobody sees, such as a class, stays at its default. _Tests:_
+`runtime/client/test/renderer.test.ts` and, in the browser, `cf-input`,
+`cf-select`, `cf-checkbox` and a chart, with a value, without one and with a
+withheld one. _A person notices:_ that a field is not empty. +250 −20. Depends
+on 5.
+
+**11. Files and the shell say what happened.** _Files_ (`runtime/fuse/`): one
+refused view closes the whole space until the mount connects again (`#deny` in
+`row-mount/vfs.ts`), and `row-mount/peer.ts` ignores the reason. Only the
+directory of that view gives an error, the one that belongs to the reason, and
+it opens when the view does. The test in `row-mount.test.ts` that expects the
+closed space changes. _Shell_ (`runtime/shell/src/row/`): "History unavailable",
+"Upgrade refused", "Creation refused" and "Invitation unavailable" stand for
+every cause (`history-scrubber.ts`, `panels.ts`, `join-link.ts`). They use the
+sentences of `refusalMessage`. The dialog for an update names patterns and
+fields, and not identifiers (`update-controller.ts`). _A person notices:_ the
+other files of a space stay. +250 −150. Depends on 2.
+
 Plan 2 needs 5 before it stores a private field in a shared row.
 
 ## Stored data and running clients
@@ -279,7 +339,7 @@ with 1,000 rows, one of them private, the first view, an update and one event.
   place and can be read only by the viewer it was computed for. VIEW-79,
   VIEW-82: the row mode applies only if the refused value decided about the row,
   its place or an aggregate. LANG-92: a position whose value was refused shows
-  "Not shown to you".
+  "Not shown to you", also in a component (10).
 - LABEL-39, LABEL-43: the page around a refused list stays. LABEL-44 is
   withdrawn (plan 13).
 - CFC §8.17.2 needs one sentence: "`fail` refuses the output that is computed
