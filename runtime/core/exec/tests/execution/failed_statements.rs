@@ -14,6 +14,10 @@ const parse = (text: string): void => { parsed(text); };
 const list = (text: string): string[] => { if (text === "z") throw new Error("z"); return [text]; };
 const chars = (text: string): string[] => [...text];
 const named = (names: string[]): void => { let all = names; if (all.length > 3) throw new Error("long"); };
+const same = (names: string[]): string[] => { return names; };
+const adds = (text: string, names: string[]): void => { same(names).push(strict(text)); };
+const later = (text: string, names: string[]): void => { let one: string[] = []; for (let i = 0; i < 2; i++) { one.push(strict(text)); one = names; } };
+const both = (names: string[]): void => { const box = { names, own: ["a"] }; box.own.push("a"); if (box.names.length > 3) throw new Error("long"); };
 const held = (names: string[]): void => { const all: string[][] = []; all.push(names); if (all.length > 3) throw new Error("long"); };
 const few = (numbers: number[], rank: number): void => { if (rank > 9) throw new Error("rank"); };
 "#;
@@ -240,6 +244,7 @@ fn a_check_of_an_unavailable_value_does_not_count_as_passed() {
         ("strict(t.text)", "long(word);"),
         ("list(t.text)", "named(word);"),
         ("list(t.text)", "held(word);"),
+        ("list(t.text)", "both(word);"),
         // It fails itself.
         (r#"chars(t.text === "z" ? "abcd" : "a")"#, "named(word);"),
         (
@@ -258,6 +263,28 @@ fn a_check_of_an_unavailable_value_does_not_count_as_passed() {
             "{fails:?}"
         );
         assert_eq!(shown(&item, "b").len(), 1);
+    }
+}
+
+/// A function that adds to a list cannot end the row, also if it gets the list
+/// from another function, or only from an earlier round of its loop.
+#[test]
+fn a_function_that_changes_a_list_by_another_way_takes_nothing_away() {
+    for (add, shows) in [
+        ("adds(t.text, names);", "qsb"),
+        ("later(t.text, names);", "qsb"),
+        (
+            r#"if (t.rank > 0) { adds("c", names); adds(t.text, names); }"#,
+            "qscsb",
+        ),
+    ] {
+        let item = format!(
+            r#"const names: string[] = ["q"]; const rank = size(t.rank); {add} return <div><b>{{rank}}</b><i>{{names.join("")}}</i></div>;"#
+        );
+        let [passed, failed] = ["b", "z"].map(|text| shown(&item, text));
+        assert_eq!(passed[1], (shows.into(), false), "{item}");
+        assert!(failed[1].0.contains("Reason") && !failed[1].1, "{failed:?}");
+        assert!(passed[0].1 && passed[0] == failed[0], "{item} {failed:?}");
     }
 }
 
