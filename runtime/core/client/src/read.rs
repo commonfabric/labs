@@ -40,6 +40,7 @@ pub(crate) struct Storage {
     output: Option<(Arc<crate::replica::Tracking>, crate::replica::LiveOutput)>,
 }
 
+#[cfg(feature = "engine")]
 impl Storage {
     /// Reads a view as the surface that it draws, whose controls can be
     /// pressed, and not as rows.
