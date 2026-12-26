@@ -310,7 +310,7 @@ pub(super) fn intern(dir: &Path, space: [u8; 32], label: Label) -> u32 {
         .unwrap()
 }
 
-async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
+pub(super) async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     let server = Server::start(dir, 99).await;
     let mut owner = server.connect(1).await;
     let target = space_for_root(&mut owner).await;
@@ -1803,8 +1803,9 @@ import {
 type Person<P> = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: P}];
 type State = {guest: Principal; items: ITEMS};
 const write = handler<{title: string}, State>(({title}, s) => { s.items.push({title}); });
+const visit = handler<void, State>((_, s, {issuer}) => { s.guest = issuer; });
 export const Page = pattern((s: PatternState<State>) => ({
-    write: write(s), [UI]: <p>{s.items.map(i => <b>{i.title}</b>)}</p>
+    write: write(s), visit: visit(s), [UI]: <p>{s.items.map(i => <b>{i.title}</b>)}</p>
 }));
 "#;
 
@@ -1832,6 +1833,15 @@ struct LinkedPage {
 
 /// Declares the list with the type `items`. `private` labels the instance that has it.
 async fn linked_page(items: &str, private: bool) -> LinkedPage {
+    linked_page_with_lender(items, private, false).await.0
+}
+
+/// A second instance can supply a collection whose role also limits the linked field.
+async fn linked_page_with_lender(
+    items: &str,
+    private: bool,
+    borrow: bool,
+) -> (LinkedPage, Option<Space>) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -1840,8 +1850,24 @@ async fn linked_page(items: &str, private: bool) -> LinkedPage {
         commit(&mut owner, target, 8 + writer, grant).await;
     }
     let source = ITEMS.replace("ITEMS", items).replace("OWNER", &did(&id(1)));
+    let source = if borrow {
+        source.replace(
+            "guest: Principal;",
+            "guest: Principal; notes: {text: string}[];",
+        )
+    } else {
+        source
+    };
     let page = pattern(&mut owner, target, &source, 1).await;
-    let guest = [("guest", text(&did(&id(2))))];
+    let mut guest = vec![("guest", text(&did(&id(2))))];
+    let lender = if borrow {
+        guest.push(("notes", Value::Array(vec![])));
+        let lender = instance(&mut owner, target, &page, 12, &guest).await;
+        guest[1].1 = Value::Ref(lender.1);
+        Some(lender)
+    } else {
+        None
+    };
     let app = instance(&mut owner, target, &page, 2, &guest).await;
     send_text(&mut owner, app, "write", "item", 3).await;
     let reader = pattern(&mut owner, target, COPY, 4).await;
@@ -1879,7 +1905,7 @@ async fn linked_page(items: &str, private: bool) -> LinkedPage {
     let (_, linked) = linked_instance(store, &reader, Label::default(), field);
     let server = Server::start(dir.path(), 99).await;
     let owner = server.connect(1).await;
-    LinkedPage {
+    let linked = LinkedPage {
         server,
         owner,
         target,
@@ -1888,7 +1914,8 @@ async fn linked_page(items: &str, private: bool) -> LinkedPage {
         linked: (target.0, linked),
         reader,
         _dir: dir,
-    }
+    };
+    (linked, lender)
 }
 
 /// A row stores the labels that its values brought along, and not what its pattern
@@ -1999,11 +2026,33 @@ async fn a_session_reads_a_linked_field_for_the_person_who_may_read_it() {
 }
 
 /// The role is an input of the page that has the list. A page that only links to
-/// a field of the list follows a change of it.
+/// a field of the list follows a change of it, by whoever may administer the
+/// instance or by a handler.
 #[tokio::test]
 async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
+    linked_field_follows_the_guest(ChangeGuest::Binding).await;
+}
+
+#[tokio::test]
+async fn an_open_page_loses_a_linked_field_when_a_handler_changes_the_role() {
+    linked_field_follows_the_guest(ChangeGuest::Handler).await;
+}
+
+#[tokio::test]
+async fn a_linked_field_follows_the_role_of_the_instance_that_lends_a_list() {
+    linked_field_follows_the_guest(ChangeGuest::Lender).await;
+}
+
+enum ChangeGuest {
+    Binding,
+    Handler,
+    Lender,
+}
+
+async fn linked_field_follows_the_guest(change: ChangeGuest) {
     let items = r#"Default<{title: Confidential<string, readonly [UserRole<"guest">]>}[], []>"#;
-    let mut test = linked_page(items, false).await;
+    let borrow = matches!(change, ChangeGuest::Lender);
+    let (mut test, lender) = linked_page_with_lender(items, false, borrow).await;
     let url = format!("ws://{}/ws", test.server.addr);
     let mut open_page = socket::authenticate_url(url, 2).await;
     let view = test.reader.views.active["entry#Page.[UI]"];
@@ -2011,9 +2060,14 @@ async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
     let first = open_view(&mut open_page, request).await;
     assert!(gives(&first, "item"), "{first:?}");
 
-    let guest = test.page.exports.active["input:entry#Page.guest"];
-    let other = text(&did(&id(3)));
-    bind_input(&mut test.owner, test.target, test.app.1, guest, 30, other).await;
+    if !matches!(change, ChangeGuest::Binding) {
+        let mut other = test.server.connect(3).await;
+        invoke_unit(&mut other, lender.unwrap_or(test.app), "visit", 30).await;
+    } else {
+        let guest = test.page.exports.active["input:entry#Page.guest"];
+        let other = text(&did(&id(3)));
+        bind_input(&mut test.owner, test.target, test.app.1, guest, 30, other).await;
+    }
     loop {
         let message = timeout(LIMIT, open_page.next()).await;
         let message = message.expect("The open page keeps the value");
@@ -2030,7 +2084,7 @@ async fn an_open_page_loses_a_linked_field_with_the_role_that_reads_it() {
             break;
         }
     }
-    for (person, reads) in [(2, false), (3, true)] {
+    for (person, reads) in [(2, false), (3, !borrow)] {
         let answer = open(&test.server, person, test.linked, &test.reader).await;
         assert_eq!(gives(&answer, "item"), reads, "person {person}: {answer:?}");
     }
@@ -4782,7 +4836,7 @@ async fn updates(page: &mut Socket, expected: &str) {
     .await;
 }
 
-fn removes(delta: &[u8]) -> bool {
+pub(super) fn removes(delta: &[u8]) -> bool {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     decode_projection(delta, true)
         .unwrap()
@@ -8905,7 +8959,7 @@ export const Page = pattern((s:PatternState<State>)=>{
 
 /// A page over a state with a field that only the first person may read, and
 /// with a text editor if `editing`.
-fn owned_page(state: &str, content: &str, editing: bool) -> String {
+pub(super) fn owned_page(state: &str, content: &str, editing: bool) -> String {
     let source = r#"
 import {handler,isUnavailable,pattern,type Confidential,type Default,type InstanceRef,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
 type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];

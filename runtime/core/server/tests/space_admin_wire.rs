@@ -6638,6 +6638,8 @@ mod cross_space_verbs;
 
 #[path = "support/absent_instances.rs"]
 mod absent_instances;
+#[path = "support/edited_roles.rs"]
+mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
 #[path = "support/given_records.rs"]

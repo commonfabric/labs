@@ -20,8 +20,8 @@ use commonfabric_core_server::{
         UnsubscribeMessage, ViewWindow, WindowMessage,
     },
     queue::{
-        AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery, Limits,
-        Space, SpaceConfig, SpaceCore, SpaceResources, ViewReply,
+        AdmittedRequest, BatchDelivery, BatchEnd, CoreRead, EventInput, EventPreparer,
+        FrameDelivery, Limits, Space, SpaceConfig, SpaceCore, SpaceResources, ViewReply,
     },
     session::{ActingSession, SessionId},
 };
@@ -93,6 +93,10 @@ impl StoreBackedTestCore {
 impl SpaceCore for StoreBackedTestCore {
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
         self.plans.install(store)
+    }
+
+    fn batch_end(&self) -> BatchEnd {
+        Box::new(|event| event.arguments == ENDS_BATCH)
     }
 
     fn event_preparer(&self) -> EventPreparer {
@@ -399,6 +403,9 @@ async fn expect_subscription(socket: &mut Socket, sub_id: u32) {
     };
     assert_eq!((first.seq, first.sub_id, first.request_id), (1, sub_id, 1));
 }
+
+/// The arguments of an event that ends its batch.
+const ENDS_BATCH: &[u8] = &[1];
 
 fn event(id: u8) -> EventMessage {
     EventMessage {
@@ -834,6 +841,31 @@ async fn rate_limited_events_leave_another_principals_event_and_view_runnable() 
     expect_subscription(&mut viewer, 7).await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn an_event_that_ends_its_batch_commits_before_the_events_after_it() {
+    let (gate, entered, release) = gate();
+    let server = TestServer::start(Limits::default(), Some(gate)).await;
+    let mut socket = server.connect(0).await;
+    send(&mut socket, ClientMessage::Event(event(0))).await;
+    timeout(BACKSTOP, entered).await.unwrap().unwrap();
+    for id in 1..=4 {
+        let mut event = event(id);
+        if id == 2 {
+            event.arguments = ENDS_BATCH.to_vec();
+        }
+        send(&mut socket, ClientMessage::Event(event)).await;
+    }
+    let stop = tokio::spawn(server.stop());
+    release.send(()).unwrap();
+    for expected in [vec![0], vec![1, 2], vec![3, 4]] {
+        let frame = frame(&mut socket).await;
+        let ids = frame.outcomes.iter().map(|o| o.client_event_id[0]);
+        assert_eq!(ids.collect::<Vec<_>>(), expected);
+    }
+    timeout(BACKSTOP, stop).await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn drains_the_accepted_queue_with_event_byte_and_fuel_caps() {
     let wire_size = ClientMessage::Event(event(1)).encode().unwrap().len();

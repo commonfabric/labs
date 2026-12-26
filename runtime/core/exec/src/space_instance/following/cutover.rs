@@ -94,7 +94,12 @@ pub(super) fn installed_declaration(
 /// Returns the retained lock for an installed release, including releases
 /// whose followers declined the source bundle.
 pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-    let Some(mut row) = generation(store, hash)?.filter(|row| row.position != 0) else {
+    store.read(|s| release_lock_in(s, hash))
+}
+
+fn release_lock_in(s: &Snapshot<'_>, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    let row = projection::get_in(s, GENERATIONS, hash.0)?;
+    let Some(mut row) = row.filter(|row| row.position != 0) else {
         return Ok(None);
     };
     match row.fields.remove(&2) {
@@ -107,11 +112,16 @@ pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec
 /// release installed it. An open space answers faster
 /// ([`SpaceInstance::plan_lock`]).
 pub fn plan_lock(store: &Store, plan: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-    stored_lock(store, plan, || {
-        let own = generation(store, plan)?.filter(|row| row.position != 0);
-        match own {
+    store.read(|s| plan_lock_in(s, plan))
+}
+
+/// The same as [`plan_lock`] for a caller that has a snapshot.
+pub fn plan_lock_in(s: &Snapshot<'_>, plan: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    stored_lock(s, plan, || {
+        let own = projection::get_in(s, GENERATIONS, plan.0)?;
+        match own.filter(|row| row.position != 0) {
             Some(_) => Ok(Some(plan)),
-            None => Ok(releases(store)?.get(&plan).copied()),
+            None => Ok(releases(s)?.get(&plan).copied()),
         }
     })
 }
@@ -119,23 +129,23 @@ pub fn plan_lock(store: &Store, plan: PlanHash) -> binding::Result<Option<Vec<u8
 /// Reads the lock that came with the last save of `plan`, or else with its last
 /// release.
 fn stored_lock(
-    store: &Store,
+    s: &Snapshot<'_>,
     plan: PlanHash,
     last_release: impl FnOnce() -> binding::Result<Option<PlanHash>>,
 ) -> binding::Result<Option<Vec<u8>>> {
-    if let Some(lock) = store.source_lock(plan)? {
+    if let Some(lock) = s.source_lock(plan)? {
         return Ok(Some(lock));
     }
     match last_release()? {
-        Some(release) => release_lock(store, release),
+        Some(release) => release_lock_in(s, release),
         None => Ok(None),
     }
 }
 
 /// Finds, for each plan that a release brought, the plan of the last release that
 /// did. The rows hold whole programs, so a space reads all of them only once.
-fn releases(store: &Store) -> binding::Result<BTreeMap<PlanHash, PlanHash>> {
-    let mut rows: Vec<_> = projection::load(store, GENERATIONS)?
+fn releases(s: &Snapshot<'_>) -> binding::Result<BTreeMap<PlanHash, PlanHash>> {
+    let mut rows: Vec<_> = projection::load_in(s, GENERATIONS)?
         .into_values()
         .filter(|row| row.position != 0)
         .collect();
@@ -394,17 +404,14 @@ impl SpaceInstance {
     /// The lock of a plan that the space holds, or `None` if neither a save nor
     /// a release installed it.
     pub fn plan_lock(&self, plan: PlanHash) -> binding::Result<Option<Vec<u8>>> {
-        stored_lock(&self.store, plan, || self.last_release(plan))
-    }
-
-    /// Returns the plan of the last release that installed `plan`, as its own
-    /// or as one of the patterns that it brought.
-    fn last_release(&self, plan: PlanHash) -> binding::Result<Option<PlanHash>> {
-        if let Some(releases) = self.releases.get() {
-            return Ok(releases.get(&plan).copied());
-        }
-        let releases = releases(&self.store)?;
-        Ok(self.releases.get_or_init(|| releases).get(&plan).copied())
+        let release = |s: &Snapshot<'_>| {
+            if let Some(releases) = self.releases.get() {
+                return Ok(releases.get(&plan).copied());
+            }
+            let releases = releases(s)?;
+            Ok(self.releases.get_or_init(|| releases).get(&plan).copied())
+        };
+        self.store.read(|s| stored_lock(s, plan, || release(s)))
     }
 
     /// The source record of an installed plan. The record of a release names a

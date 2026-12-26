@@ -32,6 +32,9 @@ pub struct EventInput {
 pub type EventPreparer =
     Box<dyn Fn(ActingSession, &EventMessage) -> Result<EventInput, ReasonClass> + Send>;
 
+/// Says whether the events after this one have to wait for its commit.
+pub type BatchEnd = Box<dyn Fn(&EventMessage) -> bool + Send>;
+
 /// A fresh event with the session identity and sequencer-assigned inputs.
 pub struct AdmittedRequest {
     pub(crate) rule: Option<commonfabric_core_ir::plan::RuleId>,
@@ -112,6 +115,7 @@ pub(super) type Redeliver = fn(ActingSession, &EventMessage, &[u8]) -> HostResul
 pub(super) struct AdmissionState {
     pub events: ReadAdmission,
     pub prepare: EventPreparer,
+    pub ends_batch: BatchEnd,
     pub redeliver: Redeliver,
     pub last_time: i64,
     pub lookups: usize,

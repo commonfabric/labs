@@ -31,8 +31,8 @@ use crate::{
 };
 
 use super::{
-    AdmittedRequest, EventPreparer, Queue, Request, SpaceConfig, Turn, admission::AdmissionState,
-    rejected,
+    AdmittedRequest, BatchEnd, EventPreparer, Queue, Request, SpaceConfig, Turn,
+    admission::AdmissionState, rejected,
 };
 
 /// Read and label state available to a view operation.
@@ -175,6 +175,12 @@ pub trait SpaceCore {
 
     /// Supplies the argument preparation and fuel bound used at admission.
     fn event_preparer(&self) -> EventPreparer;
+
+    /// Decides which events are the last of their batch. The queue asks when it
+    /// takes the batch, so the answer follows every earlier commit.
+    fn batch_end(&self) -> BatchEnd {
+        Box::new(|_| false)
+    }
 
     /// Registers demand after a successful view read at a durable position.
     fn subscribe(
@@ -477,6 +483,7 @@ impl Running {
         queue.state.lock().expect("queue lock").admission = Some(AdmissionState {
             events: admission,
             prepare: core.event_preparer(),
+            ends_batch: core.batch_end(),
             redeliver: C::redeliver,
             last_time,
             lookups: 0,

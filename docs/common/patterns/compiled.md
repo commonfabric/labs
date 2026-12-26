@@ -1589,6 +1589,13 @@ an empty list, also if the input has a default.
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
 
+When a handler changes the stored `participants` list, open pages gain or
+lose the protected values. The event runs with the people on the list before
+the change. The new list applies to the next event. If the stored list becomes
+private, nobody has the role (SIDE-271). When an instance borrows a collection
+from another instance of the same pattern, each role contains the people who
+have it in both instances.
+
 When a pattern has one editing tier, editors hold `writer` or `owner` and
 read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
 named person edits or runs the board. The handler already refuses `reader`.
