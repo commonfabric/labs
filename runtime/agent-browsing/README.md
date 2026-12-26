@@ -107,8 +107,10 @@ the trusted runner from that child's return handles. Match the sole TOOL-40
 `held:<call>` identity from `input` and require one string with a verified
 label. Reject missing, structured or ambiguous values. Only public inputs with
 at most web caveats qualify. The callback has no session name. After handoff,
-the child no longer observes the page. End with `close`. There is no checkpoint
-or named session access in this mode.
+the child no longer observes the page, even if the handoff fails, because the
+owner may have acted before that. Only a handoff that the host refuses as
+`invalid` or `wrong-kind` leaves the page readable. End with `close`. There is
+no checkpoint or named session access in this mode.
 
 ## Callbacks to the runner
 

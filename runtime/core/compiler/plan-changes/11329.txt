@@ -1,0 +1,1 @@
+A choice between a row and nothing keeps the row where its type does not name the list.

@@ -30,6 +30,7 @@ function page(node: TemplateNode) {
   const { document, root, renderer } = fixture({
     files: {
       upload: () => Promise.resolve(uploaded),
+      add: () => Promise.reject(new Error("Unexpected address")),
       read: () => Promise.reject(new Error("Unexpected read")),
     },
     onEvent(gesture: RenderEvent) {

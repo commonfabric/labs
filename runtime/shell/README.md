@@ -57,7 +57,9 @@ scripts from the server and the two inline scripts of
 [public/index.html](public/index.html), which it hashes when it loads the build.
 An inline script or an event-handler attribute added anywhere else does not run,
 and neither does a script from another origin or a `blob:` location. Import a
-new script from the build's files. The policy is in
+new script from the build's files. Pictures and media load from the server or
+from a `data:` or `blob:` location, and the background of a map loads from
+OpenStreetMap. The policy is in
 [page_policy.rs](../core/server/src/page_policy.rs). The shell draws each guest
 frame inside the document the server serves at `/.guest`, because a guest
 embedded directly would run under the shell's policy, which refuses its script.

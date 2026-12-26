@@ -44,6 +44,10 @@ type MembershipDirectory = Pick<
   "principal" | "pending" | "spaces" | "join" | "record" | "remove"
 >;
 
+/** Returns the event ID of a run's step, which every client derives alike. */
+export const stepId = (run: { id: string }, step: string) =>
+  deriveProtocolEventId(Uint8Array.fromHex(run.id), step).toHex();
+
 /** Resumes from fresh reads even when neither server retains any receipts. */
 export function resumeRun(
   directory: MembershipDirectory,
@@ -68,8 +72,7 @@ async function driveRun(
   if (target.did !== run.did || target.instance !== run.instance) {
     throw new Error("Target instance unconfirmed");
   }
-  const step = (name: string) =>
-    deriveProtocolEventId(Uint8Array.fromHex(run.id), name).toHex();
+  const step = (name: string) => stepId(run, name);
   let entry = fresh && run.invitationId ? undefined : await target.me();
   if (run.kind === "leave") {
     if (entry?.membershipId === run.membershipId) {
@@ -143,6 +146,82 @@ export async function leaveRowSpace(
     eventId,
   );
   return resumeRun(directory, target, id);
+}
+
+/** One membership of a space that the person has decided to leave. */
+export interface Leaving {
+  did: string;
+  instance: string;
+  membershipId: string;
+}
+
+/** Returns every run in which Home has begun to give up this membership. */
+export async function leaveRuns(
+  directory: PersonalDirectory,
+  { did, membershipId }: Pick<Leaving, "did" | "membershipId">,
+) {
+  return (await directory.pending()).filter((run) =>
+    run.kind === "leave" && run.did === did &&
+    run.membershipId === membershipId
+  );
+}
+
+/** Begins another run, unless Home does not list the membership. */
+export async function beginLeave(
+  directory: PersonalDirectory,
+  leaving: Leaving,
+) {
+  const { did, instance, membershipId } = leaving;
+  const listed = async () =>
+    (await directory.spaces()).some((s) =>
+      s.did === did && s.membershipId === membershipId
+    );
+  if (!await listed()) return;
+  let id;
+  try {
+    id = await directory.leave(did, instance, membershipId);
+  } catch (error) {
+    // Another tab can have taken the space off the list in the meantime.
+    if (await listed()) throw error;
+    return;
+  }
+  return (await leaveRuns(directory, leaving)).find((run) => run.id === id);
+}
+
+/**
+ * Ends every run of a leave. Home has no step that ends one alone, so this
+ * takes the space off its list. With `entry`, the person is a member, and the
+ * space goes back to the list with that entry and its name.
+ *
+ * The runs end first: a page that stops in between then leaves a space that
+ * Home does not list, and not a run that would leave the space later.
+ */
+export async function endLeave(
+  directory: PersonalDirectory,
+  leaving: Leaving,
+  entry?: Partial<Membership>,
+) {
+  const saved = (await directory.spaces()).find((s) =>
+    s.did === leaving.did && s.membershipId === leaving.membershipId
+  );
+  let runs = await leaveRuns(directory, leaving);
+  if (!runs.length && entry?.membershipId !== leaving.membershipId) {
+    const run = await beginLeave(directory, leaving);
+    if (run) runs = [run];
+  }
+  await Promise.all(
+    runs.map((run) => directory.remove(run, stepId(run, "removeMembership"))),
+  );
+  if (!saved || !entry || !runs.length) return;
+  const id = await directory.join(saved.did, leaving.instance, "", false);
+  const listing = (await directory.pending()).find((run) => run.id === id);
+  if (!listing) throw new Error("Directory change unconfirmed");
+  await directory.record(
+    listing,
+    { ...saved, ...entry },
+    stepId(listing, "recordSpace"),
+  );
+  if (saved.name) await directory.rename(saved.did, saved.name);
 }
 
 /** A link can omit the instance, which a pending Home run already names. */
