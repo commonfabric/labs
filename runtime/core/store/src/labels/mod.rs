@@ -333,7 +333,7 @@ impl LabelStore {
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
-        Self::load_cached(&snapshot.db().read_only(), Some(&snapshot.db().grants))
+        Self::load_cached(&snapshot.db().read_only(), Some(snapshot.db()))
     }
 
     pub(crate) fn load_for_writer(store: &Store) -> Result<Self> {
@@ -346,41 +346,51 @@ impl LabelStore {
         Self::load_cached(db, None)
     }
 
-    fn load_cached(
-        db: &binding::ReadOnlyDb<'_>,
-        cache: Option<&std::cell::RefCell<Option<GrantCache>>>,
-    ) -> Result<Self> {
+    fn load_cached(db: &binding::ReadOnlyDb<'_>, reader: Option<&Database>) -> Result<Self> {
         let identity = db.identity()?;
         let mut labels = Self {
             identity: Some(identity),
             ..Self::default()
         };
+        let cache = reader.map(|db| &db.grants);
+        let dictionary = reader
+            .filter(|db| db.reader_snapshot())
+            .map(|db| &db.dictionary);
+        let mut records = dictionary.map(|cell| cell.take()).unwrap_or_default();
         let mut atoms = Vec::new();
-        scan(db, "label_atoms", "atom", |record| {
-            let id = check_id(record, atoms.len())?;
-            let atom = codec::decode_atom(record)?;
-            if labels.atoms.insert(atom.clone(), id).is_some() {
-                return Err(record.error(0, "duplicate canonical atom"));
-            }
-            atoms.push(atom);
-            Ok(())
-        })?;
-        scan(db, "label_dict", "class", |record| {
-            let id = check_id(record, labels.classes.len())?;
-            let class = codec::decode_class(record, &atoms, &labels.atoms)?;
-            let handle = labels
-                .dictionary
-                .intern(class.label.clone())
-                .map_err(|_| record.error(1, "kernel class interning failed"))?;
-            if (id == 0) != (handle.class_id() == labels.dictionary.public().class_id()) {
-                return Err(record.error(1, "public class must have ID zero"));
-            }
-            if labels.class_ids.contains_key(&handle.class_id()) {
-                return Err(record.error(1, "duplicate canonical class"));
-            }
-            labels.add_class(id, class, handle);
-            Ok(())
-        })?;
+        records
+            .atoms
+            .read(db, dictionary.is_some(), "label_atoms", "atom", |record| {
+                let id = check_id(record, atoms.len())?;
+                let atom = codec::decode_atom(record)?;
+                if labels.atoms.insert(atom.clone(), id).is_some() {
+                    return Err(record.error(0, "duplicate canonical atom"));
+                }
+                atoms.push(atom);
+                Ok(())
+            })?;
+        records
+            .classes
+            .read(db, dictionary.is_some(), "label_dict", "class", |record| {
+                let id = check_id(record, labels.classes.len())?;
+                let class = codec::decode_class(record, &atoms, &labels.atoms)?;
+                let handle = labels
+                    .dictionary
+                    .intern(class.label.clone())
+                    .map_err(|_| record.error(1, "kernel class interning failed"))?;
+                if (id == 0) != (handle.class_id() == labels.dictionary.public().class_id()) {
+                    return Err(record.error(1, "public class must have ID zero"));
+                }
+                if labels.class_ids.contains_key(&handle.class_id()) {
+                    return Err(record.error(1, "duplicate canonical class"));
+                }
+                labels.add_class(id, class, handle);
+                Ok(())
+            })?;
+
+        if let Some(cell) = dictionary {
+            cell.replace(records);
+        }
 
         scan(db, "policies", "policy", |record| {
             let position = check_position(record, labels.position.policy)?;
@@ -394,6 +404,8 @@ impl LabelStore {
         if let Some(cache) = cache
             && let Some(prefix) = cache.take()
             && prefix.identity == identity
+            // A scan from zero already visits the entire grant log.
+            && prefix.position != 0
             && db.query("SELECT coalesce(max(id),0) FROM grants", [], |r| {
                 r.get::<_, u64>(0)
             })?[0]
@@ -1112,6 +1124,66 @@ fn check_position(record: Record<'_>, previous: u64) -> Result<u64> {
         return Err(record.error(0, "noncontiguous log position"));
     }
     Ok(previous + 1)
+}
+
+/// Only the bytes of a small dictionary survive a read. Each load
+/// validates them and interns them into its own kernel dictionary. Policies,
+/// grants, expiry and the caller's staged classes stay outside this copy.
+#[derive(Default)]
+pub(crate) struct StoredDictionary {
+    atoms: Records,
+    classes: Records,
+}
+
+#[derive(Default)]
+enum Records {
+    #[default]
+    Cold,
+    Large,
+    Checked(Vec<Box<[u8]>>),
+}
+
+impl Records {
+    fn read(
+        &mut self,
+        db: &binding::ReadOnlyDb<'_>,
+        keep: bool,
+        table: &'static str,
+        column: &'static str,
+        mut visit: impl FnMut(Record<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if !keep || matches!(self, Self::Large) {
+            return scan(db, table, column, visit);
+        }
+        if let Self::Checked(records) = self {
+            for (id, bytes) in records.iter().enumerate() {
+                visit(Record {
+                    table,
+                    id: id as i64,
+                    bytes,
+                })?;
+            }
+            return Ok(());
+        }
+        let mut left = 8192_usize;
+        let mut records = Vec::new();
+        scan(db, table, column, |record| {
+            // The visitor checks that IDs start at zero and are consecutive.
+            visit(record)?;
+            if let Some(remaining) = left.checked_sub(record.bytes.len() + size_of::<Box<[u8]>>()) {
+                left = remaining;
+                records.push(record.bytes.into());
+            } else {
+                left = 0;
+                *self = Self::Large;
+            }
+            Ok(())
+        })?;
+        if matches!(self, Self::Cold) {
+            *self = Self::Checked(records);
+        }
+        Ok(())
+    }
 }
 
 /// Decodes directly from the row buffer under the caller's stable snapshot.

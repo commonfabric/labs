@@ -604,6 +604,14 @@ struct DeclarationCache {
     retained: Arc<RetainedDeclarations>,
 }
 
+/// Decodes a scalar subquery on a little-endian metadata counter. An
+/// absent key starts at zero. A present value must contain all eight bytes.
+pub(crate) fn counter(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    Ok(row
+        .get::<_, Option<[u8; 8]>>(column)?
+        .map_or(0, u64::from_le_bytes))
+}
+
 /// A locked space with one primary connection and a separate checkpointer for writes.
 pub struct Store {
     pub(crate) members: crate::members::Members,
@@ -1017,6 +1025,8 @@ impl Store {
             db.keep_wal_on_close()?;
             db.include_work(self.db.take_work());
             self.db = db;
+            // SQLite's data version belongs to one connection.
+            self.unlogged = next_unlogged();
             self.db.configure()?;
             let (checkpointer, page_size) = Self::configure_writer(&self.db, &self.path, true)?;
             self.page_size = page_size;
@@ -1083,15 +1093,28 @@ impl Store {
             .pop())
     }
 
-    /// Identifies the durable head and changes from other connections
-    /// within this writer's lifetime.
+    /// Reads the durable head and SQLite's connection-local change counter
+    /// in one statement, including commits from other processes.
     pub fn plan_cache_position(&self) -> Result<(u64, u64, i64)> {
-        let version = self.db.query("PRAGMA data_version", [], |r| r.get(0))?[0];
-        Ok((
-            crate::log::meta(&self.db, "generation")?,
-            crate::log::meta(&self.db, "batch")?,
-            version,
-        ))
+        // Resolve the pragma outside the durable schema. A virtual table
+        // in that schema can have the same name as the pragma.
+        let sql = "SELECT (SELECT v FROM meta WHERE k='generation'),
+                          (SELECT v FROM meta WHERE k='batch'), data_version
+                   FROM temp.pragma_data_version()";
+        let position = self.db.query(sql, [], |row| {
+            Ok((counter(row, 0)?, counter(row, 1)?, row.get(2)?))
+        })?;
+        position
+            .into_iter()
+            .next()
+            .ok_or(Error::Format("Missing plan position"))
+    }
+
+    /// Distinguishes connections and local transactions, including metadata
+    /// writes that have no batch number. A transaction increments the epoch
+    /// once when it begins and once when it ends.
+    pub fn plan_cache_epoch(&self) -> (u64, u64) {
+        (self.unlogged, self.readers.combined.epoch())
     }
 
     /// Shares immutable declarations across branch reads. Active versions,
@@ -1636,11 +1659,18 @@ impl Store {
         &self,
         query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
     ) -> Result<(T, Work)> {
+        self.with_reader(|reader| reader.read(query))
+    }
+
+    pub(crate) fn with_reader<T>(
+        &self,
+        query: impl FnOnce(&mut Reader) -> Result<T>,
+    ) -> Result<(T, Work)> {
         let mut reader = match self.idle_reader.take() {
             Some(reader) => reader,
             None => self.reader()?,
         };
-        let value = reader.read(query)?;
+        let value = query(&mut reader)?;
         // A vector scan can enable mapping on this connection. Release the
         // mapping after the snapshot closes, before caching the reader.
         if self.lock.is_some() {
@@ -2355,11 +2385,21 @@ impl Writer<'_> {
     }
 }
 
+/// The first catalog read establishes the schema for this transaction.
+/// A nested pin shares both the expiry time and the SQLite read mark.
+struct Pinned {
+    time: u64,
+    epoch: u64,
+    catalog_ready: bool,
+}
+
 /// A connection that can hold a stable read snapshot for one request.
 pub struct Reader {
     reader_id: u64,
-    pinned: Option<(u64, u64)>,
-    db: Database,
+    pinned: Option<Pinned>,
+    // A request can hold several readers while it follows a binding
+    // into another space. Keep the connection and its caches off its stack.
+    db: Box<Database>,
     catalog: Option<(i64, Catalog)>,
     gate: Arc<ReadGate>,
 }
@@ -2373,13 +2413,13 @@ impl Drop for Reader {
 impl Reader {
     fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
         Ok(Self {
-            db: if memory {
+            db: Box::new(if memory {
                 let db = Database::memory(path)?;
                 db.batch("PRAGMA query_only = ON")?;
                 db
             } else {
                 Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
-            },
+            }),
             catalog: None,
             reader_id: gate.combined.reader(),
             pinned: None,
@@ -2396,7 +2436,11 @@ impl Reader {
         let gate = reader.borrow().gate.clone();
         let _request = gate.enter()?;
         reader.borrow().db.batch("BEGIN DEFERRED")?;
-        reader.borrow_mut().pinned = Some((time, gate.combined.epoch()));
+        reader.borrow_mut().pinned = Some(Pinned {
+            time,
+            epoch: gate.combined.epoch(),
+            catalog_ready: false,
+        });
         struct Pin<'a>(&'a RefCell<Reader>);
         impl Drop for Pin<'_> {
             fn drop(&mut self) {
@@ -2428,7 +2472,32 @@ impl Reader {
 
     /// The time used for expiry throughout the current request.
     pub fn snapshot_time(&self) -> Option<u64> {
-        self.pinned.map(|(time, _)| time)
+        self.pinned.as_ref().map(|pin| pin.time)
+    }
+
+    // The data version pins the read mark even when every lookup
+    // hits. Only a new snapshot can have a different schema.
+    fn prepare_catalog(
+        db: &Database,
+        catalog: &mut Option<(i64, Catalog)>,
+        epoch: u64,
+    ) -> Result<()> {
+        let data = if db.memory {
+            0
+        } else {
+            db.query("PRAGMA data_version", [], |row| row.get(0))?[0]
+        };
+        if !db.same_snapshot(data, epoch) {
+            let schema = db.query("PRAGMA schema_version", [], |row| row.get(0))?[0];
+            if catalog
+                .as_ref()
+                .is_none_or(|(previous, _)| *previous != schema)
+            {
+                *catalog = Some((schema, Catalog::load(db)?));
+            }
+            db.start_snapshot(data, epoch);
+        }
+        Ok(())
     }
 
     /// Runs one request inside a read transaction.
@@ -2445,20 +2514,17 @@ impl Reader {
             .transpose()?;
         let epoch = self
             .pinned
-            .map_or_else(|| self.gate.combined.epoch(), |(_, e)| e);
-        let combined = Some((&self.gate.combined, epoch, self.reader_id));
-        let versions = self
-            .db
-            .query("PRAGMA schema_version", [], |row| row.get(0))?;
-        let [version] = versions.as_slice() else {
-            return Err(Error::Format("Missing SQLite schema version"));
-        };
-        if self
-            .catalog
             .as_ref()
-            .is_none_or(|(previous, _)| previous != version)
-        {
-            self.catalog = Some((*version, Catalog::load(&self.db)?));
+            .map_or_else(|| self.gate.combined.epoch(), |pin| pin.epoch);
+        let combined = Some((&self.gate.combined, epoch, self.reader_id));
+        if self.pinned.is_some() && self.db.db.is_autocommit() {
+            return Err(Error::Format("SQLite ended the pinned read transaction"));
+        }
+        if self.pinned.as_ref().is_none_or(|pin| !pin.catalog_ready) {
+            Self::prepare_catalog(&self.db, &mut self.catalog, epoch)?;
+            if let Some(pin) = &mut self.pinned {
+                pin.catalog_ready = true;
+            }
         }
         let (_, catalog) = self.catalog.as_ref().expect("loaded snapshot catalog");
         let result = f(&Snapshot {
@@ -3295,7 +3361,7 @@ mod tests {
             let mut reader = store.reader().unwrap();
             // Open another connection through exactly the same path as the worker.
             let checkpoint = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-            for db in [&store.db, &reader.db, &checkpoint] {
+            for db in [&store.db, reader.db.as_ref(), &checkpoint] {
                 let mode = db
                     .query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
                     .unwrap();

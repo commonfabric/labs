@@ -75,6 +75,10 @@ impl std::ops::AddAssign for Work {
 }
 
 pub(crate) struct Database {
+    reader_version: Cell<Option<(i64, u64)>>,
+    pub(crate) instance: Cell<Option<crate::instances::Instance>>,
+    pub(crate) dictionary: std::cell::RefCell<crate::labels::StoredDictionary>,
+    pub(super) saved_lock: std::cell::RefCell<Option<super::source::SavedLock>>,
     pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
     pub(crate) grants: std::cell::RefCell<Option<crate::labels::GrantCache>>,
     pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
@@ -171,6 +175,10 @@ impl Database {
         }));
         Ok(Self {
             changed_groups: Default::default(),
+            reader_version: Default::default(),
+            instance: Default::default(),
+            dictionary: Default::default(),
+            saved_lock: Default::default(),
             declarations: Default::default(),
             grants: Default::default(),
             db,
@@ -183,6 +191,23 @@ impl Database {
             }),
             authorizing_read,
         })
+    }
+
+    /// Keeps only metadata from the same read-only connection at the
+    /// same SQLite version. A shared memory pager can share its counters
+    /// with the writer, so reuse there ends at the transaction boundary.
+    pub(super) fn same_snapshot(&self, data: i64, epoch: u64) -> bool {
+        !self.memory && epoch.is_multiple_of(2) && self.reader_version.get() == Some((data, epoch))
+    }
+
+    pub(super) fn start_snapshot(&self, data: i64, epoch: u64) {
+        self.reader_version.set(Some((data, epoch)));
+        self.instance.take();
+        self.dictionary.take();
+    }
+
+    pub(crate) fn reader_snapshot(&self) -> bool {
+        self.reader_version.get().is_some()
     }
 
     pub(super) fn configure(&self) -> Result<()> {

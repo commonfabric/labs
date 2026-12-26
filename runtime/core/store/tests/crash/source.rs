@@ -97,6 +97,71 @@ fn reclaim(store: &mut Store) {
 }
 
 #[test]
+fn saved_locks_follow_same_plan_saves_and_external_blob_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locks");
+    let mut store = Store::open(&path).unwrap();
+    let original = plan();
+    let hash = hash(&original);
+    store.install_plan(&original).unwrap();
+    store.take_work();
+    assert_eq!(store.source_lock(hash).unwrap(), None);
+    assert_eq!(store.take_work().rows_read, 0);
+    let mut source = files();
+    for lock in [b"first".as_slice(), b"second"] {
+        source.lock = lock.to_vec();
+        store
+            .install_plans_with_source(
+                &[root(&original)],
+                &source.record("compiler").unwrap(),
+                Some(&source),
+            )
+            .unwrap();
+        store.take_work();
+        assert_eq!(store.source_lock(hash).unwrap().as_deref(), Some(lock));
+        assert_eq!(store.take_work().rows_read, 3);
+        assert_eq!(store.source_lock(hash).unwrap().as_deref(), Some(lock));
+        assert_eq!(store.take_work().rows_read, 1);
+        assert!(store.source_bundle(hash).unwrap().is_some());
+        let cold = store.take_work().rows_read;
+        assert_eq!(
+            store.retained_source_lock(hash).unwrap().as_deref(),
+            Some(lock)
+        );
+        assert_eq!(store.take_work().rows_read, cold);
+        assert_eq!(
+            store.retained_source_lock(hash).unwrap().as_deref(),
+            Some(lock)
+        );
+        assert_eq!(store.take_work().rows_read, 1);
+    }
+    let other = Connection::open(&path).unwrap();
+    // A durable virtual table must not supply a fixed data version.
+    other
+        .execute_batch(
+            "CREATE VIRTUAL TABLE pragma_data_version USING fts5(data_version);
+         INSERT INTO pragma_data_version VALUES (999);",
+        )
+        .unwrap();
+    let before = store.plan_cache_position().unwrap();
+    assert_eq!(store.source_lock(hash).unwrap(), Some(source.lock.clone()));
+    let corrupt = |bytes: &[u8]| {
+        assert_eq!(
+            other
+                .execute("UPDATE blobs SET bytes=x'ff' WHERE bytes=?", [bytes])
+                .unwrap(),
+            1
+        );
+    };
+    corrupt(&source.modules["child.ts"]);
+    assert_ne!(store.plan_cache_position().unwrap(), before);
+    assert_eq!(store.source_lock(hash).unwrap(), Some(source.lock.clone()));
+    assert!(store.retained_source_lock(hash).is_err());
+    corrupt(&source.lock);
+    assert!(store.source_lock(hash).is_err());
+}
+
+#[test]
 fn one_bundle_per_compile_and_one_reference_per_plan() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
