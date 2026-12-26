@@ -2508,10 +2508,9 @@ impl Execution<'_> {
         let assets;
         let checked;
         let verified = if !plan.sub_plans.is_empty() {
-            let core = self.core.ok_or(ReasonClass::Invalid)?;
             assets = self
                 .application
-                .assets(core.store(), installed.hash)
+                .assets(self.store, installed.hash)
                 .map_err(|_| ReasonClass::Invalid)?;
             assets
                 .root(installed.hash)
@@ -6020,6 +6019,7 @@ impl super::Worker {
             request: None,
             live: None,
             core: None,
+            store,
             reader: &reader,
             application: self,
             generation,
