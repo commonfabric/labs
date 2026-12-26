@@ -6660,6 +6660,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/recompiled_plans.rs"]
+mod recompiled_plans;
 #[path = "support/refused_plans.rs"]
 mod refused_plans;
 #[path = "support/removed_instances.rs"]

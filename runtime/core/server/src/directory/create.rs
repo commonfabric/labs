@@ -762,6 +762,11 @@ impl Sweeper {
                         super::measurement::record(
                             super::measurement::Observation::JournalMaintenance(true),
                         );
+                        if live.application.plans.has_unreplaced()
+                            && let Some(directory) = shared.weak.upgrade()
+                        {
+                            super::follow::recompile::start(&directory, live);
+                        }
                         let passive = match live.application.maintain(&mut live.core) {
                             Ok(passive) => {
                                 if live.application.needs_maintenance() {

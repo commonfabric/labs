@@ -22,10 +22,13 @@ use commonfabric_core_ir::{
     plan::{PlanHash, PlanTable, ViewId},
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
-use commonfabric_core_store::labels::LabelStore;
+use commonfabric_core_store::{
+    binding::Snapshot, image::Positions as ImagePositions, labels::LabelStore,
+};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    rc::Rc,
 };
 
 pub(in crate::directory) enum Released {
@@ -532,6 +535,8 @@ impl Subscription {
         // The policy under which the values of an event can go to the tab with
         // its outcome, before the rows. A new window waits for its rows.
         let results = fanout.is_some() && self.browser.as_ref().is_some_and(|b| b.has_results());
+        // The full-load oracle and any fallback each build their own dictionary.
+        let publication = Cell::new(fanout.as_ref().and_then(|f| f.publication.clone()));
         let current = std::cell::RefCell::new(None);
         let compute = |named| {
             let mut failure = None;
@@ -553,7 +558,7 @@ impl Subscription {
                     skip,
                     named,
                     &windows,
-                    Some(super::Capture::Window),
+                    Some(super::Capture::Window(publication.take())),
                 )?;
                 if scan.is_some() {
                     projection.search = scan.take();
@@ -1279,10 +1284,62 @@ impl Projection {
     }
 }
 
+/// One space writer supplies the committed dictionary and image positions for
+/// a publication. Each recipient still computes its own clearance and policy.
+#[derive(Clone, Default)]
+pub(super) struct Publication(Rc<Cell<Option<Inputs>>>);
+
+struct Inputs {
+    epoch: u64,
+    classes: LabelStore,
+    head: ImagePositions,
+}
+
+pub(super) struct PublicationRead {
+    publication: Publication,
+    epoch: u64,
+    head: ImagePositions,
+}
+
+impl PublicationRead {
+    pub(super) fn load(
+        snapshot: &Snapshot<'_>,
+        publication: Option<&Publication>,
+    ) -> Option<(LabelStore, ImagePositions, Option<Self>)> {
+        let stable = publication.zip(snapshot.stable_epoch());
+        let (classes, head) = if let Some((publication, epoch)) = stable
+            && let Some(inputs) = publication.0.take()
+            && inputs.epoch == epoch
+        {
+            (inputs.classes, inputs.head)
+        } else {
+            (
+                LabelStore::load(snapshot).ok()?,
+                snapshot.image_positions().ok()?,
+            )
+        };
+        let read = stable.map(|(publication, epoch)| Self {
+            publication: publication.clone(),
+            epoch,
+            head: head.clone(),
+        });
+        Some((classes, head, read))
+    }
+
+    pub(super) fn finish(self, classes: LabelStore) {
+        self.publication.0.set(Some(Inputs {
+            epoch: self.epoch,
+            classes,
+            head: self.head,
+        }));
+    }
+}
+
 /// Exists for one publication under one space writer. Role, clearance,
 /// catalog and input bindings are fixed for a direct principal in this turn.
 pub(in crate::directory) struct Fanout {
     time: u64,
+    publication: Option<Publication>,
     images: BTreeMap<Group, (Rendered, BTreeSet<[u8; 32]>)>,
     plans: BTreeMap<PlanHash, PublicationPlan>,
 }
@@ -1290,7 +1347,16 @@ pub(in crate::directory) struct Fanout {
 type PublicationPlan = (std::sync::Arc<PlanAsset>, Option<Vec<u8>>);
 
 impl Fanout {
-    // Only immutable code and its lock are common to this publication.
+    pub(in crate::directory) fn new(subscribers: usize) -> Self {
+        Self {
+            time: crate::lifecycle::now() / 1000,
+            publication: (subscribers > 1).then(Publication::default),
+            images: Default::default(),
+            plans: Default::default(),
+        }
+    }
+
+    // Only the code and lock of an installation are common to the publication.
     // Each recipient still resolves the live instance and its existence label.
     fn installation(
         &mut self,
@@ -1323,16 +1389,6 @@ impl Fanout {
             lock: lock.clone(),
             branch: None,
         })
-    }
-}
-
-impl Default for Fanout {
-    fn default() -> Self {
-        Self {
-            time: crate::lifecycle::now() / 1000,
-            images: Default::default(),
-            plans: Default::default(),
-        }
     }
 }
 
@@ -1394,4 +1450,44 @@ impl Group {
             count: demand.window.count,
         })
     }
+}
+
+#[test]
+fn a_publication_reads_the_dictionary_once_until_the_next_write() {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::binding::Store;
+
+    let mut store = Store::open_in_memory().unwrap();
+    let mut writer = LabelStore::open(&store).unwrap();
+    let private = |name: &str| Label {
+        confidentiality: vec![vec![Atom::User(name.into())]],
+        integrity: vec![],
+    };
+    let first = writer
+        .write(&mut store, |tx| tx.intern_class(private("first")))
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let publication = Publication::default();
+    reader.read(|_| Ok(())).unwrap();
+    reader.take_work();
+    reader.read(|_| Ok(())).unwrap();
+    let empty = reader.take_work().rows_read;
+    let mut read = |id| {
+        let (labels, _, next) = reader
+            .read(|snapshot| Ok(PublicationRead::load(snapshot, Some(&publication)).unwrap()))
+            .unwrap();
+        assert!(labels.class_shape(id).is_some());
+        next.unwrap().finish(labels);
+        reader.take_work().rows_read
+    };
+    assert!(read(first) > empty);
+    assert_eq!(read(first), empty);
+
+    // This write has no sequencer entry. The log position alone would leave
+    // the next recipient with a dictionary that lacks the new class.
+    let second = writer
+        .write(&mut store, |tx| tx.intern_class(private("second")))
+        .unwrap();
+    assert!(read(second) > empty);
+    assert_eq!(read(second), empty);
 }

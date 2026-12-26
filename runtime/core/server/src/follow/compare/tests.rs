@@ -22,16 +22,16 @@ export const Page = pattern((s: PatternState<{title: string}>) => ({title: s.tit
 "#;
 const DEPLOYMENT: u8 = 99;
 
-struct Host {
-    shared: Arc<Shared>,
-    client: Client,
+pub struct Host {
+    pub shared: Arc<Shared>,
+    pub client: Client,
     authority: String,
     stop: CancellationToken,
     server: tokio::task::JoinHandle<HostResult<()>>,
 }
 
 impl Host {
-    async fn start(root: &Path) -> Self {
+    pub async fn start(root: &Path) -> Self {
         let policy = CreationPolicy {
             default: Some(5),
             ..Default::default()
@@ -76,19 +76,19 @@ impl Host {
         }
     }
 
-    fn address(&self, space: SpaceId) -> Address {
+    pub fn address(&self, space: SpaceId) -> Address {
         let space = crate::auth::did(&space);
         parse_lenient(&format!("cf://{}/{space}", self.authority), None).unwrap()
     }
 
-    async fn create(&mut self, root: Option<Hash>, event: u8) -> SpaceId {
+    pub async fn create(&mut self, root: Option<Hash>, event: u8) -> SpaceId {
         let made = self.client.create(false, root, [event; 32]).await.unwrap();
         let instance = made["space_instance"].as_str().unwrap();
         commonfabric_core_client::space(&parse_lenient(instance, None).unwrap()).unwrap()
     }
 
     /// Follows release 1 of `source` and keeps its source.
-    async fn follow(&mut self, space: SpaceId, source: &Source, mode: Mode, event: u8) {
+    pub async fn follow(&mut self, space: SpaceId, source: &Source, mode: Mode, event: u8) {
         let settings = Settings {
             mode,
             hold_ms: 0,
@@ -108,7 +108,7 @@ impl Host {
         source["compiler_version"].as_str().map(str::to_owned)
     }
 
-    async fn wait_for_compiler(&mut self, space: SpaceId, plan: Hash, version: &str) {
+    pub async fn wait_for_compiler(&mut self, space: SpaceId, plan: Hash, version: &str) {
         let named = async {
             while self.compiler(space, plan).await.as_deref() != Some(version) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -141,14 +141,14 @@ impl Host {
             .unwrap()
     }
 
-    async fn stop(self) {
+    pub async fn stop(self) {
         drop(self.client);
         self.stop.cancel();
         self.server.await.unwrap().unwrap();
     }
 }
 
-fn committed(receipt: serde_json::Value) -> serde_json::Value {
+pub fn committed(receipt: serde_json::Value) -> serde_json::Value {
     assert_eq!(receipt["status"], "committed", "{receipt}");
     receipt
 }

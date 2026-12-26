@@ -12,9 +12,13 @@ use crate::{
     http::PlanAssets,
 };
 use axum::body::Bytes;
-use commonfabric_core_exec::{eval::indexed::SortedWindow, space_instance::PrivatePlan};
+use commonfabric_core_exec::{
+    eval::indexed::SortedWindow,
+    space_instance::{PrivatePlan, outdated},
+};
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, PlanHash, QueryId, WishSource, WishSpec, decode_executable, executable_hash,
+    ExecutablePlan, PlanHash, QueryId, SubPlanTarget, WishSource, WishSpec, decode_executable,
+    executable_hash,
 };
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use commonfabric_core_verify::{InstalledPlan, PlanRejection, VerifiedPlan};
@@ -234,6 +238,8 @@ pub(crate) struct SpacePlans {
     /// Plans that this build cannot run. The hash of a plan fixes that,
     /// because it covers the hashes of the imports.
     refused: RefCell<BTreeMap<PlanHash, PlanRejection>>,
+    /// Refused and outdated plans that the server has not looked at yet.
+    unreplaced: RefCell<BTreeSet<PlanHash>>,
     roots: RefCell<Roots>,
     /// Rules that were looked up in earlier versions of a list's owner.
     owners: RefCell<BTreeMap<owner_readers::Key, Arc<owner_readers::Rules>>>,
@@ -269,6 +275,9 @@ impl SpacePlans {
     }
 
     pub(crate) fn keep(&self, hash: PlanHash, plan: PlanAsset) -> Arc<PlanAsset> {
+        if outdated(&plan) {
+            self.unreplaced.borrow_mut().insert(hash);
+        }
         let plan = Arc::new(plan);
         self.server.keep(self.space, hash, plan.clone());
         let mut used = self.used.borrow_mut();
@@ -309,9 +318,41 @@ impl SpacePlans {
     /// Names the plan and the check in the server's log, once for each space.
     fn refuse_for(&self, hash: PlanHash, reason: PlanRejection, cause: impl std::fmt::Display) {
         if self.refused.borrow_mut().insert(hash, reason).is_none() {
+            self.unreplaced.borrow_mut().insert(hash);
             let plan = format!("Plan {} refused", crate::auth::hex(&hash.0));
             crate::auth::log_error(&plan, cause);
         }
+    }
+
+    pub(crate) fn has_unreplaced(&self) -> bool {
+        !self.unreplaced.borrow().is_empty()
+    }
+
+    /// Returns the plans that were refused, or read and found outdated, since
+    /// the last call.
+    pub(crate) fn take_unreplaced(&self) -> BTreeSet<PlanHash> {
+        self.unreplaced.take()
+    }
+
+    /// Whether the plan `root` is in `plans` or links a plan that is.
+    pub(crate) fn reaches(&self, root: PlanHash, plans: &BTreeSet<PlanHash>) -> bool {
+        let mut pending = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(hash) = pending.pop() {
+            if plans.contains(&hash) {
+                return true;
+            }
+            if seen.insert(hash)
+                && let Some(plan) = self.held(hash)
+            {
+                for part in plan.sub_plans.values() {
+                    if let SubPlanTarget::Plan { hash } = part.target {
+                        pending.push(hash);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Verifies the plan in `bytes` if it links no other one. A plan that does
