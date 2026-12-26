@@ -39,8 +39,9 @@ and I see each other often"). Some start no work and only change how other work
 is done ("my messages are short"). An intention can also come from another one.
 After Dana's message, "Dana knows by Wednesday whether I come" comes from the
 one about friends. It is still Ana's, and it says what has to be true and not
-what an agent has to do. Instructions to agents are something else: a run writes
-them when it gives a part of the work to another run, and they end with it.
+what an agent has to do. Instructions to agents are something else. The rules in
+a profile hold for every run and are nobody's intentions, and the task that a
+run gives to a child ends with the child.
 
 A _signal_ is anything that can lead to a run: a message, a date, a press, or
 the end of another run.
