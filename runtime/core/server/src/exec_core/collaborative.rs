@@ -17,7 +17,7 @@ use commonfabric_core_store::{
 };
 use std::{cell::RefCell, rc::Rc};
 
-pub(super) fn enabled(plan: &ExecutablePlan) -> bool {
+pub(crate) fn enabled(plan: &ExecutablePlan) -> bool {
     plan.relations.values().any(|r| {
         r.fields
             .values()
@@ -25,7 +25,7 @@ pub(super) fn enabled(plan: &ExecutablePlan) -> bool {
     })
 }
 
-pub(super) fn field(plan: &ExecutablePlan, address: &Address) -> Field {
+pub(crate) fn field(plan: &ExecutablePlan, address: &Address) -> Field {
     Field {
         relation: key(plan, address.0.relation),
         row: *address.0.id.as_bytes(),
@@ -81,7 +81,7 @@ impl Batch {
             return Ok(());
         }
         projection.history = self.history.clone();
-        projection.restore_text(plan, labels, snapshot)?;
+        projection.restore_text(plan, labels, snapshot, true)?;
         for (lineage, entry) in self.history.0.borrow().iter().take(self.accepted) {
             if *lineage == plan.header.lineage {
                 durable::replay(&mut projection.world, entry);
@@ -132,11 +132,15 @@ impl world::Projection {
     /// Restores the current positions even when no holding row was rewritten. A
     /// field of one person or one session holds none: a stored one is from a
     /// time when the field was shared.
+    ///
+    /// Without `edits`, each text has only the number of its edits. That is
+    /// enough for a view: only a handler can map an earlier position.
     pub(super) fn restore_text(
         &mut self,
         plan: &ExecutablePlan,
         labels: &LabelStore,
         snapshot: &Snapshot<'_>,
+        edits: bool,
     ) -> binding::Result<()> {
         let head = snapshot.image_positions()?;
         if self.head != (head.generation, head.batch) {
@@ -173,37 +177,61 @@ impl world::Projection {
                         continue;
                     }
                     let target = field(plan, &(row.clone(), column));
-                    durable::restore_bound(
+                    restore_field(
                         world,
+                        plan,
+                        labels,
                         snapshot,
                         target,
                         &mut self.dictionary,
-                        |address| {
-                            if address.relation.lineage != plan.header.lineage {
-                                return Err(Error::Format("Unbound position holder"));
-                            }
-                            Ok((
-                                RowKey {
-                                    relation: address.relation.relation,
-                                    id: Id::from_bytes(address.row),
-                                },
-                                FieldId(address.field),
-                            ))
-                        },
-                        |(row, field)| {
-                            let column = FieldUse {
-                                relation: row.relation,
-                                field: *field,
-                            };
-                            !plan.interface.field_scopes.contains_key(&column)
-                        },
-                        |field, class, dict| {
-                            resolve_class(labels, snapshot, &mut timed, field, class, dict)
-                        },
+                        &mut timed,
+                        edits,
                     )?;
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Restores a text with the same holder scopes and expiry bindings for a page
+/// and for a handler that reads the position later.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restore_field(
+    world: &mut commonfabric_core_exec::World,
+    plan: &ExecutablePlan,
+    labels: &LabelStore,
+    snapshot: &Snapshot<'_>,
+    target: Field,
+    dictionary: &mut LabelDictionary,
+    timed: &mut Option<LabelStore>,
+    edits: bool,
+) -> binding::Result<()> {
+    durable::restore_bound(
+        world,
+        snapshot,
+        target,
+        dictionary,
+        |address| {
+            if address.relation.lineage != plan.header.lineage {
+                return Err(Error::Format("Unbound position holder"));
+            }
+            Ok((
+                RowKey {
+                    relation: address.relation.relation,
+                    id: Id::from_bytes(address.row),
+                },
+                FieldId(address.field),
+            ))
+        },
+        |(row, field)| {
+            let column = FieldUse {
+                relation: row.relation,
+                field: *field,
+            };
+            !plan.interface.field_scopes.contains_key(&column)
+        },
+        |field, class, dict| resolve_class(labels, snapshot, timed, field, class, dict),
+        edits,
+    )
 }

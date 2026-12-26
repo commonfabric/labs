@@ -53,6 +53,9 @@ pub(crate) struct Named {
     arguments: BTreeSet<[u8; 32]>,
     /// Whether the request evaluates a view. Any call in it reads its marker.
     evaluates: bool,
+    /// Whether the shared texts come with all their kept edits. A handler reads
+    /// from the store the edits that it needs.
+    pub(crate) text_edits: bool,
 }
 
 impl Named {
@@ -69,6 +72,7 @@ impl Named {
             references: Default::default(),
             arguments: Default::default(),
             evaluates: false,
+            text_edits: false,
         }
     }
 
@@ -109,6 +113,7 @@ impl Named {
             references: Default::default(),
             arguments: Default::default(),
             evaluates: self.evaluates,
+            text_edits: true,
         })
     }
 
@@ -125,6 +130,28 @@ impl Named {
             windows: Default::default(),
             search: None,
             ..self
+        }
+    }
+
+    /// A position can connect a text to a row with further references.
+    /// Include its targets in the ordinary reference traversal. A lazy seek
+    /// would return an original offset, and an extra row from outside a
+    /// grouped window could change the visible groups.
+    pub(crate) fn include_positions(&mut self, positions: &BTreeSet<RelationId>) {
+        self.references.extend(positions);
+        if let Some((_, relation)) = self.search
+            && positions.contains(&relation)
+        {
+            self.relations.insert(relation);
+            self.search = None;
+        }
+        for &relation in positions {
+            if self.windows.remove(&relation).is_some()
+                || self.seeks.iter().any(|(r, _)| *r == relation)
+            {
+                self.relations.insert(relation);
+                self.seeks.retain(|(r, _)| *r != relation);
+            }
         }
     }
 
@@ -677,6 +704,7 @@ pub(super) fn browser_view(
         references,
         arguments: BTreeSet::new(),
         evaluates: true,
+        text_edits: false,
     };
     Some((named, browser))
 }
@@ -790,6 +818,7 @@ pub(crate) fn handler(
         references,
         arguments,
         evaluates: reviewed,
+        text_edits: reviewed,
     })
 }
 
@@ -845,6 +874,7 @@ fn scans(relations: BTreeSet<RelationId>) -> Named {
         references: BTreeSet::new(),
         arguments: BTreeSet::new(),
         evaluates: false,
+        text_edits: true,
     }
 }
 
@@ -961,6 +991,11 @@ impl Loaded {
     pub(crate) fn include_references(
         &self,
         rows: &mut Vec<ConfirmedRow>,
+        mut positions: impl FnMut(
+            &ConfirmedRow,
+        ) -> commonfabric_core_store::binding::Result<
+            Vec<(RelationId, [u8; 32])>,
+        >,
         mut get: impl FnMut(
             RelationId,
             &[u8; 32],
@@ -993,22 +1028,46 @@ impl Loaded {
             }
         }
         let mut remaining = SUPPORT_LOOKUPS;
-        while let Some(id) = pending.pop_first() {
+        let mut follow = |relation,
+                          id,
+                          pending: &mut BTreeSet<_>,
+                          rows: &mut Vec<ConfirmedRow>|
+         -> commonfabric_core_store::binding::Result<bool> {
+            if !known.insert((relation, id)) {
+                return Ok(true);
+            }
+            if remaining == 0 {
+                return Ok(false);
+            }
+            remaining -= 1;
+            if let Some(row) = get(relation, &id)? {
+                if !enqueue(&row, pending) {
+                    return Ok(false);
+                }
+                rows.push(ConfirmedRow { relation, row });
+            }
+            Ok(true)
+        };
+        let mut next = 0;
+        loop {
+            // A holder can itself supply a text, and either endpoint can
+            // refer to other rows. Both kinds of lookup share the same budget.
+            while next < rows.len() {
+                for (relation, id) in positions(&rows[next])? {
+                    if self.referenced.contains(&relation)
+                        && !follow(relation, id, &mut pending, rows)?
+                    {
+                        return Ok(false);
+                    }
+                }
+                next += 1;
+            }
+            let Some(id) = pending.pop_first() else { break };
             // Stored references carry only an ID. The same ID can occur in
             // different relations, so a hit in one cannot rule out another.
             for &relation in &self.referenced {
-                if !known.insert((relation, id)) {
-                    continue;
-                }
-                if remaining == 0 {
+                if !follow(relation, id, &mut pending, rows)? {
                     return Ok(false);
-                }
-                remaining -= 1;
-                if let Some(row) = get(relation, &id)? {
-                    if !enqueue(&row, &mut pending) {
-                        return Ok(false);
-                    }
-                    rows.push(ConfirmedRow { relation, row });
                 }
             }
         }
@@ -1039,6 +1098,7 @@ pub(crate) fn loaded(
         references,
         arguments,
         evaluates,
+        text_edits: _,
     } = named;
     if let Some((_, r)) = search {
         relations.remove(&r);

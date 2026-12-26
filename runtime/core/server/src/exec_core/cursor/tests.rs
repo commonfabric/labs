@@ -398,14 +398,18 @@ export const Feed = pattern((s: PatternState<State>) => ({title: s.selected?.abo
             rows.push(referring(notes, "about", 2, target));
         }
         let complete = load
-            .include_references(&mut rows, |relation, id| {
-                if relation == notes && *id == [2; 32] {
-                    assert!(!present);
-                    return Ok(Some(referring(notes, "about", 2, target).row));
-                }
-                Ok((relation == items && *id == [target; 32])
-                    .then(|| empty(*id, [1; 32], 0, &[]).into()))
-            })
+            .include_references(
+                &mut rows,
+                |_| Ok(Vec::new()),
+                |relation, id| {
+                    if relation == notes && *id == [2; 32] {
+                        assert!(!present);
+                        return Ok(Some(referring(notes, "about", 2, target).row));
+                    }
+                    Ok((relation == items && *id == [target; 32])
+                        .then(|| empty(*id, [1; 32], 0, &[]).into()))
+                },
+            )
             .unwrap();
         assert!(complete);
         assert_eq!(rows.len(), 3);
@@ -436,13 +440,17 @@ fn a_reference_cycle_ends_and_a_long_chain_asks_for_a_scan() {
     for length in [2, SUPPORT_LOOKUPS + 1] {
         let mut reads = 0;
         let complete = load
-            .include_references(&mut vec![], |_, key| {
-                assert_eq!(key, &id(reads));
-                reads += 1;
-                let mut row = empty(*key, [1; 32], 0, &[]);
-                row.fields.insert(0, Value::Ref(id(reads % length)));
-                Ok(Some(row.into()))
-            })
+            .include_references(
+                &mut vec![],
+                |_| Ok(Vec::new()),
+                |_, key| {
+                    assert_eq!(key, &id(reads));
+                    reads += 1;
+                    let mut row = empty(*key, [1; 32], 0, &[]);
+                    row.fields.insert(0, Value::Ref(id(reads % length)));
+                    Ok(Some(row.into()))
+                },
+            )
             .unwrap();
         assert_eq!(complete, length <= SUPPORT_LOOKUPS);
         assert_eq!(reads, length.min(SUPPORT_LOOKUPS));
@@ -473,6 +481,7 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         references: Default::default(),
         arguments: Default::default(),
         evaluates: true,
+        text_edits: true,
     };
     assert!(!named.independent_windows());
     let mut page = window();
@@ -496,6 +505,7 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         references: Default::default(),
         arguments: Default::default(),
         evaluates: true,
+        text_edits: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
@@ -1285,10 +1295,14 @@ fn check_selected_row(plan: &ExecutablePlan, lock: &PlanLock, items: RelationId,
     let follow = |store: &Store, rows: &mut Vec<ConfirmedRow>| {
         let (complete, work) = store
             .read_counted(|s| {
-                load.include_references(rows, |relation, id| {
-                    assert_eq!(relation, items);
-                    Ok(s.get(key, id)?.map(Into::into))
-                })
+                load.include_references(
+                    rows,
+                    |_| Ok(Vec::new()),
+                    |relation, id| {
+                        assert_eq!(relation, items);
+                        Ok(s.get(key, id)?.map(Into::into))
+                    },
+                )
             })
             .unwrap();
         assert!(complete);
