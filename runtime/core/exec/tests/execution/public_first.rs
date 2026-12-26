@@ -11,6 +11,11 @@ fn view_of(item: &str, text: &str) -> Tasks {
 
 /// The same, unless the compiler refuses it.
 fn try_view_of(item: &str, text: &str) -> Result<Tasks, String> {
+    try_view_with("", item, text)
+}
+
+/// The same, with more functions in the module.
+fn try_view_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
     let source = format!(
         r#"
 import {{ type Confidential, type CurrentPrincipal, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
@@ -19,9 +24,10 @@ const kind = (text: string): string => {{ for (const one of [...text]) if (one =
 const add = (names: string[]): string => {{ names.push("a"); return String(names.length); }};
 const check = (text: string): void => {{ if (text === "a") throw new Error("a"); }};
 const size = (rank: number): string => {{ if (rank > 2) return "large"; return "small"; }};
+const strict = (text: string): string => {{ if (text === "z") throw new Error("z"); return "s" + text; }};
 interface Task {{ text: Private<string>; rank: number; parent?: Task }}
 interface State {{ tasks: Task[] }}
-export const Work = pattern((s: PatternState<State>) => ({{ [UI]: <main>{{s.tasks.map((t) => {{ {item} }})}}</main> }}));
+{functions}export const Work = pattern((s: PatternState<State>) => ({{ [UI]: <main>{{s.tasks.map((t) => {{ {item} }})}}</main> }}));
 "#
     );
     let mut tasks = Tasks::with_plan(*try_compile_pattern(&source)?);
@@ -148,13 +154,22 @@ fn a_property_that_might_be_private_keeps_its_place() {
 fn a_property_costs_the_same_wherever_it_stands() {
     let copy = "<cf-copy-button text={size(t.rank)} />";
     let word = "<i>{kind(t.text)}</i>";
-    let fuel = [[word, copy], [copy, word]].map(|parts| {
-        let item = format!("return <div>{}</div>;", parts.concat());
-        let (output, fuel) = view_of(&item, "some text").measured_view();
+    let cost = |item: &str| {
+        let (output, fuel) = view_of(item, "some text").measured_view();
         output.unwrap();
         fuel
+    };
+    let [after, before] = [[word, copy], [copy, word]]
+        .map(|parts| cost(&format!("return <div>{}</div>;", parts.concat())));
+    assert_eq!(after, before);
+
+    // Nothing under the condition is private, so it is not split.
+    let [with, without] = ["cf-copy-button text", "p title"].map(|property| {
+        cost(&format!(
+            "return <div>{word}{{t.rank > 0 && <div><b>{{size(t.rank)}}</b><{property}={{size(t.rank)}} /></div>}}</div>;"
+        ))
     });
-    assert_eq!(fuel[0], fuel[1]);
+    assert_eq!(with, without);
 }
 
 /// A function changes a list. What reads the list before that and after it
@@ -182,6 +197,135 @@ fn a_property_keeps_its_place_beside_a_function_that_changes_a_list() {
     }
 }
 
+/// Every method that changes a value, from the compiler's own list. In a view
+/// and in a function that the view calls, what reads the value keeps its place.
+/// A method that is new in the list needs an example here.
+#[test]
+fn a_property_keeps_its_place_beside_each_method_that_changes_a_value() {
+    let examples = [
+        ("Array.push", r#"names.push("x")"#),
+        ("Array.pop", "names.pop()"),
+        ("Array.shift", "names.shift()"),
+        ("Array.unshift", r#"names.unshift("x")"#),
+        ("Array.splice", "names.splice(0, 1)"),
+        ("Array.sort", "names.sort()"),
+        ("Array.reverse", "names.reverse()"),
+        ("Array.fill", r#"names.fill("x")"#),
+        ("Map.set", r#"counts.set("b", "x")"#),
+        ("Map.delete", r#"counts.delete("a")"#),
+        ("Set.add", r#"seen.add("x")"#),
+        ("Set.delete", r#"seen.delete("a")"#),
+        // It changes the state or a stored row, which a view cannot do.
+        ("Object.assign", "Object.assign(t, { rank: 1 })"),
+    ];
+    let mut examples = BTreeMap::from(examples);
+    let table = commonfabric_core_compiler::table::language();
+    let mut accepted = vec![];
+    for (owner, methods) in &table.standard {
+        for method in methods.iter().filter(|(_, method)| method.writes) {
+            let name = format!("{owner}.{}", method.0);
+            let change = examples
+                .remove(name.as_str())
+                .unwrap_or_else(|| panic!("no example for {name}"));
+            let collections =
+                r#"names: string[], seen: Set<string>, counts: Map<string, string>, t: Task"#;
+            let helper = format!(
+                "const change = ({collections}): string => {{ {change}; return \"\"; }};\n"
+            );
+            let read = r#"[...names, "|", ...seen, "|", ...counts.keys()].join("")"#;
+            for (place, helper, expression) in [
+                ("view", "", format!("[{change}].length")),
+                (
+                    "function",
+                    helper.as_str(),
+                    "change(names, seen, counts, t)".into(),
+                ),
+            ] {
+                let item = format!(
+                    r#"const names: string[] = ["b", "a"]; const seen = new Set<string>(names); const counts = new Map<string, string>([["a", "b"]]);
+                    return <div><b>{{{read}}}</b><i>{{kind(t.text)}}</i><b>{{String({expression})}}</b><cf-copy-button text={{{read}}} /></div>;"#
+                );
+                let Ok(mut tasks) = try_view_with(helper, &item, "a") else {
+                    continue;
+                };
+                let found = columns(&mut tasks);
+                assert_eq!(found[0].0, "ba|ba|a", "{name} in a {place}");
+                assert_ne!(found[3].0, "ba|ba|a", "{name} in a {place}");
+                accepted.push(format!("{name} in a {place}"));
+            }
+        }
+    }
+    // In a view the compiler accepts the methods of a `Map` and a `Set` only.
+    let expected = [
+        "Array.fill in a function",
+        "Array.pop in a function",
+        "Array.push in a function",
+        "Array.reverse in a function",
+        "Array.shift in a function",
+        "Array.sort in a function",
+        "Array.splice in a function",
+        "Array.unshift in a function",
+        "Map.delete in a view",
+        "Map.delete in a function",
+        "Map.set in a view",
+        "Map.set in a function",
+        "Set.add in a view",
+        "Set.add in a function",
+        "Set.delete in a view",
+        "Set.delete in a function",
+    ];
+    assert_eq!(accepted, expected);
+}
+
+/// A public condition shows a private text through a function that can fail,
+/// beside the property. The property depends on neither.
+#[test]
+fn a_property_moves_without_a_private_function_that_can_fail() {
+    let copy = "<cf-copy-button text={String(t.rank)} />";
+    let word = "<i>{strict(t.text)}</i>";
+    for (item, seen) in [
+        (
+            format!("return <div>{{t.rank > 0 && <div>{word}{copy}</div>}}</div>;"),
+            vec![true, false, true],
+        ),
+        (
+            format!(
+                "return <div><b>{{String(t.rank)}}</b>{{t.rank > 0 && <div>{word}{copy}</div>}}</div>;"
+            ),
+            vec![true, true, false, true],
+        ),
+        (
+            format!(
+                "return <div>{{t.rank > 0 && <div>{word}{{t.rank > 1 && <p>{word}{copy}</p>}}</div>}}</div>;"
+            ),
+            vec![true, false, false, false, true],
+        ),
+    ] {
+        assert_eq!(seen_by_others(&item, "a"), seen, "{item}");
+    }
+}
+
+/// Each condition splits what is under it. The parts share only the conditions.
+#[test]
+fn nested_conditions_cost_about_the_same_with_the_property() {
+    let cost = |property: &str| {
+        let mut body = property.to_owned();
+        for depth in 0..12 {
+            body = format!(
+                "{{t.rank > {} && <div><i>{{strict(t.text)}}</i>{body}</div>}}",
+                depth - 12
+            );
+        }
+        let item = format!("return <div>{body}</div>;");
+        let (output, fuel) = view_of(&item, "a").measured_view();
+        output.unwrap();
+        fuel
+    };
+    let plain = cost("<p title={String(t.rank)} />");
+    let split = cost("<cf-copy-button text={String(t.rank)} />");
+    assert!(split < 2 * plain, "{split} {plain}");
+}
+
 /// Writes the body of a function that draws a task, at random.
 struct Items {
     state: u64,
@@ -194,12 +338,30 @@ const PUBLIC: &[&str] = &[
     r#"names.map((name) => name + "x").join("")"#,
     "[...names, String(t.rank)].join(\"\")",
     "rank",
+    "strict(String(t.rank))",
+    r#"String(seen.has("a"))"#,
+    "String([...seen, ...names].length)",
+    r#"String(new Set(names).add("b").size)"#,
+    r#"counts.get("a") ?? """#,
+    "String(names.toSorted((a, b) => strict(a).length - b.length).length)",
+];
+/// These change a collection that others read.
+const CHANGES: &[&str] = &[
+    "add(names)",
+    r#"String(seen.add("a").size)"#,
+    r#"String(seen.delete("a"))"#,
+    r#"counts.set("a", "x").get("a") ?? """#,
+    r#"String(counts.delete("a"))"#,
+    r#"names.map((name) => String(seen.add(name).size)).join("")"#,
+    r#"String(names.filter((name) => counts.set("a", name).has("b")).length)"#,
+    "String([names, names].toSorted((a, b) => add(a).length - b.length).length)",
 ];
 const PRIVATE: &[&str] = &[
     "kind(t.text)",
     "t.text",
     "word",
     r#"(t.text === "a" ? "x" : "y")"#,
+    "strict(t.text)",
     "({ word: kind(t.text), rank: size(t.rank) }).rank",
     "String(t.parent?.rank ?? 7)",
 ];
@@ -218,6 +380,12 @@ const STATEMENTS: &[&str] = &[
     r#"if (t.rank > 9) throw new Error("x");"#,
     r#"if (t.text === "a") throw new Error("x");"#,
     "check(t.text);",
+];
+const NESTED: &[&str] = &[
+    "check(t.text);",
+    "strict(t.text);",
+    r#"if (t.text === "a") throw new Error("x");"#,
+    "check(String(t.rank));",
 ];
 
 impl Items {
@@ -240,8 +408,15 @@ impl Items {
         let count = 1 + self.below(3);
         let elements = (0..count).map(|_| match self.below(if depth == 0 { 6 } else { 9 }) {
             0 | 1 => format!("<i>{{{}}}</i>", self.one(PRIVATE)),
-            // A function that changes the list keeps everything in its place.
-            2 if self.below(8) == 0 => "<b>{add(names)}</b>".into(),
+            // What changes a collection keeps everything in its place.
+            2 if self.below(8) == 0 => format!("<b>{{{}}}</b>", self.one(CHANGES)),
+            2 if self.below(8) == 0 => {
+                let statement = self.one(NESTED);
+                let elements = self.elements(depth.saturating_sub(1));
+                format!(
+                    r#"{{["x", "y"].map((n) => {{ {statement} return <div>{elements}</div>; }})}}"#
+                )
+            }
             2 | 3 => format!("<b>{{{}}}</b>", self.one(PUBLIC)),
             4 | 5 => format!("<COPY text={{{}}} />", self.one(PUBLIC)),
             6 | 7 => {
@@ -259,10 +434,72 @@ impl Items {
 
     fn item(&mut self) -> String {
         format!(
-            "const names: string[] = [String(t.rank)]; const word = kind(t.text); const rank = size(t.rank); {} return <div>{}</div>;",
+            "const names: string[] = [String(t.rank)]; const seen = new Set<string>(names); const counts = new Map<string, string>([[\"a\", \"b\"]]); const word = kind(t.text); const rank = size(t.rank); {} return <div>{}</div>;",
             self.one(STATEMENTS),
             self.elements(2)
         )
+    }
+}
+
+type Columns = Option<Vec<(String, bool)>>;
+
+/// The columns of a view whose properties for public data are written
+/// `<COPY text=…/>`: with the button, and with a title in its place. A title
+/// takes any data, so everything keeps its place. Gives nothing if the compiler
+/// refuses the button, and no columns for a view that fails.
+fn with_and_without_order(item: &str, text: &str) -> Option<[Columns; 2]> {
+    let ordered = try_view_of(&item.replace("COPY text", "cf-copy-button text"), text).ok()?;
+    let plain = view_of(&item.replace("COPY text", "p title"), text);
+    Some([ordered, plain].map(|mut tasks| {
+        tasks.view().ok()?;
+        Some(columns(&mut tasks))
+    }))
+}
+
+/// Whether the order changed no value and took none from another person.
+fn same_or_more(ordered: &Columns, plain: &Columns) -> bool {
+    match (ordered, plain) {
+        (Some(ordered), Some(plain)) => {
+            let kept = |(ordered, plain): (&(String, bool), &(String, bool))| {
+                ordered.0 == plain.0 && (ordered.1 || !plain.1)
+            };
+            ordered.len() == plain.len() && ordered.iter().zip(plain).all(kept)
+        }
+        (ordered, plain) => ordered.is_none() && plain.is_none(),
+    }
+}
+
+/// The compiler writes out a callback over a list of constants, so a condition
+/// can have statements under it.
+#[test]
+fn a_property_keeps_its_place_beside_statements_under_a_condition() {
+    let rank = "<b>{String(t.rank)}</b>";
+    let copy = "<COPY text={String(t.rank)} />";
+    let word = "<i>{kind(t.text)}</i>";
+    let each = |body: &str| {
+        format!(r#"return <div>{rank}{{t.rank > 0 && ["x", "y"].map((n) => {{ {body} }})}}</div>;"#)
+    };
+    for item in [
+        // The statement can end the row.
+        each(&format!(
+            r#"if (t.text === "a") throw new Error("a"); return <p>{word}{copy}</p>;"#
+        )),
+        each(&format!("check(t.text); return <p>{word}{copy}</p>;")),
+        // Nothing else that the condition shows is private.
+        each(&format!("check(t.text); return <p>{copy}</p>;")),
+        each(&format!("strict(t.text); return <p>{rank}{copy}</p>;")),
+        // The property reads a variable.
+        each(&format!(
+            r#"let out = n; return <p><COPY text={{out + "."}} />{word}</p>;"#
+        )),
+    ] {
+        for text in ["a", "b", "z"] {
+            let [ordered, plain] = with_and_without_order(&item, text).expect(&item);
+            assert!(
+                same_or_more(&ordered, &plain),
+                "{item} {text}\n{ordered:?}\n{plain:?}"
+            );
+        }
     }
 }
 
@@ -276,19 +513,14 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
     for _ in 0..400 {
         let item = items.item();
         let [Some(first), Some(second)] = ["a", "z"].map(|text| {
-            let ordered = item.replace("COPY text", "cf-copy-button text");
-            let ordered = columns(&mut try_view_of(&ordered, text).ok()?);
-            // A title takes any data, so it keeps its place.
-            let plain = columns(&mut view_of(&item.replace("COPY text", "p title"), text));
-            let kept = |(ordered, plain): (&(String, bool), &(String, bool))| {
-                ordered.0 == plain.0 && (ordered.1 || !plain.1)
-            };
-            if ordered.len() != plain.len() || !ordered.iter().zip(&plain).all(kept) {
+            let [ordered, plain] = with_and_without_order(&item, text)?;
+            if !same_or_more(&ordered, &plain) {
                 wrong.push(format!("{text}: {item}\n  {ordered:?}\n  {plain:?}"));
             }
             Some([ordered, plain].map(|columns| {
                 let public = columns
                     .into_iter()
+                    .flatten()
                     .map(|(value, public)| public.then_some(value));
                 public.collect::<Vec<_>>()
             }))

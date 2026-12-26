@@ -2531,12 +2531,11 @@ impl<'a> Lower<'a, '_> {
         let item_slot = ValueId(row.id.0 + captures.len() as u32);
         let (live, callback) =
             compact_callback(&self.plan.functions, &mut f.block, item_slot, callback)?;
-        self.compute_first(&mut f, callback, &public)?;
         let (sources, mut arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
             && let Some(function) =
-                self.share_row_work(&mut f, arg.span(), callback, &mut arguments)?
+                self.share_row_work(&mut f, arg.span(), callback, &mut arguments, &public)?
         {
             // The shared function receives the same guarded inputs.
             for argument in &arguments {
@@ -2549,6 +2548,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
         }
+        self.compute_first(&mut f, &public)?;
         let file = f.file.clone();
         let function = self
             .finish(f, value.ty, false)
