@@ -29,6 +29,7 @@ pub(crate) use cursor::prediction_windows;
 mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
+pub(crate) use windows::review_path;
 
 pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
 
@@ -668,9 +669,34 @@ struct Execution<'a> {
     request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
+    store: &'a Store,
     reader: &'a std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     application: &'a Worker,
     generation: u64,
+}
+
+/// The audiences that the policies of a plan name for this person and that the store
+/// has no class for. Every projection for the person looks for all of them.
+fn unregistered_audiences(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+    actor: commonfabric_core_store::events::PrincipalId,
+    labels: &LabelStore,
+) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+    let mut missing = Vec::new();
+    let Some(roles) = inputs::roles(plan, bindings, Some(labels)) else {
+        return Ok(missing);
+    };
+    let name = did(&actor.0);
+    for def in plan.policies.values() {
+        let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
+            continue;
+        };
+        if labels.find_class(&label.clone().try_into()?).is_none() {
+            missing.push(label);
+        }
+    }
+    Ok(missing)
 }
 
 impl Live {
@@ -718,8 +744,8 @@ impl Live {
         self.prepare_actor(actor, instance, &plan, settings)
     }
 
-    /// Internal events also need the principal-dependent policy classes
-    /// when no viewer has opened the destination instance.
+    /// Registers the audiences that a projection for `actor` needs. Nobody may have
+    /// opened a page of the instance yet.
     fn prepare_actor(
         mut self,
         actor: commonfabric_core_store::events::PrincipalId,
@@ -727,27 +753,11 @@ impl Live {
         plan: &InstancePlan,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        let name = did(&actor.0);
         if plan.plan.policies.is_empty() {
             return Ok(self);
         }
-        let bindings = self
-            .reader
-            .borrow_mut()
-            .read(|s| s.bindings(Id::from_bytes(instance)))?;
         let mut labels = LabelStore::open(self.core.store())?;
-        let Some(roles) = inputs::roles(&plan.plan, &bindings, Some(&labels)) else {
-            return Ok(self);
-        };
-        let mut missing = Vec::new();
-        for def in plan.plan.policies.values() {
-            let Ok(label) = crate::exec_core::audience(def, &name, &roles) else {
-                continue;
-            };
-            if labels.find_class(&label.clone().try_into()?).is_none() {
-                missing.push(label);
-            }
-        }
+        let missing = self.missing_audiences(actor, instance, plan, &labels)?;
         if !missing.is_empty() {
             let mut store = self.core.into_store()?;
             labels.write(&mut store, |tx| {
@@ -766,6 +776,29 @@ impl Live {
             settings.configure(&mut self.core);
         }
         Ok(self)
+    }
+
+    /// The [`unregistered_audiences`] of an instance, with the bindings that `plan` reads.
+    fn missing_audiences(
+        &self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        instance: [u8; 32],
+        plan: &InstancePlan,
+        labels: &LabelStore,
+    ) -> HostResult<Vec<commonfabric_core_kernel::Label>> {
+        if plan.plan.policies.is_empty() {
+            return Ok(vec![]);
+        }
+        let id = Id::from_bytes(instance);
+        let bindings = match &plan.branch {
+            // The projection reports that these bindings cannot be read.
+            Some((view, _)) => match self.core.bindings_at(actor, id, view.base_batch) {
+                Ok(bindings) => bindings,
+                Err(_) => return Ok(vec![]),
+            },
+            None => self.reader.borrow_mut().read(|s| s.bindings(id))?,
+        };
+        unregistered_audiences(&plan.plan, &bindings, actor, labels)
     }
 
     /// Reserves application ingress under the exclusive space turn when the
@@ -790,6 +823,7 @@ impl Live {
             request: None,
             live: Some(self),
             core: Some(&self.core),
+            store: self.core.store(),
             reader: &self.reader,
             application: &self.application,
             generation: self.generation,

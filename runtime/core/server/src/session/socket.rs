@@ -261,6 +261,7 @@ fn authenticate(
             (lease.first_drawing, session::FIRST_DRAWING),
             (lease.list_reason, "list-reason"),
             (lease.release_session, session::RELEASE_SESSION),
+            (lease.parts, session::PARTS),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
                 offers.push(name.into());
@@ -1034,6 +1035,7 @@ pub(crate) fn register(
     verified.restore_gap = lease.restore_gap;
     verified.mount_reuse = lease.mount_reuse;
     verified.list_reason = lease.list_reason;
+    verified.parts = lease.parts;
     verified.description_suffix_bytes = description_suffix_bytes(lease.signed);
     // A session with no welcome, as a routed one, has no interaction
     // binding, so nothing it signs verifies.

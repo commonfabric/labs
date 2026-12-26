@@ -383,6 +383,7 @@ impl Read<'_> {
             // each stored pattern reference comes from, the parts that failed,
             // and the values that the tab holds for each drawn instance.
             project_children,
+            opens_parts,
             missing_requests,
             applied,
             member_interfaces,
@@ -448,6 +449,7 @@ impl Read<'_> {
         } = self;
         let elsewhere = *join_responses
             || *project_children
+            || *opens_parts
             || !missing_requests.is_empty()
             || !applied.is_empty()
             || !member_interfaces.is_empty()
@@ -545,6 +547,7 @@ impl Read<'_> {
                 .selection
                 .directory
                 .is_some(),
+            (self.roots.sessions.get(&self.actor.id)).is_some_and(|s| s.parts),
         )?;
         cold.controls.clone_from(&demand.controls);
         cold.deferred.clone_from(&demand.deferred);
@@ -1207,7 +1210,8 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            let mounts = if demand.project_children {
+            let mut parts = Default::default();
+            let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
                 let complete = std::cell::OnceCell::new();
@@ -1237,6 +1241,7 @@ impl Read<'_> {
                     &display,
                     self.host.publication.role_revision,
                 );
+                let draws = demand.project_children;
                 let mut children = mounts::Windows {
                     owners: Some(owners),
                     previous,
@@ -1246,7 +1251,7 @@ impl Read<'_> {
                     applied: &mut applied,
                     places: Default::default(),
                 };
-                mounts::collect(
+                parts = mounts::collect(
                     &mut children,
                     &evaluator,
                     request,
@@ -1256,12 +1261,13 @@ impl Read<'_> {
                     &mounts::Roster::new(&with_members),
                 )
                 .ok_or("Child projection unavailable")?;
-                Some(children.places)
+                draws.then_some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
                 None
             };
+            views::release_parts(&mut result, &parts);
             self.release_links(
                 plan,
                 &mut result,
@@ -1563,6 +1569,7 @@ impl ExecSpaceCore {
             subscription.clone(),
             &policy,
             installation.selection.directory.is_some(),
+            (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
         )?;
         // These inputs have no historical representation in the row log. Whether
         // an instance input is set does not decide this, because a reconnecting
@@ -1572,6 +1579,7 @@ impl ExecSpaceCore {
             || demand.reads_members
             || plan.reads_membership()
             || demand.project_children
+            || demand.opens_parts
             || demand.join_responses
             || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())

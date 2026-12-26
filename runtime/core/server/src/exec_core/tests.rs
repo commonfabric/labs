@@ -235,7 +235,7 @@ impl NestedProvider {
             window: Default::default(),
         };
         let policy = BrowserPolicy::default();
-        Demand::new(assets, &self.root, subscription, &policy, false).unwrap()
+        Demand::new(assets, &self.root, subscription, &policy, false, false).unwrap()
     }
 }
 
