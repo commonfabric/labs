@@ -673,6 +673,23 @@ pub enum Command {
     #[command(subcommand)]
     /// Manage signed delegations in the home space
     Delegation(Delegation),
+    #[command(subcommand)]
+    /// Verify signed records from standard input, without a key or a connection
+    Verify(Verify),
+}
+
+#[derive(Subcommand)]
+pub enum Verify {
+    /// Verify a server's description and print what it signed
+    Description {
+        /// The host and port that the description was fetched from
+        #[arg(value_hint = clap::ValueHint::Hostname)]
+        authority: String,
+        /// DID of the deployment that must have signed it
+        deployment: String,
+    },
+    /// Verify the release histories of a stream of JSON listings
+    Releases,
 }
 
 fn parse_json(s: &str) -> Result<Value, String> {
