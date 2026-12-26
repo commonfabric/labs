@@ -56,7 +56,7 @@ type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) mod calls;
 mod issues;
 pub(super) use issues::Settled;
-pub(in crate::directory) use issues::{RuleKey, RuleRetry};
+pub(in crate::directory) use issues::{ISSUE_SCANS, RuleKey, RuleRetry};
 
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {

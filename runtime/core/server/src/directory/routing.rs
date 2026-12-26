@@ -169,8 +169,6 @@ pub(crate) struct Peer {
     staged: Mutex<PeerStages>,
     capacity: Arc<Semaphore>,
     pub(super) subs: Mutex<BTreeMap<u32, Vec<u8>>>,
-    /// The instances and views with a timer for events that a read caused.
-    held_reads: Mutex<std::collections::BTreeSet<(SpaceId, u32)>>,
     pub(super) rooms:
         Mutex<std::collections::BTreeSet<commonfabric_core_abi::collaborative::Editor>>,
     /// How many refused events the session has logged. The streams of a
@@ -277,7 +275,6 @@ impl Peer {
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
                 closed: CancellationToken::new(),
                 subs: Mutex::default(),
-                held_reads: Mutex::default(),
                 rooms: Mutex::default(),
                 refusals_logged: Default::default(),
             }),
@@ -1404,17 +1401,12 @@ pub(super) enum HeldBy {
     Read {
         instance: SpaceId,
         view: commonfabric_core_ir::plan::ViewId,
+        session: SpaceId,
     },
 }
 
-impl HeldBy {
-    /// Lets the next read of the view start a timer.
-    fn release(self, session: &Weak<Peer>) {
-        if let (Self::Read { instance, view }, Some(peer)) = (self, session.upgrade()) {
-            peer.held_reads.lock().unwrap().remove(&(instance, view.0));
-        }
-    }
-}
+/// The space, the instance and the view that a session read.
+pub(super) type HeldRead = (SpaceId, SpaceId, u32, SpaceId);
 
 enum HeldRetry {
     Done,
@@ -4297,10 +4289,52 @@ impl Shared {
         (instance, view): (SpaceId, commonfabric_core_ir::plan::ViewId),
         at: u64,
     ) {
-        if peer.held_reads.lock().unwrap().insert((instance, view.0)) {
-            let held = HeldBy::Read { instance, view };
+        let session = peer.id;
+        let read = (id, instance, view.0, session);
+        let mut timers = self.held_reads.lock().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(timer) = timers.entry(read) {
+            timer.insert(Arc::downgrade(peer));
+            let held = HeldBy::Read {
+                instance,
+                view,
+                session,
+            };
             self.schedule_issue(id, held, at, Arc::downgrade(peer));
         }
+    }
+
+    /// Lets the next read of the view start a timer.
+    fn end_timer(&self, id: SpaceId, held: HeldBy) {
+        if let HeldBy::Read {
+            instance,
+            view,
+            session,
+        } = held
+        {
+            let read = (id, instance, view.0, session);
+            self.held_reads.lock().unwrap().remove(&read);
+        }
+    }
+
+    /// Whether an open session will send the events that a read of `writer` left
+    /// in `instance`.
+    pub(super) fn waits_to_send(
+        &self,
+        (space, instance): (SpaceId, SpaceId),
+        writer: &RuleWriter,
+    ) -> bool {
+        let first = (space, instance, 0, [0; 32]);
+        let last = (space, instance, u32::MAX, [u8::MAX; 32]);
+        let timers = self.held_reads.lock().unwrap();
+        let mut sessions = timers.range(first..=last).map(|(_, session)| session);
+        sessions.any(|session| {
+            session.upgrade().is_some_and(|peer| {
+                // Sending checks the authority itself. The provider can block, and
+                // this lock is that of all spaces.
+                peer.registry.registered(&peer.token)
+                    && RuleWriter::new(peer.session.principal, Some(&peer)) == *writer
+            })
+        })
     }
 
     /// Tries at `at` to send the events that wait for their allowance or for a
@@ -4324,7 +4358,7 @@ impl Shared {
                     } => turn,
                 };
                 let Some(mut turn) = turn else {
-                    return held.release(&writer);
+                    return shared.end_timer(id, held);
                 };
                 let host = shared.clone();
                 let session = writer.clone();
@@ -4332,7 +4366,7 @@ impl Shared {
                     let retry = host.send_held(&mut turn, id, held, &session, at);
                     // A read that follows this turn starts a timer of its own.
                     if matches!(retry, Ok(HeldRetry::Done) | Err(_)) {
-                        held.release(&session);
+                        host.end_timer(id, held);
                     }
                     let live = turn.slot.live.as_ref();
                     if live.is_some_and(|l| l.application.pending) {
@@ -4362,7 +4396,7 @@ impl Shared {
                         return crate::auth::log_error("Cannot retry deferred issue", error);
                     }
                     Err(error) => {
-                        held.release(&writer);
+                        shared.end_timer(id, held);
                         return crate::auth::log_error("Deferred issue task failed", error);
                     }
                 }
@@ -4378,8 +4412,7 @@ impl Shared {
         session: &Weak<Peer>,
         at: u64,
     ) -> HostResult<HeldRetry> {
-        // A person who left sends the event with their next read, unless the
-        // event is bound to the session that ended.
+        // A person who left sends the event with their next read.
         let peer = session.upgrade();
         let reader = peer.as_ref().filter(|p| p.active());
         if matches!(held, HeldBy::Read { .. }) && reader.is_none() {
@@ -4397,7 +4430,7 @@ impl Shared {
         }
         let ingress = match (held, reader) {
             (HeldBy::Commit(ingress), _) => ingress,
-            (HeldBy::Read { instance, view }, Some(peer)) => {
+            (HeldBy::Read { instance, view, .. }, Some(peer)) => {
                 let next = self.fire_read(&mut turn.slot, peer, instance, view)?;
                 return Ok(next.map_or(HeldRetry::Done, HeldRetry::At));
             }
@@ -7013,28 +7046,47 @@ pub(super) mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
-        use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Counts how often it is asked whether a delegation is revoked.
+    #[derive(Default)]
+    struct Counted(std::sync::atomic::AtomicUsize);
 
-        #[derive(Default)]
-        struct Counted(AtomicUsize);
-        impl crate::lifecycle::chain::Revocations for Counted {
-            fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                Some(false)
-            }
-            fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
-                unreachable!()
-            }
+    impl Counted {
+        fn checks(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
         }
 
+        fn host(self: &Arc<Self>) -> HostResult<Deployment> {
+            let mut config = crate::lifecycle::SessionConfig::default();
+            config.delegations.as_mut().unwrap().revocations = self.clone();
+            Deployment::new(SigningKey::from_seed(&[1; 32]), config)
+        }
+    }
+
+    impl crate::lifecycle::chain::Revocations for Counted {
+        fn revoked(
+            &self,
+            _: &commonfabric_core_identity::MlDsa65Did,
+            _: commonfabric_core_identity::DelegationId,
+            _: &commonfabric_core_identity::MlDsa65Did,
+        ) -> Option<bool> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(false)
+        }
+
+        fn record(
+            &self,
+            _: &commonfabric_core_identity::MlDsa65Did,
+            _: &commonfabric_core_identity::Target,
+        ) -> HostResult<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delivery_graph_asks_no_revocation_provider() -> HostResult<()> {
         // The graph holds the watcher lock, and the provider can block.
         let provider = Arc::new(Counted::default());
-        let mut config = crate::lifecycle::SessionConfig::default();
-        config.delegations.as_mut().unwrap().revocations = provider.clone();
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), config)?;
+        let host = provider.host()?;
         let (lease, peer, _output) = connect_writer(&host, AuthorityCase::Delegate);
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::open(dir.path(), Default::default())?;
@@ -7046,16 +7098,43 @@ pub(super) mod tests {
             [((consumer, peer.id), Arc::downgrade(&peer))].into(),
         );
 
-        let checks = provider.0.load(Ordering::Relaxed);
+        let checks = provider.checks();
         assert_ne!(checks, 0);
         let (ranks, _) = shared.delivery_graph(source, false)?;
         assert_eq!(ranks, [[(consumer, [source].into())].into()]);
-        assert_eq!(provider.0.load(Ordering::Relaxed), checks);
+        assert_eq!(provider.checks(), checks);
 
         // A session that has ended watches nothing.
         drop(lease);
         assert!(shared.delivery_graph(source, false)?.0.is_empty());
         assert!(shared.watchers.lock().unwrap()[&source].is_empty());
+        Ok(())
+    }
+
+    /// All spaces share the lock on the sessions that wait to send the events of
+    /// a read, and the provider can block.
+    #[tokio::test]
+    async fn finding_who_waits_to_send_asks_no_revocation_provider() -> HostResult<()> {
+        let provider = Arc::new(Counted::default());
+        let host = provider.host()?;
+        let (lease, peer, _output) = connect_writer(&host, AuthorityCase::Delegate);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(dir.path(), Default::default())?;
+        let shared = &directory.shared;
+        let (space, instance) = ([5; 32], [6; 32]);
+        let writer = RuleWriter::new(peer.session.principal, Some(&peer));
+        let read = (space, instance, 0, peer.id);
+        let mut timers = shared.held_reads.lock().unwrap();
+        timers.insert(read, Arc::downgrade(&peer));
+        drop(timers);
+
+        let checks = provider.checks();
+        assert_ne!(checks, 0);
+        assert!(shared.waits_to_send((space, instance), &writer));
+        assert_eq!(provider.checks(), checks);
+
+        drop(lease);
+        assert!(!shared.waits_to_send((space, instance), &writer));
         Ok(())
     }
 
@@ -15776,7 +15855,7 @@ export const Form=pattern((s:PatternState<State>)=>({
     }
 
     #[tokio::test]
-    async fn a_revoked_writers_deferred_key_stays_pinned_after_refusal() -> HostResult<()> {
+    async fn the_held_run_of_a_revoked_writer_is_refused() -> HostResult<()> {
         check_local_retry(LocalRetry::Revoke, Call::Agent).await
     }
 
@@ -16438,7 +16517,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let times = sent(&turn)?;
         assert_eq!(times.len(), 3, "{times:?}");
         assert!(times[0] < times[1] && times[1] < times[2], "{times:?}");
-        assert!(second.held_reads.lock().unwrap().is_empty());
+        assert!(shared.held_reads.lock().unwrap().is_empty());
         Ok(())
     }
 
@@ -16510,6 +16589,727 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let (_, _, left) = held(&turn)?;
         assert_eq!(left.targets.len(), 1);
         assert!(left.writer == scan.writer);
+        Ok(())
+    }
+
+    /// The runs of an agent work for the person whose act asked for them, with
+    /// the limits of that session. It ends while some of them wait for their
+    /// allowance, and nothing lends them its authority any more (XSPACE-70).
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_is_refused_after_its_session_has_ended() -> HostResult<()> {
+        check_refused_run(Held::Ended).await
+    }
+
+    /// The server stops after the first refusal. After its restart, the call of the
+    /// creator that waits for the refused run still reads the error.
+    #[tokio::test]
+    async fn a_refused_run_has_its_effects_after_a_stop() -> HostResult<()> {
+        check_refused_run(Held::Stopped).await
+    }
+
+    /// A change of another space asked for the runs, and a later change there took
+    /// its place while one of them waited (VIEW-95).
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_is_refused_after_a_later_change() -> HostResult<()> {
+        check_refused_run(Held::Overtaken).await
+    }
+
+    /// The later change is there before the retry of the one that it replaces.
+    #[tokio::test]
+    async fn a_held_run_of_an_agent_is_refused_with_the_change_it_waited_for() -> HostResult<()> {
+        check_refused_run(Held::Replaced).await
+    }
+
+    /// The rules do not run for the later change either, because the rows already
+    /// have another one. That is recorded beside the refused runs (VIEW-90).
+    #[tokio::test]
+    async fn a_change_whose_runs_never_start_is_recorded_after_the_earlier_ones() -> HostResult<()>
+    {
+        check_refused_run(Held::Unrun).await
+    }
+
+    /// A later change adds a row while runs of an earlier one wait to be refused.
+    /// Its run uses the allowance first, so the change after it does not refuse it.
+    /// It also counts from its own change: the earlier one came from a chain that
+    /// has reached the limit (VIEW-70).
+    #[tokio::test]
+    async fn a_run_of_a_later_change_starts_before_the_earlier_ones_are_refused() -> HostResult<()>
+    {
+        check_refused_run(Held::Followed).await
+    }
+
+    /// A server that did not store the calls of the runs that wait has stopped.
+    /// Nothing says how these read as errors. They still work only for the person
+    /// who asked for them, and the next change of another person starts no run but
+    /// its own.
+    #[tokio::test]
+    async fn a_run_that_an_older_server_held_works_for_nobody_else() -> HostResult<()> {
+        check_refused_run(Held::Older).await
+    }
+
+    /// Evaluates the first commit whose events wait for their allowance, when that
+    /// renews and without the session that made the commit.
+    fn retry_held(shared: &Shared, turn: &mut Turn) -> HostResult<()> {
+        turn.slot.update(|mut live| {
+            let deadlines = &live.application.issue_deadlines;
+            let (&ingress, &at) = deadlines.first_key_value().unwrap();
+            live.application.issue_time = Some(at);
+            let retried = live.drain_issue_scan(Some(ingress), None, &shared.policy)?;
+            Ok(retried.0)
+        })
+    }
+
+    /// Why a run that waits for its allowance does not start.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Held {
+        Ended,
+        Followed,
+        Older,
+        Overtaken,
+        Replaced,
+        /// The server stops after a refusal, before the calls that read its error
+        /// have run.
+        Stopped,
+        /// The change is replaced, and the rules do not run for the later change either.
+        Unrun,
+    }
+
+    /// Two of four runs start, or one of three if they all belong to one commit.
+    /// The other ones read as errors, and the calls of the creator that wait for
+    /// them see that. A refusal uses the allowance as a run does, so each one waits
+    /// for an interval of its own.
+    async fn check_refused_run(held: Held) -> HostResult<()> {
+        use super::super::catalog::PendingRule;
+        use commonfabric_core_store::{members::Subject, schema::Value};
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let id = SigningKey::from_seed(&[3; 32]).did().digest();
+        let (lease, limited, _out_b) = connect_as(&host, AuthorityCase::Within(id), 5);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,agent,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; told:Default<{note:string}[],[]>}
+const one=handler<void,State>((_,s)=>{s.tasks.push({text:"a"});});
+const all=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
+const tell=handler<{text:string},State>(({text},s)=>{s.told.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const tellTask=tell(s);
+ return {one:one(s),all:all(s),tellTask,
+ tasks:s.tasks.map(task=>{
+  const run=agent<string>({prompt:task.text});
+  const told=once(tellTask,run.pending?undefined:{text:task.text});
+  return {pending:told.pending};
+ })};
+});"#;
+        let personal = commonfabric_core_exec::firing::personal;
+        let space = RuleSpace::install(&directory, &first, code, |plan| {
+            let mut rules = plan.rules.values_mut();
+            let run = rules.find(|rule| personal(&rule.principal)).unwrap();
+            run.budget.effects = 1;
+            run.budget.interval_seconds = 1;
+        })
+        .await?;
+        let member = Subject::Principal(limited.session.principal);
+        space.admit(dir.path(), &[(member, Role::Writer)])?;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        let mut rules = space.plan.rules.iter();
+        let (run, _) = rules.find(|(_, rule)| personal(&rule.principal)).unwrap();
+        let (runs, told) = (space.key(run.0), space.relation("note"));
+        // The error of each run that no longer waits, and how many of them the
+        // creator's calls have seen.
+        let read = |turn: &Turn| -> HostResult<(Vec<Value>, usize)> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let mut errors = Vec::new();
+            for row in store.read(|s| s.scan_relation(runs))? {
+                let person = Value::Bytes(limited.session.principal.0.to_vec());
+                assert_eq!(row.fields[&7], person);
+                let Value::Record(output) = &row.fields[&11] else {
+                    panic!("{row:?}")
+                };
+                assert_eq!(output[&1], Value::Bool(false));
+                errors.push(output[&0].clone());
+            }
+            errors.sort_by_key(|error| format!("{error:?}"));
+            Ok((errors, store.read(|s| s.scan_relation(told))?.len()))
+        };
+        // The server has no agent, so a run that starts ends at once.
+        let reason = match held {
+            Held::Ended | Held::Stopped => "session",
+            _ => "unavailable",
+        };
+        let [started, refused] = ["policy", reason].map(|reason| Value::text(&reason.into()));
+        if matches!(
+            held,
+            Held::Followed | Held::Overtaken | Held::Replaced | Held::Unrun
+        ) {
+            space.submit(shared, &mut turn, 1, &limited, "one")?;
+            space.copies(shared, &mut turn, space.relation("text"), 0..3, true)?;
+            let cause = |id| PendingRule {
+                id,
+                consumer: space.id,
+                cut: RuleCut {
+                    source: [9; 32],
+                    generation: 0,
+                    position: 1,
+                },
+                writer: RuleWriter::new(limited.session.principal, Some(&limited)),
+                depth: match (held, id) {
+                    (Held::Followed, 7) => commonfabric_core_exec::firing::HOP_LIMIT - 1,
+                    _ => 0,
+                },
+            };
+            let replace = |turn: &mut Turn, id: i64| {
+                let replace = |live: Live| live.replace_causes(&[cause(id)], &cause(id + 1));
+                turn.slot.update(replace)
+            };
+            let turns = [[9; 32]].into();
+            // Returns whether something is left for a later interval.
+            let fire = |turn: &mut Turn, id, current, interval: u64| -> HostResult<bool> {
+                let mut left = None;
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(start + interval * 2_000);
+                    let peer = Some(&*limited);
+                    let live =
+                        live.fire_space_issues(&cause(id), peer, current, &turns, &shared.policy)?;
+                    left = live.1;
+                    Ok(live.0)
+                })?;
+                Ok(left.is_some())
+            };
+            assert!(fire(&mut turn, 7, true, 1)?);
+            if held == Held::Followed {
+                replace(&mut turn, 7)?;
+                space.copies(shared, &mut turn, space.relation("text"), 3..4, true)?;
+                // The changed space is in use at first. That leaves the allowance
+                // to the run.
+                let mut busy = BTreeSet::new();
+                turn.slot.update(|mut live| {
+                    live.application.issue_time = Some(start + 4_000);
+                    let (none, peer) = (BTreeSet::new(), Some(&*limited));
+                    let live =
+                        live.fire_space_issues(&cause(8), peer, false, &none, &shared.policy)?;
+                    busy = live.2;
+                    Ok(live.0)
+                })?;
+                assert_eq!(busy, turns);
+                assert_eq!(read(&turn)?.0.len(), 2);
+                assert!(fire(&mut turn, 8, true, 2)?);
+                replace(&mut turn, 8)?;
+                assert!(fire(&mut turn, 9, true, 3)?);
+                assert!(!fire(&mut turn, 9, true, 4)?);
+                let errors = [vec![started; 3], vec![refused; 2]].concat();
+                // The earlier change has reached the limit with its runs, so the
+                // calls that wait for these are refused. Those of the first
+                // commit and of the later change are not.
+                assert_eq!(read(&turn)?, (errors, 2));
+                return Ok(());
+            }
+            let mut errors = vec![started; 2];
+            assert_eq!(read(&turn)?, (errors.clone(), 2));
+            let (id, current) = match held {
+                Held::Replaced => (8, true),
+                Held::Unrun => (8, false),
+                _ => (7, false),
+            };
+            if id == 8 {
+                replace(&mut turn, 7)?;
+            }
+            assert!(fire(&mut turn, id, current, 1)?);
+            assert_eq!(read(&turn)?, (errors.clone(), 2));
+            let unrun = held == Held::Unrun;
+            for (interval, left) in [(2, true), (3, unrun)] {
+                assert_eq!(fire(&mut turn, id, current, interval)?, left);
+                errors.push(refused.clone());
+                assert_eq!(read(&turn)?, (errors.clone(), errors.len()));
+            }
+            // How often the log says that the rules did not run for a change.
+            let recorded = |turn: &Turn| {
+                use crate::directory::application::ISSUE_SCANS;
+                use commonfabric_core_store::{events::EventTarget, log};
+                use rusqlite::types::ValueRef;
+                let store = turn.slot.live.as_ref().unwrap().core.store();
+                store.read(|s| {
+                    let head = s.image_positions()?;
+                    let mut count = 0;
+                    for batch in 1..=head.batch {
+                        let record = log::read_batch(s, head.generation, batch)?.unwrap();
+                        let scans = record.events.iter().filter(|event| {
+                            matches!(event.outcome, log::EventOutcome::Refused(_))
+                                && EventTarget::decode(ValueRef::Blob(&event.target))
+                                    .is_ok_and(|target| ISSUE_SCANS.contains(&target.handler))
+                        });
+                        count += scans.count();
+                    }
+                    Ok(count)
+                })
+            };
+            assert_eq!(recorded(&turn)?, 0);
+            if unrun {
+                assert!(!fire(&mut turn, id, current, 4)?);
+                assert_eq!(recorded(&turn)?, 1);
+            }
+            return Ok(());
+        }
+        space.submit(shared, &mut turn, 1, &limited, "all")?;
+        assert_eq!(read(&turn)?, (vec![started.clone()], 1));
+
+        if held == Held::Older {
+            let path = super::super::sharded_path(&dir.path().join("data"), id);
+            let db = super::super::restore::space_writer(&path.join("space.sqlite"))?;
+            let writer = RuleWriter::new(limited.session.principal, Some(&limited));
+            let pin = rmp_serde::to_vec(&(writer.actor, writer.session, &writer.proof, 1, false))?;
+            assert_eq!(db.execute("UPDATE issue_writers SET writer=?", [pin])?, 2);
+            drop((db, lease));
+            retry_held(shared, &mut turn)?;
+            assert_eq!(read(&turn)?, (vec![started], 1));
+            let live = turn.slot.live.as_mut().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
+            live.application.issue_time = Some(start + 4_000);
+            space.submit(shared, &mut turn, 1, &first, "one")?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.issue_deadlines.is_empty());
+            let rows = live.core.store().read(|s| s.scan_relation(runs))?;
+            let people = [&limited, &first];
+            let people = people.map(|peer| Value::Bytes(peer.session.principal.0.to_vec()));
+            let of = |person: &Value| rows.iter().filter(|row| row.fields[&7] == *person).count();
+            assert_eq!(people.each_ref().map(of), [1, 1]);
+            return Ok(());
+        }
+        drop(lease);
+        let mut errors = vec![started];
+        if held == Held::Stopped {
+            // The first query of the creator's calls ends the server.
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.after_rule_read =
+                Some(Box::new(|| std::panic::resume_unwind(Box::new("stopped"))));
+            let retry = std::panic::AssertUnwindSafe(|| retry_held(shared, &mut turn));
+            assert!(std::panic::catch_unwind(retry).is_err());
+            // The timers of the space do not run beside the test.
+            shared.stop.cancel();
+            shared.reopen_fenced(turn);
+            turn = shared.turn(id).await.unwrap();
+            turn.slot.wake(shared, id)?;
+            errors.push(refused.clone());
+            assert_eq!(read(&turn)?, (errors.clone(), 1));
+            retry_held(shared, &mut turn)?;
+            assert_eq!(read(&turn)?, (errors.clone(), 2));
+            // Both calls of the creator follow a run (VIEW-70).
+            let mut rules = space.plan.rules.iter();
+            let (tell, _) = rules.find(|(_, rule)| !personal(&rule.principal)).unwrap();
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let calls = store.read(|s| s.scan_relation(space.key(tell.0)))?;
+            let depths = calls.iter().map(|call| &call.fields[&4]);
+            assert_eq!(depths.collect::<Vec<_>>(), [&Value::Int(2); 2]);
+        }
+        while errors.len() < 3 {
+            retry_held(shared, &mut turn)?;
+            errors.push(refused.clone());
+            assert_eq!(read(&turn)?, (errors.clone(), errors.len()));
+        }
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.application.issue_deadlines.is_empty());
+        Ok(())
+    }
+
+    /// A space whose creator has a Home, with a run of an agent for each task. One
+    /// run can start in a second.
+    struct RunsBesideHome {
+        host: Deployment,
+        creator: Arc<Peer>,
+        space: RuleSpace,
+        directory: super::super::Directory,
+        dir: tempfile::TempDir,
+        _connection: (crate::lifecycle::Lease, DeliveryQueue),
+    }
+
+    impl RunsBesideHome {
+        async fn install() -> HostResult<Self> {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (lease, creator, output) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            create_seeded(&directory, &creator, 2)?;
+            let code = include_str!("../../tests/fixtures/runs-beside-home.tsx");
+            let personal = commonfabric_core_exec::firing::personal;
+            let space = RuleSpace::install(&directory, &creator, code, |plan| {
+                let mut rules = plan.rules.values_mut();
+                let run = rules.find(|rule| personal(&rule.principal)).unwrap();
+                run.budget.effects = 1;
+                run.budget.interval_seconds = 1;
+            })
+            .await?;
+            // A closed Home would open again on its own after a moment.
+            let hold = std::sync::atomic::Ordering::Relaxed;
+            directory.shared.hold_fences.store(true, hold);
+            Ok(Self {
+                host,
+                creator,
+                space,
+                directory,
+                dir,
+                _connection: (lease, output),
+            })
+        }
+
+        async fn turn(&self) -> HostResult<Turn> {
+            let shared = &self.directory.shared;
+            let mut turn = shared.turn(self.space.id).await.unwrap();
+            turn.slot.wake(shared, self.space.id)?;
+            Ok(turn)
+        }
+
+        /// Closes the Home of `person`, whose address is their own.
+        async fn close_home(&self, person: &Peer) {
+            let home = person.session.principal.0;
+            let mut turn = self.directory.shared.turn(home).await.unwrap();
+            turn.slot.fence(&std::io::Error::other("The disk is full"));
+        }
+
+        async fn open_home(&self, person: &Peer) {
+            let shared = &self.directory.shared;
+            let home = person.session.principal.0;
+            shared.reopen_fenced(shared.turn(home).await.unwrap());
+            assert!(!shared.fenced(home));
+        }
+
+        /// Stops as a server does that has recorded the events of the last commit
+        /// and has not stored when it tries them again.
+        fn forget_last_scan(&self, turn: &mut Turn) -> HostResult<()> {
+            let live = turn.slot.live.as_mut().unwrap();
+            let (ingress, _) = live.application.issue_deadlines.pop_last().unwrap();
+            let db = super::super::restore::space_writer(live.core.store().path())?;
+            let sql = "DELETE FROM deferred_issue_scans WHERE ingress=?";
+            assert_eq!(db.execute(sql, [ingress])?, 1);
+            Ok(())
+        }
+
+        /// Adds three tasks within one interval, so that one run starts.
+        fn add_all(&self, turn: &mut Turn, peer: &Arc<Peer>) -> HostResult<()> {
+            let time = |turn: &mut Turn, time: Option<u64>| {
+                turn.slot.live.as_mut().unwrap().application.issue_time = time;
+            };
+            time(turn, Some(crate::lifecycle::now()));
+            self.space
+                .submit(&self.directory.shared, turn, 1, peer, "all")?;
+            time(turn, None);
+            Ok(())
+        }
+
+        /// Connects a member whose session covers this space only.
+        fn limited(&self) -> HostResult<(crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue)> {
+            use commonfabric_core_store::members::Subject;
+            let connected = connect_as(&self.host, AuthorityCase::Within(self.space.id), 5);
+            let member = Subject::Principal(connected.1.session.principal);
+            self.space
+                .admit(self.dir.path(), &[(member, Role::Writer)])?;
+            Ok(connected)
+        }
+
+        /// How many notes the events of the creator have left.
+        fn signed(&self, turn: &Turn) -> HostResult<usize> {
+            let notes = self.space.relation("note");
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            Ok(store.read(|s| s.scan_relation(notes))?.len())
+        }
+
+        /// The error of each run that no longer waits.
+        fn errors(&self, turn: &Turn) -> HostResult<Vec<commonfabric_core_store::schema::Value>> {
+            use commonfabric_core_store::schema::Value;
+            let mut rules = self.space.plan.rules.iter();
+            let personal = commonfabric_core_exec::firing::personal;
+            let (run, _) = rules.find(|(_, rule)| personal(&rule.principal)).unwrap();
+            let runs = self.space.key(run.0);
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let rows = store.read(|s| s.scan_relation(runs))?;
+            let mut errors: Vec<_> = rows
+                .iter()
+                .map(|row| match &row.fields[&11] {
+                    Value::Record(output) => output[&0].clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            errors.sort_by_key(|error| format!("{error:?}"));
+            Ok(errors)
+        }
+
+        /// Lets the server go on by itself until `done`.
+        async fn until(&self, done: impl Fn(&Turn) -> HostResult<bool>) -> HostResult<()> {
+            let reached = async {
+                while !done(&self.turn().await?)? {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Ok(())
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(60), reached).await?
+        }
+
+        /// Whether no commit waits, and none has left an event behind.
+        fn settled(&self, turn: &Turn) -> HostResult<bool> {
+            let live = turn.slot.live.as_ref().unwrap();
+            if !live.application.issue_deadlines.is_empty() {
+                return Ok(false);
+            }
+            let db = rusqlite::Connection::open(live.core.store().path())?;
+            for table in ["issue_sources", "deferred_issue_scans"] {
+                let sql = format!("SELECT 1 FROM {table}");
+                assert!(!db.prepare(&sql)?.exists([])?, "{table}");
+            }
+            Ok(true)
+        }
+    }
+
+    /// A commit waits for the Home of the creator, which is closed, and for the
+    /// allowance of runs that can only be refused, because the session has ended
+    /// that asked for them. The closed Home does not hold up the refusals.
+    #[tokio::test]
+    async fn runs_are_refused_while_their_commit_waits_for_a_closed_home() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let test = RunsBesideHome::install().await?;
+        let shared = &test.directory.shared;
+        let (lease, limited, _output) = test.limited()?;
+        test.close_home(&test.creator).await;
+        let mut turn = test.turn().await?;
+        test.add_all(&mut turn, &limited)?;
+        // The server has no agent, so a run that starts ends at once.
+        let [started, refused] = ["policy", "session"].map(|error| Value::text(&error.into()));
+        assert_eq!(test.errors(&turn)?, std::slice::from_ref(&started));
+        drop((lease, turn));
+
+        test.until(|turn| Ok(test.errors(turn)?.len() == 3)).await?;
+        let turn = test.turn().await?;
+        assert_eq!(test.errors(&turn)?, [started, refused.clone(), refused]);
+        assert!(shared.fenced(test.creator.session.principal.0));
+        assert_eq!(test.signed(&turn)?, 0);
+        let live = turn.slot.live.as_ref().unwrap();
+        assert_eq!(live.application.issue_deadlines.len(), 1);
+        drop(turn);
+
+        test.open_home(&test.creator).await;
+        test.until(|turn| Ok(test.signed(turn)? == 1 && test.settled(turn)?))
+            .await
+    }
+
+    /// As before, and a change of another space asked for the runs.
+    #[tokio::test]
+    async fn runs_are_refused_while_another_rule_of_the_change_waits_for_a_home() -> HostResult<()>
+    {
+        use super::super::catalog::PendingRule;
+        use commonfabric_core_store::schema::Value;
+        let test = RunsBesideHome::install().await?;
+        let (space, shared) = (&test.space, &test.directory.shared);
+        let (lease, limited, _output) = test.limited()?;
+        test.close_home(&test.creator).await;
+        let mut turn = test.turn().await?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        space.submit(shared, &mut turn, 1, &limited, "one")?;
+        space.copies(shared, &mut turn, space.relation("text"), 0..3, true)?;
+        let cause = PendingRule {
+            id: 7,
+            consumer: space.id,
+            cut: RuleCut {
+                source: [9; 32],
+                generation: 0,
+                position: 1,
+            },
+            writer: RuleWriter::new(limited.session.principal, Some(&limited)),
+            depth: 0,
+        };
+        let turns = [[9; 32]].into();
+        let fire = |turn: &mut Turn, peer: Option<&Peer>, interval: u64| -> HostResult<()> {
+            turn.slot.update(|mut live| {
+                live.application.issue_time = Some(start + interval * 2_000);
+                let fired = live.fire_space_issues(&cause, peer, true, &turns, &shared.policy)?;
+                // The rule of the creator waits in every case.
+                assert!(fired.1.is_some());
+                Ok(fired.0)
+            })
+        };
+        let [started, refused] = ["policy", "session"].map(|error| Value::text(&error.into()));
+        let mut errors = vec![started; 2];
+        fire(&mut turn, Some(&limited), 1)?;
+        assert_eq!(test.errors(&turn)?, errors);
+        drop(lease);
+        for interval in [2, 3] {
+            fire(&mut turn, None, interval)?;
+            errors.push(refused.clone());
+            assert_eq!(test.errors(&turn)?, errors);
+        }
+        Ok(())
+    }
+
+    /// The server stops after a commit had recorded its runs and before it has
+    /// stored when it tries them again. The session that asked for them ends with
+    /// the server, so nobody can start them, and each call reads as an error.
+    #[tokio::test]
+    async fn recorded_runs_are_refused_when_a_stop_has_ended_their_session() -> HostResult<()> {
+        use commonfabric_core_store::schema::Value;
+        let test = RunsBesideHome::install().await?;
+        let shared = &test.directory.shared;
+        let (lease, limited, _output) = test.limited()?;
+        let mut turn = test.turn().await?;
+        test.add_all(&mut turn, &limited)?;
+        assert_eq!(test.errors(&turn)?.len(), 1);
+        test.forget_last_scan(&mut turn)?;
+        drop(lease);
+        turn.slot
+            .update(|live| Ok(live.drain_issues(None, &shared.policy)?.0))?;
+        drop(turn);
+        test.until(|turn| Ok(test.errors(turn)?.len() == 3 && test.settled(turn)?))
+            .await?;
+        let [started, refused] = ["policy", "session"].map(|error| Value::text(&error.into()));
+        let errors = test.errors(&test.turn().await?)?;
+        assert_eq!(errors, [started, refused.clone(), refused]);
+        Ok(())
+    }
+
+    /// The server has stopped as before, and the next commit removes the tasks.
+    /// Nothing is left of the runs that have not started.
+    #[tokio::test]
+    async fn recorded_runs_that_are_not_due_after_a_stop_are_given_up() -> HostResult<()> {
+        let test = RunsBesideHome::install().await?;
+        let (space, shared) = (&test.space, &test.directory.shared);
+        let mut turn = test.turn().await?;
+        test.add_all(&mut turn, &test.creator)?;
+        assert_eq!(test.errors(&turn)?.len(), 1);
+        test.forget_last_scan(&mut turn)?;
+        space.submit(shared, &mut turn, 2, &test.creator, "clear")?;
+        assert!(test.settled(&turn)?);
+        assert_eq!(test.errors(&turn)?.len(), 0);
+        Ok(())
+    }
+
+    /// The first read is that of a session with limits. Two events wait for their
+    /// allowance, and another session of the same person leaves them to the first
+    /// one while that is open. It evaluates its read again when the allowance
+    /// renews, and sends an event once the first session has ended.
+    #[tokio::test]
+    async fn a_read_sends_the_event_that_an_ended_session_left() -> HostResult<()> {
+        check_left_event(LeftBy::Read).await
+    }
+
+    /// A read can send the event of a call in the user scope, so it is not refused
+    /// when the session ends whose commit caused it.
+    #[tokio::test]
+    async fn a_read_sends_the_event_that_the_commit_of_an_ended_session_left() -> HostResult<()> {
+        check_left_event(LeftBy::Commit).await
+    }
+
+    /// The commit also asked for runs of an agent, which are refused over several
+    /// intervals. The read does not wait for the last of them.
+    #[tokio::test]
+    async fn a_read_sends_an_event_while_runs_wait_to_be_refused() -> HostResult<()> {
+        check_left_event(LeftBy::CommitWithRuns).await
+    }
+
+    /// What left an event in the user scope when the session ended.
+    #[derive(Clone, Copy, PartialEq)]
+    enum LeftBy {
+        Read,
+        Commit,
+        CommitWithRuns,
+    }
+
+    async fn check_left_event(left_by: LeftBy) -> HostResult<()> {
+        use commonfabric_core_store::members::Subject;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, _out_a) = connect(&host);
+        let id = SigningKey::from_seed(&[3; 32]).did().digest();
+        let (lease, limited, _out_b) = connect_as(&host, AuthorityCase::Within(id), 5);
+        let (_c, person, _out_c) = connect_as(&host, AuthorityCase::Direct, 5);
+        assert!(person.session.principal == limited.session.principal);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,once,agent,type PatternState,type Default,type PerUser} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; seen:Default<{note:string}[],[]>}
+const add=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
+const see=handler<{text:string},State>(({text},s)=>{s.seen.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const seeTask=see(s);
+ return {add:add(s),seeTask,tasks:s.tasks.map(task=>({pending:once<PerUser<boolean>>(seeTask,{text:task.text}).pending}))RUNS};
+});"#;
+        let runs = match left_by {
+            LeftBy::CommitWithRuns => {
+                ",runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))"
+            }
+            _ => "",
+        };
+        let code = code.replace("RUNS", runs);
+        let space = RuleSpace::install(&directory, &first, &code, |plan| {
+            for rule in plan.rules.values_mut() {
+                rule.budget.effects = 1;
+                rule.budget.interval_seconds = 1;
+            }
+        })
+        .await?;
+        let member = Subject::Principal(person.session.principal);
+        space.admit(dir.path(), &[(member, Role::Writer)])?;
+        let mut turn = shared.turn(id).await.unwrap();
+        turn.slot.wake(shared, id)?;
+        let start = crate::lifecycle::now();
+        turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
+        let adds = match left_by {
+            LeftBy::Read => &first,
+            _ => &limited,
+        };
+        space.submit(shared, &mut turn, 1, adds, "add")?;
+        let seen = |turn: &Turn| -> HostResult<usize> {
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            Ok(store
+                .read(|s| s.scan_relation(space.relation("note")))?
+                .len())
+        };
+        // The person who added the rows sees one of them, and waits for the others.
+        let before = seen(&turn)?;
+        let views = space.plan.views.keys();
+        // Returns whether the session evaluates its read again.
+        let read = |turn: &mut Turn, peer: &Arc<Peer>, at: u64| -> HostResult<bool> {
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.issue_time = Some(at);
+            let installed = live.instance_plan(peer, space.instance, None);
+            let mut views = views.clone();
+            let view = *views
+                .find(|view| installed.as_ref().unwrap().sends_on_read(**view))
+                .unwrap();
+            let held = shared.fire_read(&mut turn.slot, peer, space.instance, view)?;
+            if let Some(at) = held {
+                shared.schedule_read(id, peer, (space.instance, view), at);
+            }
+            Ok(held.is_some())
+        };
+        let mut sent = before;
+        if left_by == LeftBy::Read {
+            assert!(read(&mut turn, &limited, start + 2_000)?);
+            sent += 1;
+            assert_eq!(seen(&turn)?, sent);
+        }
+        assert!(read(&mut turn, &person, start + 4_000)?);
+        assert_eq!(seen(&turn)?, sent);
+        drop(lease);
+        if left_by != LeftBy::Read {
+            retry_held(shared, &mut turn)?;
+            assert_eq!(seen(&turn)?, sent);
+            let live = turn.slot.live.as_ref().unwrap();
+            let waiting = !live.application.issue_deadlines.is_empty();
+            assert_eq!(waiting, left_by == LeftBy::CommitWithRuns);
+        }
+        read(&mut turn, &person, start + 6_000)?;
+        assert_eq!(seen(&turn)?, sent + 1);
         Ok(())
     }
 
@@ -17576,7 +18376,7 @@ export const Marks=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn a_change_in_another_space_waits_for_a_rule_whose_plan_is_refused() -> HostResult<()> {
         use commonfabric_core_ir::plan::{PlanHash, RulePrincipal, Scope};
-        use commonfabric_core_store::events::EventTarget;
+        use commonfabric_core_store::{events::EventTarget, schema::Value};
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
         let dir = tempfile::tempdir()?;
@@ -17624,10 +18424,12 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
             let db = rusqlite::Connection::open(&pinned)?;
             Ok(db.query_row("SELECT count(*) FROM queued_issues", [], |r| r.get(0))?)
         };
+        let (rule, _) = space.plan.rules.iter().next().unwrap();
         // A later change of the same source replaces the one that waits, and the
-        // event of a person that waited with it is refused (VIEW-95).
+        // event of a person that waited with it is refused (VIEW-95). If a call
+        // waits for the event, it reads the refusal once the plan runs again.
         let mut cuts = Vec::new();
-        for (n, events) in [(1, 1), (2, 0), (3, 0)] {
+        for (n, events) in [(1, 2), (2, 1), (3, 1)] {
             let mut turn = shared.turn(source.id).await?;
             turn.slot.wake(shared, source.id)?;
             source.submit(shared, &mut turn, n, &first, "add")?;
@@ -17647,18 +18449,24 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
                 // The event that runs as the creator holds nothing. The next
                 // evaluation finds it again.
                 let cause = queue.pending_rules(None)?[0].id;
-                for creator in [false, true] {
+                use commonfabric_core_kernel::{FactoredLabel, Label};
+                let label = FactoredLabel::try_from(Label::default())?;
+                let call = super::super::restore::HeldCall::new(rule.0, space.instance, 0, &label)?;
+                for (marker, creator, call) in
+                    [(7, false, None), (8, true, None), (9, false, Some(call))]
+                {
                     let target = EventTarget {
                         instance: space.instance,
                         handler: 0,
-                        owning_row: Some([7 + u8::from(creator); 32]),
+                        owning_row: Some([marker; 32]),
                     };
                     super::super::restore::issue_writers(
                         &pinned,
                         None,
                         Some(cause),
                         (&writer, 0, creator),
-                        [target].into_iter(),
+                        [(target, call)],
+                        |_| false,
                     )?;
                 }
             }
@@ -17679,6 +18487,15 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
         drop(turn);
         shared.rules_rest(space.id).await;
         assert!(queue.pending_rules(None)?.is_empty());
+        assert_eq!(pins()?, 0);
+        let mut turn = shared.turn(space.id).await?;
+        turn.slot.wake(shared, space.id)?;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let rows = store.read(|s| s.scan_relation(space.key(rule.0)))?;
+        let held = Value::Bytes(vec![9; 32]);
+        let row = rows.iter().find(|row| row.fields[&1] == held).unwrap();
+        let error = Value::text(&"unavailable".into());
+        assert!(matches!(&row.fields[&11], Value::Record(output) if output[&0] == error));
         let completed = cuts
             .into_iter()
             .map(|cut| shared.completed_rule_count(cut, space.id));
@@ -21467,11 +22284,28 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
             let live = turn.slot.live.as_ref().unwrap();
             let before = live.core.store().read(|s| s.scan_relation(markers))?;
-            assert_eq!(before.len(), 1, "Only the seed should have fired");
+            let ended = matches!((case, call), (LocalRetry::Revoke, Call::Agent));
+            if ended {
+                // The call of a person without access reads as an error.
+                let held = before.iter().find(|row| row.id == key[36..]).unwrap();
+                let error = [(0, Value::text(&"role".into())), (1, Value::Bool(false))];
+                assert_eq!(held.fields[&11], Value::Record(error.into()));
+                assert_eq!(
+                    held.fields[&7],
+                    Value::Bytes(first.session.principal.0.to_vec())
+                );
+            }
+            let sent = 1 + usize::from(ended);
+            assert_eq!(before.len(), sent, "Only the seed should have fired");
             submit(&mut turn, 3, &second, "y")?;
-            if matches!((case, call), (LocalRetry::ExhaustFuel, Call::Once)) {
-                // The other member's commit finds the held event and its own.
-                // One of the two waits for the next interval.
+            let both = matches!((case, call), (LocalRetry::ExhaustFuel, Call::Once));
+            if ended || both {
+                // The other member's commit finds its own event, and the held one
+                // if that runs as the creator. The refusal or the first of the
+                // two events has used the allowance of this interval.
+                let live = turn.slot.live.as_ref().unwrap();
+                let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+                assert_eq!(rows.len(), 2);
                 turn.slot.update(|mut live| {
                     live.application.issue_time = Some(at + 2_000);
                     let held = live.application.issue_deadlines.keys().copied();
@@ -21482,6 +22316,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     }
                     Ok(live)
                 })?;
+            }
+            if both {
                 let live = turn.slot.live.as_ref().unwrap();
                 let rows = live.core.store().read(|s| s.scan_relation(markers))?;
                 assert_eq!(rows.len(), 3);
@@ -21492,8 +22328,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             let live = turn.slot.live.as_ref().unwrap();
             let rows = live.core.store().read(|s| s.scan_relation(markers))?;
-            assert_eq!(rows.len(), 2);
-            let new = rows.iter().find(|row| row.id != before[0].id).unwrap();
+            assert_eq!(rows.len(), sent + 1);
+            let new = rows
+                .iter()
+                .find(|row| before.iter().all(|old| old.id != row.id));
+            let new = new.unwrap();
             if matches!((case, call), (LocalRetry::Revoke, Call::Once)) {
                 // The second writer's commit finds both events. One of them
                 // uses up what the rule may send in this interval.
@@ -21530,6 +22369,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert_ne!(new.id, key[36..]);
             let runner = runs_as(second.session.principal);
             assert_eq!(new.fields[&7], Value::Bytes(runner.0.to_vec()));
+            if ended {
+                let pins = "SELECT 1 FROM issue_writers WHERE target=?";
+                assert!(!db.prepare(pins)?.exists([key])?);
+                return Ok(());
+            }
             let writer: Vec<u8> = db.query_row(
                 "SELECT writer FROM issue_writers JOIN issue_sources USING(target) WHERE target=?",
                 [key],
@@ -22860,6 +23704,15 @@ export const Work=pattern((s:PatternState<State>)=>{
                     Stage::Input(key, target, incoming, stamp),
                 )?;
             }
+            if deferred {
+                // The refusal waits for the next interval, as the event did. No
+                // task of the server has run yet.
+                let mut turn = reopened.shared.available(consumer).ok().unwrap();
+                turn.slot.wake(&reopened.shared, consumer)?;
+                let live = turn.slot.live.as_mut().unwrap();
+                live.application.issue_time = Some(4_000_000_000_000);
+                live.application.after_rule_read = Some(Box::new(|| ()));
+            }
             reopened.shared.tasks.close();
             reopened.shared.tasks.wait().await;
             let pending = reopened.shared.catalog.pending_rules(None)?;
@@ -22872,21 +23725,27 @@ export const Work=pattern((s:PatternState<State>)=>{
             let turn = reopened.shared.turn(consumer).await.unwrap();
             let live = turn.slot.live.as_ref().expect("startup scheduled consumer");
             if deferred {
-                let event = live
-                    .core
-                    .store()
-                    .read(|s| {
-                        let head = s.image_positions()?;
-                        commonfabric_core_store::log::read_batch(s, head.generation, head.batch)
-                    })?
-                    .unwrap()
-                    .events
-                    .remove(0);
-                assert_eq!(event.principal, first.0);
-                assert!(matches!(
-                    event.outcome,
-                    commonfabric_core_store::log::EventOutcome::Refused(_)
-                ));
+                let rule = plan.rules.keys().next().unwrap().0;
+                let markers = RelationKey {
+                    lineage,
+                    relation: commonfabric_core_ir::plan::RelationId(rule),
+                };
+                let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+                assert_eq!(rows.len(), 2);
+                // The server has no agent for the run that started. The other one
+                // was refused in the next interval, because the person may only
+                // read by then.
+                // A run starts after its rule has read the rows, and nothing read
+                // them for this one.
+                let next = Value::Int(4_000_000_000_000);
+                for (reason, refused) in [("policy", false), ("role", true)] {
+                    let row = rows.iter().find(|row| (row.fields[&6] == next) == refused);
+                    let row = row.unwrap();
+                    let error = [(0, Value::text(&reason.into())), (1, Value::Bool(false))];
+                    assert_eq!(row.fields[&7], Value::Bytes(first.0.to_vec()));
+                    assert_eq!(row.fields[&11], Value::Record(error.into()));
+                }
+                assert!(live.application.after_rule_read.is_some());
             } else {
                 assert_eq!(
                     live.core.store().read(|s| s.scan_relation(key))?[0].fields[&stamp],
