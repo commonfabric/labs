@@ -549,7 +549,8 @@ pub(crate) struct Source<'a> {
     /// The symbols declared outside every function.
     module: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
-    stable: Set<SymbolId>,
+    /// The names that nothing assigns after their declaration.
+    pub stable: Set<SymbolId>,
     /// The variables that assignments write, by the position of the assignment.
     assigned: Map<u32, SymbolId>,
     /// The variables that a function inside their own function assigns.

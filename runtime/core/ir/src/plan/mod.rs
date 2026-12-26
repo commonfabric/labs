@@ -153,6 +153,7 @@ mod query;
 #[cfg(not(target_arch = "wasm32"))]
 mod search;
 mod template;
+mod writes;
 
 pub use changes::{Changes, MAX_CALLS, MAX_CHANGE_STEPS};
 pub use exchange::*;
@@ -164,6 +165,7 @@ pub use query::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use search::{ComputedTextSearch, StoredTextSearch};
 pub use template::*;
+pub use writes::{MAX_WRITE_STEPS, Writes};
 
 identifiers!(u32;
     TypeId, RelationId, FieldId, InputId, QueryId, ViewId, ConstantId, FunctionId,
