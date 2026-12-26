@@ -1,7 +1,11 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
-import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
+import {
+  ownsActivationPath,
+  type PressRefusal,
+  ReviewPresses,
+} from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
 import { PendingSigns } from "./signs.ts";
 import { PendingEdits } from "./editing.ts";
@@ -21,7 +25,9 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import type { Reason } from "../protocol/outcome.ts";
 import { observeTransitions } from "./css.ts";
+import { describeControl } from "./described.ts";
 import type {
   DomContainer,
   DomElement,
@@ -184,6 +190,10 @@ interface List {
 
 interface Mounted {
   readonly shown: Map<HoleId, string | number | bigint | boolean>;
+
+  /** Tells a screen reader what each reviewed control discloses. */
+  readonly describe: readonly (() => void)[];
+
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -378,7 +388,12 @@ export interface RendererOptions {
   ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
-  readonly onEvent?: (event: RenderEvent) => void;
+
+  /**
+   * Receives an event. An event that the page made without a person has
+   * `current`, which says whether the element that made it is still shown.
+   */
+  readonly onEvent?: (event: RenderEvent, current?: () => boolean) => void;
   readonly onUnavailable?: (
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
@@ -407,6 +422,31 @@ export interface RendererOptions {
 
 /** The page no longer shows what the person saw when they made a gesture. */
 export const changedReview = { class: "evidence" } as const;
+
+/** A person could not see a part of what a press would have confirmed. */
+export interface UnseenReview {
+  readonly class: "evidence";
+
+  /**
+   * Whether something hides the part, or it was out of view and the page has
+   * scrolled to the control.
+   */
+  readonly unseen: "covered" | "away";
+
+  /** The text of the value. Without it, the part is the control itself. */
+  readonly value?: string;
+}
+
+/** Whether a refusal says what a person could not see. */
+export function isUnseenReview(reason: Reason): reason is UnseenReview {
+  return "unseen" in reason;
+}
+
+function refusalOf({ reason, value }: PressRefusal): Reason | UnseenReview {
+  return reason === "changed"
+    ? changedReview
+    : { class: "evidence", unseen: reason, value };
+}
 
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
@@ -452,11 +492,11 @@ export class Renderer {
     this.#root = root;
     this.#options = options;
     if (options.onReviewPress && document === globalThis.document) {
-      this.#presses = new ReviewPresses(root, () => {
+      this.#presses = new ReviewPresses(root, (refusal) => {
         options.onRefused?.({
           kind: "Refused",
           event: undefined,
-          reason: changedReview,
+          reason: refusalOf(refusal),
         });
       });
     }
@@ -539,6 +579,18 @@ export class Renderer {
       this.#presses?.validate();
     }
     return issues;
+  }
+
+  /** Removes all views and their templates, so that others can take their place. */
+  clear(): void {
+    this.#assertOpen();
+    if (this.#applying) {
+      throw new Error("Cannot clear the renderer during a batch");
+    }
+    // The controls of these signs are removed with the views.
+    this.#pendingSigns.clear();
+    for (const root of this.#roots) this.#unmount(root);
+    this.#templates.clear();
   }
 
   /** Releases mounted content, event registrations, and template blueprints. */
@@ -820,14 +872,16 @@ export class Renderer {
           (value) =>
             // An event cannot be sent while a delivery is being applied.
             queueMicrotask(() => {
-              if (this.#disposed || !this.#root.contains(element)) return;
+              const current = () =>
+                !this.#disposed && this.#root.contains(element);
+              if (!current()) return;
               this.#options.onEvent?.({
                 instance,
                 bindingIndex: change,
                 eventType,
                 handles: inputs(handles, value),
                 payload: inputs(payload, value),
-              });
+              }, current);
             }),
         ),
       );
@@ -952,6 +1006,7 @@ export class Renderer {
       drawing,
       items: new Map<ListKey, Mounted>(),
     }));
+    const describe: (() => void)[] = [];
     const slots = blueprint.slots.map((path): Slot => ({
       kind: "slot",
       anchor: atPath(fragment, path),
@@ -1051,7 +1106,25 @@ export class Renderer {
                 ) &&
                 sameDelivery();
             };
-          }));
+          }, () => ({
+            nodes: review.discloses.map((id) =>
+              // Only a real document has controls that a person can press.
+              mounted.holes.get(id)!.map(({ node }) => node as unknown as Node)
+            ),
+            texts: review.discloses.map((id) =>
+              String(mounted.shown.get(id) ?? "")
+            ),
+          })));
+          describe.push(
+            describeControl(element, () =>
+              review.discloses.flatMap((id) => {
+                const text = String(mounted.shown.get(id) ?? "").trim();
+                const nodes = mounted.holes.get(id)!
+                  .map(({ node }) => node as unknown as Node)
+                  .filter((node) => element.contains(node));
+                return text && nodes.length ? [{ text, nodes }] : [];
+              })),
+          );
         }
         if (eventType === "click") reviewedClicks.add(element);
         element.addEventListener("keydown", preventRepeatedEnter, true);
@@ -1182,6 +1255,7 @@ export class Renderer {
     fragment.insertBefore(last, null);
     const mounted: Mounted = {
       shown: new Map(),
+      describe,
       instance,
       templateKey,
       first,
@@ -1302,13 +1376,14 @@ export class Renderer {
     // A review discloses the name that the component received.
     const shape = writers.find((writer) => writer.shape)?.shape;
     const shown = accepted && shape ? restoreNames(shape, value) : value;
-    if (
-      accepted &&
-      (typeof shown === "boolean" || typeof shown === "string" ||
-        typeof shown === "number" || typeof shown === "bigint")
-    ) {
-      mounted.shown.set(hole, shown);
-    } else mounted.shown.delete(hole);
+    const next = accepted &&
+        (typeof shown === "boolean" || typeof shown === "string" ||
+          typeof shown === "number" || typeof shown === "bigint")
+      ? shown
+      : undefined;
+    if (next === undefined) mounted.shown.delete(hole);
+    else mounted.shown.set(hole, next);
+    for (const describe of mounted.describe) describe();
   }
 
   /**
@@ -1572,7 +1647,11 @@ export class Renderer {
         result?.handled ? result.value : handleValue(element, event, name),
       ];
     }));
-    const payload = Object.fromEntries(payloadNames.flatMap((name) => {
+    // The core makes the record for a handler that takes the whole `detail`.
+    const names = event.type === "cf-selection-change"
+      ? payloadNames.flatMap((name) => name === "detail" ? SELECTION : name)
+      : payloadNames;
+    const payload = Object.fromEntries(names.flatMap((name) => {
       const value = payloadValue(
         this.#options.components,
         element,
@@ -1626,9 +1705,10 @@ export class Renderer {
         );
       }
     }
-    const displayed = (event.type === "click" || event.type === "cf-submit") &&
+    if (event.type === "click" || event.type === "cf-submit") {
       this.#pendingDisplays.capture(gesture, element);
-    if (!displayed) this.#pendingSigns.capture(gesture, element, event);
+    }
+    this.#pendingSigns.capture(gesture, element, event);
     send?.(gesture);
   }
 }

@@ -11,6 +11,7 @@ import { CFChip } from "./components/cf-chip/cf-chip.ts";
 import { CFCollapsible } from "./components/cf-collapsible/cf-collapsible.ts";
 import { RowCFDragSource as CFDragSource } from "./components/cf-drag-source/row.ts";
 import { CFDropZone } from "./components/cf-drop-zone/cf-drop-zone.ts";
+import { RowCFEmptyState as CFEmptyState } from "./components/cf-empty-state/row.ts";
 import { CFFile } from "./components/cf-file/cf-file.ts";
 import { CFHeading } from "./components/cf-heading/cf-heading.ts";
 import { CFHStack } from "./components/cf-hstack/cf-hstack.ts";
@@ -53,6 +54,7 @@ export function registerRowComponents() {
     "cf-collapsible": CFCollapsible,
     "cf-drag-source": CFDragSource,
     "cf-drop-zone": CFDropZone,
+    "cf-empty-state": CFEmptyState,
     "cf-file": CFFile,
     "cf-heading": CFHeading,
     "cf-hstack": CFHStack,

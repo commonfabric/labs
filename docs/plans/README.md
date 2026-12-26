@@ -11,7 +11,7 @@ a record: archive it to `docs/history/plans/` following the procedure in
 ## Current plans
 
 - [Bring the runtime in line with its layers](runtime-layers/README.md) holds
-  fifteen plans for the places where the code and the specifications differ from
+  sixteen plans for the places where the code and the specifications differ from
   [Runtime layers](../development/runtime-layers.md). Its overview gives the
   order of the pull requests, the open decisions and what to check first.
 - [Show a change before the server answers](show-changes-at-once.md) says why

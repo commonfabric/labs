@@ -443,6 +443,12 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
+  When a handler creates a row and leaves out such a field, the row starts
+  with the field's declared default. Nobody writes that value (§8.15.4), so
+  it needs neither the named writer, nor the gesture of LANG-121, nor the
+  principal that the field's `ownerPrincipal` names. It carries no evidence
+  of them unless the event has all that the field declares. A value that the
+  handler gives, equal to the default or not, needs all of them.
 - **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
   requires `h` and a verified gesture for the action `AddNote` on the
   surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty
@@ -597,7 +603,13 @@ ends.
   given the collection holds a copy of its rows. The compiler reports a
   notice at each of these calls that no index serves, also on a copy that
   a `const` or a parameter holds. The notice says why, and what to write
-  instead. A lookup's work is the rows it returns, at any size of the
+  instead. An `includes`, and a `find`, a `findLast` or a `some` whose
+  callback only compares the row itself with a reference, looks up that one
+  row if the reference is a `const` or a field of the event. An
+  optional reference needs a test before the call that found it present. With
+  any other reference, such as `state.chosen` in the call itself, the call
+  reads every row. An `includes` and a `findLast` give no notice then.
+  A lookup's work is the rows it returns, at any size of the
   collection, so it is not work over a large collection under LANG-39. A
   handler that is sent a thousand records, looks each up by its key, and
   changes the row it finds or creates one does a thousand lookups and

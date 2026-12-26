@@ -26,12 +26,7 @@ import {
   HistoryScrubberController,
   mountHistoryScrubber,
 } from "./history-scrubber.ts";
-import {
-  acceptRowOffer,
-  joinRowSpace,
-  leaveRowSpace,
-  resumeRun,
-} from "./leave.ts";
+import { acceptRowOffer, joinRowSpace, leaveRowSpace } from "./leave.ts";
 import { type RowLocation, rowLocation } from "./location.ts";
 import { committed, membersPanel } from "./members.ts";
 import {
@@ -49,7 +44,7 @@ import {
   projectionFor,
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
-import { resumeSpaceAct } from "./space-act.ts";
+import { endDismissal, resumeInterrupted } from "./space-act.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -349,8 +344,17 @@ export interface Panels {
 /**
  * Report enrollment separately from the panel mount.
  * A queued retry can still use Home. A rejected enrollment cannot.
+ *
+ * @param connection Returns the page's connection. If the one that the page has
+ *   when the registration starts ends before it fails, there is no notice,
+ *   because the page registers again on the next connection.
  */
-export async function registrationStatus(recording: Promise<boolean>) {
+export async function registrationStatus(
+  recording: Promise<boolean>,
+  connection: () => Pick<DeviceConnection, "socket"> | undefined = () =>
+    undefined,
+) {
+  const socket = connection()?.socket;
   try {
     if (await recording) {
       return {
@@ -360,6 +364,7 @@ export async function registrationStatus(recording: Promise<boolean>) {
     }
     return { ready: true };
   } catch {
+    if (socket && socket.readyState !== WebSocket.OPEN) return { ready: false };
     return {
       ready: false,
       notice: "Device registration failed. Reload to try again.",
@@ -630,39 +635,16 @@ async function drawPanels(
     let pendingHere = false;
     try {
       const personal = await directory();
-      if (!state.embed && self === top) {
-        for (const pending of await personal.pendingSpaceActs()) {
-          action(messages, "Resume space action", async () => {
-            await resumeSpaceAct(device, connect, personal, pending);
-            location.reload();
-          });
-        }
-      }
-      const pending = await personal.pending();
+      const { pending } = await resumeInterrupted(
+        messages,
+        device,
+        connect,
+        personal,
+        target,
+        !state.embed && self === top,
+      );
       pendingHere = pending.some((run) => run.did === did);
-      for (const run of pending) {
-        if (!messages.isConnected) return pendingHere;
-        try {
-          const status = await resumeRun(
-            personal,
-            await target(run.did, run.instance),
-            run.id,
-          );
-          if (status === "needs-secret") {
-            messages.append(
-              element(
-                "p",
-                "Join pending. Reopen the original invitation link for " +
-                  run.did,
-              ),
-            );
-          }
-        } catch (error) {
-          messages.append(
-            element("p", run.kind + " pending · " + String(error)),
-          );
-        }
-      }
+      if (!messages.isConnected) return pendingHere;
       const spaces = await personal.spaces();
       if (!messages.isConnected) return pendingHere;
       const showSpace = (space: typeof spaces[number]) => {
@@ -687,6 +669,10 @@ async function drawPanels(
         action(line, "Leave", async () => {
           const instance = await (await connect(space.did)).driver
             .spaceInstance();
+          await endDismissal(personal, {
+            did: space.did,
+            membership: space.membershipId,
+          });
           await leaveRowSpace(await target(space.did, instance), personal);
           location.assign(url(root(principal)));
         });
