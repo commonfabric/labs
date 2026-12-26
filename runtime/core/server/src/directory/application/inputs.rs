@@ -511,7 +511,8 @@ impl Inputs {
             // The supplied value can be public even when the pattern protects
             // the list. Do not put those names in the initial label classes.
             let lock = store.read(|snapshot| plan_lock_in(snapshot, instance.plan))?;
-            for (input, place) in role_places(plan, lock.as_deref(), &self.bindings) {
+            let lock = role_lock(plan, lock.as_deref());
+            for (input, place) in role_places(plan, lock.as_ref(), &self.bindings) {
                 if place.is_none() {
                     roles.insert(input, vec![]);
                 }
@@ -743,7 +744,7 @@ pub(crate) type Roles = BTreeMap<InputId, Option<Vec<String>>>;
 /// another instance that an input is linked to.
 pub(crate) fn role_fields(
     plan: &ExecutablePlan,
-    lock: Option<&[u8]>,
+    lock: Option<&PlanLock>,
     bindings: &BTreeMap<InputId, Binding>,
     instance: [u8; 32],
 ) -> Vec<([u8; 32], FieldUse)> {
@@ -841,15 +842,28 @@ pub(crate) struct Present {
 
     /// The bindings and the stored values of the instances that lend this one a
     /// collection.
-    lenders: Vec<(BTreeMap<InputId, Binding>, People)>,
+    lenders: BTreeMap<Id, (BTreeMap<InputId, Binding>, People)>,
 }
 
 impl Present {
+    /// Each instance whose stored lists determine these roles, with the bindings
+    /// that locate its own fields.
+    pub(crate) fn sources<'a>(
+        &'a self,
+        instance: [u8; 32],
+        bindings: &'a BTreeMap<InputId, Binding>,
+    ) -> impl Iterator<Item = ([u8; 32], &'a BTreeMap<InputId, Binding>)> {
+        self.lenders
+            .iter()
+            .map(|(id, (bindings, _))| (*id.as_bytes(), bindings))
+            .chain([(instance, bindings)])
+    }
+
     /// Finds them among the rows that a branch has of `instance`. A page on a branch
     /// does not show a collection of another instance.
     pub fn of_rows(
         plan: &ExecutablePlan,
-        lock: Option<&[u8]>,
+        lock: Option<&PlanLock>,
         instance: [u8; 32],
         bindings: &BTreeMap<InputId, Binding>,
         rows: &[ConfirmedRow],
@@ -868,7 +882,7 @@ impl Present {
         }
         Self {
             values,
-            lenders: vec![],
+            lenders: BTreeMap::new(),
         }
     }
 
@@ -877,19 +891,19 @@ impl Present {
     pub fn stored(
         snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
         plan: &ExecutablePlan,
-        lock: Option<&[u8]>,
+        lock: Option<&PlanLock>,
         instance: Id,
         bindings: &BTreeMap<InputId, Binding>,
         lenders: &BTreeSet<Id>,
     ) -> commonfabric_core_store::binding::Result<Self> {
         let mut present = Self {
             values: people_in(snapshot, plan, lock, instance, bindings)?,
-            lenders: vec![],
+            lenders: BTreeMap::new(),
         };
         for &lender in lenders {
             let bindings = snapshot.bindings(lender)?;
             let values = people_in(snapshot, plan, lock, lender, &bindings)?;
-            present.lenders.push((bindings, values));
+            present.lenders.insert(lender, (bindings, values));
         }
         Ok(present)
     }
@@ -899,7 +913,7 @@ impl Present {
 fn people_in(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     plan: &ExecutablePlan,
-    lock: Option<&[u8]>,
+    lock: Option<&PlanLock>,
     instance: Id,
     bindings: &BTreeMap<InputId, Binding>,
 ) -> commonfabric_core_store::binding::Result<People> {
@@ -970,12 +984,17 @@ pub(crate) fn lenders(
     bindings.iter().filter_map(lender).collect()
 }
 
-/// The stored fields of the inputs that name the people of a role, or `None` if
-/// the field is unknown or private. A field that each person or session has
-/// for themselves is left out, because it says nothing about the others.
+/// Reads the lock once for the instance and the collections it borrows.
+pub(crate) fn role_lock(plan: &ExecutablePlan, lock: Option<&[u8]>) -> Option<PlanLock> {
+    let bytes = lock.filter(|_| uses_roles(plan))?;
+    PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()
+}
+
+/// The stored fields that say who has a role. An unknown, private, per-person or
+/// per-session field cannot supply a shared list.
 fn role_places(
     plan: &ExecutablePlan,
-    lock: Option<&[u8]>,
+    lock: Option<&PlanLock>,
     bindings: &BTreeMap<InputId, Binding>,
 ) -> BTreeMap<InputId, Option<FieldUse>> {
     let mut used = BTreeSet::new();
@@ -987,8 +1006,7 @@ fn role_places(
     if used.is_empty() {
         return BTreeMap::new();
     }
-    let lock = lock.and_then(|lock| PlanLock::parse(std::str::from_utf8(lock).ok()?).ok());
-    let Some(places) = lock.and_then(|lock| input_columns(plan, &lock, bindings)) else {
+    let Some(places) = lock.and_then(|lock| input_columns(plan, lock, bindings)) else {
         return used.into_iter().map(|input| (input, None)).collect();
     };
     let shared = |place: &FieldUse| {
@@ -996,15 +1014,11 @@ fn role_places(
             && !plan.interface.field_scopes.contains_key(place)
     };
     used.into_iter()
-        .filter_map(|input| {
-            let Some(place) = places.get(&input) else {
-                return Some((input, None));
-            };
-            if !shared(place) {
-                return None;
-            }
-            let public = reader_rules(plan, place).is_some_and(|rules| public_rules(&rules));
-            Some((input, public.then(|| place.clone())))
+        .map(|input| {
+            let place = places.get(&input).filter(|place| {
+                shared(place) && reader_rules(plan, place).is_some_and(|rules| public_rules(&rules))
+            });
+            (input, place.cloned())
         })
         .collect()
 }
@@ -1013,7 +1027,7 @@ fn role_places(
 /// two, and it need not exist yet.
 pub(crate) fn role_rows(
     plan: &ExecutablePlan,
-    lock: Option<&[u8]>,
+    lock: Option<&PlanLock>,
     bindings: &BTreeMap<InputId, Binding>,
     instance: [u8; 32],
     identity: &SpaceIdentity,
@@ -1041,7 +1055,7 @@ fn current_roles<'a>(
     let none = References::new();
     let people = |input: &InputId| {
         let mut people = role_people(input, bindings, &present.values, references, labels)?;
-        for (bindings, values) in &present.lenders {
+        for (bindings, values) in present.lenders.values() {
             let theirs = role_people(input, bindings, values, &none, labels)?;
             people.retain(|name| theirs.contains(name));
         }
@@ -1334,14 +1348,14 @@ pub(crate) fn reference(
         if policy_parameters(rules.iter()).any(names_role) {
             let bindings = snapshot.bindings(source)?;
             let lock = plan_lock_in(snapshot, src.plan)?;
-            let lock = lock.as_deref();
+            let lock = role_lock(&plan, lock.as_deref());
+            let lock = lock.as_ref();
             let lenders = lenders(&plan, &bindings);
             let present = Present::stored(snapshot, &plan, lock, source, &bindings, &lenders)?;
             let identity = snapshot.space_identity()?;
-            let rows = lenders
-                .iter()
-                .chain([&source])
-                .flat_map(|id| role_rows(&plan, lock, &bindings, *id.as_bytes(), &identity))
+            let rows = present
+                .sources(*source.as_bytes(), &bindings)
+                .flat_map(|(id, bindings)| role_rows(&plan, lock, bindings, id, &identity))
                 .map(|(_, id)| id)
                 .collect();
             (bindings, present, lenders, rows)
@@ -1991,25 +2005,29 @@ mod tests {
             People::from([(role, found)])
         };
         let private = Some((list(&[1]), BTreeSet::from([0, 7])));
+        let malformed = Some((Value::Text(vec![]), BTreeSet::from([0])));
         let (private, unknown) = ([(role, private)].into(), [(role, None)].into());
         let none = People::new();
+        let lender =
+            |bindings, values| BTreeMap::from([(Id::from_bytes([0; 32]), (bindings, values))]);
         let cases = [
-            (none.clone(), vec![], Some(vec![1, 2])),
-            (stored(&[3, 2]), vec![], Some(vec![3, 2])),
-            (stored(&[]), vec![], Some(vec![])),
-            (private, vec![], None),
-            (unknown, vec![], None),
+            (none.clone(), BTreeMap::new(), Some(vec![1, 2])),
+            (stored(&[3, 2]), BTreeMap::new(), Some(vec![3, 2])),
+            (stored(&[]), BTreeMap::new(), Some(vec![])),
+            (private, BTreeMap::new(), None),
+            (unknown, BTreeMap::new(), None),
+            (People::from([(role, malformed)]), BTreeMap::new(), None),
             (
                 none.clone(),
-                vec![(bound(&[2, 3]), none.clone())],
+                lender(bound(&[2, 3]), none.clone()),
                 Some(vec![2]),
             ),
             (
                 none.clone(),
-                vec![(bound(&[1]), stored(&[4, 2]))],
+                lender(bound(&[1]), stored(&[4, 2])),
                 Some(vec![2]),
             ),
-            (none.clone(), vec![(BTreeMap::new(), none.clone())], None),
+            (none.clone(), lender(BTreeMap::new(), none.clone()), None),
         ];
         for (n, (values, lenders, expected)) in cases.into_iter().enumerate() {
             let present = Present { values, lenders };
@@ -2031,7 +2049,7 @@ mod tests {
                 (private, Some((list.clone(), BTreeSet::from([7])))),
                 (public, Some((list, BTreeSet::from([0])))),
             ]),
-            lenders: vec![],
+            lenders: BTreeMap::new(),
         };
         let parameters = [private, public].map(|input| AtomParameter::Input { input });
         let roles = current_roles(

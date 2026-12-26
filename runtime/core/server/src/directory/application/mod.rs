@@ -727,7 +727,8 @@ fn stored_roles(
     let plan = &installed.plan;
     let bindings = snapshot.bindings(id)?;
     let lenders = inputs::lenders(plan, &bindings);
-    let lock = installed.lock.as_deref();
+    let lock = inputs::role_lock(plan, installed.lock.as_deref());
+    let lock = lock.as_ref();
     let present = inputs::Present::stored(snapshot, plan, lock, id, &bindings, &lenders)?;
     let policies: Vec<_> = plan.policies.values().collect();
     let declared = |hash| {
@@ -817,7 +818,6 @@ impl Live {
             return Ok(vec![]);
         }
         let id = Id::from_bytes(instance);
-        let lock = installed.lock.as_deref();
         let roles = if let Some((view, _)) = &installed.branch {
             use commonfabric_core_exec::space_instance::AdminError;
             let failed = |error: AdminError| format!("Cannot read a branch: {error:?}");
@@ -828,6 +828,8 @@ impl Live {
                 Err(error) => return Err(failed(error).into()),
             };
             let identity = &self.application.identity;
+            let lock = inputs::role_lock(plan, installed.lock.as_deref());
+            let lock = lock.as_ref();
             let rows = inputs::role_rows(plan, lock, &bindings, instance, identity);
             let keys = rows.into_iter().map(|(relation, id)| {
                 let lineage = plan.header.lineage;
@@ -1759,7 +1761,8 @@ impl Execution<'_> {
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
         let roles = if uses_roles {
-            let lock = installed.lock.as_deref();
+            let lock = inputs::role_lock(plan, installed.lock.as_deref());
+            let lock = lock.as_ref();
             let present = if installed.branch.is_some() {
                 inputs::Present::of_rows(plan, lock, instance, &bindings, &rows)
             } else {

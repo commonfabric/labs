@@ -383,6 +383,61 @@ async fn a_role_follows_a_binding_that_changes_its_people() {
     check(Change::Binding).await;
 }
 
+/// Ana gives the instance a row for Carl or any baker. Carl can always read it,
+/// Ben only while he is a baker, and Ana never.
+#[tokio::test]
+async fn a_named_reader_and_a_role_remain_alternatives_as_the_list_changes() {
+    let source = r#"
+import {handler, pattern, UI, type AnyOf, type Confidential, type PatternState,
+    type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Carl = {type: "https://commonfabric.org/cfc/atom/User"; subject: "CARL"};
+type Readers = readonly [AnyOf<readonly [Carl, UserRole<"bakers">]>];
+type State = {bakers: Principal[]; notes: {text: Confidential<string, Readers>}[]};
+const join = handler<void, State>((_, s, {issuer}) => { s.bakers = [issuer]; });
+const leave = handler<void, State>((_, s) => { s.bakers = []; });
+export const Page = pattern((s: PatternState<State>) => ({
+    join: join(s), leave: leave(s), shown: s.notes.map(note => note.text).join(" "),
+    [UI]: <p>{s.bakers.length}</p>
+}));
+"#
+    .replace("CARL", &did(&id(CARL)));
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut ana, space) = setup(&server).await;
+    admit(&mut ana, space).await;
+    let page = pattern(&mut ana, space, &source, 40).await;
+    let notes = page.relations.active["entry#Page.notes"];
+    let field = page.fields[&notes].active["text"];
+    let row = Value::Record([(field, text(FIRST))].into());
+    let given = [
+        ("bakers", people(&[])),
+        ("notes", Value::Array(vec![Some(row)])),
+    ];
+    let app = instance(&mut ana, space, &page, 41, &given).await;
+    let view = page.views.active["entry#Page.shown"];
+    let mut ben = server.connect(BEN).await;
+    for (n, change) in (42..).zip([None, Some("join"), Some("leave")]) {
+        if let Some(verb) = change {
+            invoke_unit(&mut ben, app, verb, n).await;
+        }
+        for who in [ANA, BEN, CARL] {
+            let mut reader = server.connect(who).await;
+            let reply = open_view(&mut reader, subscription(app.0, app.1, view)).await;
+            let read = match reply {
+                ServerMessage::First(first) => holds(&first.rows, FIRST),
+                ServerMessage::Refusal(RefusalMessage {
+                    reason: Refusal::NotFound,
+                    ..
+                }) => false,
+                other => panic!("{who} at {n}: {other:?}"),
+            };
+            let expected = who == CARL || (who == BEN && change == Some("join"));
+            assert_eq!(read, expected, "{who} at {n}");
+        }
+    }
+    server.stop().await;
+}
+
 /// The people before an event decide what its sender may do in it. The people
 /// after it decide who reads what it wrote. An event that only they may send
 /// cannot change who they are, because everybody may read the list.

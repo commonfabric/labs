@@ -208,8 +208,16 @@ impl DirectoryInputs {
         let Some(bindings) = &self.bindings else {
             return Ok(Default::default());
         };
-        let (lock, instance) = (self.lock.as_deref(), Id::from_bytes(self.instance));
-        inputs::Present::stored(snapshot, plan, lock, instance, bindings, &self.lenders)
+        let instance = Id::from_bytes(self.instance);
+        let lock = inputs::role_lock(plan, self.lock.as_deref());
+        inputs::Present::stored(
+            snapshot,
+            plan,
+            lock.as_ref(),
+            instance,
+            bindings,
+            &self.lenders,
+        )
     }
 
     /// The addresses of the rows that hold the linked values.
@@ -228,10 +236,9 @@ impl DirectoryInputs {
         let references = self.references.iter().flat_map(|refs| refs.values());
         consumed.extend(references.flat_map(|r| r.role_rows.iter().copied()));
         if let Some(bindings) = &self.bindings {
-            let lock = self.lock.as_deref();
-            let lenders = self.lenders.iter().map(|id| *id.as_bytes());
-            for instance in lenders.chain([self.instance]) {
-                let rows = inputs::role_rows(plan, lock, bindings, instance, identity);
+            let lock = inputs::role_lock(plan, self.lock.as_deref());
+            for (instance, bindings) in self.present.sources(self.instance, bindings) {
+                let rows = inputs::role_rows(plan, lock.as_ref(), bindings, instance, identity);
                 consumed.extend(rows.into_iter().map(|(_, id)| id));
             }
         }
@@ -243,10 +250,10 @@ impl DirectoryInputs {
         let Some(bindings) = &self.bindings else {
             return vec![];
         };
-        let lenders = self.lenders.iter().map(|id| *id.as_bytes());
-        let instances = lenders.chain([self.instance]);
-        instances
-            .flat_map(|id| inputs::role_fields(plan, self.lock.as_deref(), bindings, id))
+        let lock = inputs::role_lock(plan, self.lock.as_deref());
+        self.present
+            .sources(self.instance, bindings)
+            .flat_map(|(id, bindings)| inputs::role_fields(plan, lock.as_ref(), bindings, id))
             .collect()
     }
 
