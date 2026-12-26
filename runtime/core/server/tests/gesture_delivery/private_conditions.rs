@@ -123,7 +123,7 @@ async fn a_row_shows_its_private_field_beside_an_element_for_public_data() {
             r#"{{s.items.map((item) => <div>{{item.hint !== "" && <i>{{item.hint}}</i>}}{button}</div>)}}"#
         );
         let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
-        let mut app = Harness::install(plan, &[1]).await;
+        let mut app = Harness::everyone_writes(plan, &[1]).await;
         app.fire(0, click("Add")).await;
         assert_eq!(app.view(0).one("i").text, "secret");
         assert!(app.receives(1, "Ada").await, "{body}");
@@ -164,7 +164,7 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
     let element = r#"<cf-copy-button text={s.names.join(", ")} />"#;
     for body in [[condition, element], [element, condition]] {
         let plan = compile_modules(modules("PerSpace", &owner(), &body.concat()));
-        let mut app = Harness::install(plan, &[1]).await;
+        let mut app = Harness::everyone_writes(plan, &[1]).await;
         let mut answers = Vec::new();
         for button in ["Add", "Write"] {
             let result = app.fire(0, click(button)).await;
@@ -197,7 +197,7 @@ async fn a_change_that_a_private_value_decides_tells_another_person_nothing() {
         ),
     ] {
         let plan = compile_modules(modules("PerSpace", &owner(), &body));
-        let mut app = Harness::install(plan, &[1]).await;
+        let mut app = Harness::everyone_writes(plan, &[1]).await;
         let mut answers = Vec::new();
         for (button, shown) in ["Add", "Write"].into_iter().zip(shown) {
             app.fire(0, click(button)).await;
