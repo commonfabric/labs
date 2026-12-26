@@ -1,0 +1,340 @@
+{
+  "furnishShared": {
+    "pins": [
+      {
+        "x": 0.432,
+        "y": 0.323,
+        "text": "It says 230. It is 210. Use the thermometer on the string.",
+        "by": "Halina",
+        "days": 74,
+        "confirmations": 26,
+        "confirmedBy": "Halina",
+        "confirmedDays": 0,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 74,
+        "notes": [
+          {
+            "who": "Greta",
+            "did": "found it true",
+            "words": "I burned nothing for the first time since summer.",
+            "days": 71
+          },
+          {
+            "who": "Bela",
+            "did": "wrote",
+            "words": "New sensor ordered. It is coming from Bologna. So is my cousin.",
+            "days": 29
+          },
+          {
+            "who": "Halina",
+            "did": "found it true",
+            "words": "",
+            "days": 0
+          }
+        ]
+      },
+      {
+        "x": 0.213,
+        "y": 0.475,
+        "text": "The left back corner burns. Turn the tray after 12 minutes.",
+        "by": "Jurek",
+        "days": 120,
+        "confirmations": 41,
+        "confirmedBy": "Greta",
+        "confirmedDays": 1,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 120,
+        "notes": [
+          {
+            "who": "Kofi",
+            "did": "found it true",
+            "words": "We sell the dark ones to Herr Blum. He asks for them now.",
+            "days": 63
+          },
+          {
+            "who": "Greta",
+            "did": "found it true",
+            "words": "",
+            "days": 1
+          }
+        ]
+      },
+      {
+        "x": 0.283,
+        "y": 0.323,
+        "text": "Press the steam button twice. The first press only makes the noise.",
+        "by": "Soraya",
+        "days": 51,
+        "confirmations": 6,
+        "confirmedBy": "Oskar",
+        "confirmedDays": 25,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 51,
+        "notes": [
+          {
+            "who": "Oskar",
+            "did": "found it true",
+            "words": "",
+            "days": 25
+          }
+        ]
+      },
+      {
+        "x": 0.353,
+        "y": 0.198,
+        "text": "The extractor fan screams at low speed. High speed is fine.",
+        "by": "Greta",
+        "days": 91,
+        "confirmations": 33,
+        "confirmedBy": "Soraya",
+        "confirmedDays": 2,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 91,
+        "notes": [
+          {
+            "who": "Soraya",
+            "did": "found it true",
+            "words": "We call it the choir.",
+            "days": 40
+          }
+        ]
+      },
+      {
+        "x": 0.533,
+        "y": 0.345,
+        "text": "The humidity always says 80. It says 80 with the door open.",
+        "by": "Oskar",
+        "days": 33,
+        "confirmations": 9,
+        "confirmedBy": "Kofi",
+        "confirmedDays": 8,
+        "doubt": "It said 62 on Sunday. I looked twice.",
+        "doubtedBy": "Greta",
+        "changedDays": 2,
+        "notes": [
+          {
+            "who": "Kofi",
+            "did": "found it true",
+            "words": "",
+            "days": 8
+          },
+          {
+            "who": "Greta",
+            "did": "is not sure",
+            "words": "It said 62 on Sunday. I looked twice.",
+            "days": 2
+          }
+        ]
+      },
+      {
+        "x": 0.576,
+        "y": 0.47,
+        "text": "Lean on the door until it clicks. There are two clicks. Wait for the second.",
+        "by": "Kofi",
+        "days": 88,
+        "confirmations": 17,
+        "confirmedBy": "Nuno",
+        "confirmedDays": 3,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 88,
+        "notes": [
+          {
+            "who": "Nuno",
+            "did": "found it true",
+            "words": "I waited for the first.",
+            "days": 3
+          }
+        ]
+      },
+      {
+        "x": 0.624,
+        "y": 0.605,
+        "text": "Adds 4 grams to everything. Also to nothing.",
+        "by": "Greta",
+        "days": 60,
+        "confirmations": 22,
+        "confirmedBy": "Soraya",
+        "confirmedDays": 0,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 60,
+        "notes": [
+          {
+            "who": "Soraya",
+            "did": "found it true",
+            "words": "",
+            "days": 0
+          }
+        ]
+      },
+      {
+        "x": 0.948,
+        "y": 0.3,
+        "text": "The light inside is broken. Take the lamp. Oskar knows where the lamp is.",
+        "by": "Jurek",
+        "days": 19,
+        "confirmations": 8,
+        "confirmedBy": "Kofi",
+        "confirmedDays": 1,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 19,
+        "notes": [
+          {
+            "who": "Oskar",
+            "did": "wrote",
+            "words": "It is on the hook. It has always been on the hook.",
+            "days": 18
+          }
+        ]
+      }
+    ]
+  },
+  "furnishBakers": {
+    "pins": [
+      {
+        "x": 0.369,
+        "y": 0.452,
+        "text": "The spoon keeps the door shut. Please do not tell Bela about the spoon.",
+        "by": "Soraya",
+        "days": 30,
+        "confirmations": 14,
+        "confirmedBy": "Halina",
+        "confirmedDays": 0,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 30,
+        "notes": [
+          {
+            "who": "Kofi",
+            "did": "found it true",
+            "words": "It must be the olive wood one. The beech one gave up.",
+            "days": 22
+          }
+        ]
+      },
+      {
+        "x": 0.713,
+        "y": 0.712,
+        "text": "Lift, then pull. If you only pull, you get the whole drawer.",
+        "by": "Oskar",
+        "days": 44,
+        "confirmations": 12,
+        "confirmedBy": "Jurek",
+        "confirmedDays": 4,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 44,
+        "notes": [
+          {
+            "who": "Jurek",
+            "did": "found it true",
+            "words": "I got the whole drawer.",
+            "days": 4
+          }
+        ]
+      },
+      {
+        "x": 0.793,
+        "y": 0.575,
+        "text": "Renate eats at 4 and at 16. If she smells of nail polish, she is only hungry.",
+        "by": "Greta",
+        "days": 150,
+        "confirmations": 63,
+        "confirmedBy": "Halina",
+        "confirmedDays": 0,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 150,
+        "notes": [
+          {
+            "who": "Halina",
+            "did": "found it true",
+            "words": "Fed. She doubled by one o'clock.",
+            "days": 0
+          }
+        ]
+      },
+      {
+        "x": 0.853,
+        "y": 0.76,
+        "text": "This bowl is Gudrun. The dent is from 2019 and we do not talk about it.",
+        "by": "Kofi",
+        "days": 200,
+        "confirmations": 11,
+        "confirmedBy": "Oskar",
+        "confirmedDays": 10,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 200,
+        "notes": [
+          {
+            "who": "Oskar",
+            "did": "found it true",
+            "words": "",
+            "days": 10
+          }
+        ]
+      },
+      {
+        "x": 0.15,
+        "y": 0.555,
+        "text": "Frau Adler knocks at 5:50. Two rye rolls, in this bag. She pays on Fridays.",
+        "by": "Greta",
+        "days": 110,
+        "confirmations": 38,
+        "confirmedBy": "Nuno",
+        "confirmedDays": 1,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 110,
+        "notes": [
+          {
+            "who": "Nuno",
+            "did": "found it true",
+            "words": "She says I am taller than the last one.",
+            "days": 1
+          }
+        ]
+      },
+      {
+        "x": 0.114,
+        "y": 0.36,
+        "text": "Do not feed the pigeon. He is called Werner now, so someone feeds him.",
+        "by": "Jurek",
+        "days": 9,
+        "confirmations": 3,
+        "confirmedBy": "Jurek",
+        "confirmedDays": 5,
+        "doubt": "",
+        "doubtedBy": "",
+        "changedDays": 9,
+        "notes": [
+          {
+            "who": "Jurek",
+            "did": "found it true",
+            "words": "He is fatter.",
+            "days": 5
+          }
+        ]
+      }
+    ],
+    "lines": [
+      {
+        "text": "Someone ate the test croissant. It was the test.",
+        "by": "Greta",
+        "days": 2
+      },
+      {
+        "text": "The delivery comes to the back door. The back door is stuck again.",
+        "by": "Greta",
+        "days": 1
+      }
+    ]
+  }
+}
