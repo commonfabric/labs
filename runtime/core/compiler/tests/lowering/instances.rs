@@ -163,3 +163,112 @@ fn an_instance_needs_a_pattern_that_the_compiler_can_follow() {
         assert!(found.message.contains("which pattern"), "{found:?}");
     }
 }
+
+/// The view of a created instance is part of the interface only if the author
+/// writes it there.
+#[test]
+fn a_handler_creates_a_pattern_that_fits_its_interface() {
+    let source = |shown: &str, output: &str| {
+        request(&format!(
+            r#"import {{ type Default, handler, type InstanceRef, type JSX, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
+interface Shown {{ {shown} }}
+type State = {{ cards: Default<{{ card: InstanceRef<Shown> }}[], []> }};
+const Card = pattern((s: PatternState<{{ name: string }}>) => ({{ {output} }}));
+const add = handler<{{ name: string }}, State>(({{ name }}, s) => {{
+  const card: InstanceRef<Shown> = Card({{ name }}); s.cards.push({{ card }});
+}});
+export default pattern((s: PatternState<State>) => ({{ add: add(s), [UI]: <ul>{{s.cards.map((c) => <li>{{c.card}}</li>)}}</ul> }}));"#
+        ))
+    };
+    for (shown, output) in [
+        ("title: string", "title: s.name"),
+        ("title: string", "title: s.name, [UI]: <b>{s.name}</b>"),
+        ("title: string; [UI]?: JSX.Element", "title: s.name"),
+        ("title?: string", "[UI]: <b>{s.name}</b>"),
+    ] {
+        linked(&source(shown, output));
+    }
+    for (shown, output, reason) in [
+        (
+            "title: string; [UI]: JSX.Element",
+            "title: s.name",
+            "gives no `[UI]`",
+        ),
+        (
+            "title: string",
+            "name: s.name, [UI]: <b>{s.name}</b>",
+            "gives no `title`",
+        ),
+        (
+            "title: number",
+            "title: s.name",
+            "`title` does not have the type that this interface asks for: String is not \
+             assignable to Number",
+        ),
+        // The missing `note` is optional, so it is not the reason.
+        (
+            "note?: string; title: number",
+            "title: s.name",
+            "`title` does not have the type",
+        ),
+    ] {
+        let found = refused(&source(shown, output), "Type error");
+        assert_eq!(found.line, 6, "{found:?}");
+        assert!(found.message.contains(reason), "{found:?}");
+    }
+}
+
+/// A reference to a pattern takes the inputs that its type names.
+#[test]
+fn a_pattern_that_does_not_fit_its_reference_names_the_input() {
+    let source = |passes: &str, takes: &str| {
+        request(&format!(
+            r#"import {{ type Default, handler, pattern, type PatternRef, type PatternState }} from "@commonfabric/pattern-language";
+type Maker = PatternRef<{{ {passes} }}, {{ title: string }}>;
+type State = {{ make: Maker }};
+export const Card = pattern((s: PatternState<{{ {takes} }}>) => ({{ title: 'card' }}));
+const set = handler<void, State>((_, s) => {{
+  s.make = Card.bind({{}});
+}});
+export default pattern((s: PatternState<State>) => ({{ set: set(s) }}));"#
+        ))
+    };
+    linked(&source(
+        "name: string",
+        "name: string; count: Default<number, 0>",
+    ));
+    for (passes, takes, reason) in [
+        ("name: string", "count: Default<number, 0>", "no such input"),
+        (
+            "name: string",
+            "name: string; count: number",
+            "needs `count`",
+        ),
+        (
+            "name: string",
+            "name: number",
+            "input `name` does not have the type that this interface passes: String is not \
+             assignable to Number",
+        ),
+        (
+            "name: Default<string, ''>",
+            "name: string",
+            "can leave it out",
+        ),
+    ] {
+        let found = refused(&source(passes, takes), "Type error");
+        assert_eq!(found.line, 6, "{found:?}");
+        assert!(found.message.contains(reason), "{found:?}");
+    }
+    // The type of a reference that passes nothing can be `void`.
+    let nothing = source("", "count: Default<number, 0>").modules["main.tsx"].replace(
+        "PatternRef<{  }, { title: string }>",
+        "PatternRef<void, { title: number }>",
+    );
+    assert!(nothing.contains("PatternRef<void"), "{nothing}");
+    let found = refused(&request(&nothing), "Type error");
+    assert!(
+        found.message.contains("`title` does not have the type"),
+        "{found:?}"
+    );
+}
