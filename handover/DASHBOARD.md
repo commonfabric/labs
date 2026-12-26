@@ -1,13 +1,12 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 11:15 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `5252810365` (**13 PRs merged today!**) · **Live on Watershed (`toolshed`):** `ee344685b8`
+> **Last updated:** 2026-12-26 11:25 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `755e267925` (**14 PRs merged today!**) · **Live on Watershed (`toolshed`):** `ee344685b8`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (13 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (skips unrelated pages), **`#11512`** (`5252810365`, `rows-of-short-lists` count & `needs.rs` — passed complete run `51963995219`!).
-> - **Passed complete run `51963995219`, merging next:** **`#11541`** (**`lunch-poll` 10-visitor vote 1,729 -> 469 rows, -72.9%** — resolved 1-file merge with `#11351`, waiting on PR CI to squash-merge!).
-> - **In solo complete run `51971225670` right now:** **`#11237`** (`f148d17783`, LIFE-99 server recompile — CI + Cubic green, 0 open comments).
-> - **Queued for next joint complete run:**
->   - **W13 (`#11543`, `5bb016b3ee`, Cubic P2 fixed & replied):** **Across all 27 `bench-pages`, opens dropped 58% in rows and presses dropped 64% in rows!** (`counter` open **327 → 134** / press **22 → 13**, `two-sleeves` **367 → 156** / **49 → 16**, `topics` **338 → 145** / **28 → 21**, **`lunch-poll` 10-visitor press 1,729 → 196 & 1,732 → 200**; WASM 640,507 B!).
+> - **Merged today (14 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (skips unrelated pages), **`#11512`** (`rows-of-short-lists`), **`#11541`** (`755e267925`, **`lunch-poll` 10-visitor vote 1,729 -> 469 rows, -72.9%!**).
+> - **In solo complete run `51971225670` right now:** **`#11237`** (`f148d17783`, LIFE-99 server recompile — `clippy`, `rust 1/2`, and `previous deployment` against `ee344685b8` already passed!).
+> - **Queued for next joint complete run (as soon as `51971225670` drops `<= 3` active jobs):**
+>   - **W13 (`#11543`, `af7ae40ed5`, merged `#11541` cleanly, 0 open comments):** **Across all 27 `bench-pages`, opens dropped 58% in rows and presses dropped 64% in rows!** (`counter` open **327 → 134** / press **22 → 13**, `two-sleeves` **367 → 156** / **49 → 16**, `topics` **338 → 145** / **28 → 21**, **`lunch-poll` 10-visitor press 1,729 → 196 & 1,732 → 200**, SIDE-426 card reads **24 → 2 / 48 → 4**!).
 >   - **W11/W15 (`#11542`, `934feaca7f`, CI + Cubic green, `CLEAN`, 0 open comments):** FabriChat "Shared pieces" & "Attach a piece" (`PLAN.md` §6.1).
 >   - **W2 (`#11393`, `#11387`, `#11389` — 15–26% fewer instructions/press, CI + Cubic green):** `#11393` (`6742ed2b1c`, browser fuel bug fixed!, WASM 655,100 B), `#11387` (`f3dd6c1a1d`, +71 B), `#11389` (`cd9389a253`, +2,019 B — waits for W16 WASM trim).
 >   - **W11 (`#11460`, CI + Cubic green):** `8c871328ea` (specs#178/#179 clause release, `SPEC-PENDING` removed, WASM 639,882 B).
@@ -397,12 +396,13 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | **Space open decodes old save sources & every plan** | Slow cold space wake | **Merged (`63f0e82768`, `662a5ac6ec`):** **`#11400` + `#11402`** |
 | **Re-reading every card on list-of-cards press** | **24 `rows_read` + 6 `writer_rows_read` PER CARD** | **CI + Cubic Green (W8):** **`#11294`** (at 100 cards: **2,456 -> 31 `rows_read`**, **642 -> 33 `writer_rows_read`**!) |
 | **Re-reading every card shown on page after any press (SIDE-426)** | **+24 `rows_read` + 6 `writer_rows_read` PER CARD** | **Wave 2/3:** No PR yet — high-value new perf work |
-| **Multi-visitor fan-out (`lunch-poll` 1,729 rows) & SIDE-428** | `Execution::project_with` reloaded 126 dict/image rows × 10 visitors (`1,729` rows); multi-page `add` scans per worker (`225 -> 945` for 10 -> 100 items) | **Part 1 CI+Cubic Green (W9): `#11541`** cuts `lunch-poll` **1,729 -> 469 rows (-72.9%)**; Part 2 (preserve worker list projections) queued next |
+| **Multi-visitor fan-out (`lunch-poll` 1,729 rows) & SIDE-428** | `Execution::project_with` reloaded 126 dict/image rows × 10 visitors (`1,729` rows); multi-page `add` scans per worker (`225 -> 945` for 10 -> 100 items) | **Part 1 Merged (`755e267925`): `#11541`** cuts `lunch-poll` **1,729 -> 469 rows (-72.9%)**; `#11543` cuts it further to **196 rows (-88.7%)**; Part 2 (preserve worker list projections) queued next |
 | **322-row load floor, 51-row PerSession floor & 22-row press floor** | **Exact SQL breakdown (W9):** Counter load = **87 reader schema checks**, 60 dict rows, 36 instance lookups, 36 writer blobs (0 app rows!); PerSession = 13 schema checks, 7 instances, 6 image counters, 4 `plan_cache_position`, 3 source locks, 6 blobs (0 app rows!) | **PR Ready (W13): `#11543`** cuts **58% of open rows & 64% of press rows across all 27 pages** (`counter` 327→134 / 22→13, `two-sleeves` 367→156 / 49→16, `topics` 338→145 / 28→21, `lunch-poll` 10-visitor **1,729→196**!) |
 | **1.1 MB initial loads & 50 KB/press wire payloads** | `two-sleeves` (1.19 MB), `line-4-is-bruno` (1.09 MB) | **Wave 2:** `#11373` (plan caching, -71% load bytes) + inspect wire diff size |
 
 ### 2.3 Recent Improvements Landed on `main` (Dec 25–26)
 
+- **`#11541` (`755e267925`) & `#11512` (`5252810365`):** Reuse validated label/image publication state across subscribers — **`lunch-poll` 10-visitor vote dropped 1,729 → 469 rows (-72.9%)** and eliminated the second known `CF_CHECK_LOADS=1` failure on `main`; `#11512` tracks `rows-of-short-lists` count & `needs.rs` for local clicks.
 - **`#11509` (`3837154aeb`):** Copy a loaded list into a page only when the page reads it — **100-page update latency -68% (294.1 → 94.2 ms)** and **RSS -56% (336.2 → 148.6 MiB)** at 10,000 rows!
 - **`#11490` (`4e710bed33`, SIDE-528) & `#11398` (`cc30b63b58`, SIDE-332):** New main page loads its lists cleanly (10k-row save 111.0 → 104.5 ms); fixed-text keys cleaned up.
 - **`#11538` (`3ec8b9affa`):** Check typed session fields without loading page lists (**20,004 → 10,004 rows/keystroke** at 10,000 messages).
@@ -438,7 +438,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Compose each linked instance once per read (SIDE-553) | **In Progress (W15)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
 | Skip old text edits on page load / press (`keep-view-results`) | **In Progress (W16)** | `codex/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
 | Faster index rebuilds, append position, saves during imports | **Next (Wave 2)** | `#10976`, `#11448`, `#11266`, `keep-append-position`, `one-change-entry` | 10× faster text-index rebuild, 3× faster list appends after edits, unblocked saves during imports |
-| New structural perf fixes from `bench-pages` (multi-visitor fan-out, 322-row load floor, 51-row PerSession floor, SIDE-428/426) | **`#11541` in complete run; `#11543` CI running (W13)** | **`#11541`** (`98cdee3a50`), **`#11543`** (`a986931fc4`) | **`#11543` cuts 58% of open rows & 64% of press rows across all 27 pages** (`counter` 327→134/22→13, `two-sleeves` 367→156/49→16, `lunch-poll` 10-visitor **1,729→196**!); `#11541` cuts multi-visitor fan-out 73% |
+| New structural perf fixes from `bench-pages` (multi-visitor fan-out, 322-row load floor, 51-row PerSession floor, SIDE-428/426) | **`#11541` Merged (`755e267925`); `#11543` queued for complete run (W13)** | **`#11541`** (`755e267925`), **`#11543`** (`af7ae40ed5`) | **`#11541` cut `lunch-poll` 10-visitor fan-out 73%**; **`#11543` cuts 58% of open rows & 64% of press rows across all 27 pages** (`counter` 327→134/22→13, `two-sleeves` 367→156/49→16, `lunch-poll` 10-visitor **1,729→196**, SIDE-426 card reads **24→2**!) |
 | Cache immutable plans in browser | **Waiting on Q7** | `#11373` | Cuts repeat page-load wire bytes by ~71% |
 
 ---
