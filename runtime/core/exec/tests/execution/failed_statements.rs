@@ -333,3 +333,17 @@ fn two_statements_tell_nothing_about_a_private_value() {
     }
     assert!(open > 150, "{open}");
 }
+
+/// A statement with a `throw` of its own ends the row also if its condition is
+/// not available, although it could have changed something instead.
+#[test]
+fn a_condition_that_fails_before_a_throw_ends_the_row() {
+    let check = r#"if (strict(t.text) === "sa") { throw new Error("a"); } else { seen.add("x"); }"#;
+    let item = format!(
+        "const seen = new Set<string>(); {check} return <div><b>{{size(t.rank)}}</b></div>;"
+    );
+    let [thrown, failed, passed] = ["a", "z", "b"].map(|text| shown(&item, text));
+    assert_eq!(failed, thrown);
+    assert!(failed[0].0.contains("Reason") && !failed[0].1, "{failed:?}");
+    assert_eq!(passed, [("large".into(), false)]);
+}

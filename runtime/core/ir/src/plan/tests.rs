@@ -3177,6 +3177,34 @@ fn an_instruction_reports_whether_a_view_can_end_there() {
     assert!(ends_at(None, &call(None).operation));
     assert!(!ends_at(string, &call(None).operation));
     assert!(!ends_at(None, &set().operation));
+    // Too much code to follow counts as code that can end the view.
+    for (length, ends) in [(100, false), (MAX_CHANGE_STEPS as usize + 1, true)] {
+        let mut long = vec![call(string); length];
+        long.push(set());
+        let outer = &enclosed(&block(long, done()))[0];
+        assert_eq!(ends_at(None, outer), ends, "{length}");
+    }
+    // It changes a list that only a variable holds.
+    let types = [TypeDef::Array { element: TypeId(1) }, TypeDef::String];
+    let push = vec![
+        Instruction {
+            result: Some(TypeId(0)),
+            operation: Operation::LocalGet { local },
+        },
+        Instruction {
+            result: None,
+            operation: Operation::ArrayPop { array: value },
+        },
+    ];
+    let outer = enclosed(&block(push, done()))[0].clone();
+    let outer = Instruction {
+        result: None,
+        operation: outer,
+    };
+    for (holds, ends) in [(true, false), (false, true)] {
+        let mut changes = Changes::new(&[], &types);
+        assert_eq!(changes.may_end_view(&outer, &[], &[holds]), ends);
+    }
 }
 
 // A policy on data names its module's rules by this digest. Rules that differ
