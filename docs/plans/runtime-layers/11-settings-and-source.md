@@ -96,17 +96,20 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    revision, because it can contain something of the source. The clause is
    looked up when somebody reads, like `Space(S)` of plan 2: whoever may read
    the revision satisfies it. When the revision is released, its rows open too,
-   and none is rewritten. Every other revision, which is nearly every one, adds
-   no clause.
-4. **A save that would close a pattern for somebody who can open it now** is
-   installed only with a release, or it is a draft. The same holds for a merge,
-   a followed release and the restoring of a revision. An agent can state the
-   release and its reason (plan 8, change 9). Then the revision loses the limits
-   that the agent's person may lift, and is installed at once. Without a release
-   only its author sees the draft and can run it. A trusted control says "Update
-   for Family? Your agent read your calendar." One press by the person whose
-   data it was releases that revision and installs it. The changes to the source
-   can be opened there. A release for everyone shows them.
+   and none is rewritten. For a call, the clause joins the label of the result
+   and of the detail of a refusal. Whoever does not meet that label gets
+   `Withheld` or `Undisclosed`, as today, and that answer carries no clause.
+   Every other revision, which is nearly every one, adds no clause.
+4. **A save that would close a pattern for somebody who can read its current
+   revision** is installed only with a release, or it is a draft. Members who
+   cannot read the current revision (item 5) do not count. The same holds for a
+   merge, a followed release and the restoring of a revision. An agent can state
+   the release and its reason (plan 8, change 9). Then the revision loses the
+   limits that the agent's person may lift, and is installed at once. Without a
+   release only its author sees the draft and can run it. A trusted control says
+   "Update for Family? Your agent read your calendar." One press by the person
+   whose data it was releases that revision and installs it. The changes to the
+   source can be opened there. A release for everyone shows them.
 5. **Somebody who comes into the space later** is let in, by an invitation or
    through a group ([plan 16](16-groups.md)). Nothing about its patterns is
    checked then, because nobody receives a value at that moment. Where they may
