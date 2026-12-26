@@ -190,6 +190,12 @@ A reconnect tells the server the position of the page. That position
 cannot tell it whether an earlier frame replaced rows with a window.
 Where the choice can vary, the server sends a fresh first message.
 
+A scan of the in-memory table visits at most 51 slots. If it cannot
+finish there, the server seeks the instance's rows by owner in the store.
+A configured collection in a directory can have several authors as owners,
+so it retains its window. A sibling instance's size cannot change the
+choice.
+
 The limit across the page is 50 rows and 512 KiB of decoded field values.
 Positions start at zero and have no gaps. A large value or an unreadable
 row keeps the entire list on the server. The byte test comes after the
@@ -228,8 +234,8 @@ projection. The trial raised the row limit to measure the larger lists.
 Two drawings of 1,000 rows would already take over 16 ms. The initial
 limit of 50 leaves time for the second drawing in step 2, DOM updates
 and slower devices. In `bench-pages`, both Counter buttons predict with
-these inputs. Habit Tracker gets its two rows, but a tick still needs
-the handler and drawing work of step 2.
+these inputs. Opening Habit Tracker reads two more rows on the server
+(326 to 328). A tick still needs the handler and drawing work of step 2.
 
 ### 2. Choices, ticks, new rows and removed rows
 

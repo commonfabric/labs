@@ -1751,8 +1751,13 @@ export const Page = pattern((s: PatternState<State>) => ({
     let seed = tempfile::tempdir()?;
     let database = seed.path().join("db");
     Store::open(&database)?.park()?;
-    let open =
-        |hidden: Option<&str>, hidden_rows: u8, count: u8, added: u8| -> HostResult<_> {
+    let subscribe =
+        |hidden: Option<&str>,
+         hidden_rows: u8,
+         count: u8,
+         added: u8,
+         siblings: bool|
+         -> HostResult<_> {
             let dir = tempfile::tempdir()?;
             std::fs::copy(&database, dir.path().join("db"))?;
             let (mut core, mut store, mut labels, actor, mut request) =
@@ -1789,6 +1794,28 @@ export const Page = pattern((s: PatternState<State>) => ({
             }
             for id in 100..100 + hidden_rows {
                 write(&mut store, id, None, true)?;
+            }
+            if siblings {
+                // Force the in-memory path with more than a page of rows
+                // from a sibling instance in the same relation.
+                store.write(|w| {
+                    for id in 150..210 {
+                        let mut row = empty([id; 32], [3; 32], 0, &indexes);
+                        row.version = 1;
+                        row.occurrence = Some(vec![id]);
+                        row.fields
+                            .insert(fields.active["title"], Stored::text(&"Other".into()));
+                        w.upsert(list, &row)?;
+                    }
+                    Ok(())
+                })?;
+                world::promote(
+                    &core.bindings.publication.dependencies,
+                    core.image.as_mut().unwrap(),
+                    &store,
+                    &plan,
+                    [relation].into(),
+                )?;
             }
             let mut worlds = Worlds::default();
             let sequencer = Sequencer::open(&mut store, Default::default())?;
@@ -1922,6 +1949,10 @@ export const Page = pattern((s: PatternState<State>) => ({
                 withdrawal,
             ))
         };
+    let open = |hidden: Option<&str>, hidden_rows, count, added| {
+        subscribe(hidden, hidden_rows, count, added, false)
+    };
+    assert_eq!(open(None, 0, 2, 0)?, subscribe(None, 0, 2, 0, true)?);
     let hidden = open(Some("x"), 0, 2, 0)?;
     assert_eq!(hidden, open(Some("a longer secret"), 0, 2, 0)?);
     assert_eq!(hidden, open(Some(""), 0, 2, 0)?);

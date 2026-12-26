@@ -350,21 +350,36 @@ fn collect(
     limit: usize,
 ) -> HostResult<Option<Vec<ConfirmedRow>>> {
     let key = key(plan, relation);
+    let directory = reader.selection.directory.as_ref();
+    // A configured collection in a directory can use several author IDs.
+    // It has no single owner to seek. Do not let the size of a sibling
+    // instance decide whether the root receives a finished window.
+    if directory.is_none() && read.host.directory_instances.is_some() {
+        return Ok(None);
+    }
     let mut rows = vec![];
     if let Some(source) = read.root.relation(key) {
-        for slot in source.slots() {
+        let mut slots = source.slots();
+        for _ in 0..limit {
+            let Some(slot) = slots.next() else {
+                return Ok(Some(rows));
+            };
             let header = source.row_header(slot).ok_or("Missing row header")?;
             if reader.visible(plan, relation, &header) {
-                if rows.len() == limit {
-                    return Ok(None);
-                }
                 let Some(row) = source.unindexed_row(slot) else {
                     return Ok(None);
                 };
                 rows.push(confirmed_row(relation, row));
             }
         }
-    } else if let Some(directory) = &reader.selection.directory {
+        if slots.next().is_none() {
+            return Ok(Some(rows));
+        }
+        // Even excluded slots count toward the scan limit. Seek just this
+        // owner so a large sibling cannot force a change of representation.
+        rows.clear();
+    }
+    if let Some(directory) = directory {
         let complete = read.store.read_accounted(|snapshot| {
             let owner = &directory.instance;
             let count = snapshot.collection_len(key, owner)?;
