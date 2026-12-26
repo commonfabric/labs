@@ -226,6 +226,20 @@ async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_d
         (format!("{names} {check}@@{team}"), false),
         (format!("{names} {absent} {add}@@{team}"), true),
         (format!("{names}@@{team}<i>{{s.note}}</i>"), true),
+        // The check needs a set that public data has changed before it.
+        (
+            format!(
+                r#"{names} const word = shown(s.note); const seen = new Set<string>(); seen.add(s.title); if (seen.size > 3) throw new Error("many");@@<i>{{word}}</i>{team}"#
+            ),
+            true,
+        ),
+        // Filling the map counts as a change of the list, which the check reads.
+        (
+            format!(
+                r#"{names} const word = shown(s.note); const l = ["x"]; const map = new Map<string, string[]>([["k", l]]); if (l.length > 3) throw new Error("many"); map.set("j", l);@@<i>{{word}}</i>{team}"#
+            ),
+            true,
+        ),
         // The check does not need the note, and something shows its set after a
         // later change.
         (

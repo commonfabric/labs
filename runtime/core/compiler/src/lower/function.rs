@@ -3503,15 +3503,25 @@ impl<'a> Lower<'a, '_> {
                 let place = (f.file.clone(), name.span.start);
                 let ty = self.scalar(&self.graph.facts.bindings[&place].clone())?;
                 let value = self.expected(f, e, ty)?;
-                let locals = &mut self.plan.functions[f.id.0 as usize].locals;
-                let local = LocalId(locals.len() as u32);
-                locals.push(ty);
-                f.effect(Operation::LocalSet {
-                    local,
-                    value: value.id,
-                });
-                f.rows.assign(local);
-                Binding::Mutable(local, value.into(), f.fresh_site())
+                let source = &self.graph.sources[f.file.as_str()];
+                if name
+                    .symbol_id
+                    .get()
+                    .is_some_and(|name| source.stable.contains(&name))
+                {
+                    // Nothing assigns it again, as in the body of every pattern.
+                    Binding::Local(value.into())
+                } else {
+                    let locals = &mut self.plan.functions[f.id.0 as usize].locals;
+                    let local = LocalId(locals.len() as u32);
+                    locals.push(ty);
+                    f.effect(Operation::LocalSet {
+                        local,
+                        value: value.id,
+                    });
+                    f.rows.assign(local);
+                    Binding::Mutable(local, value.into(), f.fresh_site())
+                }
             } else if let Some(id) = self.verb(f, e)? {
                 Binding::Verb(id)
             } else if matches!(self.binding(f, e), Some(Binding::State)) {
