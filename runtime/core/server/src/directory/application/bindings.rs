@@ -5,7 +5,7 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::{demand::passes_collection, install},
+    exec_core::{demand::passes_collection, embedded, install},
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
     space_instance::PrincipalId,
 };
 use commonfabric_core_kernel::{FactoredLabel, IntegrityPattern, Label};
-use commonfabric_core_store::schema::Value;
+use commonfabric_core_store::{instances::ExternalInstance, schema::Value};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, Weak},
@@ -305,12 +305,52 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
-/// Outside links require a checked projection even on a branch. Local
-/// composition could send the source row alongside a withheld destination.
-fn project_windows(
+/// How a page gets the slots that show another view.
+#[derive(Clone, Copy, PartialEq)]
+enum Slots {
+    /// The browser fills all of them from the rows of the page.
+    Browser,
+    /// The server names the instances. The browser draws the parts, because it
+    /// alone has the fields that one of them keeps.
+    Named,
+    /// The server draws the parts and names or draws the instances.
+    Drawn,
+}
+
+fn slots(
     installed: &InstancePlan,
     assets: Option<&crate::http::PlanAssets>,
-) -> Option<bool> {
+    opens_parts: bool,
+) -> Option<Slots> {
+    // Only the server has the address of an instance that a row names.
+    let names = |plan: &ExecutablePlan| {
+        let mut templates = plan.templates.values();
+        opens_parts && templates.any(|t| client::projected::member_holes(t).next().is_some())
+    };
+    let mut named = names(&installed.plan);
+    if let Some(assets) = assets {
+        let mut needs_window = false;
+        for hash in assets.delivery_hashes([installed.hash]).ok()? {
+            let part = assets.entries.get(&hash)?.installed.verified();
+            named |= names(&part);
+            needs_window |=
+                hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&part);
+        }
+        let keep_field = assets.entries.get(&installed.hash)?.parts.keep_field;
+        if named && keep_field && !needs_window {
+            return Some(Slots::Named);
+        }
+    }
+    Some(if named || draws_parts(installed, assets)? {
+        Slots::Drawn
+    } else {
+        Slots::Browser
+    })
+}
+
+/// Outside links require a checked projection even on a branch. Local
+/// composition could send the source row alongside a withheld destination.
+fn draws_parts(installed: &InstancePlan, assets: Option<&crate::http::PlanAssets>) -> Option<bool> {
     if is_directory(installed)
         || !installed.plan.interface.reviewed_writers.is_empty()
         || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
@@ -424,6 +464,72 @@ impl Live {
             return None;
         };
         Some(canonical)
+    }
+
+    /// Where the instance of a reference is stored. `None` if it cannot be read.
+    fn part_target(&self, peer: &Peer, id: Id) -> Option<ExternalInstance> {
+        let external = self.reader.borrow_mut().read(|s| s.external_instance(id));
+        if let Some(target) = external.ok()? {
+            return Some(target);
+        }
+        let homes = &self.application.homes;
+        let target = homes.external(peer.session.principal, Some(&peer.verified), id);
+        Some(target.unwrap_or(ExternalInstance {
+            space: self.core.space_id(),
+            instance: id,
+        }))
+    }
+
+    /// The address of an instance that a page shows and opens itself. Whether
+    /// the person may open it is for the server that stores it to say.
+    pub(super) fn part_address(&self, peer: &Peer, id: Id) -> Option<String> {
+        embedded::address(&peer.authority, &self.part_target(peer, id)?)
+    }
+
+    /// Those who can see that `peer` opened `id`. `None` means nobody, also if
+    /// `peer` cannot open it.
+    pub(super) fn part_watchers(
+        &self,
+        peer: &Peer,
+        id: Id,
+        dependencies: &mut BTreeSet<[u8; 32]>,
+    ) -> Option<Label> {
+        dependencies.insert(*id.as_bytes());
+        // Nobody can be shown to read the reference while the plan and the
+        // members of the target are not known.
+        let unknown = Some(Label::default());
+        let Some(target) = self.part_target(peer, id) else {
+            return unknown;
+        };
+        if target.space == self.core.space_id() {
+            return self.watchers(peer, target.instance);
+        }
+        dependencies.insert(target.space);
+        if !peer.verified.covers(&target.space) {
+            return None;
+        }
+        let Some(directory) = self.application.directory.upgrade() else {
+            return unknown;
+        };
+        if directory.elsewhere(target.space) {
+            return unknown;
+        }
+        let source = self.source(target.space);
+        match source.as_ref().and_then(|s| s.slot.live.as_deref()) {
+            Some(live) => live.watchers(peer, target.instance),
+            None => unknown,
+        }
+    }
+
+    /// As [`Self::part_watchers`], for an instance of this space.
+    pub(in crate::directory) fn watchers(&self, peer: &Peer, id: Id) -> Option<Label> {
+        peer.read_access(self).filter(|role| role.can_read())?;
+        self.visible_instance(peer, id, None)?;
+        let members = self.core.store().members();
+        self.inspect_plan(peer, *id.as_bytes(), |_, plan| {
+            embedded::watchers(plan, members)
+        })
+        .unwrap_or_else(|| Some(Label::default()))
     }
 
     pub(super) fn release_links(
@@ -1284,11 +1390,18 @@ impl Subscription {
         let positions = projection.positions;
         let labels = &mut projection.labels;
         let world = &mut projection.world;
+        let slots = if browser {
+            slots(installed, assets, peer.verified.parts)?
+        } else {
+            Slots::Browser
+        };
         let project = if browser {
-            project_windows(installed, assets)?
+            slots != Slots::Browser
         } else {
             plan.views[&request.view].template.is_some()
         };
+        windows.draws_parts = slots == Slots::Drawn;
+        let mut parts = views::PartAddresses::default();
         let mut image = if let Some(inputs) = projection.page.take() {
             let installed = installed.checked()?;
             let identity = live.application.identity.clone();
@@ -1410,7 +1523,7 @@ impl Subscription {
                 if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                     return None;
                 }
-                collected?;
+                parts = collected?;
             }
             if browser {
                 let check = if project {
@@ -1445,6 +1558,7 @@ impl Subscription {
                 }
             }
         }
+        views::release_parts(&mut image, &parts);
         if browser && cursor::check_loads() && !projection.narrowed {
             // The reference read must not inherit cached destination decisions.
             live.release_links(peer, plan, &mut image, dependencies);
@@ -1497,7 +1611,8 @@ impl Subscription {
                 .values()
                 .any(|t| !client::projected::sites(&t.root).is_empty())
         {
-            crate::exec_core::mounts::Places::deliver(Some(windows.places), &mut policy);
+            let places = windows.draws_parts.then_some(windows.places);
+            crate::exec_core::mounts::Places::deliver(places, &mut policy);
         }
         let release = Release {
             plan: verified,

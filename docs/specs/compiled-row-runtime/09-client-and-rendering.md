@@ -301,6 +301,11 @@ that a reader can skip
 A `subscribe` may also carry the flag `once`
 ([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
 and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)).
+A page does not know the plan of an instance that it shows (CLIENT-41), so a
+`subscribe` may name the export `[UI]` instead of a view. The server then
+chooses the view that a page shows for that instance, `first` states it, and the
+request is refused if the instance has none. It also says whether a private
+value selected the instance.
 Under the feature `replica`, a `subscribe` may carry the hold's kind, the
 plan hash and the generation and positions the client holds, an extent, and
 the flag `held`, and a `window` may carry an extent
@@ -630,6 +635,28 @@ instance of the sub-pattern's template per item.
   surrounding pattern cannot read it. The server also draws no instance inside
   itself, at any depth, and no chain of instances and sub-patterns past the
   limit of XSPACE-59. The place where such a chain ends shows the same text.
+  In a session with the feature `parts` (CONN-5), the server draws none of
+  these instances. In the place of each reference it sends the canonical
+  address of the instance, with its server, its space and the instance, and a
+  mark: the page opens the instance, or it asks the person first. The
+  page opens the instance with a subscription at that address, and the server
+  that stores the instance decides there what the person receives. The address
+  carries the labels of the reference, so a person who may not read the
+  reference gets no address. A person who may read it gets the address also when
+  the instance is deleted, or is one that they may not read.
+  The delivery does not list these places. A place whose reference has no
+  address shows the same text, except for an optional reference that is absent,
+  whose place stays empty.
+  If the instance's pattern shows who is present, opening it tells the readers
+  of its space that the page has the reference. The page then opens it without
+  asking only if those readers may read everything that selected the place: the
+  reference, the rows and regions that hold it, and the values that a
+  sub-pattern received. If nobody sees who opens the instance, the page opens
+  it.
+  The mark also says whether a private value selected the place. The
+  subscription for the instance repeats this, because the instance can show
+  others. Its page opens those without asking only if nobody sees who opens
+  them.
 
 ### Pending events
 

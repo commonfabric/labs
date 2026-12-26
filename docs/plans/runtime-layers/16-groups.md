@@ -41,6 +41,7 @@ words.
 | 12 | Can one person be taken out of Cabin while Cabin is open to Family? | No. Entries only add | "No exceptions" |
 | 13 | Should Ana's button say who can change the list that she opens a space to? | No. The texts belong to patterns | "leave it out, rather that's a user-space operation anyway and not shell UI, so we can't control the UI that way for now and eventually govern that via trusted UI, which might do that." |
 | 14 | Can the sender of an offer to a Home see later what became of it? | No, as decision 5 says. The offer can name a place for the answer ([plan 10](10-membership.md), change 6) | "Offers: write only, but they can contain instance refs back to something mallory could read and by convention that's where results could be written." |
+| 15 | Dan has a note in Cabin that only Dan may read, copies it into Dan's Home, and leaves Cabin. Can Dan still read the copy? | Yes. The member list decides who gets an answer from Cabin. It adds nothing to the label of a value that leaves. With this option the owner was also shown that a member can send something that is declared for everyone from Cabin to a public service | "Dan keeps the copy" |
 
 The owner confirmed these consequences with "All six points fit":
 
@@ -61,12 +62,6 @@ The owner confirmed these consequences with "All six points fit":
 
 **Assumes,** because nobody has decided it:
 
-- _Labels of values that leave stay as plan 2 has them._ The member list decides
-  who gets an answer from the space. It adds nothing to the label of a value
-  that was copied elsewhere before. So Dan still reads a copy of a private note
-  that he put into his Home, and a member can send a value that is declared for
-  everyone to a public service. Otherwise `cfc::resolve` adds `Space(here)` to
-  every declared label too, and leaving Cabin also closes these copies.
 - _Joining, as defined above, is a release, so it needs evidence_ (statement 9
   of the guide). Accepting an invitation needs none, as the owner has decided
   (plan 10). An invitation that was accepted without a press or a command gives
@@ -118,7 +113,9 @@ A row belongs to whoever added it (plan 13), and that stays. Dan's private note
 in Cabin names Dan as its only reader. While Dan is in Cabin, Dan reads it, and
 nobody else does. After Dan leaves, the label still names Dan, but Cabin does
 not answer Dan any more. Nobody can read the note then. If Dan comes back, Dan
-reads it again.
+reads it again. A copy that Dan put into their Home before stays readable there,
+because its label names Dan and Home answers Dan (decision 15). A copy of an
+ordinary text of Cabin does not, because its label says "in Cabin" (plan 2).
 
 ### One lookup
 
@@ -349,7 +346,7 @@ Tests run with the place as a parameter where that is possible (`places`, plan
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. A label lets nobody into a space | nothing | +150 | Eve is named in a label in Cabin and has no entry: the page, a reference on a page of Eve's own, a file and a read by an agent all return the bytes of a missing space. Dan adds a private note, leaves, and comes back. A space still gets a release from a space that its owner is not in | nothing |
+| 1. A label lets nobody into a space | nothing | +150 | Eve is named in a label in Cabin and has no entry: the page, a reference on a page of Eve's own, a file and a read by an agent all return the bytes of a missing space. Dan adds a private note, copies it into Home, leaves, reads the copy and not the note, and comes back. A space still gets a release from a space that its owner is not in | nothing |
 | 2. Servers read group entries | nothing | +280, −60 | A store with a group entry opens, is backed up and restored, and the entry gives nobody a role. A pattern that was compiled before does not get the entry from `members()` | nothing |
 | 3. One lookup, on one server | Change 3a of plan 2 | +550, −150 | `exec/tests/`: three groups in a row; a circle of three; two ways to one group with different roles; readers of Family write in Cabin, and writers of Cabin own Family; `everyone` in the middle; a list with 10,000 people read by key. The same question from a label and from a member list | nothing |
 | 4. Opening a space to the members of another | 2 on every server, 3, change 4 of plan 2, changes 2 and 3 of plan 10 | +850, −60 | `live_multi_space.rs`: Ben joins Family and opens Cabin, Carl leaves and Carl's open page closes. Mallory cannot open a space to a group that they cannot see. A stranger gets equal bytes with and without a group entry. A press for `everyone` is refused if a space was opened after the control was drawn, also one that is open to Cabin. Family is recovered to a state from before, and Cabin stays open | "Ben joined Family" is all that Ana has to do |
@@ -362,13 +359,14 @@ Tests run with the place as a parameter where that is possible (`places`, plan
 1 and 2 can start now. 6 to 9 do not need each other.
 
 1. **The closed list.** The code already does it, so this change adds the tests
-   that keep it, and changes the specifications ([below](#specification)). Two
-   texts in other plans change with it, once the owner has decided the first
-   point under **Assumes**. Change 5 of plan 9 copies the bytes of a file into
-   the space that gets them, and then removes the check of the role in
-   `fetch_from`: the check for the space that holds the bytes stays. Change 3 of
-   plan 15 has XSPACE-6 ask only for the label of a row: the role stays beside
-   it.
+   that keep it, and changes the specifications ([below](#specification)). The
+   role stays beside the label for a row (plan 15, change 3) and for the bytes
+   of a file (plan 9, change 5). `cfc::resolve` gives `Space(here)` only to a
+   place without a declaration, so the label of Dan's note names Dan alone. From
+   change 4 of plan 2 until change 6 of plan 3, a call adds `Space(Cabin)` to
+   every argument that may come from stored data, so Dan cannot read the copy
+   after leaving. Change 4 of plan 2 takes this step out of the test, and change
+   6 of plan 3 puts it back.
 2. **Reading.** `Subject` in `store/src/schema/admin.rs` and its key in
    `members.rs`, the snapshot, `authority_log`, backup and the restore journal.
    A server from before refuses such a store with "Invalid member subject". So
@@ -440,12 +438,14 @@ Tests run with the place as a parameter where that is possible (`places`, plan
 | `everyone` in Family does not open Cabin | "Whoever can read Family" would mean one thing in a label and another in a member list |
 | One general sentence on Eve's button | It does not tell Eve which spaces are concerned |
 | An entry "not Ben" | A second kind of entry, and a rule for which of the two counts. It can be added later |
+| Everything that leaves Cabin stays limited to its members | Dan would lose a note of their own by leaving. Something that is declared for everyone would need a release before a public service gets it |
 
 ## Open
 
 | Question | Assumed | Otherwise |
 | --- | --- | --- |
 | The points under **Assumes** | see there | see there |
+| Everybody in Cabin sees a row, and one field of it names only Dan as its reader. Dan copies this field into Home and leaves Cabin. Does the copy also have the limit of the row, "in Cabin"? Plans 2 and 4 do not say | No. That the row exists is part of what decided the write, and is checked at that moment. So decision 15 covers this copy too | It has, and the copy closes when Dan leaves |
 | Dan is in Cabin and not in Family. In the second case of change 8, Dan can notice from the copies that stop that somebody joined Family who cannot read Orders | Whoever opened Cabin to Family released that, as part of "Cabin is open to Family" | Only the first case is allowed |
 | How a page moves into a space of its own (decision 5). No plan has it. Photos with the label "is in Cabin" have to be released to the new space by the press that moves them. Who wrote them, the history, the old address and what Cabin shows in the old place are not designed | It gets a plan of its own | |
 | Who reads a field that names a person in the same row, such as `author` | The person is stored when the row is added, if the field cannot change | The label points to the field and is looked up, which an assignee who changes would need |
@@ -495,7 +495,8 @@ Estimates, not measured.
 follows specs#174, and it changes prose, pseudocode and Lean:
 
 - §3.6.1: a space answers only principals who have a role in it, whatever the
-  label of a value says. The exceptions are those above.
+  label of a value says. The exceptions are those above. This condition is no
+  part of the label, so a copy in another space does not have it.
 - §3.6.2 and §4.9.3: an entry of the member list can name a group. The role is
   the greatest over all ways, as under [One lookup](#one-lookup).
 - §3.6.3 and §8.12: the fact that admitted a write joins what decided it.
@@ -512,7 +513,7 @@ follows specs#174, and it changes prose, pseudocode and Lean:
 - Module 23: SHARE-1, which also names a grant to a person as a way in (1), and
   SHARE-7 (6). The row "Share one row or one view with a person who is not a
   member" goes (1).
-- Module 12: XSPACE-6 keeps the test of the role beside the label (1), against
-  the text that plan 15 has for it. XSPACE-65 (9).
+- Module 12: XSPACE-6 names the role beside the label (1), as plan 15 says.
+  XSPACE-65 (9).
 - Module 25: publications as an exception (1). LABEL-110 (3), LANG-129 (2).
 - The guide: statements 2, 4, 6 and 9 say this already.

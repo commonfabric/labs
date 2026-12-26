@@ -15,6 +15,8 @@ pub(super) struct Demand {
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
+    /// Whether the page shows instances and opens them itself (CLIENT-41).
+    pub opens_parts: bool,
     pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
@@ -352,6 +354,7 @@ impl Demand {
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
         directory: bool,
+        opens_parts: bool,
     ) -> HostResult<Self> {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
@@ -496,7 +499,14 @@ impl Demand {
                         }
                     }
                     TemplateNode::MemberView { interface, .. } => {
-                        member_interfaces.insert(*interface);
+                        // A reference that the person may not read leaves its
+                        // own place empty.
+                        display_views.insert(template.view);
+                        // The page needs nothing of an instance that it opens
+                        // itself.
+                        if !opens_parts {
+                            member_interfaces.insert(*interface);
+                        }
                     }
                     TemplateNode::Guest { .. }
                     | TemplateNode::Text { .. }
@@ -603,8 +613,16 @@ impl Demand {
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
-        let shows_members = shows_members(plan)
-            || parts().any(|hash| shows_members(&assets.entries[hash].installed.verified()));
+        let shows = |plan: &ExecutablePlan| {
+            let mut templates = plan.templates.values();
+            if opens_parts {
+                templates.any(|t| client::projected::member_holes(t).next().is_some())
+            } else {
+                shows_members(plan)
+            }
+        };
+        let shows_members =
+            shows(plan) || parts().any(|hash| shows(&assets.entries[hash].installed.verified()));
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || (looks_up_in_parts || shows_members) && !keeps_field
             || parts().any(|hash| {
@@ -621,7 +639,9 @@ impl Demand {
             );
         // A reviewed control needs confirmed view labels and provenance
         // for its disclosure set, even on a locally editable root.
+        let opens_parts = opens_parts && shows_members;
         let projected_only = !plan.interface.reviewed_writers.is_empty()
+            || opens_parts
             || project_children
             || directory
             || columns::private(plan)
@@ -670,6 +690,7 @@ impl Demand {
             wishes,
             children: children_plans,
             project_children,
+            opens_parts,
             captures,
             applied: BTreeMap::new(),
             member_interfaces,
