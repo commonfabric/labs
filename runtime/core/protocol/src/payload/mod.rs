@@ -289,6 +289,9 @@ pub fn field_value(
 pub type Changes<F> = PlanTable<(ViewId, u32), Vec<Edit<F>>>;
 pub fn read_edits<F: From<Field>>(input: &mut Reader) -> Result<Changes<F>> {
     let mut classes = Vec::<Label>::new();
+    #[cfg(target_arch = "wasm32")]
+    let mut seen = commonfabric_core_kernel::index::Seen::default();
+    #[cfg(not(target_arch = "wasm32"))]
     let mut seen = std::collections::BTreeSet::new();
     let mut label = |input: &mut Reader| {
         let index = input.u32()? as usize;

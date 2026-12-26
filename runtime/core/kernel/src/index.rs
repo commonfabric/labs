@@ -94,10 +94,49 @@ impl<K: Ord> Index<K, ()> {
     }
 }
 
+/// Tracks membership without exposing the run order to callers.
+pub struct Seen<K>(Index<K, ()>);
+
+impl<K: Ord> Default for Seen<K> {
+    fn default() -> Self {
+        Self(Index::new())
+    }
+}
+
+impl<K: Ord> Seen<K> {
+    /// Reports whether this is the first visit to a key.
+    pub fn insert(&mut self, key: K) -> bool {
+        self.0.insert(key, ()).is_none()
+    }
+
+    /// Reports whether the key has already been visited.
+    pub fn contains(&self, key: &K) -> bool {
+        self.0.get(key).is_some()
+    }
+
+    /// Reports whether no key has been visited.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{collections::BTreeMap, sync::Arc};
+
+    #[test]
+    fn membership_survives_runs_in_descending_order() {
+        let mut seen = super::Seen::default();
+        assert!(seen.is_empty());
+        for key in (0..257).rev() {
+            assert!(seen.insert(key));
+            assert!(!seen.insert(key));
+        }
+        assert!(!seen.is_empty());
+        assert!((0..257).all(|key| seen.contains(&key)));
+        assert!(!seen.contains(&257));
+    }
 
     #[test]
     fn descending_and_repeated_keys_survive_every_run_boundary() {
