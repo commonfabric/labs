@@ -19,7 +19,8 @@ use std::{
 };
 
 use commonfabric_core_abi::session::{
-    ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, RELEASE_SESSION, Refused,
+    ClientKind, Closing, Control, FIRST_DRAWING, Limits, Nonce, Open, PARTS, RELEASE_SESSION,
+    Refused,
 };
 
 use commonfabric_core_identity::{PublicKey, Revocation, SigningKey, verify_cose};
@@ -115,6 +116,7 @@ impl Requirements {
                     | "mount-reuse"
                     | FIRST_DRAWING
                     | "list-reason"
+                    | PARTS
                     | RELEASE_SESSION
             )
         });
@@ -501,6 +503,7 @@ impl Deployment {
         let first_drawing = supports(FIRST_DRAWING);
         let list_reason = supports("list-reason");
         let release_session = supports(RELEASE_SESSION);
+        let parts = supports(PARTS);
         let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -601,6 +604,7 @@ impl Deployment {
             first_drawing,
             list_reason,
             release_session,
+            parts,
             interaction,
             presence,
             authority: authority.to_owned(),
@@ -796,6 +800,7 @@ impl Deployment {
             first_drawing: false,
             list_reason: false,
             release_session: false,
+            parts: false,
             interaction,
             presence: None,
             authority: authority.to_owned(),
@@ -826,6 +831,7 @@ pub(crate) struct Lease {
     /// The page can show why a list has no rows.
     pub list_reason: bool,
     pub release_session: bool,
+    pub parts: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

@@ -1,5 +1,4 @@
-//! Reports execution sites without formatting application data. The text of a
-//! host error appears only where a function says so.
+//! Reports execution sites without formatting application data or host errors.
 
 use super::{InputId, PlanHash, SubscribeMessage, ViewId};
 use crate::protocol::{self, call::Limit};
@@ -130,17 +129,6 @@ pub(crate) fn subscription(
     error: &(dyn Error + 'static),
 ) {
     report(None, Some(ViewId(request.view)), "delivery", step, error);
-}
-
-/// Reports why a page of `space` could not be refreshed, which ends its
-/// connection. The browser learns only that the connection ended. The error's
-/// text gets the treatment that the reason of a fenced space gets.
-pub(super) fn disconnected(space: &[u8; 32], error: &(dyn Error + 'static)) {
-    let name = crate::auth::redacted_space(space);
-    // An error from the file system can name the space's own files.
-    let cause = error.to_string().replace(&crate::auth::hex(space), &name);
-    let cause = crate::auth::scrub_log_text(&cause);
-    eprintln!("Connection to space {name} ended, its page could not be refreshed: {cause}");
 }
 
 /// Records why a provider is unavailable. Its reader sees only the refusal.

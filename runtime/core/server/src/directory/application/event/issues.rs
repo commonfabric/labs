@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     directory::{
         catalog::{PendingRule, RuleCut},
-        restore::{self, DeferredScan, Holder},
+        restore::{self, DeferredScan, HeldCall, Holder},
         routing::{HeldBy, RuleWriter},
     },
     exec_core::reads_call,
@@ -22,7 +22,7 @@ use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::schema::Value as Stored;
 use commonfabric_core_verify::VerifiedPlan;
 use std::{
-    collections::{BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -59,10 +59,85 @@ struct LocalScan {
     batch: u64,
     /// Whose commit asked for the scan.
     writer: RuleWriter,
-    retained: Option<DeferredScan>,
-    deferred: BTreeSet<Vec<u8>>,
+    /// The rules that failed in the scan which this one continues.
+    retained: Option<BTreeSet<u32>>,
+    /// The events of the commit that an earlier scan has left.
+    held: BTreeSet<Vec<u8>>,
+    /// Those of `held` that no rule has found again.
     unseen: BTreeSet<Vec<u8>>,
+    deferred: BTreeSet<Vec<u8>>,
     failed: BTreeSet<u32>,
+    /// The rule firings that the scan follows (VIEW-70).
+    depth: u32,
+    /// See [`DeferredScan::again`].
+    again: bool,
+    /// See [`DeferredScan::homes`].
+    homes: BTreeSet<SpaceId>,
+    /// See [`DeferredScan::due`].
+    due: Option<u64>,
+}
+
+impl LocalScan {
+    /// Keeps the events of a rule until its trigger query can read `homes`.
+    fn wait_for(&mut self, homes: &BTreeMap<SpaceId, u64>, instance: [u8; 32], handler: HandlerId) {
+        self.homes.extend(homes.keys());
+        if self.retained.is_none() {
+            self.again = true;
+            return;
+        }
+        let handler = EventTarget {
+            instance,
+            handler: handler.0,
+            owning_row: None,
+        };
+        let handler = handler.encode();
+        let own = |key: &&Vec<u8>| key.starts_with(&handler);
+        self.deferred.extend(self.held.iter().filter(own).cloned());
+    }
+
+    /// Whether the commit has events that only its own scan can send.
+    fn owes(&self) -> bool {
+        self.due.is_some() || !self.deferred.is_empty() || !self.held.is_empty()
+    }
+}
+
+/// A call whose event is refused, with the plan and the relation of its value.
+struct RefusedCall {
+    installed: InstancePlan,
+    relation: RelationKey,
+    marker: [u8; 32],
+    call: HeldCall,
+}
+
+/// What the instance of a call says when its event is refused.
+enum Record {
+    Found(Box<RefusedCall>),
+    /// The instance has no such call any more.
+    Gone,
+    /// This build refuses the plan of the instance.
+    Unloaded,
+}
+
+/// What the refusals of events that waited changed.
+#[derive(Default)]
+struct Refusals {
+    /// The instances with a call that reads as an error now.
+    instances: BTreeSet<[u8; 32]>,
+    /// The greatest depth of these events (VIEW-70).
+    depth: u32,
+    /// The events over the allowance of their rule, and when it renews.
+    waiting: BTreeSet<Vec<u8>>,
+    deadline: Option<u64>,
+    /// The instances with a call that keeps its event, because this build refuses
+    /// their plan (LIFE-98).
+    unloaded: BTreeSet<[u8; 32]>,
+}
+
+impl Refusals {
+    fn add(&mut self, instance: [u8; 32], depth: u32) {
+        self.instances.insert(instance);
+        self.depth = self.depth.max(depth);
+    }
 }
 
 /// The principal that a rule's events run as (VIEW-90).
@@ -155,6 +230,8 @@ fn runs(plan: &ExecutablePlan, personal: bool, scoped: impl Fn(Scope) -> bool) -
 // requires its live chain and can never recover as an unrestricted writer.
 const ISSUE_SCAN: u32 = u32::MAX - 4;
 const RESTRICTED_SCAN: u32 = u32::MAX - 3;
+/// The handlers that a target names for the scan of a batch.
+pub(in crate::directory) const ISSUE_SCANS: [u32; 2] = [ISSUE_SCAN, RESTRICTED_SCAN];
 
 impl Live {
     pub(super) fn stage_issues(
@@ -232,8 +309,7 @@ impl Live {
                 continue;
             }
             let ingress = entry.event.ingress();
-            if let Some(scan) = self.core.store().deferred_scan(ingress)? {
-                let scan: DeferredScan = rmp_serde::from_slice(&scan)?;
+            if let Some(scan) = self.deferred_scan(ingress)? {
                 self.application
                     .issue_deadlines
                     .insert(ingress, scan.deadline);
@@ -251,6 +327,10 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
         let pending = self.reader.borrow_mut().read(pending_internal)?;
+        let scans: Vec<_> = pending
+            .iter()
+            .map(|entry| (entry.event.ingress(), entry.event.target()))
+            .collect();
         let mut changed = false;
         for entry in pending {
             let event = entry.event;
@@ -264,13 +344,8 @@ impl Live {
             {
                 continue;
             }
-            let mut retained = self
-                .core
-                .store()
-                .deferred_scan(ingress)?
-                .map(|bytes| rmp_serde::from_slice::<restore::DeferredScan>(&bytes))
-                .transpose()?;
-            if let Some(scan) = &retained
+            let kept = self.deferred_scan(ingress)?;
+            if let Some(scan) = &kept
                 && retry.is_none()
             {
                 self.application
@@ -278,37 +353,45 @@ impl Live {
                     .insert(ingress, scan.deadline);
                 continue;
             }
+            // A retry keeps the limits of the session that caused the scan, also
+            // after that session has ended.
+            let cause = kept.as_ref().map(|scan| scan.writer.clone());
+            let mut held = BTreeSet::new();
             let actor = event.principal();
             let batch = entry.causing_batch.ok_or("Missing issue source")?;
-            if let Some(scan) = &mut retained {
+            if kept.is_some() || self.core.store().holds_issues(batch)? {
                 // The server can stop before a retry has stored the events that
                 // it left. What the commit has pinned and not sent is held too.
                 let pinned = restore::pinned_issues(self.core.store().path(), batch)?;
                 let own = |key: &Vec<u8>| key.starts_with(&target.instance);
-                scan.targets.extend(pinned.into_iter().filter(own));
+                held.extend(pinned.into_iter().filter(own));
+            }
+            if let Some(scan) = &kept {
+                held.extend(scan.targets.iter().cloned());
             }
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
-            // A retry keeps the limits of the session that caused the scan, also
-            // after that session has ended.
-            let cause = retained.as_ref().map(|scan| scan.writer.clone());
             let ended = target.handler == RESTRICTED_SCAN && writer.session.is_none();
+            // Other scans go on from what their events record.
+            let whole = kept.as_ref().filter(|scan| scan.again);
+            let depth = whole.map_or(0, |scan| scan.depth);
+            let kept_until = kept.as_ref().map_or_else(now, |scan| scan.deadline);
+            let retained = kept.filter(|scan| !scan.again).map(|scan| scan.failed);
             let mut scan = LocalScan {
                 batch,
-                writer: cause.unwrap_or_else(|| match ended {
+                writer: cause.clone().unwrap_or_else(|| match ended {
                     true => RuleWriter::ended(actor),
                     false => writer.clone(),
                 }),
-                unseen: retained
-                    .as_ref()
-                    .map(|s| s.targets.clone())
-                    .unwrap_or_default(),
-                failed: retained
-                    .as_ref()
-                    .map(|s| s.failed.clone())
-                    .unwrap_or_default(),
+                unseen: held.clone(),
+                failed: retained.clone().unwrap_or_default(),
+                held,
                 retained,
                 deferred: Default::default(),
+                depth,
+                again: false,
+                homes: Default::default(),
+                due: None,
             };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
@@ -321,7 +404,7 @@ impl Live {
             // The events of a person need that person's access. The other
             // events of the instance run as its creator.
             let admitted = readable
-                && scan.retained.as_ref().is_none_or(|s| s.writer == writer)
+                && cause.as_ref().is_none_or(|cause| *cause == writer)
                 && (target.handler == ISSUE_SCAN
                     || peer.is_some_and(|p| {
                         p.access(&self).is_some_and(Role::can_write)
@@ -330,15 +413,59 @@ impl Live {
                 && self.core.role(actor).is_some_and(Role::can_write);
             // No event is due for a member who may not write (VIEW-90). Somebody
             // whose access has ended since is refused.
-            let denied = !admitted && self.core.role(actor).is_none_or(Role::can_write);
+            let mut denied = !admitted && self.core.role(actor).is_none_or(Role::can_write);
+            let mut deadline = None;
+            let mut waiting = BTreeSet::new();
+            if !admitted && !scan.held.is_empty() {
+                let path = self.core.store().path();
+                let calls = restore::held_calls(path, &scan.held)?;
+                // If the server stops between a refusal and the evaluation below,
+                // the calls of the creator still have to read the error.
+                if !calls.is_empty() {
+                    let pins = restore::issue_pins(path, &calls)?;
+                    let depths = pins.iter().flatten().map(|pin| pin.depth.max(1));
+                    let interrupted = DeferredScan {
+                        writer: scan.writer.clone(),
+                        deadline: kept_until,
+                        targets: scan.held.clone(),
+                        failed: scan.failed.clone(),
+                        again: true,
+                        homes: Default::default(),
+                        due: None,
+                        depth: depths.max().unwrap_or(0).max(scan.depth),
+                    };
+                    restore::defer_scan(path, ingress, &interrupted)?;
+                }
+                let refusals;
+                (self, refusals) =
+                    self.refuse_issues(&scan.writer, None, calls, |_| false, settings)?;
+                // The scan waits for a plan that this build accepts.
+                if !refusals.unloaded.is_empty() {
+                    continue;
+                }
+                deadline = refusals.deadline;
+                waiting = refusals.waiting;
+                if !refusals.instances.is_empty() {
+                    changed = true;
+                    denied = true;
+                    self.publish_for(&scan.writer, refusals.instances)?;
+                    // The calls of the creator can read the errors, so they are
+                    // evaluated as after a commit.
+                    scan.retained = None;
+                    scan.held.clear();
+                    scan.unseen.clear();
+                    scan.failed.clear();
+                    scan.depth = scan.depth.max(refusals.depth);
+                }
+            }
             let mut outcome = match &installed {
                 Some(_) if !denied => "delivered",
                 _ => "refused",
             };
+            let mut fired = false;
             if let Some(installed) = installed
                 && (admitted || runs(&installed.plan, false, |_| true))
             {
-                let fired;
                 let deferred;
                 (self, fired, deferred) = self.evaluate_issues(
                     (scan.writer.began(peer), admitted.then_some((actor, peer))),
@@ -358,44 +485,58 @@ impl Live {
                 } else {
                     "delivered"
                 };
-                if let Some(deadline) = deferred {
-                    restore::defer_scan(
-                        self.core.store().path(),
-                        ingress,
-                        &DeferredScan {
-                            writer: scan.writer.clone(),
-                            deadline,
-                            targets: scan.deferred,
-                            failed: scan.failed,
-                        },
-                    )?;
-                    self.application.issue_deadlines.insert(ingress, deadline);
-                    if let Some(directory) = self.application.directory.upgrade() {
-                        directory.schedule_issue(
-                            self.core.space_id(),
-                            HeldBy::Commit(ingress),
-                            deadline,
-                            self.application.writer.clone(),
-                        );
-                    }
-                }
-                if fired {
-                    // What the events changed can evaluate rules in other
-                    // spaces, also after the session has ended.
-                    let writer = Some(scan.writer);
-                    let outer = std::mem::replace(&mut self.application.response_writer, writer);
-                    self.publish_response(target.instance)?;
-                    self.application.response_writer = outer;
-                }
-                if deferred.is_some() {
-                    continue;
+                // Another scan can do the rest of this one, but not its refusals.
+                let repeats =
+                    !scan.owes() && self.scan_repeats(&scans, ingress, target, &scan.writer)?;
+                scan.due = scan.due.into_iter().chain(deadline).min();
+                deadline = deadline
+                    .into_iter()
+                    .chain(deferred.filter(|_| !repeats))
+                    .min();
+            }
+            if let Some(deadline) = deadline {
+                scan.deferred.append(&mut waiting);
+                restore::defer_scan(
+                    self.core.store().path(),
+                    ingress,
+                    &DeferredScan {
+                        writer: scan.writer.clone(),
+                        deadline,
+                        targets: scan.deferred,
+                        failed: scan.failed,
+                        again: scan.again,
+                        homes: scan.homes,
+                        due: scan.due,
+                        depth: scan.depth,
+                    },
+                )?;
+                self.application.issue_deadlines.insert(ingress, deadline);
+                if let Some(directory) = self.application.directory.upgrade() {
+                    directory.schedule_issue(
+                        self.core.space_id(),
+                        HeldBy::Commit(ingress),
+                        deadline,
+                        self.application.writer.clone(),
+                    );
                 }
             }
-            // A refusal settles the scan but cannot establish withdrawal.
-            // Keep what runs as a person pinned to the triggering event.
+            if fired {
+                self.publish_for(&scan.writer, [target.instance])?;
+            }
+            // What this act did not send, a later one can. Only a call whose rule
+            // failed keeps its pin.
             if self.core.store().holds_issues(batch)? {
-                let holder = Holder::Batch(batch, target.instance);
-                restore::release_creator_issues(self.core.store().path(), holder)?;
+                let path = self.core.store().path();
+                if !admitted || deadline.is_none() {
+                    restore::leave_issues(path, batch, target.instance)?;
+                }
+                if deadline.is_none() {
+                    let holder = Holder::Batch(batch, target.instance);
+                    restore::release_issues(path, holder)?;
+                }
+            }
+            if deadline.is_some() {
+                continue;
             }
             self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;
@@ -412,6 +553,92 @@ impl Live {
         }
         Ok((self, changed))
     }
+
+    /// The time that decides whose allowance an event uses which is sent or
+    /// refused now.
+    fn issue_time(&self) -> HostResult<i64> {
+        let time = self.application.sequencing.event_time(self.core.store())?;
+        #[cfg(test)]
+        let time = self.application.issue_time.map_or(time, |at| at as i64);
+        Ok(time)
+    }
+
+    /// Publishes what rules changed in `instances` for an act of `writer`. This
+    /// can evaluate rules in other spaces, also after the session has ended.
+    fn publish_for(
+        &mut self,
+        writer: &RuleWriter,
+        instances: impl IntoIterator<Item = [u8; 32]>,
+    ) -> HostResult<()> {
+        let writer = Some(writer.clone());
+        let outer = std::mem::replace(&mut self.application.response_writer, writer);
+        for instance in instances {
+            self.publish_response(instance)?;
+        }
+        self.application.response_writer = outer;
+        Ok(())
+    }
+
+    /// When to look again at a scan whose rules wait for Homes, if it has
+    /// nothing to do now, because none of them can be read yet.
+    pub(in crate::directory) fn scan_waits(&self, ingress: u64) -> HostResult<Option<u64>> {
+        let (Some(directory), Some(scan)) = (
+            self.application.directory.upgrade(),
+            self.deferred_scan(ingress)?,
+        ) else {
+            return Ok(None);
+        };
+        if scan.due.is_some_and(|due| due <= now()) {
+            return Ok(None);
+        }
+        let mut next = scan.due;
+        for home in &scan.homes {
+            let Some(wait) = directory.home_wait(*home) else {
+                return Ok(None);
+            };
+            next = next.into_iter().chain([now() + u64::from(wait)]).min();
+        }
+        Ok(next.filter(|_| !scan.homes.is_empty()))
+    }
+
+    /// Whether another scan of the same instance for the same writer waits for
+    /// a Home and then runs as a whole. It finds all that this one would, so
+    /// many commits do not leave many scans.
+    fn scan_repeats(
+        &self,
+        scans: &[(u64, EventTarget)],
+        ingress: u64,
+        target: EventTarget,
+        writer: &RuleWriter,
+    ) -> HostResult<bool> {
+        for &(other, place) in scans {
+            if other != ingress
+                && place == target
+                && let Some(scan) = self.deferred_scan(other)?
+                && scan.again
+                && scan.writer == *writer
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the rules of `cause` also run for a later change, which finds
+    /// the same events. The creator's events that `cause` holds pass to it.
+    fn superseded(&self, cause: Option<&PendingRule>) -> HostResult<bool> {
+        let directory = self.application.directory.upgrade();
+        let (Some(cause), Some(directory)) = (cause, directory) else {
+            return Ok(false);
+        };
+        directory.catalog.superseded(cause)
+    }
+
+    fn deferred_scan(&self, ingress: u64) -> HostResult<Option<DeferredScan>> {
+        let bytes = self.core.store().deferred_scan(ingress)?;
+        let scan = bytes.map(|bytes| rmp_serde::from_slice(&bytes));
+        Ok(scan.transpose()?)
+    }
 }
 
 /// When a queued rule that did not finish runs again.
@@ -425,18 +652,28 @@ pub(in crate::directory) enum RuleRetry {
 
 /// A change of another space, for which rules run here.
 struct Remote<'a> {
-    cause: i64,
-    /// The rule firings between the change and the act that started the chain.
-    depth: u32,
-    /// Whose commit changed it.
-    writer: &'a RuleWriter,
-    /// The change.
-    cut: RuleCut,
+    cause: &'a PendingRule,
     /// The spaces whose turns this evaluation has.
     held: &'a BTreeSet<SpaceId>,
     /// The other spaces that the rules have to read and that had no turn to
     /// give. The rules that need them have not run.
     busy: &'a mut BTreeSet<SpaceId>,
+    /// See [`Evaluated::opens`].
+    opens: &'a mut Option<u64>,
+}
+
+/// What an evaluation for a change of another space left.
+struct Evaluated {
+    /// When the allowance renews for which an event waits.
+    retry: Option<u64>,
+    /// When to try the rules again that wait for a Home.
+    opens: Option<u64>,
+    /// The spaces for whose turns a rule waits.
+    busy: BTreeSet<SpaceId>,
+    /// The instances whose rules wait for a plan that this build accepts.
+    waiting: BTreeSet<[u8; 32]>,
+    /// Whether a rule that runs as a person did not run.
+    unrun: bool,
 }
 
 impl Live {
@@ -444,7 +681,9 @@ impl Live {
     /// causes. They run as the creators of their instances (VIEW-90). The caller
     /// has the turns of `held`. If a rule or its handler has to read another
     /// space that has no turn to give, the rule waits, and the result names the
-    /// space (VIEW-95).
+    /// space (VIEW-95). Otherwise this then refuses events that will not be sent, as
+    /// far as the allowance permits, and evaluates the rules again, which can read
+    /// the errors. A refusal does not wait for a Home that other rules need.
     pub(in crate::directory) fn fire_space_issues(
         mut self,
         cause: &PendingRule,
@@ -453,6 +692,114 @@ impl Live {
         held: &BTreeSet<SpaceId>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Option<RuleRetry>, BTreeSet<SpaceId>)> {
+        let evaluated;
+        (self, evaluated) = self.evaluate_cause(cause, peer, current, held, settings)?;
+        let Evaluated {
+            mut retry,
+            mut opens,
+            mut busy,
+            mut waiting,
+            unrun,
+        } = evaluated;
+        // The events that the change made due use the allowance first. The rest is
+        // for the refusals. A rule that waits for a turn has not said yet what is
+        // due, and the allowance can have renewed since an event was held back.
+        let time = self.issue_time()?;
+        if !busy.is_empty() || retry.is_some_and(|at| i64::try_from(at).is_ok_and(|at| at <= time))
+        {
+            let retry = retry.into_iter().chain(opens).min();
+            return Ok((self, retry.map(RuleRetry::At), busy));
+        }
+        let path = self.core.store().path();
+        let replaced = restore::replaced_issues(path, cause.id)?;
+        let earlier = replaced.iter().copied().collect::<HashSet<_>>();
+        let mut left = if retry.is_some() {
+            replaced
+        } else if opens.is_some() {
+            // The person of the change can still send the others.
+            let mut held = BTreeSet::new();
+            for target in self.core.store().queued_issues(cause.id)? {
+                if unrun
+                    || earlier.contains(&target)
+                    || !self.reads_instance(Id::from_bytes(target.instance), cause.writer.actor)?
+                {
+                    held.insert(target.encode());
+                }
+            }
+            restore::held_calls(path, &held)?
+        } else {
+            if !self.core.store().queued_issues(cause.id)?.is_empty() {
+                restore::release_issues(path, Holder::Cause(cause.id))?;
+            }
+            // A newer projection may have withdrawn a deferred candidate.
+            self.core.store().queued_issues(cause.id)?
+        };
+        let unsent = unrun && retry.is_none() && opens.is_none() && left.is_empty();
+        // The events that this change made due in an instance that did not run stay.
+        left.retain(|target| !waiting.contains(&target.instance) || earlier.contains(target));
+        if unsent {
+            left.push(EventTarget {
+                instance: self.instance,
+                handler: ISSUE_SCAN,
+                owning_row: None,
+            });
+        }
+        // What the refusals of earlier changes record says nothing about this one.
+        let unrecorded = unrun && left.iter().all(|target| earlier.contains(target));
+        // A later change can have come since the evaluation began.
+        let current = current && !self.superseded(Some(cause))?;
+        let refusals;
+        let change = Some(cause.cut);
+        let replaced = |target: &EventTarget| !current || earlier.contains(target);
+        (self, refusals) = self.refuse_issues(&cause.writer, change, left, replaced, settings)?;
+        waiting.extend(&refusals.unloaded);
+        if !refusals.instances.is_empty() {
+            for instance in refusals.instances {
+                self.publish_response(instance)?;
+            }
+            // The calls of the creators can read the errors.
+            let depth = cause.depth.max(refusals.depth);
+            let after = PendingRule {
+                depth,
+                ..cause.clone()
+            };
+            let evaluated;
+            (self, evaluated) = self.evaluate_cause(&after, peer, current, held, settings)?;
+            Evaluated {
+                retry,
+                opens,
+                busy,
+                ..
+            } = evaluated;
+            // Another space can have its turn before this one refuses more.
+            let mut queued = self.core.store().queued_issues(cause.id)?;
+            queued.retain(|target| !waiting.contains(&target.instance));
+            if retry.is_none() && opens.is_none() && (unrecorded || !queued.is_empty()) {
+                retry = Some(refusals.deadline.unwrap_or_else(now));
+            }
+        }
+        let retry = retry
+            .into_iter()
+            .chain(opens)
+            .chain(refusals.deadline)
+            .min();
+        let reopened = busy.is_empty() && !waiting.is_empty();
+        let retry = retry
+            .map(RuleRetry::At)
+            .or(reopened.then_some(RuleRetry::Reopened));
+        Ok((self, retry, busy))
+    }
+
+    /// Sends the events that `cause` made due, as far as the allowances of their
+    /// rules permit.
+    fn evaluate_cause(
+        mut self,
+        cause: &PendingRule,
+        peer: Option<&Peer>,
+        current: bool,
+        held: &BTreeSet<SpaceId>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Evaluated)> {
         let writer = &cause.writer;
         let actor = writer.actor;
         let may_write = self.core.role(actor).is_some_and(Role::can_write)
@@ -462,8 +809,9 @@ impl Live {
             });
         // The rows can hold a later change, which is not this person's.
         let admitted = current && may_write;
-        let mut retry = None;
         let mut unrun = !current;
+        let mut retry = None;
+        let mut opens = None;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         let mut watching = BTreeSet::new();
@@ -515,12 +863,10 @@ impl Live {
                 (
                     None,
                     Some(Remote {
-                        cause: cause.id,
-                        depth: cause.depth,
-                        writer,
-                        cut: cause.cut,
+                        cause,
                         held,
                         busy: &mut busy,
+                        opens: &mut opens,
                     }),
                 ),
                 settings,
@@ -531,31 +877,16 @@ impl Live {
             }
         }
         self.forget_sources(&watching, &unknown)?;
-        if let Some(at) = retry {
-            return Ok((self, Some(RuleRetry::At(at)), busy));
-        }
-        if !busy.is_empty() {
-            return Ok((self, None, busy));
-        }
-        if !self.core.store().queued_issues(cause.id)?.is_empty() {
-            let holder = Holder::Cause(cause.id);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
-        }
-        // A newer projection may have withdrawn a deferred candidate. One of
-        // an instance that did not run stays.
-        let mut withdrawn = self.core.store().queued_issues(cause.id)?;
-        let count = withdrawn.len();
-        withdrawn.retain(|target| !waiting.contains(&target.instance));
-        if unrun && count == 0 {
-            withdrawn.push(EventTarget {
-                instance: self.instance,
-                handler: ISSUE_SCAN,
-                owning_row: None,
-            });
-        }
-        self = self.refuse_issues(cause, withdrawn, settings)?;
-        let retry = (!waiting.is_empty()).then_some(RuleRetry::Reopened);
-        Ok((self, retry, busy))
+        Ok((
+            self,
+            Evaluated {
+                retry,
+                opens,
+                busy,
+                waiting,
+                unrun,
+            },
+        ))
     }
 
     /// Whether an evaluation has to wait for one of the `busy` spaces. If the
@@ -568,7 +899,7 @@ impl Live {
         let mut waits = busy.clone();
         waits.retain(|space| {
             !remote.held.contains(space)
-                && (*space == remote.cut.source || directory.admit_local(*space).is_ok())
+                && (*space == remote.cause.cut.source || directory.admit_local(*space).is_ok())
         });
         let waiting = !waits.is_empty();
         remote.busy.append(&mut waits);
@@ -587,88 +918,262 @@ impl Live {
         })
     }
 
-    /// Settles what is left of `causes`, which a later change of the same space
-    /// has replaced (VIEW-95). The evaluation for that change sends the events of
-    /// the creators that they still held back.
+    /// Leaves what `causes` still hold to `later`, a change of the same space that
+    /// has replaced them (VIEW-95). The evaluation for that change sends the events
+    /// of the creators and refuses the others.
     pub(in crate::directory) fn replace_causes(
-        mut self,
+        self,
         causes: &[PendingRule],
-        settings: &CreationPolicy,
+        later: &PendingRule,
     ) -> HostResult<Self> {
         for cause in causes {
             if self.core.store().queued_issues(cause.id)?.is_empty() {
                 continue;
             }
-            let holder = Holder::Cause(cause.id);
-            restore::release_creator_issues(self.core.store().path(), holder)?;
-            let remaining = self.core.store().queued_issues(cause.id)?;
-            self = self.refuse_issues(cause, remaining, settings)?;
+            let path = self.core.store().path();
+            restore::release_issues(path, Holder::Cause(cause.id))?;
+            restore::replace_issues(path, cause.id, later.id)?;
         }
         Ok(self)
     }
 
-    /// Records refusals, each for the person whose act the target waited for.
-    /// That is the writer of the change for those without a record. A rule that
-    /// waits for a plan is evaluated many times, so the refusal of a rule as a
-    /// whole, which has no owning row, has a key that names the change.
+    /// Refuses `targets`, each for the person whose act it waited for. That is
+    /// `writer` for those without a record. A call whose event is refused reads
+    /// as an error, and its event is not sent any more (LANG-136). A refusal uses
+    /// the allowance of the rule as a run does, and waits for it too (VIEW-69).
+    /// A target without an owning row stands for a rule as a whole, which can be
+    /// evaluated many times for one `change`. The refusal is recorded once.
+    /// `replaced` tells whether a later change took the place of the one that a
+    /// target waited for.
     fn refuse_issues(
         mut self,
-        cause: &PendingRule,
+        writer: &RuleWriter,
+        change: Option<RuleCut>,
         targets: Vec<EventTarget>,
+        replaced: impl Fn(&EventTarget) -> bool,
         settings: &CreationPolicy,
-    ) -> HostResult<Self> {
-        let RuleCut {
-            source,
-            generation,
-            position,
-        } = cause.cut;
-        let numbers = [generation, position].map(u64::to_le_bytes).concat();
-        let change = commonfabric_core_ir::bundle::content_hash(&[&source[..], &numbers].concat());
-        for target in targets {
-            let pinned = restore::pinned_writer(self.core.store().path(), target)?;
-            let writer = pinned.as_ref().unwrap_or(&cause.writer);
+    ) -> HostResult<(Self, Refusals)> {
+        let mut refusals = Refusals::default();
+        let change = change.map(|cut| {
+            let numbers = [cut.generation, cut.position].map(u64::to_le_bytes);
+            let bytes = [&cut.source[..], &numbers.concat()].concat();
+            commonfabric_core_ir::bundle::content_hash(&bytes)
+        });
+        // The events of this interval by rule, instance and label class, and the
+        // allowances that these have used up.
+        let mut used = BTreeMap::new();
+        let mut spent = HashSet::new();
+        let pins = restore::issue_pins(self.core.store().path(), &targets)?;
+        'targets: for (target, pin) in targets.into_iter().zip(pins) {
+            let charge = |call: &HeldCall| {
+                let (rule, label) = call.charge();
+                (target.instance, rule, label.to_vec())
+            };
+            let charge = pin.as_ref().and_then(|pin| pin.call.as_ref()).map(charge);
+            if charge.as_ref().is_some_and(|charge| spent.contains(charge)) {
+                refusals.waiting.insert(target.encode());
+                continue;
+            }
+            let (writer, depth, call) = match pin {
+                Some(pin) => (pin.writer(), pin.depth.max(1), pin.call),
+                None => (writer.clone(), 1, None),
+            };
             let actor = writer.actor;
-            self = self.with_ingress()?;
-            let time = self.application.sequencing.event_time(self.core.store())?;
-            let admission = self.application.reserved()?.admit(
-                actor,
-                target,
-                Some(target.owning_row.unwrap_or(change).to_vec()),
-                now() as i64,
-                now() as i64,
-            )?;
-            let entry = match admission {
-                Some(Admission::New(entry)) => entry,
-                // An earlier evaluation recorded it, in this admission or before.
-                Some(Admission::InFlight { .. } | Admission::Redelivery { .. })
-                    if target.owning_row.is_none() =>
-                {
+            let held = call.is_some();
+            let call = match call.zip(target.owning_row) {
+                Some((call, marker)) => match self.refused_call(target.instance, marker, call)? {
+                    Record::Found(call) => Some(*call),
+                    Record::Gone => None,
+                    Record::Unloaded => {
+                        refusals.unloaded.insert(target.instance);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            if let Some(call) = &call
+                && self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.get(call.relation, &call.marker))?
+                    .is_some()
+            {
+                restore::materialized_issue(self.core.store().path(), target)?;
+                // The server can have stopped before the calls ran that wait for
+                // this one.
+                refusals.add(target.instance, depth);
+                continue;
+            }
+            if let Some((refused, charge)) = call.as_ref().zip(charge) {
+                let rule = &refused.installed.plan.rules[&RuleId(refused.call.rule)];
+                let allowance = Allowance::at(&rule.budget, self.issue_time()?);
+                let usage = match used.entry((target.instance, refused.call.rule)) {
+                    Entry::Occupied(usage) => usage.into_mut(),
+                    Entry::Vacant(slot) => slot.insert(self.usage(refused, &target, allowance)?),
+                };
+                let label = refused.call.label()?.class_shape();
+                let class = LabelStore::open(self.core.store())?.find_class(&label);
+                let count = class.map_or(0, |class| usage.get(&class).copied().unwrap_or(0));
+                // A rule that may send nothing can still refuse.
+                if count > 0 && !allowance.permits(count) {
+                    let renews = allowance.renews_at();
+                    refusals.deadline = refusals.deadline.into_iter().chain([renews]).min();
+                    refusals.waiting.insert(target.encode());
+                    spent.insert(charge);
                     continue;
                 }
-                _ => return Err("Missing refusal ingress".into()),
+            }
+            // The refusal of an event without a call does not say why.
+            let id = Id::from_bytes(target.instance);
+            let reason = if !held {
+                ReasonClass::Policy
+            } else if !self.core.role(actor).is_some_and(Role::can_write) {
+                ReasonClass::Role(Role::Writer)
+            } else if !self.reads_instance(id, actor)? {
+                ReasonClass::Policy
+            } else if replaced(&target) {
+                ReasonClass::Unavailable
+            } else {
+                ReasonClass::ENDED
             };
-            let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
-            let mut store = self.core.into_store()?;
-            let overlay = EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
-                ReasonClass::Policy,
-            )));
+            self = self.with_ingress()?;
+            let time = self.issue_time()?;
+            let mut key = target.owning_row.or(change).map(|key| key.to_vec());
+            let entry = loop {
+                let first = key.is_some();
+                match self.application.reserved()?.admit(
+                    actor,
+                    target,
+                    key.take(),
+                    now() as i64,
+                    now() as i64,
+                )? {
+                    Some(Admission::New(entry)) => break entry,
+                    // An earlier evaluation recorded it, in this admission or before.
+                    Some(Admission::InFlight { .. } | Admission::Redelivery { .. })
+                        if target.owning_row.is_none() =>
+                    {
+                        continue 'targets;
+                    }
+                    // The server stopped between this refusal and the record of
+                    // the call's error.
+                    Some(Admission::Redelivery { .. }) if first => (),
+                    _ => return Err("Missing refusal ingress".into()),
+                }
+            };
             let mut effects = Effects::default();
-            effects.writer = writer.proof.clone();
+            effects.writer = writer.proof;
+            let mut overlay =
+                EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason)));
+            let mut hash = [0; 32];
+            let mut seed = [0; 32];
+            let mut store = self.core.into_store()?;
+            if let Some(refused) = &call {
+                overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                hash = refused.installed.hash.0;
+                seed = refused.marker;
+                let label = refused.call.label()?;
+                let class = LabelStore::open(&store)?
+                    .write(&mut store, |tx| tx.intern_class_shape(&label))?;
+                let usage = used.entry((target.instance, refused.call.rule));
+                *usage.or_default().entry(class).or_insert(0) += 1;
+                let marker = Marker {
+                    id: refused.marker,
+                    instance: target.instance,
+                    owner: refused.call.owner,
+                    partition: refused.call.partition,
+                    class,
+                    depth,
+                    actor: actor.0,
+                    time,
+                    request: None,
+                    outcome: Outcome::Failed(reason, class),
+                };
+                let row = marker.row(store.indexes(refused.relation)?);
+                overlay.upserts.push((refused.relation, row));
+            }
             let report = commit(
                 &mut store,
                 &mut self.application.sequencing,
                 &self.application.effects,
-                None,
-                queued,
+                call.as_ref().map(|refused| &**refused.installed.plan),
+                entry.queue(hash, vec![], None, time, seed),
                 (overlay, vec![], effects),
                 None,
             )?;
+            let recorded = |(_, o): &(_, EventOutcome)| o.applied() == call.is_some();
+            if held && report.outcomes.iter().any(recorded) {
+                restore::materialized_issue(store.path(), target)?;
+            }
+            if call.is_some() && !report.changed.is_empty() {
+                refusals.add(target.instance, depth);
+                if let Some(directory) = self.application.directory.upgrade() {
+                    let mut chains = directory.chains.lock().unwrap();
+                    chains
+                        .entry(self.application.space_id)
+                        .or_default()
+                        .fired(depth);
+                }
+            }
             let store =
                 Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
-        Ok(self)
+        Ok((self, refusals))
+    }
+
+    /// How many events the rule of `refused` sent or refused in the interval of
+    /// `allowance` for the instance of `target`, for each label class of a trigger.
+    fn usage(
+        &self,
+        refused: &RefusedCall,
+        target: &EventTarget,
+        allowance: Allowance,
+    ) -> HostResult<BTreeMap<u32, usize>> {
+        let instance = Stored::Bytes(target.instance.to_vec());
+        let store = self.core.store();
+        let mut usage = BTreeMap::new();
+        for row in store.read(|s| s.scan_relation(refused.relation))? {
+            if row.fields.get(&0) == Some(&instance)
+                && let Some(&Stored::Int(at)) = row.fields.get(&6)
+                && allowance.covers(at)
+            {
+                *usage.entry(row.labels.existence).or_default() += 1;
+            }
+        }
+        Ok(usage)
+    }
+
+    /// Where to record that `call` was refused.
+    fn refused_call(
+        &self,
+        instance: [u8; 32],
+        marker: [u8; 32],
+        call: HeldCall,
+    ) -> HostResult<Record> {
+        let id = Id::from_bytes(instance);
+        let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
+            return Ok(Record::Gone);
+        };
+        let installed = match self.installed_plan(id, row.plan)? {
+            Delayed::Ready(installed) => *installed,
+            Delayed::Refused => return Ok(Record::Unloaded),
+            Delayed::Gone => return Ok(Record::Gone),
+        };
+        let relation = RelationKey {
+            lineage: installed.plan.header.lineage,
+            relation: RelationId(call.rule),
+        };
+        if !installed.plan.rules.contains_key(&RuleId(call.rule)) {
+            return Ok(Record::Gone);
+        }
+        Ok(Record::Found(Box::new(RefusedCall {
+            installed,
+            relation,
+            marker,
+            call,
+        })))
     }
 
     /// Sends the events of the calls in the user scope that `view` reads for
@@ -823,8 +1328,10 @@ impl Live {
     ) -> HostResult<(Self, bool, Option<u64>)> {
         let source = local.as_ref().map(|scan| scan.batch);
         let causer = local.as_ref().map(|scan| scan.writer.clone());
-        let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.writer.clone()));
+        let causer = causer.or_else(|| remote.as_ref().map(|remote| remote.cause.writer.clone()));
+        // When to try again, and when to because of a Home alone.
         let mut retry = None;
+        let mut opens = None;
         let plan = &installed.plan;
         let verified = plan.verified();
 
@@ -839,13 +1346,16 @@ impl Live {
             self = self.prepare_actor(actor, instance, installed, settings)?;
         }
         let mut changed = false;
-        let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
+        let continues = local.as_ref().is_some_and(|scan| scan.retained.is_some());
+        let checking_withdrawal = local.as_ref().is_some_and(|scan| !scan.held.is_empty());
         let mut incomplete = BTreeMap::new();
         let mut batches = settled::Batches::default();
-        let mut passes = if checking_withdrawal {
+        let mut passes = if continues {
             Passes::retry(plan)
         } else {
-            Passes::after(plan, remote.as_ref().map_or(0, |remote| remote.depth))
+            let local = local.as_ref().map(|scan| scan.depth);
+            let depth = local.or_else(|| remote.as_ref().map(|remote| remote.cause.depth));
+            Passes::after(plan, depth.unwrap_or(0))
         };
         loop {
             for (&id, rule) in &plan.rules {
@@ -869,8 +1379,15 @@ impl Live {
                 let writer = RuleWriter::new(actor, peer);
                 // Some inputs load only for a session that acts as the person alone.
                 let full = peer.is_some_and(|p| !p.session.acts_for && p.verified.unrestricted());
+                // A durable target names the handler. Every writer rule sharing
+                // it must complete on every pass to establish withdrawal.
+                let attempt = checking_withdrawal.then(|| {
+                    let count = incomplete.entry(rule.handler).or_insert(0usize);
+                    *count += 1;
+                    count
+                });
                 // A retry owes the events that it was kept for.
-                let settled = if checking_withdrawal {
+                let settled = if continues {
                     None
                 } else {
                     self.rule_settled((instance, installed), id, actor, &mut batches)?
@@ -884,33 +1401,69 @@ impl Live {
                 if let Some(outcome) = settled
                     && !crate::exec_core::cursor::check_loads()
                 {
-                    if let Err(failure) = outcome {
-                        failed(&mut self, &failure);
+                    match (outcome, attempt) {
+                        (Err(failure), _) => failed(&mut self, &failure),
+                        // It has no event to send, so none that is held either.
+                        (Ok(()), Some(count)) => *count -= 1,
+                        (Ok(()), None) => (),
                     }
                     continue;
                 }
                 let cut = self.cut()?;
-                // A durable target names the handler. Every writer rule sharing
-                // it must complete on every pass to establish withdrawal.
-                let attempt = checking_withdrawal.then(|| {
-                    let count = incomplete.entry(rule.handler).or_insert(0usize);
-                    *count += 1;
-                    count
-                });
+                let from_home = super::super::root::query_reads_home(plan, rule.query);
+                let closed = match from_home {
+                    true => self.closed_homes(actor, peer),
+                    false => BTreeMap::new(),
+                };
+                if let Some(&at) = closed.values().max() {
+                    if !self.superseded(remote.as_ref().map(|r| r.cause))? {
+                        opens = opens.into_iter().chain([at]).min();
+                        if let Some(scan) = local.as_mut() {
+                            scan.wait_for(&closed, instance, rule.handler);
+                        }
+                    }
+                    continue;
+                }
                 let time = now() / 1000;
                 let before = self.application.busy_sources.take();
                 let others = self.application.remote_dependencies.take();
+                let check = crate::exec_core::cursor::check_loads();
+                #[cfg(test)]
+                let between = self.application.between_rule_reads.take();
+                #[cfg(test)]
+                let check = check || between.is_some();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
                         |whole| self.rule_events(&verified, peer, actor, place, id, whole);
                     let rows = evaluate(false);
-                    if crate::exec_core::cursor::check_loads() {
-                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
-                            let (projected, sent) = rows.as_ref()?;
-                            Some(comparable(plan, id, sent, &projected.labels))
-                        });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                    if check {
+                        #[cfg(test)]
+                        if let Some(act) = between {
+                            act();
+                            // The full load asks for the space again.
+                            self.application.foreign.borrow_mut().clear();
+                        }
+                        let worker = &self.application;
+                        let mut asked = worker.remote_dependencies.borrow().clone();
+                        asked.extend(&*worker.busy_sources.borrow());
+                        // A space that the first evaluation asked for can be unreadable
+                        // in one of the two. It is in use, closed, or refused, or it has
+                        // changed in between. The events can then differ without an
+                        // error. A space that only the full load asks for does not count.
+                        let unreadable = || {
+                            !asked.is_disjoint(&worker.busy_sources.borrow())
+                                || !asked.is_disjoint(&worker.remote.borrow().closed)
+                        };
+                        // Without a comparison, the full load would only record reads.
+                        let again = (!unreadable()).then(|| evaluate(true));
+                        if let Some(again) = again.filter(|_| !unreadable()) {
+                            let [some, all] = [&rows, &again].map(|rows| {
+                                let (projected, sent) = rows.as_ref()?;
+                                Some(comparable(plan, id, sent, &projected.labels))
+                            });
+                            assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        }
                     }
                     rows
                 })?;
@@ -921,6 +1474,13 @@ impl Live {
                 if let Some(act) = self.application.after_rule_read.take() {
                     act();
                 }
+                // The Home can close during the evaluation. A rule that asks
+                // whether the wish is ready then sends something else, or
+                // nothing.
+                let closed = match from_home {
+                    true => self.closed_homes(actor, peer),
+                    false => BTreeMap::new(),
+                };
                 if sources::watches(rule)
                     && let Some(causer) = &causer
                 {
@@ -930,6 +1490,7 @@ impl Live {
                         let open = read.is_disjoint(&self.application.remote.borrow().closed);
                         let whole = full
                             && busy.is_empty()
+                            && closed.is_empty()
                             && open
                             && sent.is_ok()
                             && self.may_read_all(actor, &read);
@@ -947,8 +1508,8 @@ impl Live {
                     let mut missing = busy.clone();
                     // What a person's change made due is in the rows that this
                     // change left. A later change is not theirs.
-                    if firing::personal(&rule.principal) && !self.read_at(remote.cut) {
-                        missing.insert(remote.cut.source);
+                    if firing::personal(&rule.principal) && !self.read_at(remote.cause.cut) {
+                        missing.insert(remote.cause.cut.source);
                     }
                     if self.waits(remote, &missing) {
                         continue;
@@ -964,6 +1525,15 @@ impl Live {
                     failed(&mut self, &cause);
                     continue;
                 };
+                if let Some(&at) = closed.values().max() {
+                    if !self.superseded(remote.as_ref().map(|r| r.cause))? {
+                        opens = opens.into_iter().chain([at]).min();
+                        if let Some(scan) = local.as_mut() {
+                            scan.wait_for(&closed, instance, rule.handler);
+                        }
+                    }
+                    continue;
+                }
                 let requests = projected.requests.take();
                 if let Some(requests) = &requests {
                     let waiting = requests.take_waiting();
@@ -978,7 +1548,7 @@ impl Live {
                     Err(failure) => {
                         failed(&mut self, &failure);
                         // The rows that the query reads decide what it costs.
-                        if !checking_withdrawal && matches!(failure, Failure::Bound(..)) {
+                        if !continues && matches!(failure, Failure::Bound(..)) {
                             let rule = (instance, installed);
                             self.settle_rule(rule, id, actor, (cut, Err(failure)), &projected)?;
                         }
@@ -1038,14 +1608,18 @@ impl Live {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
                 };
-                let time = self.application.sequencing.event_time(self.core.store())?;
-                #[cfg(test)]
-                let time = self.application.issue_time.map_or(time, |at| at as i64);
+                let time = self.issue_time()?;
                 let allowance = Allowance::at(&rule.budget, time);
                 // VIEW-69 charges independent intervals for each trigger
                 // class. Refused events consume the same allowance.
                 let mut usage = allowance.usage(id, &projected.world, &projected.labels)?;
+                let personal = firing::personal(&rule.principal);
+                let partition = match scope {
+                    Scope::PerSpace => 0,
+                    _ => projected.policy.partition,
+                };
                 let mut unmarked = Vec::new();
+                let mut targets = Vec::new();
                 for event in events {
                     let marker = *event.marker.as_bytes();
                     let mut arg = event.value;
@@ -1057,12 +1631,11 @@ impl Live {
                     // A returned candidate remains present even if admission
                     // later prevents it from firing. The events that follow
                     // from a retained one appear after it was sent.
-                    if let Some(scan) = local.as_mut()
-                        && let Some(retained) = &scan.retained
-                    {
+                    if let Some(scan) = local.as_mut() {
                         let key = target.encode();
-                        let held = retained.targets.contains(&key);
-                        if passes.excludes(marker, held) || !held && retained.failed.contains(&id.0)
+                        let held = scan.held.contains(&key);
+                        if let Some(failed) = &scan.retained
+                            && (passes.excludes(marker, held) || !held && failed.contains(&id.0))
                         {
                             continue;
                         }
@@ -1083,50 +1656,92 @@ impl Live {
                         arg.label = projected.labels.join_ids(&arg.label, &bound)?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
-                    unmarked.push((target, marker, event.owner, arg, shape));
+                    let owner = match event.owner {
+                        Some(row) => *row.as_bytes(),
+                        None if projected.configured && scope == Scope::PerUser => actor.0,
+                        None => owner(instance, actor.0, scope),
+                    };
+                    // A read can send an event in the user scope.
+                    let call = match personal && scope != Scope::PerUser {
+                        true => Some(HeldCall::new(id.0, owner, partition, &shape)?),
+                        false => None,
+                    };
+                    targets.push((target, call));
+                    unmarked.push((target, marker, owner, arg, shape));
                 }
                 assert!(
                     settled.is_none() || unmarked.is_empty(),
                     "CF_CHECK_LOADS: {id:?} was settled with an event to send"
                 );
                 if unmarked.is_empty() {
-                    if settles && !checking_withdrawal {
+                    if settles && !continues {
                         let rule = (instance, installed);
                         self.settle_rule(rule, id, actor, (cut, Ok(())), &projected)?;
                     }
                     continue;
                 }
+                let reads_home =
+                    super::super::root::handler_reads_home(plan, &plan.handlers[&rule.handler]);
+                let closed = if reads_home {
+                    self.closed_homes(actor, peer)
+                } else {
+                    BTreeMap::new()
+                };
+                let home = closed.values().max().copied();
+                let directory = self.application.directory.upgrade();
+                let read = (self.application.space_id, instance);
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
-                    remote.as_ref().map(|remote| remote.cause),
-                    (&writer, passes.depth(), !firing::personal(&rule.principal)),
-                    unmarked.iter().map(|(target, ..)| *target),
+                    remote.as_ref().map(|remote| remote.cause.id),
+                    (&writer, passes.depth(), !personal),
+                    targets,
+                    |writer| {
+                        let directory = directory.as_ref();
+                        directory.is_some_and(|d| d.waits_to_send(read, writer))
+                    },
                 )?;
-                for ((target, marker, row_owner, arg, shape), (pinned, owns)) in
+                for ((target, marker, owner, arg, shape), (pinned, owns)) in
                     unmarked.into_iter().zip(writers)
                 {
-                    if !owns || firing::personal(&rule.principal) && !pinned.is(&writer) {
+                    if !owns || pinned.replaced || personal && !pinned.is(&writer) {
+                        // Another session or a commit of the person sends it. If
+                        // that has ended by the next interval, this read can.
+                        if view.is_some() {
+                            retry = retry.into_iter().chain([allowance.renews_at()]).min();
+                        }
                         continue;
                     }
                     let depth = pinned.depth.max(1);
                     if passes.leaves(depth) {
                         // An event of an earlier pass can still withdraw it.
                         if let Some(scan) = local.as_mut()
-                            && let Some(retained) = &scan.retained
-                            && let Some(key) = retained.targets.get(&target.encode())
+                            && let Some(key) = scan.held.get(&target.encode())
                         {
                             scan.unseen.insert(key.clone());
                         }
                         continue;
                     }
                     let used = usage.entry(shape.clone()).or_default();
-                    if !allowance.permits(*used) {
-                        // The cause owns this key until a later interval or refusal.
+                    let renews = (!allowance.permits(*used)).then(|| allowance.renews_at());
+                    if renews.is_some() || home.is_some() {
+                        // The cause owns this key until it is tried again or refused.
                         if let Some(scan) = local.as_mut() {
                             scan.deferred.insert(target.encode());
+                            scan.homes.extend(closed.keys());
                         }
-                        retry = retry.into_iter().chain([allowance.renews_at()]).min();
+                        if home.is_none() {
+                            retry = retry.into_iter().chain(renews).min();
+                            continue;
+                        }
+                        // The evaluation for a later change can take the event,
+                        // as where it waits for a space that is in use.
+                        if let Some(Remote { cause, .. }) = &remote {
+                            restore::unpin_issue(self.core.store().path(), cause.id, target)?;
+                        }
+                        if !self.superseded(remote.as_ref().map(|r| r.cause))? {
+                            opens = opens.into_iter().chain(renews.max(home)).min();
+                        }
                         continue;
                     }
                     // A refused commit leaves no marker. A second pass records
@@ -1195,7 +1810,7 @@ impl Live {
                         {
                             self.application.reserved()?.release(&entry);
                             let store = self.core.store();
-                            restore::unpin_issue(store.path(), remote.cause, target)?;
+                            restore::unpin_issue(store.path(), remote.cause.id, target)?;
                             *used -= 1;
                             break;
                         }
@@ -1255,21 +1870,8 @@ impl Live {
                         let marker = Marker {
                             id: marker,
                             instance,
-                            owner: row_owner.map_or_else(
-                                || {
-                                    if projected.configured && scope == Scope::PerUser {
-                                        actor.0
-                                    } else {
-                                        owner(instance, actor.0, scope)
-                                    }
-                                },
-                                |id| *id.as_bytes(),
-                            ),
-                            partition: if scope == Scope::PerSpace {
-                                0
-                            } else {
-                                projected.policy.partition
-                            },
+                            owner,
+                            partition,
                             class,
                             depth,
                             actor: actor.0,
@@ -1345,9 +1947,8 @@ impl Live {
                 break;
             }
         }
-        if let Some(scan) = local
-            && !scan.unseen.is_empty()
-        {
+        if let Some(scan) = local {
+            scan.due = retry;
             let complete: Vec<_> = incomplete
                 .into_iter()
                 .filter(|(_, count)| *count == 0)
@@ -1365,7 +1966,11 @@ impl Live {
             scan.unseen
                 .retain(|key| complete.iter().any(|prefix| key.starts_with(prefix)));
         }
-        Ok((self, changed, retry))
+        if let Some(remote) = remote {
+            *remote.opens = (*remote.opens).into_iter().chain(opens).min();
+            return Ok((self, changed, retry));
+        }
+        Ok((self, changed, retry.into_iter().chain(opens).min()))
     }
 }
 
@@ -2029,4 +2634,42 @@ export const Home = pattern((s:PatternState<State>)=>({
         assert_eq!(store.read(|s| s.scan_relation(rows))?.len(), taken as usize);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scan_that_waits_for_a_home_still_owes_the_events_it_holds() {
+        let (instance, handler) = ([1; 32], HandlerId(7));
+        let event = EventTarget {
+            instance,
+            handler: handler.0,
+            owning_row: Some([2; 32]),
+        };
+        let homes = [([3; 32], 250)].into();
+        // Whether the scan runs as a whole, or only for the events it was kept for.
+        for retained in [None, Some(BTreeSet::new())] {
+            let scan = |held: &[Vec<u8>]| {
+                let mut scan = LocalScan {
+                    batch: 1,
+                    writer: RuleWriter::ended(PrincipalId([4; 32])),
+                    retained: retained.clone(),
+                    held: held.iter().cloned().collect(),
+                    unseen: Default::default(),
+                    deferred: Default::default(),
+                    failed: Default::default(),
+                    depth: 0,
+                    again: false,
+                    homes: Default::default(),
+                    due: None,
+                };
+                scan.wait_for(&homes, instance, handler);
+                scan
+            };
+            assert!(scan(&[event.encode()]).owes(), "{retained:?}");
+            assert!(!scan(&[]).owes(), "{retained:?}");
+        }
+    }
 }

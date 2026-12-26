@@ -144,6 +144,13 @@ opens the page several times and presses the listed controls. The network has no
 delay. A `!` in its table marks an opening that takes longer than 300 ms, and a
 press whose first change takes longer than 50 ms.
 
+The list holds small pages that measure one thing each, some of the shipped apps,
+and the larger patterns in `patterns/showcase/`. Those have big pictures, many
+rows and longer code, so they show costs that a small page hides.
+Some of them, such as `bar-42`, `cuttings`, `laundry-room` and `shadow-line`,
+also show something that follows from the current date, so their bytes can differ
+a little between days.
+
 To add a page, add it to the list. `calls` names the exported verbs that fill it
 with data before its first opening. A call can repeat (`times`, with `$n` for
 its number), run once for each row of an exported list (`rows`, with `$row` for

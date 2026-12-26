@@ -291,12 +291,19 @@ async fn a_page_that_opens_during_presses_shows_all_of_them() {
         let theirs = unit_event(&mut other, app, "count", 30 + n).await;
         let own = unit_event(&mut same, app, "count", 50 + n).await;
         let presses = async {
-            tokio::time::sleep(std::time::Duration::from_millis(u64::from(n - 1) * 2)).await;
             let vote = invoke_when_free(&mut owner, votes).await;
             let count = invoke_when_free(&mut other, theirs).await;
             [vote, count, invoke_when_free(&mut same, own).await]
         };
-        let (mut page, replies) = tokio::join!(Tab::load(page, 4, app, &lock, true), presses);
+        let opening = Tab::load(page, 4, app, &lock, true);
+        let (mut page, replies) = match n % 3 {
+            0 => (opening.await, presses.await),
+            1 => {
+                let replies = presses.await;
+                (opening.await, replies)
+            }
+            _ => tokio::join!(opening, presses),
+        };
         for reply in &replies {
             assert_eq!(result(reply), &Value::Unit);
         }
@@ -417,9 +424,14 @@ async fn a_page_follows_what_a_failed_instance_on_it_reads() {
 }
 
 /// The page finds the value through the root of the Home, which is another
-/// instance. The value belongs to the person alone.
+/// instance. A page that reads for the owner also needs a refresh. The
+/// projection decides what that reader sees.
 #[tokio::test]
 async fn a_page_in_a_home_follows_what_it_looks_up_there() {
+    if !plan_loads::alone() {
+        return;
+    }
+    observe();
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let modules = [("main.tsx", HOME)];
@@ -433,10 +445,24 @@ async fn a_page_in_a_home_follows_what_it_looks_up_there() {
     let lock = pattern(&mut owner, space, LOOKUP, 21).await;
     let app = instance(&mut owner, space, &lock, 22, &[]).await;
     let mut tab = Tab::open(&server, 1, app, &lock).await;
+    let grant = observations::read_grant(1, false);
+    let url = format!("ws://{}/ws", server.addr);
+    let (socket, _) = socket::open_with_reader(url, 2, socket::browser(), Some(&grant)).await;
+    let mut reader = Tab::load(socket, 2, app, &lock, false).await;
     tab.shows("home mine 0").await;
+    reader.shows("no topic").await;
+    let before = COMPUTED.load(SeqCst);
     for n in 1..=2 {
         invoke_unit(&mut owner, home, "count", 30 + n).await;
         tab.shows(&format!("home mine {n}")).await;
     }
     server.stop().await;
+    let computed = COMPUTED.load(SeqCst) - before;
+    // Two different principals, each refreshed for both presses. The load
+    // check can evaluate a page again to compare it with a full scan.
+    if checked() {
+        assert!(computed >= 4, "{computed} pages");
+    } else {
+        assert_eq!(computed, 4);
+    }
 }
