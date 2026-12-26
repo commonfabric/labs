@@ -301,6 +301,11 @@ that a reader can skip
 A `subscribe` may also carry the flag `once`
 ([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
 and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)).
+A page does not know the plan of an instance that it shows (CLIENT-41), so a
+`subscribe` may name the export `[UI]` instead of a view. The server then
+chooses the view that a page shows for that instance, `first` states it, and the
+request is refused if the instance has none. It also says whether a private
+value selected the instance.
 Under the feature `replica`, a `subscribe` may carry the hold's kind, the
 plan hash and the generation and positions the client holds, an extent, and
 the flag `held`, and a `window` may carry an extent
@@ -630,6 +635,28 @@ instance of the sub-pattern's template per item.
   surrounding pattern cannot read it. The server also draws no instance inside
   itself, at any depth, and no chain of instances and sub-patterns past the
   limit of XSPACE-59. The place where such a chain ends shows the same text.
+  In a session with the feature `parts` (CONN-5), the server draws none of
+  these instances. In the place of each reference it sends the canonical
+  address of the instance, with its server, its space and the instance, and a
+  mark: the page opens the instance, or it asks the person first. The
+  page opens the instance with a subscription at that address, and the server
+  that stores the instance decides there what the person receives. The address
+  carries the labels of the reference, so a person who may not read the
+  reference gets no address. A person who may read it gets the address also when
+  the instance is deleted, or is one that they may not read.
+  The delivery does not list these places. A place whose reference has no
+  address shows the same text, except for an optional reference that is absent,
+  whose place stays empty.
+  If the instance's pattern shows who is present, opening it tells the readers
+  of its space that the page has the reference. The page then opens it without
+  asking only if those readers may read everything that selected the place: the
+  reference, the rows and regions that hold it, and the values that a
+  sub-pattern received. If nobody sees who opens the instance, the page opens
+  it.
+  The mark also says whether a private value selected the place. The
+  subscription for the instance repeats this, because the instance can show
+  others. Its page opens those without asking only if nobody sees who opens
+  them.
 
 ### Pending events
 
@@ -1129,7 +1156,16 @@ the server and in the browser.
   file that was stored, each with its receipt. The progress of an upload
   is the control's own display and is no state of the pattern. A file
   whose upload is refused is left out, the control shows why, and no
-  event is sent where none was stored. An element that shows a file
+  event is sent where none was stored.
+  The control also has a field for the web address of a picture, which the
+  server downloads and stores (EFFECT-76). The pattern then receives the
+  same event as for one picked file, with a name that says only the type of
+  the picture. The host draws the field and sends the address to the server
+  itself. A pattern cannot fill the field, read it or submit it: no attribute
+  or property names it, and an element around the control receives no event
+  that tells what the person types or pastes. The server requests what the
+  field holds, so a pattern that could write there could send row data to
+  any host. An element that shows a file
   takes a `BlobRef` (LANG-124). The host fetches the bytes (EFFECT-59)
   and gives the element an object location that lasts as long as the
   element. It puts in the page no location that names the bytes or
@@ -1140,7 +1176,8 @@ the server and in the browser.
   as soon as the view is drawn, so an address there could carry row data
   to its host with no act of the person. A space takes no new plan whose
   `src` holds text, and the renderer never writes one. A picture elsewhere
-  is shown as an outside link, or stored first.
+  is shown as an outside link, or stored first by the person who adds its
+  address to a file control.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -2312,7 +2349,13 @@ run in a native application in place of a browser.
   offered as a download, run no script in the shell's origin. A picture
   in an optional field is shown in the same way. A new plan that gives any
   element a text `src` is refused. A profile whose `avatar` is an address on
-  another server is drawn as its initial, with no request to that server.
+  another server is drawn as its initial, with no request to that server. A
+  person adds a picture by its address: the pattern receives one event with one
+  entry, a second member sees the stored picture, and neither browser requests
+  the address. With a private address the control shows a reason and sends no
+  event. A plan that names a part of the address field is refused, and an
+  element around the control receives no event that tells what the person types
+  there.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
   shell's surface shows the principal and the role proposed, and the

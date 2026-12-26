@@ -109,8 +109,16 @@ fn connector(store: &Store) -> HostResult<Connection> {
     Ok(db)
 }
 
-fn record(actor: PrincipalId, file: &BlobRef, dates: &[u8]) -> Vec<u8> {
+/// What a receipt's code covers. A record starts with a space's identifier,
+/// so no record of an upload equals one that starts with the words below.
+fn record(actor: PrincipalId, file: &BlobRef, dates: &[u8], from_address: bool) -> Vec<u8> {
+    let origin: &[u8] = if from_address {
+        b"picture-address\0"
+    } else {
+        b""
+    };
     [
+        origin,
         file.space.as_slice(),
         &actor.0,
         &file.hash,
@@ -127,6 +135,7 @@ fn store_file(
     actor: PrincipalId,
     file: &BlobRef,
     bytes: &[u8],
+    from_address: bool,
     time: u64,
 ) -> HostResult<Option<Vec<u8>>> {
     if policy.max_file_bytes == 0
@@ -141,7 +150,7 @@ fn store_file(
     let mut code = [time.to_le_bytes(), expires.to_le_bytes()].concat();
     let mac = store
         .space_identity()?
-        .upload_code(&record(actor, file, &code));
+        .upload_code(&record(actor, file, &code, from_address));
     code.extend(mac.finalize().into_bytes());
     let id = content_hash(&code);
     let mut db = connector(store)?;
@@ -188,12 +197,13 @@ fn verify(
     {
         return None;
     }
-    store
-        .space_identity()
-        .ok()?
-        .upload_code(&record(actor, file, dates))
-        .verify_slice(code)
-        .ok()?;
+    let identity = store.space_identity().ok()?;
+    let from_address = [false, true].into_iter().find(|&from_address| {
+        identity
+            .upload_code(&record(actor, file, dates, from_address))
+            .verify_slice(code)
+            .is_ok()
+    })?;
     let id = content_hash(receipt);
     if store.file_retired(&id).ok()? {
         return None;
@@ -205,7 +215,7 @@ fn verify(
     Some(Upload {
         id,
         received_at,
-        from_address: false,
+        from_address,
     })
 }
 
@@ -253,12 +263,28 @@ pub(crate) fn admit(
 }
 
 impl Shared {
+    /// Whether the server may download a file for `peer` from an address that
+    /// `peer` gave. The address of an agent can hold what the agent has read.
+    /// The server does not know that, and the agent's tool checks it, as it does
+    /// for text (EFFECT-76, AGENT-56).
+    pub(crate) fn may_download(&self, mut turn: Turn, peer: &Peer) -> bool {
+        turn.slot.wake(self, turn.id).is_ok()
+            && peer.verified.live(now()).is_ok()
+            && turn
+                .slot
+                .live
+                .as_ref()
+                .and_then(|live| peer.access(live))
+                .is_some_and(|role| role.can_write())
+    }
+
     pub(crate) fn upload(
         &self,
         mut turn: Turn,
         peer: &Peer,
         media_type: String,
         bytes: &[u8],
+        from_address: bool,
     ) -> Result<Option<Result<serde_json::Value, ()>>, crate::interconnect::GateRefusal> {
         let Some(()) = turn.slot.wake(self, turn.id).ok() else {
             return Ok(None);
@@ -299,6 +325,7 @@ impl Shared {
             peer.session.principal,
             &file,
             bytes,
+            from_address,
             staged,
         ) else {
             return Ok(None);
@@ -620,6 +647,7 @@ mod tests {
         identity::{Id, SiteId},
         plan::LineageId,
     };
+    use commonfabric_core_kernel::ExternalIngest;
     use commonfabric_core_store::{
         instances::{Labeled, StateKey},
         schema::Value as Stored,
@@ -653,7 +681,7 @@ mod tests {
             media_type: "image/png".into(),
             upload: None,
         };
-        let code = store_file(&store, &policy, alice, &file, b"abc", now())
+        let code = store_file(&store, &policy, alice, &file, b"abc", false, now())
             .unwrap()
             .unwrap();
         let direct = IntegrityAtom::AuthoredBy {
@@ -686,6 +714,52 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_from_an_address_says_so_and_an_upload_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        store.prepare_instances().unwrap();
+        let alice = PrincipalId([1; 32]);
+        store
+            .initialize_space(Genesis {
+                space_id: [3; 32],
+                first_owner: alice,
+                root_lineage: None,
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let policy = CreationPolicy {
+            max_file_bytes: 3,
+            max_pending_file_bytes: 6,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let mut file = BlobRef {
+            space: [3; 32],
+            hash: content_hash(b"abc"),
+            size: 3,
+            media_type: "image/png".into(),
+            upload: None,
+        };
+        let mut channel = |from_address| {
+            let time = now();
+            let code = store_file(&store, &policy, alice, &file, b"abc", from_address, time)
+                .unwrap()
+                .unwrap();
+            let upload = verify(&store, alice, &file, &code, time).unwrap();
+            assert_eq!(upload.from_address, from_address);
+            file.upload = Some(Box::new(upload));
+            match commonfabric_core_exec::runtime::file_evidence(&file) {
+                Some(IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+                    channel, ..
+                })) => channel,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(channel(true), "picture-address");
+        assert!(channel(false).starts_with("upload/"));
+    }
+
+    #[test]
     fn t_effect_20_receipts_pending_budget_and_collection() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
@@ -714,7 +788,7 @@ mod tests {
             media_type: "image/png".into(),
             upload: None,
         };
-        let upload = |who, at| store_file(&store, &policy, who, &file, b"abc", at).unwrap();
+        let upload = |who, at| store_file(&store, &policy, who, &file, b"abc", false, at).unwrap();
         let db = connector(&store).unwrap();
         let count = || {
             db.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, usize>(0))

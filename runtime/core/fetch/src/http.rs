@@ -18,7 +18,7 @@ use tokio_rustls::{
 };
 
 use crate::{
-    Error,
+    Error, Rules,
     network::{self, Network},
 };
 
@@ -27,19 +27,8 @@ pub(crate) enum Reply {
     Body {
         status: u16,
         media: String,
-        text: String,
+        bytes: Vec<u8>,
     },
-}
-
-fn json_media(media: &str) -> bool {
-    media
-        .strip_prefix("application/")
-        .and_then(|s| s.strip_suffix("+json"))
-        .is_some_and(|s| {
-            (1..=120).contains(&s.len())
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&c))
-        })
 }
 
 fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, Error> {
@@ -58,14 +47,18 @@ fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, Error> {
 async fn exchange(
     io: impl AsyncRead + AsyncWrite + Unpin + 'static,
     uri: &Uri,
-    max: usize,
+    rules: &Rules,
 ) -> Result<Reply, Error> {
-    let request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
+    let mut request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
         .header(
             header::HOST,
             uri.authority().ok_or(Error::Blocked)?.as_str(),
         )
-        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::ACCEPT_ENCODING, "identity");
+    if let Some(agent) = rules.agent {
+        request = request.header(header::USER_AGENT, agent);
+    }
+    let request = request
         .body(Empty::<Bytes>::new())
         .map_err(|_| Error::Blocked)?;
     let (mut sender, connection) = http1::Builder::new()
@@ -85,22 +78,16 @@ async fn exchange(
                 single(headers, header::LOCATION)?.to_owned(),
             ));
         }
-        let media = single(headers, header::CONTENT_TYPE)?
-            .split(';')
-            .next()
-            .unwrap()
-            .trim()
-            .to_ascii_lowercase();
-        if !(matches!(
-            media.as_str(),
-            "text/plain"
-                | "text/html"
-                | "text/markdown"
-                | "application/xhtml+xml"
-                | "application/json"
-        ) || json_media(&media))
-            || (headers.contains_key(header::CONTENT_ENCODING)
-                && !single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity"))
+        let media = if headers.contains_key(header::CONTENT_TYPE) {
+            single(headers, header::CONTENT_TYPE)?
+        } else {
+            ""
+        };
+        let media = media.split(';').next().unwrap().trim();
+        let media = media.to_ascii_lowercase();
+        (rules.accepts)(status, &media)?;
+        if headers.contains_key(header::CONTENT_ENCODING)
+            && !single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity")
         {
             return Err(Error::Type);
         }
@@ -108,7 +95,7 @@ async fn exchange(
             && single(headers, header::CONTENT_LENGTH)?
                 .parse::<usize>()
                 .map_err(|_| Error::Size)?
-                > max
+                > rules.max
         {
             return Err(Error::Size);
         }
@@ -116,20 +103,16 @@ async fn exchange(
         let mut bytes = Vec::new();
         while let Some(frame) = body.frame().await {
             if let Ok(chunk) = frame.map_err(|_| Error::Network)?.into_data() {
-                if chunk.len() > max - bytes.len() {
+                if chunk.len() > rules.max - bytes.len() {
                     return Err(Error::Size);
                 }
                 bytes.extend_from_slice(&chunk);
             }
         }
-        let text = String::from_utf8(bytes).map_err(|_| Error::Type)?;
-        if text.contains('\0') {
-            return Err(Error::Type);
-        }
         Ok(Reply::Body {
             status,
             media,
-            text,
+            bytes,
         })
     };
     tokio::pin!(read);
@@ -160,7 +143,7 @@ fn tls_config() -> Result<Arc<ClientConfig>, Error> {
     Ok(config.clone())
 }
 
-pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result<Reply, Error> {
+pub(crate) async fn get(network: &dyn Network, url: &str, rules: &Rules) -> Result<Reply, Error> {
     let uri: Uri = url.parse().map_err(|_| Error::Blocked)?;
     let tls = match uri.scheme_str() {
         Some("https") => true,
@@ -193,7 +176,7 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
         return Err(Error::Blocked);
     }
     let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let address = network::checked(network, &host, port).await?;
+    let address = network::checked(network, &host, port, rules.hold.clone()).await?;
     let stream = network.connect(address).await?;
     if tls {
         let server = ServerName::try_from(host).map_err(|_| Error::Blocked)?;
@@ -201,9 +184,9 @@ pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result
             .connect(server, stream)
             .await
             .map_err(|_| Error::Network)?;
-        exchange(io, &uri, max).await
+        exchange(io, &uri, rules).await
     } else {
-        exchange(stream, &uri, max).await
+        exchange(stream, &uri, rules).await
     }
 }
 
