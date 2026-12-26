@@ -3246,7 +3246,7 @@ impl Execution<'_> {
             evaluator.session_inputs = Some(&values.fields);
             evaluator.allocations = Some(&allocations);
         }
-        let mut fuel = 1_000_000;
+        let mut fuel = commonfabric_core_exec::runtime::HANDLER_BASE_FUEL;
         // A demand firing can send the requests of many rows in one commit.
         let mut batch = vec![];
         let argument = match input {

@@ -246,31 +246,51 @@ struct InputFuel {
     used: u64,
 }
 
-impl InputFuel {
-    fn new(event: Option<&Datum>) -> Self {
-        let mut input = Self::default();
-        if let Some(event) = event {
-            input.collect(event);
+impl Value {
+    /// Visits each child in the same order as `children`.
+    fn visit_children_mut(&mut self, mut visit: impl FnMut(&mut Datum) -> Step<()>) -> Step<()> {
+        match self {
+            Self::Record(fields) => fields.values_mut().try_for_each(visit),
+            Self::Object(fields) => fields.iter_mut().try_for_each(|(_, v)| visit(v)),
+            Self::Array(items) | Self::Set(items) => items.iter_mut().try_for_each(visit),
+            Self::Map(entries) => entries.iter_mut().try_for_each(|(key, value)| {
+                visit(key)?;
+                visit(value)
+            }),
+            Self::Some(v) | Self::Union { payload: v, .. } => visit(v),
+            Self::Reference(super::Reference::Pattern { bindings, .. }) => {
+                bindings.values_mut().try_for_each(visit)
+            }
+            _ => Err(Failure::invalid_value()),
         }
-        input
     }
+}
 
-    fn collect(&mut self, value: &Datum) {
-        let admitted = match &*value.value {
-            Value::Bytes(data) | Value::Opaque(data) => data.0.len() as u64,
+impl InputFuel {
+    /// Gives each occurrence in the event its own credit (CORE-111). A view
+    /// can share a value between arguments. The handler can use one argument
+    /// many times, but only its first use can spend that argument's credit.
+    fn collect(&mut self, datum: &mut Datum, left: &mut usize) -> Step<()> {
+        let (bytes, admitted) = match &*datum.value {
+            Value::Bytes(data) | Value::Opaque(data) => (data.0.len(), data.0.len() as u64),
             Value::Text(text) | Value::Principal(text) => {
                 // The event encoding counts UTF-16 units, even for an
                 // unpaired surrogate. Only payload bytes earn credit.
-                2 * text.units() as u64
+                (text.index_key().len(), 2 * text.units() as u64)
             }
+            _ if datum.children().next().is_none() => return Ok(()),
             _ => {
-                for child in value.children() {
-                    self.collect(child);
-                }
-                return;
+                return Rc::make_mut(&mut datum.value)
+                    .visit_children_mut(|child| self.collect(child, left));
             }
         };
-        self.allow(value, admitted.saturating_mul(super::HANDLER_FUEL_PER_BYTE));
+        // Bound the expanded payload before copying a shared leaf.
+        *left = left.checked_sub(bytes).ok_or_else(Failure::value_bytes)?;
+        // A value in the snapshot can also supply an event field. Reading
+        // the snapshot directly must not spend the event's credit.
+        Rc::make_mut(&mut datum.value);
+        self.allow(datum, admitted.saturating_mul(super::HANDLER_FUEL_PER_BYTE));
+        Ok(())
     }
 
     fn allow(&mut self, value: &Datum, amount: u64) {
@@ -420,7 +440,7 @@ pub(crate) fn execute(
     evaluator: &Evaluator<'_>,
     world: &super::World,
     function: FunctionId,
-    args: Vec<Datum>,
+    mut args: Vec<Datum>,
     origin: ExecutionOrigin,
     labels: &mut LabelDictionary,
     budget: u64,
@@ -465,7 +485,7 @@ pub(crate) fn execute(
         supplied: evaluator.session_inputs,
         labels,
         fuel: Fuel::new(budget),
-        input: InputFuel::new(handler.and(args.first())),
+        input: InputFuel::default(),
         fuel_label: None,
         shared: None,
         branch,
@@ -515,6 +535,15 @@ pub(crate) fn execute(
                 vm.handler_inputs = Some(vm.witness_inputs(args.iter().cloned())?);
             }
             vm.check_event(id, args.first())?;
+            if let Some(event) = args.first_mut()
+                && let Err(failure) = vm.input.collect(event, &mut { MAX_VALUE_BYTES })
+            {
+                // A nested payload can determine whether the event fits.
+                let label = event.joined_label(vm.labels)?;
+                vm.operand(&label)?;
+                vm.branch_on()?;
+                return Err(failure);
+            }
         }
         let mut inputs = crate::map_vec(args, Slot::immutable);
         for (index, rows) in query.scans {
@@ -1094,38 +1123,10 @@ impl<'p> Machine<'p, '_, '_> {
     ) -> Step<Datum> {
         self.charge(value.children().count() as u64)?;
         let mut data = (*value.value).clone();
-        match &mut data {
-            Value::Record(fields) => {
-                for child in fields.values_mut() {
-                    *child = visit(self, child.clone())?;
-                }
-            }
-            Value::Object(fields) => {
-                for (_, child) in fields {
-                    *child = visit(self, child.clone())?;
-                }
-            }
-            Value::Array(values) | Value::Set(values) => {
-                for child in values {
-                    *child = visit(self, child.clone())?;
-                }
-            }
-            Value::Map(entries) => {
-                for (key, value) in entries {
-                    *key = visit(self, key.clone())?;
-                    *value = visit(self, value.clone())?;
-                }
-            }
-            Value::Some(child) | Value::Union { payload: child, .. } => {
-                *child = visit(self, child.clone())?
-            }
-            Value::Reference(super::Reference::Pattern { bindings, .. }) => {
-                for child in bindings.values_mut() {
-                    *child = visit(self, child.clone())?;
-                }
-            }
-            _ => return Err(Failure::invalid_value()),
-        }
+        data.visit_children_mut(|child| {
+            *child = visit(self, child.clone())?;
+            Ok(())
+        })?;
         self.allocate_value(&data)?;
         let mut snapshot = Datum::new(data, value.label);
         snapshot.query_cursor = value.query_cursor;
