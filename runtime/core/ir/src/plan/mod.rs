@@ -142,6 +142,7 @@ macro_rules! identifiers {
     )+};
 }
 
+mod changes;
 mod codec;
 mod exchange;
 mod function;
@@ -153,6 +154,7 @@ mod query;
 mod search;
 mod template;
 
+pub use changes::{Changes, MAX_CALLS, MAX_CHANGE_STEPS};
 pub use exchange::*;
 pub use function::*;
 pub use json::JsonError;
@@ -173,6 +175,10 @@ identifiers!([u8; 32];
     /// SHA-256 digest of the canonical executable frame.
     PlanHash, LineageId, ProfileHash,
 );
+
+/// The fields of a selection that a text editor sends, in the order in which a
+/// record holds them.
+pub const SELECTION: [&str; 4] = ["from", "hasUnconfirmedBefore", "to", "version"];
 
 /// SHA-256 of the versioned profile name `commonfabric.compiled-row.bootstrap.v1`.
 pub const BOOTSTRAP_EXECUTION_PROFILE: ProfileHash = ProfileHash([
@@ -822,6 +828,15 @@ pub struct InterfaceDef {
     /// Field names are local to each record type. Consumers use the names
     /// to translate a structural subset between independent plans.
     pub record_names: PlanMap<TypeId, Vec<Text>>,
+    /// The names of each exported verb's arguments, in the order of their
+    /// numbers. The compiler numbers arguments in the order of their names,
+    /// so a number belongs to one plan and two plans match arguments by name
+    /// (XSPACE-38). A verb without arguments has no entry. Neither has any
+    /// verb in a plan of a compiler that did not state the names.
+    pub verb_arguments: PlanMap<VerbId, Vec<Text>>,
+    /// The same names for the verbs of the interfaces that the plan requires
+    /// or provides.
+    pub member_arguments: PlanMap<InterfaceId, PlanMap<VerbId, Vec<Text>>>,
     /// Each row contributes an element, including when there are zero rows.
     pub sequences: PlanKeys<ViewId>,
     pub outputs: PlanTable<ViewId, ExportOutput>,
@@ -1152,6 +1167,11 @@ impl Wire for InterfaceDef {
             writer.tag(0xf0)?;
             self.commands.write(writer)?;
         }
+        if !self.verb_arguments.is_empty() || !self.member_arguments.is_empty() {
+            writer.tag(0xef)?;
+            self.verb_arguments.write(writer)?;
+            self.member_arguments.write(writer)?;
+        }
         Ok(())
     }
 
@@ -1304,6 +1324,14 @@ impl Wire for InterfaceDef {
             reader.tag()?;
             interface.commands = Wire::read(reader)?;
             if interface.commands.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xef) {
+            reader.tag()?;
+            interface.verb_arguments = Wire::read(reader)?;
+            interface.member_arguments = Wire::read(reader)?;
+            if interface.verb_arguments.is_empty() && interface.member_arguments.is_empty() {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }

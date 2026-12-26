@@ -49,7 +49,15 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Compiles `list` with functions that it can call.
     pub fn with_functions(functions: &str, list: &str) -> Self {
-        let compiled = compile_pattern(&Self::source(functions, list));
+        Self::of(&Self::source(functions, list))
+    }
+
+    /// Compiles a pattern `Work` with a collection `tasks`.
+    pub fn of(source: &str) -> Self {
+        Self::with_plan(*compile_pattern(source))
+    }
+
+    pub(super) fn with_plan(compiled: commonfabric_core_compiler::CompiledPlan) -> Self {
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
         let mut world = World::default();
@@ -114,7 +122,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     /// Makes it private that the task `id` exists.
-    fn hide(&mut self, id: u16) {
+    pub(super) fn hide(&mut self, id: u16) {
         let label = self.labels.intern(private()).unwrap();
         let mut rows = self.world.rows.keys().cloned();
         let key = rows.find(|key| key.id == row_id(id)).unwrap();
@@ -208,6 +216,16 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     /// Reads the list as a view does, where a failed row fails by itself. In a
     /// pattern with a user interface this is the list that it renders.
     pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+        self.measured_view().0
+    }
+
+    /// Reads the view, and says how much fuel that used.
+    pub(super) fn measured_view(
+        &mut self,
+    ) -> (
+        commonfabric_core_exec::availability::Outcome<QueryOutput>,
+        u64,
+    ) {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -216,7 +234,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         let mut queries = self.plan.views.values().map(|view| view.query);
         let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
         let query = queries.rfind(is_list).unwrap();
-        Evaluator::new(
+        let mut counts = EvalCounters::default();
+        let output = Evaluator::new(
             &verified,
             &self.world,
             &alice,
@@ -224,13 +243,34 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &bindings,
             &authority,
         )
-        .available_query(
+        .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
+        (output, counts.fuel_used)
+    }
+
+    /// The value of the first column of a pattern without a list, with the label
+    /// of the value alone.
+    pub(super) fn first_value(&mut self) -> Datum {
+        let verified = verify_plan(&self.plan).unwrap();
+        let alice = session(&self.labels, "alice", 1);
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let (bindings, authority) = Default::default();
+        let query = self.query();
+        let output = Evaluator::new(
+            &verified,
+            &self.world,
+            &alice,
+            &identity,
+            &bindings,
+            &authority,
+        )
+        .query(
             query,
             &[],
             &mut self.labels,
             1_000_000,
             &mut EvalCounters::default(),
-        )
+        );
+        first_field(&output.unwrap().rows[0].record)
     }
 
     /// Checks that `value` has every label that `expected` has.
@@ -672,6 +712,106 @@ fn an_array_loses_the_label_of_an_element_that_is_taken_out() {
             let field = fields.find(|field| matches!(&*field.value, Value::Text(_)) == text);
             assert_eq!(field.unwrap().label, label, "{change} {both:?}");
         }
+    }
+}
+
+/// The number of the elements and an element beside a private one say nothing
+/// about the private one (LABEL-117). They are private if the private text
+/// decided whether, where or under which key the operation took place.
+#[test]
+fn a_container_depends_on_what_decided_its_shape() {
+    let (list, map) = ("own.length", "own.size");
+    for (change, count, public) in [
+        (r#"const own = ["a"]; own.push(text);"#, list, true),
+        (
+            r#"const own = ["a"]; own.push(text, text);"#,
+            r#"(own[0] ?? "").length"#,
+            true,
+        ),
+        (r#"const own = ["a"]; own[0] = text;"#, list, true),
+        (
+            r#"const own = ["a"]; own[1] = text;"#,
+            r#"(own[0] ?? "").length"#,
+            true,
+        ),
+        (r#"const own = ["a"]; own.unshift(text);"#, list, true),
+        (r#"const own = ["a"]; own.splice(0, 0, text);"#, list, true),
+        (r#"const own = ["a", "b"]; own.fill(text);"#, list, true),
+        (
+            r#"const own = new Map<string, string>(); own.set("a", text);"#,
+            map,
+            true,
+        ),
+        (
+            r#"const own = new Map<string, string>([["a", text]]);"#,
+            map,
+            true,
+        ),
+        (
+            r#"const own = ["a"]; if (text === "x") own.push("b");"#,
+            list,
+            false,
+        ),
+        (
+            r#"const own = ["a"]; own[text.length - 6] = "b";"#,
+            list,
+            false,
+        ),
+        (
+            r#"const own = ["a"]; own.splice(0, text.length - 5);"#,
+            list,
+            false,
+        ),
+        (
+            r#"const own = ["a"]; own.push(text);"#,
+            r#"own.join("").length"#,
+            false,
+        ),
+        (
+            r#"const own = ["a"]; own.push(text);"#,
+            "JSON.stringify(own).length",
+            false,
+        ),
+        (
+            r#"const own = ["a"]; const held = { own }; own.push(text);"#,
+            "held.own.length",
+            true,
+        ),
+        (
+            r#"const own = ["a"]; const held = { own }; own.push(text);"#,
+            "JSON.stringify(held).length",
+            false,
+        ),
+        (
+            r#"const own = new Set<string>(); own.add(text);"#,
+            map,
+            false,
+        ),
+        (
+            r#"const own = new Map<string, string>(); own.set(text, "a");"#,
+            map,
+            false,
+        ),
+    ] {
+        let functions = format!(
+            "function both(text: string): {{ left: number; taken: string }} {{
+                {change} const left = {count}; return {{ left, taken: text }}; }}"
+        );
+        let mut tasks = Tasks::with_functions(
+            &functions,
+            "{ list: s.tasks.map((t) => ({ v: both(t.text) })) }",
+        );
+        tasks.insert(1, private(), "secret", None);
+        let output = tasks.list().unwrap();
+        let own = tasks.labels.intern(private()).unwrap();
+        let both = first_field(&first_field(&output.rows[0].record));
+        let Value::Record(fields) = &*both.value else {
+            panic!("{both:?}");
+        };
+        let mut fields = fields.values();
+        let left = fields.find(|field| matches!(&*field.value, Value::Number(_)));
+        let label = if public { tasks.labels.public() } else { own };
+        assert_eq!(left.unwrap().label, label, "{change} {count}");
     }
 }
 

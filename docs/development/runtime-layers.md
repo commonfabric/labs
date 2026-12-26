@@ -47,11 +47,11 @@ In short:
    they gave, or an instruction that they left standing.
 5. Untrusted code has no other way out.
 6. Storage, spaces, servers and sessions move values and say who is asking. They
-   decide nothing else.
+   decide one thing more: a space answers only the people who have a role in it.
 7. No pattern, server, operator or kind of session has rules of its own. An
    agent cannot press, so it gives other evidence.
 8. A withheld value withholds only itself, and a refusal says its true reason.
-9. A refusal that the first five do not require is a bug, as a leak is. A fault,
+9. A refusal that the first six do not require is a bug, as a leak is. A fault,
    an unreachable server, an ended session and a stated limit on cost refuse
    nobody in particular, and have reasons of their own.
 
@@ -62,7 +62,7 @@ Patterns are untrusted programs. The runtime does four jobs for them.
 | Layer | Its job | It may refuse because | It never |
 | --- | --- | --- | --- |
 | **Patterns**: everything a person sees, Home and approvals included | Declare fields, labels, controls and releases | whatever the pattern says, in its own words | has a privilege that another pattern cannot have |
-| **Infrastructure**: storage, spaces, servers, sessions, transport, files, queues | Say who is asking and which spaces they belong to. Store values and move them with their labels | the session ended, nothing is there, a server is unreachable, two writes conflict, a stated limit is reached | uses a label to decide something, or treats another space or server as less trusted |
+| **Infrastructure**: storage, spaces, servers, sessions, transport, files, queues | Say who is asking and which spaces they belong to. Store values and move them with their labels | the person has no role in the space, the session ended, nothing is there, a server is unreachable, two writes conflict, a stated limit is reached | uses a label to decide something, or treats another space or server as less trusted |
 | **Engine and compiler** | Compute results and their labels. The compiler applies the same rules early, to help the author | the pattern failed, or a write would be refused for every person on every path | decides who may have a value, has a case for one consumer, or has a rule in the compiler that the engine and the kernel do not have |
 | **Kernel**: `runtime/core/kernel/` | Decide whether this recipient may have this value, and whether this write has what the field asks for | a label or a missing piece of evidence, which it names | knows a particular pattern, server, component or service |
 | **Edges**: the shell, native apps, page rendering, the command line, the agent harness, requests to the outside | Say who receives a value. Draw what patterns declare. Report what a person did | nothing of its own: it asks the kernel | adds a rule about who may read what, draws a decision that belongs to a pattern, or names a pattern |
@@ -143,8 +143,11 @@ servers. If a format has no place for the label, add the place.
   does so on every branch alike, because it knows this from the plan. A label
   added to the place would not help: that the label changed shows that the write
   happened (CFC §14.3.5). The same holds for a value whose size or cost could
-  make the event fail. The author either declares a release of the decision
-  (statement 5), or stores the result in a field whose readers may know it.
+  make the event fail, and for the reason why the person may write there, for
+  example because they are on a private list. The author either declares a
+  release of the decision (statement 5), or stores the result in a field whose
+  readers may know it. Somebody who is on such a list can release that they are
+  on it.
 - *Only the runtime attaches a label or evidence.* JSON that a pattern wrote is
   data, even if it describes a label. The session of a person states the limits
   of an event argument, as they were delivered to it. The server decides who
@@ -157,8 +160,10 @@ servers. If a format has no place for the label, add the place.
 - *Text that a person types* is written by that person and has no limit of its
   own. It takes the limit of the field that stores it. If that limit names "the
   person who stores it", the person is fixed at that moment, and does not become
-  whoever reads. A text that a click passes along keeps its author, and so does
-  a copy.
+  whoever reads. In a list with such a limit, the row keeps the readers that it
+  got when it was added. What is written into it later has the same readers, and
+  a field can limit them further. A text that a click passes along keeps its
+  author, and so does a copy.
 
 **3. A value is withheld by itself, and nothing else is.** When a person may not
 read one value, or one value is unavailable, the page says so in its place. The
@@ -171,21 +176,36 @@ reads: in the result of a tool, each row and each field keeps its own label.
 
 A field that declares no readers stores a value whatever limits it has, and the
 value keeps them. A field that declares its readers refuses a value that they
-may not read, unless a declared release covers it.
+may not read, unless a declared release covers it. The declaration hides the
+value, and not whether there is one: whoever may know the row sees the default
+or "No note yet" until somebody stores a value. So what decides that one appears
+has to be something that all of them may read. A value that is cleared for a
+reason that somebody may not read stays "not shown" to them.
 
-**4. Where a value is stored does not say who may read it.**
+**4. The place of a value adds one condition: its reader has a role in that
+space.** The label decides everything else.
 
-- *Spaces.* A field that declares no readers can be read by the members of its
-  space. A value from such a field carries that limit like any other, also in
-  another space and on another server. "Everyone" is a declared label, and it
-  differs from no declaration. Whether a person is a member is looked up when
-  they read. An answer from another server holds for a stated time. Without a
-  valid answer the value is unavailable, never readable. A space has no other
-  meaning for privacy. `owner` is a role like the others: a declaration can ask
-  for it, and it gives no right over data that no declaration states. Patterns
-  manage who belongs to a space, usually the pattern at its root. The runtime
-  stores the entries. It checks a change of them like other writes, by role and
-  evidence, and has no rule of its own about who belongs to a space.
+- *Spaces.* A space answers only the people who have a role in it, whatever a
+  label says. The server that stores the space checks this where it computes the
+  access of a session (check 1). Everybody else gets the answer of a space that
+  does not exist, except for an invitation, a verb that anyone may send to and a
+  publication for everyone. An entry in the member list can name a group, which
+  is looked up and not copied ([plan 16](../plans/runtime-layers/16-groups.md)).
+  That a reader needs a role here is not part of a value's label. So somebody
+  who copied a private note of their own to another space still reads the copy
+  after leaving this one. While the plans are carried out, a copy that a call
+  made is an exception: from change 2.4 until change 3.6 it closes.
+  A field that declares no readers can be read by the members of its space. A
+  value from such a field carries that limit like any other, also in another
+  space and on another server. "Everyone" is a declared label, and it differs
+  from no declaration. Whether a person is a member is looked up when they read.
+  An answer from another server holds for a stated time. Without a valid answer
+  the value is unavailable, never readable. A space has no other meaning for
+  privacy. `owner` is a role like the others: a declaration can ask for it, and
+  it gives no right over data that no declaration states. Patterns manage who
+  belongs to a space, usually the pattern at its root. The runtime stores the
+  entries. It checks a change of them like other writes, by role and evidence,
+  and has no rule of its own about who belongs to a space.
 - *Servers* are peers. The same program, people and labels give the same result
   within one instance, between two spaces and between two servers. Distance can
   add waiting and "unavailable". Whether to connect to a server is decided for
@@ -297,29 +317,40 @@ How strong the evidence has to be belongs to the kind of act. It stands in one
 place, and is the same for every pattern, component and agent. Later the person
 decides it for each kind of act. Do not add a rule for one act anywhere else.
 
+Opening a space to a group gives access, so it needs evidence. A later change of
+the group's list needs only what the list declares. Somebody who got into a
+space through a group can release that they are in the group, so that they can
+write there. That is a release, and it needs evidence like any other.
+
 Every other act needs none, because whoever may call it may do it. This includes
-joining and leaving a space, withdrawing an invitation, installing a pattern and
-following its updates.
+accepting an invitation to a space, leaving a space, withdrawing an invitation,
+installing a pattern and following its updates.
 
 ### The system
 
 **10. Operators provide infrastructure.** They configure addresses, credentials,
 limits and the services of the deployment, and state what each service
 guarantees. They do not list readers, plan hashes or trusted patterns. They
-cannot see people's data, so nothing waits for an operator to review it.
+cannot see people's data, so nothing waits for an operator to review it. A limit
+on cost counts for the one who pays, states its number and when it ends, and
+counts what an agent does on a person's words as that person's. Work that runs
+while nobody is acting has a smaller limit of its own, so that it never uses up
+what people need.
 
 **11. A refusal gives its true reason, and refusing is not the safe default.**
 "Not allowed" comes only from checks 1 to 4. Everything else says what it is. A
 reason is a value too. It has the label of what decided it, and a person who may
-not read it gets "not found".
+not read it gets "not found". What was refused does not happen later by itself.
+Something that will still happen is not a refusal: it says that it waits, and
+for what.
 
 **12. Patterns compose without extra rules.** What works in a pattern alone
 works when the pattern is embedded, called, or used from another space or
-server. That includes several calls in one handler, a call together with a
-write, a call from a rule, a reference or a file as an argument, and a verb that
-has effects. Embedding is a reference in the template, and the templates are
-combined. Each person sees what they may read, and the author does not have to
-know where the other instance is.
+server. That includes several calls in one handler, several new instances from
+one event, a call together with a write, a call from a rule, a reference or a
+file as an argument, and a verb that has effects. Embedding is a reference in
+the template, and the templates are combined. Each person sees what they may
+read, and the author does not have to know where the other instance is.
 
 An operation has one implementation. If the runtime chooses between two by a
 property of the program or the session, the two differ somewhere, and a person
@@ -349,6 +380,16 @@ found" for a missing role on something that the person can see, and never use
 "unavailable" for something that waiting cannot change. When one part calls
 another, the reason of the inner part reaches the person unchanged, if they may
 read it.
+
+Two of these reasons can also describe work that is not over (statement 11):
+
+- *Conflict.* The runtime tries again before it answers. The person was not told
+  that the act failed, so nothing has to be said while it tries. If it gives up,
+  the act is refused and does not run later.
+- *Unavailable.* A page that waits for data says so and shows the data when it
+  arrives. An act that the runtime keeps and will still carry out says that it
+  waits, and for what. An act that ended with this reason is refused: the person
+  can repeat it, and the runtime does not.
 
 ## Reasons for a restriction that do not hold
 
@@ -445,9 +486,9 @@ choice between mechanisms.
    nothing.** One test without the other proves little.
 10. **Run the same test in four places**: within one instance, between two
     instances in one space, between two spaces, and between two servers. Write
-    it once, with the place as a parameter. The result is the same, except that
-    a part that cannot be reached reads "unavailable". Add a run in which an
-    agent acts for the person.
+    it once, with `places` in `runtime/core/server/tests/support/places.rs`. The
+    result is the same, except that a part that cannot be reached reads
+    "unavailable". Add a run in which an agent acts for the person.
 11. **Say in the description** which layer owns the question, which refusals the
     change adds and removes, and what a person notices.
 
@@ -483,6 +524,7 @@ choice between mechanisms.
 | Ask for more evidence before some kind of act | The one place that states what each kind of act needs | A handler, a component, the harness |
 | Decide who reads a pattern's source | The label on the source, as for any value | The kind of session, a review step |
 | Tell an author about a mistake early | The compiler, with the kernel's own decision and the source line | A rule that only the compiler has |
+| Get rid of what a person removed | Storage, which deletes the rows, then the history after the history window, and the backups after a stated time of their own | A mark that hides rows and that nothing deletes later |
 | Hide that something exists | The label on its existence, and the reason "not found" | A different error for each case |
 | Give Home a capability | A capability that every pattern has | Its hash or lineage in the runtime or the shell |
 

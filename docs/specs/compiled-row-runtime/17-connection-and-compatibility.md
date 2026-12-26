@@ -117,6 +117,16 @@ named features.
   and labels. Indices increase strictly. A first delivery establishes a new
   baseline and carries no references. A receipt replay without its delta
   discards the policy table.
+  An engine client that lists `first-drawing` draws the change list of a
+  `first` before its core has rendered
+  ([CLIENT-59](09-client-and-rendering.md)). The server confirms it in
+  `welcome`, and gives the opening reads of CONN-9 a change list only in a
+  session that listed it. A client asks for a change list in its own
+  `subscribe` only after that confirmation.
+  With `list-reason`, a page can receive why a list has no rows (VIEW-79). A
+  page that does not list it receives the refusal of the whole view instead,
+  because a list without rows would look empty. A server that opens a view of
+  another server for a page does not list it either.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,
@@ -160,6 +170,12 @@ and the initial session on a connection deterministically uses
 and signed `event` messages directly after `open` (while `micro` frames
 wait for `welcome`'s `micro_mac_key` and burst limits), and the server
 reads them only after it has sent `welcome`.
+
+A client that learns the server's identity from the description may connect
+before it has verified the description, at the location where it expects the
+socket. It sends no `open` until the description's signature holds. Where the
+signature does not hold, or the description states another location, the client
+closes that connection without an `open`.
 
 | Message | Direction | Carries |
 | --- | --- | --- |
@@ -222,13 +238,15 @@ reads them only after it has sent `welcome`.
   When enrolling a device, the client may include the issuer's signed
   home-space genesis as a `create` message in tag 12. The issuer must be
   both the space identifier and its first owner. This requires one direct,
-  unrestricted, expiring `represents` link that names this server, with no
-  additional session scope or `reads-for` grant. The server verifies the
-  device signature and delegation before using the genesis. It creates a
-  home space only for a missing local registration, under the ordinary
-  creation policy and quota. It must establish that the delegation is
-  unrevoked before it sends `welcome`. There is no separate reply to the
-  embedded `create`.
+  expiring `represents` link that names this server, with every space and
+  verb in scope and the `owner` role, and no additional session scope or
+  `reads-for` grant. The link may forbid further delegation, as a device's
+  does ([IDENT-10](22-identity-and-delegation.md#representing-a-principal)).
+  The server verifies the device signature and delegation before using the
+  genesis. It creates a home space only for a missing local registration,
+  under the ordinary creation policy and quota. It must establish that the
+  delegation is unrevoked before it sends `welcome`. There is no separate
+  reply to the embedded `create`.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -287,7 +305,8 @@ reads them only after it has sent `welcome`.
      matching its ID and kind. Without a matching presentation
      the sequence ends. The subscription starts with an empty cursor, a
      window of 65,536, no parameters, no held plans and no saved
-     positions.
+     positions. It asks for a change list if the session listed
+     `first-drawing`.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
@@ -506,7 +525,12 @@ struct Welcome {
   the same principal reads those events. It asks for the outcome of each
   before it sends one again, because the server may have received it. For a
   page that the person closes or loads again,
-  [CLIENT-136](09-client-and-rendering.md#the-protocol) applies.
+  [CLIENT-136](09-client-and-rendering.md#the-protocol) applies. An engine
+  client whose core cannot read a plan the server sends loads the newest
+  build in the same way, if that build has another core. Each page does so
+  at most once for each build, and otherwise tells the person that it needs
+  another version. A page that embeds a pattern gets this message as an
+  error and shows it itself.
 - **CONN-22.** What a client keeps between sessions, and when it stops
   being usable, is this and nothing more:
 
@@ -520,6 +544,7 @@ struct Welcome {
 | Session-scope rows of a client instance | The instance's person discards them (REPLICA-36) |
   | A resolved identifier | Always, as a designation ([ADDR-14](18-addresses.md#resolution)). What a name resolved to is not kept |
   | The principal's role, and what a refusal said | Never. Each is asked again |
+  | Which builds a page loaded because its core could not read a plan | The tab closes |
   | An unsettled event and its bytes | It settles or is rejected ([CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)) |
 
   An engine client keeps these in its replica, which
@@ -631,7 +656,10 @@ struct Welcome {
   ends the session for another reason, or the client cannot connect again,
   and the person reconnects. An event the server had committed before the
   end is not sent again. When two connections in a row are lost and the
-  third opens, the events are sent without the person's help.
+  third opens, the events are sent without the person's help. A client whose
+  core refuses a plan with a section it does not know loads the newest build
+  once. It stays and reports a message when that build has the same core, or
+  when the build cannot read the plan either.
 - **T-CONN-11. A slow session.** A session stops reading while a space
   commits past the session's buffer. The session stays open, commits and
   other sessions are not delayed, and when it reads again it receives a

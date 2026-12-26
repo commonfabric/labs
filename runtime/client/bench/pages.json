@@ -1,0 +1,489 @@
+{
+  "root": "../../../patterns",
+  "pages": [
+    {
+      "name": "counter",
+      "entry": "examples/counter/main.tsx",
+      "presses": [
+        "+ Increment",
+        "- Decrement"
+      ]
+    },
+    {
+      "name": "habit-tracker",
+      "entry": "apps/habit-tracker/main.tsx",
+      "setup": [
+        {
+          "fill": "New habit name...",
+          "text": "Read"
+        },
+        {
+          "press": "Add Habit"
+        },
+        {
+          "fill": "New habit name...",
+          "text": "Walk"
+        },
+        {
+          "press": "Add Habit"
+        },
+        {
+          "fill": "New habit name...",
+          "text": "Water the plants"
+        },
+        {
+          "press": "Add Habit"
+        }
+      ],
+      "presses": [
+        "Toggle Read",
+        "Toggle Read"
+      ]
+    },
+    {
+      "name": "topics",
+      "entry": "apps/topics/ui.tsx",
+      "setup": [
+        {
+          "fill": "Display name",
+          "text": "Ann"
+        },
+        {
+          "press": "New Topic"
+        },
+        {
+          "fill": "Title",
+          "text": "First topic"
+        },
+        {
+          "fill": "Body",
+          "text": "The text of the first topic."
+        },
+        {
+          "press": "File Topic"
+        },
+        {
+          "fill": "Title",
+          "text": "Second topic"
+        },
+        {
+          "fill": "Body",
+          "text": "The text of the second topic."
+        },
+        {
+          "press": "File Topic"
+        }
+      ],
+      "presses": [
+        "#1 First topic*",
+        "#2 Second topic*",
+        "Words",
+        "Activity"
+      ]
+    },
+    {
+      "name": "lunch-poll",
+      "entry": "apps/lunch-poll/main.tsx",
+      "visitors": 10,
+      "calls": [
+        {
+          "verb": "join",
+          "arguments": {
+            "name": "Ann"
+          }
+        },
+        {
+          "verb": "join",
+          "arguments": {
+            "name": "Visitor"
+          },
+          "by": "visitors"
+        },
+        {
+          "verb": "addOption",
+          "times": 6,
+          "arguments": {
+            "detail": {
+              "value": "Restaurant $n"
+            }
+          }
+        },
+        {
+          "verb": "cast",
+          "rows": "options",
+          "by": "visitors",
+          "arguments": {
+            "option": "$row",
+            "color": "yellow"
+          }
+        }
+      ],
+      "presses": [
+        "green",
+        "Clear vote"
+      ]
+    },
+    {
+      "name": "shared-note",
+      "entry": "apps/shared-note/main.tsx",
+      "calls": [
+        {
+          "verb": "appendLine",
+          "times": 60,
+          "arguments": {
+            "text": "## Section $n\n\nThis paragraph describes the *work* of week $n: what was planned, what was done, and what is still open. See the [list](https://example.com/$n).\n"
+          }
+        },
+        {
+          "verb": "addComment",
+          "times": 15,
+          "arguments": {
+            "body": "Comment $n asks for a source and proposes another word.",
+            "quote": "week $n"
+          }
+        }
+      ],
+      "presses": [
+        "Preview",
+        "Hide preview",
+        "Resolve",
+        "Reopen"
+      ]
+    },
+    {
+      "name": "budget-tracker",
+      "entry": "apps/budget-tracker/main.tsx",
+      "calls": [
+        {
+          "verb": "addExpense",
+          "times": 10,
+          "arguments": {
+            "description": "Groceries $n",
+            "amount": 42.5,
+            "category": "Food",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "verb": "addExpense",
+          "times": 10,
+          "arguments": {
+            "description": "Train $n",
+            "amount": 18,
+            "category": "Travel",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "verb": "addExpense",
+          "times": 10,
+          "arguments": {
+            "description": "Repair $n",
+            "amount": 75,
+            "category": "Home",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "verb": "addExpense",
+          "times": 10,
+          "arguments": {
+            "description": "Tickets $n",
+            "amount": 31,
+            "category": "Fun",
+            "date": "2026-12-01"
+          }
+        },
+        {
+          "verb": "setBudget",
+          "arguments": {
+            "category": "Food",
+            "limit": 400
+          }
+        },
+        {
+          "verb": "setBudget",
+          "arguments": {
+            "category": "Travel",
+            "limit": 300
+          }
+        },
+        {
+          "verb": "setBudget",
+          "arguments": {
+            "category": "Home",
+            "limit": 900
+          }
+        }
+      ],
+      "presses": [
+        {
+          "fill": "Description",
+          "text": "Lunch"
+        },
+        {
+          "fill": "Amount",
+          "text": "12"
+        },
+        "Add Expense",
+        "Remove expense 41"
+      ]
+    },
+    {
+      "name": "project-list",
+      "entry": "apps/project-list/main.tsx",
+      "calls": [
+        {
+          "verb": "add",
+          "times": 100,
+          "arguments": {
+            "title": "Project $n"
+          }
+        }
+      ],
+      "presses": [
+        "Complete Project 3",
+        "Reopen Project 3"
+      ]
+    },
+    {
+      "name": "battleship",
+      "entry": "showcase/battleship/pass-and-play/main.tsx",
+      "calls": [
+        {
+          "verb": "playerReady"
+        }
+      ],
+      "presses": [
+        "A1",
+        "Reset Game",
+        "I'm Player 1 - Ready!"
+      ]
+    },
+    {
+      "name": "many-spaces",
+      "entry": "examples/counter/list.tsx",
+      "sources": {
+        "spaces": 20,
+        "entry": "examples/counter/main.tsx",
+        "calls": [
+          {
+            "verb": "increment"
+          }
+        ]
+      },
+      "calls": [
+        {
+          "verb": "add",
+          "rows": "$sources",
+          "arguments": {
+            "label": "Counter $n",
+            "counter": "$row"
+          }
+        }
+      ],
+      "presses": [
+        "Star Counter 3",
+        "Unstar Counter 3",
+        "Increment Counter 3",
+        "Decrement Counter 3"
+      ]
+    },
+    {
+      "name": "long-list",
+      "entry": "dev/benchmark/long-list.tsx",
+      "visitors": 10,
+      "calls": [
+        {
+          "verb": "addHundred",
+          "times": 20,
+          "arguments": {
+            "prefix": "$n"
+          }
+        }
+      ],
+      "presses": [
+        "Mark 1.3",
+        "Count for me"
+      ]
+    },
+    {
+      "name": "bar-42",
+      "root": "showcase/bar-42",
+      "entry": "showcase/bar-42/main.tsx",
+      "setup": [
+        {
+          "press": "Open the score"
+        }
+      ],
+      "presses": [
+        "Bar 10*",
+        "Bar 11*",
+        "plans it",
+        "opens it"
+      ]
+    },
+    {
+      "name": "cuttings",
+      "root": "showcase/cuttings",
+      "entry": "showcase/cuttings/main.tsx",
+      "presses": [
+        "Jam jar",
+        "Clay pot"
+      ]
+    },
+    {
+      "name": "do-you-know-anyone-notebook",
+      "root": "showcase/do-you-know-anyone",
+      "entry": "showcase/do-you-know-anyone/notebook.tsx",
+      "setup": [
+        {
+          "press": "Try it with nine*"
+        }
+      ],
+      "presses": [
+        "Bartek*",
+        "Lena*"
+      ]
+    },
+    {
+      "name": "do-you-know-anyone",
+      "root": "showcase/do-you-know-anyone",
+      "entry": "showcase/do-you-know-anyone/main.tsx",
+      "presses": []
+    },
+    {
+      "name": "laundry-room",
+      "root": "showcase/laundry-room",
+      "entry": "showcase/laundry-room/main.tsx",
+      "setup": [
+        {
+          "press": "Flat 3*"
+        },
+        {
+          "press": "Add a dryer"
+        }
+      ],
+      "presses": [
+        "Put my wash in",
+        "Take my wash out"
+      ]
+    },
+    {
+      "name": "line-4-is-bruno",
+      "root": "showcase/line-4-is-bruno",
+      "entry": "showcase/line-4-is-bruno/main.tsx",
+      "presses": [
+        "season",
+        "year",
+        "Line 4, Bruno",
+        "Line 1, Amparo"
+      ]
+    },
+    {
+      "name": "line-4-blank-network",
+      "root": "showcase/line-4-is-bruno",
+      "entry": "showcase/line-4-is-bruno/blank-network.tsx",
+      "presses": [
+        "season",
+        "year"
+      ]
+    },
+    {
+      "name": "mikas-shop",
+      "root": "showcase/mikas-shop",
+      "entry": "showcase/mikas-shop/main.tsx",
+      "setup": [
+        {
+          "press": "Open with these nine samples"
+        }
+      ],
+      "presses": [
+        "The shop is open. Close it.",
+        "The shop is closed. Open it."
+      ]
+    },
+    {
+      "name": "nine-assumptions",
+      "root": "showcase/nine-assumptions",
+      "entry": "showcase/nine-assumptions/main.tsx",
+      "bindings": {
+        "owners": [
+          "$me"
+        ]
+      },
+      "presses": []
+    },
+    {
+      "name": "nine-part-machine",
+      "root": "showcase/nine-part-machine",
+      "entry": "showcase/nine-part-machine/main.tsx",
+      "presses": [
+        "Take the covers off",
+        "Put the covers*"
+      ]
+    },
+    {
+      "name": "nine-part-machine-box-office",
+      "root": "showcase/nine-part-machine",
+      "entry": "showcase/nine-part-machine/box-office.tsx",
+      "presses": []
+    },
+    {
+      "name": "oat-milk-court",
+      "root": "showcase/oat-milk-court",
+      "entry": "showcase/oat-milk-court/main.tsx",
+      "presses": []
+    },
+    {
+      "name": "one-paragraph",
+      "root": "showcase/one-paragraph",
+      "entry": "showcase/one-paragraph/main.tsx",
+      "presses": []
+    },
+    {
+      "name": "oven-2-is-lying",
+      "root": "showcase/oven-2-is-lying",
+      "entry": "showcase/oven-2-is-lying/main.tsx",
+      "bindings": {
+        "bakers": [
+          "$me"
+        ],
+        "repairers": [
+          "$me"
+        ]
+      },
+      "presses": []
+    },
+    {
+      "name": "shadow-line",
+      "root": "showcase/shadow-line",
+      "entry": "showcase/shadow-line/main.tsx",
+      "presses": [
+        "5 minutes on",
+        "5 minutes back"
+      ]
+    },
+    {
+      "name": "snowed-at-christmas",
+      "root": "showcase/snowed-at-christmas",
+      "entry": "showcase/snowed-at-christmas/main.tsx",
+      "presses": [
+        "Next week",
+        "Previous week",
+        "Every Christmas",
+        "Every winter",
+        "One week"
+      ]
+    },
+    {
+      "name": "two-sleeves",
+      "root": "showcase/two-sleeves",
+      "entry": "showcase/two-sleeves/main.tsx",
+      "presses": [
+        "One round up",
+        "One round down"
+      ]
+    }
+  ]
+}

@@ -400,16 +400,17 @@ async fn windows(dir: &Path) {
             assert!(shown.contains(&Value::text(&text.into())), "Missing {text}");
         }
         assert!(shown.contains(&file), "{shown:?}");
-        // The row observes the role in a members-only space, even for
-        // viewers with no Home. Only the inside links may carry addresses.
-        assert!(shown.contains(&Value::Opaque(vec![])), "viewer {person}");
-        assert!(!shown.contains(&Value::Opaque(b"https://example.com".to_vec())));
+        // The page also shows the viewer's role in a members-only space. The
+        // address of a link in the source is sent there too, beside those of
+        // the fifty inside links.
+        assert!(shown.contains(&Value::Opaque(b"https://example.com".to_vec())));
+        assert!(!shown.contains(&Value::Opaque(vec![])), "viewer {person}");
         assert_eq!(
             shown
                 .iter()
                 .filter(|v| matches!(v,Value::Opaque(address) if !address.is_empty()))
                 .count(),
-            50
+            51
         );
         assert!(shown.contains(&Value::number(10000.)));
         assert!(!shown.contains(&Value::number(9950.)));
@@ -453,7 +454,7 @@ async fn private_draft_sends_zero_peer_frames_before_the_next_public_edit() {
     edit.arguments.clear();
     let relation = lock.relations.active["entry#Board/PerSession"];
     let partition = u32::from_le_bytes(installed::id(1)[..4].try_into().unwrap()).max(1);
-    edit.session_values.insert(
+    edit.session_values.fields.insert(
         (
             client::session_key(author.instance, RelationId(relation), partition),
             FieldId(lock.fields[&relation].active["draft"]),

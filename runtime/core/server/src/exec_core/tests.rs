@@ -287,104 +287,6 @@ fn the_server_composes_a_page_whose_part_applies_a_provider_with_a_lookup() {
     }
 }
 
-#[test]
-fn integrity_floors_preserve_each_required_atom() {
-    let term = |kind| IntegrityExpr::Atom {
-        atom: PolicyAtom {
-            kind,
-            parameters: vec![AtomParameter::Context {
-                value: ContextValue::Principal,
-            }],
-            guards: Default::default(),
-            evidence: Default::default(),
-        },
-    };
-    let terms = vec![
-        term(atom_kind::AUTHORED_BY),
-        term(atom_kind::AUTHORED_FOR),
-        term(atom_kind::REPRESENTS_PRINCIPAL),
-    ];
-    assert_eq!(
-        integrity_floor(
-            &IntegrityExpr::All {
-                terms: terms.clone()
-            },
-            "viewer"
-        )
-        .unwrap(),
-        vec![
-            IntegrityPattern::AuthoredBy {
-                sender: Some("viewer".into()),
-                message_id: None
-            },
-            IntegrityPattern::AuthoredFor {
-                principal: "viewer".into()
-            },
-            IntegrityPattern::RepresentsPrincipal {
-                subject: "viewer".into()
-            }
-        ]
-    );
-    let wrapped = |term| IntegrityExpr::Any {
-        terms: vec![IntegrityExpr::All { terms: vec![term] }],
-    };
-    for term in &terms {
-        assert_eq!(
-            integrity_floor(&wrapped(term.clone()), "viewer").unwrap(),
-            integrity_floor(term, "viewer").unwrap()
-        );
-    }
-    let conjunction = IntegrityExpr::All {
-        terms: terms.iter().cloned().map(wrapped).collect(),
-    };
-    assert_eq!(
-        integrity_floor(&wrapped(conjunction), "viewer").unwrap(),
-        integrity_floor(
-            &IntegrityExpr::All {
-                terms: terms.clone()
-            },
-            "viewer"
-        )
-        .unwrap()
-    );
-    assert!(integrity_floor(&wrapped(IntegrityExpr::None), "viewer").is_err());
-    assert!(integrity_floor(&wrapped(IntegrityExpr::Any { terms }), "viewer").is_err());
-    assert!(integrity_floor(&IntegrityExpr::All { terms: vec![] }, "viewer").is_err());
-    assert!(integrity_floor(&IntegrityExpr::Any { terms: vec![] }, "viewer").is_err());
-}
-
-#[test]
-fn certification_floors_require_one_named_policy() {
-    let certified = |parameters| IntegrityExpr::Atom {
-        atom: PolicyAtom {
-            kind: commonfabric_core_compiler::POLICY_CERTIFIED,
-            parameters,
-            guards: Default::default(),
-            evidence: Default::default(),
-        },
-    };
-    let policy = AtomParameter::Text {
-        value: "review".into(),
-    };
-    assert_eq!(
-        integrity_floor(&certified(vec![policy.clone()]), "viewer").unwrap(),
-        vec![IntegrityPattern::PolicyCertified {
-            policy_id: Some("review".into()),
-            enforcer: None,
-        }]
-    );
-    for invalid in [
-        vec![],
-        vec![AtomParameter::Text { value: "".into() }],
-        vec![AtomParameter::Principal {
-            value: "review".into(),
-        }],
-        vec![policy.clone(), policy],
-    ] {
-        assert!(integrity_floor(&certified(invalid), "viewer").is_err());
-    }
-}
-
 pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
     SubscribeMessage {
         sub_id: 1,
@@ -710,7 +612,20 @@ fn prepared_scan(
 ) {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
-    let hash = write(dir, &plan);
+    prepared_plan(dir, &plan)
+}
+
+fn prepared_plan(
+    dir: &std::path::Path,
+    plan: &ExecutablePlan,
+) -> (
+    ExecSpaceCore,
+    Store,
+    LabelStore,
+    ActingSession,
+    SubscribeMessage,
+) {
+    let hash = write(dir, plan);
     let plans = Arc::new(PlanAssets::catalog(dir, hash, &[]).unwrap());
     let actor = ActingSession {
         id: SessionId(1),
@@ -789,6 +704,12 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     write(&mut store, 4, instance)?;
     let changed = [(relation, [4; 32])];
     worlds.mark_changed(changed.iter().copied());
+    let head = core.image.as_ref().unwrap().sequenced().positions();
+    let mut report = BatchReport::default();
+    report.durable.generation = head.generation;
+    report.durable.batch = head.batch + 1;
+    // The image stays at its batch, so the page takes a new copy.
+    worlds.committed(&report);
     core.bindings.revisions.insert(relation, 1);
     let sequencer = Sequencer::open(&mut store, Default::default())?;
     let frame = core.bindings.refresh(
@@ -804,6 +725,278 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     )?;
     assert_eq!(frame.deltas.len(), 1);
     assert_eq!(count(&core), 2);
+    Ok(())
+}
+
+/// A page that has loaded a list keeps its rows and reads only the changed ones.
+/// It then has the same rows as a page that loads the list.
+#[test]
+fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let hash = store
+        .read(|s| s.instance(Id::from_bytes(instance)))?
+        .unwrap()
+        .plan;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        hash,
+    ));
+    let relation = key(&fixture(), REL);
+    let indexes = store.indexes(relation)?;
+    let own = private(&did(&actor.principal.0));
+    let own = labels.intern_labels(&mut store, &[own])?[0];
+    let sibling = [3; 32];
+    let mut version = 0;
+    // Writes the row with a new content, or removes it if it gets no owner.
+    let mut write = |store: &mut Store, id, owner: Option<[u8; 32]>, expiry, label| {
+        version += 1;
+        store.write(|w| {
+            w.delete(relation, &[id; 32])?;
+            let Some(owner) = owner else { return Ok(()) };
+            let mut row = empty([id; 32], owner, 0, &indexes);
+            row.version = version;
+            row.expiry = expiry;
+            row.labels.existence = label;
+            row.fields.insert(KEY.0, Stored::Int(version));
+            w.upsert(relation, &row)
+        })
+    };
+    for id in 1..=4 {
+        write(&mut store, id, Some(instance), None, 0)?;
+    }
+    write(&mut store, 5, Some(sibling), None, 0)?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let now = policy_time(&sequencer)?;
+    let mut worlds = Worlds::default();
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    drop(sequencer);
+    let later = commonfabric_core_store::TimestampSecs(now / 1000 + 100);
+    let here = Some(instance);
+    let mut revision = 0;
+    // The rows that change, each in a batch of its own, and whether the page
+    // has to load the list again.
+    for (case, rows, loads) in [
+        ("added", vec![(6, here, None, 0)], Some(0)),
+        ("changed", vec![(2, here, None, 0)], Some(0)),
+        ("changed twice", vec![(2, here, None, 0); 2], Some(0)),
+        (
+            "added and changed",
+            vec![(7, here, None, 0), (1, here, None, 0)],
+            Some(0),
+        ),
+        (
+            "added and removed",
+            vec![(8, here, None, 0), (8, None, None, 0)],
+            Some(0),
+        ),
+        ("of a sibling", vec![(5, Some(sibling), None, 0)], Some(0)),
+        ("from a sibling", vec![(5, here, None, 0)], Some(0)),
+        ("to a sibling", vec![(5, Some(sibling), None, 0)], Some(1)),
+        ("removed", vec![(3, None, None, 0)], Some(1)),
+        (
+            "removed and added",
+            vec![(4, None, None, 0), (3, here, None, 0)],
+            Some(1),
+        ),
+        ("that expires", vec![(9, here, Some(later), 0)], Some(0)),
+        (
+            "of many",
+            (20..40).map(|id| (id, here, None, 0)).collect(),
+            Some(1),
+        ),
+        ("with a label", vec![(10, here, None, own)], None),
+        ("without its label", vec![(10, here, None, 0)], None),
+    ] {
+        let mut changed = vec![];
+        for (id, owner, expiry, label) in rows {
+            write(&mut store, id, owner, expiry, label)?;
+            changed.push((relation, [id; 32]));
+            worlds.mark_changed([(relation, [id; 32])].into_iter());
+            worlds.settle();
+        }
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let mut copies = |worlds: &mut Worlds| -> HostResult<_> {
+            revision += 1;
+            core.bindings.revisions.insert(relation, revision);
+            world::LOADS.set(0);
+            core.bindings.refresh(
+                actor.id,
+                &sequencer,
+                &mut labels,
+                now,
+                None,
+                vec![],
+                &changed,
+                worlds,
+                &mut vec![],
+            )?;
+            Ok((worlds.copies(), world::LOADS.get()))
+        };
+        let (kept, loaded) = copies(&mut worlds)?;
+        let (fresh, _) = copies(&mut Worlds::default())?;
+        assert_eq!(kept, fresh, "{case}");
+        assert_eq!(fresh.len(), 1, "{case}");
+        if let Some(loads) = loads
+            && !cursor::check_loads()
+        {
+            assert_eq!(loaded, loads, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// A page loads its rows only after a change to something that it shows or to
+/// its reader, or when one of its rows expires. A row whose label ends at some
+/// time has no position for that, so its page loads its rows at each change.
+#[test]
+fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    #[derive(Clone, Copy, Debug)]
+    enum Change {
+        None,
+        Row(RelationId, u8),
+        Labeled(RelationId, u8),
+        /// A commit that names no rows, after which the image is loaded again.
+        Unnamed(RelationId, u8),
+        Role(Role),
+    }
+    let dir = tempfile::tempdir()?;
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let hidden = RelationId(57);
+    let mut extra = plan.relations[&REL].clone();
+    extra.row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(plan.types[ROW.0 as usize].clone());
+    plan.relations.insert(hidden, extra);
+    let (mut core, mut store, mut labels, actor, request) = prepared_plan(dir.path(), &plan);
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let hash = store
+        .read(|s| s.instance(Id::from_bytes(instance)))?
+        .unwrap()
+        .plan;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        hash,
+    ));
+    let write = |store: &mut Store, relation, id, expiry, label| -> HostResult<()> {
+        let relation = key(&plan, relation);
+        let mut row = empty([id; 32], instance, 0, &store.indexes(relation)?);
+        row.version = 1;
+        row.expiry = expiry;
+        row.labels.existence = label;
+        row.fields.insert(KEY.0, Stored::Int(i64::from(id)));
+        store.write(|w| w.upsert(relation, &row))?;
+        Ok(())
+    };
+    let now = policy_time(&Sequencer::open(&mut store, Default::default())?)?;
+    let end = commonfabric_core_store::TimestampSecs(now / 1000 + 1000);
+    let ends = Label {
+        confidentiality: vec![vec![Atom::Expires(end.0 as u64)]],
+        ..Default::default()
+    };
+    let ends = labels.intern_labels(&mut store, &[ends])?[0];
+    write(&mut store, REL, 1, None, 0)?;
+    let expiry = commonfabric_core_store::TimestampSecs(now / 1000 + 100);
+    write(&mut store, REL, 2, Some(expiry), 0)?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let read = CoreRead {
+        worlds: &mut Worlds::default(),
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    drop(sequencer);
+
+    let mut revision = 0;
+    // The change, the seconds since the start, and what they cost and show. The
+    // page has taken its time from the clock since then, so the first change is
+    // some seconds later.
+    for (change, time, [loads, deltas, rows]) in [
+        (Change::Row(hidden, 3), 10, [0, 0, 2]),
+        (Change::Row(REL, 4), 11, [1, 1, 3]),
+        (Change::Row(hidden, 5), 12, [0, 0, 3]),
+        (Change::None, 12, [0, 0, 3]),
+        // The row can be read in the second in which it expires.
+        (Change::Row(hidden, 6), 100, [0, 0, 3]),
+        (Change::Row(hidden, 7), 101, [1, 1, 2]),
+        (Change::Row(hidden, 8), 102, [0, 0, 2]),
+        (Change::Role(Role::Reader), 103, [1, 1, 2]),
+        (Change::Row(hidden, 9), 104, [0, 0, 2]),
+        (Change::Role(Role::Writer), 104, [1, 1, 2]),
+        (Change::Row(hidden, 14), 104, [0, 0, 2]),
+        (Change::Unnamed(REL, 10), 105, [1, 1, 3]),
+        (Change::Row(hidden, 11), 106, [0, 0, 3]),
+        // The class of a label does not hold its deadline, so nobody may read
+        // the row and the list is refused.
+        (Change::Labeled(REL, 12), 107, [1, 1, 0]),
+        (Change::Row(hidden, 13), 108, [1, 0, 0]),
+    ] {
+        let mut changed = vec![];
+        match change {
+            Change::None => {}
+            Change::Role(role) => {
+                use commonfabric_core_store::members::Subject;
+                let other = Subject::Principal(PrincipalId([7; 32]));
+                store.set_member(other, Some(Role::Owner))?;
+                store.set_member(Subject::Principal(actor.principal), Some(role))?;
+                core.bindings.roots.roles =
+                    commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+            }
+            Change::Unnamed(relation, id) => {
+                write(&mut store, relation, id, None, 0)?;
+                revision += 1;
+                core.bindings.loaded = revision;
+            }
+            Change::Row(relation, id) | Change::Labeled(relation, id) => {
+                // The deadline of a stored label is the expiry of its row.
+                let (expiry, label) = match change {
+                    Change::Labeled(..) => (Some(end), ends),
+                    _ => (None, 0),
+                };
+                write(&mut store, relation, id, expiry, label)?;
+                revision += 1;
+                changed.push((key(&plan, relation), [id; 32]));
+                core.bindings
+                    .revisions
+                    .insert(key(&plan, relation), revision);
+            }
+        }
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        world::LOADS.set(0);
+        let frame = core.bindings.refresh(
+            actor.id,
+            &sequencer,
+            &mut labels,
+            now + time * 1000,
+            None,
+            vec![],
+            &changed,
+            // A worker of a batch starts without a copy.
+            &mut Worlds::default(),
+            &mut vec![],
+        )?;
+        let case = format!("{change:?} after {time} s");
+        if !cursor::check_loads() {
+            assert_eq!(world::LOADS.get().min(1), loads, "{case}");
+        }
+        assert_eq!(frame.deltas.len(), deltas, "{case}");
+        let shown = &core.bindings.peers[&actor.id].recipient.views(1).unwrap()[&(VIEW, 0)];
+        assert_eq!(shown.rows.len(), rows, "{case}");
+    }
     Ok(())
 }
 
@@ -1278,6 +1471,58 @@ export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><span>{s.title}<
     // The refused handler wrote a title that no later event may read.
     assert_eq!(read("text")?, vec![Stored::Text(b"!".to_vec()); 2]);
     Ok(())
+}
+
+/// A row that a new instance starts with has no label, so it takes no private
+/// value. An argument keeps the label of each value in it.
+#[test]
+fn a_new_instance_takes_no_row_that_holds_a_private_value() {
+    use commonfabric_core_exec::Datum;
+    let compiled = compile(
+        r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State = {items:Default<{title:string}[],[]>; words:string[][]};
+export default pattern((s:PatternState<State>)=>({
+    first:s.items.at(0)?.title, words:s.words.length, [UI]:<p>Items</p>
+}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    // A stored field also has a writable input, which is neither.
+    let is_rows = |input: &InputId| plan.list_input(*input).is_some();
+    let is_list = |input: &InputId| {
+        let ty = plan.inputs[input].ty;
+        matches!(plan.types[ty.0 as usize], TypeDef::Array { .. })
+    };
+    let mut inputs = plan.inputs.keys().copied();
+    let items = inputs.clone().find(is_rows).unwrap();
+    let words = inputs
+        .find(|input| is_list(input) && !is_rows(input))
+        .unwrap();
+    let row_type = plan.list_input(items).unwrap();
+    let stored = plan.relations.iter().find(|(_, r)| r.row_type == row_type);
+    let (&relation, definition) = stored.unwrap();
+    let &title = definition.fields.keys().next().unwrap();
+
+    let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+    let secret = labels.intern(private(&did(&[2; 32]))).unwrap();
+    let public = labels.public();
+    let list = |item| Datum::new(Value::Array(vec![item]), public.clone());
+    let record = |field, value| Datum::new(Value::Record([(field, value)].into()), public.clone());
+    for (label, taken) in [(public.clone(), true), (secret, false)] {
+        let text = Datum::new(Value::Text("text".into()), label);
+        let nested = list(list(text.clone()));
+        let arguments = [(words, nested.clone())].into();
+        let (bound, rows) = composition::first_rows(&plan, &arguments, &labels).unwrap();
+        assert_eq!((bound, rows.is_empty()), ([(words, nested)].into(), true));
+
+        let first = record(relation.0, list(record(title.0, text)));
+        let made = composition::first_rows(&plan, &[(items, first)].into(), &labels);
+        assert_eq!(made.is_ok(), taken);
+        if let Ok((bound, rows)) = made {
+            assert!(bound.is_empty() && rows.contains_key(&relation));
+        }
+    }
 }
 
 /// Compiles a module that needs no import of another module.

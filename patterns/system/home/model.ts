@@ -374,9 +374,10 @@ const setUrl = handler<Edit, Pick<HomeInput, "owner" | "defaultAppUrl">>(
   },
 );
 
+/** Lists a space, or names a listed one, and empties the label field. */
 const addSpace = handler<
   { did: string; name: string },
-  Pick<HomeInput, "owner" | "spaces">
+  Pick<HomeInput, "owner" | "spaces" | "spaceLabel">
 >(({ did, name }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   const label = name.trim();
@@ -387,6 +388,7 @@ const addSpace = handler<
   if (row === undefined) {
     state.spaces.push({ did, name: label, membershipId: "", role: "" });
   } else if (label !== "") row.name = label;
+  state.spaceLabel = "";
 });
 
 const renameSpace = handler<
@@ -439,9 +441,10 @@ const editTitle = handler<Edit, Pick<HomeInput, "owner" | "title">>(
   },
 );
 
+/** Lists a new piece and empties its title field. */
 const createPiece = handler<
   { did: string; title: string; task: boolean },
-  Pick<HomeInput, "owner" | "spaces" | "pieces">
+  Pick<HomeInput, "owner" | "spaces" | "pieces" | "title">
 >(({ did, title, task }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   if (
@@ -455,6 +458,7 @@ const createPiece = handler<
     summary: "",
     done: false,
   });
+  state.title = "";
 });
 
 const toggleTask = handler<
@@ -715,13 +719,15 @@ const removePersona = handler<
   if (existing !== undefined) state.personas.remove(existing);
 });
 
+/** Records an entry and empties its field. */
 const addJournalEntry = handler<
   { narrative: string },
-  Pick<HomeInput, "owner" | "journal">
+  Pick<HomeInput, "owner" | "journal" | "thought">
 >(({ narrative }, state, { issuer, time }) => {
   requireOwner(state.owner, issuer);
   if (narrative.trim() !== "") {
     state.journal.push({ narrative, timestamp: time });
+    state.thought = "";
   }
 });
 

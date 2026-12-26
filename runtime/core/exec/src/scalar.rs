@@ -215,7 +215,8 @@ impl Lane<'_> {
             StringLength(id) => {
                 let text = text(&operand(id));
                 self.control = label.clone();
-                text.length(&mut self.fuel).map(|n| Value::Int(n as i64))
+                text.charge(&mut self.fuel)
+                    .map(|()| Value::Int(text.units() as i64))
             }
             StringReplace {
                 source,

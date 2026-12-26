@@ -16,7 +16,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
-    binding::{Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
+    binding::{self, Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
     image::Cursor,
     schema::{Index, RelationKey, Value},
 };
@@ -897,7 +897,7 @@ fn adding_a_field_keeps_projection_admission_covered() {
     reader.take_work();
     assert!(
         reader
-            .read(|s| s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD))
+            .read(|s| s.projection_admitted(RELATION, &id(99), |_| true, |class| class != WITHHELD))
             .unwrap()
     );
     let work = reader.take_work();
@@ -906,11 +906,14 @@ fn adding_a_field_keeps_projection_admission_covered() {
     private.fields.insert(43, Value::Bytes(vec![1]));
     private.field_labels.insert(43, WITHHELD);
     store.write(|w| w.upsert(RELATION, &private)).unwrap();
-    assert!(
-        !reader
-            .read(|s| s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD))
-            .unwrap()
-    );
+    // An instance on the earlier plan does not have the field.
+    for (reads, admitted) in [(43, false), (0, true)] {
+        let found = reader.read(|s| {
+            let reads = |field| field != 43 || reads == 43;
+            s.projection_admitted(RELATION, &id(99), reads, |class| class != WITHHELD)
+        });
+        assert_eq!(found.unwrap(), admitted);
+    }
 }
 
 /// Default keys need no dictionary entries. An unknown key class refuses
@@ -2251,6 +2254,118 @@ fn paired_projections_keep_one_snapshot_and_expiry_time_across_a_commit() {
     assert_eq!(count(), 1);
 }
 
+/// A table has the fields and the indexes of the installed plan. A reader on an
+/// earlier plan has to learn where the table differs from its own plan.
+#[test]
+fn a_snapshot_compares_its_table_with_an_earlier_plan() {
+    let mut store = Store::open_in_memory().unwrap();
+    let earlier = plan();
+    let mut later = plan();
+    let relation = later.relations.get_mut(&RELATION.relation).unwrap();
+    let added = field(0, StorageClass::Column);
+    let TypeDef::Row { fields } = &mut later.types[relation.row_type.0 as usize] else {
+        panic!()
+    };
+    fields.insert(FieldId(31), added.ty.clone());
+    relation.fields.insert(FieldId(31), added);
+    // The number of the index now stands for another order.
+    let IndexDef::Ordered { keys } = relation.indexes.get_mut(&SearchIndexId(17)).unwrap() else {
+        panic!()
+    };
+    keys[0].direction = Direction::Descending;
+    let mut unindexed = earlier.relations[&RELATION.relation].clone();
+    unindexed.indexes.clear();
+    let absent = RelationKey {
+        lineage: LineageId([43; 32]),
+        ..RELATION
+    };
+    let compare = |store: &Store, plan: &ExecutablePlan| {
+        let def = &plan.relations[&RELATION.relation];
+        let compared = store.read(|s| {
+            // It misses no index, and a row that it writes lacks one.
+            assert!(s.has_indexes(RELATION, &unindexed));
+            assert!(!s.follows(RELATION, &unindexed));
+            assert!(s.has_indexes(absent, def) && s.follows(absent, def));
+            assert_eq!(s.other_fields(absent, def), None);
+            assert_eq!(s.follows(RELATION, def), s.has_indexes(RELATION, def));
+            Ok((
+                s.active_plan(LINEAGE)?,
+                s.other_fields(RELATION, def),
+                s.has_indexes(RELATION, def),
+            ))
+        });
+        compared.unwrap()
+    };
+    store.install_plan(&earlier).unwrap();
+    store
+        .write(|write| write.upsert(RELATION, &row(1, GRANTED)))
+        .unwrap();
+    let installed = executable_hash(&earlier).unwrap();
+    assert_eq!(compare(&store, &earlier), (Some(installed), None, true));
+
+    store
+        .install_plan_with_visibility(&later, |_, _, _| Ok(GRANTED))
+        .unwrap();
+    let installed = executable_hash(&later).unwrap();
+    assert_eq!(compare(&store, &later), (Some(installed), None, true));
+    let fields = Some([2, 25, 31].into());
+    assert_eq!(compare(&store, &earlier), (Some(installed), fields, false));
+}
+
+/// A field that becomes optional keeps its values where they are. For other
+/// changes of a type the store names the field.
+#[test]
+fn a_required_field_becomes_optional_without_a_new_table() {
+    let with = |change: &dyn Fn(&mut FieldDef)| {
+        let mut plan = plan();
+        let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+        let field = relation.fields.get_mut(&FieldId(2)).unwrap();
+        change(field);
+        let ty = field.ty.clone();
+        let TypeDef::Row { fields } = &mut plan.types[relation.row_type.0 as usize] else {
+            panic!()
+        };
+        fields.insert(FieldId(2), ty);
+        plan
+    };
+    let required = with(&|field| field.ty.optional = false);
+    let optional = with(&|_| {});
+    let another = with(&|field| field.ty.ty = TypeId(4));
+    let changed = |store: &Store, prior: Option<&ExecutablePlan>, plan: &ExecutablePlan| {
+        let changed = store.read(|s| binding::changed_type(s, prior, plan));
+        changed.unwrap()
+    };
+    let named = Some((RELATION.relation, FieldId(2)));
+
+    let mut store = Store::open_in_memory().unwrap();
+    assert_eq!(changed(&store, None, &required), None);
+    store.install_plan(&required).unwrap();
+    let first = row(1, GRANTED);
+    store.write(|write| write.upsert(RELATION, &first)).unwrap();
+    assert_eq!(changed(&store, None, &optional), None);
+    assert_eq!(changed(&store, None, &another), named);
+    // A branch compares with its own plan.
+    assert_eq!(changed(&store, Some(&another), &another), None);
+    assert_eq!(changed(&store, Some(&another), &optional), named);
+
+    store.install_plan(&optional).unwrap();
+    let mut second = row(2, GRANTED);
+    second.fields.remove(&2);
+    store
+        .write(|write| write.upsert(RELATION, &second))
+        .unwrap();
+    for row in [&first, &second] {
+        let stored = store.read(|s| s.get(RELATION, &row.id)).unwrap().unwrap();
+        assert_eq!(stored.fields, row.fields);
+    }
+    // The second row has no value that it could keep.
+    assert_eq!(changed(&store, None, &required), named);
+    for refused in [&required, &another] {
+        let error = store.install_plan(refused).unwrap_err();
+        assert!(matches!(error, Error::Format(_)), "{error:?}");
+    }
+}
+
 #[test]
 fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
     let dir = tempfile::tempdir().unwrap();
@@ -2290,7 +2405,12 @@ fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
     reader.take_work();
     let classes = reader
         .read(|s| {
-            assert!(s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD)?);
+            assert!(s.projection_admitted(
+                RELATION,
+                &id(99),
+                |_| true,
+                |class| class != WITHHELD
+            )?);
             s.projection_classes(RELATION, ORDERED, 0, &id(99))
         })
         .unwrap();

@@ -18,7 +18,9 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Windows {
     branch: Option<u64>,
-    pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
+    /// The stored pattern references of each instance on the page.
+    origins: BTreeMap<[u8; 32], pattern::Origins>,
+    patterns: pattern::Patterns,
     /// The position in the space at which the page is read.
     pub position: u64,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
@@ -42,6 +44,10 @@ impl Windows {
         }
     }
 
+    pub(super) fn add_origins(&mut self, id: [u8; 32], origins: pattern::Origins) {
+        self.origins.insert(id, origins);
+    }
+
     pub(super) fn assets(
         &mut self,
         live: &Live,
@@ -57,7 +63,7 @@ impl Windows {
         Some(assets)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn collect<'a>(
+    pub fn collect(
         &mut self,
         live: &Live,
         peer: &Peer,
@@ -66,22 +72,14 @@ impl Windows {
         display: &Clearance,
         image: &views::Image,
         labels: &mut LabelDictionary,
-        with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
+        roster: &mounts::Roster,
     ) -> Option<()> {
         let mut host = DirectoryWindows {
             live,
             peer,
             windows: self,
         };
-        mounts::collect(
-            &mut host,
-            eval,
-            request,
-            display,
-            image,
-            labels,
-            with_members,
-        )
+        mounts::collect(&mut host, eval, request, display, image, labels, roster)
     }
 }
 struct DirectoryWindows<'a> {
@@ -174,6 +172,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         let projection = execution.composed(peer, &installed, true, labels, &trail)?;
         self.windows.dependencies.extend(projection.dependencies);
         self.windows.expiry.include(projection.provider_expiry);
+        self.windows.add_origins(*id.as_bytes(), projection.origins);
 
         *labels = projection.labels;
         Some(mounts::Member {
@@ -183,17 +182,19 @@ impl mounts::Source for DirectoryWindows<'_> {
         })
     }
 
-    fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)> {
-        let origin = self
-            .windows
-            .origins
-            .get(&site)
-            .map(|o| *o.id.as_bytes())
-            .unwrap_or(id);
+    fn program(&mut self, id: [u8; 32], number: SubPlanUseId) -> Option<Arc<Program>> {
+        let origins = self.windows.origins.get(&id);
+        if let Some(origin) = origins.and_then(|o| o.get(number)) {
+            // The page is read again when one of these changes, also while the
+            // reference cannot be used.
+            self.windows.dependencies.extend(origin.instances());
+            return self.windows.patterns.find(self.live, origin);
+        }
+        self.windows.dependencies.insert(id);
         let source = self
             .live
-            .instance_plan(self.peer, origin, self.windows.branch)?;
-        Some((origin, Program::load(self.live, &source)?))
+            .instance_plan(self.peer, id, self.windows.branch)?;
+        Some(Program::load(self.live, &source)?.part(number)?.into())
     }
 
     fn look_up(
@@ -203,6 +204,7 @@ impl mounts::Source for DirectoryWindows<'_> {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let (live, peer) = (self.live, self.peer);
         let actor = peer.session.principal;
@@ -210,7 +212,6 @@ impl mounts::Source for DirectoryWindows<'_> {
             principal: did(&actor.0),
             id: peer.id.to_vec(),
         };
-        mounts::set_floors(part, open, &session.principal, page.session, world).ok()?;
         world.wishes.reset(live.core.space_id());
         let homes = &live.application.homes;
         let home = homes.attach(actor, Some(&peer.verified), part, &[], world);
@@ -260,7 +261,7 @@ impl mounts::Source for DirectoryWindows<'_> {
             labels,
             &mut self.windows.dependencies,
             // A part can show the page that it is on.
-            &Trail::outside(),
+            &trail.apart(),
         );
         *world = frame.world;
         self.windows.expiry.include(projected?);
@@ -304,6 +305,9 @@ impl mounts::Source for DirectoryWindows<'_> {
     }
     fn places(&mut self) -> &mut mounts::Places {
         &mut self.windows.places
+    }
+    fn list_reasons(&self) -> bool {
+        self.peer.verified.list_reason
     }
 }
 
@@ -612,16 +616,11 @@ impl Live {
             projection.historical.as_deref_mut(),
             &mut projection.dependencies,
         )?;
-        let mut scoped;
-        if let Some(bindings::Members::Configured(provider)) = &members
-            && !provider.deferred.is_empty()
-        {
-            scoped = eval.world.clone();
-            scoped.deferred.extend_from_slice(&provider.deferred);
-            eval.world = &scoped;
-        }
-        if let Some(members) = &members {
-            eval.query_bindings = Some(members.bindings());
+        let scoped;
+        if let Some(provider) = &members {
+            scoped = provider.scope(eval.world);
+            eval.world = scoped.as_ref().unwrap_or(eval.world);
+            eval.query_bindings = Some(provider);
         }
         let image = projection
             .mounted

@@ -170,10 +170,11 @@ impl Records {
         let mut assumed = false;
         let mut ledger = usage.runs.iter();
         let mut resources = Vec::new();
+        let mut sources = ReportedSources::default();
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3..=6)
+                matches!(event.schema.revision, 3..=7)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -218,6 +219,7 @@ impl Records {
                 completed.clear();
                 records.clear();
                 resources.clear();
+                sources = ReportedSources::default();
             }
             if event.run.is_some() || event.turn.is_some() {
                 require(
@@ -433,6 +435,7 @@ impl Records {
                     if let Some(returned) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) {
                         resources.extend(returned.resources.iter().map(|r| (&record.call, r)));
                     }
+                    sources.add(out);
                     disclosed.insert(&record.call);
                     decisions.clear();
                     if let Some(child) = children.get(&record.call)
@@ -506,7 +509,7 @@ impl Records {
                     "AUD-1: report posture",
                 )?;
                 require(
-                    report.schema == Stamp::current()
+                    matches!(report.schema.revision, 2 | 3)
                         && active == Some((&report.turn, &report.run))
                         && report.session == event.session
                         && report.started <= report.ended
@@ -534,6 +537,7 @@ impl Records {
                         .eq(resources.iter().copied()),
                     "AH-ART-1: tool resource list",
                 )?;
+                require(report.sources == sources, "TOOL-6: list of sources")?;
                 require(pending.is_empty(), "AUD-6: missing outcome")?;
                 let children = report.children.iter().filter_map(|child| {
                     completed

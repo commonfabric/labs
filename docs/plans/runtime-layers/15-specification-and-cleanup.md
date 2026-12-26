@@ -54,9 +54,9 @@ of plan 5 ends that. `editor_rows` sends only the fields that a control shows.
 
 ### Changes to the CFC specification, in order
 
-A to F are new. The first six serve the changes that give people the most.
-B and F come next, because 10.2 and 8.9 land early. The others are written when
-their plan starts.
+A to G are new, and A is written. The first six serve the changes that give
+people the most. B and F come next, because 10.2 and 8.9 land early. The others
+are written when their plan starts.
 
 | | Pull request | What it has to say | Carried out by |
 | --- | --- | --- | --- |
@@ -64,7 +64,7 @@ their plan starts.
 | 2 | specs#161, one option to choose | Only the person concerned may read the answer that they may not read a value | 1.5 for `isRefused` |
 | 3 | specs#157, as it is | A release removes a clause only if it covers every alternative | 3.2 |
 | 4 | specs#158, as it is | A press on a declared control publishes what the control showed, without an endorsement. The audience of a field without readers is the members of its space, and a member of X may lift `Space(X)` | 3.2, 3.4 |
-| 5 | A | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit (text in plan 2). A declaration that names the acting person is bound at the write | 2.5, 13.1 |
+| 5 | A: specs#173, open | A field without readers has the label of its space, which no write changes. A value keeps its label. What decided a write has to fit. A declaration that names the acting person is bound at the write. Still to add: a space fits another one if everybody who reads the second reads the first (plan 2) | 2.5, 2.5b, 13.1 |
 | 6 | specs#166, amended | One statement for every service, not only models. Typed text has the readers of its field | 6.2a, 6.5, 6.6 |
 | 7 | E | A refused list withholds its place and not the page (§8.17.2) | 1.6 |
 | 8 | specs#50, one sentence | The runtime names no second author for an unchanged value | 4.2 for `attest`, 4.3 |
@@ -73,6 +73,7 @@ their plan starts.
 | 11 | specs#169, amended | A declared control gives a command, also for acts outside the space | 8.5, 8.6, 8.8 |
 | 12 | D | The label of a saved revision, and the evidence that a restored value keeps | 11.8, 11.11 |
 | 13 | C | A signed statement that a server carries is evidence of the acting person. How long a membership answer holds. Opening an embedded address tells its server | 9.6 |
+| 14 | G | A space answers only people who have a role in it. An entry in its member list can name a group. The fact that admitted a write is part of what decided it, and joining releases it ([plan 16](16-groups.md)) | 16.1, 16.3 to 16.9 |
 
 Most changes follow specs#158, so it states only what 3.2 and 3.4 need.
 specs#157 is based on `codex/cfc-chain-proofs`, not on `main`; its author says
@@ -104,11 +105,11 @@ that CFC already forbids needs neither a ruling nor a marker.
 2. **Specs pull requests** as ordered above, each with prose, pseudocode, Lean
    and paper. Depends on nothing.
 3. **Requirements that contradict the guide.** This change edits text only:
-   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the label
-   of the row", not "the grant check"), and DATA-57 (the owner of a space
-   removes a statement if the pattern declares it). Remove the repeats LANG-24,
-   EFFECT-2, XSPACE-42 and VIEW-28. The other texts change in the pull request
-   that changes the code:
+   EFFECT-17 and LABEL-55 (no fixed delay; none is built), XSPACE-6 ("the role
+   of the viewer in the space, and the label of the row", not "the grant
+   check"), and DATA-57 (the owner of a space removes a statement if the pattern
+   declares it). Remove the repeats LANG-24, EFFECT-2, XSPACE-42 and VIEW-28.
+   The other texts change in the pull request that changes the code:
 
    | With | Requirement | New text |
    | --- | --- | --- |

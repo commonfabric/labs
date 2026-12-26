@@ -50,8 +50,8 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | What | Where | Today | Kind |
 | --- | --- | --- | --- |
 | Two calls, or a call and a write | `calls.rs:423` | Refused | build |
-| Call from a rule, a response or a branch | `calls.rs:453` | `policy` | build |
-| Argument with a reference, file or vector | `portable`, `calls.rs:326` | `policy` | build |
+| Call from a rule, a response or a branch | `calls.rs:453` | `unsupported` | build |
+| Argument with a reference, file or vector | `portable`, `calls.rs:326` | `unsupported` | build |
 | Call of an agent or a device after a restart | `limited`, `calls.rs:1197` | `unavailable` | build |
 | Run of an agent that waits in its own space after the tab was closed | `RuleWriter`, `directory/routing.rs:1141` | Refused | remove, build |
 | Call to a verb that asks for a signed act | `calls.rs:1240` | `evidence` | build |
@@ -59,7 +59,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | Handler reads a value of another server | `project_remote`, `application/compose.rs:929` | Withheld | remove |
 | Role at another server | `peer_protocol/evidence.rs:96` | At most `reader` | remove |
 | Rows, parameters, a record with one failed field from another server | `directory/remote.rs`, `peer_protocol/stream.rs` | Nothing | build |
-| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Needs a role in the file's space; never from another server | remove, build |
+| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Refused unless the reader has a role in the file's space at that moment. This check stays ([plan 16](16-groups.md#who-gets-an-answer)). Never from another server | build |
 | Storing a file of another space | `store/src/binding/files.rs:47` | Refused at commit | build |
 | Home on another server | `load_home`, `directory/create.rs:2296` | `busy` for the whole page | build |
 | Rule that reads another server | `directory/routing.rs:2530`, `2602` | Never runs | build |
@@ -153,27 +153,28 @@ operator blocked the server.
 
 ## Changes
 
-Tests are in `server/tests/`. Sizes are estimates. 10 can start now, 3a after
-labs#11154 and labs#11168, and 1 after change 6 of plan 13.
+Tests are in `server/tests/`. Sizes are estimates. 1 and 10 can start now, and
+3a after labs#11154 and labs#11168.
 
 | Change | Needs | Lines | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1. One test, five places | Change 6 of plan 13 | +120 | It is the test | nothing |
+| 1. The fifth place of `places` | nothing | +120 | It is the test | nothing |
 | 2. Several calls, and calls with writes | Change 4a of plan 5; signed acts: change 2 of plan 10 | +600, −250 | `support/cross_space_verbs.rs`: two boards and a write, the second refuses; a restart after each step; the same event twice; after stops at random, each call has one receipt; a person without access to the second board learns only "not found"; an act for one space is refused in another | "Order" fills both lists |
 | 3a. Work that waits in its own space | labs#11154, labs#11168 | +250, −150 | 200 new rows with an `agent` call each: the tab closes, or the server restarts, and all runs start; the same in the session of an agent, whose runs keep its limits; the person unlinks the device in between, and all runs still start; the delegation of the agent is revoked or ends in between, and the calls that wait read as `session`; the person loses access, and they read as `role` | A long list gets done with no page open |
 | 3b. Calls that no open page makes | 2, 3a | +300, −200 | A waiting call by an agent runs after a restart, and is refused if the delegation was revoked; a waiting call continues when only the calling space opens, when only the called one does, and when that one is a Home; a rule calls a board once | A reminder reaches the family list |
 | 4. References and vectors as arguments | 2 | +300, −80 | A reference that returns equals the original; a person without access to the target sees "not found" there | A page can be shared by a button |
-| 5. Files | 2, the release of plan 3 | +450, −120 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused | Attaching works |
+| 5. Files | 2, the release of plan 3 | +450 | Ana posts a photo from Home to a group, and Ben, who has no access to that Home, sees it; a photo that is not released is refused; Ben copies two photos from the group into Home and leaves the group: the one that only Ben may read opens, and the ordinary one reads "Not shown to you" | Attaching works |
 | 6. The statement and the decision | The ruling below, changes 1 to 4 of plan 2; the router, in another repository, changes first | +400, −300 | `peer_protocol.rs`: another receiver, presenter or space, an ended statement and a changed byte are refused with equal bytes; an owner has an owner's role | nothing yet |
 | 7. Calls to another server | 2, 6 | +650, −100 | The connection ends before the call, the answer and the settlement; the space moves in between; a server sends a signed act a second time, and is refused | Ordering from a bakery on another server works |
 | 8. Complete reads | 6, plan 1, changes 7 and 8 of plan 5 | +650, −400 | The reading rows of the first table; a removed reader sees nothing after the renewal; a handler does not store a value older than `LEASE` | Totals and photos work with a list on another server |
 | 9. Rules that read another server | 8, labs#11112 | +300, −150 | The source changes while nobody is there; a restart in between; the creator loses access, and nothing runs | A rule runs while they are away |
 | 10. Remove the unused part of the old protocol | nothing | +50, −9,000 with tests | The tests of following stay green | nothing |
 | 11. A handler creates a space | 2, change 3 of plan 10 | +300, −1,000 | "New room" makes the room, invites Ben and lists the room; a restart after each step makes one room | One press instead of a dialog with seven steps |
+| 12. Rules that read another instance of their space | labs#11112 | +100 | The rule of `OneSpace` in `places.rs`, with the page open and with nobody there | A rule runs when the list that it reads changes |
 
-1. This change uses `places` of plan 13, change 6, and adds what it lacks: two
-   nodes of one deployment as a fifth place, and the list of the rows of the
-   first table that fail. Later changes empty the list.
+1. `places` (`support/places.rs`) runs a test in four places. This change adds
+   the fifth, two nodes of one deployment, and the list of the rows of the first
+   table that fail. Later changes empty the list.
 2. `run_event` returns `Vec<Outgoing>`. `outgoing_calls` gets an `ordinal`, also
    in its unique key. A called verb may call on; the count of steps (VIEW-70)
    ends a circle. Receipts stay for two days, because the clocks of two servers
@@ -223,8 +224,12 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
    in its own space a handle again. A reference to a row stays "not supported
    yet", because it names a relation of the caller's plan.
 5. Before `receive_call`, `deliver_along` copies the bytes into the called space
-   (`store_file`), and the stored `BlobRef` names that space. In `fetch_from`,
-   remove `sent_from` and the role check: the value's label decides.
+   (`store_file`), and the stored `BlobRef` names that space. A handler that
+   stores a file which it read from another space does the same, in place of the
+   refusal. `fetch_from` keeps asking for a role in the space that holds the
+   bytes, because a space answers only its members
+   ([plan 16](16-groups.md#who-gets-an-answer)). The label of the value decides
+   beside it.
 6. The server asks the client for the statements that an evaluation lacks.
    Inside one deployment the signed `open` is enough. Add `admits_server`.
    Remove `capped_at_reader`, `ReadRole`, `ForwardedSession` and
@@ -236,7 +241,11 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
 8. Remove `Pass::display` and the withheld instances. Rows go with a label each,
    a record states each failed field, and `Watch` accepts arguments. An image
    that cannot be renewed stays on the page for one day; one whose renewal is
-   refused goes at once. `load_home` delays only what needs Home.
+   refused goes at once. `load_home` delays only what needs a Home on another
+   server. labs#11186 did this for a Home on the same server that cannot open: a
+   wish from it reads as on its way (`Unavailable::Closed`), and an event that
+   reads it is answered `busy` (`home_closed_for_ms` in `dispatch`, and
+   `Live::before_admission`). Use the same two ways.
 9. `rule_sources` keeps sources on other servers, and `remote_changed`
    (`directory/remote.rs:627`) evaluates the rule with the creator's statement.
    When that ends, the creator sees "Sign in to continue". A rule on one server
@@ -259,6 +268,11 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
     new space in `outgoing_calls`, so later calls wait for it, and a repeated
     `create` changes nothing (SPACE-7). It needs no press, because nobody else
     gets access.
+12. Today a rule that reads another instance of its space does not run when that
+    instance changes. It runs at the next event in its own instance. With this
+    change, a commit runs the rules of every instance in the space that read
+    what it changed, as labs#11112 does for an instance of another space. The
+    exception for `OneSpace` in `places.rs` goes.
 
 ## Stored data, clients and cost
 
@@ -284,7 +298,8 @@ labs#11154 and labs#11168, and 1 after change 6 of plan 13.
 - `12`: replace XSPACE-67 to 70 by the table of steps, and XSPACE-17 by
   `CarriedSession`. In XSPACE-66 a handler reads images. Remove XSPACE-20, 33 to
   36 and 62 to 64.
-- `10`: EFFECT-56 and EFFECT-59 lose the condition on the file's space. `20`,
+- `10`: EFFECT-56: storing a file of another space copies its bytes, and is not
+  refused. EFFECT-59 keeps the role in the space that holds the bytes. `20`,
   CALL-8: an event settles with its own commit, and each call has a receipt.
   `21`, SPACE-4: a handler can create a space.
 - `22`, IDENT-30: "A session also counts at another server if every delegation

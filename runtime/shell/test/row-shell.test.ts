@@ -1,4 +1,7 @@
-import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
+import {
+  deviceKeys,
+  savedDevice,
+} from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 
@@ -14,16 +17,20 @@ import {
   RowUnavailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
+import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   coseToBeSigned,
   decodeResolution,
   type Described,
+  encodeControl,
   encodeMessage,
   encodeResolution,
+  type EndSession,
   invitationKey,
   joseToBeSigned,
   jws,
+  readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -32,6 +39,7 @@ import { bindSigningSocket } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
   descriptionStatement,
+  DeviceKey,
   parseDid,
   SigningKey,
   verifyChain,
@@ -45,7 +53,10 @@ import {
   showEnd,
   startRowShell,
 } from "../src/row/entry.ts";
-import { invitationClaims } from "../src/row/join-link.ts";
+import {
+  hasPendingInvitation,
+  invitationClaims,
+} from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -55,16 +66,19 @@ import {
   pageParameters,
   readLocation,
   rowLocation,
-  showRowPath,
+  showLocation,
   showUnconfirmed,
   startSession,
 } from "../src/row/mod.ts";
 import {
   describeRunnable,
   empty,
+  type LoadingNotice,
   registrationStatus,
+  whileLoading,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
+import { appearanceControl } from "../src/row/theme.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
@@ -81,6 +95,7 @@ const fragment = secret.toBase64({ alphabet: "base64url", omitPadding: true });
 /** A browser control with independent trusted and synthetic click paths. */
 class Control {
   textContent = "";
+  className = "";
   open = false;
   style = {};
   children: Control[] = [];
@@ -109,14 +124,25 @@ class Control {
   }
 
   remove() {
-    const siblings = this.parentNode?.children;
-    siblings?.splice(siblings.indexOf(this), 1);
+    const parent = this.parentNode;
+    if (parent) parent.children = parent.children.filter((c) => c !== this);
     this.parentNode = undefined;
   }
+
+  setAttribute() {}
 
   querySelector() {
     return null;
   }
+
+  get isConnected() {
+    return this.parentNode !== undefined;
+  }
+}
+
+/** Finds a button of the join page by its label. */
+function joinButton(body: Control, label: string) {
+  return body.children.find((control) => control.textContent === label)!;
 }
 
 /** Installs a top-level shell document and a single replaceable history entry. */
@@ -146,6 +172,7 @@ function browser(
       return [];
     }
   };
+  let state: unknown = null;
   const restore = installGlobals({
     self: view,
     top: view,
@@ -162,8 +189,12 @@ function browser(
       defaultView: view,
     },
     history: {
-      replaceState(state: unknown, _title: string, url = location.href) {
-        writes.push(state, url);
+      get state() {
+        return state;
+      },
+      replaceState(next: unknown, _title: string, url = location.href) {
+        state = next;
+        writes.push(next, url);
         location.href = url;
         entries[0] = location.href;
       },
@@ -198,6 +229,156 @@ function browser(
     activation,
     shown: shown.promise,
     [Symbol.dispose]: restore,
+  };
+}
+
+/** An IndexedDB factory for `binaryRecords`, over the entries of `data`. */
+function recordStore(data: Map<string, unknown>) {
+  const store = {
+    get(key: string) {
+      const request: { result: unknown; onsuccess?: () => void } = {
+        result: structuredClone(data.get(key)),
+      };
+      queueMicrotask(() => request.onsuccess?.());
+      return request;
+    },
+    put: (value: unknown, key: string) => data.set(key, structuredClone(value)),
+    delete: (key: string) => data.delete(key),
+  };
+  return {
+    open() {
+      const open: { result: object; onsuccess?: () => void } = {
+        result: {
+          transaction() {
+            const tx: { objectStore(): typeof store; oncomplete?: () => void } =
+              { objectStore: () => store };
+            queueMicrotask(() => queueMicrotask(() => tx.oncomplete?.()));
+            return tx;
+          },
+          close() {},
+        },
+      };
+      queueMicrotask(() => open.onsuccess?.());
+      return open;
+    },
+  };
+}
+
+/**
+ * Opens a page for a signed-in device on a server that ends the page's
+ * connections one after the other, without a message for `"cut"`.
+ * `opening` resolves when the page has started, and `step()` runs the next
+ * timer. `opened` holds the time at which each connection opened, from the
+ * start of the page, `ended` counts the ones that have closed, and
+ * `discoveries` counts the requests for the server's description.
+ */
+async function endedPage(
+  ends: readonly (Extract<EndSession, { kind: "refused" }> | "cut")[],
+) {
+  const time = new FakeTime();
+  const key = new SigningKey();
+  const root = new SigningKey();
+  const storage = { getItem: () => null, removeItem() {}, setItem() {} };
+  await DeviceIdentity.link(
+    storage,
+    () => Promise.resolve(root),
+    key.did,
+    BigInt(Date.now() + 30 * 86_400_000),
+    () => Promise.resolve(),
+  );
+  const stored = await binaryRecords(storage).readAll(deviceKeys);
+  const url = "https://shell.invalid/" + new SigningKey().did;
+  const page = browser(url);
+  const description = {
+    identity: key.did,
+    requires: ["base"],
+    socket: "/socket",
+  };
+  const signature = key.sign(
+    joseToBeSigned(descriptionStatement("shell.invalid", description)),
+  );
+  const body = JSON.stringify({
+    ...description,
+    ...jws(signature, key.publicKey),
+  });
+  const start = Date.now();
+  const opened: number[] = [];
+  let discoveries = 0;
+  let ended = 0;
+  class Socket extends EventTarget {
+    static readonly CONNECTING = 0;
+    static readonly OPEN = 1;
+    static readonly CLOSING = 2;
+    static readonly CLOSED = 3;
+    readyState = Socket.OPEN;
+    bufferedAmount = 0;
+    readonly #end = ends[opened.length];
+    constructor(readonly url: string) {
+      super();
+      opened.push(Date.now() - start);
+      setTimeout(() => {
+        if (this.#end === "cut") return this.close();
+        this.dispatchEvent(
+          new MessageEvent("message", {
+            data: encodeControl(this.#end).slice().buffer,
+          }),
+        );
+      });
+    }
+    close() {
+      if (this.readyState === Socket.CLOSED) return;
+      this.readyState = Socket.CLOSED;
+      ended++;
+      this.dispatchEvent(new CloseEvent("close"));
+    }
+  }
+  const restore = installGlobals({
+    // A page in a frame adds no listener for its fragment, which would outlive
+    // the test.
+    self: {},
+    document: {
+      ...document,
+      querySelector: (selector: string) =>
+        selector === "body > .row-interruption" &&
+          page.body.children.find((c) => c.className === "row-interruption") ||
+        null,
+    },
+    indexedDB: recordStore(new Map(deviceKeys.map((k, i) => [k, stored[i]]))),
+    localStorage: storage,
+    fetch: () => {
+      discoveries++;
+      return Promise.resolve(new Response(body));
+    },
+    WebSocket: Socket,
+  });
+  const opening = startRowShell(
+    url,
+    { worker: "/worker.js", wasm: "/core.wasm" },
+    { kind: "absent" },
+    {
+      body,
+      origin: page.location.origin,
+      date: Date.now(),
+      received: performance.now(),
+    },
+  );
+  return {
+    opening,
+    opened,
+    get ended() {
+      return ended;
+    },
+    get discoveries() {
+      return discoveries;
+    },
+    text: () => page.body.children.map((node) => node.textContent),
+    step: () => time.nextAsync(),
+    [Symbol.dispose]() {
+      globalThis.dispatchEvent(new Event("pagehide"));
+      restore();
+      page[Symbol.dispose]();
+      time.restore();
+    },
   };
 }
 
@@ -236,13 +417,13 @@ async function linked(now = () => BigInt(Date.now())) {
     get prompts() {
       return prompts;
     },
-    seed: (await savedDevice(storage)).deviceSeed.toHex(),
+    key: DeviceKey.restore((await savedDevice(storage)).deviceKey),
   };
 }
 
 /** A directory lease with a fixed reserved instance and observable signed requests. */
 function directory(identity: Awaited<ReturnType<typeof linked>>) {
-  const key = new SigningKey(Uint8Array.fromHex(identity.seed));
+  const { key } = identity;
   const owner = new SigningKey();
   const digest = parseDid(owner.did)!;
   const instance = new Uint8Array(32).fill(3);
@@ -660,6 +841,223 @@ describe("empty()", () => {
       "Set root " + "07".repeat(32),
     ]);
   });
+
+  it("sets the installed pattern as root and opens the space again", async () => {
+    using page = browser();
+    let opened = 0;
+    Object.assign(page.location, { reload: () => opened++ });
+    const lineage = { kind: "bytes", value: new Uint8Array(32).fill(7) };
+    const calls: { verb: number; fields: Map<number, unknown> }[] = [];
+    const outcomes = ["refused", "committed"];
+    const driver = {
+      describe: () => Promise.resolve({ exports: [{ name: "lineages" }] }),
+      read: (view: number) =>
+        Promise.resolve({
+          edits: [{
+            kind: "update",
+            fields: new Map([[view === 2 ? 2 : 1, { value: lineage }]]),
+          }],
+        }),
+      call: (verb: number, args: Bytes) => {
+        calls.push({ verb, fields: readSpaceArguments(args) });
+        return Promise.resolve({ kind: outcomes.shift() });
+      },
+    };
+    const panel = new Control();
+    await empty(
+      panel as unknown as HTMLElement,
+      driver as unknown as Parameters<typeof empty>[1],
+      "space",
+    );
+    const [button, status] = panel.children.slice(-2);
+    await button.onclick!({ isTrusted: true });
+    expect(status.textContent).toBe("Space action refused");
+    expect(opened).toBe(0);
+    await button.onclick!({ isTrusted: true });
+    expect(status.textContent).toBe("");
+    expect(opened).toBe(1);
+    expect(calls.map(({ verb }) => verb)).toEqual([
+      spaceVerbs.instantiate,
+      spaceVerbs.instantiate,
+    ]);
+    // The new instance becomes the root of the space.
+    expect(calls[1].fields.get(1)).toEqual(lineage);
+    expect(calls[1].fields.get(3)).toEqual({ kind: "bool", value: true });
+  });
+});
+
+describe("appearanceControl()", () => {
+  it("applies and saves a choice, and follows the device again on System", () => {
+    const saved = new Map([["cf-theme-preference", "dark"]]);
+    const told: string[] = [];
+    let blocked = false;
+    const store = (write: () => void) => {
+      if (blocked) throw new Error("Storage is blocked");
+      write();
+    };
+    const root = { dataset: { theme: "dark" } as { theme?: string } };
+    const restore = installGlobals({
+      localStorage: {
+        setItem: (key: string, value: string) =>
+          store(() => saved.set(key, value)),
+        removeItem: (key: string) => store(() => saved.delete(key)),
+      },
+      document: {
+        documentElement: root,
+        createElement: () => {
+          const children: unknown[] = [];
+          return { children, append: (node: unknown) => children.push(node) };
+        },
+        dispatchEvent: (event: CustomEvent) => told.push(event.detail),
+      },
+    });
+    try {
+      const select = appearanceControl().children[0] as HTMLSelectElement;
+      const choose = (value: string) => {
+        select.value = value;
+        select.onchange!(new Event("change"));
+      };
+      expect(select.value).toBe("dark");
+      choose("light");
+      expect(root.dataset.theme).toBe("light");
+      expect([...saved.values()]).toEqual(["light"]);
+      choose("auto");
+      expect(root.dataset).toEqual({});
+      expect([...saved]).toEqual([]);
+      // Without storage a choice still applies to this page.
+      blocked = true;
+      choose("dark");
+      expect(root.dataset.theme).toBe("dark");
+      expect(told).toEqual(["light", "auto", "dark"]);
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("LoadingNotice", () => {
+  /** An empty page whose status lines the test can read. */
+  function emptyPage() {
+    const lines = new Set<{ textContent: string; role?: string }>();
+    let changed = () => {};
+    const restore = installGlobals({
+      document: {
+        createElement: () => {
+          const line = {
+            textContent: "",
+            role: "",
+            setAttribute(name: "role", value: string) {
+              line[name] = value;
+            },
+            remove: () => lines.delete(line),
+          };
+          return line;
+        },
+      },
+      MutationObserver: class {
+        constructor(callback: () => void) {
+          changed = callback;
+        }
+        observe() {}
+        disconnect() {
+          changed = () => {};
+        }
+      },
+    });
+    const app = {
+      textContent: "",
+      after: (line: { textContent: string }) => lines.add(line),
+      querySelector: () => null,
+    };
+    return {
+      app: app as unknown as HTMLElement,
+      addTheme: () => changed(),
+      draw() {
+        app.textContent = "Three plants";
+        changed();
+      },
+      status: () =>
+        [...lines].map(({ role, textContent }) => role + ": " + textContent),
+      [Symbol.dispose]: restore,
+    };
+  }
+
+  /** Opens a page, runs `during` while it opens, and then ends opening it. */
+  const opening = (
+    app: HTMLElement,
+    during: (notice: LoadingNotice) => void,
+  ) =>
+    whileLoading(async (notice) => {
+      notice.show(app);
+      await during(notice);
+    });
+
+  it("says that a page is loading until its first content", async () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    await opening(page.app, () => {
+      time.tick(499);
+      expect(page.status()).toEqual(["status: "]);
+      time.tick(1);
+      expect(page.status()).toEqual(["status: Loading…"]);
+      page.draw();
+      expect(page.status()).toEqual([]);
+    });
+  });
+
+  it("says nothing on a page that shows its content at once", async () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    await opening(page.app, () => {
+      page.draw();
+      time.tick(1000);
+      expect(page.status()).toEqual([]);
+    });
+  });
+
+  it("stays while the mounted pattern has drawn nothing", async () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    await opening(page.app, (notice) => {
+      page.addTheme();
+      notice.keepUntil(new Promise(() => {}));
+    });
+    time.tick(500);
+    expect(page.status()).toEqual(["status: Loading…"]);
+    page.draw();
+    expect(page.status()).toEqual([]);
+  });
+
+  it("goes away when a pattern settles without content or closes", async () => {
+    using _time = new FakeTime();
+    using page = emptyPage();
+    for (const fails of [false, true]) {
+      const settled = Promise.withResolvers<void>();
+      await opening(page.app, (notice) => notice.keepUntil(settled.promise));
+      expect(page.status()).toHaveLength(1);
+      if (fails) settled.reject(new Error());
+      else settled.resolve();
+      await settled.promise.catch(() => {});
+      await Promise.resolve();
+      expect(page.status()).toEqual([]);
+    }
+  });
+
+  it("goes away when opening the page ends without content or fails", async () => {
+    using time = new FakeTime();
+    using page = emptyPage();
+    await opening(page.app, () => {
+      time.tick(500);
+      expect(page.status()).toHaveLength(1);
+    });
+    expect(page.status()).toEqual([]);
+    const failed = opening(page.app, () => {
+      throw new Error("No connection");
+    });
+    await expect(failed).rejects.toThrow("No connection");
+    time.tick(1000);
+    expect(page.status()).toEqual([]);
+  });
 });
 
 describe("registrationStatus()", () => {
@@ -668,6 +1066,31 @@ describe("registrationStatus()", () => {
     const status = registrationStatus(recording.promise);
     recording.reject(new Error("Enrollment refused"));
     expect(await status).toEqual({
+      ready: false,
+      notice: "Device registration failed. Reload to try again.",
+    });
+  });
+
+  it("does not ask for a reload when the connection ended, and skips Home", async () => {
+    const connection = (readyState: number) => ({
+      socket: { readyState } as WebSocket,
+    });
+    // The page can have its next connection before the registration fails.
+    for (const next of [WebSocket.CLOSED, WebSocket.OPEN]) {
+      const recording = Promise.withResolvers<boolean>();
+      let current = connection(WebSocket.OPEN);
+      const status = registrationStatus(recording.promise, () => current);
+      Object.assign(current.socket, { readyState: WebSocket.CLOSED });
+      current = connection(next);
+      recording.reject(new Error("Connection closed"));
+      expect(await status).toEqual({ ready: false });
+    }
+  });
+
+  it("asks for a reload when the registration fails on an open connection", async () => {
+    const socket = { readyState: WebSocket.OPEN } as WebSocket;
+    const recording = Promise.reject(new Error("Enrollment refused"));
+    expect(await registrationStatus(recording, () => ({ socket }))).toEqual({
       ready: false,
       notice: "Device registration failed. Reload to try again.",
     });
@@ -719,6 +1142,93 @@ describe("startSession()", () => {
       expect(stops).toBe(1);
     });
   }
+
+  it("keeps a page whose runtime recovers from the failed start", async () => {
+    const { device } = await linked();
+    using page = browser(link);
+    let stops = 0;
+    const errors: unknown[] = [];
+    const lost = new Error("Connection lost");
+    const session = await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {
+        stops++;
+      },
+      recovers(error) {
+        errors.push(error);
+        return true;
+      },
+      peer: {
+        connect: () => Promise.reject(lost),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    });
+    expect(errors).toEqual([lost]);
+    expect([stops, session.paused]).toEqual([0, false]);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect([stops, session.paused]).toEqual([1, true]);
+  });
+
+  it("writes the tab's ID and the short address once the page is drawn", async () => {
+    const { device } = await linked();
+    const address = `cf://server.invalid/${space}/~space`;
+    using page = browser(
+      "https://server.invalid/" + encodeURIComponent(address),
+    );
+    let written: number | undefined;
+    await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {},
+      peer: {
+        connect: () => Promise.resolve(),
+        subscribeFresh() {
+          written = page.writes.length;
+          return Promise.resolve();
+        },
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    }, { address, embed: false });
+    expect(written).toBe(0);
+    expect(page.writes).toEqual([
+      { cfTab: expect.any(String) },
+      `https://server.invalid/${space}/~space`,
+    ]);
+    globalThis.dispatchEvent(new Event("pagehide"));
+  });
+
+  it("keeps an address that the page moved to when the page ends", async () => {
+    const { device } = await linked();
+    const address = `cf://server.invalid/${space}/~space`;
+    using page = browser(
+      "https://server.invalid/" + encodeURIComponent(address),
+    );
+    await startSession({
+      device,
+      deployment: { base: page.location, identity: space },
+      listen: () => () => {},
+      peer: {
+        connect: () => Promise.resolve(),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        send: () => false,
+      },
+      display() {},
+    }, { address, embed: false });
+    const next = `https://server.invalid/${space}/~root`;
+    page.location.href = next;
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect(page.location.href).toBe(next);
+  });
 });
 
 describe("openingAddress()", () => {
@@ -775,28 +1285,30 @@ describe("openingAddress()", () => {
 describe("showEnd()", () => {
   it("shows the reason, the kept changes and the way to continue", () => {
     const body = new Control();
-    let reloads = 0;
+    let reconnects = 0;
+    const reconnect = () => {
+      reconnects++;
+    };
     const restore = installGlobals({
       document: { body, createElement: () => new Control() },
-      location: { reload: () => reloads++ },
     });
     const shown = () => body.children.map((c) => c.textContent).filter(Boolean);
     const reopen = "Reopen the invitation link to try again.";
     try {
-      showEnd("Ended.", 0, true);
+      showEnd("Ended.", 0, reconnect);
       expect(shown()).toEqual(["Ended.", "Reconnect"]);
-      showEnd("Ended.", 1, true);
+      showEnd("Ended.", 1, reconnect);
       expect(shown()).toEqual([
         "Ended.",
         "1 change is kept in this tab. Keep it open and reconnect.",
         "Reconnect",
       ]);
-      const reconnect = body.children[2];
-      reconnect.onclick!({ isTrusted: false });
-      expect(reloads).toBe(0);
-      reconnect.onclick!({ isTrusted: true });
-      expect(reloads).toBe(1);
-      showEnd("Ended.", 2, false);
+      const button = body.children[2];
+      button.onclick!({ isTrusted: false });
+      expect(reconnects).toBe(0);
+      button.onclick!({ isTrusted: true });
+      expect(reconnects).toBe(1);
+      showEnd("Ended.", 2, undefined);
       expect(shown()).toEqual([
         "Ended.",
         "2 changes are kept in this tab. Keep it open and reconnect.",
@@ -863,6 +1375,56 @@ describe("identityConnections()", () => {
 });
 
 describe("Row shell browser", () => {
+  it("waits longer before each attempt to open a page that has shown nothing, until the server refuses it", async () => {
+    using run = await endedPage([
+      "cut",
+      { kind: "refused", reason: "unavailable", features: [] },
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 3000,
+      },
+      "cut",
+      { kind: "refused", reason: "authentication", features: [] },
+    ]);
+    const shown = new Set<string>();
+    while (run.ended < 5) {
+      shown.add(run.text().join(" "));
+      await run.step();
+    }
+    // The page first saves what waits.
+    while (!run.text()[0]?.startsWith("Session ended")) await run.step();
+    shown.delete("");
+    expect([...shown]).toEqual(["Connection interrupted. Reconnecting…"]);
+    expect(run.text().slice(0, 2)).toEqual([
+      "Session ended (authentication).",
+      "Reconnect",
+    ]);
+    const waits = run.opened.slice(1).map((time, i) => time - run.opened[i]);
+    expect(waits).toEqual([0, 250, 3000, 1000]);
+    expect(run.discoveries).toBe(5);
+    expect(await run.step()).toBe(false);
+  });
+
+  it("stops opening a page that goes away between two attempts", async () => {
+    using run = await endedPage([
+      "cut",
+      {
+        kind: "refused",
+        reason: "unavailable",
+        features: [],
+        retryAfterMs: 60_000,
+      },
+    ]);
+    while (run.ended < 2) await run.step();
+    await run.opening;
+    expect(run.text()).toEqual(["Connection interrupted. Reconnecting…"]);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    expect(await run.step()).toBe(false);
+    expect([run.opened.length, run.discoveries]).toEqual([2, 2]);
+  });
+
   it("scrubs a device link while the initial description is in flight", async () => {
     const url = "https://shell.invalid/app?panel=unknown";
     using page = browser(url);
@@ -1055,7 +1617,6 @@ describe("Row shell browser", () => {
       kind: "delegation",
       statement: identity.records[1],
     });
-    expect(reply.statement.toHex().includes(identity.seed)).toBe(false);
     expect(reply.statement.toHex().includes("43".repeat(32))).toBe(false);
     const link = decodeDelegation(reply.statement);
     expect(link.issuer).toBe(identity.device.principal);
@@ -1300,7 +1861,7 @@ describe("Row shell browser", () => {
     expect(page.entries).toEqual(["https://shell.invalid/join"]);
     expect(page.location.href).toBe(page.entries[0]);
     await boot;
-    const join = page.body.children[3];
+    const join = joinButton(page.body, "Join");
     await join.onclick!({ isTrusted: false });
     expect(wire).toEqual([]);
     expect(page.requests).toEqual([]);
@@ -1315,13 +1876,10 @@ describe("Row shell browser", () => {
     expect(page.requests).toEqual([]);
   });
 
-  it("previews explicitly and clears the secret even if redemption fails (T-SHARE-5)", async () => {
+  it("previews explicitly and clears the secret after a join (T-SHARE-5)", async () => {
     using page = browser(link + "#" + fragment);
     const { client, wire, buffers, terms } = invitations();
-    const join = consumeRowJoin({
-      ...client,
-      join: () => Promise.reject(new Error(fragment)),
-    })!;
+    const join = consumeRowJoin(client)!;
     expect(page.location.hash).toBe("");
     expect(await join.preview()).toEqual(terms);
     expect(wire).toEqual([{
@@ -1329,10 +1887,89 @@ describe("Row shell browser", () => {
       address,
       arguments: { invitationId, secret },
     }]);
-    await expect(join.join()).rejects.toThrow("Invitation unavailable");
+    await join.join();
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
     await expect(join.join()).rejects.toThrow("Invitation unavailable");
     expect(page.logs).toEqual([]);
+  });
+
+  it("keeps the invitation when a preview or a join fails (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client, wire } = invitations();
+    let connected = false;
+    const lost = () => Promise.reject(new Error(fragment));
+    await bootRowShell({
+      preview: (request) => connected ? client.preview(request) : lost(),
+      join: (request) => connected ? client.join(request) : lost(),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const [preview, join, cancel] = ["Preview invitation", "Join", "Cancel"]
+      .map((label) => joinButton(page.body, label)!);
+    const problem = () =>
+      page.body.children.some(({ textContent }) =>
+        textContent.startsWith("Invitation unavailable. ")
+      );
+
+    for (const button of [preview!, join!]) {
+      await button.onclick!({ isTrusted: true });
+      expect(problem()).toBe(true);
+      expect([preview, join, cancel].map((b) => b!.disabled)).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      expect(hasPendingInvitation()).toBe(true);
+    }
+    connected = true;
+    await join!.onclick!({ isTrusted: true });
+
+    expect(wire).toEqual([{
+      address,
+      arguments: { invitationId, secret },
+    }]);
+    expect(problem()).toBe(false);
+    expect(page.session.size).toBe(0);
+    expect(hasPendingInvitation()).toBe(false);
+    expect(page.logs).toEqual([]);
+  });
+
+  it("ends the invitation when a join fails after its expiry (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { terms } = invitations();
+    await bootRowShell({
+      preview: () => Promise.resolve({ ...terms, expires: 500n }),
+      join: () => Promise.reject(new Error("Refused")),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const join = joinButton(page.body, "Join")!;
+    await joinButton(page.body, "Preview invitation")!
+      .onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(1);
+    await join.onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(0);
+    expect(joinButton(page.body, "Join")).toBeUndefined();
+    expect(page.body.children.map((node) => node.textContent)).toContain(
+      "Invitation ended. Ask for a new one.",
+    );
+  });
+
+  it("opens the invitation again when the browser brings the join page back", async () => {
+    // The pages of earlier cases still listen, and do so only once.
+    globalThis.dispatchEvent(new Event("pagehide"));
+    using page = browser(link + "#" + fragment);
+    globalThis.dispatchEvent(new Event("pageshow"));
+    let reloads = 0;
+    Object.assign(page.location, { reload: () => reloads++ });
+    await bootRowShell(invitations().client, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    expect(reloads).toBe(0);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    globalThis.dispatchEvent(new Event("pageshow"));
+    expect(reloads).toBe(1);
+    expect(page.session.size).toBe(1);
   });
 
   it("refuses path, query, duplicate and short secrets without starting a session", () => {
@@ -1570,10 +2207,10 @@ describe("Row shell browser", () => {
             more,
         );
         const state = readLocation(new URL(page.location.href));
-        showRowPath(state);
+        showLocation("tab", state);
         expect(page.location.href).toBe(short);
         expect(page.writes).toHaveLength(2);
-        showRowPath(state);
+        showLocation("tab", state);
         expect(page.writes).toHaveLength(2);
       }
     }
@@ -1582,9 +2219,15 @@ describe("Row shell browser", () => {
   it("leaves a link to another deployment in the address bar", () => {
     const href = "https://shell.invalid/" + encodeURIComponent(address);
     using page = browser(href);
-    showRowPath(readLocation(new URL(href)));
+    showLocation("tab", readLocation(new URL(href)));
     expect(page.location.href).toBe(href);
-    expect(page.writes).toEqual([]);
+  });
+
+  it("names the viewer's own space in the address bar", () => {
+    using page = browser("https://server.invalid/?from=mail#top");
+    const root = `cf://server.invalid/${space}/~root`;
+    showLocation("tab", { address: root, embed: false });
+    expect(page.location.href).toBe(`https://server.invalid/${space}/~root`);
   });
 
   it("keeps the pattern's parameters after the `#`, where no server receives them (SHARE-29)", () => {

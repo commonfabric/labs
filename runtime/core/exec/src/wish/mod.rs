@@ -5,7 +5,10 @@ use crate::{
     eval::{Evaluator, QueryOutput, types},
 };
 pub use commonfabric_core_ir::identity::home_space;
-use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
+use commonfabric_core_ir::{
+    identity::{Id, SpaceIdentity},
+    plan::*,
+};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::schema::outcome::{Detail, Disposition, Reason};
 use std::{
@@ -26,6 +29,12 @@ pub trait Root {
     }
 
     fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal>;
+
+    /// The handle by which the space `reader` names the instance that this root
+    /// names `id` (DATA-95).
+    fn handle(&self, _reader: [u8; 32], id: Id) -> Id {
+        id
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +47,8 @@ pub enum Unavailable {
     /// The reader may not read the offer.
     Withheld,
     Integrity,
+    /// This space, which has the root, cannot be opened now.
+    Closed([u8; 32]),
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +66,8 @@ enum Offers {
     Nothing,
     /// The reader may not read the space.
     Unread,
+    /// This space, which has the root, cannot be opened now, so nobody knows.
+    Closed([u8; 32]),
     From(Arc<dyn Root>),
 }
 
@@ -106,6 +119,29 @@ impl Sources {
     /// Leaves open what `space` offers, because the reader may not read it.
     pub fn unread(&mut self, space: [u8; 32]) {
         self.roots.insert(space, Offers::Unread);
+    }
+
+    /// Records that nobody knows what the root of `space` offers, because
+    /// `holder`, which has the root, cannot be opened now. A wish from it is not
+    /// absent. It waits.
+    pub fn close(&mut self, space: [u8; 32], holder: [u8; 32]) {
+        self.roots.insert(space, Offers::Closed(holder));
+    }
+
+    /// The space whose root answers `wish` in `session`.
+    fn space(&self, wish: &WishSpec, session: &cfc::Session) -> Option<[u8; 32]> {
+        match wish.source {
+            WishSource::Space => self.local,
+            WishSource::Home => Some(session.home_space()),
+        }
+    }
+
+    /// The space that `wish` waits for, if that cannot be opened now.
+    pub fn waits(&self, wish: &WishSpec, session: &cfc::Session) -> Option<[u8; 32]> {
+        match self.roots.get(&self.space(wish, session)?)? {
+            Offers::Closed(holder) => Some(*holder),
+            _ => None,
+        }
     }
 
     pub fn designate(&mut self, space: [u8; 32], root: Arc<dyn Root>) {
@@ -169,14 +205,14 @@ impl Evaluator<'_> {
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
         // LABEL-98: Use the reader's session and clearance through the entire
         // source query, including reads by a rule.
-        let space = match spec.source {
-            WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
-            WishSource::Home => self.session.home_space(),
-        };
+        let space = sources
+            .space(spec, self.session)
+            .ok_or(Unavailable::Space)?;
         let root = match sources.roots.get(&space) {
             Some(Offers::From(root)) => root,
             Some(Offers::Nothing) => return Err(Unavailable::Root),
             Some(Offers::Unread) => return Err(Unavailable::Withheld),
+            Some(Offers::Closed(holder)) => return Err(Unavailable::Closed(*holder)),
             None if sources.absent.contains(&(self.plan.hash(), id)) => {
                 return Err(Unavailable::Export);
             }
@@ -263,6 +299,15 @@ impl Evaluator<'_> {
             &mut Default::default(),
         )
         .map_err(|_| Unavailable::Refused)?;
+        // A browser reads what its server resolved and attaches no root.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(reader) = self.world.wishes.local
+            && provider.holds_instance(provider.interface.outputs[&shape.view].row_type, None)
+        {
+            for row in &mut output.rows {
+                crate::instances::rename_handles(&mut row.record, &|id| root.handle(reader, id));
+            }
+        }
         let declared = match provider.interface.outputs[&shape.view].label {
             LabelExpr::Declared { policy } => world
                 .policies
@@ -387,6 +432,7 @@ impl Evaluator<'_> {
         let value = match self.wish(id, labels) {
             Ok(value) => return value,
             Err(Unavailable::Integrity) if optional => Value::Undefined,
+            Err(error) if self.waits_for(error) => Value::Reason(UnavailableReason::Syncing),
             // Only a mismatch between the two plans is an error (VIEW-79). It
             // depends on no stored value, so every other cause reads as
             // refused (VIEW-83).
@@ -396,6 +442,16 @@ impl Evaluator<'_> {
             }),
         };
         Datum::new(value, labels.public())
+    }
+
+    /// Whether a read failed only because a space cannot be opened now. The host
+    /// then runs an event that made the read later.
+    pub(crate) fn waits_for(&self, error: Unavailable) -> bool {
+        let Unavailable::Closed(holder) = error else {
+            return false;
+        };
+        self.world.withheld.record(Some(holder));
+        true
     }
 
     fn wish_integrity<'a>(
@@ -424,7 +480,10 @@ impl Evaluator<'_> {
         id: InputId,
         labels: &mut LabelDictionary,
     ) -> Result<QueryOutput, Refusal> {
-        let (shape, output) = self.offer(id, labels).map_err(|_| Refusal::Refused)?;
+        let (shape, output) = self.offer(id, labels).map_err(|error| {
+            self.waits_for(error);
+            Refusal::Refused
+        })?;
         if shape.field.is_some() {
             return Err(Refusal::InvalidInput);
         }

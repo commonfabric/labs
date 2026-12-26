@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldId, FunctionId, IndexDef, NestedMember, Operator, OrderColumn,
-    OrderKey, RelationId, RelationSource, TypeId,
+    OrderKey, RelationDef, RelationId, RelationSource, TypeId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +180,37 @@ pub(crate) fn index_id(name: &str) -> Index {
     }
 }
 
+impl Access {
+    /// The key of a declared index. A search, text or vector index has none,
+    /// because the store keeps these apart from the rows.
+    pub(crate) fn declared(relation: &RelationDef, index: &IndexDef) -> Option<Self> {
+        let occurrence = match relation.source {
+            RelationSource::Occurrences { order, .. } => Some(order),
+            _ => None,
+        };
+        let keys = match index {
+            IndexDef::Ordered { keys } => keys
+                .iter()
+                .map(|key| order_column(key, occurrence))
+                .collect(),
+            IndexDef::Inverse { reference } => vec![(Column::Field(reference.0), false)],
+            IndexDef::Owner => vec![(Column::Owner, false)],
+            IndexDef::Search { .. } | IndexDef::Text { .. } | IndexDef::Vector { .. } => {
+                return None;
+            }
+        };
+        Some(Self { keys })
+    }
+
+    /// The fields in the key.
+    fn fields(&self) -> impl Iterator<Item = u32> + '_ {
+        self.keys.iter().filter_map(|(column, _)| match column {
+            Column::Field(id) => Some(*id),
+            _ => None,
+        })
+    }
+}
+
 impl Field {
     pub(crate) fn requires_top_level_value(&self) -> bool {
         self.path.is_none() && !self.shape.optional
@@ -187,6 +218,14 @@ impl Field {
 
     pub(crate) fn same_type(&self, other: &Self) -> bool {
         self.shape == other.shape && self.collaborative == other.collaborative
+    }
+
+    /// Whether each stored value of `earlier`, and its absence, is one of this
+    /// field too. An optional field stores a value as a required one does.
+    pub(crate) fn keeps_values(&self, earlier: &Self) -> bool {
+        self.shape.ty == earlier.shape.ty
+            && (self.shape.optional || !earlier.shape.optional)
+            && self.collaborative == earlier.collaborative
     }
 
     pub(crate) fn accepts(&self, value: &Value) -> bool {
@@ -309,45 +348,32 @@ impl Schema {
                     columns.extend(fields);
                 }
                 columns.extend(relation.owner_column);
-                let occurrence_order =
-                    if let RelationSource::Occurrences { member, order } = relation.source {
-                        columns.extend([member, order]);
-                        Some(order)
-                    } else {
-                        None
-                    };
+                if let RelationSource::Occurrences { member, order } = relation.source {
+                    columns.extend([member, order]);
+                }
                 if let RelationSource::Derived { ref key, .. } = relation.source {
                     columns.extend(key);
                 }
                 for (&id, index) in &relation.indexes {
-                    let access = match index {
-                        IndexDef::Ordered { keys } => keys
-                            .iter()
-                            .map(|key| order_column(key, occurrence_order))
-                            .collect(),
-                        IndexDef::Inverse { reference } => {
-                            vec![(Column::Field(reference.0), false)]
-                        }
-                        IndexDef::Owner => vec![(Column::Owner, false)],
-                        IndexDef::Search { .. } => continue,
-                        IndexDef::Text { fields, .. } => {
-                            columns.extend(fields.iter().map(|field| field.column));
-                            continue;
-                        }
-                        IndexDef::Vector { key, .. } => {
-                            columns.insert(*key);
-                            continue;
-                        }
-                    };
-                    for (column, _) in &access {
-                        if let Column::Field(field) = *column {
-                            if !relation.fields.contains_key(&FieldId(field)) {
-                                return Err("An index names a field outside its relation");
+                    let Some(access) = Access::declared(relation, index) else {
+                        match index {
+                            IndexDef::Text { fields, .. } => {
+                                columns.extend(fields.iter().map(|field| field.column));
                             }
-                            columns.insert(FieldId(field));
+                            IndexDef::Vector { key, .. } => {
+                                columns.insert(*key);
+                            }
+                            _ => {}
                         }
+                        continue;
+                    };
+                    for field in access.fields().map(FieldId) {
+                        if !relation.fields.contains_key(&field) {
+                            return Err("An index names a field outside its relation");
+                        }
+                        columns.insert(field);
                     }
-                    indexes.insert(index_name(Index::Declared(id.0)), Access { keys: access });
+                    indexes.insert(index_name(Index::Declared(id.0)), access);
                 }
                 let mut fields = BTreeMap::new();
                 for (&field, def) in &relation.fields {
@@ -419,10 +445,26 @@ impl Schema {
             .collect()
     }
 
+    /// Whether the table can hold the row, apart from the values themselves.
+    pub(crate) fn accepts_columns(&self, row: &crate::binding::Row) -> Result<(), &'static str> {
+        if self.foreign_field(row).is_some() {
+            return Err("Row contains a value or label outside its relation schema");
+        }
+        let mut indexes = self.indexes.keys().map(|name| index_id(name));
+        if row.visibility.len() != self.indexes.len()
+            || !indexes.all(|index| row.visibility.contains_key(&index))
+        {
+            return Err("A row must carry exactly one visibility class per index");
+        }
+        Ok(())
+    }
+
     /// Validates the logical values and moves named paths into their own slots.
+    /// `labels` are the row's field labels.
     pub(crate) fn normalize_values(
         &self,
         fields: &mut std::borrow::Cow<'_, BTreeMap<u32, Value>>,
+        labels: &BTreeMap<u32, u32>,
     ) -> Result<(), &'static str> {
         let mut paths = self
             .fields
@@ -433,7 +475,7 @@ impl Schema {
             })
             .collect::<Vec<_>>();
         if paths.is_empty() {
-            return self.validate_values(fields);
+            return self.validate_values(fields, labels);
         }
 
         // Restore parent slots first so newly selected children can be moved
@@ -447,7 +489,7 @@ impl Schema {
                 restore_nested(fields.get_mut(&root).expect("present root"), path, value)?;
             }
         }
-        self.validate_values(fields)?;
+        self.validate_values(fields, labels)?;
         for (id, root, path) in paths.into_iter().rev() {
             if let Some(value) = fields
                 .get_mut(&root)
@@ -459,20 +501,56 @@ impl Schema {
         Ok(())
     }
 
-    fn validate_values(&self, fields: &BTreeMap<u32, Value>) -> Result<(), &'static str> {
-        for (&id, field) in &self.fields {
+    fn validate_values(
+        &self,
+        fields: &BTreeMap<u32, Value>,
+        labels: &BTreeMap<u32, u32>,
+    ) -> Result<(), &'static str> {
+        self.invalid_value(fields, labels)
+            .map_or(Ok(()), |(_, reason)| Err(reason))
+    }
+
+    /// The first field whose value the table refuses. A required field can have
+    /// a label without a value. Its value then comes from somewhere else, as
+    /// from a wish or from a field of another instance.
+    fn invalid_value(
+        &self,
+        fields: &BTreeMap<u32, Value>,
+        labels: &BTreeMap<u32, u32>,
+    ) -> Option<(u32, &'static str)> {
+        self.fields.iter().find_map(|(&id, field)| {
             let value = fields.get(&id).or_else(|| {
                 let (root, path) = field.path.as_ref()?;
                 nested_value(fields.get(root)?, path)
             });
             if value.is_some_and(|value| !field.accepts(value)) {
-                return Err("Row value differs from its stored semantic type");
+                return Some((id, "Row value differs from its stored semantic type"));
             }
-            if value.is_none() && field.requires_top_level_value() {
-                return Err("Row is missing a required top-level field");
-            }
-        }
-        Ok(())
+            (value.is_none() && field.requires_top_level_value() && !labels.contains_key(&id))
+                .then_some((id, "Row is missing a required top-level field"))
+        })
+    }
+
+    /// The field that keeps the table from holding the row, for a log line.
+    pub(crate) fn unfit_field(&self, row: &crate::binding::Row) -> Option<u32> {
+        self.foreign_field(row).or_else(|| {
+            let invalid = self.invalid_value(&row.fields, &row.field_labels);
+            invalid.map(|(id, _)| id)
+        })
+    }
+
+    /// A field of the row whose value or label the table has no place for.
+    fn foreign_field(&self, row: &crate::binding::Row) -> Option<u32> {
+        let mut ids = row.fields.keys().chain(row.field_labels.keys());
+        let mut references = row.reference_labels.keys();
+        ids.find(|&id| !self.fields.contains_key(id))
+            .or_else(|| {
+                references.find(|&id| {
+                    !self.fields.get(id).is_some_and(|field| field.reference)
+                        || !row.fields.contains_key(id)
+                })
+            })
+            .copied()
     }
 
     pub(crate) fn value_columns(&self) -> Vec<String> {
@@ -547,13 +625,16 @@ impl Schema {
 
     /// Each projection class must be checked even when only one field of
     /// one row carries it. Keep field indexes sparse for inherited labels.
-    pub(crate) fn projection_labels(&self) -> impl Iterator<Item = (String, String)> + '_ {
+    pub(crate) fn projection_labels(
+        &self,
+        reads: impl Fn(u32) -> bool,
+    ) -> impl Iterator<Item = (String, String)> {
         [
             ("exist".to_owned(), "part=0".to_owned()),
             ("deriv".to_owned(), "part=0 AND deriv<>exist".to_owned()),
         ]
         .into_iter()
-        .chain(self.fields.keys().map(|id| {
+        .chain(self.fields.keys().filter(move |id| reads(**id)).map(|id| {
             (
                 format!("l_{id}"),
                 format!("part=0 AND l_{id}<>exist AND l_{id}<>deriv"),

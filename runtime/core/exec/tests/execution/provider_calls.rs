@@ -144,7 +144,7 @@ impl Read {
             world.rows.insert(row, Row { existence, fields });
         }
         let caller = session(&labels, self.person, 0);
-        let source = QuerySource::new(plans.provider.clone(), world, source, own, audience);
+        let source = QuerySource::new(plans.provider.clone(), world, source, own, audience, true);
 
         let verified = plans.reader.verified();
         let (&interface, contract) = verified.interface.requires.iter().next().unwrap();
@@ -155,7 +155,7 @@ impl Read {
             .member_queries
             .entry((store, interface))
             .or_default()
-            .insert(method, Rc::new(source));
+            .insert(method, Ok(Rc::new(source)));
         for (&relation, definition) in &verified.relations {
             world.existence.insert(relation, public.clone());
             for &field in definition.fields.keys() {

@@ -40,6 +40,9 @@ import { publishFiles } from "./row-shell-directory.ts";
 const entry = fromFileUrl(new URL("patterns/system/home/main.tsx", root));
 const chatRoom = "patterns/system/fabrichat/main.tsx";
 const chatManager = "patterns/system/fabrichat/manager.tsx";
+const plainFields = fromFileUrl(
+  new URL("./plain-text-fields.fixture.tsx", import.meta.url),
+);
 const systemPatterns = fromFileUrl(new URL("patterns/system", root));
 
 type MountedRowPage = typeof globalThis & {
@@ -422,7 +425,7 @@ async function withPatterns(
                   expect(JSON.parse(new TextDecoder().decode(result.stdout)))
                     .toMatchObject({
                       status: "rejected",
-                      class: "policy",
+                      class: "role",
                     });
                 },
               };
@@ -936,6 +939,7 @@ for (const restart of [false, true]) {
       `,
             );
             const source = await install(file, "root", "{}", restart);
+            const title = input("title");
             const [a, b, c] =
               (await Promise.all([recipient(), recipient(), recipient()])).map((
                 person,
@@ -944,17 +948,16 @@ for (const restart of [false, true]) {
               file,
               `
         import { handler, myRole, pattern, UI, type Default, type Principal, type PatternState } from "@commonfabric/pattern-language";
-        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, ""> }
-        const created = handler<{root:string;subjects:{role:string;subject:Principal}[]}, List>((event, state) => {
+        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, "">; given: Default<string, ""> }
+        const created = handler<{root:string;subjects:{role:string;subject:Principal}[];texts?:{id:number;value:string}[]}, List>((event, state) => {
           state.address = event.root;
+          state.given = (event.texts ?? []).map((b) => \`\${b.id}=\${b.value}\`).join();
         });
         export default pattern((s: PatternState<List>) => ({
           created: created(s),
           [UI]: <div>
-            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${
-                input("title")
-              },value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
-            <span>{myRole()}</span><strong>{s.address}</strong>
+            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${title},value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
+            <span>{myRole()}</span><strong>{s.address}</strong><em>{s.given}</em>
           </div>
         }));
       `,
@@ -1021,6 +1024,9 @@ for (const restart of [false, true]) {
             const result = page.locator("strong").filter({ hasText: "cf://" });
             await result.waitFor({ timeout: 10000 });
             const room = await result.innerText();
+            await page.getByText(`${title}=Design club`, {
+              exact: true,
+            }).waitFor();
             expect(preflights).toBe(0);
             expect(room).not.toBe(source);
             if (restart) {
@@ -1351,7 +1357,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           "root",
           JSON.stringify({
             root: source,
-            titleInput: inputId("title"),
+            titleInput: inputId("firstTitle"),
             directInput: inputId("direct"),
           }),
         );
@@ -2237,10 +2243,11 @@ describe("row-assets", () => {
       const heading = page.getByRole("heading", { name: /no root instance/i });
       await heading.or(page.getByText(/Device registration failed/)).waitFor();
       expect(await heading.isVisible()).toBe(true);
-      expect(submissions).toBe(2);
+      // Home holds the delegation already, so no page sends it again.
+      expect(submissions).toBe(1);
       await page.reload();
       await heading.waitFor();
-      expect(submissions).toBe(2);
+      expect(submissions).toBe(1);
     }));
 
   it("files the full title at zero key delay in a rootless Topics instance", () =>
@@ -2395,7 +2402,7 @@ describe("row-assets", () => {
 
   for (const mode of ["root", "rootless"] as const) {
     it(`uses the Home profile for FabriChat and Lunch Poll and clears a submitted draft (${mode})`, () =>
-      withPatterns(async ({ page, cli, install, open }) => {
+      withPatterns(async ({ page, cli, install, open, secondDevice }) => {
         const chat = await install(
           chatRoom,
           mode,
@@ -2507,6 +2514,16 @@ describe("row-assets", () => {
         expect(await pending.count()).toBe(0);
         expect(await posted.count()).toBe(1);
         expect(await composer.inputValue()).toBe("Next draft");
+
+        // The open room follows a name that the person changes in Home.
+        const other = await secondDevice(home.instance);
+        await other.getByRole("button", { name: "Profile", exact: true })
+          .click();
+        await input(other, "Profile name").fill("Samira");
+        await settled(other);
+        await other.getByRole("button", { name: "Save name", exact: true })
+          .click();
+        await page.getByText("Samira", { exact: true }).first().waitFor();
       }));
   }
 
@@ -2811,6 +2828,116 @@ it("shares Home's engine with two inline counters and retires only the removed v
     expect(clients).toEqual(["engine"]);
   }));
 
+/** Lets a test decide when the messages of the server reach a page. */
+async function holdAnswers(page: Page) {
+  let held: (() => void)[] | undefined;
+  await page.routeWebSocket("**/*", (socket) => {
+    const peer = socket.connectToServer();
+    socket.onMessage((bytes) => peer.send(bytes));
+    peer.onMessage((bytes) => {
+      const deliver = () => socket.send(bytes);
+      if (held) held.push(deliver);
+      else deliver();
+    });
+  });
+  return {
+    hold: () => held = [],
+    release() {
+      const late = held ?? [];
+      held = undefined;
+      for (const deliver of late) deliver();
+    },
+  };
+}
+
+it("keeps the text that a plain field has not reported yet", () =>
+  withPatterns(async ({ page, install, open, writer, secondDevice }) => {
+    const address = await install(plainFields, "root");
+    await writer(address);
+    const answers = await holdAnswers(page);
+    await open(address);
+    const item = page.getByLabel("Item");
+    const add = page.getByRole("button", { name: "Add" });
+    const items = page.locator("main li");
+    await item.fill("Bread");
+    answers.hold();
+    await add.click();
+    // The person types on while the answer is on its way.
+    await item.click();
+    await item.selectText();
+    await page.keyboard.type("Butter");
+    answers.release();
+    await items.getByText("Bread").waitFor();
+    await settled(page);
+    expect(await item.inputValue()).toBe("Butter");
+    await add.click();
+    await items.getByText("Butter").waitFor();
+    await settled(page);
+    expect(await items.allTextContents()).toEqual(["Bread", "Butter"]);
+    // Nobody typed since the last press.
+    expect(await item.inputValue()).toBe("");
+
+    // Another page changes the field while the person types.
+    const field = page.getByLabel("Title");
+    await field.click();
+    await page.keyboard.type("Mine");
+    const other = await secondDevice(address);
+    await other.getByLabel("Title").fill("Theirs");
+    await other.keyboard.press("Tab");
+    await page.locator('h1:text-is("Theirs")').waitFor();
+    expect(await field.inputValue()).toBe("Mine");
+    await page.keyboard.press("Tab");
+    await other.locator('h1:text-is("Mine")').waitFor();
+    await page.locator('h1:text-is("Mine")').waitFor();
+    await settled(page);
+    expect(await field.inputValue()).toBe("Mine");
+
+    // The browser sends no event for the text that a composition leaves.
+    const search = page.getByLabel("Search");
+    await search.click();
+    const keys = await page.context().newCDPSession(page);
+    await keys.send("Input.imeSetComposition", {
+      text: "に",
+      selectionStart: 1,
+      selectionEnd: 1,
+    });
+    await keys.send("Input.insertText", { text: "日本" });
+    await page.locator('main p:text-is("日本")').waitFor();
+    expect(await search.inputValue()).toBe("日本");
+  }));
+
+it("does not report the text of another person when the field is left", () =>
+  withPatterns(async ({ page, install, open, writer, secondDevice }) => {
+    const address = await install(plainFields, "root");
+    await writer(address);
+    const answers = await holdAnswers(page);
+    await open(address);
+    const place = page.locator('cf-input[aria-label="Place"] input');
+    await place.click();
+    await page.keyboard.type("Mine");
+    const other = await secondDevice(address);
+    await other.locator('h2:text-is("Mine")').waitFor();
+    const theirs = other.locator('cf-input[aria-label="Place"] input');
+    await theirs.fill("Theirs");
+    await page.locator('h2:text-is("Theirs")').waitFor();
+    expect(await place.inputValue()).toBe("Theirs");
+
+    // The page has yet to receive the next text when the person leaves.
+    answers.hold();
+    await theirs.fill("Newest");
+    await other.locator('h2:text-is("Newest")').waitFor();
+    await settled(other);
+    await page.keyboard.press("Tab");
+    await settled(other);
+    answers.release();
+    await page.locator('h2:text-is("Newest")').waitFor();
+    await settled(page);
+    await settled(other);
+    for (const each of [page, other]) {
+      expect(await each.locator('h2:text-is("Newest")').count()).toBe(1);
+    }
+  }));
+
 const LETTER = "runtime/shell/test/message-press.fixture.tsx";
 
 /**
@@ -2918,4 +3045,42 @@ it("refuses a reviewed press whose disclosed value changes, until the next press
     },
     false,
     [LETTER],
+  ));
+
+const ORDER = "runtime/shell/test/order-press.fixture.tsx";
+
+it("refuses a reviewed press if a value that it sends has changed", () =>
+  withPatterns(
+    async ({ page, install, open, writer, secondDevice }) => {
+      const hold = await holdGestures(page);
+      const address = await install(ORDER, "root");
+      await writer(address);
+      await open(address);
+      await page.getByRole("button", { name: "Add", exact: true }).click();
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await send.waitFor();
+      await settled(page);
+      const other = await secondDevice(address);
+      const more = other.getByRole("button", { name: "More", exact: true });
+      await more.waitFor();
+      await settled(other);
+      const sent = page.getByLabel("Sent", { exact: true });
+      const alert = page.getByRole("alert");
+
+      // The button discloses only the name, which stays the same.
+      await hold(() => send.click(), async () => {
+        await more.click();
+        await settled(other);
+        await page.getByText("2 Tea", { exact: true }).waitFor();
+      });
+      await alert.waitFor();
+      expect(await sent.innerText()).toBe("");
+
+      await send.click();
+      await settled(page);
+      expect(await sent.innerText()).toBe("2 Tea");
+      expect(await alert.count()).toBe(0);
+    },
+    false,
+    [ORDER],
   ));

@@ -265,7 +265,7 @@ const rejections = new Map([
   ["test/authoring-controls.tsx", {
     rule: "Type error",
     message: "String is not assignable to Optional",
-    line: 58,
+    line: 59,
     column: 16,
   }],
   ["test/authoring-patterns.tsx", {

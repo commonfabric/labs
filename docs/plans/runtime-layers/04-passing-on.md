@@ -38,6 +38,7 @@ to who wrote the value.
 | `exec/src/cfc/mod.rs`, `exec/src/sources/mod.rs`, `exec/src/eval/mod.rs` | `project_field`, `project_label`; `observe`; `input`, `list_input` | keeps | read |
 | `exec/src/runtime/collaborative.rs`, `exec/src/members/interface.rs` | `project_text`; row check, `reproject` | drops | read |
 | `exec/src/instances/query.rs`, `exec/src/rules/trigger.rs`, `server/src/exec_core.rs` | the row loop; `row_label`; `RowAccess::effective` | differs, own code | read |
+| `server/src/directory/application/inputs.rs` | `Reference::label`, a link to a field of another instance | drops, own code | read |
 | `exec/src/eval/query.rs` | `depend`, `share`, `observe` | limits only | observation |
 | | `guarded_parameter` | drops | pass on |
 | `exec/src/eval/query/aggregate.rs`, `exec/src/eval/member.rs` | `Min`, `Max`, `canonical_distinct`; `translate`, `Selection::finish` | drops | pass on |

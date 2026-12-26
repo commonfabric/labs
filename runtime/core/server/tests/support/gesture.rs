@@ -95,6 +95,13 @@ pub struct Element {
     events: Vec<String>,
 }
 
+/// Whether the bytes of a message contain a text.
+pub fn carries(message: &ServerMessage, text: &str) -> bool {
+    let bytes = message.encode().unwrap();
+    let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes.windows(text.len()).any(|part| part == text)
+}
+
 /// A snapshot in DOM order, including any refusal in this render batch.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct View {
@@ -224,6 +231,7 @@ impl Drop for Renderer {
 struct Viewer {
     signer: u8,
     socket: Socket,
+    connected: bool,
     core: Core,
     renderer: Renderer,
     view: View,
@@ -262,6 +270,7 @@ impl Viewer {
         let mut viewer = Self {
             signer,
             socket,
+            connected: true,
             core: Core::default(),
             renderer: Renderer::new(),
             view: View::default(),
@@ -507,6 +516,20 @@ impl Harness {
         note_reader: Option<u8>,
         policy: Option<commonfabric_core_server::directory::CreationPolicy>,
     ) -> Self {
+        let providers = Self::seed_members(dir.path(), &plan, signers, note_reader);
+        let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
+        app.providers = providers;
+        app
+    }
+
+    /// Stores what `members` installs, and returns the instance and the page of
+    /// each root in the collection.
+    pub(super) fn seed_members(
+        path: &std::path::Path,
+        plan: &CompiledPlan,
+        signers: &[u8],
+        note_reader: Option<u8>,
+    ) -> BTreeMap<String, ([u8; 32], u32)> {
         use commonfabric_core_ir::{
             identity::{Cause, Id, Partition, mint},
             plan::*,
@@ -520,12 +543,11 @@ impl Harness {
             instances::{InterfaceCell, InterfaceRow, Labeled},
             schema::{Value as Stored, key::Kind},
         };
-        let path = dir.path();
         let reader = decode_executable(&plan.plan_bytes).unwrap();
         let (&interface, contract) = reader.interface.requires.first_key_value().unwrap();
         let title = contract.outputs.first_key_value().unwrap().0.0;
         let input = plan.updated_lock.exports.active[&format!("input:{}.items", plan.root)];
-        let mut inputs = stored_inputs(&plan, &reader);
+        let mut inputs = stored_inputs(plan, &reader);
         let [_, relation, field] = *inputs.iter().find(|v| v[0] == input).unwrap();
         inputs.retain(|v| (v[1], v[2]) != (relation, field));
         installed::create(path, SPACE, &key(signers[0]), &reader);
@@ -639,9 +661,7 @@ impl Harness {
                 .write(|w| w.label_instance(Id::from_bytes(providers["Note"].0), class))
                 .unwrap();
         }
-        let mut app = Self::start_with_policy(dir, plan, signers, policy).await;
-        app.providers = providers;
-        app
+        providers
     }
 
     /// Saves an edit of the pattern, and opens each page again with its plan.
@@ -801,7 +821,7 @@ impl Harness {
             assert_eq!(receipt.client_event_id, event.client_event_id);
             outcome = Some(receipt.kind.clone());
             for (index, peer) in self.viewers.iter_mut().enumerate() {
-                if index != submission.actor {
+                if index != submission.actor && peer.connected {
                     broadcasts += peer.sync().await;
                 }
             }
@@ -877,20 +897,33 @@ impl Harness {
         assert_eq!(changed, 1);
     }
 
-    /// Continues the same page on a new session of its person.
+    /// Closes the connection of a page, which then misses every change until it
+    /// reconnects.
     #[allow(dead_code)]
-    pub async fn reconnect(&mut self, index: usize) {
+    pub async fn disconnect(&mut self, index: usize) {
+        let viewer = &mut self.viewers[index];
+        // The server can have ended the connection already.
+        let _ = viewer.socket.close(None).await;
+        viewer.connected = false;
+    }
+
+    /// Continues the same page on a new session of its person. Returns the
+    /// answer: a frame has only what changed, and a first image the whole page.
+    #[allow(dead_code)]
+    pub async fn reconnect(&mut self, index: usize) -> ServerMessage {
         let held = self.viewers[index].held.clone();
-        self.reconnect_holding(index, held).await;
+        self.reconnect_holding(index, held).await
     }
 
     /// Continues the same page and names the plans that it holds.
     #[allow(dead_code)]
-    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) {
+    pub async fn reconnect_holding(&mut self, index: usize, plans: Vec<[u8; 32]>) -> ServerMessage {
         let values = self.resumed_values(index);
+        if self.viewers[index].connected {
+            self.disconnect(index).await;
+        }
         let viewer = &mut self.viewers[index];
-        // The server can have ended the connection already.
-        let _ = viewer.socket.close(None).await;
+        viewer.connected = true;
         let positions = values.is_none().then_some(viewer.positions);
         let session_values = values.unwrap_or_default();
         let mut socket = authenticate(self.addr, SPACE, viewer.signer).await;
@@ -928,14 +961,13 @@ impl Harness {
             _ => panic!("Expected a page, got {message:?}"),
         };
         viewer.deliver(&message, mode);
+        message
     }
 
     /// Returns whether the page sends `text` to a new session of `signer`.
     pub async fn receives(&self, signer: u8, text: &str) -> bool {
         let (_, first) = connect_view(self.addr, SPACE, self.hash, signer, false, self.root).await;
-        let bytes = ServerMessage::First(first).encode().unwrap();
-        let text: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        bytes.windows(text.len()).any(|part| part == text)
+        carries(&ServerMessage::First(first), text)
     }
 
     /// Waits until the server ends a page's connection. Before that, the page

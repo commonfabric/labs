@@ -1,5 +1,7 @@
 //! Bootstrap library operation IDs, type signatures, and entry points.
 
+use std::borrow::Cow;
+
 use crate::{
     Fuel, bytes,
     collections::{self, ArrayOp, Data, Error, ProfileCollection},
@@ -15,6 +17,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy)]
 enum Execute {
     Direct(fn(Vec<Data>, &mut Fuel) -> Result<Data>),
+    Text(fn(&[Operand<'_>], &mut Fuel) -> Result<Answer>),
     Collection(ProfileCollection),
     #[cfg(feature = "text")]
     RegExp(&'static str),
@@ -44,6 +47,9 @@ pub enum Shape {
     Record(&'static [Shape]),
     Either(&'static Shape, &'static Shape),
     RegExpGroups,
+    /// The first argument of the operation. The result leaves it out, so that a
+    /// caller can share the value that it has.
+    Input,
 }
 
 /// Whether the operation requires a regexp literal and a particular global flag.
@@ -59,6 +65,20 @@ pub enum Regex {
 pub struct RegExp<'a> {
     pub source: &'a [u16],
     pub flags: &'a [u16],
+}
+
+/// An operand of an operation that reads its texts in place.
+pub enum Operand<'a> {
+    Text(Cow<'a, Text>),
+    Number(f64),
+}
+
+/// The result of an operation that reads its texts in place.
+pub enum Answer {
+    Absent,
+    Bool(bool),
+    Number(f64),
+    Text(Text),
 }
 
 /// A library call's positional types, optional suffix, and optional repeated argument.
@@ -87,6 +107,21 @@ impl Operation {
         })
     }
 
+    /// Reports whether the operation reads its texts in place and charges for
+    /// the part that it reads. Other operations get a copy of each argument,
+    /// and the caller charges for the copy.
+    pub fn reads_in_place(&self) -> bool {
+        matches!(self.execute, Execute::Text(_))
+    }
+
+    /// Executes an operation that reads its texts in place.
+    pub fn run_in_place(&self, operands: &[Operand<'_>], fuel: &mut Fuel) -> Result<Answer> {
+        match self.execute {
+            Execute::Text(run) if self.arguments(operands.len()).is_some() => run(operands, fuel),
+            _ => Err(Error::InvalidOperands),
+        }
+    }
+
     /// Executes the operation with the arguments checked against its signature.
     /// Entries operations return records keyed by the decimal IR field IDs.
     pub fn run(&self, args: Vec<Data>, regex: Option<RegExp<'_>>, fuel: &mut Fuel) -> Result<Data> {
@@ -102,6 +137,26 @@ impl Operation {
         }
         match self.execute {
             Execute::Direct(run) => run(args, fuel),
+            Execute::Text(_) => {
+                let operands: Vec<_> = args
+                    .into_iter()
+                    .map(|arg| match arg {
+                        Data::Scalar(ScalarValue::String(units)) => {
+                            Ok(Operand::Text(Cow::Owned(Text::from_utf16(&units))))
+                        }
+                        Data::Scalar(ScalarValue::Number(bits)) => {
+                            Ok(Operand::Number(f64::from_bits(bits)))
+                        }
+                        _ => Err(Error::InvalidOperands),
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(match self.run_in_place(&operands, fuel)? {
+                    Answer::Absent => collections::UNDEFINED,
+                    Answer::Bool(value) => boolean(value),
+                    Answer::Number(value) => Data::number(value),
+                    Answer::Text(value) => string_value(value),
+                })
+            }
             Execute::Collection(family) => family.run(args, fuel),
             #[cfg(feature = "text")]
             Execute::RegExp(op) => {
@@ -137,7 +192,7 @@ const TEST_NUMBER: Shape = Either(&Number, &Optional(&Number));
 const OPTIONAL_STRING: Shape = Optional(&String);
 const STRINGS: Shape = Array(&String);
 #[cfg(feature = "text")]
-const MATCH: Shape = Record(&[Array(&OPTIONAL_STRING), Number, String, RegExpGroups]);
+const MATCH: Shape = Record(&[Array(&OPTIONAL_STRING), Number, Input, RegExpGroups]);
 
 macro_rules! profile {
     ($(
@@ -211,17 +266,14 @@ impl BootstrapLibraryOp {
 
 profile! {
     0 => StringLength [String] [] None, Number, None,
-        Execute::Direct(|args, fuel| Ok(Data::number(text(&args, 0)?.length(fuel)? as f64)));
+        Execute::Text(|args, fuel| Ok(Answer::Number(source(args, 0)?.length(fuel)? as f64)));
     1 => StringConcat [String, String] [] Some(String), String, None,
-        Execute::Direct(|args, fuel| {
-            let mut output = text(&args, 0)?;
-            for index in 1..args.len() {
-                output = output.concat(&text(&args, index)?, fuel)?;
-            }
-            Ok(string_value(output))
+        Execute::Text(|args, fuel| {
+            let parts: Vec<_> = (0..args.len()).map(|at| source(args, at)).collect::<Result<_>>()?;
+            Ok(Answer::Text(Text::join(&parts, fuel)?))
         });
     2 => StringCharAt [String, Number] [] None, String, None,
-        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.char_at(number(&args, 1)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(Answer::Text(source(args, 0)?.char_at(position(args, 1)?, fuel)?)));
     #[cfg(feature = "text")]
     3 => RegExpTest [String] [] None, Bool, Any, Execute::RegExp("test");
     #[cfg(feature = "text")]
@@ -244,36 +296,36 @@ profile! {
     #[cfg(feature = "text")]
     12 => RegExpReplaceAll [String, String] [] None, String, Global, Execute::RegExp("replaceAll");
     13 => StringIndex [String, Number] [] None, OPTIONAL_STRING, None,
-        Execute::Direct(|args, fuel| Ok(maybe_text(text(&args, 0)?.index(number(&args, 1)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(part(source(args, 0)?.index(position(args, 1)?, fuel)?)));
     14 => StringAt [String, Number] [] None, OPTIONAL_STRING, None,
-        Execute::Direct(|args, fuel| Ok(maybe_text(text(&args, 0)?.at(number(&args, 1)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(part(source(args, 0)?.at(position(args, 1)?, fuel)?)));
     15 => StringCharCodeAt [String, Number] [] None, Number, None,
-        Execute::Direct(|args, fuel| Ok(Data::number(text(&args, 0)?.char_code_at(number(&args, 1)?, fuel)?
+        Execute::Text(|args, fuel| Ok(Answer::Number(source(args, 0)?.char_code_at(position(args, 1)?, fuel)?
             .map_or(f64::NAN, f64::from))));
     16 => StringCodePointAt [String, Number] [] None, Optional(&Number), None,
-        Execute::Direct(|args, fuel| Ok(text(&args, 0)?.code_point_at(number(&args, 1)?, fuel)?
-            .map_or(collections::UNDEFINED, |point| Data::number(f64::from(point)))));
+        Execute::Text(|args, fuel| Ok(source(args, 0)?.code_point_at(position(args, 1)?, fuel)?
+            .map_or(Answer::Absent, |point| Answer::Number(f64::from(point)))));
     17 => StringSlice [String] [Number, Number] None, String, None,
-        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.slice(
-            number_or(&args, 1, 0.0)?, optional_number(&args, 2)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(Answer::Text(source(args, 0)?.slice(
+            position_or(args, 1, 0.0)?, optional_position(args, 2)?, fuel)?)));
     18 => StringSubstring [String, Number] [Number] None, String, None,
-        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.substring(
-            number(&args, 1)?, optional_number(&args, 2)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(Answer::Text(source(args, 0)?.substring(
+            position(args, 1)?, optional_position(args, 2)?, fuel)?)));
     19 => StringIndexOf [String, String] [Number] None, Number, None,
-        Execute::Direct(|args, fuel| Ok(index(text(&args, 0)?.index_of(
-            &text(&args, 1)?, number_or(&args, 2, 0.0)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(found(source(args, 0)?.index_of(
+            source(args, 1)?, position_or(args, 2, 0.0)?, fuel)?)));
     20 => StringLastIndexOf [String, String] [Number] None, Number, None,
-        Execute::Direct(|args, fuel| Ok(index(text(&args, 0)?.last_index_of(
-            &text(&args, 1)?, optional_number(&args, 2)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(found(source(args, 0)?.last_index_of(
+            source(args, 1)?, optional_position(args, 2)?, fuel)?)));
     21 => StringIncludes [String, String] [Number] None, Bool, None,
-        Execute::Direct(|args, fuel| Ok(boolean(text(&args, 0)?.index_of(
-            &text(&args, 1)?, number_or(&args, 2, 0.0)?, fuel)?.is_some())));
+        Execute::Text(|args, fuel| Ok(Answer::Bool(source(args, 0)?.index_of(
+            source(args, 1)?, position_or(args, 2, 0.0)?, fuel)?.is_some())));
     22 => StringStartsWith [String, String] [Number] None, Bool, None,
-        Execute::Direct(|args, fuel| Ok(boolean(text(&args, 0)?.starts_with(
-            &text(&args, 1)?, number_or(&args, 2, 0.0)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(Answer::Bool(source(args, 0)?.starts_with(
+            source(args, 1)?, position_or(args, 2, 0.0)?, fuel)?)));
     23 => StringEndsWith [String, String] [Number] None, Bool, None,
-        Execute::Direct(|args, fuel| Ok(boolean(text(&args, 0)?.ends_with(
-            &text(&args, 1)?, optional_number(&args, 2)?, fuel)?)));
+        Execute::Text(|args, fuel| Ok(Answer::Bool(source(args, 0)?.ends_with(
+            source(args, 1)?, optional_position(args, 2)?, fuel)?)));
     24 => StringTrim [String] [] None, String, None,
         Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.trim(true, true, fuel)?)));
     25 => StringTrimStart [String] [] None, String, None,
@@ -473,10 +525,6 @@ fn optional_number(args: &[Data], at: usize) -> Result<Option<f64>> {
     (at < args.len()).then(|| number(args, at)).transpose()
 }
 
-fn number_or(args: &[Data], at: usize, default: f64) -> Result<f64> {
-    Ok(optional_number(args, at)?.unwrap_or(default))
-}
-
 fn integer(args: &[Data], at: usize) -> Result<i64> {
     match scalar(args, at)? {
         ScalarValue::Int(value) => Ok(*value),
@@ -491,16 +539,42 @@ fn text(args: &[Data], at: usize) -> Result<Text> {
     }
 }
 
+fn source<'a>(args: &'a [Operand<'_>], at: usize) -> Result<&'a Text> {
+    match args.get(at) {
+        Some(Operand::Text(text)) => Ok(text),
+        _ => Err(Error::InvalidOperands),
+    }
+}
+
+fn position(args: &[Operand<'_>], at: usize) -> Result<f64> {
+    match args.get(at) {
+        Some(Operand::Number(value)) => Ok(*value),
+        _ => Err(Error::InvalidOperands),
+    }
+}
+
+fn optional_position(args: &[Operand<'_>], at: usize) -> Result<Option<f64>> {
+    (at < args.len()).then(|| position(args, at)).transpose()
+}
+
+fn position_or(args: &[Operand<'_>], at: usize, default: f64) -> Result<f64> {
+    Ok(optional_position(args, at)?.unwrap_or(default))
+}
+
+fn part(text: Option<Text>) -> Answer {
+    text.map_or(Answer::Absent, Answer::Text)
+}
+
+fn found(at: Option<usize>) -> Answer {
+    Answer::Number(at.map_or(-1.0, |at| at as f64))
+}
+
 fn boolean(value: bool) -> Data {
     Data::Scalar(ScalarValue::Bool(value))
 }
 
 fn units(value: Vec<u16>) -> Data {
     Data::Scalar(ScalarValue::String(value))
-}
-
-fn index(value: Option<usize>) -> Data {
-    Data::number(value.map_or(-1.0, |index| index as f64))
 }
 
 fn string_value(text: Text) -> Data {

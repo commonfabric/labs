@@ -10,9 +10,11 @@ use commonfabric_core_ir::plan::{
     OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId, RelationSource, RowKind,
     Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
 };
-use commonfabric_core_store::schema::outcome::ReasonClass;
+use commonfabric_core_store::schema::outcome::{ReasonClass, Unsupported};
 use commonfabric_core_store::{
-    binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store, WAL_BATCH_FRAMES},
+    binding::{
+        Error, ReferenceLabels, Result, Row, RowLabels, SenderLimits, Store, WAL_BATCH_FRAMES,
+    },
     events::PrincipalId,
     instances::Labeled,
     log::{
@@ -768,12 +770,12 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         });
         overlay
     };
-    let record = |space| Value::Record(BTreeMap::from([(1, file(space))]));
+    let nested = |space| Value::Record(BTreeMap::from([(1, file(space))]));
     let mut overlays = [
         holds(1, 8, file(SPACE)),
         holds(2, 8, file([9; 32])),
-        holds(3, 9, record(SPACE)),
-        holds(4, 9, record([9; 32])),
+        holds(3, 9, nested(SPACE)),
+        holds(4, 9, nested([9; 32])),
         owned(SPACE),
         owned([9; 32]),
         put(row(5, 0, 1)),
@@ -784,7 +786,9 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlays.next().unwrap()),
         BatchOptions::default(),
     )?;
-    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Unsupported(
+        Unsupported::File,
+    )));
     let stored = EventOutcome::Accepted(vec![1]);
     assert_eq!(
         report.outcomes,
@@ -794,16 +798,99 @@ fn a_file_of_another_space_refuses_only_the_event_that_stores_it() -> Result<()>
             (3, stored.clone()),
             (4, refused.clone()),
             (5, stored.clone()),
-            (6, refused),
+            (6, refused.clone()),
             (7, stored),
         ]
     );
     drop(store);
-    let current = rows(&Store::open(&path)?);
+    let store = Store::open(&path)?;
+    // The log and the table of events state a class that earlier servers read.
+    let policy = EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy));
+    assert_eq!(record(&store, 0, 1).events[1].outcome, policy);
+    let kept: Vec<u8> = Connection::open(&path)?.query_row(
+        "SELECT outcome FROM events WHERE ingress=2",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(kept, policy.encode()?);
+    assert_eq!(kept, refused.encode()?);
+    let current = rows(&store);
     assert_eq!(
         current[&RELATION].keys().copied().collect::<Vec<_>>(),
         [id(1), id(3), id(5)]
     );
+    Ok(())
+}
+
+/// The writer can run a plan with other fields or indexes than the table has.
+#[test]
+fn a_row_that_its_table_cannot_hold_refuses_only_its_event() -> Result<()> {
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    relation.fields.get_mut(&FieldId(1)).unwrap().ty.optional = false;
+    let TypeDef::Row { fields } = &mut plan.types[4] else {
+        unreachable!()
+    };
+    fields.get_mut(&FieldId(1)).unwrap().optional = false;
+    // The limits of a sender count the bytes of the rows before the commit.
+    for limits in [None, Some(SenderLimits::default())] {
+        refuses_unfit_rows(&plan, limits)?;
+    }
+    Ok(())
+}
+
+fn refuses_unfit_rows(plan: &ExecutablePlan, limits: Option<SenderLimits>) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rows");
+    let mut store = Store::open(&path)?;
+    store.install_plan(plan)?;
+    let changed = |number, change: &dyn Fn(&mut Row)| {
+        let mut row = row(number, 0, 1);
+        change(&mut row);
+        put(row)
+    };
+    let mut overlays = [
+        put(row(1, 0, 1)),
+        changed(2, &|row| {
+            row.fields.remove(&1);
+            row.field_labels.remove(&1);
+        }),
+        changed(3, &|row| drop(row.fields.insert(1, Value::Bytes(vec![1])))),
+        changed(4, &|row| drop(row.fields.insert(99, Value::Int(1)))),
+        changed(5, &|row| {
+            row.field_labels.insert(99, 0);
+        }),
+        changed(6, &|row| {
+            row.visibility.remove(&ORDERED);
+        }),
+        // A save can replace an index while the event runs.
+        changed(7, &|row| {
+            let class = row.visibility.remove(&ORDERED).unwrap();
+            row.visibility.insert(Index::Declared(99), class);
+        }),
+        put(row(8, 0, 1)),
+    ]
+    .into_iter();
+    let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        (1..=8).map(event).collect(),
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = overlays.next().unwrap();
+            overlay.sender_limits = limits;
+            Ok(overlay)
+        },
+        BatchOptions::default(),
+    )?;
+    let class = ReasonClass::Unsupported(Unsupported::Tables);
+    let refused = EventOutcome::Refused(RefusalReason::class(class));
+    let outcomes = (1..=8).map(|n| match n {
+        1 | 8 => (n, EventOutcome::Accepted(vec![1])),
+        _ => (n, refused.clone()),
+    });
+    assert_eq!(report.outcomes, outcomes.collect::<Vec<_>>());
+    drop(store);
+    let current = rows(&Store::open(&path)?);
+    let stored: Vec<_> = current[&RELATION].keys().copied().collect();
+    assert_eq!(stored, [id(1), id(8)]);
     Ok(())
 }
 

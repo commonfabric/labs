@@ -609,8 +609,20 @@ async fn plans_that_no_longer_decode_leave_the_rest_of_their_space_usable() {
         }
     }
     // Nothing can show what a new version would change.
-    let saved = replace(&mut desk, &old, &PAGE.replace("NAME", "new f")).await;
-    assert_unavailable(&saved);
+    // The answer is the same where an older compiler made the plan (LIFE-96).
+    let current = commonfabric_core_compiler::VERSION.to_string();
+    for version in ["0.0.0", current.as_str()] {
+        let changed = desk
+            .database()
+            .execute(
+                "UPDATE plans SET compiler_version = ?1 WHERE hash = ?2",
+                (version, old.plan.0.as_slice()),
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        let saved = replace(&mut desk, &old, &PAGE.replace("NAME", "new f")).await;
+        assert_unavailable(&saved);
+    }
     // The compiler needs a part that it can read, so the part changes as well.
     let source = PARENT
         .replace("NAME", "new parent f")

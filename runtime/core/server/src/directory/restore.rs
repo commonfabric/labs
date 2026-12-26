@@ -1135,6 +1135,17 @@ pub(super) struct DeferredScan {
     /// The rules whose trigger query failed in this scan.
     #[serde(default)]
     pub failed: BTreeSet<u32>,
+    /// Whether a rule could not tell which of its events are due, because its
+    /// trigger query reads a Home that could not be read. The scan then runs
+    /// again as a whole, and `targets` and `failed` decide nothing.
+    #[serde(default)]
+    pub again: bool,
+    /// The Homes that rules of this scan need and that could not be read.
+    #[serde(default)]
+    pub homes: BTreeSet<super::SpaceId>,
+    /// When the scan runs again even if none of `homes` can be read.
+    #[serde(default)]
+    pub due: Option<u64>,
 }
 
 // Only a still-pending local source identifies a withdrawn candidate.
@@ -1258,6 +1269,27 @@ pub(super) fn release_creator_issues(database: &Path, holder: Holder) -> HostRes
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Whose act `target` waits for.
+pub(super) fn pinned_writer(
+    database: &Path,
+    target: EventTarget,
+) -> HostResult<Option<super::routing::RuleWriter>> {
+    use rusqlite::OptionalExtension;
+    let query = "SELECT writer FROM issue_writers WHERE target=?";
+    let pin: Option<Vec<u8>> = reader(database)?
+        .query_row(query, [target.encode()], |r| r.get(0))
+        .optional()?;
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    let pin: IssueWriter = rmp_serde::from_slice(&pin)?;
+    Ok(Some(super::routing::RuleWriter {
+        actor: pin.actor,
+        session: pin.session,
+        proof: pin.proof,
+    }))
 }
 
 /// Gives up the pin of an event that runs as the creator where a server stored
@@ -1482,7 +1514,9 @@ fn capture_attempt(
             added.push(ATTEMPT);
         }
         // After a restore the journal can know the end that the space lacks.
-        Some(saved) if saved == *attempt || !ended && saved.reservation == attempt.reservation => {
+        Some(saved)
+            if saved.agrees(attempt) || !ended && saved.reservation == attempt.reservation =>
+        {
             tx.commit()?;
             return Ok(added);
         }

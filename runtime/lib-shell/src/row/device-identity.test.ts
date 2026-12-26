@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -13,13 +14,16 @@ import {
   readCoseSign1,
 } from "@commonfabric/client/protocol";
 
+import { browserSupport } from "../../../client/src/boot/manifest.ts";
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import { SessionSockets } from "../../../client/src/host/session-sockets.ts";
+import { authenticateSocket } from "../../../client/src/host/transport.ts";
 import {
   decodeDelegation,
   decodeDetachedDelegation,
   delegationBytes,
   detachDelegation,
+  DeviceKey,
   didFromPublicKey,
   encodeDelegation,
   fullScope,
@@ -32,10 +36,16 @@ import {
 import {
   boundWelcome,
   boundWelcomeBytes,
+  deviceKeys,
   savedDevice,
 } from "../../test/device.fixture.ts";
 import { reviewedAction } from "./confirmation.ts";
-import { DeviceIdentity, newSpace, spaceDigest } from "./device-identity.ts";
+import {
+  DeviceIdentity,
+  deviceScope,
+  newSpace,
+  spaceDigest,
+} from "./device-identity.ts";
 
 const hour = 3_600_000n;
 
@@ -63,7 +73,7 @@ function statement(
   return encodeDelegation(issueDelegation(issuer, {
     kind: "represents",
     delegate,
-    scope: fullScope,
+    scope: deviceScope,
     notBefore: start,
     expires: start + hour,
     server: "expires" in parts && parts.expires === undefined
@@ -94,8 +104,8 @@ describe("DeviceIdentity", () => {
     const start = BigInt(Date.now());
     const month = 30n * 24n * hour;
     const homeRoot = "ab".repeat(32);
-    const open = (device: DeviceIdentity) =>
-      device.open(
+    const open = async (device: DeviceIdentity) =>
+      (await device.open(
         new URL("https://example.org"),
         server.did,
         {
@@ -109,7 +119,7 @@ describe("DeviceIdentity", () => {
         undefined,
         undefined,
         homeRoot,
-      ).message;
+      )).message;
     const device = await DeviceIdentity.link(
       port,
       () => Promise.resolve(root),
@@ -120,7 +130,7 @@ describe("DeviceIdentity", () => {
       {
         async open(candidate) {
           expect(await DeviceIdentity.restore(port)).toBeUndefined();
-          const sent = decodeControl(encodeControl(open(candidate)));
+          const sent = decodeControl(encodeControl(await open(candidate)));
           if (sent.kind !== "open" || !sent.home) {
             throw new Error("Missing Home");
           }
@@ -151,8 +161,520 @@ describe("DeviceIdentity", () => {
         },
       },
     );
-    expect(open(device).home).toBeUndefined();
+    expect((await open(device)).home).toBeUndefined();
     expect((await DeviceIdentity.restore(port))?.did).toBe(device.did);
+  });
+
+  describe("the stored key", () => {
+    /** Saves a device whose record holds a seed, as builds once stored it. */
+    async function saveSeed(expires: bigint) {
+      const person = new SigningKey();
+      const port = storage();
+      const deviceSeed = crypto.getRandomValues(new Uint8Array(32));
+      const { did } = new SigningKey(deviceSeed);
+      const chain = [
+        statement(person, did, expires - hour, { scope: fullScope }),
+      ];
+      await binaryRecords(port).write("cf.row.device.v1", {
+        principal: person.did,
+        deviceSeed,
+        chain,
+      });
+      return { chain, did, person, port };
+    }
+
+    it("replaces a saved seed with a held key under the same identifier", async () => {
+      const start = BigInt(Date.now());
+      const { chain, did, port } = await saveSeed(start + hour);
+
+      const first = await DeviceIdentity.restore(port, () => start);
+      const saved = await savedDevice(port);
+      const second = await DeviceIdentity.restore(port, () => start);
+
+      expect([first?.did, second?.did]).toEqual([did, did]);
+      expect(saved.deviceKey.privateKey.extractable).toBe(false);
+      expect(saved.chain).toEqual(chain);
+    });
+
+    /** Holds back the next key made from a seed until `resume` runs. */
+    function pauseMigration() {
+      const { importKey } = crypto.subtle;
+      const reached = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const stubbed = stub(
+        crypto.subtle,
+        "importKey",
+        (async (...args: Parameters<typeof importKey>) => {
+          reached.resolve();
+          await gate.promise;
+          return await importKey.apply(crypto.subtle, args);
+        }) as typeof importKey,
+      );
+      return {
+        reached: reached.promise,
+        resume: () => gate.resolve(),
+        [Symbol.dispose]: () => stubbed.restore(),
+      };
+    }
+
+    it("keeps what another tab stored while the seed was read", async () => {
+      const start = BigInt(Date.now());
+      const { port } = await saveSeed(start + hour);
+      using paused = pauseMigration();
+      const restoring = DeviceIdentity.restore(port, () => start);
+      await paused.reached;
+
+      const linked = await DeviceIdentity.link(
+        port,
+        () => Promise.resolve(new SigningKey()),
+        server.did,
+        start + hour,
+        () => Promise.resolve(),
+        () => start,
+      );
+      paused.resume();
+      await restoring;
+
+      expect((await DeviceIdentity.restore(port, () => start))?.did)
+        .toBe(linked.did);
+    });
+
+    it("keeps a renewal that another tab stored while the seed was read", async () => {
+      const start = BigInt(Date.now());
+      const { did, person, port } = await saveSeed(start + hour);
+      const newer = statement(person, did, start + hour, { scope: fullScope });
+      using paused = pauseMigration();
+      const restoring = DeviceIdentity.restore(port, () => start);
+      await paused.reached;
+
+      await binaryRecords(port).update("cf.row.device.v1", (current) => ({
+        ...current as Record<string, unknown>,
+        chain: [newer],
+      }));
+      paused.resume();
+      await restoring;
+
+      expect((await savedDevice(port)).chain).toEqual([newer]);
+    });
+
+    it("replaces a seed that two tabs read at once", async () => {
+      const start = BigInt(Date.now());
+      const { did, port } = await saveSeed(start + hour);
+
+      const devices = await Promise.all(
+        [1, 2].map(() => DeviceIdentity.restore(port, () => start)),
+      );
+
+      expect(devices.map((device) => device?.did)).toEqual([did, did]);
+      expect(DeviceKey.restore((await savedDevice(port)).deviceKey).did)
+        .toBe(did);
+    });
+
+    /**
+     * Opens the stored device as a build does that knows no held key: it reads
+     * one key, stops at a record without a seed, and opens no expired link.
+     */
+    async function olderRestore(port: object, now = BigInt(Date.now())) {
+      const data = await binaryRecords(port).read("cf.row.device.v1") as
+        | { deviceSeed?: Bytes; chain: [Bytes] }
+        | undefined;
+      if (!data) return undefined;
+      if (data.deviceSeed?.length !== 32) {
+        throw new Error("Invalid stored device");
+      }
+      const { delegate, expires } = decodeDelegation(data.chain[0]);
+      if (expires! <= now) return undefined;
+      expect(new SigningKey(data.deviceSeed).did).toBe(delegate);
+      return delegate;
+    }
+
+    /** Puts a held device where the first builds with held keys stored it. */
+    async function saveHeldAtOlderKey(expires: bigint) {
+      const saved = await saveSeed(expires);
+      await DeviceIdentity.restore(saved.port, () => expires - hour);
+      const held = await savedDevice(saved.port);
+      await binaryRecords(saved.port).updateAll(
+        deviceKeys,
+        () => [held, undefined],
+      );
+      await expect(olderRestore(saved.port)).rejects.toThrow(
+        "Invalid stored device",
+      );
+      return { ...saved, held };
+    }
+
+    it("leaves no device to an older build after a sign-in", async () => {
+      const port = storage();
+      const device = await DeviceIdentity.link(
+        port,
+        () => Promise.resolve(new SigningKey()),
+        server.did,
+        { lifetimeMs: hour },
+        () => Promise.resolve(),
+      );
+
+      expect(await olderRestore(port)).toBeUndefined();
+      expect((await DeviceIdentity.restore(port))?.did).toBe(device.did);
+    });
+
+    it("leaves no device to an older build once a seed is replaced", async () => {
+      const start = BigInt(Date.now());
+      const { did, port } = await saveSeed(start + hour);
+      expect(await olderRestore(port)).toBe(did);
+
+      await DeviceIdentity.restore(port, () => start);
+
+      expect(await olderRestore(port)).toBeUndefined();
+    });
+
+    it("moves a held device away from where an older build reads it", async () => {
+      const start = BigInt(Date.now());
+      const { did, held, port } = await saveHeldAtOlderKey(start + hour);
+
+      const devices = await Promise.all(
+        [1, 2].map(() => DeviceIdentity.restore(port, () => start)),
+      );
+
+      expect(devices.map((device) => device?.did)).toEqual([did, did]);
+      expect((await savedDevice(port)).chain).toEqual(held.chain);
+      expect(await olderRestore(port)).toBeUndefined();
+    });
+
+    it("moves a held device whose link has expired", async () => {
+      const start = BigInt(Date.now());
+      const { held, port } = await saveHeldAtOlderKey(start + hour);
+
+      expect(await DeviceIdentity.restore(port, () => start + hour))
+        .toBeUndefined();
+
+      expect((await savedDevice(port)).chain).toEqual(held.chain);
+      expect(await olderRestore(port)).toBeUndefined();
+    });
+
+    it("returns no device where an expired one cannot be moved", async () => {
+      const start = BigInt(Date.now());
+      const { port } = await saveHeldAtOlderKey(start + hour);
+      using reported = stub(console, "error");
+      const clone = structuredClone;
+      using _ = stub(globalThis, "structuredClone", (value) => {
+        if (value && typeof value === "object" && "held" in value) {
+          throw new DOMException("", "QuotaExceededError");
+        }
+        return clone(value);
+      });
+
+      expect(await DeviceIdentity.restore(port, () => start + hour))
+        .toBeUndefined();
+
+      expect(reported.calls).toHaveLength(1);
+    });
+
+    it("keeps a renewal stored while it moves a held device", async () => {
+      const start = BigInt(Date.now());
+      const { did, held, person, port } = await saveHeldAtOlderKey(
+        start + hour,
+      );
+      const newer = statement(person, did, start + hour, { scope: fullScope });
+      const restoring = DeviceIdentity.restore(port, () => start);
+      await binaryRecords(port).write("cf.row.device.v1", {
+        ...held,
+        chain: [newer],
+      });
+      await restoring;
+
+      expect((await savedDevice(port)).chain).toEqual([newer]);
+    });
+
+    it("opens the later device that an older build linked", async () => {
+      const start = BigInt(Date.now());
+      const port = storage();
+      await DeviceIdentity.link(
+        port,
+        () => Promise.resolve(new SigningKey()),
+        server.did,
+        start + hour,
+        () => Promise.resolve(),
+        () => start,
+      );
+      const { did, port: other } = await saveSeed(start + hour);
+      await binaryRecords(port).write(
+        "cf.row.device.v1",
+        await binaryRecords(other).read("cf.row.device.v1"),
+      );
+
+      const device = await DeviceIdentity.restore(port, () => start);
+
+      expect(device?.did).toBe(did);
+      expect(DeviceKey.restore((await savedDevice(port)).deviceKey).did)
+        .toBe(did);
+    });
+
+    it("opens no device after an older build signed out", async () => {
+      const start = BigInt(Date.now());
+      const { port } = await saveSeed(start + hour);
+      expect(await DeviceIdentity.restore(port, () => start)).toBeDefined();
+
+      // An older build removes the only record that it knows.
+      await binaryRecords(port).write("cf.row.device.v1", undefined);
+
+      expect(await DeviceIdentity.restore(port, () => start)).toBeUndefined();
+      expect(await binaryRecords(port).readAll(deviceKeys))
+        .toEqual([undefined, undefined]);
+    });
+
+    it("keeps an older build's sign-in stored while the seed was read", async () => {
+      const start = BigInt(Date.now());
+      const { port } = await saveSeed(start + hour);
+      const { did, port: other } = await saveSeed(start + hour);
+      using paused = pauseMigration();
+      const restoring = DeviceIdentity.restore(port, () => start);
+      await paused.reached;
+
+      await binaryRecords(port).write(
+        "cf.row.device.v1",
+        await binaryRecords(other).read("cf.row.device.v1"),
+      );
+      paused.resume();
+      await restoring;
+
+      expect(await olderRestore(port)).toBe(did);
+    });
+
+    it("moves a device that another tab gave a held key while the seed was read", async () => {
+      const start = BigInt(Date.now());
+      const { did, port } = await saveSeed(start + hour);
+      const { deviceSeed } = await binaryRecords(port).read(
+        "cf.row.device.v1",
+      ) as { deviceSeed: Bytes };
+      const deviceKey = (await DeviceKey.fromSeed(deviceSeed))!.record;
+      using paused = pauseMigration();
+      const restoring = DeviceIdentity.restore(port, () => start);
+      await paused.reached;
+
+      // The build of that tab leaves the held key where it found the seed.
+      await binaryRecords(port).update("cf.row.device.v1", (current) => {
+        const { deviceSeed: _, ...rest } = current as { deviceSeed: Bytes };
+        return { ...rest, deviceKey };
+      });
+      paused.resume();
+      await restoring;
+
+      expect(await olderRestore(port)).toBeUndefined();
+      expect((await DeviceIdentity.restore(port, () => start))?.did).toBe(did);
+    });
+
+    it("renews a device that is stored with its seed", async () => {
+      using _ = stub(
+        crypto.subtle,
+        "importKey",
+        () => Promise.reject(new DOMException("", "NotSupportedError")),
+      );
+      const start = BigInt(Date.now());
+      const { did, person, port } = await saveSeed(start + hour);
+      const device = (await DeviceIdentity.restore(port, () => start))!;
+      const newer = statement(person, did, start, {
+        scope: fullScope,
+        expires: start + 2n * hour,
+      });
+
+      await device.accept(newer);
+
+      expect(await olderRestore(port, start + hour)).toBe(did);
+    });
+
+    it("keeps the held device beside an older text copy", async () => {
+      const start = BigInt(Date.now());
+      const { chain, did, person } = await saveSeed(start + hour);
+      const text = JSON.stringify({
+        principal: person.did,
+        deviceSeed: new Uint8Array(32).toHex(),
+        chain: chain.map((bytes) => bytes.toBase64()),
+      });
+      let copy: string | null = null;
+      const port = { getItem: () => copy, removeItem: () => copy = null };
+      const device = await DeviceIdentity.link(
+        port,
+        () => Promise.resolve(new SigningKey()),
+        server.did,
+        start + hour,
+        () => Promise.resolve(),
+        () => start,
+      );
+      copy = text;
+
+      const restored = await DeviceIdentity.restore(port, () => start);
+
+      expect(restored?.did).toBe(device.did);
+      expect(restored?.did).not.toBe(did);
+      expect(copy).toBeNull();
+    });
+
+    it("forgets the device wherever a build stored it", async () => {
+      const start = BigInt(Date.now());
+      const { held, port } = await saveHeldAtOlderKey(start + hour);
+      await binaryRecords(port).write("cf.row.device.v2", held);
+
+      await DeviceIdentity.unlink(port);
+
+      expect(await binaryRecords(port).readAll(deviceKeys))
+        .toEqual([undefined, undefined]);
+    });
+
+    it("replaces the seed of a device linked to another server", async () => {
+      const start = BigInt(Date.now());
+      const { did, port } = await saveSeed(start + hour);
+
+      const device = await DeviceIdentity.restore(
+        port,
+        () => start,
+        new SigningKey().did,
+      );
+
+      expect(device).toBeUndefined();
+      expect(DeviceKey.restore((await savedDevice(port)).deviceKey).did)
+        .toBe(did);
+    });
+
+    it("opens the device where its held key cannot be stored", async () => {
+      const start = BigInt(Date.now());
+      const { did, port } = await saveSeed(start + hour);
+      using reported = stub(console, "error");
+      const clone = structuredClone;
+      using _ = stub(globalThis, "structuredClone", (value) => {
+        if (value && typeof value === "object" && "deviceKey" in value) {
+          throw new DOMException("", "DataCloneError");
+        }
+        return clone(value);
+      });
+
+      const device = await DeviceIdentity.restore(port, () => start);
+
+      expect(device?.did).toBe(did);
+      expect(reported.calls).toHaveLength(1);
+      expect(await binaryRecords(port).read("cf.row.device.v1"))
+        .toMatchObject({ deviceSeed: expect.any(Uint8Array) });
+    });
+
+    it("opens the device from its seed where the browser cannot hold a key", async () => {
+      using _ = stub(
+        crypto.subtle,
+        "importKey",
+        () => Promise.reject(new DOMException("", "NotSupportedError")),
+      );
+      const start = BigInt(Date.now());
+      const { chain, did, port } = await saveSeed(start + hour);
+
+      const devices = [
+        await DeviceIdentity.restore(port, () => start),
+        await DeviceIdentity.restore(port, () => start),
+      ];
+
+      expect(devices.map((device) => device?.did)).toEqual([did, did]);
+      expect(await binaryRecords(port).read("cf.row.device.v1"))
+        .toMatchObject({ deviceSeed: expect.any(Uint8Array), chain });
+    });
+
+    it("throws for a record whose seed or statement is malformed", async () => {
+      const start = BigInt(Date.now());
+      for (
+        const part of [{ deviceSeed: new Uint8Array(31) }, { chain: [1] }]
+      ) {
+        const { port } = await saveSeed(start + hour);
+        await binaryRecords(port).update("cf.row.device.v1", (current) => ({
+          ...current as Record<string, unknown>,
+          ...part,
+        }));
+        await expect(DeviceIdentity.restore(port, () => start))
+          .rejects.toThrow("Invalid stored device");
+      }
+    });
+
+    it("refuses a longer statement than 7 days where the browser cannot hold a key", async () => {
+      using _ = stub(
+        crypto.subtle,
+        "generateKey",
+        () => Promise.reject(new DOMException("", "NotSupportedError")),
+      );
+      const person = new SigningKey();
+      const port = storage();
+      const start = BigInt(Date.now());
+      const week = 7n * 24n * hour;
+      const request = await DeviceIdentity.request(port);
+      const lasting = (from: bigint, lifetime: bigint) =>
+        statement(person, request.did, from, { expires: from + lifetime });
+      let time = start;
+      const now = () => time;
+
+      expect(request.longestLifetimeMs).toBe(week);
+      await expect(
+        request.accept(lasting(start, week + 1n), person.did, { now }),
+      ).rejects.toThrow("lasts longer than 7 days");
+      const device = await request.accept(lasting(start, week), person.did, {
+        now,
+      });
+      time = start + hour;
+      await expect(device.accept(lasting(time, week + 1n))).rejects.toThrow(
+        "lasts longer than 7 days",
+      );
+      await device.accept(lasting(time, week));
+
+      expect(device.expires).toBe(time + week);
+    });
+
+    it("renews a device that could delegate further with a statement that gives that up", async () => {
+      const start = BigInt(Date.now());
+      const { did, person, port } = await saveSeed(start + hour);
+      const time = start + hour / 2n;
+      const device = (await DeviceIdentity.restore(port, () => time))!;
+
+      await device.accept(statement(person, did, time));
+
+      expect(device.expires).toBe(time + hour);
+      await expect(
+        device.accept(
+          statement(person, did, time, {
+            scope: fullScope,
+            expires: time + 2n * hour,
+          }),
+        ),
+      ).rejects.toThrow("has another scope");
+    });
+
+    it("stores a seed for at most 7 days where the browser cannot hold a key", async () => {
+      using _ = stub(
+        crypto.subtle,
+        "generateKey",
+        () => Promise.reject(new DOMException("", "NotSupportedError")),
+      );
+      const port = storage();
+      const start = BigInt(Date.now());
+
+      const device = await DeviceIdentity.link(
+        port,
+        () => Promise.resolve(new SigningKey()),
+        server.did,
+        { lifetimeMs: 30n * 24n * hour },
+        () => Promise.resolve(),
+        () => start,
+      );
+
+      expect(device.expires).toBe(start + 7n * 24n * hour);
+      expect(await binaryRecords(port).read("cf.row.device.v1"))
+        .toMatchObject({ deviceSeed: expect.any(Uint8Array) });
+    });
+
+    it("links a device that cannot delegate further", async () => {
+      const port = storage();
+      await DeviceIdentity.link(
+        port,
+        () => Promise.resolve(new SigningKey()),
+        server.did,
+        { lifetimeMs: hour },
+        () => Promise.resolve(),
+      );
+      const { chain } = await savedDevice(port);
+      expect(decodeDelegation(chain[0]).scope).toEqual(deviceScope);
+    });
   });
 
   it("keeps the previous device when enrollment is rejected", async () => {
@@ -178,6 +700,59 @@ describe("DeviceIdentity", () => {
     expect((await DeviceIdentity.restore(port))?.did).toBe(current.did);
   });
 
+  it("names the same features of the browser core as the client's own session", async () => {
+    const root = new SigningKey();
+    const time = BigInt(Date.now());
+    const challenge = {
+      kind: "challenge" as const,
+      nonce: new Uint8Array(16),
+      identity: server.did,
+      time,
+      offers: ["base"],
+      requires: [],
+    };
+    const device = await DeviceIdentity.link(
+      storage(),
+      () => Promise.resolve(root),
+      server.did,
+      time + hour,
+      () => Promise.resolve(),
+    );
+    const shell = async (core?: typeof browserSupport) =>
+      (await device.open(
+        new URL("https://example.org"),
+        server.did,
+        challenge,
+        core,
+      )).message.understands;
+    const client = async (core?: typeof browserSupport) => {
+      const sent = Promise.withResolvers<Bytes>();
+      const socket = Object.assign(new EventTarget(), {
+        url: "wss://example.org/ws",
+        readyState: WebSocket.OPEN,
+        send: sent.resolve,
+      }) as unknown as WebSocket;
+      void authenticateSocket(socket, {
+        key: root,
+        identity: server.did,
+        core,
+      });
+      const data = encodeControl(challenge).slice().buffer;
+      socket.dispatchEvent(new MessageEvent("message", { data }));
+      const open = decodeControl(await sent.promise);
+      if (open.kind !== "open") throw new Error("Expected an open");
+      return open.understands;
+    };
+    const added = async (names: typeof shell | typeof client) => {
+      const without = await names();
+      return (await names(browserSupport)).filter((name) =>
+        !without.includes(name)
+      );
+    };
+    expect(await added(shell)).toContain("mount-reuse");
+    expect(await added(shell)).toEqual(await added(client));
+  });
+
   it("applies server time to renewal deadlines only after welcome verification", async () => {
     const root = new SigningKey();
     const start = BigInt(Date.now());
@@ -191,14 +766,18 @@ describe("DeviceIdentity", () => {
       () => Promise.resolve(),
       () => start,
     );
-    const handshake = device.open(new URL("https://example.org"), server.did, {
-      kind: "challenge",
-      nonce: new Uint8Array(16),
-      identity: server.did,
-      time,
-      offers: ["base"],
-      requires: [],
-    });
+    const handshake = await device.open(
+      new URL("https://example.org"),
+      server.did,
+      {
+        kind: "challenge",
+        nonce: new Uint8Array(16),
+        identity: server.did,
+        time,
+        offers: ["base"],
+        requires: [],
+      },
+    );
     const welcome = {
       kind: "welcome" as const,
       principal: root.did,
@@ -316,7 +895,7 @@ describe("DeviceIdentity", () => {
     // The device waits for the login's release and takes its connection.
     const channel = pool.open(url);
     deliver(encodeControl(challenge));
-    const handshake = device.open(
+    const handshake = await device.open(
       new URL("https://example.org"),
       server.did,
       challenge,
@@ -348,11 +927,11 @@ describe("DeviceIdentity", () => {
       const person = new SigningKey();
       const port = storage();
       const start = BigInt(Date.now());
-      const request = DeviceIdentity.request(port);
+      const request = await DeviceIdentity.request(port);
       expect(request.did).toMatch(/^did:/);
       expect(request.did).not.toBe(person.did);
-      expect(await binaryRecords(port).read("cf.row.device.v1"))
-        .toBeUndefined();
+      expect(await binaryRecords(port).readAll(deviceKeys))
+        .toEqual([undefined, undefined]);
       const signed = statement(person, request.did, start);
       const device = await request.accept(signed, person.did, {
         now: () => start,
@@ -361,7 +940,7 @@ describe("DeviceIdentity", () => {
         .toEqual([person.did, request.did, start + hour]);
       expect((await savedDevice(port)).chain).toEqual([signed]);
       // The handshake presents the host's statement as the chain.
-      const handshake = device.open(
+      const handshake = await device.open(
         new URL("https://example.org"),
         server.did,
         {
@@ -392,13 +971,13 @@ describe("DeviceIdentity", () => {
       const person = new SigningKey();
       const port = storage();
       const start = BigInt(Date.now());
-      const request = DeviceIdentity.request(port);
+      const request = await DeviceIdentity.request(port);
       const signed = statement(person, request.did, start);
       await request.accept(signed, person.did, { now: () => start });
       const saved = await savedDevice(port);
       // The statement without the head of its `COSE_Sign1`, which is how a
       // build with another statement format would have saved one.
-      await binaryRecords(port).write("cf.row.device.v1", {
+      await binaryRecords(port).write("cf.row.device.v2", {
         ...saved,
         chain: [signed.slice(8)],
       });
@@ -406,19 +985,19 @@ describe("DeviceIdentity", () => {
       const restored = await DeviceIdentity.restore(port, () => start);
 
       expect(restored).toBeUndefined();
-      expect(await binaryRecords(port).read("cf.row.device.v1"))
-        .toBeUndefined();
+      expect(await binaryRecords(port).readAll(deviceKeys))
+        .toEqual([undefined, undefined]);
     });
 
     it("returns no device for a saved statement that names no server, and forgets it", async () => {
       const person = new SigningKey();
       const port = storage();
       const start = BigInt(Date.now());
-      const request = DeviceIdentity.request(port);
+      const request = await DeviceIdentity.request(port);
       const signed = statement(person, request.did, start);
       await request.accept(signed, person.did, { now: () => start });
       const saved = await savedDevice(port);
-      await binaryRecords(port).write("cf.row.device.v1", {
+      await binaryRecords(port).write("cf.row.device.v2", {
         ...saved,
         chain: [unboundStatement(person, request.did, start)],
       });
@@ -426,8 +1005,8 @@ describe("DeviceIdentity", () => {
       const restored = await DeviceIdentity.restore(port, () => start);
 
       expect(restored).toBeUndefined();
-      expect(await binaryRecords(port).read("cf.row.device.v1"))
-        .toBeUndefined();
+      expect(await binaryRecords(port).readAll(deviceKeys))
+        .toEqual([undefined, undefined]);
     });
 
     it("returns no device for another server than the statement names, and keeps it", async () => {
@@ -435,7 +1014,7 @@ describe("DeviceIdentity", () => {
       const other = new SigningKey();
       const port = storage();
       const start = BigInt(Date.now());
-      const request = DeviceIdentity.request(port);
+      const request = await DeviceIdentity.request(port);
       const device = await request.accept(
         statement(person, request.did, start),
         person.did,
@@ -450,7 +1029,7 @@ describe("DeviceIdentity", () => {
         server.did,
       );
       expect(restored?.did).toBe(device.did);
-      expect(() =>
+      await expect(
         device.open(new URL("https://example.org"), other.did, {
           kind: "challenge",
           nonce: new Uint8Array(16),
@@ -458,8 +1037,8 @@ describe("DeviceIdentity", () => {
           time: start,
           offers: ["base"],
           requires: [],
-        })
-      ).toThrow("for another server");
+        }),
+      ).rejects.toThrow("for another server");
     });
 
     it("refuses a statement whose kind, delegate, issuer, scope, times or signature differ", async () => {
@@ -467,7 +1046,7 @@ describe("DeviceIdentity", () => {
       const other = new SigningKey();
       const start = BigInt(Date.now());
       const port = storage();
-      const request = DeviceIdentity.request(port);
+      const request = await DeviceIdentity.request(port);
       const narrow: Scope = { ...fullScope, role: "reader" };
       const tampered = statement(person, request.did, start);
       tampered[tampered.length - 1] ^= 1;
@@ -499,6 +1078,11 @@ describe("DeviceIdentity", () => {
           "has another scope",
         ],
         [
+          statement(person, request.did, start, { scope: fullScope }),
+          person.did,
+          "has another scope",
+        ],
+        [
           statement(person, request.did, start, { notBefore: start + 1n }),
           person.did,
           "is not valid yet",
@@ -511,7 +1095,10 @@ describe("DeviceIdentity", () => {
           "has expired",
         ],
         [
-          statement(person, request.did, start, { expires: undefined }),
+          statement(person, request.did, start, {
+            expires: undefined,
+            scope: fullScope,
+          }),
           person.did,
           "does not expire",
         ],
@@ -531,8 +1118,8 @@ describe("DeviceIdentity", () => {
           }),
         ).rejects.toThrow("The device delegation " + problem);
       }
-      expect(await binaryRecords(port).read("cf.row.device.v1"))
-        .toBeUndefined();
+      expect(await binaryRecords(port).readAll(deviceKeys))
+        .toEqual([undefined, undefined]);
       // A refusal leaves the request usable, and a caller that asked for a
       // narrower scope accepts exactly that scope.
       const device = await request.accept(
@@ -548,7 +1135,7 @@ describe("DeviceIdentity", () => {
       const port = storage();
       const start = BigInt(Date.now());
       let time = start;
-      const request = DeviceIdentity.request(port);
+      const request = await DeviceIdentity.request(port);
       const device = await request.accept(
         statement(person, request.did, start),
         person.did,
@@ -564,14 +1151,14 @@ describe("DeviceIdentity", () => {
       const restored = await DeviceIdentity.restore(port, () => time);
       expect(restored?.expires).toBe(start + hour * 3n / 2n);
       expect(
-        device.open(new URL("https://example.org"), server.did, {
+        (await device.open(new URL("https://example.org"), server.did, {
           kind: "challenge",
           nonce: new Uint8Array(16),
           identity: server.did,
           time,
           offers: ["base"],
           requires: [],
-        }).message.chain,
+        })).message.chain,
       ).toEqual([detachDelegation(newer).statement]);
 
       // Neither an earlier statement, another principal's, nor another
@@ -585,7 +1172,7 @@ describe("DeviceIdentity", () => {
           ],
           [
             statement(person, request.did, time, {
-              scope: { ...fullScope, further: false },
+              scope: fullScope,
             }),
             "has another scope",
           ],
@@ -620,7 +1207,7 @@ describe("DeviceIdentity", () => {
       const person = new SigningKey();
       const port = storage();
       const start = BigInt(Date.now());
-      const request = DeviceIdentity.request(port);
+      const request = await DeviceIdentity.request(port);
       const device = await request.accept(
         statement(person, request.did, start),
         person.did,
@@ -643,7 +1230,7 @@ describe("DeviceIdentity", () => {
       const persona = new SigningKey();
       const port = storage();
       const start = BigInt(Date.now());
-      const request = DeviceIdentity.request(port);
+      const request = await DeviceIdentity.request(port);
       const device = await request.accept(
         statement(person, request.did, start),
         person.did,
@@ -680,7 +1267,7 @@ describe("DeviceIdentity", () => {
       });
       expect(acting.principal).toBe(persona.did);
       expect(acting.rootPrincipal).toBe(person.did);
-      const handshake = acting.open(
+      const handshake = await acting.open(
         new URL("https://example.org"),
         server.did,
         {
@@ -714,7 +1301,7 @@ describe("DeviceIdentity", () => {
       });
       await device.accept(longer);
       expect(renewed).toBe(1);
-      const reopened = acting.open(
+      const reopened = await acting.open(
         new URL("https://example.org"),
         server.did,
         {

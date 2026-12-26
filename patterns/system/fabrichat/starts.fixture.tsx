@@ -8,6 +8,7 @@ import {
   handler,
   pattern,
   type PatternState,
+  type Principal,
   type RequiresOwner,
   UI,
 } from "@commonfabric/pattern-language";
@@ -18,6 +19,7 @@ import {
   moveShortcut,
   outcomes,
   type Proposal,
+  reserveProposal,
   reserveStart,
   selection,
   type Starts,
@@ -28,6 +30,7 @@ type Inputs = Starts & {
   /** Proposal awaiting a result. */
   prepared: Default<boolean, false>;
   proposals: Default<Proposal[], []>;
+  titleInput: Default<number, 1>;
 };
 
 const prepareNext = handler<void, Inputs>((_, s) => {
@@ -36,6 +39,20 @@ const prepareNext = handler<void, Inputs>((_, s) => {
   proposal.session = beginStart(s);
   s.prepared = true;
 });
+
+/** Prepares a proposal as the manager does, after an earlier one was discarded. */
+const propose = handler<{ title: string; recipient?: Principal }, Inputs>(
+  ({ title, recipient }, s) => {
+    const session = reserveProposal(s);
+    s.proposals.push({
+      title,
+      direct: recipient !== undefined,
+      recipient,
+      session,
+    });
+    s.prepared = true;
+  },
+);
 
 /** Fills a session with callbacks at one clock tick. */
 const batch = handler<RequiresOwner<{ roots: string[] }>, Starts>(
@@ -68,6 +85,8 @@ export const Delivery = pattern((s: PatternState<Inputs>, { viewer }) => {
     ),
     created: created(s),
     prepareNext: prepareNext(s),
+    propose: propose(s),
+    proposed: s.prepared ? s.proposals.at(-1)?.title : undefined,
     rooms: rooms.map((r) => ({ title: r.title, direct: r.peer !== undefined })),
     selected: selection(s.rooms, s.selected, results.at(0))?.address,
     batch: batch(s),

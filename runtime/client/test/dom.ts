@@ -314,6 +314,12 @@ class TestElement extends TestNode implements DomElement {
     }
   }
 
+  /** Sends an event as the client does. */
+  dispatchEvent(event: Event): boolean {
+    this.dispatch(event);
+    return !event.defaultPrevented;
+  }
+
   /** Finds matching elements at any depth of a rendered subtree. */
   descendants(tag: string): TestElement[] {
     return this.elements().flatMap((child) =>

@@ -6,7 +6,7 @@ use crate::{
     eval::{EventOrigin, OutputRow},
     runtime::{Observations, RunFault},
 };
-use commonfabric_core_ir::identity::Id;
+use commonfabric_core_ir::{identity::Id, plan::SELECTION};
 
 pub use commonfabric_core_store::schema::projection::{AllocationCause, Creation};
 
@@ -105,6 +105,12 @@ pub(super) fn arguments(
                         .clone()
                 }
             }
+            EventArgument::Payload { name }
+                if name.index_key() == b"detail"
+                    && gesture.event_type.index_key() == b"cf-selection-change" =>
+            {
+                selection(plan, input, gesture, &supplier(labels)?)?
+            }
             EventArgument::Payload { name } => {
                 let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
                 let supplied = supplier(labels)?;
@@ -165,10 +171,10 @@ pub(super) fn arguments(
             }
         };
         // The verifier admits an optional expression for a sparse field.
-        // CLIENT-67 gives reviewed captures to the server to reconstruct.
         if matches!(
             binding.target,
             EventBindingTarget::Handler { .. }
+                | EventBindingTarget::Reviewed { .. }
                 | EventBindingTarget::VerbRef {
                     reference: Binding::Verb { .. }
                 }
@@ -187,6 +193,30 @@ pub(super) fn arguments(
         fields.insert(field.0, value);
     }
     Ok(fields)
+}
+
+/// The browser sends the four values of a selection. A handler that takes the
+/// event's whole `detail` gets them as one record.
+fn selection(
+    plan: &ExecutablePlan,
+    input: &FieldType,
+    gesture: &Gesture,
+    label: &TimedLabel,
+) -> Result<Datum, Refusal> {
+    let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize] else {
+        return Err(Refusal::Refused);
+    };
+    if fields.len() != SELECTION.len() {
+        return Err(Refusal::Refused);
+    }
+    let mut record = PlanTable::new();
+    for (&field, name) in fields.keys().zip(SELECTION) {
+        let Some(GesturePayload::Literal(value)) = gesture.payload.get(&name.into()) else {
+            return Err(Refusal::Refused);
+        };
+        record.insert(field, crate::eval::constant_datum(value, label));
+    }
+    Ok(Datum::new(Value::Record(record), label.clone()))
 }
 
 pub(super) fn captured(
@@ -329,6 +359,37 @@ pub(super) struct Candidate<'a> {
     pub allocations: PlanTable<Id, Creation>,
 }
 
+/// Puts what the handler found in the fields of the tab in place of what the run
+/// left there, because the server runs the handler again from these values. A
+/// found value that names a row which the page does not have stays out. Another
+/// person may have removed that row, and the server would refuse the event.
+pub(super) fn restore_found(
+    observed: &mut Observations,
+    evaluator: &Evaluator,
+    labels: &mut LabelDictionary,
+) {
+    let (plan, world) = (evaluator.plan.executable(), evaluator.world);
+    for ((row, field), value) in observed.fields.iter_mut() {
+        if plan.relations[&row.relation].scope != Scope::PerSession {
+            continue;
+        }
+        let Some(fields) = world.rows.get(row).map(|row| &row.fields) else {
+            continue;
+        };
+        let found = match (
+            fields.get(field),
+            world.field_labels.get(&(row.relation, *field)),
+        ) {
+            (Some(found), _) => found.clone(),
+            (None, Some(label)) => Datum::new(Value::Undefined, label.clone()),
+            (None, None) => continue,
+        };
+        if evaluator.may_name(&found, labels) {
+            *value = found;
+        }
+    }
+}
+
 pub(super) fn dependencies(
     pending: &[Candidate<'_>],
     read: &Observations,
@@ -415,9 +476,10 @@ impl Pending {
         let event_session = replay.session.at_event_time(self.time);
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
+        let stated = tab_lists::as_stated(world, &self.lists, &event_session, labels);
         let mut evaluator = Evaluator::new(
             replay.plan,
-            world,
+            &stated,
             &event_session,
             replay.identity,
             &bindings,
@@ -425,6 +487,7 @@ impl Pending {
         );
         evaluator.origin = EventOrigin::Session;
         // Replay the session inputs the server received, even after another edit.
+        // The lists are in `stated`.
         evaluator.session_inputs = Some(&self.session_values);
         let Ok(mut run) =
             evaluator.run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET)
