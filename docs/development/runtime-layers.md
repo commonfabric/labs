@@ -191,6 +191,9 @@ space.** The label decides everything else.
   does not exist, except for an invitation, a verb that anyone may send to and a
   publication for everyone. An entry in the member list can name a group, which
   is looked up and not copied ([plan 16](../plans/runtime-layers/16-groups.md)).
+  That a reader needs a role here is not part of a value's label. So somebody
+  who copied a private note of their own to another space still reads the copy
+  after leaving this one.
   A field that declares no readers can be read by the members of its space. A
   value from such a field carries that limit like any other, also in another
   space and on another server. "Everyone" is a declared label, and it differs

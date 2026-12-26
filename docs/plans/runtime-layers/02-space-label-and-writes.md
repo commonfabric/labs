@@ -14,6 +14,10 @@ shown to them. This carries out statements 1 to 4 of the guide.
   its limits (statement 3). If not, leave out change 5.
 - What decides _whether_ or _where_ something is written must be readable by the
   readers of the field (statement 2). If not, its label has to change.
+- Decided by the owner: a value whose readers are declared keeps only these when
+  it leaves the space, and does not get `Space(here)`. So Dan still reads a copy
+  of a private note after leaving the space that it came from
+  ([plan 16](16-groups.md), decision 15).
 - Decided by the owner, for 3b: an answer about membership from another server
   holds for one day.
 
