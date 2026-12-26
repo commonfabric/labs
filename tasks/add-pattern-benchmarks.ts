@@ -39,10 +39,15 @@ const recordSchema = z.object({
 });
 
 /**
- * Returns the timings in `record` as entries of a bench report. The name
- * identifies a chart series, so changing one starts a new series. It has the
- * pattern's path, because another pattern's timings are not comparable.
+ * Names the timing of a step with a pattern. The name identifies a chart series,
+ * so changing one starts a new series. It has the pattern's path, because
+ * another pattern's timings are not comparable.
  */
+export function timingName(step: string, size: string, entry: string) {
+  return `${step} a ${size} pattern, ${entry}`;
+}
+
+/** Returns the timings in `record` as entries of a bench report. */
 export function patternBenches(record: unknown): Bench[] {
   const { patterns } = recordSchema.parse(record);
   return Object.entries(patterns).flatMap(([size, { entry, ...steps }]) =>
@@ -51,7 +56,7 @@ export function patternBenches(record: unknown): Bench[] {
       return {
         origin: ORIGIN,
         group: "patterns",
-        name: `${step} a ${size} pattern, ${entry}`,
+        name: timingName(step, size, entry),
         results: [{
           // Too few samples are taken for the highest percentiles to differ.
           ok: {

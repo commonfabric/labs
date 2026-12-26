@@ -1,12 +1,14 @@
 /**
- * Times the server's operations in this checkout against a baseline commit on
- * the same machine, and fails when one takes longer than the limit allows.
+ * Times the server's operations, and compiling, checking and installing
+ * patterns, in this checkout against a baseline commit on the same machine, and
+ * fails when one takes longer than the limit allows.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
-import { join } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 import { z } from "zod";
 
+import { timingName } from "../../../tasks/add-pattern-benchmarks.ts";
 import {
   chartedFigures,
   chartNames,
@@ -20,7 +22,9 @@ import {
   optionNames,
   readOptions,
   type Run,
+  run,
 } from "./bench-guard.ts";
+import { patterns, steps } from "./bench-patterns.ts";
 
 const usage =
   `deno task bench-server-guard [--baseline COMMIT] [--limit PERCENT]
@@ -29,7 +33,8 @@ const usage =
 
 Compares this checkout with the commit in server-timing-baseline.json. Each
 version's programs are built once. Both versions run each program at the same
-moment, four times, and the middle of the four ratios is compared.
+moment, four times, and the middle of the four ratios is compared. Both compile,
+check and install the patterns of the baseline.
 --limit is the slowdown, in percent, that fails the run. With --report-only a
 slowdown is printed and the run passes.
 Otherwise a failed comparison is repeated once. With --finding, the operations
@@ -130,9 +135,43 @@ export function gateARun(workload: string, output: string): Run {
   return timesOf(gateAFigures(workload, output));
 }
 
+/** The steps that are compared for each pattern, and what a report calls them. */
+const patternSteps = Object.entries(patterns).flatMap(([size, { entry }]) =>
+  steps.map((step) => ({ size, step, name: timingName(step, size, entry) }))
+);
+
+const medianSchema = z.object({ medianMs: z.number().positive() });
+
+const patternsSchema = z.object({
+  patterns: z.record(
+    z.string(),
+    z.object({
+      compile: medianSchema,
+      check: medianSchema,
+      install: medianSchema,
+    }),
+  ),
+});
+
+/** Reads the compared times from the record that `bench-patterns` writes. */
+export function patternsRun(record: string): Run {
+  const { patterns } = patternsSchema.parse(JSON.parse(record));
+  return {
+    values: Object.fromEntries(
+      patternSteps.map(({ size, step, name }) => [
+        name,
+        { ms: patterns[size][step].medianMs },
+      ]),
+    ),
+  };
+}
+
 const actions = Object.fromEntries(
-  [...chartNames, ...Object.values(gateA).flat().map(({ name }) => name)]
-    .map((name) => [name, name]),
+  [
+    ...chartNames,
+    ...Object.values(gateA).flat().map(({ name }) => name),
+    ...patternSteps.map(({ name }) => name),
+  ].map((name) => [name, name]),
 );
 
 /** Runs a program in `cwd`, with `env` added, and returns what it prints. */
@@ -173,8 +212,55 @@ export function builtPrograms(messages: string) {
   return { topicsEngine: find("topics-figures"), gateA: find("gate-a") };
 }
 
-/** The comparison of the server's operations. */
-export function serverBenchmark(limitPercent: number): Benchmark {
+/** Where a checkout keeps the patterns that its programs compile. */
+const sources = (root: string) =>
+  join(root, "runtime/core/target/baseline-patterns");
+
+/**
+ * Copies the patterns of `commit` into the checkout at `root`. A pattern that
+ * grows then has the same size in both versions.
+ */
+async function copyPatterns(root: string, commit: string) {
+  const dir = sources(root);
+  await Deno.remove(dir, { recursive: true }).catch((error) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  });
+  await Deno.mkdir(dir, { recursive: true });
+  const archive = join(dir, "patterns.tar");
+  await run(root, "git", ["archive", "--output", archive, commit, "patterns"]);
+  await run(dir, "tar", ["-xf", archive]);
+}
+
+/**
+ * Compiles, checks and installs the baseline's patterns with the programs of the
+ * checkout at `root`. The script is the one beside this file for both versions,
+ * so that they are timed in the same way.
+ */
+async function timePatterns(root: string): Promise<Run> {
+  const record = await Deno.makeTempFile({ prefix: "bench-patterns-" });
+  try {
+    const { success } = await new Deno.Command(Deno.execPath(), {
+      args: [
+        ...["run", "-A", "--frozen"],
+        fromFileUrl(new URL("bench-patterns.ts", import.meta.url)),
+        ...["--source", join(sources(root), "patterns"), "--output", record],
+      ],
+      env: { CF_RELEASE_DIR: join(root, "runtime/core/target/release") },
+      stdout: "null",
+      stderr: "inherit",
+    }).output();
+    if (!success) throw new Error("bench-patterns failed");
+    return patternsRun(await Deno.readTextFile(record));
+  } finally {
+    await Deno.remove(record);
+  }
+}
+
+/** The comparison of the server's operations with those of `baseline`. */
+export function serverBenchmark(
+  limitPercent: number,
+  baseline: string,
+): Benchmark {
   const programs = new Map<string, ReturnType<typeof builtPrograms>>();
   const core = (root: string) => join(root, "runtime/core");
   const built = (root: string) => {
@@ -199,6 +285,14 @@ export function serverBenchmark(limitPercent: number): Benchmark {
         "--message-format=json-render-diagnostics",
       ], { CARGO_BUILD_BUILD_DIR: target });
       programs.set(root, builtPrograms(messages));
+      // Built apart from the workloads, whose features differ.
+      await run(core(root), "cargo", [
+        ...["build", "--release", "--locked"],
+        ...["--target-dir", join(core(root), "target")],
+        ...["--bin", "cf", "--bin", "commonfabric-row-server"],
+        ...["--bin", "commonfabric-compiler"],
+      ]);
+      await copyPatterns(root, baseline);
     },
     programs: [
       async (root) =>
@@ -208,6 +302,7 @@ export function serverBenchmark(limitPercent: number): Benchmark {
       ...Object.keys(gateA).map((name) => async (root: string) =>
         gateARun(name, await output(core(root), built(root).gateA, [name]))
       ),
+      timePatterns,
     ],
   };
 }
@@ -224,7 +319,7 @@ async function main() {
   const options = readOptions(flags, baseline.commit);
   const limit = Number(flags.limit ?? baseline.limitPercent);
   if (!options || !(limit > 0 && limit < Infinity)) throw new Error(usage);
-  await guard(serverBenchmark(limit), options);
+  await guard(serverBenchmark(limit, options.baseline), options);
 }
 
 if (import.meta.main) await main();

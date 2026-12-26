@@ -1,6 +1,7 @@
 name: Server timing
 
-# Times the server's operations on main against the baseline commit named in
+# Times the server's operations, and compiling, checking and installing patterns,
+# on main against the baseline commit named in
 # runtime/client/bench/server-timing-baseline.json, both on one machine, and
 # writes the comparison to the run's summary. With --report-only a slowdown is
 # reported and the run passes. Without it, a slowdown is measured again, the
