@@ -41,6 +41,7 @@ import {
 import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
+import { hasPendingInvitation } from "./join-link.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
   isPersonal,
@@ -499,7 +500,8 @@ async function browserRuntime(
   /** Replaces the page with why it ended and how to open it again. */
   function showEnd(why: string) {
     document.body.replaceChildren(element("p", why));
-    if (current) {
+    // The tab keeps an open invitation, so a join page shows it again.
+    if (current || hasPendingInvitation()) {
       action(document.body, "Reconnect", () => {
         location.reload();
         return Promise.resolve();
@@ -1034,14 +1036,22 @@ export async function startRowShell(
   async function invitation(address: string) {
     const did = localSpace(address);
 
-    joining ??= deployment().then((server) => browserRuntime(server, login))
-      .then(
-        async (app) => {
-          await startSession(app.runtime);
-          return app;
-        },
-      );
-    const app = await joining;
+    const starting = joining ??= deployment().then((server) =>
+      browserRuntime(server, login)
+    ).then(
+      async (app) => {
+        await startSession(app.runtime);
+        return app;
+      },
+    );
+    let app;
+    try {
+      app = await starting;
+    } catch (error) {
+      // The person can try again, which needs a session of its own.
+      if (joining === starting) joining = undefined;
+      throw error;
+    }
     const remote = await app.connect(did);
     return { ...app, did, remote };
   }
