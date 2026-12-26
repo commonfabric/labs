@@ -458,6 +458,12 @@ impl<'a> Checker<'a, '_> {
         if tag.eq_ignore_ascii_case("cf-iframe") {
             return Err(c.error(open.span, "declare a guest<Contract> instead of cf-iframe"));
         }
+        if tag == "cf-link-preview" {
+            return Err(c.error(
+                open.span,
+                "use <a href> instead of cf-link-preview, which draws nothing",
+            ));
+        }
         if let Some(T::Guest(files, contract)) = &target {
             c.guest_attributes(x, contract)?;
             c.facts.guests.insert(
@@ -713,6 +719,9 @@ impl<'a> Checker<'a, '_> {
                         && !matches!(&a.value,Some(JSXAttributeValue::StringLiteral(l)) if !l.value.trim().is_empty())
                     {
                         return Err(c.error(a.span, "use literal trusted surface metadata"));
+                    }
+                    if tag == "cf-cfc-authorship" && k == "avatar" {
+                        return Err(c.error(a.span, "remove avatar, which draws nothing"));
                     }
                     if tag == "cf-url-param"
                         && k == "name"

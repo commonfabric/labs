@@ -7003,6 +7003,8 @@ fn templates_accept_only_known_html_components_and_drawings() {
         ("script", false),
         ("foreignObject", false),
         ("a", false),
+        ("image", false),
+        ("use", false),
     ] {
         plan.templates.get_mut(&TEMPLATE).unwrap().root =
             element("svg", vec![element(child, vec![])]);
@@ -7349,6 +7351,47 @@ fn a_stored_plan_verifies_with_attributes_that_a_new_plan_may_not_set() {
     }
 
     let hole = HoleId(0);
+    // Components and properties that no client draws.
+    for (tag, bound, new) in [
+        ("cf-link-preview", &["url"][..], false),
+        ("cf-link-preview", &[][..], false),
+        (
+            "cf-cfc-authorship",
+            &["value", "author", "avatar"][..],
+            false,
+        ),
+        ("cf-cfc-authorship", &["value", "author"][..], true),
+    ] {
+        let mut plan = plan_with_constants(&[], |_| TemplateNode::Component {
+            component: tag.into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties: PlanTable::from_iter(
+                bound
+                    .iter()
+                    .zip(0..)
+                    .map(|(name, id)| (Text::from(*name), Attribute::Hole { hole: HoleId(id) })),
+            ),
+        });
+        let holes = &mut plan.templates.get_mut(&TEMPLATE).unwrap().holes;
+        for (name, id) in bound.iter().zip(0..) {
+            let sink = SinkClass::ComponentProperty {
+                property: (*name).into(),
+            };
+            let field = FIELD;
+            holes.insert(
+                HoleId(id),
+                Hole {
+                    field,
+                    ty: INT,
+                    sink,
+                },
+            );
+        }
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new().is_ok(), new, "{tag} {bound:?}");
+    }
+
     let source = [(Text::from("src"), Attribute::Hole { hole })];
     for component in [false, true] {
         for (file, sink, stored, new) in [
@@ -7447,63 +7490,8 @@ fn attribute_holes_on_components_take_only_the_common_attributes() {
 }
 
 #[test]
-fn previews_accept_only_https_with_public_host_syntax_and_nonzero_ports() {
-    for url in [
-        "http://example.org",
-        "/local",
-        "https://example.org:0",
-        "https://example.org:65536",
-        "https://localhost",
-        "https://a.localhost",
-        "https://example.local",
-        "https://metadata.google.internal",
-        "https://router.home",
-        "https://router.home.arpa",
-        "https://127.0.0.1",
-        "https://127.255.1.9",
-        "https://127.1",
-        "https://0177.0.0.1",
-        "https://0x7f.0.0.0x1",
-        "https://2130706433",
-        "https://169.254.169.254",
-        "https://10.0.0.1",
-        "https://172.16.0.1",
-        "https://172.31.255.255",
-        "https://192.168.1.1",
-        "https://100.64.0.0",
-        "https://100.127.255.255",
-        "https://0.0.0.0",
-        "https://[::]",
-        "https://[::1]",
-        "https://[fe80::1]",
-        "https://[febf::1]",
-        "https://[fc00::1]",
-        "https://[fdff::1]",
-        "https://[::ffff:127.0.0.1]",
-        "https://[::ffff:8.8.8.8]",
-        "https://[2606:4700::1111]:0",
-        "https://example.org@localhost",
-        "https://localhost.",
-    ] {
-        assert!(!safe_preview_url(url), "{url}");
-    }
-    for url in [
-        "https://example.org",
-        "HTTPS://Example.org:443/a?b",
-        "https://8.8.8.8",
-        "https://[2606:4700::1111]:8443/",
-    ] {
-        assert!(safe_preview_url(url), "{url}");
-    }
-}
-
-#[test]
-fn static_component_properties_check_preview_urls_and_guest_capabilities() {
+fn static_component_properties_check_styles_and_guest_capabilities() {
     for (tag, name, text, valid) in [
-        ("cf-link-preview", "url", "https://example.org/", true),
-        ("cf-link-preview", "URL", "https://localhost", false),
-        ("cf-link-preview", "url", "http://example.org", false),
-        ("cf-link-preview", "url", "https://169.254.169.254", false),
         ("cf-iframe", "script", "x", false),
         ("cf-iframe", "srcdoc", "x", false),
         ("cf-input", "oninput", "x", false),

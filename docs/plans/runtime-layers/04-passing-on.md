@@ -209,8 +209,7 @@ four functions for nested values.
    which find a copy by the shape of the code, go. `direct_author` takes the
    author only from a label whose integrity is a single `AuthoredBy`. Look for
    other places that do so before the event's label gets a second entry.
-   Bookmarks checks the trimmed text, stores it as entered, and draws
-   `<a href>` in place of `cf-link-preview`, which draws nothing. Tests, in the
+   Bookmarks checks the trimmed text and stores it as entered. Tests, in the
    guide's four places: a typed address stored after an `if`, in a loop and
    through a helper opens; `trim`, `+` and a template do not have the mark;
    neither has a call by export ID, a value from a guest frame, or one that an
