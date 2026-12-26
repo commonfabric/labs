@@ -1989,6 +1989,40 @@ describe("host", () => {
       expect(f.transport.subscriptions()[1]?.window).toEqual(window);
     });
 
+    it("subscribes again when a view ends while its recovery baseline is queued", async () => {
+      const f = fixture();
+      f.show();
+      // A gap in the sequence starts recovery on the same connection.
+      f.transport.receive(frame(5n));
+      const recovery = f.transport.subscriptions()[1]!;
+      const baseline = Promise.withResolvers<Bytes>();
+      f.onDeliver((message) =>
+        message.kind === "first" ? baseline.promise : success()
+      );
+      f.transport.receive(first(recovery, 6n));
+      f.transport.receive({
+        kind: "refusal",
+        seq: 7n,
+        subId: 1,
+        requestId: recovery.requestId,
+        reason: "busy",
+        retryAfterMs: 10,
+      });
+      f.scheduler.advance(0);
+      expect(f.deliveries.at(-1)?.kind).toBe("first");
+      baseline.resolve(success());
+      await new Promise<void>((resolve) => setTimeout(resolve));
+      f.scheduler.advance(9);
+      expect(f.transport.subscriptions()).toHaveLength(2);
+      f.scheduler.advance(1);
+      const again = f.transport.subscriptions()[2]!;
+      expect(again.requestId).not.toBe(recovery.requestId);
+      f.onDeliver(() => success());
+      f.transport.receive(first(again, 8n));
+      expect(f.loading.at(-1)).toEqual([1, false]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("fences frames and event replay after a busy recovery reply", () => {
       const f = fixture();
       f.show();
