@@ -200,8 +200,6 @@ struct Frame<'a> {
     /// What decided that the function of a view goes on after its instructions
     /// that can end it. One that gives no value can (VIEW-79).
     reached: Option<TimedLabel>,
-    /// What the statements of a view can do, once something has asked for it.
-    writes: Option<Rc<Writes>>,
 }
 
 impl<'a> Frame<'a> {
@@ -225,7 +223,6 @@ impl<'a> Frame<'a> {
             control_dependent: false,
             view: false,
             reached: None,
-            writes: None,
         })
     }
 
@@ -368,12 +365,17 @@ struct Machine<'p, 'e, 'k> {
     reached: Option<TimedLabel>,
     trace_reads: bool,
     positions: Option<Positions>,
+    writes: KnownWrites,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
     display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     handed: Option<Handed>,
 }
+
+/// What the statements of each function of a view can do, once something has
+/// asked for it. All rows of a query share it, and the first one pays for it.
+pub(crate) type KnownWrites = Rc<RefCell<PlanTable<FunctionId, Rc<Writes>>>>;
 
 /// A value for another function's frame, and the rows of a scan.
 type HandedValue = (Datum, Option<ScanRows>);
@@ -391,6 +393,7 @@ pub(crate) struct QueryInputs {
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
     pub positions: Option<Positions>,
+    pub writes: KnownWrites,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -481,6 +484,7 @@ pub(crate) fn execute(
         collections: Vec::new(),
         trace_reads: query.trace_reads,
         positions: query.positions,
+        writes: query.writes,
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
@@ -1402,7 +1406,7 @@ impl<'p> Machine<'p, '_, '_> {
         let public = self.labels.public();
         if frame.view
             && self.branch.as_ref().is_some_and(|label| *label != public)
-            && self.can_end(frame, instruction)?
+            && self.can_end(frame.function, instruction)?
         {
             frame.reached = self.branch.clone();
         }

@@ -186,6 +186,27 @@ fn a_property_costs_the_same_wherever_it_stands() {
     });
     assert_eq!(after, before);
 
+    // What a statement can do is found out once for all rows, so one more row
+    // costs the same with much other code in it.
+    let functions = "const many = (n: number, all: string[]): string => { if (n === 1) return all[0] ?? size(n); if (n === 2) return all[1] ?? size(n); if (n === 3) return all[2] ?? size(n); return \"\"; };";
+    let fuel = |item: &str, last: u16| {
+        let mut tasks = try_view_with(functions, item, "some text").unwrap();
+        for row in 5..=last {
+            tasks.insert(row, private(), "some text", None);
+        }
+        let (output, fuel) = tasks.measured_view();
+        assert_eq!(output.unwrap().rows.len(), usize::from(last) - 2);
+        fuel
+    };
+    let [short, long] = ["size(t.rank)", r#"many(t.rank, ["a"])"#].map(|rest| {
+        let [with, without] = ["check(t.text);", ""].map(|statement| {
+            let item = format!("{statement} return <i>{{{rest}}}</i>;");
+            fuel(&item, 40) - fuel(&item, 20)
+        });
+        with - without
+    });
+    assert_eq!(short, long);
+
     // Nothing under the condition is private, so it is not split.
     let [with, without] = ["cf-copy-button text", "p title"].map(|property| {
         cost(&format!(

@@ -135,6 +135,15 @@ fn a_statement_on_public_values_after_a_private_one_takes_nothing_away() {
         ("check(String(t.rank));", true),
         ("if (t.rank > 9) throw new Error(\"a\");", true),
         ("const names = [rank]; named(names); check(rank);", true),
+        // The list changes only after the check.
+        (
+            r#"const seen = new Set<string>(); if (seen.size > 3) throw new Error("many"); seen.add(word);"#,
+            true,
+        ),
+        (
+            "const names = [rank]; named(names); const more = add(names);",
+            true,
+        ),
         ("check(String(t.rank)); check(word);", false),
         (
             r#"const names: string[] = [rank]; const low = when(t.text, names); named(names);"#,
@@ -142,6 +151,10 @@ fn a_statement_on_public_values_after_a_private_one_takes_nothing_away() {
         ),
         (
             r#"const seen = new Set<string>(); seen.add(word); if (seen.size > 2) throw new Error("a");"#,
+            false,
+        ),
+        (
+            r#"const seen = new Set<string>(); seen.add(word); check(String(seen.size)); seen.add(rank);"#,
             false,
         ),
     ] {
