@@ -236,8 +236,8 @@ four functions for nested values.
    Tests: Ada corrects a task; Ben edits the same task, which then names Ben,
    and not if the field declares Ada as its writer; the optional field, empty
    and filled; an input that is bound to a signed text. *A person notices:* a
-   typing mistake can be corrected. About +120, −60. Depends on nothing. It
-   edits `state.rs` after change 1 of plan 13.
+   typing mistake can be corrected. About +120, −60. Depends on
+   change 1 of plan 13, which edits `state.rs` too.
 
 ## Open question: does the existence of a row take away a certificate?
 

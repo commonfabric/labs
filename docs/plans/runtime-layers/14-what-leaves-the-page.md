@@ -130,11 +130,15 @@ until then such a map loads its background as today. It removes the public-only
 rule that change 5 of plan 3 keeps for the map.
 
 **5. A link to a page on another server can be pressed.** `cf-cell-link` draws
-such a link, and a press does nothing (`client/src/bindings/controls.ts`). An
-ordinary link to the same page works. Both open the address through
-`onOpenAddress`. _Tests:_ `runtime/client/test/`: the same reference in both
-forms, in one space, in another, and on another server. _A person notices:_ the
-link opens. +40 −20. Depends on nothing.
+such a link, and a press does nothing: `linkPath` in
+`client/src/bindings/controls.ts` gives no path for an address of another host,
+so the element gets no `href`. An ordinary link to the same page works, because
+`client/src/render/links.ts` calls `onOpenAddress` of the host. The binding of
+`cf-cell-link` gets this callback too and calls it for every address, with the
+same rules for a new tab. `linkPath` then only supplies the `href` for an
+address of the page's own server. _Tests:_ `runtime/client/test/`: the same
+reference in both forms, in one space, in another, and on another server. _A
+person notices:_ the link opens. +90 −20. Depends on nothing.
 
 **Later: the map background as a service.** Needed when a pattern in use shows a
 map that not everyone may read. A kind `tiles` in `services` (plan 6): the page

@@ -242,7 +242,8 @@ Home's `protocolRuns` stay.
    (`application/event/calls.rs`). For a session with limits, it asks today
    whether the caller can read the instance. For such a verb it no longer does.
    Remove the `is_home` tests in
-   `SpaceInstance::check`, `shared`, `issue`, `preview` and `redeem_digest`
+   `SpaceInstance::check`, `shared`, `invitation`, `issue`, `preview` and
+   `redeem_digest`
    (`exec/src/space_instance/verbs.rs` and `invitations.rs`). An owner who adds
    a reader to a Home all the same shows them every row that was stored before
    change 1 of plan 13. The invitation says so, as every invitation does.

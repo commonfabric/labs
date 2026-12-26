@@ -433,43 +433,49 @@ result, for example: "Invited Ben to Family. You wrote: 'Invite Ben to Family'."
     replay it. `projection` states the parts instead of joining them. A result
     without `parts` works as today, so other tools and endpoints follow one by
     one, first those that answer several requests at once. The server states the
-    label of every outcome of a call, also of a refusal without a detail. Today
-    a refusal without one gives the conversation the whole read limit of the
-    agent (`harness/fabric/src/events.rs`), so one refused call can end all
-    further work in a shared space. That fallback stays only for a server that
-    states none. _Tests,_
-    `loop/tests/turn.rs` and `fabric/tests/`: of three rows the agent may not
-    read one, so the model sees two and "withheld" with a handle, and the
-    conversation has no limit of the third; the same for one field of a row; the
-    handle passes the row to a verb with that row's label; a row that may not be
-    known about does not appear, nor in a count; the list of a recipe with
-    public and private notes, read in full, has the limits of both; an endpoint
-    without parts gives the same decision as before; a result that is cut in the
-    middle of a part shows nothing of a withheld one; a command and a quote in
-    one result keep their roles; a refused call leaves the limits of the
-    conversation as they were. _A person notices:_ Ana's agent may read what
-    the family reads. It plans the week from the family's list, although one
-    entry has a private note of Ana's. In a chat that it reads, it knows who
-    wrote which message. +500 −100. Depends on labs#11075. Change 7 edits
-    `loop/src/calls.rs` after it.
+    label of every outcome of a call, also of a refusal without a detail: the
+    join of the arguments and of the stored values that decided it. A refusal
+    for its form alone, such as an unknown verb, adds nothing. If the session
+    may not read that label, the outcome stays `Undisclosed`. Today a refusal
+    without a label gives the conversation the whole read limit of the agent
+    (`harness/fabric/src/events.rs`), so one refused call can end all further
+    work in a shared space. That fallback stays only for a server that states
+    none. _Tests,_ `loop/tests/turn.rs` and `fabric/tests/`: of three rows the
+    agent may not read one, so the model sees two and "withheld" with a handle,
+    and the conversation has no limit of the third; the same for one field of a
+    row; the handle passes the row to a verb with that row's label; a row that
+    may not be known about does not appear, nor in a count; the list of a recipe
+    with public and private notes, read in full, has the limits of both; an
+    endpoint without parts gives the same decision as before; a result that is
+    cut in the middle of a part shows nothing of a withheld one; a command and a
+    quote in one result keep their roles; a call that is refused because of its
+    own arguments leaves the limits of the conversation as they were, and one
+    that is refused because of a private row adds the limit of that row and no
+    other. _A person notices:_ Ana's agent may read what the family reads. It
+    plans the week from the family's list, although one entry has a private note
+    of Ana's. In a chat that it reads, it knows who wrote which message. +500
+    −100. Depends on labs#11075. Change 7 edits `loop/src/calls.rs` after it.
+
 12. **An agent finds what its person has.** `fabric_instances` lists only what
     this agent made, and does not say that there is more
     (`harness/fabric/src/views.rs`). It lists what the person sees in the spaces
     of the delegation, and marks what the agent made. Naming, binding and
     removing an instance of another space is refused as a wrong argument
     (`events.rs`). The call goes to the space of the instance, and the
-    delegation and the role decide there. A skill that an agent acquired can be
-    read only in the conversation that acquired it, and one store holds content
-    of one label (`harness/skills/src/`). It belongs to the person, and every
-    session of theirs reads it with the label of its origin. Its digest is
-    compared as today. The reasons of the tools say what happened: the sandbox
-    has one text about a path for a label, a terminal and a limit, and skills
-    say `authority` for a missing argument and for a canceled call. _Tests,_
-    `fabric/tests/` and `skills/tests/`: an agent finds a list that Ana made and
-    renames it; one in a space outside the delegation is not listed; a second
-    conversation reads the skill; a skill from a private address keeps that
-    limit. _A person notices:_ "Add it to my shopping list" works, although the
-    agent did not make the list. +350 −200. Depends on 2.
+    delegation and the role decide there. Today, only the conversation that
+    acquired a skill can read it, and one store holds content of one label
+    (`harness/skills/src/`). With this change the skill belongs to the person.
+    Every session that acts for the person reads it, and the text has the label
+    of its origin. Its digest is compared as today. The reasons of the tools say
+    what happened: the sandbox has one text about a path for a label, a terminal
+    and a limit, and `perform` in `harness/skills/src/lib.rs` answers
+    `authority` to a missing argument and to a canceled call. They become
+    `invalid` and `interrupted`, which `acquire_skill` already uses for a
+    canceled call. _Tests,_ `fabric/tests/` and `skills/tests/`: an agent finds
+    a list that Ana made and renames it; one in a space outside the delegation
+    is not listed; a second conversation reads the skill; a skill from a private
+    address keeps that limit. _A person notices:_ "Add it to my shopping list"
+    works, although the agent did not make the list. +350 −200. Depends on 2.
 
 **Later.**
 

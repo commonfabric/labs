@@ -114,7 +114,6 @@ only a part of the change needs it.
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
-| 4.7 | One's own words can be edited |  |  | After 13.1, because both edit `state.rs` |
 | 14.5 | A link to a page on another server can be pressed |  |  |  |
 | 15.8 | Remove the second engine for rules |  |  | Check first that only one test uses it |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
@@ -143,6 +142,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
 | 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
 | 4.2 | Values of other instances keep their author | 4.1 | specs#50 (in part) |  |
+| 4.7 | One's own words can be edited | 13.1, because both edit `state.rs` |  |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
 | 13.2 | One text for each refusal |  |  | Its first text lands with 3.4, because it names `ReleasedByAction`. The check for a wished collection goes only after 1.6 |
@@ -158,7 +158,7 @@ One after the other, because they edit the same file: `views.rs` and `links.rs`:
 | 7.7 | A name beside a text comes from the label | 7.1 |  |  |
 
 One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
-8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2.
+8.2. `protocol/src/interaction.rs`: 12.1, 8.2, 10.2. `state.rs`: 4.7, then 1.3.
 
 ### Step 3
 

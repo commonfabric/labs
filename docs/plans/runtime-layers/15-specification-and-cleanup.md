@@ -115,12 +115,12 @@ that CFC already forbids needs neither a ruling nor a marker.
    | --- | --- | --- |
    | 1.3 | LABEL-74 | A check that lacks an input ends with a fault, not with the reason `label` |
    | 3.4 | LABEL-98 | A press on a declared control can release a wished value |
+   | 5.12 | T-EFFECT-20 | A reader can upload a file, and the commit that stores the reference decides |
    | 6.2a | EFFECT-46, LIFE-89 | The label of the request and the recipient decide, not a ceiling, also in `cf test` |
    | 6.5 | TOOL-8, TOOL-44 | A setting does not lower a label. The kernel decides from evidence |
    | 8.1 | LABEL-54 | An agent's session gets changes when a person's does |
    | 8.3 | FOLLOW-4 | The signature of the release decides, not the kind of session |
    | 8.7 | AGENT-33, AH-CFC-9 | No mode in which labels do not decide. Only an act outside the space needs a command |
-   | 5.12 | T-EFFECT-20 | A reader can upload a file, and the commit that stores the reference decides |
    | 8.7 | AGENT-30, 39, 49 and 55, AH-TOOL-4, T-AGENT-4 and 7 | As plan 8 says under Specification |
    | 8.11 | TOOL-17 and 18 | Each outcome of a call has a label, also a refusal |
    | 8.12 | TOOL-20, TOOL-48 to 50 | An agent lists what its person sees. A skill belongs to the person |
@@ -164,7 +164,10 @@ that CFC already forbids needs neither a ruling nor a marker.
    `exec/src/rules/scheduler.rs` runs rules on its own terms, and a search finds
    only `runtime/core/tests/across_spaces/native.rs` as its user. Check that,
    move what the test covers to `live_multi_space.rs`, and delete it with
-   `trigger.rs`. The conformance statement names both. Depends on nothing.
+   `trigger.rs`. Two documents name `trigger.rs` and change with it: the entry
+   "Events" of the conformance statement, which then describes the engine of the
+   server, and the first table of [plan 4](04-passing-on.md). Depends on
+   nothing.
 
 ## Stored data and running clients
 

@@ -213,9 +213,12 @@ can use private notes with no setup. +400 −900. Depends on 5, labs#11075, plan
   `claim-request` go through `restore::mirror`, as attempts do.
 - The worker and `cf agent` use them. The worker follows one list for each
   server and records a run in Home by an ordinary verb.
-- `cf agent` accepts a session that acts for a person, as EFFECT-85 allows
-  (`cf/src/agent.rs`, `docs/development/cf.md` and `skills/cf/SKILL.md` refuse
-  it today).
+- `cf agent` accepts a session that acts for a person. EFFECT-85 already says
+  so, "because an agent has the access of its person", and the server admits the
+  verbs that the delegation names. Only the client refuses such a session
+  (`cf/src/agent.rs`), and `docs/development/cf.md` and `skills/cf/SKILL.md`
+  describe that. A session without these verbs in its delegation gets the
+  refusal of the server.
 - A run that fails or is canceled records why, with the label of the request.
   Today it says "Agent request failed", and a request without a type records
   nothing (`harness/cf-harness/src/worker.rs`).
