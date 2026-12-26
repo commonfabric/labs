@@ -2177,6 +2177,21 @@ activation signs the matching control directly. A control without
 press. A deployment can require independent
 [endorsement](../../development/cf.md#reviewed-pattern-actions).
 
+A press counts only if the person could see the text of the control and every
+value in `discloses`. The page ignores a press on something covered,
+transparent or cut off, or on text less than 8 pixels high, and says so. If the
+control is scrolled out of view, the page scrolls to it and asks for another
+press. A disclosed value outside of the control may be scrolled away. A change
+of a disclosed value cancels a press that has begun, and a new press counts at
+once. Do not disclose a value that changes all the time, and do not place a
+sticky header or a badge over a disclosed value. Text that is not disclosed,
+such as a count of votes, can change at any time.
+
+A disclosed value that ends in an ellipsis is cut off, so no press on its
+control counts. `cf-chip` shortens a label over 200 pixels, `cf-list-item`
+shortens a label that does not fit, and so does `cf-text` with `truncate`. Let
+the text of a disclosed value wrap, or show it in full beside the control.
+
 Check the audience separately. The
 [Staged Publish example](../../../patterns/examples/cfc-staged-publish/main.tsx)
 uses public fields at every stage. Its `RequiresIntegrity` fields check for
