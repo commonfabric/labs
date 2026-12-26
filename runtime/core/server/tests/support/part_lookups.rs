@@ -387,6 +387,8 @@ pub(super) struct Tab {
     browser: commonfabric_core_abi::Core,
     /// The message that opened the page.
     pub(super) first: Vec<u8>,
+    /// Every message about the page, one after the other.
+    received: Vec<u8>,
 }
 
 impl Tab {
@@ -423,6 +425,7 @@ impl Tab {
             socket,
             browser: Default::default(),
             first: vec![],
+            received: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
@@ -435,7 +438,13 @@ impl Tab {
         Ok((tab, render))
     }
 
+    /// Whether a message had the text, painted or not.
+    pub(super) fn received(&self, text: &str) -> bool {
+        super::cross_space_verbs::holds(&self.received, text)
+    }
+
     pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+        self.received.extend(message);
         let reply = self.browser.deliver(message);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
         let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
