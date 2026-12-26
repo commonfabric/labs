@@ -619,13 +619,16 @@ async fn an_element_in_a_list_inside_a_row_needs_a_public_reason_for_that_row() 
         format!(r#"s.title !== "" && {plain}"#),
         format!(r#"s.title !== "" && <div>{{{plain}}}</div>"#),
         format!("members().slice(0, 1).map((one) => <div>{{{plain}}}</div>)"),
+        // The page computes the condition, and the row only passes it on.
+        format!("open && <div>{{{plain}}}</div>"),
+        format!("<div><i>Ada</i>{{open && {PLAIN}}}</div>"),
     ] {
         for (test, there) in [
             (r#"box.text !== """#, false),
             (r#"s.title !== "none""#, true),
         ] {
             let body = format!(
-                "const box = {{ text: s.note, title: s.title }};@@<b>open</b>{{s.items.filter((item) => {test}).map((item) => <p>{{item.name}}<cf-copy-button text={{s.title}} />{{{inside}}}</p>)}}"
+                "const box = {{ text: s.note, title: s.title }}; const open = s.names.some((name) => name !== \"\");@@<b>open</b>{{s.items.filter((item) => {test}).map((item) => <p>{{item.name}}<cf-copy-button text={{s.title}} />{{{inside}}}</p>)}}"
             );
             let count = |view: &View| handed(view) + view.all("cf-map").count();
             let app = written(&body).await;
