@@ -7,6 +7,7 @@ use commonfabric_core_store::binding::ReleaseMigration;
 
 pub(in crate::directory::follow) enum Destination<'a> {
     Held(&'a mut Live),
+    Restored(&'a mut Live),
     Replay(&'a mut SpaceInstance, &'a mut BTreeMap<Hash, Stage>),
     /// The turn is absent while other writers run. The lease keeps the
     /// space from parking meanwhile.
@@ -19,7 +20,7 @@ pub(in crate::directory::follow) enum Destination<'a> {
 impl Destination<'_> {
     pub(super) fn live(&mut self) -> HostResult<&mut Live> {
         match self {
-            Self::Held(live) => Ok(live),
+            Self::Held(live) | Self::Restored(live) => Ok(live),
             Self::Replay(..) => Err("Merge owns the space writer".into()),
             Self::Automatic { turn, .. } => turn
                 .as_mut()
@@ -57,7 +58,7 @@ impl Destination<'_> {
 
     fn held(&self) -> Option<SpaceId> {
         match self {
-            Self::Held(live) => Some(live.core.space_id()),
+            Self::Held(live) | Self::Restored(live) => Some(live.core.space_id()),
             Self::Replay(core, _) => Some(core.space_id()),
             Self::Automatic { .. } => None,
         }
@@ -113,9 +114,10 @@ impl Destination<'_> {
         } else {
             0
         };
+        let restored = matches!(self, Self::Restored(_));
         let Some(mut migration) = self
             .core()?
-            .begin_release(input)
+            .begin_release(input, restored)
             .map_err(|e| format!("guard: {e:?}"))?
         else {
             return Ok(None);
@@ -189,7 +191,7 @@ pub(super) fn restore(
             candidate: &next,
         },
     );
-    Destination::Held(live).migrate(dir, follow, revision, &input, None)
+    Destination::Restored(live).migrate(dir, follow, revision, &input, None)
 }
 
 /// A newer observation or a busy source requires a fresh occasion.

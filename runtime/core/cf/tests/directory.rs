@@ -2564,6 +2564,151 @@ fn t_follow_13_restore_replays_reviewed_release_from_the_monotone_journal() {
     );
 }
 
+/// In the backup, a reader is bound to the instance of a followed pattern. It
+/// was bound to another one before the owner applied a release that removes an
+/// export, which the reader of the backup needs. An earlier release changes
+/// the order of a list that it reads, which no reader refuses.
+#[test]
+fn t_follow_13_restore_installs_a_release_that_a_reader_in_the_backup_would_refuse() {
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let source = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    let list = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>};
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s),
+    titles:s.items.toSorted((a,b)=>a.title<b.title?-1:1).map(i=>i.title),
+    count:s.items.length
+}));
+"#;
+    let reversed = list.replace("a.title<b.title", "a.title>b.title");
+    let shorter = reversed.replace("count:s.items.length", "");
+    fs::write(s.dir.path().join("main.tsx"), list).unwrap();
+    let first = s.ok(&["save", &source, "main.tsx", "--first"]);
+    fs::write(s.dir.path().join("lock"), first["lock"].as_str().unwrap()).unwrap();
+    let lineage = first["lineage"].as_str().unwrap();
+    s.ok(&["publish", &source, lineage, "--audience", "everyone"]);
+    let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
+    let publisher = did(1);
+    s.ok(&[
+        "follow",
+        &space,
+        lineage,
+        "--source",
+        &source,
+        "--publisher",
+        &publisher,
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["apply", &space, lineage, "1"]);
+    let app = s.ok(&["instantiate", &space, lineage]);
+    let app = app["instance"].as_str().unwrap();
+    append_item(&s, app, "a");
+    append_item(&s, app, "b");
+    fs::write(
+        s.dir.path().join("reader.ts"),
+        r#"import {pattern,type PatternState,type InstanceRef} from '@commonfabric/pattern-language';
+type List = {titles:string[]; count:number};
+export const Reader = pattern((s:PatternState<{list:InstanceRef<List>}>)=>({
+    shown:s.list.titles.map(t=>t), size:s.list.count
+}));
+"#,
+    )
+    .unwrap();
+    let saved = s.ok(&["save", &space, "reader.ts", "--first"]);
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let input = lock["exports"]["active"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(key, _)| key.starts_with("input:") && key.ends_with(".list"))
+        .unwrap()
+        .1
+        .to_string();
+    let reader = s.ok(&[
+        "instantiate",
+        &space,
+        saved["lineage"].as_str().unwrap(),
+        "--bindings",
+        &json!({input.as_str():app}).to_string(),
+    ]);
+    let reader = reader["instance"].as_str().unwrap();
+    let read = |s: &Server, app: &str, name: &str| s.ok(&["read", &format!("{app}/{name}")]);
+    assert_eq!(scalar(&read(&s, reader, "shown")), &json!(["a", "b"]));
+    assert_eq!(scalar(&read(&s, reader, "size")), &json!(2.0));
+
+    let database = s.database(&space);
+    let files = ["", "-wal"].map(|suffix| PathBuf::from(format!("{}{suffix}", database.display())));
+    let stop = |mut s: Server| {
+        s._process.0.kill().unwrap();
+        s._process.0.wait().unwrap();
+        s.dir
+    };
+    let host = s.origin.replace("ws://", "cf://");
+    let dir = stop(s);
+    let backup = files.clone().map(|path| fs::read(path).ok());
+    let s = Server::launch(dir, 9);
+    let local = |s: &Server, a: &str| a.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let (origin, home) = (local(&s, &source), local(&s, &space));
+    let release = |text: &str, revision: &str| {
+        fs::write(s.dir.path().join("main.tsx"), text).unwrap();
+        let saved = s.ok(&[
+            "save",
+            &origin,
+            "main.tsx",
+            "--lock",
+            "lock",
+            "--update-lock",
+            "--revision",
+            revision,
+        ]);
+        s.ok(&["publish", &origin, lineage, "--base", revision]);
+        saved
+    };
+    release(&reversed, "1");
+    s.ok(&["apply", &home, lineage, "2"]);
+    let last = release(&shorter, "2");
+    let refused = s.run(1, &["apply", &home, lineage, "3"], 26);
+    assert_eq!(refused["class"], "guard");
+    // The reader turns to an instance of another pattern, which stays the same.
+    fs::write(
+        s.dir.path().join("other.tsx"),
+        list.replace("const List", "const Other"),
+    )
+    .unwrap();
+    let other = s.ok(&["save", &home, "other.tsx", "--first"]);
+    let other = s.ok(&["instantiate", &home, other["lineage"].as_str().unwrap()]);
+    let quoted = other["instance"].to_string();
+    s.ok(&["bind", &home, &local(&s, reader), &input, &quoted]);
+    s.ok(&["apply", &home, lineage, "3"]);
+
+    let dir = stop(s);
+    let _ = fs::remove_file(format!("{}-shm", database.display()));
+    for (path, bytes) in files.iter().zip(backup) {
+        match bytes {
+            Some(data) => fs::write(path, data).unwrap(),
+            None => drop(fs::remove_file(path)),
+        }
+    }
+    let s = Server::launch(dir, 9);
+    let (origin, home) = (local(&s, &source), local(&s, &space));
+    s.ok(&["wake-followers", &origin, lineage]);
+    let lineages = s.ok(&["read", &format!("{home}/~space/lineages")]);
+    let edits = lineages["edits"].as_array().unwrap().iter();
+    let mut saved = edits.filter_map(|edit| edit["fields"].as_object());
+    let running = saved.find(|fields| fields.values().any(|v| v == lineage));
+    let running = running.unwrap();
+    assert_eq!(running["2"], last["plan_hash"]);
+    assert_eq!(running["3"], 3);
+    let app = local(&s, app);
+    append_item(&s, &app, "c");
+    let titles = s.ok(&["read", &format!("{app}/titles")]);
+    assert_eq!(column(&titles), ["c", "b", "a"]);
+}
+
 #[test]
 fn t_ident_15_delegated_owner_may_follow_apply_and_unfollow() {
     let s = Server::configured(9, json!({"operators":[did(1)]}));

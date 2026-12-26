@@ -528,6 +528,10 @@ unavailable, while the provider's other members and a direct prefix slice
 stay readable. Publish a count or a query from a provider whose collection
 can grow past that.
 
+The provider decides the order of its list, and a new version of the provider
+can change that order. If you need a certain order, sort the list yourself.
+Sorting transfers the whole list, also if you then take only the first rows.
+
 Test a member with `isUnavailable` before you read it, to show something else
 when the reader has no access to it or the provider fails. For example,
 `isUnavailable(state.board.title) ? "No access" : state.board.title` keeps the

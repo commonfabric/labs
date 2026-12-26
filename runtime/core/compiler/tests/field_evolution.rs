@@ -9,8 +9,8 @@ use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, Limits, LockMode, PlanLock, compile_in_process, lock::Edits,
 };
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, FieldId, LabelExpr, PolicyClause, PolicyId, RelationId, TemplateNode,
-    atom_kind, decode_executable, executable_hash,
+    ExecutablePlan, ExportOutput, FieldId, LabelExpr, LineageId, PolicyClause, PolicyId,
+    RelationId, TemplateNode, Text, atom_kind, decode_executable, executable_hash,
 };
 use commonfabric_core_verify::{PlanSchema, upgrade::*, verify_plan};
 
@@ -810,6 +810,82 @@ fn an_earlier_lock_keeps_the_policy_name_of_an_output_beside_a_public_field() {
     let replayed = version(&source, LockMode::Check, Some(&lock));
     assert_eq!(replayed.lock, lock);
     assert_eq!(replayed.plan, current.plan);
+}
+
+/// XSPACE-37. An instance that reads the output `list` of the first version
+/// stays bound to the second one if the order or the numbers of the plan
+/// change, and not if the rows get their identity in another way.
+#[test]
+fn an_upgrade_keeps_the_row_identity_of_a_list_that_another_instance_reads() {
+    let source = |before: &str, list: &str| {
+        format!(
+            r#"
+import {{pattern,type PatternState,type Default}} from '@commonfabric/pattern-language';
+type Item = {{title:string; kind:string; at:number}};
+export const List = pattern((s:PatternState<{{items:Default<Item[],[]>}}>)=>({{
+    {before} list:{list}
+}}));
+"#
+        )
+    };
+    let keeps = |old: &str, new: &str| {
+        let before = version(old, LockMode::Init, None);
+        let after = version(new, LockMode::Update, Some(&before.lock));
+        let bound = verify_plan(&before.plan).unwrap();
+        let next = verify_plan(&after.plan).unwrap();
+        let columns = |(id, output): (&_, &ExportOutput)| {
+            let named = output.name.current == Text::from("list");
+            named.then(|| (*id, output.fields.keys().copied().collect()))
+        };
+        let outputs = before.plan.interface.outputs.iter();
+        let views: BTreeMap<_, _> = outputs.filter_map(columns).collect();
+        assert_eq!(views.len(), 1);
+        let contract = ConsumerContract {
+            consumer: LineageId([9; 32]),
+            bound: &bound,
+            verbs: Default::default(),
+            views,
+            read: Default::default(),
+            queries: Default::default(),
+        };
+        assert!(contract.accepts(&bound));
+        contract.accepts(&next)
+    };
+    // Each of these moves the numbers of types, constants or functions.
+    let edits = [
+        "",
+        "about:'seven',",
+        "count:s.items.filter(i=>i.at>41).length,",
+        "kinds:[...new Set(s.items.map(i=>i.kind))],",
+        "ats:s.items.filter(i=>i.at>41).map(i=>({at:i.at,n:7})),",
+    ];
+    let titles = "s.items.map(i=>i.title)";
+    let sorted = "s.items.toSorted((a,b)=>(a.at>5?0:1)-(b.at>5?0:1)).map(i=>i.title)";
+    let window = "s.items.map(r=>({at:r.at,title:r.title})).toSorted((a,b)=>b.at-a.at).slice(0,3)";
+    let distinct = "[...new Set(s.items.map(i=>i.title))]";
+    let ordered = "[...new Set(s.items.map(i=>i.title))].toSorted((a,b)=>a<b?-1:1)";
+    let mut wrong = vec![];
+    for (old, new, expected) in [
+        (titles, titles.to_owned(), true),
+        (titles, sorted.to_owned(), true),
+        (sorted, sorted.replace("at>5", "at>9"), true),
+        (sorted, titles.to_owned(), true),
+        (window, window.to_owned(), true),
+        (window, window.replace("b.at-a.at", "a.at-b.at"), true),
+        (distinct, ordered.to_owned(), true),
+        (ordered, ordered.replace("a<b", "a>b"), true),
+        (ordered, ordered.replace("i.title", "i.kind"), true),
+        (titles, distinct.to_owned(), false),
+        (distinct, titles.to_owned(), false),
+        (distinct, distinct.replace("i.title", "i.at"), false),
+    ] {
+        for before in edits {
+            if keeps(&source("", old), &source(before, &new)) != expected {
+                wrong.push((expected, old, before, new.clone()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A known exception to LIFE-2 and not the wanted result. Only a lock from an

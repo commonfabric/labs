@@ -1944,11 +1944,13 @@ fn retained_binding_blocks_followed_release_without_row_work() {
     store.write(|w| create_reader(w, a.hash())).unwrap();
     let input = check(&a, &b, &locks, &locks);
     assert!(matches!(
-        follow::Migration::begin(&mut store, &input),
+        follow::Migration::begin(&mut store, &input, false),
         Err(Error::Rejected(UpgradeRejection::ConsumerContractBroken(
             LINEAGE
         )))
     ));
+    // The owner accepted a restored release before the backup came back.
+    assert!(follow::Migration::begin(&mut store, &input, true).is_ok());
 }
 
 #[test]
