@@ -30,7 +30,7 @@ impl Machine<'_, '_, '_> {
                 let operation = &instruction.operation;
                 self.spoil_changes(frame, operation, &result)?;
                 let changed = instruction.result.is_none()
-                    && self.from_plan(frame, |changes, held, locals| {
+                    && self.ask_plan(frame, |changes, held, locals| {
                         changes.any(operation, held, locals)
                     })?;
                 checked |= instruction.operation.may_throw();
@@ -94,14 +94,14 @@ impl Machine<'_, '_, '_> {
         if instruction.result.is_some() {
             return Ok(instruction.operation.may_leave_block());
         }
-        self.from_plan(frame, |changes, held, locals| {
+        self.ask_plan(frame, |changes, held, locals| {
             changes.may_end_view(instruction, held, locals)
         })
     }
 
     /// Asks which of the values and variables before the last instruction can
     /// hold a collection by their type.
-    fn from_plan(
+    fn ask_plan(
         &mut self,
         frame: &Frame<'_>,
         ask: impl FnOnce(&mut Changes<'_>, &[bool], &[bool]) -> bool,
