@@ -418,6 +418,26 @@
     "package": "H.9"
   },
   {
+    "id": "TOOL-47",
+    "check": "T-TOOL-12 compares the metadata that a search returns, and T-TOOL-8 checks that no query leaves once a conversation holds private data (cf-harness, tests/skill_registry.rs). Unit tests check the cleaned text, the results left out and the form of an identifier (skills, src/tests.rs).",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-48",
+    "check": "T-TOOL-12 checks that acquiring needs a direct command and that a refused skill leaves nothing in the store (cf-harness, tests/skill_registry.rs). Unit tests check the pinned commit, the refused paths, the limits, redirects and an inconsistent repository (skills, src/tests.rs).",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-49",
+    "check": "T-TOOL-12 checks the commit and digest of an acquired skill, the label of its text, that a child reads it and another session does not, and that changed content is refused, also after a restart (cf-harness, tests/skill_registry.rs).",
+    "package": "H.9"
+  },
+  {
+    "id": "TOOL-50",
+    "check": "T-TOOL-8 reads an acquired skill after private data has stopped requests to the registry, and T-TOOL-12 checks which provider entries are accepted (cf-harness, tests/skill_registry.rs). Unit tests check that a store holds content of one label (skills, src/tests.rs).",
+    "package": "H.9"
+  },
+  {
     "id": "AH-DIAG-1",
     "part": "The mediator and sandbox boundaries.",
     "check": "T-RUN-13 checks that the public failure omits the mediator's detail (harness-binary, tests/fabric/peer.rs and tests/fabric.rs). T-RUN-13 in tests/sandbox.rs also checks that a driver failure names the sandbox and keeps the diagnostic out of the protocol.",
