@@ -541,11 +541,10 @@ async function installSystem(
     follow: follow.value.value.toHex(),
   });
   await call(27, [1, bytes(lineage)], [2, number]);
-  // A preinstalled lineage can have follow settings chosen by its owner.
   await followSystem(call, lineage, publisher, "auto");
 }
 
-/** Completes a new Home, including setup interrupted after the first release. */
+/** Installs a new Home or creates the missing root of an installed Home. */
 async function installHome(
   driver: RowDriver,
   instance: string,
@@ -568,6 +567,8 @@ async function installHome(
     }
   };
   let plan = await installed();
+  // Preserve the owner's follow settings. If setup stopped between applying
+  // the release and enabling automatic updates, this leaves the Home in review.
   if (!plan) {
     await installSystem(driver, instance, call, lineage, publisher);
     plan = await installed();
