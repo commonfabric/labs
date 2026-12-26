@@ -1550,8 +1550,34 @@ async fn t_agent_3_a_gateway_that_refuses_a_credential_fails_the_run_at_once() {
     assert_eq!(world.script.seen().len(), 1);
 }
 
+/// What the model is told at the request after which two remain, with what a
+/// run is told of `submit_result`.
+fn limit_notice(submit: &str) -> String {
+    format!(
+        "Host turn budget: two model turns remain after this call, and the run fails if they end \
+         without your final response. Stop gathering and finish.{submit} This notice applies only \
+         to this user turn; subsequent user requests have a fresh budget."
+    )
+}
+
+/// The notices about the limit on requests that each request holds.
+fn limit_notices(world: &World) -> Vec<Vec<String>> {
+    world
+        .script
+        .seen()
+        .iter()
+        .map(|request| {
+            prompts(&request.context)
+                .into_iter()
+                .map(|(_, text)| text)
+                .filter(|text| text.contains("two model"))
+                .collect()
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn t_agent_16_a_run_with_five_requests_is_told_at_the_third_that_two_remain() {
+async fn t_agent_16_a_run_with_five_requests_is_told_at_the_third_that_two_remain_and_to_finish() {
     let mut profile = profile();
     profile.limits.model_requests = 5;
     let world = World::new(profile, vec![look()]);
@@ -1567,17 +1593,69 @@ async fn t_agent_16_a_run_with_five_requests_is_told_at_the_third_that_two_remai
     let failure = failure_of(&report.outcome);
     assert_eq!(failure.class.as_str(), "limit");
     assert_eq!(failure.limit, Some(LimitName::ModelRequests));
-    let seen = world.script.seen();
-    assert_eq!(seen.len(), 5);
-    let told = |index: usize| {
-        prompts(&seen[index].context)
-            .iter()
-            .any(|(_, text)| text == "After this request, two model requests remain in this run.")
-    };
+    let told = vec![limit_notice("")];
     assert_eq!(
-        [told(0), told(1), told(2), told(3), told(4)],
-        [false, false, true, true, true]
+        limit_notices(&world),
+        [vec![], vec![], told.clone(), told.clone(), told]
     );
+}
+
+#[tokio::test]
+async fn t_agent_16_only_a_run_that_is_offered_submit_result_is_told_to_call_it() {
+    // Each run has three requests, so the first is the one after which two
+    // remain.
+    let ends = " Call submit_result on the next turn; an accepted result ends the run.";
+    let goes_on = " Call submit_result on the next turn.";
+    for (tools, receipt, submit) in [
+        (vec![], false, ""),
+        (vec![LoopTool::Finish], false, ""),
+        (vec![LoopTool::SubmitResult], false, ends),
+        (vec![LoopTool::SubmitResult], true, goes_on),
+        (
+            vec![LoopTool::SubmitResult, LoopTool::Finish],
+            false,
+            goes_on,
+        ),
+    ] {
+        let mut profile = profile();
+        profile.limits.model_requests = 3;
+        profile.loop_tools = tools.clone();
+        if receipt {
+            profile.owes = vec![ProfileOwed::Receipt {
+                name: "sent".into(),
+            }];
+        }
+        let world = World::new(profile, receipt_tools());
+        world.script.push((0..3).map(|_| says("done")));
+        let session = world.open("one").await;
+
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+
+        assert_eq!(
+            limit_notices(&world)[0],
+            [limit_notice(submit)],
+            "a run that is offered {tools:?} and owes a receipt: {receipt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t_agent_16_a_run_with_two_requests_is_told_nothing_of_its_limit() {
+    let mut profile = profile();
+    profile.limits.model_requests = 2;
+    let world = World::new(profile, vec![look()]);
+    world
+        .script
+        .push([calls(&[("look", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    assert_eq!(limit_notices(&world), [vec![], Vec::<String>::new()]);
 }
 
 #[tokio::test]

@@ -144,7 +144,10 @@ of a session of its own (AGENT-39).
   the status `awaiting`, and the status names what it waits on.
 - **AGENT-10.** A run has limits on model requests, tool calls, elapsed time,
   bytes of output, the size of its context, and cost. Each is in the snapshot.
-  The model is told when two requests remain. A run that ends at a limit fails
+  At the request after which two remain, the model is told so, that the run
+  fails if they end without its final response, and to finish. A run that is
+  offered `submit_result` and has no accepted result yet is told to call it,
+  and no other run is. A run that ends at a limit fails
   with the limit's name (AH-LIFE-4). Within a process (including in-process
   reloads and delegated children bounded by their parent's remaining budget),
   elapsed time is counted on the monotonic active clock from when the run
@@ -725,7 +728,10 @@ tool endpoint (TOOL-39).
   responds gives three attempts, each an event, and one response. A gateway
   that keeps failing ends the run after the configured number of attempts.
   A run with a limit of five model requests tells the model at the third
-  that two remain, and fails after the fifth with the limit's name. In a run
+  that two remain and to finish, and fails after the fifth with the limit's
+  name. A run with a limit of three tells it at the first, and a run with a
+  limit of two does not. Only a run that is offered `submit_result` is told to
+  call it. In a run
   that owes a result, a response with no text and no tool call is followed by
   one notice, also when the process ends between the two, and a second such
   response fails the run. Every request of that run holds the result's schema
