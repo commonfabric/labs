@@ -300,10 +300,13 @@ Each recipient still passes its own authority and release checks.
 A viewer's projection can retain up to 256 decoded storage rows with an
 estimated size of up to 1 MiB. These rows count toward the projection's existing
 limits. Each read still selects live IDs and checks visibility and references
-before building a fresh page. An edit to an inspected relation invalidates the
-projection. For a scoped ID lookup, the expiry index can prove that no row has
-expired on the same snapshot. Otherwise SQLite filters expired rows before
-applying the limit.
+before building a fresh page. An edit to a relation that is only read in this
+way invalidates the projection. If the projection has loaded the whole relation,
+the server reads the changed rows and replaces them in it. It loads the relation
+again after some changes, for example if a row that the viewer could read was
+removed, or if more rows changed than the projection holds. For a scoped ID
+lookup, the expiry index can prove that no row has expired on the same snapshot.
+Otherwise SQLite filters expired rows before applying the limit.
 
 Each release to a subscriber records the last second of the periods that its
 page or export read. A period is a date, a time bucket, a freshness interval, or
