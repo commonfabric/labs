@@ -7222,6 +7222,25 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
     }
 }
 
+/// The server runs the handler that receives an answer without the session that
+/// made the request. So a new plan may not let this handler do anything. A space
+/// that has such a plan still opens.
+#[test]
+fn a_new_plan_has_no_receiver_with_state_or_effects() {
+    let idle = fixture();
+    assert_eq!(verify_plan(&idle).unwrap().admit_new(), Ok(()));
+    let mut writes = idle.clone();
+    let receiver = writes.handlers.get_mut(&RECEIVE).unwrap();
+    receiver.effects.creates.insert(RELATION);
+    let mut binds = idle.clone();
+    binds.effects.get_mut(&EFFECT).unwrap().receiver = HANDLE;
+    assert_eq!(binds.handlers[&HANDLE].effects, Default::default());
+    for plan in [writes, binds] {
+        let stored = verify_plan(&plan).unwrap();
+        assert_eq!(stored.admit_new(), Err(InvalidBinding));
+    }
+}
+
 /// Whether a space takes this plan as a new one.
 fn admits_new(plan: &ExecutablePlan) -> bool {
     verify_plan(plan).is_ok_and(|plan| plan.admit_new().is_ok())
