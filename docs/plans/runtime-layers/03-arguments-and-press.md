@@ -162,6 +162,7 @@ it in between. Otherwise composers store posts that nobody else can read.
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
 | 7. Guest frames | 5 | +400, −450 | `Guest::can_write` and the `RULING-PENDING(LABEL-92)` of `GuestRow` in `prediction.rs`, `client/src/trusted/guest.ts`, `guest_can_write`, `Public` | `guest.test.ts`. `t-client-16.browser.test.ts` with a private input that comes back in an event, and in Chrome with a host name that is not looked up | Games and charts show their own data |
 | 8. A release through a call | Later. 4, 6, change 4a of plan 5 | +300, −20 | The refusal of a reviewed call into another space (`plain` in `outgoing`) | As 4, with a verb of another instance | "Post" works from a separate composer |
+| 10. A sudden change does not take over a press | Later. Nothing | +200 | nothing | In the browser: a disclosed value that stood for a second changes 100 ms before the press, and the press does not count; a page, a row and a value that have just appeared take a press at once; so does text that the person typed | nothing |
 
 Change 5 comes late in the whole sequence. Before change 5 of plan 2, which
 needs plan 1 and changes 1 and 2 of plan 4, one private argument refuses the
@@ -264,6 +265,16 @@ plan 5 lands first, `exec_core.rs` drops out.
    to get around it from a guest before it lands. If that works, the alternative
    is a guest that runs in a worker with an `OffscreenCanvas` and has no
    document.
+10. **Later: a sudden change does not take over a press.** A person needs about
+    250 ms to react to a change. A control that stood on the page can change its
+    disclosed value, or move away from under the pointer, just before the press.
+    Then the person confirms something else than what they saw. The page
+    compares what is shown at the press with what stood there before, and
+    ignores a press that meets such a change. This applies only to a control or
+    a value that had been there for some time. A page, a row or a value that has
+    just appeared takes a press at once, and so does text that the person typed.
+    To decide: how long "some time" is, and what happens to the second half of a
+    double press on a button that the first half brought up.
 
 ## Stored data and running clients
 
@@ -291,7 +302,8 @@ plan 5 lands first, `exec_core.rs` drops out.
 | A "Like" button exists only if a private value is true, and does not show the value | `trigger` keeps its limits, and so does what the press writes |
 | A hidden value chooses which text or which of two controls is shown | A press can reveal it if a disclosed value has the same limits: one bit for a choice of control, more if the text holds invisible characters. Open in the specification |
 | The same evidence is sent twice | The claim is consumed with the first commit. A retry of the same event returns its outcome |
-| The draft or the audience changes before the press | The digest differs. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
+| The draft or the audience changes during the press | The page cancels the press and sends nothing. "The page changed while you pressed. Look again and press once more." Text that the person typed last is no such change: the press waits for the server's answer to it (CLIENT-65) |
+| The draft or the audience changes on the server before the page shows it | The digest differs, and the server refuses the event |
 | A rule or a guest sends the event | No press. The arguments keep their labels, and the released field does not take them. The same holds for an agent, unless its event has a statement (plan 8, change 9) |
 | The plan changes between display and press | `PlanChanged`. The audience comes from the plan that drew the control |
 | The control exists only while there is a draft | The condition has the limits of the draft, which is disclosed, so the press releases it too |

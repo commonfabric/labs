@@ -258,6 +258,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | --- | --- |
 | 1.8 A branch with a version that the server cannot read | A new server no longer reads a stored plan |
 | 3.8 A release through a call | A pattern has a composer in another instance, or 10.6 is built |
+| 3.10 A sudden change does not take over a press | Before patterns of people outside of the team are pressed, or somebody confirms a value that changed under the pointer |
 | 5.10 The front page is an instance | No older server has to open a space any more. It rewrites the record of every Home |
 | 5.11 `cf test` uses the server | The trial of step 0 succeeds, and `cf test patterns/` takes at most 20% longer |
 | 6.3 An answer survives an update | A person reports a summary that an update lost |

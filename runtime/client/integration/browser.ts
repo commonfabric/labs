@@ -17,24 +17,6 @@ export const unitOnly =
 /** Workspace root, including when the member task starts in the package. */
 export const root = new URL("../../../", import.meta.url);
 
-/** The timer of an `advanceable` page. */
-type Advanceable = Performance & { advance(): void };
-
-/** An init script that lets `settle` advance the timer, and not the date. */
-export function advanceable() {
-  const now = performance.now.bind(performance);
-  let ahead = 0;
-  performance.now = () => now() + ahead;
-  // Setting the content of a page keeps this method. It would remove a
-  // listener.
-  (performance as Advanceable).advance = () => ahead += 500;
-}
-
-/** Makes what an `advanceable` page shows old enough for a press to count. */
-export function settle(page: Page) {
-  return page.evaluate(() => (performance as Advanceable).advance());
-}
-
 /** Launches a fresh Chrome process and profile, always draining the driver. */
 export async function chrome(
   run: (page: Page) => Promise<void>,
