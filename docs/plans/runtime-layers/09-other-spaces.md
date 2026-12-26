@@ -59,7 +59,7 @@ _Build_: infrastructure is missing. _Remove_: no label requires the restriction.
 | Handler reads a value of another server | `project_remote`, `application/compose.rs:929` | Withheld | remove |
 | Role at another server | `peer_protocol/evidence.rs:96` | At most `reader` | remove |
 | Rows, parameters, a record with one failed field from another server | `directory/remote.rs`, `peer_protocol/stream.rs` | Nothing | build |
-| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Needs a role in the file's space, which stays ([plan 16](16-groups.md#who-gets-an-answer)); never from another server | build |
+| File of another space on a page | `fetch_from`, `directory/files.rs:376` | Refused unless the reader has a role in the file's space at that moment. This check stays ([plan 16](16-groups.md#who-gets-an-answer)). Never from another server | build |
 | Storing a file of another space | `store/src/binding/files.rs:47` | Refused at commit | build |
 | Home on another server | `load_home`, `directory/create.rs:2296` | `busy` for the whole page | build |
 | Rule that reads another server | `directory/routing.rs:2530`, `2602` | Never runs | build |

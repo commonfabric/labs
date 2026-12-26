@@ -193,7 +193,8 @@ space.** The label decides everything else.
   is looked up and not copied ([plan 16](../plans/runtime-layers/16-groups.md)).
   That a reader needs a role here is not part of a value's label. So somebody
   who copied a private note of their own to another space still reads the copy
-  after leaving this one.
+  after leaving this one. While the plans are carried out, a copy that a call
+  made is an exception: from change 2.4 until change 3.6 it closes.
   A field that declares no readers can be read by the members of its space. A
   value from such a field carries that limit like any other, also in another
   space and on another server. "Everyone" is a declared label, and it differs
