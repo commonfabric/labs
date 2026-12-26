@@ -750,3 +750,20 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
     assert!(wrong.is_empty(), "{:#?}", &wrong[..wrong.len().min(4)]);
     assert!(ran > 400 && gained > 15, "{ran} {gained}");
 }
+
+/// All rows share a private word and a public total. A button that uses only
+/// the total does not wait for the word, which stands before it.
+#[test]
+fn a_shared_value_for_a_button_does_not_wait_for_a_private_one() {
+    let item = |shown: &str| {
+        format!(
+            r#"const word = kind(s.tasks.map((u) => u.text).join("")); const total = size([1, 2, 3].length); return <div><i>{{word}}</i><cf-copy-button text={{{shown}}} /></div>;"#
+        )
+    };
+    for text in ["a", "z"] {
+        let columns =
+            columns(&mut try_tasks_with("", &item("size(t.rank) + total"), text).unwrap());
+        let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
+        assert_eq!(public, [false, true], "{columns:?}");
+    }
+}
