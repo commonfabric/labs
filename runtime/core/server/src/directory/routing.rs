@@ -7490,12 +7490,11 @@ pub(super) mod tests {
             "{unread:?}"
         );
         live.application.busy_sources.get_mut().insert(closed);
-        let delay = |live: &super::super::Live| match live
-            .before_admission(&peer, ReasonClass::Unavailable)
-        {
-            Outcome::Busy { retry_after_ms } => retry_after_ms,
-            other => panic!("the event does not wait: {other:?}"),
-        };
+        let delay =
+            |live: &super::Live| match live.before_admission(&peer, ReasonClass::Unavailable) {
+                Outcome::Busy { retry_after_ms } => retry_after_ms,
+                other => panic!("the event does not wait: {other:?}"),
+            };
         // The event needs both sources, so it waits for the longer delay.
         let soon = peer.limits.retry_after_ms;
         assert!(delay(live) < soon);
