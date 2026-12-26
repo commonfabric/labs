@@ -4843,11 +4843,11 @@ export const Page=pattern((s:PatternState<State>)=>({
         let wishing = SHOWING
             .replace(
                 "type State={",
-                r#"type State={name:Wish<string,"home","title">;"#,
+                r#"type State={name:Wish<string,"space","title">;"#,
             )
             .replace("EXTRA", &format!("{EDITOR}<i>{{s.name}}</i>"));
-        // The first page is the root of the person's home. It has no title, so the
-        // last page lacks what it wishes for, no matter which space is in use.
+        // The first page is the root of the person's home. The space of the last
+        // page has no root, so nothing answers its wish, whichever space is in use.
         for (n, root, wishes, source) in [
             (20, true, false, SHOWING.replace("EXTRA", "")),
             (30, false, false, SHOWING.replace("EXTRA", EDITOR)),
