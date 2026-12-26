@@ -475,6 +475,7 @@ impl Foreign {
                 .keys()
                 .chain(e.homes.keys())
                 .chain(&e.remote)
+                .chain(&e.read)
                 .copied()
         })
     }
@@ -1792,6 +1793,11 @@ impl Live {
                 return Some(Err(error));
             }
         }
+        // Only another read shows whether a space that could not be opened opens
+        // now.
+        cacheable &= exports
+            .read
+            .is_disjoint(&self.application.remote.borrow().closed);
         // Values that cannot be reused still record what they read, so that a
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;
@@ -4399,6 +4405,11 @@ enum Check {
     Between,
     /// As above, where a rule of the space in the middle copies the title.
     Rule,
+    /// The page opens while the space of the title is closed after a failure.
+    /// The directory delivers the page if its reference is optional.
+    Fenced {
+        optional: bool,
+    },
     /// A page with a request and the title of a note in another space, which can be
     /// private to the reader. The request `reads` the title or has a text of its
     /// own. The service is `admitted` if it may have a private title.
@@ -4465,6 +4476,16 @@ async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome(
 #[tokio::test]
 async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()> {
     foreign_windows(RENAMED, Check::Rule).await
+}
+
+/// Neither the page nor the space in the middle changes when the space of the
+/// title opens again. Until then the space in the middle shows another text.
+#[tokio::test]
+async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostResult<()> {
+    for optional in [false, true] {
+        foreign_windows(RENAMED, Check::Fenced { optional }).await?;
+    }
+    Ok(())
 }
 
 /// The prompt is the title of an instance in another space. A new title asks
@@ -5274,7 +5295,11 @@ export const Rooms = pattern((s:PatternState<State>)=>{
     }
     if matches!(
         check,
-        Check::Between | Check::Rule | Check::Prompt { .. } | Check::Press { .. }
+        Check::Between
+            | Check::Rule
+            | Check::Fenced { .. }
+            | Check::Prompt { .. }
+            | Check::Press { .. }
     ) {
         if matches!(check, Check::Rule) {
             use commonfabric_core_store::{members::Subject, schema::Role};
@@ -5679,6 +5704,14 @@ export const Page=pattern((s:PatternState<State>)=>{
 });
 "#
                 }
+                Check::Fenced { .. } => {
+                    r#"
+import {pattern, isUnavailable, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:isUnavailable(s.card.title)?"Nothing here":s.card.title+" here"
+}));
+"#
+                }
                 _ => {
                     r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
@@ -5691,18 +5724,17 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             &note,
         )
         .await?;
-        let (page, lock) = install_bound(
-            &mut client,
-            40,
-            r#"
+        let mut code = r#"
 import {pattern, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
     [UI]: <p>{s.card.title}</p>
 }));
-"#,
-            &between,
-        )
-        .await?;
+"#
+        .to_string();
+        if matches!(check, Check::Fenced { optional: true }) {
+            code = code.replace("{card:", "{card?:").replace("card.", "card?.");
+        }
+        let (page, lock) = install_bound(&mut client, 40, &code, &between).await?;
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
@@ -5715,6 +5747,14 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
                 })
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
+        }
+        let leaf = space(&note)?;
+        if matches!(check, Check::Fenced { .. }) {
+            // It would open again on its own after a moment.
+            let hold = std::sync::atomic::Ordering::Relaxed;
+            shared.hold_fences.store(true, hold);
+            let mut turn = shared.turn(leaf).await.unwrap();
+            turn.slot.fence(&std::fmt::Error);
         }
         let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
         let (mut reader, first) = socket::subscription(
@@ -5750,6 +5790,28 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             server.await??;
             return Ok(());
         }
+        if matches!(check, Check::Fenced { .. }) {
+            assert!(has_text(&first.rows, false, "Nothing here"));
+            // Without a watcher the test would wait for a frame that never comes.
+            drop(shared.turn(space(&page)?).await.unwrap());
+            assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
+            shared.reopen_fenced(shared.turn(leaf).await.unwrap());
+            let title = async {
+                loop {
+                    let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                        panic!("Expected the title")
+                    };
+                    let mut deltas = update.deltas.iter();
+                    if deltas.any(|delta| has_text(&delta.delta, true, "Before here")) {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), title).await?;
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         assert!(has_text(&first.rows, false, "Before here"));
 
         let held = shared.turn(space(&between)?).await.unwrap();
@@ -5759,7 +5821,6 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             .await?;
         assert_eq!(reply["status"], "committed", "{reply}");
         // Run the refresh here, so it meets the busy space every time.
-        let leaf = space(&note)?;
         let source = shared.turn(leaf).await.unwrap();
         consumer.slot.update(|mut live| {
             live.application.sources.get_mut().insert(leaf, source);
