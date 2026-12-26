@@ -79,16 +79,17 @@ For most pages the server decides cause 2 for the whole page and not for each
 view (`projected_only` in `demand.rs`). Every instance that was not created as
 the root of its space gets finished views only. That is each check list, Topics
 board and chat that somebody adds to a space. A root page does too if the
-pattern has one private field per person, one computed link, title or image, or
-one trusted control.
+pattern has one private field per person, one computed link, title or image, one
+trusted control, or one value of another instance.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
 
 | Reason | Pages | Pages with only this reason |
 | --- | ---: | ---: |
-| None | 80 | |
-| A link, title or image address that the server checks | 49 | 36 |
+| None | 78 | |
+| A link, title or image address that the server checks | 49 | 22 |
+| A value of another instance, which the server reads | 27 | 2 |
 | A field with fewer readers than the space | 7 | 5 |
 | A form that names its reviewed writers | 7 | 3 |
 | Embedded patterns that the server puts together | 10 | 1 |
