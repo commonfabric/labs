@@ -282,8 +282,11 @@ engine worker, excluding waits for the turn and the lookup queue), the
 the space's projection reader while the request was served, and under `writer`
 the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
 `transactions` it counted on the space's writer connection and auxiliary
-projection readers. A line holds no content of the space. The setting has no
-field in the configuration file and is read once at startup.
+projection readers. `projections` is how often the server collected the rows of
+an instance of the space with `project_with()`. It includes the instances that a
+page refers to. It does not grow with the pages that other people have open. A
+line holds no content of the space. The setting has no field in the
+configuration file and is read once at startup.
 
 Each space decodes and verifies a plan before it first runs it, and keeps the
 verified plan in memory by its hash. Two spaces that run the same plan hold a
