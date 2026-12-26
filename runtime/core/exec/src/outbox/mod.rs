@@ -24,7 +24,7 @@ use commonfabric_core_store::{
     },
 };
 
-use crate::roles::{Role, SpaceRoles, role};
+use crate::roles::{Role, SpaceMembers, SpaceRoles, role};
 
 pub use commonfabric_core_store::outbox::{
     Failure, OutboxResponse, RequestId, ResponseEvent, SinkId, State,

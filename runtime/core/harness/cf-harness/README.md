@@ -112,6 +112,8 @@ start otherwise.
 | `profiles.json`             | The named profiles, a `ProfileSet` of the records crate. The mode is `0600`        |
 | `model-credentials.json`    | The model credentials, which `auth` writes                                         |
 | `store/`                    | The store (RUN-16), unless `work_root` names another directory                     |
+| `skills/`                   | Pinned skills, copied from a local mirror and checked against their digests        |
+| `acquired-skills/<name>/`   | A store of skills that sessions acquired from a registry                           |
 | `sent-profiles/`            | The profile a caller sent, for each open session that has one. It can hold secrets |
 | `serve.sock`                | The socket, where `serve` is given no other                                        |
 | `serve.sock.<entry>.secret` | The secret of one entry of the socket, made anew by each `serve`                   |
@@ -464,9 +466,11 @@ The age starts at the root session's close event. An age of zero removes the
 session and its children at close. Omit `export_root` to remove them without an
 archive. Where configured, the directory must already exist outside the store.
 The harness verifies the archive against the session's signer before removing
-the records. A failed archive leaves the records in place. Both `serve` and a
-local `run` catch up at startup. The store keeps the removal event and the
-identifiers of spent captures.
+the records. Where that fails, it leaves the records in place, names the session
+on standard error, and goes on with the others. It also deletes the failed
+archive, and names it where that is not possible. It tries again at its next
+start. Both `serve` and a local `run` catch up at startup. The store keeps the
+removal event and the identifiers of spent captures.
 
 ## Tests
 
@@ -593,6 +597,100 @@ and name the mediator that bounds the change.
 The [kit index](../kit/src/pattern_index.rs) verifies the signature over the
 endpoint and request bytes. The index call takes at most 15 seconds and accepts
 at most 256 KiB, with a 64 KiB model view.
+
+## Skills from a registry
+
+A profile can let a model search a public registry of skills, download one, read
+it and run its scripts in the sandbox. `config init` does not add this. Put both
+entries in the profile's `providers`:
+
+```json
+[
+  {
+    "name": "skill-registry",
+    "source": {
+      "built_in": {
+        "provider": "skills",
+        "settings": {
+          "acquired": "public",
+          "registry": {
+            "search": "https://skills.sh/api/search",
+            "repositories": "https://api.github.com",
+            "files": "https://raw.githubusercontent.com"
+          }
+        }
+      }
+    },
+    "trust": "labeled-by-origin",
+    "mediator": "skill-store",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "destination": { "kind": "open-internet" },
+    "required": false,
+    "tools": ["search_skills", "acquire_skill"]
+  },
+  {
+    "name": "skills",
+    "source": {
+      "built_in": {
+        "provider": "skills",
+        "settings": { "acquired": "public" }
+      }
+    },
+    "trust": "mediator",
+    "default_label": { "confidentiality": [], "integrity": [] },
+    "required": true,
+    "tools": ["list_skills", "read_skill_resource"]
+  }
+]
+```
+
+A profile with a sandbox also needs the store's content in `mounts`:
+
+```json
+{
+  "source": "/home/ada/.cf-harness/acquired-skills/public/content",
+  "target": "/skills/acquired",
+  "writable": false
+}
+```
+
+Give `configuration.json` a label for `destinations.open_internet`. A search
+sends its query to the registry, and an acquisition tells GitHub which skill it
+wants, so a session that has read anything above that label can do neither. It
+can still read the skills it has.
+
+`acquired` names a store in the harness's home. Both entries and the mount carry
+the store's label, which the first use fixes. A sandbox sees the content of the
+whole store, including skills that other sessions acquired. Give profiles that
+must not share it stores with different names.
+
+`acquire_skill` needs a person's direct command in the turn. It resolves the
+default branch of the skill's repository to a commit and downloads the skill's
+directory at that commit: at most 128 files, 256 KiB each and 4 MiB together. It
+refuses the whole skill, with the paths, if the directory holds a link, a
+submodule, a hidden file or a name outside `A-Z a-z 0-9 . _ -`. It also refuses
+one with a file under `scripts/` that is not text, or whose `SKILL.md` sets
+`disable-model-invocation: true` or `user-invocable: false`. The requests are
+anonymous, and GitHub limits how many one address may send in an hour.
+
+A skill's text is a stranger's. It reaches the model as quoted material with the
+label of its address, and it adds no tool. `run_skill_script`, which runs
+approved scripts outside the sandbox, refuses acquired skills. A command in the
+sandbox names an interpreter, since files are kept without their executable bit:
+`sh /skills/acquired/<digest>/scripts/bake.sh`.
+
+A session keeps up to 32 acquisitions, for later turns and after a restart. A
+child whose profile has the second entry with the same store reads them too.
+Closing a session does not remove them. Without `retention` in
+`configuration.json` they stay. With it, a harness that runs with the same
+`work_root` removes a session's records with the session (see
+[retention](#export-audit-and-retention)), and the content of a skill once no
+session's record names it. A work root that is no longer used keeps its
+acquisitions in the store. A file that changed on disk is refused with the class
+`changed`, and acquiring the skill again replaces it.
+
+An entry with the destination `tool-endpoint` takes a registry on this machine
+instead, at `http://127.0.0.1:PORT`.
 
 ## Sandbox
 
