@@ -3092,6 +3092,36 @@ fn an_instruction_reports_the_variables_that_its_blocks_assign() {
     }
 }
 
+#[test]
+fn an_instruction_reports_whether_a_failure_in_it_can_pass() {
+    let call = |result| Instruction {
+        result,
+        operation: Operation::Call {
+            function: FunctionId(0),
+            arguments: vec![],
+        },
+    };
+    let with = |instruction| Block {
+        instructions: vec![instruction],
+        ..ends(Exit::Yield { value: None })
+    };
+    for (body, passes) in [
+        (ends(Exit::Yield { value: None }), false),
+        (with(call(None)), true),
+        (with(call(Some(TypeId(0)))), false),
+        (ends(Exit::Fault { reason: ValueId(0) }), true),
+        (ends(Exit::Return { value: None }), true),
+    ] {
+        for outer in enclosed(&body) {
+            assert_eq!(outer.may_pass_failure(), passes, "{outer:?}");
+            for outer in enclosed(&holds(outer)) {
+                assert_eq!(outer.may_pass_failure(), passes, "{outer:?}");
+            }
+        }
+    }
+    assert!(call(None).operation.may_pass_failure());
+}
+
 // A policy on data names its module's rules by this digest. Rules that differ
 // in any part must not share one.
 #[test]

@@ -7,6 +7,7 @@ const without = (text: string): string => { for (const one of [...text]) if (one
 const below = (text: string, rank: number): void => { if (rank > 9) throw new Error("rank"); };
 const when = (text: string, names: string[]): string => { if (text === "a") names.push("a"); return ""; };
 const order = (text: string, names: string[]): number => { if (text === "a") names.push("a"); return 1; };
+const fail = (names: string[]): string => { names.push("a"); if (names.length < 9) throw new Error("few"); return ""; };
 const parse = (text: string): void => { parsed(text); };
 "#;
 
@@ -69,7 +70,7 @@ fn a_list_tells_nothing_about_the_condition_of_a_change() {
     for change in [
         r#"{t.text === "a" && <b>{add(names)}</b>}"#,
         // The failure makes the list unavailable.
-        r#"{t.text === "a" && <b>{uniq(names)}</b>}"#,
+        r#"{t.text === "a" && <b>{fail(names)}</b>}"#,
         "<b>{when(t.text, names)}</b>",
         r#"<b>{[t.text].filter((text) => text === "a" && add(names) !== "").length}</b>"#,
         r#"<b>{[{ text: t.text, names }, { text: "b", names }].toSorted((a, b) => order(a.text, a.names)).length}</b>"#,
@@ -91,6 +92,8 @@ fn a_list_tells_nothing_about_the_condition_of_a_change() {
     // Nothing under the condition can change the list, or nothing is private.
     for other in [
         r#"{t.text === "a" && <b>{names.join("")}</b>}"#,
+        // This function fails, but it only changes a copy.
+        r#"{t.text === "a" && <b>{uniq(names)}</b>}"#,
         "<b>{kind(t.text)}</b>",
         r#"{t.rank > 0 && <b>{add(names)}</b>}<i>{kind(t.text)}</i>"#,
     ] {
@@ -130,7 +133,7 @@ fn the_values_of_a_row_stay_public_beside_a_statement_on_public_values() {
 /// public.
 #[test]
 fn a_loop_that_fills_a_collection_takes_nothing_away() {
-    let row = "return <div><b>{rank}</b><i>{String(seen.size)}</i><u>{String(t.rank)}</u></div>;";
+    let row = "return <div><b>{rank}</b><i>{String(seen.size)}</i><p>{String(t.rank)}</p></div>;";
     let fill = r#"for (const one of [...t.text]) if (one === "a") seen.add(one);"#;
     for (seen, shows) in [
         ("new Set<string>()", true),
@@ -141,7 +144,7 @@ fn a_loop_that_fills_a_collection_takes_nothing_away() {
             let columns = shown(&item, text);
             let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
             assert_eq!(columns.len(), 3, "{item}");
-            assert_eq!(public[0], true, "{item} {columns:?}");
+            assert!(public[0], "{item} {columns:?}");
             assert!(!public[1], "{item} {columns:?}");
             assert_eq!(columns[1].0 == size, shows, "{item} {columns:?}");
         }
@@ -154,4 +157,46 @@ fn a_loop_that_fills_a_collection_takes_nothing_away() {
         shown(&item, "b").iter().all(|(_, public)| !public),
         "{item}"
     );
+}
+
+/// Such a loop does not keep a property for public data behind a private
+/// condition, unless the property needs what the loop fills.
+#[test]
+fn a_property_moves_beside_a_loop_that_fills_a_collection() {
+    let start = r#"const names: string[] = [String(t.rank)]; const seen = new Set<string>();"#;
+    let private = "<i>{kind(t.text)}</i>";
+    for (statement, value, expected) in [
+        (
+            "for (const one of names) seen.add(one);",
+            "String(t.rank)",
+            ("3", true),
+        ),
+        (
+            "for (const one of names) seen.add(one);",
+            "String(seen.size)",
+            ("1", false),
+        ),
+        (
+            "for (const one of [t.text]) seen.add(one);",
+            "String(t.rank)",
+            ("3", true),
+        ),
+        // The loop or a function in it can end the row.
+        (
+            r#"for (const one of names) if (one === "") throw new Error("a");"#,
+            "String(t.rank)",
+            ("3", false),
+        ),
+        (
+            "for (const one of names) { check(one); seen.add(one); }",
+            "String(t.rank)",
+            ("3", false),
+        ),
+    ] {
+        let item = format!(
+            "{start} {statement} return <div>{private}<cf-copy-button text={{{value}}} /></div>;"
+        );
+        let last = shown(&item, "b").pop().expect(&item);
+        assert_eq!((last.0.as_str(), last.1), expected, "{item}");
+    }
 }

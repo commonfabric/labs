@@ -114,11 +114,28 @@ impl Lower<'_, '_> {
         Ok(Some((front, first)))
     }
 
-    /// Which of the `columns` can be computed before the rest of a block. `values` has every value that leaves the
-    /// block, with its column.
+    /// Whether an instruction can end the function (VIEW-79). Nobody gets what
+    /// stands after it then, and what stands before it can show that it did not.
+    /// A loop that only fills a collection cannot: its failure makes the
+    /// collection unavailable, and what follows runs.
+    pub(super) fn can_end(&self, block: &Block) -> bool {
+        let mut changes = Changes::new(&self.plan.functions, &self.plan.types);
+        let holds = |ty: &TypeId| changes.holds(*ty);
+        let mut held: Vec<_> = block.parameters.iter().map(holds).collect();
+        block.instructions.iter().any(|ins| {
+            let op = &ins.operation;
+            let gives_nothing = ins.result.is_none() && !matches!(op, Operation::LocalSet { .. });
+            let mut passes = || op.may_pass_failure() || !changes.operation(op, &held, None);
+            let ends = op.may_leave_block() || gives_nothing && passes();
+            held.extend(ins.result.map(|ty| changes.holds(ty)));
+            ends
+        })
+    }
+
+    /// Which of the `columns` can be computed before the rest of a block. `values`
+    /// has every value that leaves the block, with its column.
     ///
-    /// Nothing moves if an instruction can end the function (VIEW-79): one without
-    /// a result, or one that leaves the block, which no view has today. Else only
+    /// Nothing moves if an instruction can end the function. Else only
     /// a collection can show the order. It shows a change, and a failure of what
     /// could have changed it. So all columns that use a collection need whatever
     /// used it up to its last possible change, or they keep their places.
@@ -130,7 +147,7 @@ impl Lower<'_, '_> {
         mut columns: Set<u32>,
     ) -> Result<Movable> {
         let block = &f.block;
-        if can_end(block) {
+        if self.can_end(block) {
             return Ok(Default::default());
         }
         let needs: Vec<_> = values
@@ -277,15 +294,6 @@ struct Movable {
     early: Set<usize>,
     /// All instructions that could change a collection from before the block.
     changes: Vec<usize>,
-}
-
-/// Whether an instruction can end the function. Nobody gets what stands after it
-/// then, and what stands before it can show that it did not.
-pub(super) fn can_end(block: &Block) -> bool {
-    block.instructions.iter().any(|ins| {
-        let sets = matches!(ins.operation, Operation::LocalSet { .. });
-        ins.operation.may_leave_block() || ins.result.is_none() && !sets
-    })
 }
 
 /// The parameters that these columns of the returned row need.

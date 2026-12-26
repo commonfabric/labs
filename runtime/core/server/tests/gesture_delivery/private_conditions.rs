@@ -17,6 +17,7 @@ interface State {
 interface Item { name: string; hint: Confidential<string, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: OWNER }]> }
 interface Note { text: string }
 const shown = (text: string): string => { for (const one of [text]) if (one !== "") return one; return "none"; };
+const fill = (names: string[]): string => { names.push("Ada"); return "one"; };
 const last = (names: readonly string[]): string => { let out = ""; for (const name of names) if (name !== "") out = name; return out; };
 interface Contract { inputs: { roster: string }; verbs: { add: { name: string } } }
 const Board = guest<Contract>({ document: "./index.html", script: "./guest.js" });
@@ -172,6 +173,40 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
         }
         assert_eq!(app.view(0).one("b").text, "secret");
         assert_eq!(answers[0], answers[1], "{body:?}");
+        app.shutdown().await;
+    }
+}
+
+/// The same for a list that a function changes only if somebody wrote a note,
+/// and for a loop over the note. The writer's page shows the change.
+#[tokio::test]
+async fn a_change_that_a_private_value_decides_tells_another_person_nothing() {
+    let names = "const names = s.names.map((name) => name); const seen = new Set<string>();";
+    let change = r#"{s.note !== "" && <i>{fill(names)}</i>}"#;
+    let count = "<b>{names.length}</b>";
+    let fill = r#"for (const one of [s.note]) if (one !== "") seen.add(one);"#;
+    for (body, shown) in [
+        (format!("{names}@@{change}{count}"), ["1", "2"]),
+        (
+            format!(r#"{names}@@<p>{{names.join(", ")}}</p>{change}{count}"#),
+            ["1", "2"],
+        ),
+        (
+            format!("{names} {fill}@@<b>{{seen.size}}</b>{COPY}"),
+            ["0", "1"],
+        ),
+    ] {
+        let plan = compile_modules(modules("PerSpace", &owner(), &body));
+        let mut app = Harness::install(plan, &[1]).await;
+        let mut answers = Vec::new();
+        for (button, shown) in ["Add", "Write"].into_iter().zip(shown) {
+            app.fire(0, click(button)).await;
+            assert_eq!(app.view(0).one("b").text, shown, "{body}");
+            let refused = app.refusal(2).await;
+            let gets = refused.is_none() && app.receives(2, "Ada").await;
+            answers.push((refused, gets));
+        }
+        assert_eq!(answers[0], answers[1], "{body}");
         app.shutdown().await;
     }
 }

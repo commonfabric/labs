@@ -717,9 +717,7 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
                 let public = columns
                     .into_iter()
                     .flatten()
-                    // A list that nothing changed is public in any order, also if a
-                    // private condition decided that.
-                    .map(|column| (!is_list(&column) && column.1).then_some(column.0));
+                    .map(|column| column.1.then_some(column.0));
                 public.collect::<Vec<_>>()
             }))
         }) else {
@@ -728,7 +726,7 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
         };
         ran += 1;
         gained += usize::from(first[0] != first[1]);
-        if first[0] != second[0] && first[1] == second[1] {
+        if first[0] != second[0] {
             wrong.push(format!("{item}\n  {:?}\n  {:?}", first[0], second[0]));
         }
     }
