@@ -2251,7 +2251,7 @@ export const Note=pattern((_s:PatternState<{}>)=>{
                 &classes,
                 &session,
                 &effects,
-                Some((roles.clone(), creator)),
+                Some(([1; 32], roles.clone(), creator)),
             ));
             assert_eq!(requests.expiry(&world).0, end);
             world.requests = Some(requests.clone());

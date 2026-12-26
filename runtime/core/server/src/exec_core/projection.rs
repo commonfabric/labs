@@ -761,7 +761,7 @@ impl Read<'_> {
                     &self.host.effects,
                     self.host.installations[&self.policy.instance]
                         .creator
-                        .map(|creator| (self.roots.roles.clone(), creator)),
+                        .map(|creator| (self.roots.space, self.roots.roles.clone(), creator)),
                 ))
             });
             if let Some(requests) = &requests {

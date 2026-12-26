@@ -72,6 +72,14 @@ pub struct DerivedRequestKey {
 }
 
 impl DerivedRequestKey {
+    /// Names the response that the same request stored under another sink.
+    pub fn with_sink(self, sink: SinkId, payload: &[u8]) -> Self {
+        Self {
+            digest: request_digest(sink, &[], payload),
+            ..self
+        }
+    }
+
     pub fn row_id(&self, space: &SpaceIdentity) -> [u8; 32] {
         *mint(
             space,

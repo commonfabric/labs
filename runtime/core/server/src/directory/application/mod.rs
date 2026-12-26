@@ -2209,7 +2209,11 @@ impl Execution<'_> {
                     &self.application.effects,
                     self.core.and_then(|core| {
                         let creator = core.instance_creator(Id::from_bytes(policy.instance))?;
-                        Some((SpaceRoles::new(core.store().members()), creator))
+                        Some((
+                            core.space_id(),
+                            SpaceRoles::new(core.store().members()),
+                            creator,
+                        ))
                     }),
                 ));
                 provider_expiry.include(host.expiry(&world));
