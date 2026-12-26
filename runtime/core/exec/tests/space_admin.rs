@@ -2095,6 +2095,30 @@ fn reopening_adopts_the_active_plan_of_each_configured_lineage() {
 }
 
 #[test]
+fn reopening_adopts_the_plan_that_decodes_among_those_never_installed() {
+    let f = Fixture::new("never-installed");
+    let mut store = f.create().into_store().unwrap();
+    let mut plan = handler(3);
+    plan.header.lineage = LineageId([6; 32]);
+    let hash = store.write(|w| w.retain_executable(&plan)).unwrap();
+    store.park().unwrap();
+    // These bytes match their hash, which comes first, and do not decode.
+    let bytes = (0u32..)
+        .map(|n| [encode_executable(&plan).unwrap(), n.to_le_bytes().to_vec()].concat())
+        .find(|bytes| content_hash(bytes) < hash.0)
+        .unwrap();
+    rusqlite::Connection::open(f.0.join("space"))
+        .unwrap()
+        .execute(
+            "INSERT INTO plans (hash, executable) VALUES (?, ?)",
+            (content_hash(&bytes), &bytes),
+        )
+        .unwrap();
+    let running = f.open().running(plan.header.lineage).unwrap();
+    assert_eq!(running.plan_hash, hash);
+}
+
+#[test]
 fn reopening_keeps_source_history_when_a_plan_only_install_changes_the_head() {
     let f = Fixture::new("configured-source");
     let mut store = f.create().into_store().unwrap();

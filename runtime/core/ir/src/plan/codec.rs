@@ -23,6 +23,10 @@ const MAX_ENTRIES: usize = 262_144;
 const MAX_DEPTH: usize = 64;
 const FORMAT_VERSION: u32 = 1;
 
+/// The most bytes from the start of an executable to the end of its header:
+/// the magic bytes, two integers of at most five bytes, and two hashes.
+pub const MAX_HEADER_BYTES: usize = MAGIC.len() + 2 * 5 + 2 * 32;
+
 // Browser install failures report only the rule. Keep large diagnostic
 // payloads out of the result returned by every nested wire reader.
 commonfabric_core_oplib::select_build! {
@@ -177,7 +181,7 @@ pub fn decode_hashed_executable(
 }
 
 /// Reads the lineage from the header of an executable, also of one with a part
-/// that this build cannot decode.
+/// that this build cannot decode. The first `MAX_HEADER_BYTES` are enough.
 pub fn executable_lineage(bytes: &[u8]) -> Result<LineageId> {
     let mut reader = header_reader(bytes).map_err(|error| error.rule)?;
     Ok(reader.decode::<Header>()?.lineage)
