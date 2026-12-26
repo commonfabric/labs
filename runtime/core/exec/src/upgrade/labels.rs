@@ -177,7 +177,9 @@ impl Classes {
     /// Reads apply the rule (LABEL-72), even when it names the current
     /// principal and the migration has none. A default that the installed
     /// plan already gives the row is copied without evidence (LIFE-6).
-    /// A new default, a computed row or a changed rule requires a fresh check.
+    /// A new default, a computed row or a changed rule requires a fresh check,
+    /// but not in a field that has neither a value nor a label in this row. A
+    /// nested field is always checked, because its value is in another field.
     pub fn apply(
         &mut self,
         current: &ExecutablePlan,

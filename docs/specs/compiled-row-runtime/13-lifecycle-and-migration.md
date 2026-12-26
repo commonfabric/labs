@@ -72,7 +72,9 @@ permanent identifiers, and a reader and a writer agree by identifier
   its field and none of the integrity that a write by a principal carries.
   So a new field with a default and an integrity floor needs what a raised
   floor needs. One that is optional and has no default gives an old row no
-  value, and needs nothing.
+  value, and needs nothing. The value of a nested field can already be in the
+  field around it, so a floor of its own always needs what a raised floor
+  needs.
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
