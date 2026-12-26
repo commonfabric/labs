@@ -89,7 +89,7 @@ pub(super) struct Read<'a> {
     pub labels: &'a LabelStore,
     pub policy: &'a BrowserPolicy,
     pub identity: &'a SpaceIdentity,
-    pub revisions: &'a BTreeMap<RelationKey, u64>,
+    pub revisions: &'a revisions::Revisions,
     pub store: &'a Store,
 }
 

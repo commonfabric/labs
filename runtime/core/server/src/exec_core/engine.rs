@@ -743,7 +743,9 @@ impl ExecSpaceCore {
                 image.publish_durable();
             }
         }
-        self.bindings.root = Some(image.sequenced().clone());
+        let changed: Vec<_> = changed.into_iter().collect();
+        self.bindings
+            .advance_root(image.sequenced(), head.batch, &changed);
         Ok(Some(BatchReport {
             durable: commonfabric_core_store::sequencer::SpacePositions {
                 generation: head.generation,
@@ -755,7 +757,7 @@ impl ExecSpaceCore {
                     .map(|(&id, &position)| (id, position))
                     .collect(),
             },
-            changed: changed.into_iter().collect(),
+            changed,
             ..Default::default()
         }))
     }
@@ -798,9 +800,11 @@ impl ExecSpaceCore {
         let state = &mut self.bindings.publication;
         state.changed(image.sequenced(), &report.changed);
 
-        for &(key, _) in &report.changed {
-            self.bindings.revisions.insert(key, report.durable.batch);
-        }
+        self.bindings
+            .advance_root(image.sequenced(), report.durable.batch, &report.changed);
+        self.bindings
+            .revisions
+            .commit(report.durable.batch, &report.changed);
         let space = self.bindings.roots.space;
         if let Some(snapshot) = self.bindings.roots.local.get(&space)
             && let Some(next) =

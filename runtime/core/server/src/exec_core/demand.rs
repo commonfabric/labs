@@ -186,6 +186,59 @@ pub(crate) fn passes_collection<'a>(
     passes
 }
 
+/// Why the server computes every view of a page, so that the browser gets
+/// finished views and not the rows that they read.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Finished {
+    /// A reviewed control needs confirmed view labels and provenance for its
+    /// disclosure set, even on a locally editable root.
+    ReviewedWriter,
+    /// The page opens instances or the server composes its embedded patterns.
+    Parts,
+    /// The page or an embedded pattern shows a value of another instance, which
+    /// the server reads.
+    Instances,
+    /// The instance was not created as the root of its space.
+    NotRoot,
+    /// A field has a scope of its own within a shared row, or a value that each
+    /// person has declares its readers.
+    Private,
+    /// The page has a link, a title or an image, and the kernel checks where
+    /// its address leads.
+    Destination,
+    /// The page requires or provides text that several people edit.
+    TextContract,
+}
+
+/// Lists the reasons that apply to a page of `plan`. Each is examined only when
+/// the caller asks for it.
+pub(super) fn finished(
+    plan: &ExecutablePlan,
+    project_children: bool,
+    reads_members: bool,
+    directory: bool,
+) -> impl Iterator<Item = Finished> {
+    let applies = move |reason: &Finished| match reason {
+        Finished::ReviewedWriter => !plan.interface.reviewed_writers.is_empty(),
+        Finished::Parts => project_children,
+        Finished::Instances => reads_members,
+        Finished::NotRoot => directory,
+        Finished::Private => columns::private(plan),
+        Finished::Destination => checked_destinations(plan),
+        Finished::TextContract => !plan.interface.text_contracts.is_empty(),
+    };
+    let reasons = [
+        Finished::ReviewedWriter,
+        Finished::Parts,
+        Finished::Instances,
+        Finished::NotRoot,
+        Finished::Private,
+        Finished::Destination,
+        Finished::TextContract,
+    ];
+    reasons.into_iter().filter(applies)
+}
+
 /// The directory resolves membership, checked destinations and the endpoints of
 /// captured verbs in the mounted plan's own namespace.
 pub(crate) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
@@ -677,17 +730,15 @@ impl Demand {
         let reads_members = reads_exports || reads_in_parts;
         let shows_exports =
             shows_in_page || shows_in_parts || shows_declared_instance(plan, &mounted, policy);
-        // A reviewed control needs confirmed view labels and provenance
-        // for its disclosure set, even on a locally editable root.
         let opens_parts = opens_parts && shows_members;
-        let projected_only = !plan.interface.reviewed_writers.is_empty()
-            || opens_parts
-            || project_children
-            || reads_exports
-            || directory
-            || columns::private(plan)
-            || checked_destinations(plan)
-            || !plan.interface.text_contracts.is_empty();
+        let projected_only = finished(
+            plan,
+            opens_parts || project_children,
+            reads_members,
+            directory,
+        )
+        .next()
+        .is_some();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.

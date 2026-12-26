@@ -2078,6 +2078,7 @@ impl Execution<'_> {
             .compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
+            self.application.failed(current.dependencies);
             return None;
         }
         Some(current)
@@ -4606,7 +4607,13 @@ async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<(
 /// CLIENT-25. The browser asks for such a page again. A refusal would be final.
 #[tokio::test]
 async fn a_root_and_a_page_with_an_editor_wait_for_a_space_in_use() -> HostResult<()> {
-    foreign_windows(RENAMED, Check::Queued).await
+    let marked = r#"
+import {pattern, handler, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Before">;mine:PerUser<Default<string,"nothing">>};
+const mark=handler<{text:string},State>(({text},s)=>{s.mine=text;});
+export const Note=pattern((s:PatternState<State>)=>({mark:mark(s),title:s.name+" "+s.mine}));
+"#;
+    foreign_windows(marked, Check::Queued).await
 }
 
 #[tokio::test]
@@ -4822,6 +4829,24 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         Ok(parse_lenient(app["instance"].as_str().unwrap(), None)?)
     }
 
+    /// Waits for a change of an open page that `shows` accepts.
+    async fn follow(tab: &mut socket::Socket, shows: impl Fn(&[u8]) -> bool) {
+        let shown = async {
+            loop {
+                let ServerMessage::Frame(frame) = socket::receive(tab).await else {
+                    panic!("the page ended")
+                };
+                if frame.deltas.iter().any(|d| shows(&d.delta)) {
+                    return;
+                }
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, shown)
+            .await
+            .expect("the page did not follow");
+    }
+
     /// Opens pages that the queue delivers while the space of `note` is in use.
     async fn open_queued(
         client: &mut Client,
@@ -4848,10 +4873,26 @@ export const Page=pattern((s:PatternState<State>)=>({
             .replace("EXTRA", &format!("{EDITOR}<i>{{s.name}}</i>"));
         // The first page is the root of the person's home. The space of the last
         // page has no root, so nothing answers its wish, whichever space is in use.
-        for (n, root, wishes, source) in [
-            (20, true, false, SHOWING.replace("EXTRA", "")),
-            (30, false, false, SHOWING.replace("EXTRA", EDITOR)),
-            (40, false, true, wishing),
+        // A page that tests the title opens at once and shows it later.
+        let testing = |extra: &str| {
+            SHOWING
+                .replace("EXTRA", extra)
+                .replace("import {", "import {isUnavailable, ")
+                .replace(
+                    ":s.card.title}",
+                    r#":isUnavailable(s.card.title)?"gone":s.card.title}"#,
+                )
+        };
+        let shows = |bytes: &[u8], title: &str| {
+            let title: Vec<_> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            bytes.windows(title.len()).any(|bytes| bytes == title)
+        };
+        let mut current = "Before nothing".to_string();
+        for (n, root, wishes, tests, source) in [
+            (20, true, false, false, SHOWING.replace("EXTRA", "")),
+            (30, false, false, false, SHOWING.replace("EXTRA", EDITOR)),
+            (40, false, true, false, wishing),
+            (50, false, false, true, testing(EDITOR)),
         ] {
             let (create, saved) = save_source(client, root, n, &source).await?;
             let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":root});
@@ -4891,28 +4932,45 @@ export const Page=pattern((s:PatternState<State>)=>({
             let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
             let held = shared.turn(space(note)?).await?;
             let reply = exchange(&mut tab, subscribe.clone()).await;
-            let ServerMessage::Refusal(refusal) = &reply else {
-                panic!("page {n}: {reply:?}")
-            };
-            assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
-            if wishes {
-                assert_eq!(refusal.reason, Refusal::Refused);
-                continue;
-            }
-            assert!(
-                matches!(refusal.reason, Refusal::Busy { .. }),
-                "page {n}: {reply:?}"
-            );
-            drop(held);
+            if tests {
+                assert!(
+                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, "gone")),
+                    "page {n}: {reply:?}"
+                );
+                drop(held);
+                follow(&mut tab, |delta| shows(delta, &current)).await;
+            } else {
+                let ServerMessage::Refusal(refusal) = &reply else {
+                    panic!("page {n}: {reply:?}")
+                };
+                assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
+                if wishes {
+                    assert_eq!(refusal.reason, Refusal::Refused);
+                    continue;
+                }
+                assert!(
+                    matches!(refusal.reason, Refusal::Busy { .. }),
+                    "page {n}: {reply:?}"
+                );
+                drop(held);
 
-            // The same request succeeds on the same connection.
-            let reply = exchange(&mut tab, subscribe).await;
-            let title: Vec<_> = "Before".encode_utf16().flat_map(u16::to_le_bytes).collect();
-            assert!(
-                matches!(&reply, ServerMessage::First(first)
-                    if first.rows.windows(title.len()).any(|bytes| bytes == title)),
-                "page {n}: {reply:?}"
-            );
+                // The same request succeeds on the same connection.
+                let reply = exchange(&mut tab, subscribe).await;
+                assert!(
+                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, &current)),
+                    "page {n}: {reply:?}"
+                );
+            }
+
+            // From then on, the page follows what its reader stores there.
+            let mark = parse_lenient(&format!("{note}/mark"), None)?;
+            let args = json!({"text":format!("mark{n}")});
+            let marked = client
+                .call(&mark, args, [n + 4; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(marked["status"], "committed", "{marked}");
+            current = format!("Before mark{n}");
+            follow(&mut tab, |delta| shows(delta, &current)).await;
         }
         Ok(())
     }

@@ -115,7 +115,7 @@ pub(super) async fn instance(
 
 /// Sends an event again for as long as another turn holds a provider's space.
 /// The server says when.
-async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
+pub(super) async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
     loop {
         let reply = invoke(owner, request.clone()).await;
         let Outcome::Busy { retry_after_ms } = reply.outcomes[0].kind else {
@@ -270,7 +270,7 @@ async fn removing_a_collection_owner_only_blocks_the_borrower() {
     server.stop().await;
 }
 
-fn alice() -> Label {
+pub(super) fn alice() -> Label {
     Label {
         confidentiality: vec![vec![Atom::User(did(&id(1)))]],
         ..Default::default()
@@ -333,13 +333,13 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-struct FieldReference {
-    target: Space,
-    server: Server,
+pub(super) struct FieldReference {
+    pub target: Space,
+    pub server: Server,
     provider: Space,
     list: PlanLock,
     plan: [u8; 32],
-    consumer: Space,
+    pub consumer: Space,
     page: PlanLock,
 }
 
@@ -348,7 +348,7 @@ impl FieldReference {
         open(&self.server, viewer, self.consumer, &self.page).await
     }
 
-    async fn writer(&self) -> Socket {
+    pub(super) async fn writer(&self) -> Socket {
         let writer = socket::authenticate_url(format!("ws://{}/ws", self.server.addr), 1).await;
         socket::subscription(
             writer,
@@ -361,7 +361,7 @@ impl FieldReference {
         .0
     }
 
-    async fn write(&self, writer: &mut Socket, n: u8, handler: &str) {
+    pub(super) async fn write(&self, writer: &mut Socket, n: u8, handler: &str) {
         let mut write = event(self.provider, n, SpaceVerbId::Leave, vec![0; 4], None);
         write.handler = self.list.handlers.active[handler];
         write.plan = Some(self.plan);
@@ -436,7 +436,7 @@ export const Page = pattern((s:PatternState<{title:Text}>)=>({
 }));
 "#;
 
-async fn field_reference(
+pub(super) async fn field_reference(
     dir: &Path,
     edge_label: Label,
     field_label: Option<Label>,
@@ -9843,6 +9843,69 @@ const mark = handler<{text:string},State>(({text},s)=>{s.mine=text;});
 export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine, mark:mark(s)}));
 "#;
     reads_after_a_restart(note, "mark", ["first marked", "first nothing"]).await;
+}
+
+/// Each person has a text of their own in the note. An open page follows the text
+/// of its reader and no other one, also if it could not show the note at first.
+#[tokio::test]
+async fn an_open_page_follows_what_its_reader_stores_in_another_instance() {
+    const MARKED: &str = r#"
+import {handler,pattern,type Default,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+type State = {title:string;mine:PerUser<Default<string,"nothing">>};
+const mark = handler<{text:string},State>(({text},s)=>{s.mine=text;});
+export const Page = pattern((s:PatternState<State>)=>({title:s.title+" "+s.mine, mark:mark(s)}));
+"#;
+    for editing in [false, true] {
+        each_front(move |rooted, elsewhere| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let page = guarded(front_page(editing));
+            let mut front = Front::new(dir.path(), &page, MARKED, rooted, elsewhere).await;
+            front.show_note(20).await;
+            let mut owner = front.server.connect(1).await;
+            let place = front.spaces[1];
+            if elsewhere {
+                commit(&mut owner, place, 30, SpaceVerb::Revoke(person(2))).await;
+            }
+            let (mut first, page) = front.read(1).await;
+            assert_value(&page.rows, text("first nothing"));
+            let (mut second, page) = front.read(2).await;
+            let seen = if elsewhere { "gone" } else { "first nothing" };
+            assert_value(&page.rows, text(seen));
+            let grant = SpaceVerb::Grant(person(2), Role::Writer);
+            commit(&mut owner, place, 31, grant).await;
+            if elsewhere {
+                page_shows(&mut second, "first nothing").await;
+            }
+
+            let mut other = front.server.connect(2).await;
+            for n in 0..2 {
+                let [one, two] = ["one", "two"].map(|name| format!("{name}{n}"));
+                send_text(&mut owner, front.note, "mark", &one, 40 + n).await;
+                page_shows(&mut first, &format!("first {one}")).await;
+                send_text(&mut other, front.note, "mark", &two, 50 + n).await;
+                // The first message that the change of the other person could
+                // have caused is among those before this one.
+                let shown = async {
+                    loop {
+                        let ServerMessage::Frame(frame) = socket::receive(&mut second).await else {
+                            panic!("the page ended")
+                        };
+                        let has = |title: &str| {
+                            let title = text(&format!("first {title}"));
+                            let mut deltas = frame.deltas.iter();
+                            deltas.any(|d| contains_value(&d.delta, title.clone()))
+                        };
+                        assert!(!has(&one), "a text of another person");
+                        if has(&two) {
+                            return;
+                        }
+                    }
+                };
+                timeout(LIMIT, shown).await.expect("the reader's own text");
+            }
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

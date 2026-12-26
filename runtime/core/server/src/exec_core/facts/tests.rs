@@ -1,0 +1,205 @@
+//! Checks the facts about small patterns that differ in one respect.
+
+use super::*;
+use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
+
+/// Returns the page of a pattern with a list `s.items` and some handlers.
+/// `body` is what it draws.
+fn page_of(body: &str) -> Page {
+    let source = r#"
+import {type Default, type BlobRef, handler, type InstanceRef, members, pattern, type PatternState, type PerSession, UI} from "@commonfabric/pattern-language";
+interface Item { title: string; done: Default<boolean, false>; counter?: InstanceRef<{ value: number }>; }
+interface State {
+  items: Default<Item[], []>;
+  address: Default<string, "">;
+  draft: PerSession<Default<string, "">>;
+}
+const toggle = handler<{ item: Item }, State>(({ item }, s) => {
+  if (s.items.includes(item)) item.done = !item.done;
+});
+const copy = handler<{ item: Item }, State>(({ item }, s) => {
+  s.address = `${item.counter?.value ?? 0}`;
+});
+const clear = handler<void, State>((_, s) => {
+  for (const item of s.items.filter((item) => item.done)) s.items.remove(item);
+});
+const name = handler<{ title: string }, State>(({ title }, s) => {
+  if (!s.items.some((item) => item.title === title)) s.address = title;
+});
+const stamp = handler<void, State>((_, s, context) => { s.address = `${context.time}`; });
+const attach = handler<{ files: { file: BlobRef; name: string }[] }, State>((_, s) => { s.address = "file"; });
+const draft = handler<{ value: string }, State>((e, s) => { s.draft = e.value; });
+export const Entry = pattern((s: PatternState<State>) => {
+  const press = toggle(s);
+  const read = copy(s);
+  const find = name(s);
+  return { [UI]: <main>BODY</main> };
+});"#
+        .replace("BODY", body);
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source)].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let hash = commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes)
+        .unwrap()
+        .1;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("root.plan");
+    std::fs::write(&file, &compiled.plan_bytes).unwrap();
+    let assets = PlanAssets::load(&[file]).unwrap();
+    let lock = compiled.updated_lock;
+    let view = ViewId(lock.views.active["entry#Entry.[UI]"]);
+    page(&assets, hash, &lock, view).unwrap()
+}
+
+#[test]
+fn a_page_with_rows_of_the_space_needs_no_finished_view() {
+    let page = page_of("{s.items.map((item) => <p>{item.title}</p>)}");
+    assert!(page.finished.is_empty());
+    assert!(!page.joined);
+    assert!(page.views.values().all(View::follows_from_rows));
+    assert_eq!(page.lists.len(), 1);
+    assert_eq!(page.lists[0].bound, None);
+}
+
+#[test]
+fn only_slices_with_literals_bound_a_list() {
+    for (list, bound) in [
+        ("s.items.slice(0, 3)", Some(3)),
+        ("s.items.slice(10, 15)", Some(5)),
+        ("s.items.slice(0, 9).slice(2, 4)", Some(2)),
+        ("s.items.slice(-0.5)", None),
+        ("s.items.slice(-0.5, 3)", Some(3)),
+        ("s.items.slice(-5, 2)", Some(2)),
+        ("s.items.slice(-4)", Some(4)),
+        ("s.items.slice(-5, -2)", Some(3)),
+        ("s.items.slice(0, -1)", None),
+        ("s.items.slice(4)", None),
+        ("[...s.items.slice(0, 3), ...s.items]", None),
+        ("[...s.items.slice(0, 3), ...s.items.slice(0, 2)]", Some(5)),
+    ] {
+        let page = page_of(&format!(
+            "{{({list}).map((item) => <p>{{item.title}}</p>)}}"
+        ));
+        assert_eq!(page.lists[0].bound, bound, "{list}");
+    }
+}
+
+#[test]
+fn a_link_finishes_the_page_but_only_its_own_view_needs_that() {
+    let page = page_of("<a href={s.address}>Open</a>{s.items.map((item) => <p>{item.title}</p>)}");
+    assert_eq!(page.finished, [Finished::Destination].into());
+    let list = &page.views[&page.lists[0].view];
+    assert!(list.reads_rows && list.follows_from_rows());
+    let linked = page.views.values().filter(|view| !view.follows_from_rows());
+    assert_eq!(
+        linked.map(|view| view.needs.clone()).collect::<Vec<_>>(),
+        [BTreeSet::from([Need::Destination])]
+    );
+}
+
+#[test]
+fn a_link_holds_back_what_a_control_changes_in_the_same_view() {
+    let page = page_of(
+        r#"<a href={s.address}>{s.draft}</a><input value={s.draft} onChange={draft(s)} />"#,
+    );
+    let [control] = page.controls.as_slice() else {
+        panic!("{:?}", page.controls)
+    };
+    assert_eq!(control.shown, Shown::None);
+    assert_eq!(control.held_by, [Need::Destination].into());
+}
+
+#[test]
+fn a_stored_text_in_a_text_field_follows_from_the_row() {
+    let page = page_of("{s.items.map((item) => <input value={item.title} />)}");
+    let needs: BTreeSet<_> = page.views.values().flat_map(|view| &view.needs).collect();
+    assert_eq!(needs, [&Need::TextField].into());
+    assert!(page.views.values().all(View::follows_from_rows));
+}
+
+#[test]
+fn a_value_of_another_instance_does_not_follow_from_the_row_that_names_it() {
+    let page = page_of("{s.items.map((item) => <p>{item.counter?.value ?? 0}</p>)}");
+    assert_eq!(page.finished, [Finished::Instances].into());
+    let list = &page.views[&page.lists[0].view];
+    assert_eq!(list.needs, [Need::Instances].into());
+    assert!(!list.follows_from_rows());
+}
+
+#[test]
+fn the_members_of_the_own_space_need_no_other_instance() {
+    let page = page_of("<p>{members().length}</p>");
+    assert!(page.views.values().all(View::follows_from_rows));
+}
+
+#[test]
+fn a_control_belongs_to_the_step_that_its_handler_needs() {
+    for (control, step, shown, tab) in [
+        (
+            r#"<input value={s.draft} onChange={draft(s)} />"#,
+            Step::Predicted,
+            Shown::All,
+            true,
+        ),
+        (
+            "<button onClick={clear(s)}>Clear</button>",
+            Step::WholeList,
+            Shown::All,
+            false,
+        ),
+        (
+            "<button onClick={stamp(s)}>Stamp</button>",
+            Step::Time,
+            Shown::Unread,
+            false,
+        ),
+        (
+            "<cf-file oncf-files={attach(s)} />",
+            Step::Server,
+            Shown::Unread,
+            false,
+        ),
+        (
+            r#"<button onClick={() => find({ title: "Milk" })}>Name</button>"#,
+            Step::Lookup,
+            Shown::Unread,
+            false,
+        ),
+        (
+            "{s.items.map(item => <button onClick={() => press({ item })}>Tick</button>)}",
+            Step::Rows,
+            Shown::All,
+            false,
+        ),
+    ] {
+        let body = r#"<p>{s.draft}</p>{s.items.map(item => <p>{`${item.done}`}</p>)}"#;
+        let page = page_of(&format!("{body}{control}"));
+        let [found] = page.controls.as_slice() else {
+            panic!("{control}")
+        };
+        assert_eq!(
+            (found.step, found.shown, found.tab),
+            (step, shown, tab),
+            "{control}"
+        );
+    }
+}
+
+#[test]
+fn a_control_that_copies_an_export_needs_the_server() {
+    let page =
+        page_of("{s.items.map(item => <button onClick={() => read({ item })}>Copy</button>)}");
+    assert_eq!(page.controls[0].step, Step::Server);
+}
