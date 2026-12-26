@@ -1,12 +1,13 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 05:33 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** includes `#11483`, `#11536`, `#11537` (`#11539` runtime-layers second-look docs open) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
+> **Last updated:** 2026-12-26 05:50 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** includes `#11483`, `#11536`, `#11537` (`#11539` runtime-layers second-look docs open) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **W4 — Done:** `#11434` (`94047ed983`) + **`#11535`** (`7bebedc045`, branch-page privacy fix) — both **CI + Cubic green**, in joint complete run `51931727427`.
-> - **W3 — Done:** **`#11400`** (`c1f913b27d`), **`#11402`** (`68ad010433`), **`#11511`** (`43bd839952`, WASM -357 B, 211/211 plans identical) — all **CI + Cubic green**, queued for next complete run.
-> - **W5 — Done:** **`#11534`** (`codex/sorted-window`, `f9ba0bc2a2`, SIDE-532) — **2,001 -> 1 row** cold-open hydration (**2,001 -> 21** w/ 20 visible rows; WASM +191 B = 642,008 B), 158 server + 48 wire + 428 exec tests passed (normal & `CF_CHECK_LOADS=1`), `bench-pages` passed, CI running, 5.5 GB target removed.
-> - **Running (5 slots):** **W1** (`codex/typed-field-check`), **W2** (`#11393`/`#11387`/`#11389`), **W6** (`#11512` + `show-changes-at-once` Step 1), **W7** (`#11490`/`#11351`/`#11509`), **W8** (`#11294` + `#11187`/`#11301`/`#11398`).
+> - **W4 — Done:** `#11434` (`94047ed983`) + **`#11535`** (`7bebedc045`, branch-page privacy fix) — both **CI + Cubic green**, in joint complete run `51931727427` (`clippy`, `previous deployment`, `rust 1/2` passed; 4 jobs finishing).
+> - **W3 — Done:** **`#11400`** (`c1f913b27d`), **`#11402`** (`68ad010433`), **`#11511`** (`43bd839952`, WASM -357 B, 211/211 plans identical) — all **CI + Cubic green, 0 open comments**, queued for next complete run.
+> - **W5 — Done:** **`#11534`** (`codex/sorted-window`, `f9ba0bc2a2`, SIDE-532) — **2,001 -> 1 row** cold-open hydration (**2,001 -> 21** w/ 20 visible rows; WASM 642,008 B), **CI + Cubic green, 0 open comments**, queued for next complete run.
+> - **W1 — Done:** **`#11538`** (`codex/typed-field-check`, `7dca01abf0`) — cuts typed-character row loads in half (**20,004 -> 10,004** at 10k rows; **2,004 -> 1,004** at 1k; **204 -> 104** at 100), 77 `CF_CHECK_LOADS=1` tests + 4 new behavior tests + `cf-review` passed, 3.9 GB target removed.
+> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W6** (`#11512` + `show-changes-at-once` Step 1), **W7** (`#11490`/`#11351`/`#11509`), **W8** (`#11294` + `#11187`/`#11301`/`#11398`), **W9** (`bench-pages` row-load profiling + new structural perf fix for SIDE-428 / 322-row floor).
 
 ---
 
@@ -417,8 +418,8 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
 | Indexed record lookups, kept lists, point-read `includes`, 27-page bench | **Merged** | `#11457`, `#11465`, `#11503`, `#11528` | O(1) lookups on record lists and reliable row-count regression tracking across 27 real patterns |
-| Selected row alongside sorted window (SIDE-532) | **PR Open — CI running (W5)** | `#11534` (`f9ba0bc2a2`) | Cold-open hydration: **2,001 -> 1 row** (**21** w/ 20 visible rows; **23** w/ off-window selection; WASM 642,008 B) |
-| Skip loading all lists on keystroke (`typed-field-check`) | **In Progress (W1)** | `codex/typed-field-check` | Cuts **86 ms off every typed character** in a 10,000-message room |
+| Selected row alongside sorted window (SIDE-532) | **CI + Cubic Green (W5)** | `#11534` (`f9ba0bc2a2`) | Cold-open hydration: **2,001 -> 1 row** (**21** w/ 20 visible rows; **23** w/ off-window selection; WASM 642,008 B) |
+| Skip loading all lists on keystroke (`typed-field-check`) | **PR Open (W1)** | `#11538` (`7dca01abf0`) | Cuts keystroke row loads in half (**20,004 -> 10,004** at 10k rows; **2,004 -> 1,004** at 1k; **204 -> 104** at 100) |
 | Evaluator steps + cheaper style check + repaint changed parts | **In Progress (W2)** | `#11393`, `#11387`, `#11389` | **15–26% fewer instructions** on every button press on the heaviest pages |
 | Wake spaces without decoding old sources / every stored plan | **In Progress (W3)** | `#11400`, `#11402` | Cold spaces open much faster without scanning historical save sources or unrelated plans |
 | Multi-condition filter via single index | **Next (Wave 2)** | `#11519` (builds on `#11534`) | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
@@ -427,7 +428,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Compose each linked instance once per read (SIDE-553) | **Next (Wave 2)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
 | Skip old text edits on page load / press (`keep-view-results`) | **Next (Wave 2)** | `claude/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
 | Faster index rebuilds, append position, saves during imports | **Next (Wave 2)** | `#10976`, `#11448`, `#11266`, `keep-append-position`, `one-change-entry` | 10× faster text-index rebuild, 3× faster list appends after edits, unblocked saves during imports |
-| New structural perf fixes from `bench-pages` (SIDE-428, SIDE-426, 322-row floor, `label_dict` 5× reads) | **Planned (Wave 2/3)** | New PRs after Wave 1 | Slashes `lunch-poll` 1,731-row fan-out, card re-reads, and `counter` 322-row load / 22-row press floors |
+| New structural perf fixes from `bench-pages` (SIDE-428, SIDE-426, 322-row floor, `label_dict` 5× reads) | **In Progress (W9)** | `codex/perf-cut-row-reads` | Profiling & slashing `lunch-poll` 1,731-row fan-out, card re-reads, and `counter` 322-row load / 22-row press floors |
 | Cache immutable plans in browser | **Waiting on Q7** | `#11373` | Cuts repeat page-load wire bytes by ~71% |
 
 ---
