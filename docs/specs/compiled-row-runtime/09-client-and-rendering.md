@@ -301,6 +301,11 @@ that a reader can skip
 A `subscribe` may also carry the flag `once`
 ([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
 and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)).
+A page does not know the plan of an instance that it shows (CLIENT-41), so a
+`subscribe` may name the export `[UI]` instead of a view. The server then
+chooses the view that a page shows for that instance, `first` states it, and the
+request is refused if the instance has none. It also says whether a private
+value selected the instance.
 Under the feature `replica`, a `subscribe` may carry the hold's kind, the
 plan hash and the generation and positions the client holds, an extent, and
 the flag `held`, and a `window` may carry an extent
@@ -413,11 +418,27 @@ states what a committed outcome and a refusal carry:
 | `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments or runs through another handler (CALL-8), as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
-  sends that event again, and after it every later event it had sent to the
-  space, in order and with the same client event identifiers. An event the
-  server had already admitted returns its recorded outcome. The server
-  answers `busy`, and not a refusal, to an event that depends on one it
-  answered `busy`.
+  sends that event again, with the same client event identifier. For five
+  seconds after the outcome, and in the last second of the stated time, each
+  later event of the same space waits with it, so that a short delay changes no
+  order. In between, the client sends each later event that can run before every
+  event that waits (CLIENT-139). The others keep waiting. When the stated time
+  has passed, the client sends the events that wait in the order in which the
+  person made them. An event the server had already admitted returns its
+  recorded outcome. The server answers `busy`, and not a refusal, to an event
+  that depends on one it answered `busy`. An event that waits delays no event to
+  another space, also while the client asks for outcomes after a reconnection
+  (CALL-18). A stated time ends with its connection, because the server can have
+  been restarted to repair what the event waited for. On a new connection the
+  client sends the events and opens the views that were `busy` at once. Once an
+  event has had no outcome for ten seconds, the shell names its space, or the
+  person's home while the server cannot open that (SERVER-65). It says how many
+  events wait, and whether the server cannot open the named space now. If it
+  can, the text says that the space is busy or waits for another space, because
+  a `busy` does not name the space that an event waits for. A person can discard
+  the oldest one there. The client then removes that event and its dependents as
+  after a refusal, and sends the others. The server can have committed a
+  discarded event before the discard, and the page then shows its result.
 - **CLIENT-136.** The shell sends a gesture's events at most 16 ahead of what
   the server has read. The server reads the messages of a session in the
   order they were sent, so a reply to an event shows that it has read every
@@ -428,14 +449,18 @@ states what a committed outcome and a refusal carry:
   server holds 32 unread messages for a session, and ends the session with
   `restart` when another arrives. A page that closes first sends as many of
   its waiting events as fit into these 32 beside the messages that close its
-  views. Events beyond that are lost with the page.
+  views. Events beyond that are lost with the page, and so are those that wait
+  after a `busy` and those without a connection. While the page holds such an
+  event of a person, the shell lets the browser ask them before they leave.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget, or when a space that the view
   reads, such as the viewer's home, is in use or cannot be read at the
   moment. The client keeps what it shows, marks the view as loading, and
   asks again after the stated time. A `busy` that names the `subscribe` of
   an open view ends that view, for example because its space moves to
-  another server. The client then subscribes again in the same way.
+  another server. The client then subscribes again in the same way. A page
+  whose own space the server cannot open asks again until it opens, and says
+  so after ten seconds.
 - **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
   naming the plans it holds, and the `first` message carries the new plan.
   Views whose template hash changed are mounted again. The client does not
@@ -608,8 +633,30 @@ instance of the sub-pattern's template per item.
   place. The rest of the page is drawn, and the place shows a short text. The
   text is the same whether the instance is missing, refused or failed, and the
   surrounding pattern cannot read it. The server also draws no instance inside
-  itself, at any depth, and at most 12 levels of instances and sub-patterns.
-  The place where such a chain ends shows the same text.
+  itself, at any depth, and no chain of instances and sub-patterns past the
+  limit of XSPACE-59. The place where such a chain ends shows the same text.
+  In a session with the feature `parts` (CONN-5), the server draws none of
+  these instances. In the place of each reference it sends the canonical
+  address of the instance, with its server, its space and the instance, and a
+  mark: the page opens the instance, or it asks the person first. The
+  page opens the instance with a subscription at that address, and the server
+  that stores the instance decides there what the person receives. The address
+  carries the labels of the reference, so a person who may not read the
+  reference gets no address. A person who may read it gets the address also when
+  the instance is deleted, or is one that they may not read.
+  The delivery does not list these places. A place whose reference has no
+  address shows the same text, except for an optional reference that is absent,
+  whose place stays empty.
+  If the instance's pattern shows who is present, opening it tells the readers
+  of its space that the page has the reference. The page then opens it without
+  asking only if those readers may read everything that selected the place: the
+  reference, the rows and regions that hold it, and the values that a
+  sub-pattern received. If nobody sees who opens the instance, the page opens
+  it.
+  The mark also says whether a private value selected the place. The
+  subscription for the instance repeats this, because the instance can show
+  others. Its page opens those without asking only if nobody sees who opens
+  them.
 
 ### Pending events
 
@@ -633,6 +680,28 @@ the only source of confirmed state.
   something this handler read, including rows they created. Those are the
   event's dependencies, and they are sent with it. An event does not depend
   on a pending event it read nothing from.
+- **CLIENT-139.** An event can run before an earlier one of the same space if
+  neither handler can change what the other reads or changes. The core decides
+  this from what the plan states of the two handlers, which its verifier has
+  checked ([Declared
+  effects](03-compiler-and-plan.md#label-derivations-and-declared-effects)): the
+  lists and fields that they read and write. It compares no single rows, so two
+  changes of the same field are dependent also in different rows. The plan does
+  not state which rows a handler changes. Once it does, the comparison can
+  become finer. The core does not run the handlers for this, because the browser
+  cannot run most handlers that write stored rows. It counts two events as
+  dependent if the plan does not tell. This is so if a handler sends another
+  event, creates an instance, or changes a field that a policy of the plan
+  names. It is also so if the event belongs to an instance that the page shows
+  inside another one, if it goes to a verb of another instance, for an edit of a
+  text, and for an event that was kept from before the page was loaded again.
+  Events of two instances are dependent if one of them uses values of another
+  instance. Two events that both ask for an effect outside of the server
+  (EFFECT-1) are dependent. What the earlier event starts after its commit, such
+  as an event of a `once` call or a change of a computed value, does not count.
+  The later event then runs before it, as an event of another person can. With
+  each event the core tells the host which of the earlier pending events it can
+  run before.
 - **CLIENT-45.** When a frame changes a row that a pending event's handler
   read, the core runs that handler again on the new visible state, and then
   the pending events after it. A pending event is never carried forward as a
@@ -712,31 +781,37 @@ to typed text (CLIENT-65) or behind another gesture, and has no event yet. The
 control pulses, or fades under the reduced motion preference, and gets
 `aria-busy`. A form's gesture marks the button or the field that submitted it.
 The control gets no mark if the core's reply to the gesture contained a change
-of the page, if the control supplies a pending display value, if its template
-sets `aria-busy`, or if the component already shows the change, as a text field
-and a set of tabs do. The mark ends with a reply of the core that changes the
-page, the outcome of the event, the end of a gesture that made no event, a
-refusal by the page or the core, or the end of the view. A busy reply and a lost
-connection keep the mark of an event, because it is still open. A reviewed
-control gets it only from its own event, after a separate confirmation if it
-needs one. The mark says that a gesture has no answer yet and nothing about its
-result, so CLIENT-51 holds.
+of the page, if the page shows the gesture's pending display value, if its
+template sets `aria-busy`, or if the component already shows the change, as a
+text field and a set of tabs do. The mark ends with a reply of the core that
+changes the page, the start of the pending display, the outcome of the event,
+the end of a gesture that made no event, a refusal by the page or the core, or
+the end of the view. A busy reply and a lost connection keep the mark of an
+event, because it is still open. A reviewed control gets it only from its own
+event, after a separate confirmation if it needs one. The mark says that a
+gesture has no answer yet and nothing about its result, so CLIENT-51 holds.
 
 ### Pending display values
 
-An ordinary template can supply [pending display values](../../common/patterns/compiled.md#show-a-pending-action)
-for a submission that needs the server. The host selects only the strings
-already supplied by the template and its checked holes. The scope is the
-mounted pattern, excluding nested pattern slots. A preview can replace
-ordinary text and the declared pressed states. It cannot affect a trusted
-surface, event arguments, editor contents, or the state used to run a
-subsequent handler. After any required confirmation the host may show the
-preview as soon as it posts the gesture to the worker. If the worker returns
-no event, the host removes the preview. A second gesture conflicts with a
-pending preview only once it has an event ID.
-A busy reply keeps the submission pending. Settlement, unmount, or session
-interruption removes the preview. Ordinary handler prediction and dependency
-tracking still follow CLIENT-42 through CLIENT-51.
+An ordinary template can supply [pending display
+values](../../common/patterns/compiled.md#show-a-pending-action) for a
+submission that needs the server. The host selects only the strings already
+supplied by the template and its checked holes. The scope is the mounted
+pattern, excluding nested pattern slots. A preview can replace ordinary text
+and the declared pressed states. It cannot affect a trusted surface, event
+arguments, editor contents, or the state used to run a subsequent handler.
+After any required confirmation the host may show the preview as soon as it
+posts the gesture to the worker. The preview has the values that the view shows
+at that moment, after the effects of the person's earlier gestures that the
+core has applied. A gesture that was confirmed separately keeps the values of
+the moment of the gesture, and gets no preview if they have changed since. A
+gesture whose preview has not started has the ordinary sign, also while it
+waits for the core's first frame (CLIENT-59). The sign does not come back if
+the preview is removed before the outcome of the event. If the worker returns no event, the host
+removes the preview. A second gesture conflicts with a pending preview only
+once it has an event ID. A busy reply keeps the submission pending. Settlement,
+unmount, or session interruption removes the preview. Ordinary handler
+prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
 
 ### A shared editor
 
@@ -887,7 +962,11 @@ server's durable store (DATA-24).
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft. If the person has
-  changed the same field since, the later change stays. A client can lack
+  changed the same field since, the later change stays. A component that keeps
+  its draft itself, such as `cf-message-input`, follows the same rule and shows
+  a returned draft beside the later text. It gets the draft back also when the
+  client refuses the press before it makes an event. A draft whose component
+  has left the page by then is lost. A client can lack
   stored rows that the handler reads, and its own run could then write
   another value or none. The committed outcome therefore comes with the
   values that the server's run wrote to session-scope fields, and the client
@@ -981,6 +1060,12 @@ require.
   gesture is handled if the core still has its row and its control, as
   after any update that arrives just before a press.
 
+  Gestures on the applied list enter the core in the order in which the
+  person made them. A separate confirmation opens when the turn of its
+  gesture comes. Later gestures, such as text typed after it, wait until the
+  person answers or cancels it, or the connection breaks. Until then a field
+  shows the typed text.
+
   A `subscribe` says whether the client needs this change list. It asks
   only for the first view of a worker that has rendered nothing yet, and
   only where the server confirmed `first-drawing`
@@ -1071,7 +1156,16 @@ the server and in the browser.
   file that was stored, each with its receipt. The progress of an upload
   is the control's own display and is no state of the pattern. A file
   whose upload is refused is left out, the control shows why, and no
-  event is sent where none was stored. An element that shows a file
+  event is sent where none was stored.
+  The control also has a field for the web address of a picture, which the
+  server downloads and stores (EFFECT-76). The pattern then receives the
+  same event as for one picked file, with a name that says only the type of
+  the picture. The host draws the field and sends the address to the server
+  itself. A pattern cannot fill the field, read it or submit it: no attribute
+  or property names it, and an element around the control receives no event
+  that tells what the person types or pastes. The server requests what the
+  field holds, so a pattern that could write there could send row data to
+  any host. An element that shows a file
   takes a `BlobRef` (LANG-124). The host fetches the bytes (EFFECT-59)
   and gives the element an object location that lasts as long as the
   element. It puts in the page no location that names the bytes or
@@ -1082,7 +1176,8 @@ the server and in the browser.
   as soon as the view is drawn, so an address there could carry row data
   to its host with no act of the person. A space takes no new plan whose
   `src` holds text, and the renderer never writes one. A picture elsewhere
-  is shown as an outside link, or stored first.
+  is shown as an outside link, or stored first by the person who adds its
+  address to a file control.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -1216,6 +1311,25 @@ collaboration were compared against the real-time targets:
   that the person did after it commits. A repeated activation ends without a
   message if that answer commits or refuses the first one, and the control is
   then gone or discloses something else. After any other answer it is refused.
+  A direct activation gives evidence only of what the person could see, so the
+  browser tests the page when a pointer or a key goes down, and at a click
+  without either, as a screen reader sends it. The drawn text of the pressed
+  control and each disclosed value has to be legible (at least 8 pixels high,
+  and at least 40% of its color not lost to transparency or to what lies over
+  it), neither mirrored nor upside down, and not cut off. All of this is judged
+  as `transform` draws it, so a turned or scaled page is no obstacle. The pulse of a control that waits for the server does
+  not count as a loss of color. The control has to be in the window. If it is
+  only scrolled away, the page scrolls to it and asks for another press. A
+  disclosed value outside of the control may be scrolled away. A change of a
+  disclosed value while the pointer or the key is down cancels the press. If a
+  value from the core replaces what the person entered into a disclosed field,
+  that is a change too. A value that waits (CLIENT-11) is a change once the
+  field shows it. Other text and other rows may change at any time. The message
+  says which of these happened. A control or a value that has just appeared or
+  changed needs no wait before a press. Text in the color of its background is
+  not recognized. If the pattern's label of a control leaves out a disclosed
+  value that the control shows, the renderer adds the value to the accessible
+  description.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -1574,9 +1688,11 @@ collaboration were compared against the real-time targets:
   `me` shows a role that does not admit the act. A guest frame holds no
   such control and opens no such surface. The shell then sends the
   control's event to the verb it is bound to: for `create` a reference
-  to the new root and the subjects that were granted, for `grant` and
-  `revoke` the subject and the role, and for the others an event with
-  no argument. That event is a step of a run (SHARE-18) and is sent
+  to the new root and the subjects that were granted, and, if the verb's
+  event has an optional `texts` list of `id` and `value`, each text
+  that the run gave an input of the new root. For `grant` and `revoke` it
+  sends the subject and the role, and for the others an event with no
+  argument. That event is a step of a run (SHARE-18) and is sent
   once. Where the act ends the person's role in the space that holds the
   pattern's instance, the step comes before the act, and in every other
   case after it. The event's arguments are arguments a client supplied
@@ -2124,12 +2240,19 @@ run in a native application in place of a browser.
 - **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
   one frame at the median, measured from the DOM event to the element
   change, with the server's answer delayed by the injected round trip.
-- **T-CLIENT-19. Outcomes.** A `busy` outcome for the first of three events:
-  all three commit once, in order, after the stated time, and the screen
-  keeps the predictions meanwhile. A `fault` outcome removes the event and
-  its dependents and is not sent again. A `plan-changed` outcome loads the
-  new plan in one request, mounts the changed views again, and leaves the
-  refused action unapplied with a message to the person.
+- **T-CLIENT-19. Outcomes.** A `busy` outcome for the first of three events: all
+  three commit once, in order, after the stated time, and the screen keeps the
+  predictions meanwhile. If the connection is lost before that time, they are
+  sent at once on the next one. A `fault` outcome removes the event and its
+  dependents and is not sent again. A `plan-changed` outcome loads the new plan
+  in one request, mounts the changed views again, and leaves the refused action
+  unapplied with a message to the person. A first event waits because its
+  handler reads a home that cannot be opened. A later one that ticks an entry of
+  a list in the same space commits meanwhile, and another person sees the tick.
+  One that changes a title waits for the first, because the first reads that
+  title, and so does one that publishes a title which a waiting event has
+  changed. They commit in order when the home has opened. A `once` call that the
+  first event starts does not delay the tick.
 
 - **T-CLIENT-21. Two editors.** Two browsers type into one text field at
   the same offset and at different offsets, with one of them delayed by a
@@ -2169,8 +2292,12 @@ run in a native application in place of a browser.
   zero pre-flight messages. A scripted activation supplies no proof.
   Changing the disclosed title while the pointer or Space key is down
   cancels the press without signing or clearing the draft. A new press
-  succeeds. A press right after typing, before the server has answered,
-  commits the text that stood on the page at the press, and a letter typed
+  succeeds at once. A press on a control that is covered, transparent, cut off
+  or out of view, or that confirms such a value, signs nothing and names the
+  value, by pointer, by key and by a click without either. This holds too for a
+  key that submits the text of a field. A press right after typing, before the
+  server has answered, commits the text that stood on the page at the press, and
+  a letter typed
   after it stays in its field. Until then the page shows nothing of what the
   press does. This holds for a field whose edits the page predicts and for
   one whose edits it does not. A second press before the first one's answer is
@@ -2218,7 +2345,12 @@ run in a native application in place of a browser.
   and a stored picture that holds a script, shown as an image and
   offered as a download, run no script in the shell's origin. A picture
   in an optional field is shown in the same way. A new plan that gives any
-  element a text `src` is refused.
+  element a text `src` is refused. A person adds a picture by its address:
+  the pattern receives one event with one entry, a second member sees the
+  stored picture, and neither browser requests the address. With a private
+  address the control shows a reason and sends no event. A plan that names a
+  part of the address field is refused, and an element around the control
+  receives no event that tells what the person types there.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
   shell's surface shows the principal and the role proposed, and the

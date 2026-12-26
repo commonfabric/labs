@@ -809,3 +809,29 @@ fn a_lookup_reads_its_value_first_and_fails_when_that_row_is_gone() {
         assert!(lookup.expected(key).result.is_err(), "{test}");
     }
 }
+
+/// A reference can outlive its row. A list holds the rows that are there, so such a
+/// reference is in no list, whether the handler looks up the row or reads the list.
+#[test]
+fn a_reference_to_a_missing_row_is_in_no_list() {
+    for (test, looked_up) in [
+        ("s.tasks.includes(row)", true),
+        ("s.tasks.some((t) => t === row)", true),
+        ("s.tasks.find((t) => t === row) !== undefined", true),
+        ("s.tasks.findLast((t) => t === row) !== undefined", true),
+        ("s.tasks.filter((t) => t === row).length === 1", false),
+    ] {
+        let handler = format!("({{ key: row }}, s) => row !== undefined && {test}");
+        let mut lookup = Lookup::new("Task | undefined", &handler, 8);
+        let code = format!("{:?}", lookup.plan.functions);
+        assert_eq!(code.contains("RowResolve"), looked_up, "{test}");
+        for (id, present) in [(FOUND, true), (99, false)] {
+            let row = Datum::new(lookup.reference("tasks", id), lookup.labels.public());
+            let key = Value::Some(row);
+            let found = lookup.run(key.clone()).result.unwrap();
+            assert_eq!(*found.value, Value::Bool(present), "{test}, row {id}");
+            let expected = lookup.expected(key).result.unwrap();
+            assert_eq!(oracle_value(&found), expected, "{test}, row {id}");
+        }
+    }
+}

@@ -182,7 +182,7 @@ pub fn complete_internal(
 
 impl EventTarget {
     /// Recovers an invocation site from either canonical target length.
-    pub(super) fn decode(value: ValueRef<'_>) -> Result<Self> {
+    pub fn decode(value: ValueRef<'_>) -> Result<Self> {
         let ValueRef::Blob(bytes) = value else {
             return Err(Error::BlobDecode {
                 offset: 0,
