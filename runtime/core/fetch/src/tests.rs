@@ -135,3 +135,114 @@ async fn a_picture_over_the_bound_or_with_an_error_status_is_refused() {
         assert_eq!(result.unwrap_err(), Error::Network);
     }
 }
+
+#[tokio::test]
+async fn a_read_from_settings_names_the_client_and_returns_other_statuses_without_a_body() {
+    let stub = Stub {
+        answers: Mutex::new(vec![vec![PUBLIC]; 3].into()),
+        connects: Default::default(),
+        listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    };
+    for (reply, expected) in [
+        (
+            "200 OK\r\nContent-Type: application/octet-stream\r\n\r\n\0\u{1}",
+            (200, b"\0\x01".to_vec()),
+        ),
+        (
+            "301 Moved Permanently\r\nLocation: http://127.0.0.1/\r\n\r\nmoved",
+            (301, vec![]),
+        ),
+        (
+            "403 Forbidden\r\nContent-Length: 9\r\n\r\nToo often",
+            (403, vec![]),
+        ),
+    ] {
+        let serve = async {
+            let (mut stream, _) = stub.listener.accept().await.unwrap();
+            let mut head = vec![];
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_lowercase();
+            assert!(head.contains("accept: text/plain\r\n"));
+            assert!(head.contains("user-agent: loaf-client\r\n"));
+            stream
+                .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (read, ()) = tokio::join!(
+            http::read(&stub, URL, "loaf-client", "text/plain", 2, Reach::Internet),
+            serve
+        );
+        assert_eq!(read.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_read_from_settings_stays_within_its_reach() {
+    for url in [
+        "http://example.org/",
+        "https://127.0.0.1/",
+        "https://localhost/",
+        "https://169.254.169.254/",
+        "https://user@example.org/",
+    ] {
+        assert_eq!(
+            crate::read(url, "loaf-client", "text/plain", 1, Reach::Internet).await,
+            Err(Error::Blocked),
+            "{url}"
+        );
+    }
+    for url in [
+        "https://127.0.0.1/",
+        "http://localhost:80/",
+        "http://10.0.0.1:80/",
+        "http://127.0.0.1:80@example.org/",
+        "http://127.0.0.1:0/",
+    ] {
+        assert_eq!(
+            crate::read(url, "loaf-client", "text/plain", 1, Reach::Loopback).await,
+            Err(Error::Blocked),
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_loopback_service_is_read_within_the_callers_bound() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/loaves", listener.local_addr().unwrap());
+    for (reply, expected) in [
+        (
+            "200 OK\r\nContent-Length: 3\r\n\r\nrye",
+            Ok((200, b"rye".to_vec())),
+        ),
+        ("200 OK\r\nContent-Length: 4\r\n\r\nryes", Err(Error::Size)),
+        (
+            "404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            Ok((404, vec![])),
+        ),
+        ("not a status\r\n\r\n", Err(Error::Network)),
+    ] {
+        let serve = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = vec![];
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                .await
+                .unwrap();
+        };
+        let (read, ()) = tokio::join!(
+            crate::read(&url, "loaf-client", "*/*", 3, Reach::Loopback),
+            serve
+        );
+        assert_eq!(read, expected, "{reply}");
+    }
+    drop(listener);
+    let gone = crate::read(&url, "loaf-client", "*/*", 3, Reach::Loopback).await;
+    assert_eq!(gone, Err(Error::Network));
+}

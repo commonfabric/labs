@@ -1251,6 +1251,7 @@ dependencies = [
 name = "harness-skills"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-fetch",
  "commonfabric-core-kernel",
  "harness-loop",
  "harness-records",
@@ -1258,7 +1259,9 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha1",
  "tempfile",
+ "time",
  "tokio",
 ]
 
