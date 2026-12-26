@@ -615,7 +615,8 @@ number needs no `default`.
 A function that declares a result needs a `return` only where its end can be
 reached. It needs none after `while (true)` without a `break`, or after a
 `switch` whose cases all return, if the `switch` has a `default` or names every
-value.
+value. A handler can also return a value from a branch or a loop, or end without
+one. What it wrote before the `return` is saved.
 
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.
@@ -676,12 +677,13 @@ row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
 instances that is no `map`. Write the field to show, or a `map` that says what
 to show of each entry.
 
-The instance can use any pattern that exports the declared fields and a
-`[UI]`. Its controls work as on its own page, except for shared editors and
-`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
+The instance can use any pattern that exports the declared fields. Its controls
+work as on its own page, except for shared editors and `PerSession` fields
+([their limits](#choose-the-lifetime-and-the-readers)).
 
-If the instance was removed, the reader has no access to it, or its view fails,
-its place shows "This item is not available." and the rest of the page stays.
+If the instance was removed, its pattern has no `[UI]`, the reader has no access
+to it, or its view fails, its place shows "This item is not available." and the
+rest of the page stays.
 The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
 
@@ -2390,7 +2392,9 @@ confirmed result separate.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
-  the reference.
+  the reference. A handler can also return `open` from a branch or a loop. If
+  it ends without `open`, nothing is opened, and the result is `undefined`. The
+  type is then `Opened<T | undefined>`. All rows that it opens are in one list.
 - The shell displays an owned row through its instance's `[UI]`. It does
   not assign the row to a selection field. To show details in the current
   view, store the reference in a `PerSession` field with `s.selected = row`

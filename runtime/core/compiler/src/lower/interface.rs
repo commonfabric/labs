@@ -421,9 +421,6 @@ impl<'a> Lower<'a, '_> {
             return Err(fail());
         }
         let Some(local) = web.or(default.map(ViewId)) else {
-            if field.is_none() {
-                return Err(fail());
-            }
             self.plan.interface.provides.insert(id, def);
             return Ok(());
         };

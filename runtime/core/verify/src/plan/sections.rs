@@ -954,7 +954,7 @@ impl Schema<'_> {
             }
         }
         for &id in &interface.opened_handlers {
-            self.link_type(self.durable_handler(id)?.result, true, false)?;
+            self.link_type(self.durable_handler(id)?.result, true, true)?;
         }
         for (&id, output) in &interface.outputs {
             if output.kind() == OutputKind::Title {

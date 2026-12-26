@@ -686,16 +686,22 @@ export const chat=test("review required",t=>{
 
 #[test]
 fn a_dialog_tool_can_return_a_value_that_is_missing() {
-    for (input, title) in [("known", "known"), ("other", "other")] {
+    let one = r#"return input==="known" ? "Known" : undefined;"#;
+    let several = r#"if(input==="known")return "Known";"#;
+    for (body, input) in [one, several]
+        .iter()
+        .flat_map(|body| ["known", "other"].map(|input| (body, input)))
+    {
         let report = run(
-            r#"import {pattern,handler,llmDialog,type PatternState,type Default} from "@commonfabric/pattern-language";
+            &r#"import {pattern,handler,llmDialog,type PatternState,type Default} from "@commonfabric/pattern-language";
 type State={title:Default<string,"draft">};
-const rename=handler<{input:string},State>(({input},s)=>{s.title=input;return input==="known" ? "Known" : undefined;});
+const rename=handler<{input:string},State>(({input},s)=>{s.title=input;BODY});
 export default pattern((s:PatternState<State>)=>{
  const update=rename(s);
  const d=llmDialog({tools:{rename:update}});
  return {addMessage:d.addMessage,update,pending:d.pending,title:s.title};
-});"#,
+});"#
+                .replace("BODY", body),
             &r#"import {test,mock,wait} from "@commonfabric/pattern-language/test";
 import P from "./main.tsx";
 export const chat=test("missing result",t=>{
@@ -708,11 +714,11 @@ export const chat=test("missing result",t=>{
  ];
 });"#
                 .replace("INPUT", input)
-                .replace("TITLE", title),
+                .replace("TITLE", input),
             1,
             None,
         );
-        assert_eq!(report.kind, ResultKind::Passed, "{input}: {report}");
+        assert_eq!(report.kind, ResultKind::Passed, "{body} {input}: {report}");
     }
 }
 

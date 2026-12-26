@@ -172,7 +172,9 @@ function readResult(r: FrameReader) {
   const tag = r.u8();
   if (tag !== 7) return readType(r, 0, tag);
   const element = readType(r, 1);
-  if (element.kind !== "reference" && element.kind !== "instance") {
+  // The handler can also end without a reference.
+  const target = element.kind === "optional" ? element.element : element;
+  if (target.kind !== "reference" && target.kind !== "instance") {
     throw new TypeError("Invalid opened result");
   }
   return { kind: "opened", element } as const;

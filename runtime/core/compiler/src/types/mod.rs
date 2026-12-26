@@ -28,6 +28,7 @@ mod groups;
 pub(crate) mod matches;
 mod temporal;
 pub(crate) use bodies::finite;
+pub(crate) use calls::OPENS_ONE_TYPE;
 pub(crate) use expressions::{is_const, negative_number_literal};
 pub(crate) mod jsx;
 pub(crate) use temporal::{DateUse, Temporal};
@@ -830,7 +831,15 @@ pub(crate) struct Facts<'a> {
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
-    pub handler_returns: Set<(String, u32, u32)>,
+    /// The operand of each `return` of a handler, and whether it calls `open`.
+    pub handler_returns: Map<(String, u32, u32), bool>,
+    /// The handlers that return what `open` gives (LANG-139).
+    pub opened_handlers: Set<(String, u32)>,
+    /// The bodies of functions that can end in more than one place.
+    pub several_ends: Set<(String, u32)>,
+    /// The result of each handler that returns a value before its end, or that
+    /// can end in more than one place.
+    pub handler_results: Map<(String, u32), Ty>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
     /// The calls of `map` over groups that each have a first row (LANG-128).
@@ -1364,9 +1373,88 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
                 .into();
+            } else if let Some(reason) = self.unfit(a, b)? {
+                message = reason;
             }
             Err(self.error(s, &message))
         }
+    }
+    /// Names a field for which an instance or a pattern does not fit the
+    /// interface that `b` asks for.
+    fn unfit(&mut self, a: &Ty, b: &Ty) -> Result<Option<String>> {
+        let b = match b {
+            T::Optional(b) => &**b,
+            b => b,
+        };
+        let ((T::Instance(given), T::Instance(asked))
+        | (T::Pattern(_, given), T::Pattern(_, asked))) = (a, b)
+        else {
+            return Ok(None);
+        };
+        if let (T::Pattern(takes, _), T::Pattern(passes, _)) = (a, b)
+            && let Some(reason) = self.unfit_input(takes, passes)?
+        {
+            return Ok(Some(reason));
+        }
+        for (name, field) in asked.fields().into_iter().flatten() {
+            let Some(found) = given.fields().and_then(|fields| fields.get(name)) else {
+                if matches!(field.ty, T::Optional(_)) {
+                    continue;
+                }
+                return Ok(Some(format!(
+                    "The pattern gives no `{name}`, and this interface asks for it. Return it \
+                     from the pattern, or make it optional in the interface."
+                )));
+            };
+            if !self.assignable(&found.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's `{name}` does not have the type that this interface asks \
+                     for: {} is not assignable to {}.",
+                    found.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
+    }
+    /// Names an input that a pattern `takes` otherwise than its interface `passes`.
+    fn unfit_input(&mut self, takes: &Ty, passes: &Ty) -> Result<Option<String>> {
+        let (Some(takes), Some(passes)) = (takes.fields(), passes.fields()) else {
+            return Ok(None);
+        };
+        if let Some(name) = passes.keys().find(|name| !takes.contains_key(*name)) {
+            return Ok(Some(format!(
+                "The interface passes `{name}`, and the pattern has no such input. Remove it from \
+                 the interface, or do not bind it."
+            )));
+        }
+        for (name, field) in takes {
+            let needed = !field.default && !matches!(field.ty, T::Optional(_));
+            let Some(given) = passes.get(name) else {
+                if needed {
+                    return Ok(Some(format!(
+                        "The pattern needs `{name}`, and this interface does not pass it. Bind it \
+                         with `.bind`, give it a default, or add it to the interface."
+                    )));
+                }
+                continue;
+            };
+            if given.default && needed {
+                return Ok(Some(format!(
+                    "The pattern needs `{name}`, and this interface can leave it out. Give it a \
+                     default in the pattern, or require it in the interface."
+                )));
+            }
+            if !self.assignable(&given.ty, &field.ty)? {
+                return Ok(Some(format!(
+                    "The pattern's input `{name}` does not have the type that this interface \
+                     passes: {} is not assignable to {}.",
+                    given.ty.plan(),
+                    field.ty.plan()
+                )));
+            }
+        }
+        Ok(None)
     }
     fn assignable(&mut self, a: &Ty, b: &Ty) -> Result<bool> {
         self.step(|c| {

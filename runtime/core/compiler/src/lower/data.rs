@@ -1357,23 +1357,24 @@ impl<'a> Lower<'a, '_> {
         }
         if let Expression::ObjectExpression(o) = e {
             if let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize] {
-                let tag =
-                    o.properties
-                        .iter()
-                        .find_map(|p| {
-                            let ObjectPropertyKind::ObjectProperty(p) = p else {
-                                return None;
-                            };
-                            let Expression::StringLiteral(l) = &p.value else {
-                                return None;
-                            };
-                            Ty::tagged_case(
-                                &self.variants[&ty],
-                                &p.key.static_name()?,
-                                &crate::frontend::literal(l),
-                            )
-                        })
-                        .ok_or_else(|| f.fail("missing discriminant"))? as u32;
+                let tag = o
+                    .properties
+                    .iter()
+                    .find_map(|p| {
+                        let ObjectPropertyKind::ObjectProperty(p) = p else {
+                            return None;
+                        };
+                        let Expression::StringLiteral(l) = p.value.get_inner_expression() else {
+                            return None;
+                        };
+                        Ty::tagged_case(
+                            &self.variants[&ty],
+                            &p.key.static_name()?,
+                            &crate::frontend::literal(l),
+                        )
+                    })
+                    .ok_or_else(|| f.fail("missing discriminant"))?
+                    as u32;
                 let v = self.expected(f, e, cases[&tag])?;
                 return Ok(f.union(ty, tag, v));
             }

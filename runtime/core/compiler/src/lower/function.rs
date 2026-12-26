@@ -90,9 +90,6 @@ impl Binding {
 const NO_VALUE: &str = "This function ends with a change and gives no value here. Return the \
                         value in a statement after the change, as in \
                         `(s) => { s.count = 3; return s.count; }`";
-const VALUE_AND_STOP: &str = "A handler that gives a value can only return in its last statement. \
-                              A function can return in several places: move the statements into \
-                              one at module scope, and end the handler with `return` and its call";
 
 #[derive(Clone)]
 pub(super) struct Frame {
@@ -116,6 +113,9 @@ pub(super) struct Frame {
     /// turn. A view computes an output from the instructions that it needs.
     pub(super) in_turn: bool,
     pub returns: Option<TypeId>,
+    /// The function is a handler that returns `open(...)` in several places, or
+    /// before its end. The functions that it calls have their own frames.
+    pub(super) opens: bool,
     pub(super) return_trace: Trace,
     pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
@@ -177,6 +177,7 @@ impl Frame {
             pure,
             in_turn: !pure,
             returns: None,
+            opens: false,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: false,
@@ -762,11 +763,12 @@ impl<'a> Lower<'a, '_> {
 
     pub(super) fn handler(
         &mut self,
-        file: &str,
+        key: &(String, u32),
         id: HandlerId,
         body: Body<'a>,
         args: &[Ty],
     ) -> Result<Trace> {
+        let file = key.0.as_str();
         let mut f = self.frame(file, false);
         let replaced = self.graph.replaced_instances(file, body)?;
         let event = match &args[0] {
@@ -1002,23 +1004,30 @@ impl<'a> Lower<'a, '_> {
                 _ => return Err(f.fail("unsupported handler context")),
             }
         }
-        if let Some(Expression::CallExpression(call)) =
-            body.last_returned().map(Expression::get_inner_expression)
-            && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="open")
-        {
+        let mut opens = self.graph.facts.opened_handlers.contains(key);
+        let several = self.graph.facts.handler_results.get(key).cloned();
+        if let Some(result) = &several {
+            f.returns = if opens {
+                let ty = self.opened_type(&mut f, body)?;
+                opens = ty.is_some();
+                ty.map(|ty| match result {
+                    Ty::Optional(_) => self.optional(ty),
+                    _ => ty,
+                })
+            } else {
+                Some(self.scalar(result)?)
+            };
+        }
+        if opens {
             self.plan.interface.opened_handlers.insert(id);
         }
         let result = match self.body(&mut f, body)? {
-            Some(value) => {
-                let stop = self.stops.iter().find(|(function, _)| *function == f.id);
-                if let Some(&(_, at)) = stop {
-                    return Err(self.plan_error(file, at, VALUE_AND_STOP));
-                }
-                value.ty
-            }
+            Some(value) => value.ty,
             None => self.ty(TypeDef::Unit),
         };
-        let returned = if let Some(expr) = body.last_returned()
+        let returned = if let Some(result) = several {
+            result
+        } else if let Some(expr) = body.last_returned()
             && self.plan.types[result.0 as usize] != TypeDef::Unit
         {
             self.graph.checked(file, expr.span())?.clone()
@@ -1058,6 +1067,23 @@ impl<'a> Lower<'a, '_> {
         }
         self.plan.handlers.insert(id, handler);
         Ok(observations)
+    }
+
+    /// Finds the type of the row or instance that a handler opens. The checked
+    /// type does not name the list of a row, so this lowers the body as far as
+    /// the first `open` and drops what that added.
+    fn opened_type(&mut self, f: &mut Frame, body: Body<'a>) -> Result<Option<TypeId>> {
+        let before = self.checkpoint(f);
+        f.opens = true;
+        let mut first = f.clone_with_budget(self.graph.budget)?;
+        first.returns = Some(self.ty(TypeDef::Unit));
+        let lowered = self.body(&mut first, body);
+        self.loop_assignments = None;
+        self.restore(f, &before);
+        match self.opened.take() {
+            Some(ty) => Ok(Some(ty)),
+            None => lowered.map(|_| None),
+        }
     }
 
     pub(super) fn binding(&self, f: &Frame, e: &Expression) -> Option<Binding> {
@@ -2101,6 +2127,7 @@ impl<'a> Lower<'a, '_> {
             pure: f.pure,
             in_turn: f.in_turn,
             returns: f.returns,
+            opens: f.opens,
             return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
@@ -3122,7 +3149,11 @@ impl<'a> Lower<'a, '_> {
                     Some(self.returned(f, e, ty)?)
                 }
                 Some(_) => Some(self.expr(f, e)?),
-                None => self.last_value(f, e)?,
+                None if self.gives_nothing(f, e) => {
+                    self.run_returned(f, e)?;
+                    None
+                }
+                None => Some(self.expr(f, e)?),
             };
             if let Some(v) = &v {
                 f.block.exit = Exit::Return { value: Some(v.id) };
@@ -3133,25 +3164,6 @@ impl<'a> Lower<'a, '_> {
             Some(result) => Ok(result),
             None => self.end(f),
         }
-    }
-
-    /// Lowers what a function without a result type ends with. Gives no value
-    /// where the expression only acts, as in `(_, s) => reset(s)`.
-    fn last_value(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Option<Value>> {
-        if !self.only_acts(f, e) {
-            return self.expr(f, e).map(Some);
-        }
-        self.action(f, e)
-            .map_err(|error| self.locate(&f.file, e.span(), error))?;
-        Ok(None)
-    }
-
-    /// Lowers a value that a function returns as `ty`.
-    fn returned(&mut self, f: &mut Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<Value> {
-        if self.only_acts(f, e) {
-            return Err(self.plan_error(&f.file, e.span(), NO_VALUE));
-        }
-        self.expected(f, e, ty)
     }
 
     /// Whether `e` acts and has no value here: a change, an event, or a call of
@@ -3175,17 +3187,22 @@ impl<'a> Lower<'a, '_> {
             let last = last && index + 1 == statements.len();
             let result = match st {
                 Statement::BlockStatement(b) => self.last_statements(f, &b.body, last)?,
+                Statement::ReturnStatement(r) if f.returns.is_none() && self.no_value(f, r) => {
+                    if let Some(e) = &r.argument {
+                        self.run_returned(f, e)?;
+                    }
+                    f.block.exit = Exit::Return { value: None };
+                    Some(None)
+                }
                 Statement::ReturnStatement(r) => Some(if let Some(e) = &r.argument {
-                    let v = if let Some(ty) = f.returns {
-                        Some(self.returned(f, e, ty)?)
+                    let mut v = if let Some(ty) = f.returns {
+                        self.returned(f, e, ty)?
                     } else {
-                        self.last_value(f, e)?
+                        self.expr(f, e)?
                     };
-                    v.map(|mut v| {
-                        v.allocations.merge(&f.return_allocations);
-                        f.block.exit = Exit::Return { value: Some(v.id) };
-                        v
-                    })
+                    v.allocations.merge(&f.return_allocations);
+                    f.block.exit = Exit::Return { value: Some(v.id) };
+                    Some(v)
                 } else {
                     self.end(f)?
                 }),
@@ -3213,6 +3230,60 @@ impl<'a> Lower<'a, '_> {
             }
         }
         Ok(None)
+    }
+
+    /// Lowers the value of a `return` in a function that returns a `ty`.
+    fn returned(&mut self, f: &mut Frame, e: &'a Expression<'a>, ty: TypeId) -> Result<Value> {
+        let optional = matches!(self.plan.types[ty.0 as usize], TypeDef::Optional { .. });
+        // A function with a declared result gives what JavaScript gives, which
+        // is the new value. So a change is no end without a value here.
+        if self.graph.facts.only_changes(&f.file, e) {
+            return Err(self.plan_error(&f.file, e.span(), NO_VALUE));
+        }
+        if (f.opens || optional && !self.undefined(f, e)) && self.gives_nothing(f, e) {
+            self.run_returned(f, e)?;
+            return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
+        }
+        if !f.opens {
+            if self.only_acts(f, e) {
+                return Err(self.plan_error(&f.file, e.span(), NO_VALUE));
+            }
+            return self.expected(f, e, ty);
+        }
+        let value = self.expr(f, e)?;
+        let payload = match self.plan.types[ty.0 as usize] {
+            TypeDef::Unit => {
+                // `opened_type` needs no more than this.
+                self.opened = Some(value.ty);
+                return Err(f.fail("the type of the first `open` is found"));
+            }
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        if value.ty != payload {
+            let message = crate::types::OPENS_ONE_TYPE;
+            return Err(self.graph.error(&f.file, e.span(), "Type error", message));
+        }
+        self.cast_value(f, value, ty, e.span())
+    }
+
+    /// Whether a `return` gives no value.
+    fn no_value(&self, f: &Frame, r: &ReturnStatement) -> bool {
+        r.argument.as_ref().is_none_or(|e| self.gives_nothing(f, e))
+    }
+
+    /// Whether an expression is `undefined`, or only acts.
+    fn gives_nothing(&self, f: &Frame, e: &Expression) -> bool {
+        self.undefined(f, e) || self.only_acts(f, e)
+    }
+
+    /// Lowers what a `return` runs if it [`gives nothing`](Self::gives_nothing).
+    fn run_returned(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
+        if self.undefined(f, e) {
+            return Ok(());
+        }
+        self.action(f, e)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
     /// Ends a function where it returns no value. The type checker has found
@@ -3316,14 +3387,10 @@ impl<'a> Lower<'a, '_> {
             Statement::VariableDeclaration(v) => self.variables(f, v),
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
             Statement::BlockStatement(b) => self.statements(f, &b.body),
-            Statement::ReturnStatement(r) if !f.path.is_empty() => {
+            Statement::ReturnStatement(r) if !f.path.is_empty() && self.no_value(f, r) => {
                 if let Some(e) = &r.argument {
-                    if !self.only_acts(f, e) {
-                        return Err(self.plan_error(&f.file, r.span, VALUE_AND_STOP));
-                    }
-                    self.action(f, e)?;
+                    self.run_returned(f, e)?;
                 }
-                self.stops.push((f.id, r.span));
                 f.block.exit = Exit::Return { value: None };
                 Ok(())
             }

@@ -116,7 +116,12 @@ impl<'a> Lower<'a, '_> {
             }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
                 let ty = self.scalar(t)?;
-                let (cases, types) = self.json_shapes(f, items)?;
+                // The plan type can list the cases in another order.
+                let mut items = items.to_vec();
+                if let Some(order) = self.variants.get(&ty) {
+                    items.sort_by_key(|item| order.iter().position(|case| *case == item.undated()));
+                }
+                let (cases, types) = self.json_shapes(f, &items)?;
                 let TypeDef::Union { cases: expected } = &self.plan.types[ty.0 as usize] else {
                     return Err(f.fail("expected a tagged union"));
                 };
@@ -130,7 +135,7 @@ impl<'a> Lower<'a, '_> {
                         let Ty::Literal(value) = &field.ty else {
                             return None;
                         };
-                        Ty::tagged_case(items, name, value).map(|_| name.as_str().into())
+                        Ty::tagged_case(&items, name, value).map(|_| name.as_str().into())
                     })
                 });
                 let tag = tag.ok_or_else(|| f.fail("expected a tagged union"))?;

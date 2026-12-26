@@ -2,7 +2,8 @@
 //! handler and in a pure function, and compares the engine with the reference interpreter.
 
 use super::json::{App, text};
-use commonfabric_core_exec::runtime::RunFault;
+use super::*;
+use commonfabric_core_exec::runtime::{Run, RunFault};
 
 const HEADER: &str = r#"
     import {handler, pattern, type Default, type PatternState} from '@commonfabric/pattern-language';
@@ -17,6 +18,14 @@ const HEADER: &str = r#"
         return { kind: "stop" };
     }
 "#;
+
+/// A pattern with the handler `load`.
+fn app(source: &str) -> App {
+    App::new(&format!(
+        "{HEADER}{source}
+        export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));"
+    ))
+}
 
 /// Runs `body` for the texts "a", "b" and "c", in a handler and in a pure
 /// function, with `helpers` beside it. `body` adds to `log`.
@@ -36,10 +45,7 @@ fn check_with(helpers: &str, body: &str, expected: [&str; 3]) {
         const load = handler<{{text: string}}, State>(({{text}}, s) => {{ s.out = trace(text); }});"
     );
     for source in [handler, function] {
-        let mut app = App::new(&format!(
-            "{HEADER}{helpers}{source}
-            export default pattern((s: PatternState<State>) => ({{out: s.out, load: load(s)}}));"
-        ));
+        let mut app = app(&format!("{helpers}{source}"));
         for (input, expected) in ["a", "b", "c"].into_iter().zip(expected) {
             let run = app.load_as_reference(input, 1_000_000);
             assert!(run.result.is_ok(), "{body} {input}: {:?}", run.result);
@@ -53,11 +59,38 @@ fn check(body: &str, expected: [&str; 3]) {
     check_with("", body, expected);
 }
 
-/// Checks what `function f(text: string)` with this result and body returns.
+/// Checks what `function f(text: string)` with this result and body returns, and
+/// a handler with the same result and body, and with the result left out.
 #[track_caller]
 fn returns(result: &str, body: &str, expected: [&str; 3]) {
     let helper = format!("function f(text: string): {result} {{ {body} }}");
     check_with(&helper, "log += f(text) ?? '-';", expected);
+    for result in [format!(": {result}"), String::new()] {
+        handler_returns(&result, body, expected.map(|value| ("", value)));
+    }
+}
+
+/// Runs `body` as a handler for the texts "a", "b" and "c". Checks what each run
+/// leaves in `out` and what it returns, where "-" stands for no value.
+#[track_caller]
+fn handler_returns(result: &str, body: &str, expected: [(&str, &str); 3]) {
+    let mut app = app(&format!(
+        "const load = handler<{{text: string}}, State>(({{text}}, s){result} => {{ s.out = ''; {body} }});"
+    ));
+    for (input, (out, value)) in ["a", "b", "c"].into_iter().zip(expected) {
+        let run = app.load_as_reference(input, 1_000_000);
+        assert_eq!(returned(&run), text(value), "{body} {input}");
+        assert_eq!(app.written(&run, "out"), text(out), "{body} {input}");
+    }
+}
+
+#[track_caller]
+fn returned(run: &Run) -> Value {
+    match &*run.result.as_ref().unwrap().value {
+        Value::Undefined => text("-"),
+        Value::Some(value) => (*value.value).clone(),
+        value => value.clone(),
+    }
 }
 
 #[test]
@@ -304,6 +337,64 @@ fn a_function_with_an_optional_result_returns_undefined_at_its_end() {
     // These jumps leave the loop and the inner `switch`.
     let body = "const p = stepOf(text); switch (p.kind) { case 'add': for (const c of ['x', 'y']) { if (c === 'x') break; } return '1'; case 'skip': switch (text) { case 'b': break; default: } return '2'; case 'stop': return '3'; }";
     returns("string", body, ["1", "2", "3"]);
+}
+
+#[test]
+fn a_handler_keeps_what_it_wrote_before_a_return() {
+    for body in [
+        "if (text === 'a') return; if (text === 'b') return 'b'; s.out += '2'; return text;",
+        "if (text === 'a') return undefined; if (text === 'b') return text; s.out += '2'; return 'c';",
+        "if (text === 'a') { return; } else if (text === 'b') { return 'b'; } else { s.out += '2'; return text; }",
+        "if (text !== 'a') { if (text === 'b') return text; s.out += '2'; return 'c'; }",
+        "if (text === 'c') { s.out += '2'; return text; } if (text === 'b') return 'b'; return;",
+        "switch (text) { case 'a': return; case 'b': return 'b'; } s.out += '2'; return text;",
+        "switch (text) { case 'a': break; case 'b': return 'b'; default: s.out += '2'; return text; }",
+        "for (const c of ['a', 'b']) { if (c !== text) continue; if (c === 'a') return; return c; } s.out += '2'; return text;",
+        "for (let i = 0; i < 2; i++) { for (const c of ['a', 'b']) { if (c === text) { if (c === 'a') return; return c; } } } s.out += '2'; return text;",
+        "let i = 0; while (i < 2) { i++; if (text === 'a') return; if (text === 'b' && i === 2) return text; } s.out += '2'; return text;",
+        "do { if (text === 'a') return; if (text === 'b') return text; } while (false); s.out += '2'; return text;",
+    ] {
+        let body = format!("s.out = '1'; {body}");
+        handler_returns("", &body, [("1", "-"), ("1", "b"), ("12", "c")]);
+    }
+    // A `return` can run a function that writes and returns nothing.
+    let body = "const put = (value: string): void => { s.out += value; }; \
+                if (text === 'a') return put('1'); put(text === 'b' ? '1' : '12'); return text;";
+    handler_returns("", body, [("1", "-"), ("1", "b"), ("12", "c")]);
+    // A pass of the loop that ended before the `return` keeps its writes too.
+    let body =
+        "for (const c of ['a', 'b', 'c']) { s.out += c; if (c === text) return c; s.out += '.'; }";
+    handler_returns("", body, [("a", "a"), ("a.b", "b"), ("a.b.c", "c")]);
+}
+
+/// Which `return` ran tells something about the private value.
+#[test]
+fn a_result_has_the_label_of_what_chose_its_return() {
+    for body in [
+        "if (s.out === text) return '1'; return '2';",
+        "if (s.out !== text) return; return '1';",
+        "for (const c of ['a']) if (c === s.out) return '1';",
+    ] {
+        let mut app = app(&format!(
+            "const load = handler<{{text: string}}, State>(({{text}}, s) => {{ {body} }});"
+        ));
+        let private = app
+            .labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("alice".into())]],
+                ..Default::default()
+            })
+            .unwrap();
+        let out = app.field("out");
+        let row = app.world.rows.get_mut(&app.row).unwrap();
+        row.fields
+            .insert(out, Datum::new(text("a"), private.clone()));
+        for input in ["a", "b"] {
+            let run = app.load_as_reference(input, 1_000_000);
+            assert_eq!(run.branch_label, private, "{body}");
+            assert_eq!(run.result.unwrap().label, private, "{body}");
+        }
+    }
 }
 
 /// A helper is compiled for the types of its arguments, which can have fewer
