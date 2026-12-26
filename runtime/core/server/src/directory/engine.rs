@@ -864,7 +864,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             }
             // The provider sends another image when this one ends.
             let current = super::application::ProviderExpiry(None);
-            let edge = (handle, interface, audience);
+            let edge = (target.space, handle, interface, audience);
             return Ok(
                 match image.project(&peer, reader, world, session, edge, labels) {
                     Some(Ok(())) => Ok((target, current)),

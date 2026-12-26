@@ -160,15 +160,15 @@ impl ExportImage {
             && !self.audience.confidentiality.iter().any(Vec::is_empty)
     }
 
-    /// Projects the exports into the reader's world, under the checks that
-    /// a local provider's exports pass.
+    /// Projects the exports of an instance of `space` into the reader's world, under
+    /// the checks that a local provider's exports pass.
     pub(super) fn project(
         &self,
         peer: &Peer,
         reader: &VerifiedPlan,
         world: &mut World,
         session: &Session,
-        (handle, interface, known): (Id, InterfaceId, &mut TimedLabel),
+        (space, handle, interface, known): (SpaceId, Id, InterfaceId, &mut TimedLabel),
         labels: &mut LabelDictionary,
     ) -> Option<crate::HostResult<()>> {
         if !peer.active() || peer.verified.live(crate::lifecycle::now()).is_err() {
@@ -206,9 +206,12 @@ impl ExportImage {
                     return Ok(Err(Unreadable::Syncing(labels.public())));
                 }
                 let value = self.export(&plan, name, ty, shape, labels);
-                let export = value.map(|value| Exported {
-                    value,
-                    plain: false,
+                let export = value.map(|mut value| {
+                    member::rename(&mut value, &space);
+                    Exported {
+                        value,
+                        plain: false,
+                    }
                 });
                 Ok(export.ok_or(Unreadable::Refused(labels.public())))
             },
