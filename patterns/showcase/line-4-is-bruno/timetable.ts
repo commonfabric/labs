@@ -6,6 +6,7 @@
  * that follows. It never says that a stop is shared with another line.
  */
 
+import { isDate } from "./calendar.ts";
 import { type Color, colorNamed } from "./colors.ts";
 
 /** What the text says of a stop. */
@@ -44,7 +45,10 @@ export function writeTimetable(line: Timetable): string {
   } | ${line.color} | ${line.year} | ${field(line.giver)}\n${rows.join("\n")}`;
 }
 
-/** Reads what `writeTimetable()` wrote. */
+/**
+ * Reads what `writeTimetable()` wrote. It leaves out a stop on a day that does
+ * not exist.
+ */
 export function readTimetable(text: string): Timetable {
   const rows = text.split("\n").map((row) => row.split("|"));
   const none: string[] = [];
@@ -66,8 +70,6 @@ export function readTimetable(text: string): Timetable {
       name: unfield(row.at(1) ?? ""),
       note: unfield(row.at(2) ?? ""),
       closed: index > 1 ? closed(index - 1) : undefined,
-    })).filter((_, index) => index > 0).filter((stop) =>
-      /^\d{4}-\d{2}-\d{2}$/.test(stop.date)
-    ),
+    })).filter((_, index) => index > 0).filter((stop) => isDate(stop.date)),
   };
 }

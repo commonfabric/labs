@@ -10,6 +10,7 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 
+import { onBoth } from "./knitting.ts";
 import type { Side, Slip } from "./schemas.ts";
 import { ENTRY, ENTRY_TITLE, HEADING, QUIET_BUTTON } from "./styles.ts";
 import { outcome, whatChanged } from "./wording.ts";
@@ -20,6 +21,8 @@ interface ChangesInput {
   /** Whether the viewer knits the sleeve `side`. */
   seated: boolean;
   side: Side;
+  /** The rounds finished on the other sleeve. */
+  across: number;
   look: Verb<{ round: number }>;
   removeSlip: Verb<{ slip: Slip }>;
 }
@@ -46,8 +49,7 @@ export const Changes = pattern((s: PatternState<ChangesInput>) => ({
           >
             See round {slip.round}
           </button>
-          {s.seated && slip.side === s.side && slip.answer !== "family" &&
-            slip.answer !== "same" && (
+          {s.seated && slip.side === s.side && !onBoth(slip, s.across) && (
             <button
               type="button"
               style={QUIET_BUTTON}

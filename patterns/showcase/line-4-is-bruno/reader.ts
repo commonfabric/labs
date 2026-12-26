@@ -148,20 +148,23 @@ function unescaped(value: string): string {
   return value.replace(/\\n/gi, "\n").replace(/\\([,;\\])/g, "$1").trim();
 }
 
-/** The value of the first property called `name` in an iCalendar event. */
+/**
+ * The value of the first property called `name` in an iCalendar event. A file
+ * can write the name in lower case.
+ */
 function property(event: string, name: string): string {
-  const row =
-    event.split("\n").find((line) =>
-      line.startsWith(`${name}:`) || line.startsWith(`${name};`)
-    ) ?? "";
+  const row = event.split("\n").find((line) => {
+    const start = line.slice(0, name.length + 1).toUpperCase();
+    return start === `${name}:` || start === `${name};`;
+  }) ?? "";
   return row.slice(row.indexOf(":") + 1).trim();
 }
 
 function readCalendarFile(text: string): Reading {
   // A long row continues on the next one after a space.
   const flat = text.replace(/\r\n/g, "\n").replace(/\n[ \t]/g, "");
-  const blocks = flat.split("BEGIN:VEVENT").slice(1).map((block) => {
-    const event = block.slice(0, block.indexOf("END:VEVENT"));
+  const blocks = flat.split(/BEGIN:VEVENT/i).slice(1).map((block) => {
+    const event = block.split(/END:VEVENT/i).at(0) ?? "";
     const start = property(event, "DTSTART");
     const date = `${start.slice(0, 4)}-${start.slice(4, 6)}-${
       start.slice(6, 8)
@@ -217,8 +220,8 @@ function readRows(text: string, year: number): Reading {
 
 /** `text` without the calendar files in it. */
 function outsideFiles(text: string): string {
-  return text.replace(/BEGIN:VCALENDAR[\s\S]*?END:VCALENDAR/g, "")
-    .replace(/BEGIN:VEVENT[\s\S]*?END:VEVENT/g, "");
+  return text.replace(/BEGIN:VCALENDAR[\s\S]*?END:VCALENDAR/gi, "")
+    .replace(/BEGIN:VEVENT[\s\S]*?END:VEVENT/gi, "");
 }
 
 /** Every event in `text`, and the parts that are not events. */

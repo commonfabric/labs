@@ -14,14 +14,19 @@ taken gets a number: "Joan the Second".
 
 ## The course of a case
 
-| Step               | Who may do it                 | What it writes                        |
-| ------------------ | ----------------------------- | ------------------------------------- |
-| `file`             | Anybody sworn in              | The case and its secret lots          |
-| `breakSeal`        | Anybody but the accuser       | Three seats, copied from the lots     |
-| `plead`            | The accused                   | What they say about it                |
-| `vote`, `takeBack` | The three jurors              | A ballot, and that the seat has voted |
-| `openEnvelopes`    | Anybody not on the jury       | The verdict, the rule, three opinions |
-| `settle`, twice    | The loser, then somebody else | That the stake is done, and seen      |
+| Step               | Who may do it                   | What it writes                        |
+| ------------------ | ------------------------------- | ------------------------------------- |
+| `file`             | Anybody                         | The case and its secret lots          |
+| `breakSeal`        | Anybody but the accuser         | Three seats, copied from the lots     |
+| `plead`            | The accused                     | What they say about it                |
+| `vote`, `takeBack` | The three jurors                | A ballot, and that the seat has voted |
+| `openEnvelopes`    | Anybody not on the jury         | The verdict, the rule, three opinions |
+| `settle`, twice    | The loser, then somebody else\* | That the stake is done, and seen      |
+
+Everybody in this table has to have sworn in.
+
+\* If the case names no accused, a guilty verdict has no loser. Then anybody can
+say that the stake is done, and somebody else has to have seen it.
 
 The accuser, the accused and the keeper of the court are never drawn. So a case
 needs three more people.

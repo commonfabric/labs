@@ -63,6 +63,18 @@ export const file = test("reads an iCalendar file", (t) => {
   ];
 });
 
+export const small = test("reads a calendar file in lower case", (t) => {
+  const carmen = t.owner("Carmen");
+  const pasted = Text({
+    text:
+      "begin:vcalendar\nbegin:vevent\ndtstart;value=date:20260418\nsummary:Roller disco\nend:vevent\nend:vcalendar",
+  });
+  return [
+    carmen.sees(pasted.events, [{ date: "2026-04-18", name: "Roller disco" }]),
+    carmen.sees(pasted.unread, ""),
+  ];
+});
+
 export const mixed = test("reads the rows around a calendar file", (t) => {
   const carmen = t.owner("Carmen");
   const pasted = Text({
@@ -93,6 +105,20 @@ export const line =
       ),
     ];
   });
+
+export const impossible = test("leaves out a day that does not exist", (t) => {
+  const carmen = t.owner("Carmen");
+  const given = Text({
+    text:
+      "4 | Bruno | orange | 2026 | Carmen\n2026-02-31 | Never | \n2026-05-18 | The drill comes home | ",
+  });
+  return [
+    carmen.sees(
+      given.line,
+      "4 | Bruno | orange | 2026 | Carmen\n2026-05-18 | The drill comes home | ",
+    ),
+  ];
+});
 
 export const days = test("counts days over a leap year", (t) => {
   const carmen = t.owner("Carmen");

@@ -109,7 +109,9 @@ const MONTHS = "31fr 28.25fr 31fr 30fr 31fr 30fr 31fr 31fr 30fr 31fr 30fr 31fr";
 export function columnsStyle(zoom: Zoom, month: number, year: number): string {
   const { left, scale } = windowAt(zoom, month, year);
   const start = across(monthStart(firstMonth(zoom, month), year), year);
-  const days = zoom === "year" ? 365.25 : zoom === "season" ? 91 : 31;
+  // From July on a season has 92 days, so that a week begins on its last one.
+  const weeks = month % 12 < 6 ? 13 : 14;
+  const days = zoom === "year" ? 365.25 : zoom === "season" ? weeks * 7 : 31;
   return `position:absolute;top:${HEAD - 18}px;bottom:0;left:${
     percent(start * scale + left)
   };width:${
@@ -119,7 +121,7 @@ export function columnsStyle(zoom: Zoom, month: number, year: number): string {
       zoom === "year"
         ? MONTHS
         : zoom === "season"
-        ? "repeat(13, 1fr)"
+        ? `repeat(${weeks}, 1fr)`
         : "repeat(31, 1fr)"
     }`;
 }

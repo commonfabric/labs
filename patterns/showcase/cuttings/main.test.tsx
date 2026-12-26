@@ -1,6 +1,7 @@
 import { button, test } from "@commonfabric/pattern-language/test";
 
 import Plant from "./main.tsx";
+import Rows from "./rows.fixture.tsx";
 
 export const shows = test("relatives see what the owner decided", (t) => {
   const tom = t.owner("Tom");
@@ -26,6 +27,37 @@ export const shows = test("relatives see what the owner decided", (t) => {
     tom.sends(plant.writeName, { detail: { value: "T." } }),
     tom.sends(plant.settle, { level: 2, person: "" }),
     nadia.sees(plant.name, "T."),
+  ];
+});
+
+export const limits = test("values that do not exist are refused", (t) => {
+  const ada = t.owner("Ada");
+  const first = Plant({ started: "198703" });
+  const second = Plant({ path: "5", started: "201909" });
+  const last = Plant({ path: "111111111111", started: "202612" });
+  return [
+    ada.sends(first.choosePot, { pot: 5 }).refused("handler"),
+    ada.sends(first.choosePot, { pot: 1.5 }).refused("handler"),
+    ada.sends(first.choosePot, { pot: 4 }),
+    ada.sends(first.writeTown, { detail: { value: "Peckham" } }),
+    ada.sends(first.settle, { level: 3, person: "Ada" }).refused("handler"),
+    ada.sends(first.settle, { level: -1, person: "Ada" }).refused("handler"),
+    ada.sends(first.settle, { level: 0.5, person: "Ada" }).refused("handler"),
+    // The first plant has no mother.
+    ada.sends(first.adopt, { target: first }).refused("handler"),
+    ada.sends(first.link, { place: 0, on: "201909" }).refused("handler"),
+    ada.sends(first.link, { place: 9, on: "201909" }).refused("handler"),
+    ada.sends(first.link, { place: 1.5, on: "201909" }).refused("handler"),
+    // A page can be linked only as the cutting that it is.
+    ada.sends(first.link, { place: 4, on: "201909", target: second })
+      .refused("handler"),
+    ada.sends(first.link, { place: 5, on: "201909", target: first })
+      .refused("handler"),
+    ada.sends(first.link, { place: 8, on: "201909" }),
+    ada.sends(first.cut, { message: "Tom" }).refused("handler"),
+    // A path has room for twelve cuttings.
+    ada.sends(last.cut, { message: "Tom" }).refused("handler"),
+    ada.sends(last.link, { place: 1, on: "202612" }).refused("handler"),
   ];
 });
 
@@ -119,6 +151,50 @@ export const asks = test("a visitor asks for a cutting and gets one", (t) => {
     nadia.sees(plant.relatives, 1),
     sam.sends(plant.rooted, { root: "", subjects: [], target: slip })
       .refused("handler"),
+  ];
+});
+
+export const again = test("a visitor can ask for another cutting", (t) => {
+  const tom = t.owner("Tom");
+  const nadia = t.writer("Nadia");
+  const plant = Plant({ path: "5", started: "201909" });
+  const slip = Plant({ path: "51", started: "202001" });
+  return [
+    tom.sends(plant.offer, { gives: true }),
+    nadia.sends(plant.ask, { person: "Nadia" }),
+    nadia.lacks(button("Ask for a cutting", plant)),
+    tom.sends(
+      plant.cutFor,
+      ({ read }) => ({ letter: read(plant.letters)[0] }),
+    ),
+    // The cutting is there, but Nadia has not made its page.
+    nadia.lacks(button("Ask for a cutting", plant)),
+    nadia.sends(plant.rooted, { root: "", subjects: [], target: slip }),
+    nadia.sends(plant.writeName, { detail: { value: "Nadia" } }),
+    nadia.presses(button("Ask for a cutting", plant)),
+    nadia.lacks(button("Ask for a cutting", plant)),
+  ];
+});
+
+export const failed = test("a visitor whose cutting did not root", (t) => {
+  const tom = t.owner("Tom");
+  const nadia = t.writer("Nadia");
+  const sam = t.writer("Sam");
+  const plant = Rows({ path: "5", started: "201909" });
+  return [
+    tom.sends(plant.offer, { gives: true }),
+    nadia.sends(plant.ask, { person: "Nadia" }),
+    sam.sends(plant.ask, { person: "Sam" }),
+    tom.sends(
+      plant.cutFor,
+      ({ read }) => ({ letter: read(plant.letters)[0] }),
+    ),
+    tom.sends(plant.uncut, ({ read }) => ({ cut: read(plant.cuts)[0] })),
+    // Only the request of that visitor is gone.
+    tom.sees(plant.cuts, []),
+    tom.sees(plant.asks, [{ answered: false }]),
+    sam.sends(plant.ask, { person: "Sam" }).refused("handler"),
+    nadia.sends(plant.ask, { person: "Nadia" }),
   ];
 });
 

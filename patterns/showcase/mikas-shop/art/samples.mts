@@ -118,7 +118,9 @@ export const things = {
         2,
       );
     }
-    p.fill(inOval(100, 112, 56, 38), [44, 74, 156, 150], C.black, 4, 1.1, -0.3);
+    // One thick stroke across the middle leaves paper between the rings.
+    const over = p.random() * 5;
+    p.line([[46, 106.3], [128 + over, 81.6 - over * 0.3]], C.black, 4, 0.9);
     p.oval(100, 112, 64, 45, C.brown, 1);
     p.line([[160, 78], [168, 60]], C.brown, 0.5);
     p.line([[150, 66], [154, 50]], C.brown, 0.5);

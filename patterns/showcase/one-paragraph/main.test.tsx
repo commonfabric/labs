@@ -134,14 +134,17 @@ export const finishes = test("all names open the gate", (t) => {
   return [
     anouk.sends(card.rename, { displayName: "Anouk" }),
     anouk.sends(page.open, undefined),
-    anouk.sends(page.askInvented, { place: 1 }),
+    // Each invented neighbor starts with some words for this sentence, but not
+    // all of them with the ones in the paragraph.
     anouk.sends(page.turnTo, { place: 1 }),
+    anouk.presses(button("Let six more invented neighbors agree", page)),
+    anouk.lacks(button("Let six more invented neighbors agree", page)),
     anouk.presses(button("Agree to these words", page)),
     anouk.sends(page.turnTo, { place: 2 }),
     anouk.presses(button("Agree to these words", page)),
-    anouk.sends(page.askInvented, { place: 3 }),
-    anouk.sends(page.askInvented, { place: 3 }),
     anouk.sends(page.turnTo, { place: 3 }),
+    anouk.presses(button("Let six more invented neighbors agree", page)),
+    anouk.presses(button("Let six more invented neighbors agree", page)),
     anouk.presses(button("Agree to these words", page)),
     anouk.sends(page.askInvented, { place: 4 }),
     anouk.sends(page.turnTo, { place: 4 }),

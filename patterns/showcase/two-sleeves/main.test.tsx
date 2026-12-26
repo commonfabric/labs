@@ -91,6 +91,36 @@ export const decide = test("the other knitter decides about a mistake", (t) => {
   ];
 });
 
+/** A decision to copy a mistake counts only after that round. */
+export const correct = test("a mark can go until both sleeves have it", (t) => {
+  const solveig = t.owner("Solveig");
+  const callum = t.writer("Callum");
+  const sweater = TwoSleeves({
+    sleeves: [
+      { side: "left", knitter: "", example: "", gauge: 26, done: 57 },
+      { side: "right", knitter: "", example: "", gauge: 22, done: 62 },
+    ],
+  });
+  return [
+    solveig.sends(sweater.sit, { side: "left" }),
+    callum.sends(sweater.sit, { side: "right" }),
+    solveig.sends(sweater.answerSlip, ({ read }) => ({
+      slip: read(sweater.slips)[3],
+      answer: "same",
+    })),
+    solveig.sends(sweater.finishRound, { round: 58 }),
+    solveig.sends(sweater.finishRound, { round: 59 }),
+    callum.sends(sweater.removeSlip, ({ read }) => ({
+      slip: read(sweater.slips)[3],
+    })).refused("handler"),
+    solveig.sends(sweater.takeBack, { round: 59 }),
+    callum.sends(sweater.removeSlip, ({ read }) => ({
+      slip: read(sweater.slips)[3],
+    })),
+    solveig.sees(sweater.slips, (slips) => slips.length === 3),
+  ];
+});
+
 /** Marks use the knitter's own stitch count and the other yarn of the round. */
 export const marks = test("a knitter marks stitches on their sleeve", (t) => {
   const solveig = t.owner("Solveig");

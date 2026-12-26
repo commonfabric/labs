@@ -46,6 +46,23 @@ export const adds = test("sends what is new to the giver's map", (t) => {
   ];
 });
 
+export const knows =
+  test("does not count words that came with the line", (t) => {
+    const carmen = t.owner("Carmen");
+    const bruno = t.writer("Bruno");
+    const line = GivenLine({
+      timetable:
+        "4 | Bruno | orange | 2026 | Carmen\n2026-02-02 | Borrows my drill |\nNo service | I called eleven times.\n2026-05-18 | The drill comes home |",
+    });
+    return [
+      bruno.presses(button("Open the line")),
+      carmen.sees(line.explained, 0),
+      bruno.presses(button("Change this")),
+      bruno.fills(field("What happened?"), "My phone was in the river."),
+      carmen.sees(line.explained, 1),
+    ];
+  });
+
 export const signs = test("signs again once there is a profile", (t) => {
   const carmen = t.owner("Carmen");
   const bruno = t.writer("Bruno");

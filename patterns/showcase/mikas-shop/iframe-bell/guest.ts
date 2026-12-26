@@ -14,6 +14,8 @@ connect<BellContract>().then((shop) => {
   const bell = document.querySelector("#bell")!;
   let customers = shop.inputs.customers ?? 0;
   let audio: AudioContext | undefined;
+  /** A message that somebody asked to hear before there was a voice. */
+  let unread: string | undefined;
 
   function light(sounding: boolean) {
     button.classList.toggle("sounding", sounding);
@@ -49,6 +51,7 @@ connect<BellContract>().then((shop) => {
     const voice = voices.find((v) => v.default) ??
       voices.find((v) => v.lang.startsWith(navigator.language.slice(0, 2))) ??
       voices[0];
+    unread = voice === undefined ? text : undefined;
     if (voice === undefined) return;
     message.voice = voice;
     message.rate = 0.9;
@@ -73,7 +76,11 @@ connect<BellContract>().then((shop) => {
     else read(text);
   });
 
-  // The first request for the voices often finds an empty list.
+  // The first request for the voices often finds an empty list and makes the
+  // browser load them.
+  speechSynthesis.onvoiceschanged = () => {
+    if (unread !== undefined && unread === shop.inputs.text) read(unread);
+  };
   speechSynthesis.getVoices();
   show();
   shop.onChange(show);

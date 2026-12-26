@@ -41,7 +41,7 @@ export const finish = handler<Place, State>(
   ({ day, part, machine }, state, { issuer, utcDay }) => {
     const flat = home(state, issuer);
     sweep(state, utcDay);
-    release(state, flat, { day, part, machine });
+    release(state, flat, { day, part, machine }, utcDay);
     if (day === utcDay) state.finished.push({ flat, day, part, machine });
     const drum = state.machines.find((m) => m.number === machine);
     if (drum !== undefined && drum.load === flat && day === utcDay) {
@@ -53,7 +53,7 @@ export const finish = handler<Place, State>(
 export const move = handler<{ from: Place; to: Place }, State>(
   ({ from, to }, state, { issuer, utcDay }) => {
     const flat = home(state, issuer);
-    release(state, flat, from);
+    release(state, flat, from, utcDay);
     check(state, to, utcDay);
     const { day, part, machine } = to;
     reopen(state, { day, part, machine });
@@ -63,8 +63,8 @@ export const move = handler<{ from: Place; to: Place }, State>(
 
 /** Turns a single booking into a weekly one, or back. */
 export const repeat = handler<{ place: Place; weekly: boolean }, State>(
-  ({ place, weekly }, state, { issuer }) => {
-    const booking = own(state, home(state, issuer), place);
+  ({ place, weekly }, state, { issuer, utcDay }) => {
+    const booking = own(state, home(state, issuer), place, utcDay);
     if (
       weekly &&
       state.bookings.some((b) =>
@@ -77,7 +77,11 @@ export const repeat = handler<{ place: Place; weekly: boolean }, State>(
   },
 );
 
-/** Records laundry going into a machine or coming out of it. */
+/**
+ * Records laundry going into a machine or coming out of it. A booking for today
+ * is enough for a washer that still shows somebody else's wash, because people
+ * forget to say that they took theirs out.
+ */
 export const load = handler<{ machine: number; inside: boolean }, State>(
   ({ machine, inside }, state, { issuer, utcDay }) => {
     const flat = home(state, issuer);
@@ -111,8 +115,8 @@ export const take = handler<Place, State>(
   ({ day, part, machine }, state, { issuer, utcDay }) => {
     const flat = home(state, issuer);
     sweep(state, utcDay);
-    if (state.held !== undefined && holds(state, flat, state.held)) {
-      release(state, flat, state.held);
+    if (state.held !== undefined && holds(state, flat, state.held, utcDay)) {
+      release(state, flat, state.held, utcDay);
     }
     check(state, { day, part, machine }, utcDay);
     reopen(state, { day, part, machine });

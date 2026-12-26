@@ -8,8 +8,17 @@
 /** The length of one record without the line break after it. */
 const LENGTH = 212;
 
-/** How many cuttings of one plant can have a page. */
+/** How many cuttings of one plant can have a page. They count from 1. */
 export const PLACES = 8;
+
+/** The most cuttings between the first plant and any other, one digit each. */
+export const DEPTH = 12;
+
+/** How many answers there are to what relatives see. They count from 0. */
+export const LEVELS = 3;
+
+/** How many pots there are to choose from. They count from 0. */
+export const POTS = 5;
 
 /** The most plants that the drawing shows. */
 export const MOST = 32;
@@ -45,10 +54,20 @@ function fit(text: string, length: number): string {
   return text.split("\n").join(" ").slice(0, length).padEnd(length);
 }
 
-/** Writes a record and the line break after it. */
+/** Whether `n` is a whole number from 0 to `count - 1`. */
+export function within(n: number, count: number): boolean {
+  return Number.isInteger(n) && n >= 0 && n < count;
+}
+
+/**
+ * Writes a record and the line break after it. A level or a pot that does not
+ * exist becomes 0, so that every field keeps its place.
+ */
 export function record(leaf: Leaf): string {
-  return fit(leaf.path, 12) + fit(leaf.started, 6) + fit(leaf.ended, 6) +
-    fit(leaf.since, 6) + `${leaf.level}${leaf.gives ? 1 : 0}${leaf.pot}` +
+  const level = within(leaf.level, LEVELS) ? leaf.level : 0;
+  const pot = within(leaf.pot, POTS) ? leaf.pot : 0;
+  return fit(leaf.path, DEPTH) + fit(leaf.started, 6) + fit(leaf.ended, 6) +
+    fit(leaf.since, 6) + `${level}${leaf.gives ? 1 : 0}${pot}` +
     `${leaf.blooms ? 1 : 0}${leaf.page ? 1 : 0}` + fit(leaf.pest, 15) +
     fit(leaf.name, 24) + fit(leaf.town, 18) + fit(leaf.advice, 120) + "\n";
 }
@@ -83,7 +102,7 @@ export function nth(text: string, n: number): string {
 }
 
 export function pathOf(r: string): string {
-  return r.slice(0, 12).trimEnd();
+  return r.slice(0, DEPTH).trimEnd();
 }
 export function startedOf(r: string): string {
   return r.slice(12, 18);
@@ -124,8 +143,8 @@ export function adviceOf(r: string): string {
 
 /** The record of one plant, or an empty text. */
 export function find(text: string, path: string): string {
-  const start = path.padEnd(12);
-  return rows(text).find((r) => r.slice(0, 12) === start) ?? "";
+  const start = path.padEnd(DEPTH);
+  return rows(text).find((r) => r.slice(0, DEPTH) === start) ?? "";
 }
 
 /** How many plants with a page are alive. */
@@ -135,12 +154,13 @@ export function living(text: string): number {
 
 /** How many towns the living plants name. */
 export function towns(text: string): number {
-  let seen = "|";
+  // A line break ends a record, so no town contains one.
+  let seen = "\n";
   let count = 0;
   for (const r of rows(text)) {
     const town = townOf(r);
-    if (town !== "" && endedOf(r) === "" && !seen.includes(`|${town}|`)) {
-      seen = `${seen}${town}|`;
+    if (town !== "" && endedOf(r) === "" && !seen.includes(`\n${town}\n`)) {
+      seen = `${seen}${town}\n`;
       count += 1;
     }
   }

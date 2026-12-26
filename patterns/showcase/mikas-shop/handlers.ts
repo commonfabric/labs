@@ -44,7 +44,7 @@ function requirePicture(picture: string): void {
 /** The first person to press this keeps the shop from then on. */
 export const keepShop = handler<
   { empty: boolean },
-  Pick<Shop, "keepers" | "things" | "sales">
+  Pick<Shop, "keepers" | "things">
 >(({ empty }, state, { issuer }) => {
   if (state.keepers.length > 0) {
     throw new Error("Somebody already keeps this shop.");
@@ -258,7 +258,9 @@ export const comeIn = handler<
   if (name === "" || name.length > 40) {
     throw new Error("Tell Mika your name first.");
   }
-  if (state.keepers.at(0)?.principal === issuer) {
+  const keeper = state.keepers.at(0);
+  if (keeper === undefined) throw new Error("Nobody keeps this shop yet.");
+  if (keeper.principal === issuer) {
     throw new Error("The shopkeeper cannot be a customer.");
   }
   if (state.customers.some((c) => c.principal === issuer)) return;
@@ -295,7 +297,14 @@ export const buy = handler<
   ) throw new Error("It is no longer on the shelf.");
   if (customer.coins < thing.price) throw new Error("You need more coins.");
   customer.coins = customer.coins - thing.price;
-  state.sales.push({ thing, buyer: customer, said: "", thanked: false });
+  const last = state.sales.reduce((n, sale) => Math.max(n, sale.arrived), 0);
+  state.sales.push({
+    thing,
+    buyer: customer,
+    said: "",
+    thanked: false,
+    arrived: last + 1,
+  });
   state.held = undefined;
 });
 
@@ -313,9 +322,9 @@ function requireMine(
 /** Speaks to Mika about the last purchase, before he has waved goodbye. */
 export const tell = handler<{ message: string }, Pick<Shop, "sales">>(
   ({ message }, state, { issuer }) => {
-    const sale = state.sales.findLast((s) =>
+    const sale = state.sales.filter((s) =>
       s.buyer.principal === issuer && !s.thanked
-    );
+    ).toSorted((a, b) => a.arrived - b.arrived).at(-1);
     if (sale === undefined) throw new Error("Mika has already waved.");
     const said = message.trim();
     if (said === "" || said.length > 200) {
@@ -328,7 +337,7 @@ export const tell = handler<{ message: string }, Pick<Shop, "sales">>(
 /** Writes down what Mika says the thing in the customer's hand is. */
 export const describe = handler<
   { message: string },
-  Pick<Shop, "customers" | "things" | "sales" | "held">
+  Pick<Shop, "customers" | "things" | "sales" | "open" | "held">
 >(({ message }, state, { issuer }) => {
   const customer = customerOf(state, issuer);
   const thing = state.held;
@@ -339,6 +348,9 @@ export const describe = handler<
   const sale = state.sales.find((s) => s.thing === thing);
   if (sale !== undefined && sale.buyer !== customer) {
     throw new Error("This belongs to somebody else.");
+  }
+  if (sale === undefined && !state.open) {
+    throw new Error("The shop is closed.");
   }
   const called = message.trim();
   if (called === "" || called.length > 120) {

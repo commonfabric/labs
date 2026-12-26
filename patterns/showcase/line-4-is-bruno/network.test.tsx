@@ -98,6 +98,79 @@ export const crosses = test("moves an interchange as one", (t) => {
   ];
 });
 
+export const rejoins =
+  test("puts back the other side of an interchange", (t) => {
+    const carmen = t.owner("Carmen");
+    const map = Network({
+      start: "1 | Climbing | red | 2026 | Carmen\n2026-06-06 | Albarracín |",
+    });
+    return [
+      carmen.sends(map.startFrom, undefined),
+      carmen.sends(map.setNewLine, { value: "Bruno" }),
+      carmen.sends(map.addLine, { number: 2 }),
+      carmen.sends(map.openStop, ({ read }) => ({
+        stop: read(map.stops)[0],
+        line: 1,
+        spot: "2026-06-06 12 above",
+        year: 2026,
+      })),
+      carmen.sends(map.share, { line: 2 }),
+      carmen.sends(map.openStop, ({ read }) => ({
+        stop: read(map.stops)[1],
+        line: 2,
+        spot: "2026-06-06 19 none",
+        year: 2026,
+      })),
+      carmen.sends(map.removeStop, undefined),
+      carmen.sees(
+        map.stops,
+        (stops) => stops.every((stop) => stop.shared === undefined),
+      ),
+      carmen.sends(map.restoreStop, undefined),
+      carmen.sees(map.stops, [
+        { line: 1, shared: 2, meets: "below" },
+        { line: 2, date: "2026-06-06", name: "Albarracín" },
+      ]),
+    ];
+  });
+
+export const lacks = test("puts no stop on a line that is gone", (t) => {
+  const carmen = t.owner("Carmen");
+  const map = Network({
+    start: "1 | Climbing | red | 2026 | Carmen\n2026-06-06 | Albarracín |",
+  });
+  return [
+    carmen.sends(map.startFrom, undefined),
+    carmen.sends(map.setNewLine, { value: "Bruno" }),
+    carmen.sends(map.addLine, { number: 2 }),
+    // The days found in a text go on the chosen line, which is line 2.
+    carmen.sends(map.setPasted, { value: "2026-03-20 Concert" }),
+    carmen.sends(map.readPasted, undefined),
+    carmen.sends(map.setNewName, { value: "Paella" }),
+    carmen.sends(map.setNewDate, { value: "2026-03-14" }),
+    carmen.sends(map.addStop, undefined),
+    carmen.sends(map.openStop, ({ read }) => ({
+      stop: read(map.stops)[1],
+      line: 2,
+      spot: "2026-03-14 19 above",
+      year: 2026,
+    })),
+    carmen.sends(map.removeStop, undefined),
+    carmen.sends(map.removeLine, undefined),
+    carmen.sees(map.lines, (lines) => lines.length === 1),
+    carmen.sends(map.restoreStop, undefined).refused("handler"),
+    carmen.sends(map.takeFound, undefined).refused("handler"),
+    carmen.sends(map.openStop, ({ read }) => ({
+      stop: read(map.stops)[0],
+      line: 1,
+      spot: "2026-06-06 12 above",
+      year: 2026,
+    })),
+    carmen.sends(map.share, { line: 2 }),
+    carmen.sees(map.stops, (stops) => stops.length === 1),
+  ];
+});
+
 export const photographs = test("puts a stop back with its photo", (t) => {
   const carmen = t.owner("Carmen");
   const map = Network({

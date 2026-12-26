@@ -9,7 +9,14 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { ROUNDS } from "./chart.ts";
-import { charted, offsetOf, period, stitchesIn, swapped } from "./knitting.ts";
+import {
+  charted,
+  offsetOf,
+  onBoth,
+  period,
+  stitchesIn,
+  swapped,
+} from "./knitting.ts";
 import type { Note, Side, Slip } from "./schemas.ts";
 import type { State } from "./state.ts";
 import { NO_NAME } from "./wording.ts";
@@ -203,9 +210,9 @@ export const removeSlip = handler<{ slip: Slip }, Knitting>(
     if (slip.side !== side || slip.answer === "family") {
       throw new Error("This is not your mark.");
     }
-    if (
-      slip.answer === "same" && finished(state, across(side)) >= slip.round
-    ) throw new Error("Both sleeves have this change now.");
+    if (onBoth(slip, finished(state, across(side)))) {
+      throw new Error("Both sleeves have this change now.");
+    }
     state.slips.remove(slip);
   },
 );

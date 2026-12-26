@@ -192,7 +192,9 @@ export function check(
   place: Place,
   today: number,
 ): void {
-  if (place.day < today || place.day > today + 6) {
+  if (
+    !Number.isInteger(place.day) || place.day < today || place.day > today + 6
+  ) {
     throw new Error("Choose a day in the coming week.");
   }
   if (
@@ -223,13 +225,24 @@ export function reopen(board: PatternState<Board>, place: Place): void {
   if (done !== undefined) board.finished.remove(done);
 }
 
-/** Whether the place is booked for the flat. */
+/**
+ * Whether the place is the next one that the booking holds. A change moves the
+ * start of a weekly booking, so a change at a later week would drop the weeks
+ * before it.
+ */
+function isNext(booking: Booking, place: Place, today: number): boolean {
+  return booking.machine === place.machine && booking.part === place.part &&
+    nextDay(booking, today) === place.day;
+}
+
+/** Whether the place is the next one that the flat has booked. */
 export function holds(
   board: PatternState<Board>,
   flat: number,
   place: Place,
+  today: number,
 ): boolean {
-  return board.bookings.some((b) => b.flat === flat && covers(b, place));
+  return board.bookings.some((b) => b.flat === flat && isNext(b, place, today));
 }
 
 /** Finds the flat's own booking, so nobody changes a neighbor's. */
@@ -237,9 +250,10 @@ export function own(
   board: PatternState<Board>,
   flat: number,
   place: Place,
+  today: number,
 ): Booking {
   const booking = board.bookings.find((b) =>
-    b.flat === flat && covers(b, place)
+    b.flat === flat && isNext(b, place, today)
   );
   if (booking === undefined) throw new Error("You have no booking then.");
   return booking;
@@ -250,8 +264,9 @@ export function release(
   board: PatternState<Board>,
   flat: number,
   place: Place,
+  today: number,
 ): void {
-  const booking = own(board, flat, place);
+  const booking = own(board, flat, place, today);
   if (booking.weekly) booking.day = place.day + 7;
   else board.bookings.remove(booking);
 }

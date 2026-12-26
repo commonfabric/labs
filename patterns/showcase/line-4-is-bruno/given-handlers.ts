@@ -9,6 +9,7 @@ import {
 
 import { isDate } from "./calendar.ts";
 import type { GivenState, GivenStop, NetworkPage } from "./given-state.ts";
+import { originOf } from "./given-words.ts";
 import { profileName } from "./people.ts";
 import { readTimetable } from "./timetable.ts";
 
@@ -56,7 +57,7 @@ export const openLine = handler<
       date: stop.date,
       name: stop.name,
       note: stop.note,
-      origin: `${stop.date} ${stop.name}`,
+      origin: originOf(stop),
       closed: stop.closed,
     });
   }

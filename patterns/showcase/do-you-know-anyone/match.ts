@@ -11,11 +11,16 @@ export function plain(text: string): string {
   } `;
 }
 
-/** A word without its ending, so that "repairs" and "repaired" are alike. */
-function stem(word: string): string {
+/**
+ * A word without its ending, so that "repairs" and "repaired" are alike. Three
+ * letters match only whole words, so the longer form is a clue as well: for
+ * "bake", "bak" finds "baking", and "bake" finds "bake" and "baker".
+ */
+function stems(word: string): string[] {
   const one = word.replace(/([^s])s$/, "$1");
   const short = one.replace(/(?:ing|er|ed|e)$/, "");
-  return short.length < 3 ? one : short;
+  if (short.length < 3 || short === one) return [one];
+  return short.length === 3 ? [one, short] : [short];
 }
 
 /** The words of a question that a note can match, without their endings. */
@@ -25,7 +30,7 @@ export function clues(question: string): string[] {
     (word.length > 3 ||
       !" and are but can for had has her him his how its may not now off old one our out own she the too two was who why you "
         .includes(` ${word} `))
-  ).map(stem);
+  ).flatMap(stems);
 }
 
 /** Whether a word in the note starts with the clue. A short clue is a word. */

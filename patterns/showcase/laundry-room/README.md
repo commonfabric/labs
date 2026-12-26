@@ -19,7 +19,7 @@ the board, so the board can gain outputs without a change to the views.
 
 The server knows who sent an event, so nobody chooses who they are. A person
 says once which flat is theirs, on the board, on Zofia's screen or with
-`cf call "$BOARD/settle" '{"flat":7}'`. The board stores that together with the
+`cf call "$board/settle" '{"flat":7}'`. The board stores that together with the
 person's principal, and every verb acts for the sender's own flat. The views ask
 the board who is looking (`myFlat` and `me`) and store nothing about people.
 Zofia's screen also asks for her profile. Without that request, the server gives
@@ -31,15 +31,18 @@ the board no profile in a call from her screen, and she would appear as "Flat
   reference to the profile, so a changed name or picture shows without another
   event. It also keeps the name from the day the person settled in, for a viewer
   who cannot read the profile.
-- The server does not deliver a file from another space, and a profile is in a
-  space of its own. The board and Zofia's screen therefore show the person's
-  initial, with the picture on top of it once the file arrives.
+- The board and Zofia's screen show the picture from a profile, and the person's
+  initial until the picture arrives. A person without a picture appears by name
+  only.
 - A person without a profile appears as "Flat 7". When their home offers a
   profile later, the board shows them a button that takes it over.
 - Bookings belong to a flat. The first person in a flat is in at once. The next
   one waits until somebody who lives there lets them in, and then has the same
   rights. The bookings are removed when the last person moves out.
 - The owner of the board can remove a person who took somebody else's flat.
+- Whoever has booked a washer for today can put their wash in, also while the
+  board still shows somebody else's. People forget to say that they took theirs
+  out.
 - A new board shows example neighbors, so that the week is not empty. They are
   marked with `*` in the week and with "(example)" elsewhere, and nobody can
   change their bookings. One leaves when a person moves into the flat, and the
@@ -58,13 +61,24 @@ line that shows them.
 
 Install the board and the two views in one space, because a view cannot change a
 board in another space. The people who use them need the `writer` role. Then
-connect each view:
+connect each view. `SPACE` is the address of the space, and the commands need
+`jq`. Zofia's screen imports a file from the directory above it, so its bundle
+starts there.
 
 ```sh
-cf save "$SPACE" patterns/showcase/laundry-room/main.tsx --first
-cf instantiate "$SPACE" "$BOARD_LINEAGE"
-cf call "$VIEW/connect" "{\"laundry\":\"$BOARD\"}"
+dir=patterns/showcase/laundry-room
+lineage=$(cf save "$SPACE" "$dir/main.tsx" --first | jq -er .lineage)
+board=$(cf instantiate "$SPACE" "$lineage" | jq -er .instance)
+lineage=$(cf save "$SPACE" "$dir/zofia/main.tsx" --root "$dir" --first |
+  jq -er .lineage)
+zofia=$(cf instantiate "$SPACE" "$lineage" | jq -er .instance)
+lineage=$(cf save "$SPACE" "$dir/lena/main.tsx" --first | jq -er .lineage)
+lena=$(cf instantiate "$SPACE" "$lineage" | jq -er .instance)
+cf call "$zofia/connect" "{\"laundry\":\"$board\"}"
+cf call "$lena/connect" "{\"laundry\":\"$board\"}"
 ```
+
+`lena/laundry.sh` reads the address in `$lena` from `LAUNDRY_LINE`.
 
 ## Test
 

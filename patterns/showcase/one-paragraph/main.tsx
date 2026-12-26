@@ -520,7 +520,7 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   anybody. The {INVENTED}{" "}
                   printed names are invented for this example.
                 </p>
-                {member && silent.length + moved.length > 0 && (
+                {member && signing.length < INVENTED && (
                   <button
                     type="button"
                     data-pending-group="invented"

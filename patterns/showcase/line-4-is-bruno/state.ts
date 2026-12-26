@@ -68,6 +68,9 @@ export interface Stop {
   picture?: "clio";
 }
 
+/** A stop of another line that says it meets a removed stop. */
+export type Partner = { stop: Stop; meets: Meets };
+
 /** What a stop held when it was taken off the map, to put it back. */
 export type RemovedStop = {
   line: number;
@@ -80,6 +83,8 @@ export type RemovedStop = {
   meets: Meets;
   closed?: string;
   picture?: "clio";
+  /** The stops to join to it again. */
+  partners: Partner[];
 };
 
 /** A stop read from pasted text, which goes on the map when taken. */

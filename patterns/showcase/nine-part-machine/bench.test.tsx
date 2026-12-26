@@ -1,6 +1,7 @@
 import { button, field, test } from "@commonfabric/pattern-language/test";
 
 import Bench from "./bench.tsx";
+import Machine from "./main.tsx";
 import Profile from "./profile.fixture.tsx";
 
 export const bench =
@@ -21,6 +22,18 @@ export const bench =
       ),
       ben.sends(b.clear, ({ read }) => ({ work: read(b.works)[1] })),
       ada.sees(b.works, (works) => works.length === 1),
+    ];
+  });
+
+export const connecting =
+  test("only the owner connects the bench to a machine", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const machine = Machine({});
+    const b = Bench({});
+    return [
+      ben.sends(b.connect, { machine }).refused("role"),
+      ada.sends(b.connect, { machine }),
     ];
   });
 

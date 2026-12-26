@@ -71,19 +71,8 @@ function partners(s: PatternState<Rows>, stop: Stop): Stop[] {
   );
 }
 
-/** Tells the stops that share an interchange with `stop` that it ends. */
-function separate(s: PatternState<Rows>, stop: Stop): void {
-  for (const other of partners(s, stop)) {
-    if (other.shared === stop.line) {
-      other.shared = undefined;
-      other.meets = "none";
-    }
-  }
-}
-
-/** Moves a stop to another day. An interchange moves as one. */
+/** Moves a stop to a day that exists. An interchange moves as one. */
 function moveTo(s: PatternState<Network>, stop: Stop, date: string): void {
-  if (!isDate(date)) throw new Error("Choose a day that exists.");
   const together = partners(s, stop);
   for (const other of together) other.date = date;
   stop.date = date;
@@ -266,8 +255,11 @@ export const share = handler<
     stop.side = "above";
     return;
   }
+  // Another tab can remove a line that this one still shows.
+  const target = s.lines.find((row) => row.number === line);
+  if (target === undefined) return;
   if (!s.stops.some((x) => x.line === line && x.date === stop.date)) {
-    const level = s.lines.find((row) => row.number === line)?.level ?? home;
+    const level = target.level;
     s.stops.push({
       line,
       date: stop.date,
@@ -300,6 +292,9 @@ export const removeStop = handler<
   if (stop === undefined || !s.stops.includes(stop)) return;
   const line = stop.line;
   const photo = s.photos.find((entry) => entry.stop === stop);
+  const joined = s.stops.filter((other) =>
+    other.date === stop.date && other.shared === line
+  );
   s.removed = {
     line,
     date: stop.date,
@@ -311,9 +306,13 @@ export const removeStop = handler<
     meets: stop.meets,
     closed: stop.closed,
     picture: stop.picture,
+    partners: joined.map((other) => ({ stop: other, meets: other.meets })),
   };
   s.removedPhoto = photo?.file;
-  separate(s, stop);
+  for (const other of joined) {
+    other.shared = undefined;
+    other.meets = "none";
+  }
   if (photo !== undefined) s.photos.remove(photo);
   s.open = undefined;
   s.stops.remove(stop);
@@ -325,6 +324,9 @@ export const restoreStop = handler<
 >((_, s) => {
   const copy = s.removed;
   if (copy === undefined) return;
+  if (!s.lines.some((row) => row.number === copy.line)) {
+    throw new Error("The line of this stop is not on the map any more.");
+  }
   s.stops.push({
     line: copy.line,
     date: copy.date,
@@ -340,6 +342,16 @@ export const restoreStop = handler<
   const stop = stopAt(s, copy.line, copy.date, copy.name);
   if (stop !== undefined && s.removedPhoto !== undefined) {
     s.photos.push({ stop, file: s.removedPhoto });
+  }
+  for (const { stop: other, meets } of copy.partners) {
+    // A partner can have been removed, moved or joined to another line since.
+    if (
+      s.stops.includes(other) && other.date === copy.date &&
+      other.shared === undefined
+    ) {
+      other.shared = copy.line;
+      other.meets = meets;
+    }
   }
   s.removed = undefined;
   s.removedPhoto = undefined;
@@ -584,12 +596,18 @@ export const takeFound = handler<
   }));
   for (const [index, found] of taken.entries()) {
     const home = found.line === 0 ? number : found.line;
+    const track = homes.find((row) => row.number === home);
+    if (track === undefined) {
+      throw new Error(
+        "The line of one of these stops is not on the map any more. Choose another.",
+      );
+    }
     s.stops.push({
       line: home,
       date: found.date,
       name: found.name,
       note: found.note,
-      level: homes.find((row) => row.number === home)?.level ?? level,
+      level: track.level,
       // Begins with a side that is clear of the number of a new line.
       side: sideInTurn(index + 2),
       meets: "none",

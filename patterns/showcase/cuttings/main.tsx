@@ -55,9 +55,11 @@ import { layout, owned, short, step } from "./plate.ts";
 import {
   ancestors,
   bare,
+  DEPTH,
   find,
   living,
   nameOf,
+  PLACES,
   record,
   sound,
   steps,
@@ -435,7 +437,8 @@ export default pattern((s: PatternState<Plant>, { viewer, utcDay }) => {
                   disown={no}
                   uncut={undo}
                 />
-                {s.ended === "" && cuts.length < 8 && (
+                {s.ended === "" && cuts.length < PLACES &&
+                  path.length < DEPTH && (
                   <div style="margin-top:14px">
                     <h3 style={H3}>Take a cutting for</h3>
                     <cf-message-input

@@ -14,6 +14,7 @@ import {
   type PerSession,
   type Principal,
   principalOf,
+  type RequiresOwner,
   TITLE,
   UI,
   type Verb,
@@ -59,7 +60,7 @@ function signature(s: PatternState<State>, who: Principal): string | undefined {
     : undefined;
 }
 
-const connect = handler<{ machine: InstanceRef<Wall> }, State>(
+const connect = handler<RequiresOwner<{ machine: InstanceRef<Wall> }>, State>(
   ({ machine }, s) => {
     s.machine = machine;
   },

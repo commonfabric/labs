@@ -52,6 +52,9 @@ export interface Case {
 
   /** 0 while the stake is owed, 1 when the loser says it is done, 2 when seen. */
   settled: number;
+
+  /** Who said that it is done. Somebody else has to have seen it. */
+  payer?: Person;
 }
 
 /**

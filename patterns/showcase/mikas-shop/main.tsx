@@ -149,8 +149,9 @@ export const MikasShop = pattern(
     const goods = onShelf.toSorted((a, b) => a.place - b.place);
     const tray = unsold.filter((thing) => isKeeper && thing.place === 0);
     // Mika serves one customer at a time, in the order in which they came.
-    const queue = sales.filter((sale) => !sale.thanked).slice(0, 1);
-    const waiting = sales.find((sale) => !sale.thanked);
+    const queue = sales.filter((sale) => !sale.thanked)
+      .toSorted((a, b) => a.arrived - b.arrived).slice(0, 1);
+    const waiting = queue.at(0);
     // With nobody at the counter, the bell reads what is wrong with a thing.
     const unheard = returns.filter((r) => isKeeper && !r.mended).reduce(
       (last, r) => r.words === "" ? last : r.words,

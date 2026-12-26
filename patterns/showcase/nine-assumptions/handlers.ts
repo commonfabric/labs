@@ -13,7 +13,7 @@ import { loaves, marked, reading } from "./chart.ts";
 import type { Assumption, Bench, Forecast, Spot, State } from "./schemas.ts";
 import { expected, type Outlook, reach, sumOf } from "./sum.ts";
 import { takeOf } from "./till.ts";
-import { shown } from "./words.ts";
+import { rewritten, shown } from "./words.ts";
 
 /** The name in the sender's profile. The profile has to be the sender's. */
 function signature(
@@ -320,7 +320,9 @@ export const setPay = handler<{ value: number }, Pick<State, "owners" | "pay">>(
     if (!s.owners.includes(issuer)) {
       throw new Error("Only the owners write down the wages.");
     }
-    if (!(value > 0)) throw new Error("Write an amount in euros.");
+    if (!(value > 0 && Number.isFinite(value))) {
+      throw new Error("Write an amount in euros.");
+    }
     const one = s.pay.at(0);
     if (one === undefined) s.pay.push({ value });
     else one.value = value;
@@ -435,7 +437,7 @@ export const tryOut = handler<
 >(({ slot, position, bench, spot }, s) => {
   s.slot = slot;
   // The same position again would leave the slider where it was dropped.
-  s.position = s.position === position ? `${position}.0` : position;
+  s.position = s.position === position ? rewritten(position) : position;
   s.bench = bench;
   s.spot = spot;
   draw(s, bench, spot, bench.value);

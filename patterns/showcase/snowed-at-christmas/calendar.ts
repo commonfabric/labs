@@ -1,7 +1,8 @@
 /**
  * The station's weeks. A winter runs from July to June, so that Christmas is in
  * the middle. Its weeks start on the same dates every year: the first on
- * July 1, the last on June 23. A leap day makes its week longer.
+ * July 1, the last on June 23. The last week has eight days. In a leap year the
+ * week from February 24 to March 2 has eight days too.
  */
 
 /** The first winter in the book. */
@@ -93,7 +94,7 @@ export function winterName(start: number): string {
  * starts on it.
  */
 export function placeOfDate(year: number, month: number, day: number): number {
-  if (month < 1 || month > 12 || day < 1) return -1;
+  if (!Number.isInteger(year) || month < 1 || month > 12 || day < 1) return -1;
   const after = monthStart(month) + day - 1;
   if (after % 7 !== 0 || after >= WEEKS * 7) return -1;
   if (day > 28 && monthOf(after) !== month) return -1;

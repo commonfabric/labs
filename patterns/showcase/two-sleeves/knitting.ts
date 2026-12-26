@@ -101,6 +101,15 @@ export function appliesTo(slip: Slip, side: Side): boolean {
     slip.answer === "family";
 }
 
+/**
+ * Whether both sleeves have the change, given the rounds finished on the other
+ * sleeve. A knitter who decides to copy a change has it only after that round.
+ */
+export function onBoth(slip: Slip, finished: number): boolean {
+  return slip.answer === "family" ||
+    slip.answer === "same" && finished >= slip.round;
+}
+
 /** The shortest run of stitches that this round repeats. */
 export function period(repeat: string): number {
   return [1, 2, 3, 4, 6].find((n) =>

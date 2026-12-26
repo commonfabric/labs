@@ -79,3 +79,83 @@ export const closes = test("only the asker says how it went", (t) => {
     ),
   ];
 });
+
+export const closed =
+  test("a closed question takes no more introductions", (t) => {
+    const maja = t.owner("Maja");
+    const radek = t.writer("Radek");
+    const card = Profile({});
+    const circle = Circle({ profile: card });
+    return [
+      maja.sends(card.rename, { displayName: "Maja" }),
+      radek.sends(card.rename, { displayName: "Radek" }),
+      maja.sends(circle.ask, { text: "keeps bees", why: "", hints: "" }),
+      maja.sends(circle.ask, { text: "has a van", why: "", hints: "" }),
+      radek.presses(button("keeps bees?Maja asks", circle)),
+      radek.fills(
+        field("Introduce someone to Maja", circle),
+        "Yusuf has bees.",
+      ),
+      maja.presses(button("keeps bees?You ask", circle)),
+      // Without a word on how it went, the question stays open.
+      maja.sends(circle.thank, ({ read }) => ({
+        question: read(circle.questions)[0],
+        text: "  ",
+      })).refused("handler"),
+      radek.sees(circle.questions, (questions) => questions[0].thanks === ""),
+      maja.sends(circle.thank, ({ read }) => ({
+        question: read(circle.questions)[0],
+        text: "The swarm is on the roof.",
+      })),
+      // The question that Radek chose stays in view, but he can only read it.
+      radek.lacks(button("Tell Maja", circle)),
+      radek.sends(circle.introduce, ({ read }) => ({
+        question: read(circle.questions)[0],
+        text: "Yusuf has bees.",
+      })).refused("handler"),
+      maja.sends(circle.thank, ({ read }) => ({
+        question: read(circle.questions)[0],
+        text: "They flew away.",
+      })).refused("handler"),
+      maja.sees(
+        circle.questions,
+        (questions) => questions[0].thanks === "The swarm is on the roof.",
+      ),
+      radek.sees(
+        circle.introductions,
+        (introductions) => introductions.length === 0,
+      ),
+      radek.presses(button("has a van?Maja asks", circle)),
+      radek.fills(field("Introduce someone to Maja", circle), "Bartek."),
+      radek.presses(button("Tell Maja", circle)),
+    ];
+  });
+
+export const removed =
+  test("a question that was taken down is gone for everybody", (t) => {
+    const maja = t.owner("Maja");
+    const radek = t.writer("Radek");
+    const card = Profile({});
+    const circle = Circle({ profile: card });
+    return [
+      maja.sends(card.rename, { displayName: "Maja" }),
+      radek.sends(card.rename, { displayName: "Radek" }),
+      maja.sends(circle.ask, { text: "has a van", why: "", hints: "" }),
+      maja.sends(circle.ask, { text: "keeps bees", why: "", hints: "" }),
+      radek.presses(button("keeps bees?Maja asks", circle)),
+      maja.presses(button("Take the question down", circle)),
+      radek.lacks(button("keeps bees?Maja asks", circle)),
+      // The van needs somebody else, so Radek has to choose it first.
+      radek.lacks(button("Tell Maja", circle)),
+      radek.presses(button("has a van?Maja asks", circle)),
+      radek.fills(
+        field("Introduce someone to Maja", circle),
+        "Bartek has one.",
+      ),
+      radek.presses(button("Tell Maja", circle)),
+      maja.sees(
+        circle.introductions,
+        (introductions) => introductions.length === 1,
+      ),
+    ];
+  });

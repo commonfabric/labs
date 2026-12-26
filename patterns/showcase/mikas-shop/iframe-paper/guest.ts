@@ -27,6 +27,8 @@ connect<PaperContract>().then((shop) => {
   let strokes: Dot[][] = [];
   /** The stroke under way. */
   let stroke: Dot[] | undefined;
+  /** The finger, pen or mouse that draws it, or nothing for the arrow keys. */
+  let pointer: number | undefined;
   /** Drawings sent and not yet seen again among the inputs. */
   let sent: string[] = [];
   /** The newest drawing that still has to reach the shop. */
@@ -78,21 +80,22 @@ connect<PaperContract>().then((shop) => {
 
   /**
    * Hands over one drawing at a time, and always the newest. A child cannot
-   * read why a stroke was not stored, so a refused drawing goes out again.
+   * read why a stroke was not stored, so a refused drawing goes out again until
+   * the shop takes it or a newer one.
    */
   async function deliver() {
     sending = true;
-    for (let refusals = 0; unsent !== undefined && refusals < 6;) {
+    for (let refusals = 0; unsent !== undefined;) {
       const picture = unsent;
       unsent = undefined;
-      sent.push(picture);
+      if (sent.at(-1) !== picture) sent.push(picture);
       const outcome = await shop.verbs.drew({ picture });
       if (outcome.kind === "committed") {
         refusals = 0;
         continue;
       }
       if (outcome.kind === "closed") break;
-      refusals++;
+      refusals = Math.min(refusals + 1, 6);
       unsent ??= picture;
       await new Promise((resume) => setTimeout(resume, 400 * refusals));
     }
@@ -119,6 +122,7 @@ connect<PaperContract>().then((shop) => {
     if (stroke === undefined) return;
     strokes.push(stroke);
     stroke = undefined;
+    pointer = undefined;
     send();
     paint();
   }
@@ -132,19 +136,26 @@ connect<PaperContract>().then((shop) => {
   }
 
   canvas.addEventListener("pointerdown", (event) => {
-    if (!event.isPrimary || event.button !== 0) return;
-    canvas.setPointerCapture(event.pointerId);
+    if (!event.isPrimary || event.button !== 0 || pointer !== undefined) return;
+    // The arrow keys may have a stroke under way.
+    lift();
+    pointer = event.pointerId;
+    canvas.setPointerCapture(pointer);
     crayon.visible = false;
     start(...place(event));
     paint();
   });
   canvas.addEventListener("pointermove", (event) => {
-    if (stroke === undefined || !event.isPrimary) return;
+    if (event.pointerId !== pointer) return;
     for (const step of event.getCoalescedEvents()) reach(...place(step));
     paint();
   });
-  canvas.addEventListener("pointerup", lift);
-  canvas.addEventListener("pointercancel", lift);
+  /** Another finger on the paper does not end the stroke. */
+  function release(event: PointerEvent) {
+    if (event.pointerId === pointer) lift();
+  }
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
 
   canvas.addEventListener("keydown", (event) => {
     const step = event.shiftKey ? 16 : 5;

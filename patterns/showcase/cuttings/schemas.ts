@@ -57,7 +57,10 @@ export interface Claim {
   known: boolean;
 }
 
-/** A visitor would like a cutting. Everybody can read this row. */
+/**
+ * A visitor would like a cutting. Everybody can read this row. It is removed
+ * when the visitor has made a page for a cutting, or when theirs did not root.
+ */
 export interface Ask {
   by: RepresentsCurrentUser<Principal>;
   answered: boolean;
@@ -75,6 +78,9 @@ export interface Letter {
 export interface Note {
   cut: Cut;
   to: string;
+
+  /** The key of the visitor, if they asked for it on the page. */
+  from?: Principal;
 }
 
 /**

@@ -40,7 +40,9 @@ export function countOf(text: string): number {
   const doy = Math.floor((153 * (month > 2 ? month - 3 : month + 9) + 2) / 5) +
     day - 1;
   const doe = yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy;
-  return era * 146097 + doe - 719468;
+  const count = era * 146097 + doe - 719468;
+  // The 31st of April would be the first of May.
+  return day > 28 && dateOf(count).month !== month ? 0 : count;
 }
 
 function two(value: number): string {

@@ -32,7 +32,11 @@ export interface Question {
   /** Completes "Do you know anyone who". */
   readonly text: string;
   readonly why: string;
-  /** What a note can say about somebody who could help, with spaces between. */
+  /**
+   * What a note can say about somebody who could help, with spaces between.
+   * Each member's page compares it with that member's notebook, so everybody
+   * in the circle can read it. The form says so to the asker.
+   */
   readonly clues: string;
   readonly drawing: Drawing;
   /** Which of the five grounds the poster has. */
@@ -154,6 +158,7 @@ export const introduce = handler<
   const name = signature(s, issuer);
   const text = e.text.trim().slice(0, 400);
   if (text === "") throw new Error("Say who you have in mind.");
+  if (e.question.thanks !== "") throw new Error("This question is closed.");
   s.introductions.push({
     question: e.question,
     by: issuer,
@@ -184,7 +189,10 @@ export const thank = handler<
   if (question.by !== issuer) {
     throw new Error("Only the person who asked can say how it went.");
   }
-  question.thanks = text.trim().slice(0, 240);
+  if (question.thanks !== "") throw new Error("This question is closed.");
+  const thanks = text.trim().slice(0, 240);
+  if (thanks === "") throw new Error("Say how it went.");
+  question.thanks = thanks;
   s.open = undefined;
   s.line = "";
 });

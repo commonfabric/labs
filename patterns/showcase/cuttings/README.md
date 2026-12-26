@@ -41,7 +41,9 @@ cannot walk through a list in another space. `sound` drops every line that a
 cutting's page has no right to send. For the rest a page trusts the pages
 between: the owner of a plant could change what their page says about others.
 
-A page has room for eight cuttings, the drawing for 32 plants.
+A page has room for eight cuttings, and a line for twelve cuttings after the
+first plant. The drawing has room for 32 plants. It always shows the line from
+the first plant to the page's own.
 
 ## How a cutting gets a page
 

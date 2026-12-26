@@ -60,19 +60,20 @@ export function inView(zoom: Zoom, month: number, year: number): string {
     : `${from} to ${monthName(last % 12 + 1)} ${shown}`;
 }
 
-/** Days without service before a stop, or 0. */
-function daysClosed(stop: Stop, stops: Stop[]): number {
-  const before = stopBefore(stop, stops);
-  return before === undefined
-    ? 0
-    : dayNumber(stop.date) - dayNumber(before.date) - 1;
+/** Days of `year` without service before a stop, or 0. */
+function daysClosed(stop: Stop, stops: Stop[], year: number): number {
+  const before = stopBefore(stop, stops)?.date ?? stop.date;
+  const eve = `${year - 1}-12-31`;
+  const next = `${year + 1}-01-01`;
+  const from = before > eve ? before : eve;
+  const until = stop.date < next ? stop.date : next;
+  return Math.max(0, dayNumber(until) - dayNumber(from) - 1);
 }
 
 /** How many days of `year` lie on a closed track. */
 export function closedDays(stops: Stop[], year: number): number {
-  return stops.filter((stop) =>
-    stop.closed !== undefined && yearOf(stop.date) === year
-  ).map((stop) => daysClosed(stop, stops))
+  return stops.filter((stop) => stop.closed !== undefined)
+    .map((stop) => daysClosed(stop, stops, year))
     .reduce((sum, days) => sum + days, 0);
 }
 

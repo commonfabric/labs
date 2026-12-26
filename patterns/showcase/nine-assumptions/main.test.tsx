@@ -86,6 +86,8 @@ export const wages = test("only the owners read the wages", (t) => {
     samina.sends(card.rename, { displayName: "Samina" }),
     samina.sends(shop.openShop, { day: 20766 }),
     lena.sends(shop.setPay, { value: 1 }).refused("handler"),
+    samina.fills(field("Wages for a week, in euros", shop), "1e999"),
+    samina.presses(button("Write it down", shop)).refused("handler"),
     samina.fills(field("Wages for a week, in euros", shop), "3150"),
     samina.presses(button("Write it down", shop)),
     samina.sees(shop.wages, (all) => all.length === 1 && all[0].value === 3150),
@@ -116,6 +118,15 @@ export const till = test("the till's export replaces a week", (t) => {
     samina.sees(
       shop.weeks,
       (all) => all[6].total === 1032.5 && all[6].days === 1,
+    ),
+    // A day on which the shop was closed is a day of the week too.
+    lena.sends(shop.paste, {
+      text:
+        "2026-12-21;148;1000\n2026-12-22;148;1000\n2026-12-23;148;1000\n2026-12-24;148;1000\n2026-12-25;0;0.00\n2026-12-26;148;1000\n2026-12-27;148;1000",
+    }),
+    samina.sees(
+      shop.weeks,
+      (all) => all[6].total === 6000 && all[6].days === 7,
     ),
     lena.sends(shop.paste, { text: "hello" }).refused("handler"),
   ];

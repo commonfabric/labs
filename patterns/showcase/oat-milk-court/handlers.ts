@@ -399,7 +399,10 @@ export const openEnvelopes = handler<
   });
 });
 
-/** The loser says that the stake is paid, and somebody else confirms it. */
+/**
+ * The loser says that the stake is paid, and somebody else confirms it. With
+ * nobody accused, a guilty verdict has no loser, and anybody can say it.
+ */
 export const settle = handler<{ trial: Case }, Pick<Court, "people">>(
   ({ trial }, state, { issuer }) => {
     const person = personOf(state, issuer);
@@ -412,8 +415,9 @@ export const settle = handler<{ trial: Case }, Pick<Court, "people">>(
         throw new Error("The loser says when it is done.");
       }
       trial.settled = 1;
+      trial.payer = person;
     } else {
-      if (loser === person) {
+      if (loser === person || trial.payer === person) {
         throw new Error("Somebody else has to have seen it.");
       }
       trial.settled = 2;

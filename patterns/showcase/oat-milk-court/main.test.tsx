@@ -1,4 +1,9 @@
-import { button, field, test } from "@commonfabric/pattern-language/test";
+import {
+  button,
+  control,
+  field,
+  test,
+} from "@commonfabric/pattern-language/test";
 
 import Court from "./main.tsx";
 
@@ -175,6 +180,65 @@ export const tries = test("a case from the accusation to the stake", (t) => {
       ({ read }) => ({ trial: read(court.cases)[0] }),
     ),
     marek.sees(court.cases, (rows) => rows[0].settled === 2),
+  ];
+});
+
+export const unknown = test("two people settle a case without accused", (t) => {
+  const priya = t.owner("Priya");
+  const marek = t.writer("Marek");
+  const tobias = t.writer("Tobias");
+  const hanneke = t.writer("Hanneke");
+  const joan = t.writer("Joan");
+  const court = Court({});
+  return [
+    priya.sends(court.keepCourt, { message: "Priya" }),
+    marek.sends(court.swearIn, { message: "Marek" }),
+    tobias.sends(court.swearIn, { message: "Tobias" }),
+    hanneke.sends(court.swearIn, { message: "Hanneke" }),
+    joan.sends(court.swearIn, { message: "Joan" }),
+    marek.sends(court.describe, { charge: "Left an empty carton." }),
+    marek.sends(court.askFor, { stake: "Buys the next one." }),
+    marek.sends(court.file, undefined),
+    priya.sends(
+      court.breakSeal,
+      ({ read }) => ({ trial: read(court.cases)[0] }),
+    ),
+    tobias.sends(court.explain, { because: "It was empty." }),
+    tobias.sends(
+      court.vote,
+      ({ read }) => ({ trial: read(court.cases)[0], guilty: true }),
+    ),
+    hanneke.sends(court.explain, { because: "It was light." }),
+    hanneke.sends(
+      court.vote,
+      ({ read }) => ({ trial: read(court.cases)[0], guilty: true }),
+    ),
+    joan.sends(court.explain, { because: "I wanted tea." }),
+    joan.sends(
+      court.vote,
+      ({ read }) => ({ trial: read(court.cases)[0], guilty: true }),
+    ),
+    priya.sends(
+      court.openEnvelopes,
+      ({ read }) => ({ trial: read(court.cases)[0] }),
+    ),
+    // Nobody was accused, so anybody can say that the stake is done.
+    joan.fills(control("button", "It is done"), ""),
+    tobias.sends(
+      court.settle,
+      ({ read }) => ({ trial: read(court.cases)[0] }),
+    ),
+    tobias.lacks(button("I have seen it")),
+    tobias.sends(
+      court.settle,
+      ({ read }) => ({ trial: read(court.cases)[0] }),
+    ).refused("handler"),
+    joan.fills(control("button", "I have seen it"), ""),
+    joan.sends(
+      court.settle,
+      ({ read }) => ({ trial: read(court.cases)[0] }),
+    ),
+    priya.sees(court.cases, (rows) => rows[0].settled === 2),
   ];
 });
 

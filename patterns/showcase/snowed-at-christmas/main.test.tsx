@@ -146,6 +146,19 @@ export const later =
     ];
   });
 
+/** One line that cannot be read keeps the others out of the book as well. */
+export const unclear = test("refuses a line without a real year", (t) => {
+  const keeper = t.owner("Ragnhild");
+  const leif = t.writer("Leif");
+  const app = Station({});
+  return [
+    keeper.sends(app.record, { text: "1961-07-01 12.9 0\n19x1-07-08 14.1 0" })
+      .refused("handler"),
+    keeper.sends(app.record, { text: "1961-07-01 12.9 0\n1961-07-08 14.1 0" }),
+    leif.sees(app.total, 0),
+  ];
+});
+
 /** Each refusal leaves the memories as they were. */
 export const refusals =
   test("refuses incomplete memories and weeks without a reading", (t) => {

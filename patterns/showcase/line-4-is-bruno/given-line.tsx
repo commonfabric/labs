@@ -46,6 +46,7 @@ import {
 } from "./given-handlers.ts";
 import type { GivenState } from "./given-state.ts";
 import {
+  explainedLater,
   GIVEN_HEIGHT,
   GIVEN_TRACK,
   givenClosedFor,
@@ -55,6 +56,7 @@ import {
   givenText,
   givenTrackStyle,
   LATER_STOPS,
+  LATER_WORDS,
   laterStops,
   laterWords,
 } from "./given-words.ts";
@@ -96,13 +98,14 @@ export default pattern((s: PatternState<GivenState>, { viewer }) => {
   // The line's name stands for a person who has no profile.
   const kept = (keeper?.name ?? "") === "" ? name : keeper?.name ?? "";
   const mapName = own !== "" ? own : s.mapName === "" ? name : s.mapName;
+  const explained = explainedLater(s.stops, s.timetable).length;
   const color = strong(closed ? (gift.at(2) ?? "").trim() : s.color);
 
   return {
     laterStops: laterStops(s.stops, year),
-    laterWords: laterWords(s.stops, year),
+    laterWords: laterWords(s.stops, s.timetable, year),
     added: s.stops.filter((stop) => stop.origin === "").length,
-    explained: s.stops.filter((stop) => (stop.closed ?? "") !== "").length,
+    explained,
     keeper: keeper?.principal,
     keeperName: kept,
     [TITLE]: number === "0" ? "An empty line" : `Line ${number}, ${name}`,
@@ -299,6 +302,9 @@ export default pattern((s: PatternState<GivenState>, { viewer }) => {
               Both of you can change it. {mine ? "Your" : theirs}{" "}
               own map shows the stops added here and what is written under “No
               service”. Other changes stay on this page.
+              {explained < LATER_WORDS
+                ? ""
+                : ` There is room for ${LATER_WORDS} of these texts on ${theirs} map, and it shows the earliest ones.`}
             </p>
             <ol style="margin:0;padding:0">
               {s.stops.toSorted((a, b) => a.date < b.date ? -1 : 1).map((

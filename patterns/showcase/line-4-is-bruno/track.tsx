@@ -45,8 +45,10 @@ export const TrackPiece = pattern((p: PatternState<TrackProps>) => {
     p.early,
   );
   const paint = p.closed
-    ? "background-color:#ffffff;border:2px solid currentColor;box-sizing:border-box"
+    ? "background-color:#ffffff;border:solid currentColor;border-width:2px 0;box-sizing:border-box"
     : "background-color:currentColor;box-shadow:0 -2px 0 #ffffff, 0 2px 0 #ffffff";
+  // The white line inside a curve makes it an outline. An open track has none.
+  const inner = p.closed ? "6" : "0";
   return {
     [UI]: (
       <div
@@ -55,7 +57,13 @@ export const TrackPiece = pattern((p: PatternState<TrackProps>) => {
         <div style={`${piece.leaving};${paint}`} />
         {piece.arriving !== "" && <div style={`${piece.arriving};${paint}`} />}
         {piece.shape === "step" && (
-          <div style={`${piece.turn};background-color:currentColor`} />
+          <div
+            style={`${piece.turn};${
+              p.closed
+                ? "background-color:#ffffff;border:2px solid currentColor;box-sizing:border-box"
+                : "background-color:currentColor"
+            }`}
+          />
         )}
         {piece.shape === "falling" && (
           <div style={piece.turn}>
@@ -76,6 +84,12 @@ export const TrackPiece = pattern((p: PatternState<TrackProps>) => {
                     stroke="currentColor"
                     stroke-width="10"
                   />
+                  <path
+                    d="M0 10Q10 10 17.07 17.07L480 480"
+                    fill="none"
+                    stroke="#ffffff"
+                    stroke-width={inner}
+                  />
                 </svg>
               </div>
             </div>
@@ -95,6 +109,12 @@ export const TrackPiece = pattern((p: PatternState<TrackProps>) => {
                     fill="none"
                     stroke="currentColor"
                     stroke-width="10"
+                  />
+                  <path
+                    d="M480 470Q470 470 462.93 462.93L0 0"
+                    fill="none"
+                    stroke="#ffffff"
+                    stroke-width={inner}
                   />
                 </svg>
               </div>
@@ -120,6 +140,12 @@ export const TrackPiece = pattern((p: PatternState<TrackProps>) => {
                     stroke="currentColor"
                     stroke-width="10"
                   />
+                  <path
+                    d="M0 470Q10 470 17.07 462.93L480 0"
+                    fill="none"
+                    stroke="#ffffff"
+                    stroke-width={inner}
+                  />
                 </svg>
               </div>
             </div>
@@ -139,6 +165,12 @@ export const TrackPiece = pattern((p: PatternState<TrackProps>) => {
                     fill="none"
                     stroke="currentColor"
                     stroke-width="10"
+                  />
+                  <path
+                    d="M480 10Q470 10 462.93 17.07L0 480"
+                    fill="none"
+                    stroke="#ffffff"
+                    stroke-width={inner}
                   />
                 </svg>
               </div>

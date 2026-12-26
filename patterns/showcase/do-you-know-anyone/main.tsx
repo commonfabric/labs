@@ -59,7 +59,11 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
   const people = s.pocket === undefined || isUnavailable(s.pocket.book)
     ? []
     : s.pocket.book.people;
-  const lead = s.open ?? s.questions.filter((q) => q.thanks === "").at(-1);
+  // A chosen question that was taken down gives way to none. Another one would
+  // stand above a text that the viewer wrote for the first.
+  const lead = s.open === undefined
+    ? s.questions.filter((q) => q.thanks === "").at(-1)
+    : s.questions.find((q) => q === s.open);
   const wanted = lead === undefined ? "" : lead.clues;
   const known = people.map((person) => ({
     name: person.name,
@@ -68,6 +72,8 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
     hits: score(person.words, wanted),
   })).filter((person) => person.hits > 0).toSorted((a, b) => b.hits - a.hits);
   const mine = lead !== undefined && lead.by === viewer;
+  // The chosen question, or none once it is closed.
+  const answerable = s.questions.filter((q) => q === lead && q.thanks === "");
   return {
     questions: s.questions,
     introductions: s.introductions,
@@ -131,6 +137,11 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                   Do you know anyone who{" "}
                   {lead === undefined ? "…" : `${lead.text}?`}
                 </h1>
+                {lead === undefined && s.open !== undefined && (
+                  <p style="margin:22px 0 0;font-size:19px;line-height:27px">
+                    This question was taken down.
+                  </p>
+                )}
                 {lead !== undefined && (
                   <div>
                     <div style="display:flex;gap:22px;align-items:center;margin:22px 0 0">
@@ -170,13 +181,18 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                         </li>
                       ))}
                     </ul>
-                    {mine && (
+                    {mine && lead.thanks === "" && (
                       <p style="margin:18px 0 0;max-width:560px;font-size:16px;line-height:23px">
                         Your friends can see this. The page does not show you
                         who has read it or who has thought of somebody.
                       </p>
                     )}
-                    {s.questions.filter((q) => q === lead).map((q) => (
+                    {lead.thanks !== "" && (
+                      <p style="margin:20px 0 0;max-width:640px;font-size:17px;line-height:24px">
+                        This question is closed. “{lead.thanks}”
+                      </p>
+                    )}
+                    {answerable.map((q) => (
                       <div style="margin:20px 0 0;max-width:640px">
                         {!signed && !mine && (
                           <p style="margin:0;font-size:16px;line-height:23px">
@@ -208,7 +224,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                                   data-pending-group="tell"
                                   data-pending-text={`Telling ${q.name} …`}
                                   onClick={() =>
-                                    introduce(s)({ question: q, text: s.line })}
+                                    introduce(s)({
+                                      question: q,
+                                      text: s.line,
+                                    })}
                                   style={SOLID_BUTTON}
                                 >
                                   Tell {q.name}
@@ -361,6 +380,10 @@ export default pattern((s: PatternState<State>, { viewer, utcDay }) => {
                       onChange={setHints(s)}
                       style={SHARED_FIELD}
                     />
+                    <span style="display:block;margin:6px 0 0;font-size:16px;line-height:23px;font-weight:400">
+                      These words go to all your friends with the question, so
+                      that their own pages can look for them.
+                    </span>
                   </label>
                   <button
                     type="button"

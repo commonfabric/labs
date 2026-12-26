@@ -42,12 +42,24 @@ function lane(n: number, left: number): number {
 }
 
 /**
+ * The records that the drawing shows. If there are more than `MOST`, the plants
+ * from the first one to `mine` go before the others.
+ */
+function drawn(text: string, mine: string): string[] {
+  const all = rows(text);
+  if (all.length <= MOST) return all;
+  const line = all.filter((r) => mine.startsWith(pathOf(r)));
+  const others = all.filter((r) => !mine.startsWith(pathOf(r)));
+  return [...line, ...others].slice(0, MOST);
+}
+
+/**
  * Sorts the records for the drawing, which shows `MOST` of them. Four fields
  * follow each record: the plant's lane, its mother's lane, the number of lanes,
  * and the month in which the first plant was bought.
  */
 export function layout(text: string, mine: string): string {
-  const sorted = rows(text).slice(0, MOST)
+  const sorted = drawn(text, mine)
     .map((r) => ({ r, path: pathOf(r), key: order(pathOf(r), mine) }))
     .toSorted((a, b) => a.key < b.key ? -1 : 1);
   const left = mine === ""

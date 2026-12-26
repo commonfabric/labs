@@ -57,6 +57,8 @@ export const books = test("a free place takes one booking", (t) => {
       .refused("handler"),
     lena.sends(board.book, { day: 19675, part: "midday", machine: 3 })
       .refused("handler"),
+    lena.sends(board.book, { day: 19676.5, part: "midday", machine: 2 })
+      .refused("handler"),
     // The example neighbors of flats 5 and 7 took their bookings along.
     kamil.sees(board.bookings, (bookings) => bookings.washes.length === 27),
   ];
@@ -142,6 +144,13 @@ export const washes = test("only a booked neighbor fills a machine", (t) => {
       board.room,
       (room) => room.machines.some((m) => m.number === 1 && m.load === 4),
     ),
+    // Ines forgets to take the wash out on the board, and Lena is next.
+    lena.sends(board.book, { day: 19675, part: "midday", machine: 1 }),
+    lena.presses(button("Put my wash in")),
+    ines.sees(
+      board.room,
+      (room) => room.machines.some((m) => m.number === 1 && m.load === 7),
+    ),
   ];
 });
 
@@ -196,6 +205,17 @@ export const repeats = test("a booking becomes weekly and back", (t) => {
       place: { day: 19675, part: "midday", machine: 1 },
       weekly: true,
     }),
+    // Nobody changes a later week, because the weeks before it would be lost.
+    lena.sends(board.repeat, {
+      place: { day: 19689, part: "midday", machine: 1 },
+      weekly: true,
+    }).refused("handler"),
+    lena.sends(board.finish, { day: 19689, part: "midday", machine: 1 })
+      .refused("handler"),
+    lena.sends(board.move, {
+      from: { day: 19689, part: "midday", machine: 1 },
+      to: { day: 19676, part: "midday", machine: 2 },
+    }).refused("handler"),
     wait({ days: 7 }),
     lena.sees(
       board.bookings,

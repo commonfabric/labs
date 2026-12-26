@@ -4,7 +4,7 @@ import { dateOf, dayNumber, shifted, short } from "./calendar.ts";
 import { across, bar, down, percent, type Side, stopBox } from "./geometry.ts";
 import type { GivenStop } from "./given-state.ts";
 import { sideInTurn } from "./places.ts";
-import { writeTimetable } from "./timetable.ts";
+import { type Entry, readTimetable, writeTimetable } from "./timetable.ts";
 
 /** Pixels from the top of the map of one line to its bottom edge. */
 export const GIVEN_HEIGHT = 214;
@@ -18,6 +18,14 @@ export const GIVEN_TRACK =
 
 /** How many new stops the giver's map has room for. */
 export const LATER_STOPS = 8;
+
+/** How many texts about time without service the giver's map has room for. */
+export const LATER_WORDS = 2;
+
+/** What `GivenStop.origin` says of a stop that was in the text of the line. */
+export function originOf(entry: Entry): string {
+  return `${entry.date} ${entry.name}`;
+}
 
 /** The date of the stop before `stop`, or "" at the first one. */
 function dateBefore(stop: GivenStop, stops: GivenStop[]): string {
@@ -128,12 +136,32 @@ export function laterStops(stops: GivenStop[], year: number): string {
 }
 
 /**
- * What was written about the times without service, 200 characters for each: 8
- * for the middle of that time across the map, and 192 for the words. There are
- * always two.
+ * The stops, by date, whose time without service was written about since the
+ * line was given. What `timetable` said about it does not count.
  */
-export function laterWords(stops: GivenStop[], year: number): string {
-  const rows = stops.filter((stop) => (stop.closed ?? "") !== "").map(
+export function explainedLater(
+  stops: GivenStop[],
+  timetable: string,
+): GivenStop[] {
+  const given = readTimetable(timetable).stops;
+  return stops.filter((stop) =>
+    (stop.closed ?? "") !== "" &&
+    stop.closed !==
+      given.find((entry) => originOf(entry) === stop.origin)?.closed
+  ).toSorted((a, b) => a.date < b.date ? -1 : 1);
+}
+
+/**
+ * What `explainedLater()` finds, 200 characters for each: 8 for the middle of
+ * that time across the map, and 192 for the words. There are always
+ * `LATER_WORDS` of them.
+ */
+export function laterWords(
+  stops: GivenStop[],
+  timetable: string,
+  year: number,
+): string {
+  const rows = explainedLater(stops, timetable).map(
     (stop) => {
       const before = dateBefore(stop, stops);
       const from = dayNumber(before === "" ? stop.date : before);
@@ -142,5 +170,6 @@ export function laterWords(stops: GivenStop[], year: number): string {
       return `${position(middle, year)}${words}`.padEnd(200).slice(0, 200);
     },
   );
-  return `${rows.join("")}${NOWHERE.padEnd(200).repeat(2)}`.slice(0, 400);
+  return `${rows.join("")}${NOWHERE.padEnd(200).repeat(LATER_WORDS)}`
+    .slice(0, LATER_WORDS * 200);
 }

@@ -6,12 +6,16 @@ import {
   adviceOf,
   ancestors,
   bare,
+  bloomsOf,
   find,
   givers,
   type Leaf,
+  levelOf,
   living,
+  MOST,
   nameOf,
   pathOf,
+  potOf,
   record,
   relation,
   rows,
@@ -67,6 +71,19 @@ describe("record", () => {
   });
 });
 
+describe("record with a level or a pot that does not exist", () => {
+  for (const wrong of [10, -1, 1.5, NaN]) {
+    it(`writes 0 for ${wrong} and keeps the other fields at their places`, () => {
+      const [r] = rows(plant("5", { level: wrong, pot: wrong, blooms: true }));
+      expect(levelOf(r)).toBe(0);
+      expect(potOf(r)).toBe(0);
+      expect(bloomsOf(r)).toBe(true);
+      expect(nameOf(r)).toBe("Owner 5");
+      expect(paths(sound(`${r}\n`, "5"))).toEqual(["5"]);
+    });
+  }
+});
+
 describe("sound", () => {
   it("drops plants that do not belong to the branch", () => {
     const text = plant("5") + plant("51") + plant("6") + plant("") +
@@ -88,6 +105,13 @@ describe("living and towns", () => {
       plant("1", { town: "Leeds" }) + plant("2", { town: "Leeds" }) +
       plant("3", { town: "Cork", ended: "201001" }) + bare("4", "202001");
     expect(living(text)).toBe(3);
+    expect(towns(text)).toBe(2);
+  });
+});
+
+describe("towns", () => {
+  it("counts a town that is a part of another one's name", () => {
+    const text = plant("", { town: "A|B" }) + plant("1", { town: "B" });
     expect(towns(text)).toBe(2);
   });
 });
@@ -158,6 +182,16 @@ describe("layout", () => {
     expect(at("5")).toBeLessThan(at(""));
     expect(at("52")).toBeLessThan(at("5"));
     expect(at("6")).toBeGreaterThan(at(""));
+  });
+
+  it("shows the whole line to the own plant in a family that is too large", () => {
+    const large = plant("", { started: "198703" }) + plant("1") +
+      "12345678".split("").flatMap((a) =>
+        ["", ..."12345678"].map((b) => plant(`1${a}${b}`))
+      ).join("") + plant("5") + plant("52");
+    const shown = paths(layout(large, "52"));
+    expect(shown.length).toBe(MOST);
+    expect(shown).toEqual(expect.arrayContaining(["", "5", "52"]));
   });
 
   it("says in every record when the first plant was bought", () => {

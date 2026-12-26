@@ -58,6 +58,12 @@ export interface Sale {
 
   /** Whether Mika has waved, which also puts the coins into his jar. */
   thanked: boolean;
+
+  /**
+   * Grows from sale to sale. Mika serves in this order, because the buyer can
+   * change the order of the rows on a shelf.
+   */
+  arrived: Default<number, 0>;
 }
 
 /** A thing that came back, with the reason. */

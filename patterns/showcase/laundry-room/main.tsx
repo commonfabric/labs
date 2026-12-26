@@ -191,8 +191,8 @@ export default pattern((
   const shown = me === undefined ? "" : shownName(me);
 
   // The page is refused when `src` gets an optional file, even after a check, so
-  // each picture comes from a list of none or one. The server does not deliver
-  // files from another space yet. Until it does, the initial below stays visible.
+  // each picture comes from a list of none or one. The initial below it is
+  // visible until the picture arrives.
   const myFace = me === undefined ? undefined : face(me);
   const owner = myRole() === "owner";
   const settleHere = settle(state);

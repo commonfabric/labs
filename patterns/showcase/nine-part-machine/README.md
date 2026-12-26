@@ -48,9 +48,8 @@ A seat says that a person sat down, and not that their page is still open. The
 machine does not use presence, because a page cannot combine live entries with
 stored people.
 
-A picture is stored in the space of the profile, and the server sends a file
-only to pages of the space that holds it. Until that changes, the first letter
-of the name shows in place of the picture.
+The machine shows the first letter of a name. The bench shows the picture from
+the builder's profile over that letter.
 
 ## Write a panel
 
@@ -78,7 +77,8 @@ in another space.
    panels in `panels/`. Call `place` on the pegboard and `build` on the street
    for each of their parts.
 3. Call `add` on the machine with `{ panel }` for each panel, in order.
-4. Call `connect` on the bench and on the box office with `{ machine }`.
+4. As the owner of the space, call `connect` on the bench and on the box office
+   with `{ machine }`.
 5. Call `put` on the door with `{ machine, bench, office }`.
 
 The covers only hide a panel on the machine's own page until somebody takes them

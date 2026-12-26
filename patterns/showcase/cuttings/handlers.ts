@@ -7,7 +7,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import { earlier, monthOf } from "./dates.ts";
-import { PLACES } from "./record.ts";
+import { DEPTH, LEVELS, PLACES, POTS, within } from "./record.ts";
 import type { Claim, Cut, Daughter, Letter, Mother, Plant } from "./schemas.ts";
 
 type Typed = { detail: { value: string } };
@@ -56,6 +56,7 @@ export const writeWords = handler<Typed, Pick<Plant, "words">>(
 );
 export const choosePot = handler<{ pot: number }, Pick<Plant, "myPot">>(
   ({ pot }, state) => {
+    if (!within(pot, POTS)) throw new Error("There is no such pot.");
     state.myPot = pot;
   },
 );
@@ -86,6 +87,7 @@ export const settle = handler<
     | "settling"
   >
 >(({ level, person }, state) => {
+  if (!within(level, LEVELS)) throw new Error("There is no such level.");
   const who = (person === "" ? state.myName : person).trim().slice(0, 24);
   const where = state.myTown.trim().slice(0, 18);
   if (level === 2 && who === "") throw new Error("Write your name first.");
@@ -159,6 +161,13 @@ export const mourn = handler<
   }
 });
 
+/** Refuses a cutting whose path would not fit into a record. */
+function checkDepth(path: string): void {
+  if (path.length >= DEPTH) {
+    throw new Error("A line has room for twelve cuttings.");
+  }
+}
+
 /** The next place, so that later cuttings always have higher numbers. */
 function nextPlace(cuts: readonly Cut[]): number {
   let last = 0;
@@ -172,9 +181,10 @@ function nextPlace(cuts: readonly Cut[]): number {
 /** Takes a cutting. Only the owner's own notes say for whom. */
 export const cut = handler<
   RequiresOwner<{ message: string }>,
-  Pick<Plant, "cuts" | "notes" | "ended">
+  Pick<Plant, "path" | "cuts" | "notes" | "ended">
 >(({ message }, state, { utcDay }) => {
   if (state.ended !== "") throw new Error("This plant is dead.");
+  checkDepth(state.path);
   const place = nextPlace(state.cuts);
   state.cuts.push({ place, on: monthOf(utcDay) });
   const taken = state.cuts.at(-1);
@@ -185,29 +195,38 @@ export const cut = handler<
 /** Takes a cutting for somebody who asked on this page. */
 export const cutFor = handler<
   RequiresOwner<{ letter: Letter }>,
-  Pick<Plant, "asks" | "cuts" | "notes" | "ended">
+  Pick<Plant, "path" | "asks" | "cuts" | "notes" | "ended">
 >(({ letter }, state, { utcDay }) => {
   if (state.ended !== "") throw new Error("This plant is dead.");
+  checkDepth(state.path);
   if (letter.answered) throw new Error("You have answered already.");
   const place = nextPlace(state.cuts);
   state.cuts.push({ place, on: monthOf(utcDay) });
   const taken = state.cuts.at(-1);
   if (taken === undefined) return;
-  state.notes.push({ cut: taken, to: letter.name });
+  state.notes.push({ cut: taken, to: letter.name, from: letter.from });
   letter.answered = true;
   const asked = state.asks.find((a) => a.by === letter.from && !a.answered);
   if (asked !== undefined) asked.answered = true;
 });
 
+/**
+ * Removes a cutting that did not root. Whoever asked for it can then ask for
+ * another one.
+ */
 export const uncut = handler<
   RequiresOwner<{ cut: Cut }>,
-  Pick<Plant, "cuts" | "notes" | "claims">
+  Pick<Plant, "asks" | "cuts" | "notes" | "claims">
 >(({ cut }, state) => {
   if (cut.page !== undefined || state.claims.some((c) => c.cut === cut)) {
     throw new Error("Somebody has made a page for it.");
   }
   const note = state.notes.find((n) => n.cut === cut);
-  if (note !== undefined) state.notes.remove(note);
+  if (note !== undefined) {
+    const asked = state.asks.find((a) => a.by === note.from && a.answered);
+    if (asked !== undefined) state.asks.remove(asked);
+    state.notes.remove(note);
+  }
   state.cuts.remove(cut);
 });
 
@@ -241,7 +260,7 @@ export const ask = handler<
 /**
  * Arrives when somebody has made a page for a cutting of this plant. The page
  * says itself which cutting it is. It joins the family when the owner of this
- * plant recognizes it.
+ * plant recognizes it. Its maker can then ask for another cutting.
  */
 export const rooted = handler<
   {
@@ -249,7 +268,7 @@ export const rooted = handler<
     subjects: { role: string; subject: string }[];
     target?: InstanceRef<Daughter>;
   },
-  Pick<Plant, "path" | "cuts" | "claims" | "cutting">
+  Pick<Plant, "path" | "asks" | "cuts" | "claims" | "cutting">
 >(({ target }, state, { issuer }) => {
   if (target === undefined) throw new Error("No page arrived.");
   const cutting = state.cuts.find((c) =>
@@ -263,6 +282,8 @@ export const rooted = handler<
     state.claims.some((c) => c.by === issuer && c.cut === cutting)
   ) throw new Error("You have said so already.");
   state.claims.push({ cut: cutting, by: issuer, page: target, known: false });
+  const asked = state.asks.find((a) => a.by === issuer && a.answered);
+  if (asked !== undefined) state.asks.remove(asked);
 });
 
 export const recognize = handler<
@@ -288,7 +309,7 @@ export const adopt = handler<
   RequiresOwner<{ target: InstanceRef<Mother> }>,
   Pick<Plant, "mother" | "path">
 >(({ target }, state) => {
-  if (`${target.path}` !== state.path.slice(0, -1)) {
+  if (state.path === "" || `${target.path}` !== state.path.slice(0, -1)) {
     throw new Error("This plant was not cut from that one.");
   }
   state.mother = target;
@@ -297,8 +318,15 @@ export const adopt = handler<
 /** Takes in a page without a claim, for example one that is older. */
 export const link = handler<
   RequiresOwner<{ place: number; on: string; target?: InstanceRef<Daughter> }>,
-  Pick<Plant, "cuts">
+  Pick<Plant, "path" | "cuts">
 >(({ place, on, target }, state) => {
+  if (!within(place - 1, PLACES)) {
+    throw new Error("The number of a cutting is from 1 to 8.");
+  }
+  checkDepth(state.path);
+  if (target !== undefined && target.path !== `${state.path}${place}`) {
+    throw new Error("This page is not that cutting.");
+  }
   if (!state.cuts.some((c) => c.place === place)) {
     state.cuts.push({ place, on });
   }

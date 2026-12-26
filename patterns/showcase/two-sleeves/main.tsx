@@ -616,6 +616,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
                     slips={slips}
                     seated={seated}
                     side={side}
+                    across={side === "left" ? rightDone : leftDone}
                     look={goTo}
                     removeSlip={unmark}
                   />

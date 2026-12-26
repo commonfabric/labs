@@ -439,7 +439,8 @@ export const OatMilkCourt = pattern((s: PatternState<Court>, { viewer }) => {
                               {trial.stage === 3 && me !== undefined &&
                                 (trial.settled === 0 &&
                                     (loser === me || loser === undefined) ||
-                                  trial.settled === 1 && loser !== me) &&
+                                  trial.settled === 1 && loser !== me &&
+                                    trial.payer !== me) &&
                                 (
                                   <button
                                     type="button"

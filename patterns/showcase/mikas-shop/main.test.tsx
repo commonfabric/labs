@@ -65,6 +65,65 @@ export const closing =
     ];
   });
 
+export const shutOut =
+  test("lets nobody write about a thing in a closed shop", (t) => {
+    const mika = t.owner("Mika");
+    const irma = t.writer("Irma");
+    const shop = MikasShop({});
+    return [
+      mika.sends(shop.keepShop, { empty: false }),
+      irma.sends(shop.comeIn, { message: "Irma" }),
+      irma.presses(button("The moon from behind., 5 coins")),
+      mika.presses(button("The shop is open. Close it.")),
+      irma.sends(shop.describe, { message: "A cheese." }).refused("handler"),
+      mika.presses(button("The shop is closed. Open it.")),
+      irma.sends(shop.describe, { message: "The moon's neck." }),
+    ];
+  });
+
+export const unkept = test("lets nobody in before there is a keeper", (t) => {
+  const mika = t.owner("Mika");
+  const irma = t.writer("Irma");
+  const shop = MikasShop({});
+  return [
+    irma.sends(shop.comeIn, { message: "Irma" }).refused("handler"),
+    mika.sends(shop.keepShop, { empty: true }),
+    irma.sends(shop.comeIn, { message: "Irma" }),
+  ];
+});
+
+export const serving =
+  test("serves in the order of the sales, not of a shelf", (t) => {
+    const mika = t.owner("Mika");
+    const irma = t.writer("Irma");
+    const theo = t.writer("Theo");
+    const shop = MikasShop({});
+    return [
+      mika.sends(shop.keepShop, { empty: false }),
+      irma.sends(shop.comeIn, { message: "Irma" }),
+      theo.sends(shop.comeIn, { message: "Theo" }),
+      // A puddle for Irma, a box of wind for Theo, then a hole for Irma.
+      irma.sends(shop.buy, ({ read }) => ({ thing: read(shop.things)[0] })),
+      theo.sends(shop.buy, ({ read }) => ({ thing: read(shop.things)[0] })),
+      irma.sends(shop.buy, ({ read }) => ({ thing: read(shop.things)[1] })),
+      irma.sends(shop.arrange, ({ read }) => ({
+        sale: read(shop.sales)[0],
+        after: read(shop.sales)[2],
+      })),
+      irma.sees(shop.sales, [{ arrived: 2 }, { arrived: 3 }, { arrived: 1 }]),
+      irma.sends(shop.tell, { message: "Who lives in it?" }),
+      irma.sees(shop.sales, [
+        { said: "" },
+        { said: "Who lives in it?" },
+        { said: "" },
+      ]),
+      mika.presses(button("Wave to Irma")),
+      mika.presses(button("Wave to Theo")),
+      mika.presses(button("Wave to Irma")),
+      mika.sees(shop.sales, (rows) => rows.every((row) => row.thanked)),
+    ];
+  });
+
 export const drawing =
   test("sells only what Mika has put on the shelf", (t) => {
     const mika = t.owner("Mika");

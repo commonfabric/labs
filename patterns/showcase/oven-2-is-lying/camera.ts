@@ -45,7 +45,10 @@ export function zoomed(zoom: number, by: number): number {
   return zoom < 1 ? 1 : zoom < 1.7 ? 1.7 : 2.8;
 }
 
-/** Returns the point across the room that is near the middle of the opening. */
+/**
+ * Returns the point across the room that is near the middle of the opening. In
+ * the view of the whole room, it is the point that one step closer shows.
+ */
 export function centerOf(along: number, zoom: number): number {
   const span = PHONE_SPAN / Math.max(1, zoom);
   return along * (1 - span) + span / 2;

@@ -131,7 +131,7 @@ export function pen(seed: number): Pen {
     slope = 0.35,
   ) => {
     const row = width(spread) * gap;
-    const rise = (x1 - x0) * slope;
+    const rise = Math.abs((x1 - x0) * slope);
     let back = false;
     let last: Point | undefined;
     for (let start = y0 - rise; start < y1 + rise; start += row) {
