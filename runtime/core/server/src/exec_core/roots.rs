@@ -610,8 +610,16 @@ fn class_counts(
     plan: &ExecutablePlan,
     relations: &BTreeSet<RelationId>,
 ) -> HostResult<BTreeMap<u32, usize>> {
-    if let (Some(SnapshotRows::Resident { root, classes, .. }), Some(changed)) =
-        (prior.map(|s| &s.rows), changed)
+    if let (
+        Some(SnapshotRows::Resident {
+            root,
+            classes,
+            relations: counted,
+            ..
+        }),
+        Some(changed),
+    ) = (prior.map(|s| &s.rows), changed)
+        && counted == relations
     {
         let mut counts = classes.clone();
         for &(k, id) in changed {
@@ -619,12 +627,11 @@ fn class_counts(
                 continue;
             }
             let row = |root: &image::Root| {
-                let source = root.relation(k)?;
-                source
-                    .unindexed_row(source.slot(&id)?)
-                    .filter(|r| reader.visible(plan, k.relation, r))
+                let source = root.relation(k).ok_or("Unloaded relation")?;
+                let row = source.slot(&id).and_then(|slot| source.unindexed_row(slot));
+                HostResult::Ok(row.filter(|r| reader.visible(plan, k.relation, r)))
             };
-            if let Some(old) = row(root) {
+            if let Some(old) = row(root)? {
                 for id in row_classes(&old) {
                     let count = counts.get_mut(&id).ok_or("Missing class count")?;
                     *count -= 1;
@@ -633,7 +640,7 @@ fn class_counts(
                     }
                 }
             }
-            if let Some(new) = row(image) {
+            if let Some(new) = row(image)? {
                 for id in row_classes(&new) {
                     *counts.entry(id).or_default() += 1;
                 }
@@ -1524,20 +1531,6 @@ impl BrowserBindings {
         Ok(root.filter(|root| !self.assets.refused.contains_key(&root.plan)))
     }
 
-    /// Loads a producer's export inputs when its first artifact arrives.
-    pub(super) fn prepare_exports(&self, store: &Store, image: &mut MemoryImage) -> HostResult<()> {
-        let Some(root) = self.published_root(store)? else {
-            return Ok(());
-        };
-        let plan = self
-            .assets
-            .root(root.plan)
-            .ok_or("Unknown root")?
-            .installed
-            .verified();
-        self.promote_exports(store, image, &plan, *root.id.as_bytes())
-    }
-
     pub(super) fn promote_exports(
         &self,
         store: &Store,
@@ -1568,11 +1561,16 @@ impl BrowserBindings {
         )
     }
 
+    /// Offers what the root of the space exports at this commit. The rows that
+    /// the exports read can be missing in the image, for example if the instance
+    /// has just become the root, or if a page looks something up in the space for
+    /// the first time. They are loaded here, so `image` has to be at the position
+    /// of `store`.
     pub(super) fn publish_roots(
         &mut self,
         store: &Store,
         labels: &LabelStore,
-        image: &image::Root,
+        image: &mut MemoryImage,
         changed: Option<&[commonfabric_core_store::sequencer::RowKey]>,
     ) -> HostResult<()> {
         if !self.root_required() {
@@ -1636,6 +1634,19 @@ impl BrowserBindings {
                 .map(|f| f.relation),
         );
         demand::include_targets(plan, &mut relations);
+        if relations
+            .iter()
+            .any(|&r| image.sequenced().relation(key(plan, r)).is_none())
+        {
+            world::promote(
+                &self.publication.dependencies,
+                image,
+                store,
+                plan,
+                relations.clone(),
+            )?;
+        }
+        let image = image.sequenced();
         let root = Arc::new(image.clone());
         let home = home.then_some(self.roots.space);
         let externals = snapshot_externals_from_image(store, plan, image, home)?;

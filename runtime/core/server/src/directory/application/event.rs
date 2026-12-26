@@ -145,6 +145,20 @@ impl super::Worker {
     }
 }
 
+/// Whether a batch changed only rows that belong to the person who acted. A row
+/// of a relation that the plan does not know can belong to anybody.
+fn changes_one_person(report: &BatchReport, plan: &ExecutablePlan) -> bool {
+    !report.wal_retried
+        && report.removed.is_empty()
+        && report.outbox.is_empty()
+        && report.rule_firings.is_empty()
+        && report.changed.iter().all(|(key, _)| {
+            let relation = plan.relations.get(&key.relation);
+            key.lineage == plan.header.lineage
+                && relation.is_some_and(|relation| relation.scope == Scope::PerUser)
+        })
+}
+
 impl Live {
     fn local_setter_rows(
         &self,
@@ -1095,6 +1109,7 @@ impl Live {
         let mut changed = false;
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
+        let mut personal = false;
         let mut returned = None;
         let mut left = None;
         let mut frames = BTreeMap::new();
@@ -1581,6 +1596,10 @@ impl Live {
                         };
                         self.application.pending |= !report.outbox.is_empty();
                         changed = !report.changed.is_empty();
+                        personal = resume_rows.is_some()
+                            && destination.is_none_or(|id| id == instance)
+                            && !consumes_claim
+                            && changes_one_person(&report, &installed.plan);
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
                         if applied {
@@ -1667,6 +1686,7 @@ impl Live {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
+            personal &= !issued;
             if issued {
                 origin = DeliveryOrigin::Other;
             }
@@ -1683,7 +1703,13 @@ impl Live {
             self.open_reply(peer, &mut outcome);
         }
         let publication = if changed {
-            Some(Publication::Application(instance, destination, origin))
+            let person = personal.then_some(actor);
+            Some(Publication::Application(
+                instance,
+                destination,
+                origin,
+                person,
+            ))
         } else if session_changed {
             Some(Publication::Session(instance, origin))
         } else {
@@ -1724,6 +1750,7 @@ impl Live {
                         instance,
                         None,
                         DeliveryOrigin::Other,
+                        None,
                     )),
                 ));
             }
@@ -2466,14 +2493,14 @@ impl Execution<'_> {
             }
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
-            let selected = prepare(false);
+            let mut selected = prepare(false);
             let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
-            let whole = prepare(true);
+            let mut whole = prepare(true);
             if let Some((edits, proposed)) = edits.zip(proposed) {
                 assert_eq!(*edits.borrow(), proposed, "CF_CHECK_LOADS: session edits");
                 edits.replace(proposed);
             }
-            match (&selected, &whole) {
+            match (&mut selected, &mut whole) {
                 (Ok((changes, requests, effects)), Ok((all, other, extras))) => {
                     assert_eq!(
                         changes, all,
@@ -2483,6 +2510,27 @@ impl Execution<'_> {
                         requests, other,
                         "CF_CHECK_LOADS: handler {handler:?} requests"
                     );
+                    // The two runs intern labels in separate dictionaries. Compare
+                    // the full edit, including both labels and their deadlines,
+                    // in the selected run's dictionary. Only the oracle copy changes.
+                    if let (Some(mut target), Some(source)) =
+                        (effects.edit_labels.take(), extras.edit_labels.take())
+                    {
+                        let mut translate = |label: &mut commonfabric_core_kernel::TimedLabel| {
+                            *label = commonfabric_core_exec::across::translate(
+                                label,
+                                &source,
+                                &mut target,
+                            )
+                            .expect("Label of a text edit");
+                        };
+                        for (_, entry, _) in &mut extras.edits {
+                            translate(&mut entry.label);
+                            if let Change::Set(_, _, value) = &mut entry.change {
+                                translate(&mut value.label);
+                            }
+                        }
+                    }
                     assert!(
                         effects.same_changes(extras),
                         "CF_CHECK_LOADS: handler {handler:?} effects"
@@ -4523,6 +4571,9 @@ impl Execution<'_> {
             effects.destination = Some((instance, plan));
         }
         effects.staged_labels = staged_labels.into_inner();
+        if !effects.edits.is_empty() && super::cursor::check_loads() {
+            effects.edit_labels = Some(Box::new(labels));
+        }
         Ok((overlay, requests, effects))
     }
 }
@@ -4937,7 +4988,7 @@ impl Live {
                     frames,
                     true,
                     None,
-                    Publication::Application(target.instance, None, DeliveryOrigin::Other),
+                    Publication::Application(target.instance, None, DeliveryOrigin::Other, None),
                 )?;
             }
         }
