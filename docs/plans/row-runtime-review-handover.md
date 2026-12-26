@@ -75,16 +75,13 @@ adds the list of findings and what the review read.
 | Refuse a card whose field needs proof and has none | Yes |
 | Homes made in the browser update by themselves | Without asking, or whatever is simpler |
 | Hide "Shared pieces" and "Attach a piece" in FabriChat | No. Keep them and make them work |
+| Somebody who left a space can still read a copy that they had saved in their own Home | "Yes, keeps it" (a later answer, which settles the earlier "no"). The space itself gives them no answer. #11527 may go on |
 | An agent comments on commonfabric/specs#64 and #50 | Yes. Both comments are posted |
 
 ## Questions that wait for the owner
 
 1. commonfabric/specs#164: does an approval of a function cover only what the
    function read? It merges after commonfabric/specs#157.
-2. Somebody copies a private note from a space into their own Home and leaves the
-   space. Can they still read the copy? The owner gave two answers: "Dan keeps the
-   copy" in the groups session at 20:53, and "no" to a shorter form of the
-   question at about 21:00. Hold #11527 and what depends on it.
 
 The owner also has to type the line for #11140 in the session "Removing an
 instance can lock its whole space": "Yes, run the complete server tests, Clippy
