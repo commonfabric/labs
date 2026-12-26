@@ -53,6 +53,9 @@ pub(crate) struct Named {
     arguments: BTreeSet<[u8; 32]>,
     /// Whether the request evaluates a view. Any call in it reads its marker.
     evaluates: bool,
+    /// Whether the shared texts come with all their kept edits. A handler reads
+    /// from the store the edits that it needs.
+    pub(crate) text_edits: bool,
 }
 
 impl Named {
@@ -69,6 +72,7 @@ impl Named {
             references: Default::default(),
             arguments: Default::default(),
             evaluates: false,
+            text_edits: true,
         }
     }
 
@@ -109,6 +113,7 @@ impl Named {
             references: Default::default(),
             arguments: Default::default(),
             evaluates: self.evaluates,
+            text_edits: true,
         })
     }
 
@@ -677,6 +682,7 @@ pub(super) fn browser_view(
         references,
         arguments: BTreeSet::new(),
         evaluates: true,
+        text_edits: true,
     };
     Some((named, browser))
 }
@@ -790,6 +796,7 @@ pub(crate) fn handler(
         references,
         arguments,
         evaluates: reviewed,
+        text_edits: reviewed,
     })
 }
 
@@ -845,6 +852,7 @@ fn scans(relations: BTreeSet<RelationId>) -> Named {
         references: BTreeSet::new(),
         arguments: BTreeSet::new(),
         evaluates: false,
+        text_edits: true,
     }
 }
 
@@ -1039,6 +1047,7 @@ pub(crate) fn loaded(
         references,
         arguments,
         evaluates,
+        text_edits: _,
     } = named;
     if let Some((_, r)) = search {
         relations.remove(&r);

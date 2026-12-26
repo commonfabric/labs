@@ -6670,6 +6670,8 @@ mod removed_patterns;
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
 mod saved_types;
+#[path = "support/shared_text_edits.rs"]
+mod shared_text_edits;
 #[path = "support/typed_fields.rs"]
 mod typed_fields;
 #[path = "support/undone_rows.rs"]

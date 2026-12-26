@@ -5,7 +5,7 @@ use super::*;
 use crate::{binding::Database, schema::Value};
 use commonfabric_core_ir::{
     collaborative::{Change, Edit, Error as Invalid},
-    plan::Text,
+    plan::{LineageId, RelationId, Text},
 };
 use commonfabric_core_kernel::text::{self as spans, Span, SpanToken, Unit};
 use rusqlite::params;
@@ -200,6 +200,26 @@ fn positions(db: &Database, field: Field, from: u32) -> Result<Vec<Anchor>> {
     .into_iter()
     .map(|bytes| rmp_serde::from_slice(&bytes).map_err(|_| Error::Format("Invalid stored anchor")))
     .collect()
+}
+
+/// Whether loading a text in this lineage can also require a position holder.
+/// The source index covers all rows between the two relation bounds.
+pub fn has_anchors(snapshot: &Snapshot<'_>, lineage: LineageId) -> Result<bool> {
+    let bound = |relation, byte| {
+        row_key(
+            RelationKey {
+                lineage,
+                relation: RelationId(relation),
+            },
+            [byte; 32],
+        )
+    };
+    let found = snapshot.db().query(
+        "SELECT 1 FROM text_anchors WHERE source BETWEEN ? AND ? LIMIT 1",
+        params![bound(0, 0), bound(u32::MAX, u8::MAX)],
+        |_| Ok(()),
+    )?;
+    Ok(!found.is_empty())
 }
 
 /// Returns the live positions in field order, with both label components.

@@ -439,6 +439,15 @@ pub(super) async fn field_reference(
     edge_label: Label,
     field_label: Option<Label>,
 ) -> FieldReference {
+    field_reference_for(dir, edge_label, field_label, LINKED_TITLE).await
+}
+
+async fn field_reference_for(
+    dir: &Path,
+    edge_label: Label,
+    field_label: Option<Label>,
+    source: &str,
+) -> FieldReference {
     let server = Server::start(dir, 99).await;
     let (mut owner, target) = setup(&server).await;
     for reader in [2, 3] {
@@ -461,7 +470,7 @@ pub(super) async fn field_reference(
     .await;
     let relation = list.relations.active["entry#Page.items"];
     let field = list.fields[&relation].active["title"];
-    let page = pattern(&mut owner, target, LINKED_TITLE, 3).await;
+    let page = pattern(&mut owner, target, source, 3).await;
     server.stop().await;
     let (b, provider_plan) = {
         let database = sharded_path(&dir.join("directory/data"), target.0).join("space.sqlite");
@@ -511,6 +520,26 @@ pub(super) async fn field_reference(
         consumer: b,
         page,
     }
+}
+
+#[tokio::test]
+async fn a_range_of_linked_text_keeps_its_value_without_a_local_text_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = r#"
+import {handler,pattern,type PatternState,type Text,type TextRange,UI} from "@commonfabric/pattern-language";
+type State = {title:Text; mark?:TextRange};
+const stamp = handler<{},State>((_,s)=>{s.mark=s.title.range(1,3);});
+export const Page = pattern((s:PatternState<State>)=>({
+    stamp:stamp(s),
+    [UI]:<p>{s.mark===undefined ? s.title : `marked ${s.mark.from} to ${s.mark.to}`}</p>
+}));
+"#;
+    let link = field_reference_for(dir.path(), Label::default(), None, page).await;
+    shows(link.read(1).await, "bound");
+    let mut writer = socket::authenticate_url(format!("ws://{}/ws", link.server.addr), 1).await;
+    super::part_lookups::call(&mut writer, link.consumer, "stamp", 8, vec![]).await;
+    shows(link.read(1).await, "marked 1 to 3");
+    link.server.stop().await;
 }
 
 #[tokio::test]

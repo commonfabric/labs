@@ -694,8 +694,9 @@ impl Read<'_> {
             // A changed position invalidates views of its holder even when
             // only the text row changed in the ordinary image.
             demand.cache.park();
+            let edits = mode == ProjectionMode::Reference;
             self.store
-                .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
+                .read_accounted(|s| projection.restore_text(plan, self.labels, s, edits))?;
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;

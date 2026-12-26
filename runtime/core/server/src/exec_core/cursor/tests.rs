@@ -473,6 +473,7 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         references: Default::default(),
         arguments: Default::default(),
         evaluates: true,
+        text_edits: true,
     };
     assert!(!named.independent_windows());
     let mut page = window();
@@ -496,6 +497,7 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         references: Default::default(),
         arguments: Default::default(),
         evaluates: true,
+        text_edits: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
