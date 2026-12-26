@@ -13338,6 +13338,8 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 
 #[path = "lowering/arrays.rs"]
 mod arrays;
+#[path = "lowering/required_authors.rs"]
+mod required_authors;
 
 #[path = "lowering/matches.rs"]
 mod matches;

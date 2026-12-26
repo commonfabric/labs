@@ -218,6 +218,67 @@ four functions for nested values.
    field counts as typed, as today. *A person notices:* bookmarks open in a
    private space. Depends on `may_follow` alone, which is in the kernel.
 
+## Open question: does the existence of a row take away a certificate?
+
+A new value keeps `PolicyCertified` only if every input has it. Reading a stored
+field also observes the existence of its row, and that label names no
+certificate. If it counts as an input, nothing computed from a stored field is
+ever certified. Change 1 has to know, because it decides what is given to
+`depend`.
+
+Today it counts. `read_stored_field` (`exec/src/runtime/machine/state.rs`) gives
+the existence label to `use_read_label`, which joins it into the branch label. A
+query starts with a label without certificates (`ExecutionOrigin::Query` and
+`Machine::query`), so a list that a view makes has none either. In a handler
+that stores into a field with `RequiresIntegrity`, where `sealed`, `other`,
+`open` and the list `both` are certified:
+
+| Stored value | Result |
+| --- | --- |
+| `s.sealed`, `s.both` | stored; `copied_integrity` restores the certificate |
+| `[s.sealed]`, `s.open ? [s.sealed] : []` | refused |
+| `s.sealed + s.other`, `s.sealed.trim()` | refused |
+| `s.sealed` inside `if (s.open)` | refused |
+| `s.both.filter(...)`, `[]` | refused |
+| the same with a text that is not certified | refused |
+
+The CFC specification supports both answers:
+
+- _It counts._ Joining several observations keeps only what every one of them
+  has, and the example there includes observations of shape (§4.2.2). The
+  default transition intersects over all inputs (§8.9.3).
+- _It adds readers only._ A read of a scalar joins the observations of shape
+  into its confidentiality and may keep its integrity (§4.5.2). `taintPc` leaves
+  integrity as it is (§8.9.2). Control integrity is "not a value-label source"
+  (§3.4).
+
+The result of today conforms with either answer, because claiming too little is
+sound (§8.9.3, "Staged conformance"). The second answer lets values keep more
+certificates, so it goes through the specification first. With it, these must
+stay refused in a view and in a handler: a certified text that a condition
+without a certificate chose, a list with one text that is not certified, a list
+filtered by such a text, and a certified text joined with one.
+
+The check of an input then has to read the elements too. The specification wants
+one certificate that every label within the value has (§8.10.3,
+`collectConsumedLabelsOverlapping`). `meets_requirements`
+(`exec/src/cfc/parts.rs`) reads the label of the list alone, and a list that a
+view makes does not have the labels of its elements in its own
+(`machine/collections.rs`). Today the label of the query hides this. With the
+second answer and a certified `open`, `s.open ? [s.plain] : []` would pass
+although `plain` has no certificate.
+
+An empty list belongs to the same question. A list that is computed from
+certified texts and turns out empty has no element whose certificate could
+count. Today it has none, so a reader that requires the certificate does not get
+it. That conforms: joining no labels gives no integrity (`intersectAtoms`,
+§8.9.2), and the check needs a certificate on the list itself (§8.10.3). The
+weakest link (§5.5.3) does not say what holds for no inputs. Decide whether an
+empty list takes the certificate that all its sources share.
+
+The tests in `server/tests/support/part_requirements.rs` show what a view gives
+today. The question is only which certified values are held back.
+
 ## Stored data and running clients
 
 Rows keep the labels that they have. A copy stored without an author, or under

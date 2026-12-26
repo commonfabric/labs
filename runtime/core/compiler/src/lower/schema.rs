@@ -699,6 +699,17 @@ impl Field {
     }
 }
 
+/// Whether the field requires a claim that belongs to one value, such as its
+/// author. Only a certificate passes from several values to a computed one.
+pub(super) fn requires_own_claim(field: &Field) -> bool {
+    let claims = match attribute(field, "RequiresIntegrity") {
+        Some(Ty::Tuple(claims)) => claims.as_slice(),
+        Some(claim) => std::slice::from_ref(claim),
+        None => &[],
+    };
+    claims.iter().any(|claim| certification(claim).is_none())
+}
+
 /// String IDs and the structured PolicyCertified form denote the same witness.
 fn certification(item: &Ty) -> Option<AtomParameter> {
     let policy = match item {

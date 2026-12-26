@@ -9,6 +9,7 @@ use crate::{
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
+    cfc::integrity_floor,
     client::{
         BrowserSubscription, RowEdit,
         release::{CheckedFrame, Recipient, Release},
@@ -17,7 +18,7 @@ use commonfabric_core_exec::{
     eval::Evaluator,
     space_instance::PrincipalId,
 };
-use commonfabric_core_kernel::{FactoredLabel, IntegrityPattern, Label};
+use commonfabric_core_kernel::{FactoredLabel, Label};
 use commonfabric_core_store::{instances::ExternalInstance, schema::Value};
 use std::{
     collections::BTreeSet,
@@ -107,66 +108,12 @@ impl Ui {
             let class = store.find_class(&FactoredLabel::try_from(label).ok()?)?;
             policy.bindings.insert(id, class);
             if definition.integrity != IntegrityExpr::None {
-                let mut floor = vec![];
-                integrity(&definition.integrity, &name, &mut floor)?;
+                let floor = integrity_floor(&definition.integrity, &name).ok()?;
                 policy.floors.insert(id, floor);
             }
         }
         Some(())
     }
-}
-
-pub(super) fn integrity(
-    expr: &IntegrityExpr,
-    principal: &str,
-    floor: &mut Vec<IntegrityPattern>,
-) -> Option<()> {
-    match expr {
-        IntegrityExpr::All { terms } if !terms.is_empty() => {
-            for term in terms {
-                integrity(term, principal, floor)?;
-            }
-        }
-        IntegrityExpr::Any { terms } if terms.len() == 1 => integrity(&terms[0], principal, floor)?,
-        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
-            let [parameter] = atom.parameters.as_slice() else {
-                return None;
-            };
-            if let AtomParameter::Text { value } = parameter
-                && atom.kind == commonfabric_core_compiler::POLICY_CERTIFIED
-            {
-                let id = String::from_utf16(&value.to_utf16()).ok()?;
-                if id.is_empty() {
-                    return None;
-                }
-                floor.push(IntegrityPattern::PolicyCertified {
-                    policy_id: Some(id),
-                    enforcer: None,
-                });
-                return Some(());
-            }
-            let subject = match parameter {
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                } => principal.to_owned(),
-                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok()?,
-                _ => return None,
-            };
-            floor.push(match atom.kind {
-                atom_kind::REPRESENTS_PRINCIPAL => {
-                    IntegrityPattern::RepresentsPrincipal { subject }
-                }
-                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                    sender: Some(subject),
-                    message_id: None,
-                },
-                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor { principal: subject },
-                _ => return None,
-            });
-        }
-        _ => return None,
-    }
-    Some(())
 }
 
 pub(super) fn portable(shape: &FactoredLabel) -> Option<Label> {
@@ -2198,29 +2145,6 @@ export const Page = pattern((s: PatternState<State>) => ({count: s.items.length}
         }
     }
 
-    #[test]
-    fn a_floor_for_writing_on_a_principals_behalf_names_that_principal() {
-        let floor = |kind| {
-            let atom = PolicyAtom {
-                kind,
-                parameters: vec![AtomParameter::Context {
-                    value: ContextValue::Principal,
-                }],
-                guards: Default::default(),
-                evidence: Default::default(),
-            };
-            let mut floor = vec![];
-            integrity(&IntegrityExpr::Atom { atom }, "viewer", &mut floor).map(|()| floor)
-        };
-        assert_eq!(
-            floor(atom_kind::AUTHORED_FOR),
-            Some(vec![IntegrityPattern::AuthoredFor {
-                principal: "viewer".into()
-            }])
-        );
-        assert_eq!(floor(atom_kind::HANDLER), None);
-    }
-
     fn compile_bundle(source: &str) -> commonfabric_core_compiler::CompiledPlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
@@ -3064,8 +2988,7 @@ export const Links=pattern((s:PatternState<State>)=>({
         for (&id, def) in &plan.policies {
             policy.bindings.insert(id, 0);
             if def.integrity != IntegrityExpr::None {
-                let mut floor = vec![];
-                integrity(&def.integrity, &member.principal, &mut floor).unwrap();
+                let floor = integrity_floor(&def.integrity, &member.principal).unwrap();
                 policy.floors.insert(id, floor);
             }
         }

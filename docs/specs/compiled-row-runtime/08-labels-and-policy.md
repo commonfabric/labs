@@ -51,6 +51,7 @@ across viewers is in
   requirement with the comparison that decides a write (LABEL-47), over
   the label the value has at the read. A value that does not meet it is
   withheld from that reader, as a value above the reader's clearance is.
+  An array of values has one label, so it is withheld as a whole.
   Everything that holds for a withheld value holds here: a single value is
   unavailable and refused (VIEW-79), a row in a row-set read falls under
   the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows

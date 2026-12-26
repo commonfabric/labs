@@ -1174,14 +1174,20 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   R>` on an input, on a field of a row type a query reads, or on an event
   argument. A value that does not carry `R` is withheld from that reader
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
-  row falls under the read's row mode, so a list typed
-  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. A pattern that a view applies shows nothing at its position
-  where the view gives its input a value without `R`, and the rest of the
-  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
-  wants both cases: it is true when the value carries `R`, and where it is
-  true the value's type is `Integrity<T, R>`. Its spelling is a
-  placeholder. This requirement is proposed with LABEL-92.
+  row falls under the read's row mode, so a list of rows typed
+  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed kinds
+  only. An array of values is one value with the join of its elements' labels
+  (LABEL-90), so for a `T` that is no row `RequiresIntegrity<T, R>[]` requires
+  the same as `RequiresIntegrity<T[], R>`: one element without `R` withholds
+  the array. A pattern that a view applies shows nothing at its position where
+  the view gives its input a value without `R`, and the rest of the view is
+  shown. An author is a claim about one value, as every claim except a
+  certificate is, so no array of values that a view makes has it. The compiler
+  refuses such an array where the input requires such a claim (PLAN-63).
+  `hasIntegrity<R>(value)` is the guard for a reader that wants both cases: it
+  is true when the value carries `R`, and where it is true the value's type is
+  `Integrity<T, R>`. Its spelling is a placeholder. This requirement is
+  proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
   `isObsolete`, each a type guard over a value of any type, with `message`

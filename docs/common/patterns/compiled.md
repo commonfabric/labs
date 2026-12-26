@@ -2214,6 +2214,22 @@ a signed click. A [module policy](../../../runtime/core/compiler/README.md#modul
 can satisfy its own clause. It cannot remove the bakers' clause.
 Making the draft public and hiding it in the view leaves it unprotected.
 
+A pattern in a view can require integrity too. If its input has the type
+`RequiresIntegrity<string, Reviewed>` and gets a text without the claim, nothing
+is shown at its position. A list of texts counts as one value, so
+`RequiresIntegrity<string, Reviewed>[]` requires the claim of the whole list, as
+`RequiresIntegrity<string[], Reviewed>` does. A stored list can have the claim.
+A list that the view makes does not have it, even if each text in it does. Where
+the input requires an author, the compiler refuses such a list. Show one pattern
+for each text instead: `{texts.map((text) => <Quote text={text} />)}`. Each one
+then decides about its own text. A text that the view computes, such as
+`text.trim()`, has no author, so nothing is shown for it.
+
+For a list of stored rows, require the claim on a field of the `interface`, as
+in `interface Item { text: RequiresIntegrity<string, Reviewed> }`. If a text in
+one row does not have the claim, a view that shows these texts is refused as a
+whole, also with `listWithSkip`.
+
 The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path
 to it, it reports a `D18` error. A refusal on some paths can produce a
