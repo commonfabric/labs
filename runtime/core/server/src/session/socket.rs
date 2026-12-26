@@ -734,7 +734,7 @@ impl Routing {
                         signature: verified.signature,
                         seal: false,
                         paired,
-                        render_deadline: render.map(|r| r.at.saturating_add(auth.validity)),
+                        render_deadline: render.map(|r| r.until),
                     },
                 ));
                 Some((
