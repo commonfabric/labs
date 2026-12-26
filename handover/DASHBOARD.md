@@ -1,16 +1,14 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 16:40 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `950505aaf9` (**26 PRs merged today!**) · **Live on Watershed (`toolshed`):** `755e267925`
+> **Last updated:** 2026-12-26 16:56 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `3aa33c9500` (**27 PRs merged today!**) · **Live on Watershed (`toolshed`):** `755e267925`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (26 PRs!):**
+> - **Merged today (27 PRs!):**
 >   - *Security & Upgrades:* `#11483`, `#11434`, `#11535`, `#11511`, **`#11237`** (LIFE-99 recompile), `#11548` (1 MiB WASM ceiling).
 >   - *Speed & Instant Clicks:* `#11398`, `#11400`, `#11402`, **`#11534`** (2,001→1 row), **`#11538`** (20,004→10,004 rows/keystroke), `#11490`, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (skips unrelated pages), `#11512`, **`#11541`** (`lunch-poll` 10-visitor -72.9%), **`#11540`** (instant clicks Step 1 — Counter `local: true`!), **`#10976`** (arrival-order IDs), **`#11448`** (10× faster text-index rebuild), **`#11266`** (saves unblocked during imports), **`#11549`** (**-15.1 KB browser WASM!**), **`#11545`** (**text-edit open 1,027→27 rows, press 2,063→63 rows!**), **`#11389`** (repaint only changed embedded parts!).
->   - *Core Language:* **`#11343`**, **`#11236`**, **`#11281`** (compiler plan forms).
-> - **Passed complete run, merging next:**
->   - **`#11226`** (stricter labels + closes followed-release privacy leak on `main` — passed solo complete run `51993774610`; verifying 2-file merge with `#11544`).
->   - **`#11542`** (FabriChat Shared pieces — fixed 1-line `PLAN-91` in `remote/tests.rs`, waiting on PR CI).
-> - **Starting next complete run right now:** **`#11348`** (SIDE-553 compose-once, depth 12→16), **`#11294`** (-98.7% card reads), **`#11519`** (-99% multi-field filter reads), **`#11393`** + **`#11387`** (15–26% fewer instructions + cheaper style checks) — now with >390 KB WASM headroom!
+>   - *Core Language & Showcase:* **`#11343`**, **`#11236`**, **`#11281`** (compiler plan forms), **`#11542`** (`3aa33c9500`, **FabriChat "Shared pieces" & "Attach a piece"!**).
+> - **Passed complete run, merging next:** **`#11226`** (stricter labels + closes followed-release privacy leak on `main` — passed solo complete run `51993774610`; verifying 2-file merge with `#11544`).
+> - **In complete run `52012459057` right now:** **`#11348`** (SIDE-553 compose-once, depth 12→16) + **`#11387`** (cheaper public style checks) (`clippy` passed!).
 > - **Running (5 slots):** **W20** (fixing `#11543` `t_view_74`, `CF_CHECK_LOADS` mismatches, `#11187`/`#11301` sync), **W21** (`codex/show-changes-step2` — instant clicks Step 2!), **W22** (Embedding `12.3` Step 1 `watchers` + Runtime-Layers `14.5` & `15.8`), **W23** (`codex/keep-append-position` 3× faster list appends + `codex/one-change-entry` SIDE-513), **W24** (`codex/recompile-for-marked-changes` 34–65% fewer instructions + browser-Home auto-updates + Proposals CI check).
 
 ---
@@ -524,7 +522,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
-| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **CI + Cubic Green (`CLEAN`, queued for complete run)** | **`#11542`** (`934feaca7f`, 0 open comments, 9 Chrome tests) | Users can attach, share, view, and remove live pieces from Home in an empty FabriChat room; queued for next complete run |
+| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **Merged (`3aa33c9500`)** | **`#11542`** (9 Chrome tests, 602 pattern tests) | Users can attach, share, view, and remove live pieces from Home in an empty FabriChat room! |
 | `CF_CHECK_LOADS=1` comparison fixes + hanging `gesture_delivery` test diagnosis | **Planned** | `PLAN.md` §6 Faults | Makes load-check verification trustworthy on `main` and ensures no server rate-limit hang hits users |
 | Remaining ~25 showcase gaps (`plan-showcase.md` §2) | **Planned** | Various | Every real-world showcase pattern works cleanly end-to-end |
 | Review findings sweep (54 high, 312 medium, 353 low) | **High alongside speed; Med/Low after** | `tmp/row-review/REPORT.md` | Systematically burns down remaining runtime edge cases after speed goals are hit |
