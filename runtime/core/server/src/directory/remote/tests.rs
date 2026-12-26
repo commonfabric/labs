@@ -2017,7 +2017,7 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     assert!(shown.contains(&"empty".into()), "{shown:?}");
 
     // An event that has its outcome does not wait for it again.
-    committed(host.settle(&mut host.connect(), made).await?);
+    host.commit(&mut host.connect(), made).await?;
     // Nothing is made while nobody knows what the Home offers.
     for (sender, make) in [
         (&mut viewer, host.void("make", 2)),
@@ -2028,7 +2028,7 @@ async fn a_wish_waits_for_a_home_that_cannot_open() -> HostResult<()> {
     }
     let mut client = host.connect();
     let write = host.event("write", Argument::Text("still here".into()), 3);
-    committed(host.settle(&mut client, write).await?);
+    host.commit(&mut client, write).await?;
     assert_eq!(host.subscribe(&mut client, "made").await?, ["nothing"]);
     // A client asks again for a view that shows nothing without the Home.
     let mut list = host.connect();
