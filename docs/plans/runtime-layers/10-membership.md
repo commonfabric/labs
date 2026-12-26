@@ -23,6 +23,16 @@ statements 4, 6, 8, 9 and 12 of the guide.
 - Home is private by convention. Its pattern offers no "Invite" for itself, and
   what a person shares goes into a space of its own. The runtime does not know
   about the convention, so the `is_home` tests go.
+- An offer to a Home is write only. Its sender learns that it was sent, and
+  cannot read afterwards what became of it. The offer can name a place where the
+  answer goes (change 6): "Offers: write only, but they can contain instance
+  refs back to something mallory could read and by convention that's where
+  results could be written."
+
+**Assumes,** because nobody has decided it: whoever can read the place that an
+offer names sees the answer, and not only the sender of the offer. The sender
+could pass the answer on anyway. Otherwise an answer goes only to a place that
+nobody but the sender can read.
 
 ## Today
 
@@ -149,9 +159,12 @@ another one. `redeem` in a handler takes an invitation that names the person. A
 link opens the shell's join page, so its secret enters no event journal.
 
 **Who may send to a verb.** A verb declares `"anyone"`, `"reader"` or `"owner"`;
-without that, the role follows from its writes. What arrives has the readers
-that the field declares: for an offer, the members of this space or the person
-who sent it. The limits on number, size and rate stay.
+without that, the role follows from its writes. Somebody without a role gets the
+outcome of their own event from the space, and nothing else. What arrives has
+the readers that the field declares: for an offer, the members of this space or
+the person who sent it. That person cannot read the offer in this space, because
+the space does not answer them. The declaration lets a pattern send back to them
+what they sent (change 6). The limits on number, size and rate stay.
 
 **What no longer exists:** see "Removed" below. Creating a space in a handler
 belongs to plan 9. Until then `space-run.ts`, `cf-space-act` for creating, and
@@ -165,7 +178,8 @@ Home's `protocolRuns` stay.
 | 2. One check for an act | Change 1 of plan 3 | +600, −400 | `ReviewEvidence`, `SpaceProof` | `exec/tests/space_instance.rs`, `server/tests/space_admin_wire.rs`: another person, role or space is refused; a server that forwarded an act sends it again after a `take`, and is refused; a writer is refused with the reason `role`; an agent redeems, leaves and withdraws; an act of an agent is refused with `evidence` until change 9 of plan 8 | Their agent accepts an invitation, or leaves a space |
 | 3. Handlers call the space | 1, 2, change 4a of plan 5. For another space, change 2 of plan 9; for another server, its change 7 | +1,000, −400 | The result verbs of `loom`, `profile` and `fabrichat/main` | With the place as a parameter: Ana invites Ben with one press, and Ben reads the space; in one space the roster row is in the same commit; Mallory presses the same button and nothing changes; a handler that gives another role than shown is refused with its roster row; a handler writes to a room and leaves it | "Invite", "Remove" and "Leave" are one press |
 | 4. The sidebar shows Home | 3, change 2 of plan 9, changes 1 and 3 of plan 12 | +1,000, −3,000 | `members.ts`, `leave.ts`, `membership.ts`, the lists in `panels.ts`, and in `space-act.ts` and `cf-space-act` every act except creating. `directory.ts` keeps `spaces`, `recordSpace` and `personas` | Those of `row-members.test.ts` and `row-shell-directory.ts` as pattern tests in `patterns/system/home/`. In the browser, also 390 pixels wide: another pattern than Home accepts an invitation; Home's server stops, the last list appears and opens a space, and "Try again" works; another person on the same browser does not see it; a link from before the change works | One list instead of two, and people with names |
-| 5. `sender` ends | Changes 1 and 2 of plan 2, change 1 of plan 5, change 1 of plan 13, change 5a of plan 11; not 1 to 4 | +450, −900 | `space_instance/sender.rs` except the queue's shares, `project_sender`, `Role::Sender`. The settings `sender_role` and `invitation_by_secret` go with change 5 of plan 11 | T-SHARE-9 and T-SHARE-10 without an entry in the members: Ana reads Mallory's offer; Mallory reads their own offer and not Ben's, nor a count; a stranger's `join` in Loom gets "not found"; a verb without the declaration answers as if the space did not exist | An invitation by name arrives |
+| 5. `sender` ends | Changes 1 and 2 of plan 2, change 1 of plan 5, change 1 of plan 13, change 5a of plan 11; not 1 to 4 | +450, −900 | `space_instance/sender.rs` except the queue's shares, `project_sender`, `Role::Sender`. The settings `sender_role` and `invitation_by_secret` go with change 5 of plan 11 | T-SHARE-9 and T-SHARE-10 without an entry in the members: Ana reads Mallory's offer; Mallory gets the outcome of sending it, and then the answer of a missing space for the page, for a count, for Ben's offer and for their own; a stranger's `join` in Loom gets "not found"; a verb without the declaration answers as if the space did not exist; all of this also through a call from another space, and in a session with limits | An invitation by name arrives |
+| 6. An answer to an offer | 5, change 2 of plan 9, change 8 of plan 3. If a handler sends the offer to another space, change 4 of plan 9; for another server, its change 7 | +200, only in patterns | nothing | `patterns/system/home/`, with the place as a parameter: Ana declines, and Mallory reads that in their own Home and still nothing in Ana's; "Dismiss" sends nothing; Ben answers an offer that went to Ana, and Mallory's list does not change; an offer without a place can be declined; an offer that names an instance which Mallory cannot read is refused with "not found" | They learn that their offer was declined |
 
 1, 2 and 5 do not need each other.
 
@@ -207,16 +221,43 @@ Home's `protocolRuns` stay.
    `compiler/src/types/annotations.rs`, and the plan's `owner_handlers` and
    `sender_handlers` become one table. Home's `offer` declares `"anyone"`,
    Loom's `join` `"reader"`. `routing.rs` admits a person without a role for
-   `redeem`, an invitation's preview, a verb that declares `"anyone"`, and a
-   subscription to an instance that has one. `resolve` gives that person the
-   views of the instance, and the kernel's ordinary check delivers only rows
-   whose label names them, because every other row carries `Space(here)`. No
-   test of a role remains in the read path. Everything else keeps the answer of
-   a missing space, in equal bytes. Remove the `is_home` tests in
+   `redeem`, an invitation's preview, and an event to a verb that declares
+   `"anyone"`. `resolve` gives that person these verbs of the instance and no
+   view. They get the outcome of their own event. Everything else keeps the
+   answer of a missing space, in equal bytes, also a subscription and the
+   address of a row that names them. So the read path tests a role in one place,
+   where it computes the access of the session
+   ([plan 16](16-groups.md#who-gets-an-answer)). A call from another space to
+   such a verb is admitted in the same way, in `receive_call`
+   (`application/event/calls.rs`). For a session with limits, it asks today
+   whether the caller can read the instance. For such a verb it no longer does.
+   Remove the `is_home` tests in
    `SpaceInstance::check`, `issue`, `preview` and `redeem_digest`
    (`exec/src/space_instance/verbs.rs` and `invitations.rs`). An owner who adds
    a reader to a Home all the same shows them every row that was stored before
    change 1 of plan 13. The invitation says so, as every invitation does.
+6. **Answer.** This is a convention of the patterns, and the runtime has no case
+   for it. An offer gets an optional field `answers`, a reference to an instance
+   that its sender can read, normally the sender's Home. The interface
+   `OfferAnswers` in `patterns/system/` has one verb, `answer({ id, result, note
+   })`. Home declares it `"anyone"`, because Ana has no role in Mallory's Home.
+   - "Decline" in Ana's Home names the row of the offer. The handler marks it,
+     reads `answers` from it and calls the verb, and the call runs as Ana. A
+     call through a stored reference does not ask whether the caller can read
+     the instance, and today a person with the role `sender` there can make one.
+     Only a reference in the argument of an event is resolved for whoever sends
+     it (CALL-4), so the control does not pass `answers`.
+   - Mallory's handler looks for an offer with this `id` that went to the person
+     who answers, and drops every other answer.
+   - "Declined" tells Mallory something that only Ana knows. So it is a release
+     and needs the press (change 8 of plan 3) or other evidence that statement 9
+     of the guide accepts. "Dismiss" sends nothing.
+   - Mallory can name only an instance that Mallory can read, because Mallory's
+     event carries the reference. Otherwise the server already refuses the event
+     with "not found". The reference gives nobody access: Ana cannot read the
+     place through it, and Mallory still cannot read Ana's Home.
+   - An invitation that Ana accepts needs no answer. Mallory sees in the shared
+     space that Ana is there.
 
 ## Stored data and running clients
 
@@ -251,6 +292,7 @@ Home's `protocolRuns` stay.
 | An agent is talked into an invitation by a text that it read | A known gap for connected agents. Plan 8 says what limits it and what ends it |
 | Two owners remove each other | One stays. The check for the last owner is unchanged |
 | An open verb fills a Home | The limits on number, size and rate |
+| An offer names an instance of somebody else as the place for the answer | The call reaches only a verb with the shape of `answer`, with Ana's own role there, and carries only the answer. The pattern that receives it compares the `id` and the person |
 | A restore brings a removed member back | Change 3 writes the journal. `d52_restore_journal.rs` gets an event of a pattern |
 
 ## Specification
@@ -270,4 +312,5 @@ Home's `protocolRuns` stay.
   Removing a member and deleting have an intent of the same form. An agent's
   statement gives the same intent (pull request F)." (2) "An event may be
   admitted from a principal without a role, if the receiving code declares it.
-  What it writes has the readers that the field declares."
+  What it writes has the readers that the field declares. The principal gets the
+  outcome of the event, and reads nothing in that space."
