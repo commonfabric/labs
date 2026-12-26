@@ -1558,6 +1558,67 @@ fn pure_functions_expose_transitive_reads_to_queries() {
 }
 
 #[test]
+fn a_call_repeats_only_if_all_that_it_reaches_follows_from_its_arguments() {
+    let mut plan = fixture();
+    add_read(&mut plan);
+    let field = FunctionId(3);
+    let compares = plan.functions[3].clone();
+    let mut add = |change: &dyn Fn(&mut Function)| {
+        let mut added = compares.clone();
+        change(&mut added);
+        plan.functions.push(added);
+        FunctionId(plan.functions.len() as u32 - 1)
+    };
+    let calls = |function| {
+        move |caller: &mut Function| {
+            caller.calls.insert(function);
+            caller.body.instructions = vec![instruction(
+                Some(BOOL),
+                Operation::Call {
+                    function,
+                    arguments: vec![ValueId(0)],
+                },
+            )];
+            caller.body.exit = Exit::Return {
+                value: Some(ValueId(1)),
+            };
+        }
+    };
+    let caller = add(&calls(field));
+    // These two come before the function that they reach.
+    let far = add(&calls(FunctionId(6)));
+    let near = add(&calls(FunctionId(7)));
+    let exists = add(&|function| {
+        function.body.instructions = vec![instruction(
+            Some(BOOL),
+            Operation::RowExists { row: ValueId(0) },
+        )];
+        function.body.exit = Exit::Return {
+            value: Some(ValueId(1)),
+        };
+    });
+    let labeled = add(&|function| {
+        function.effects = EffectSummary::default();
+        function.result_label = LabelExpr::Declared { policy: POLICY };
+        function.body.instructions[0].operation = Operation::Constant {
+            constant: ConstantId(0),
+        };
+    });
+    let of_labeled = add(&calls(labeled));
+
+    let verified = verify_plan(&plan).unwrap();
+    assert!(verified.static_result(labeled).is_some());
+    for function in [field, caller, labeled] {
+        assert!(verified.repeats(function), "{function:?}");
+    }
+    let handler = FunctionId(0);
+    let unknown = FunctionId(99);
+    for function in [far, near, exists, of_labeled, handler, unknown] {
+        assert!(!verified.repeats(function), "{function:?}");
+    }
+}
+
+#[test]
 fn label_references_are_checked_and_classified_dynamic() {
     let mut plan = query_fixture();
     let site = LabelTarget::OperatorColumn {
