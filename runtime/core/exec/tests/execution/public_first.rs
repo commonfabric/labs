@@ -302,7 +302,7 @@ fn a_list_shows_no_other_value_because_a_property_moves() {
             r#"const names = [String(t.rank)]; const before = names.join(""); const word = kind(t.text); if (t.rank > 0) { add(names); if (names.length > 5) throw new Error("a"); } return <div><cf-copy-button text={before} /><i>{word}</i></div>;"#.into(),
             vec!["3", "a"],
         ),
-        // The statement keeps its place, and so does what it needs.
+        // Private code changes what the statement reads, and moves with it.
         (
             format!(r#"const names = [String(t.rank)]; const more = add(names); const seen = new Set<string>(); seen.add(kind(t.text)); if (seen.size > 5 && more === "9") throw new Error("a"); return <div><cf-copy-button text={{names.join("")}} />{word}</div>;"#),
             vec!["3a", "a"],
@@ -354,6 +354,9 @@ fn a_property_moves_with_the_lists_that_only_it_uses() {
     // A statement that can end the row runs first with a change that the
     // property needs too.
     let item = r#"const word = kind(t.text); const names = [String(t.rank)]; const more = add(names); if (more === "9") throw new Error("a"); return <div><i>{word}</i><cf-copy-button text={names.join("")} /></div>;"#;
+    assert_eq!(seen_by_others(item, "a"), [false, true]);
+    // Something changes the collection before the check reads it.
+    let item = r#"const word = kind(t.text); const seen = new Set<string>(); seen.add("a"); if (seen.size > 3) throw new Error("many"); return <div><i>{word}</i><cf-copy-button text={size(t.rank)} /></div>;"#;
     assert_eq!(seen_by_others(item, "a"), [false, true]);
     // Something shows the collection after a later change of it.
     let item = r#"const word = kind(t.text); const seen = new Set<string>(); if (seen.size > 3) throw new Error("many"); seen.add(word); return <div><i>{word}</i><i>{String(seen.size)}</i><cf-copy-button text={size(t.rank)} /></div>;"#;

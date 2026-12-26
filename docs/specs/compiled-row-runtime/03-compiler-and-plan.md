@@ -655,8 +655,9 @@ The instructions, by group:
   property can leave an arm of a condition for a copy of the arm that holds
   only what it needs, unless both would change a collection from before the
   condition. A statement that can end the function of a page or a list row
-  runs before all of this, together with what it needs, because each value
-  shows that it did not end the function. If it cannot run first, or if it
+  runs before all of this, because each value shows that it did not end the
+  function. With it moves what it needs, and what used one of its collections
+  before a change that it can see. If it cannot run first, or if it
   stands in an arm of a condition, nothing changes its place there.
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
