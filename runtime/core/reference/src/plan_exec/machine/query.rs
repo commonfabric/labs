@@ -1133,6 +1133,10 @@ impl<'p> Machine<'p, '_, '_> {
         self.use_read_label(&membership)?;
         for arg in args {
             self.use_read_label(&arg.label)?;
+            // A value beside `null` lies inside a union.
+            for part in arg.children() {
+                self.use_read_label(&part.label)?;
+            }
         }
         let world = self.environment.world;
         let mut order = world.ordered_keys(relation);

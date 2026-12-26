@@ -142,7 +142,9 @@ impl Lower<'_, '_> {
     /// these instructions, the `ends`, move too. Else only a collection can show
     /// the order. It shows a change, and a failure of what could have changed it.
     /// So all columns that use a collection need whatever used it up to its last
-    /// possible change, or they keep their places.
+    /// possible change, or they keep their places. An instruction that can end the
+    /// function comes before what follows it anyway, so only its own changes and
+    /// earlier ones count for it, and the columns that stay do not keep it.
     fn movable(
         &mut self,
         f: &Frame,
@@ -163,6 +165,11 @@ impl Lower<'_, '_> {
             (Part::End(at), None, part)
         });
         let needs: Vec<_> = values.chain(ending).collect();
+        // These run before the columns, or nothing moves.
+        let ending = needs
+            .iter()
+            .filter(|(field, ..)| matches!(field, Part::End(_)));
+        let first: Set<_> = ending.flat_map(|(.., part)| part).copied().collect();
         let size = needs.iter().map(|(.., part)| part.len()).sum();
         self.graph.budget.charge(&f.file, size)?;
         columns.retain(|column| {
@@ -206,7 +213,7 @@ impl Lower<'_, '_> {
             self.graph
                 .budget
                 .charge(&f.file, parts.uses.len() - start)?;
-            let (mut used, mut changed) = (vec![], 0);
+            let (mut used, mut changed) = (vec![], vec![]);
             for at in start..parts.uses.len() {
                 let ins = &block.instructions[at];
                 let mut uses = parts.uses[at].iter().any(|id| held[id.0 as usize]);
@@ -223,7 +230,7 @@ impl Lower<'_, '_> {
                     used.push(at);
                 }
                 if effect.changes {
-                    changed = used.len();
+                    changed.push(at);
                     if before {
                         from_before.push(at);
                     }
@@ -233,7 +240,6 @@ impl Lower<'_, '_> {
                         .map(|ty| effect.gives && holds.passes(&ins.operation, ty)),
                 );
             }
-            let (needed, _) = used.split_at(changed);
             let users: Vec<_> = needs
                 .iter()
                 .filter(|(_, id, part)| {
@@ -241,12 +247,22 @@ impl Lower<'_, '_> {
                         || used.iter().any(|at| part.contains(at))
                 })
                 .collect();
-            if users
-                .iter()
-                .any(|(_, _, part)| needed.iter().any(|at| !part.contains(at)))
-            {
-                for (field, ..) in users {
-                    columns.remove(field);
+            let misses = |(field, _, part): &(Part, Option<ValueId>, Set<usize>)| {
+                let end = match field {
+                    Part::Column(_) => usize::MAX,
+                    Part::End(at) => *at,
+                };
+                let last = changed.iter().rfind(|at| **at <= end);
+                last.is_some_and(|last| {
+                    let mut needed = used.iter().take_while(|at| *at <= last);
+                    needed.any(|at| !part.contains(at) && !first.contains(at))
+                })
+            };
+            if users.iter().any(|user| misses(user)) {
+                for user in users {
+                    if matches!(user.0, Part::Column(_)) || misses(user) {
+                        columns.remove(&user.0);
+                    }
                 }
             }
         }

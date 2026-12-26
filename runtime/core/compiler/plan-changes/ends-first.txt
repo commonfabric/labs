@@ -1,1 +1,1 @@
-A statement that can end the function of a page or a list row runs before the other expressions there, together with all that it needs.
+A statement that can end the function of a page or a list row runs before the other expressions there, together with all that it needs. If private code can change a collection before the statement reads it, or the statement changes a collection that was read before it, everything keeps its place.

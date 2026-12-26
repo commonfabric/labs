@@ -226,6 +226,14 @@ async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_d
         (format!("{names} {check}@@{team}"), false),
         (format!("{names} {absent} {add}@@{team}"), true),
         (format!("{names}@@{team}<i>{{s.note}}</i>"), true),
+        // The check does not need the note, and something shows its set after a
+        // later change.
+        (
+            format!(
+                r#"{names} const word = shown(s.note); const seen = new Set<string>(); if (seen.size > 3) throw new Error("many"); seen.add(word);@@<i>{{word}}{{seen.size}}</i>{team}"#
+            ),
+            true,
+        ),
     ] {
         for note in ["", "secret"] {
             let mut modules = modules("PerSpace", &owner(), &body);

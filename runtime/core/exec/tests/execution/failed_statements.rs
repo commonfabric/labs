@@ -14,6 +14,7 @@ const parse = (text: string): void => { parsed(text); };
 const list = (text: string): string[] => { if (text === "z") throw new Error("z"); return [text]; };
 const chars = (text: string): string[] => [...text];
 const named = (names: string[]): void => { let all = names; if (all.length > 3) throw new Error("long"); };
+const none = (): string[] => [];
 const same = (names: string[]): string[] => { return names; };
 const adds = (text: string, names: string[]): void => { same(names).push(strict(text)); };
 const later = (text: string, names: string[]): void => { let one: string[] = []; for (let i = 0; i < 2; i++) { one.push(strict(text)); one = names; } };
@@ -135,6 +136,15 @@ fn a_statement_on_public_values_after_a_private_one_takes_nothing_away() {
         ("check(String(t.rank));", true),
         ("if (t.rank > 9) throw new Error(\"a\");", true),
         ("const names = [rank]; named(names); check(rank);", true),
+        // The list changes only after the check.
+        (
+            r#"const seen = new Set<string>(); if (seen.size > 3) throw new Error("many"); seen.add(word);"#,
+            true,
+        ),
+        (
+            "const names = [rank]; named(names); const more = add(names);",
+            true,
+        ),
         ("check(String(t.rank)); check(word);", false),
         (
             r#"const names: string[] = [rank]; const low = when(t.text, names); named(names);"#,
@@ -142,6 +152,10 @@ fn a_statement_on_public_values_after_a_private_one_takes_nothing_away() {
         ),
         (
             r#"const seen = new Set<string>(); seen.add(word); if (seen.size > 2) throw new Error("a");"#,
+            false,
+        ),
+        (
+            r#"const seen = new Set<string>(); seen.add(word); check(String(seen.size)); seen.add(rank);"#,
             false,
         ),
     ] {
@@ -276,6 +290,24 @@ fn a_function_that_changes_a_list_by_another_way_takes_nothing_away() {
         (
             r#"if (t.rank > 0) { adds("c", names); adds(t.text, names); }"#,
             "qscsb",
+        ),
+        // The list comes from a function that gets none.
+        (
+            "const own = none(); adds(t.text, own); adds(t.text, names);",
+            "qsb",
+        ),
+        // A copy of the outer list has the same inner one.
+        (
+            "const all = Array.from([names]); adds(t.text, all[0] ?? []);",
+            "qsb",
+        ),
+        (
+            "const all = [...[names]]; adds(t.text, all[0] ?? []);",
+            "qsb",
+        ),
+        (
+            "const [all] = Object.values({ names }); adds(t.text, all ?? []);",
+            "qsb",
         ),
     ] {
         let item = format!(

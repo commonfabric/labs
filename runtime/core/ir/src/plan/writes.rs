@@ -182,6 +182,10 @@ impl<'p> Run<'p> {
 
     /// Adds to what is known, and notes whether that was new.
     fn add(&mut self, to: Variable, held: &Held) {
+        self.steps += held.len() as u64;
+        if held.is_empty() {
+            return;
+        }
         let known = self.values.entry(to).or_default();
         let before = known.len();
         known.extend(held);
@@ -216,6 +220,7 @@ impl<'p> Run<'p> {
     }
 
     fn put(&mut self, node: usize, part: Option<u32>, held: &Held) {
+        self.steps += held.len() as u64;
         let known = self.parts[node].entry(part).or_default();
         let before = known.len();
         known.extend(held);
@@ -323,7 +328,16 @@ impl<'p> Run<'p> {
             Call {
                 function,
                 arguments,
-            } => self.call(*function, &passed(arguments)),
+            } => {
+                let arguments = passed(arguments);
+                // Such a function can change only what it makes itself.
+                if arguments.iter().all(Held::is_empty)
+                    && !instruction.result.is_some_and(|ty| self.holds(ty))
+                {
+                    return Held::new();
+                }
+                self.call(*function, &arguments)
+            }
             LocalGet { local: id } => {
                 let known = self.values.get(&local(*id)).cloned();
                 known.unwrap_or_else(|| match instruction.result {
@@ -471,6 +485,7 @@ impl<'p> Run<'p> {
         arguments: &[Held],
         function: Option<(FunctionId, &'p Block)>,
     ) -> Held {
+        self.steps += block.parameters.len() as u64;
         for (index, held) in arguments.iter().enumerate() {
             self.add(Variable::Parameter(self.at, block, index), held);
         }

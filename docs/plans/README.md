@@ -95,12 +95,6 @@ a record: archive it to `docs/history/plans/` following the procedure in
   that render `marked` tokens — the `<cf-markdown>` component, the harness
   console, and CLI terminal UIs — onto one character reference decoder and one URL
   policy, and asks whether the two Lit renderers should share their token walk.
-- [Acquiring skills from the open internet](external-skill-acquisition.md)
-  splits discovery from acquisition against a public skill registry: the
-  registry answers what exists, a digest-verified `.well-known` entry or a git
-  commit SHA answers for the bytes, the text loads by handle into a child the
-  chooser never reads, and a split-mint provenance mark records where it came
-  from without declassifying anything.
 - [cf-harness Codex subscription authentication](cf-harness-codex-subscription-auth.md)
   tracks the remaining shipping gates after the core implementation.
 - [Hosted pattern authoring](hosted-pattern-authoring.md) sequences the shared

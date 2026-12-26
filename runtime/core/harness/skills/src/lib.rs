@@ -1,18 +1,28 @@
 //! Profile-scoped, quoted skill resources and explicitly approved host
 //! scripts. Ordinary scripts are files on read-only sandbox mounts.
+//!
+//! Two entries of the built-in `skills` provider let a model find skills on
+//! a public registry. The entry with a `registry` searches it and acquires
+//! from it, under the destination check. The entry with the same `acquired`
+//! store lists and reads what the session acquired, and sends nothing.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+mod acquire;
 mod registry;
+mod remote;
 mod script;
+mod store;
+#[cfg(test)]
+mod tests;
 
 use commonfabric_core_kernel::join_labels;
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, Content, DescribedTool, Digest, Disposition, EffectClass, Health,
-    Label, ModelView, ProviderEntry, ProviderSource, RunsIn, Source, SourceRead, Span,
-    ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
+    IngestSource, Label, ModelView, ProviderEntry, ProviderSource, RunsIn, SessionId, Source,
+    SourceRead, Span, ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind,
 };
 use registry::{Pin, Registry};
 use script::Scripts;
@@ -23,6 +33,8 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+pub use store::sweep;
+use store::{Record, Resource, Store};
 
 fn fault(message: &str) -> Fault {
     Fault {
@@ -42,6 +54,63 @@ struct Settings {
     pins: Vec<Pin>,
     #[serde(default)]
     host_scripts: BTreeMap<String, Digest>,
+    /// The store of skills acquired from a registry.
+    acquired: Option<String>,
+}
+
+/// The provider for an entry of the built-in `skills`.
+pub fn provider(
+    entry: &ProviderEntry,
+    home: &Path,
+    work: &Path,
+    approvals: BTreeMap<String, Digest>,
+) -> Result<Arc<dyn Provider>, Fault> {
+    Ok(match &entry.source {
+        ProviderSource::BuiltIn { settings, .. } if settings.contains_key("registry") => {
+            Arc::new(acquire::Acquisition::new(entry, home, work)?)
+        }
+        _ => Arc::new(Skills::new(entry, home, work, approvals)?),
+    })
+}
+
+/// The acquired skills a session reads: its own, and in a child those of
+/// the session that started it.
+struct Acquired {
+    store: Store,
+    sessions: Vec<SessionId>,
+    guest: Option<String>,
+}
+
+impl Acquired {
+    /// The newest acquisition of each skill, by the registry's name for it.
+    /// A session's own acquisitions replace its parent's. The flag says that
+    /// some record cannot be read.
+    fn skills(&self) -> (BTreeMap<String, Record>, bool) {
+        let mut skills = BTreeMap::new();
+        let mut unreadable = false;
+        for session in self.sessions.iter().rev() {
+            let Ok((records, missing)) = self.store.records(session) else {
+                unreadable = true;
+                continue;
+            };
+            unreadable |= missing > 0;
+            skills.extend(records.into_iter().map(|r| (r.id.clone(), r)));
+        }
+        (skills, unreadable)
+    }
+}
+
+/// The label of a file as the registry's host sent it. It holds no
+/// integrity that a reader could take for trust in the text.
+fn ingested(record: &Record, path: &str, digest: &Digest, default: &Label) -> Option<Label> {
+    let url = format!("{}/{path}", record.source);
+    let mut origin = record.origin.clone();
+    origin.origin = IngestSource::UrlFetch {
+        url: url.clone(),
+        final_url: url,
+    };
+    origin.value_digest = digest.clone();
+    harness_loop::ingest(&origin, Some(default))
 }
 
 /// A provider with one registry per opening. The operator's approvals are
@@ -53,6 +122,8 @@ pub struct Skills {
     label: Label,
     tools: Vec<ToolName>,
     registry: Mutex<Option<Arc<Registry>>>,
+    store: Option<Store>,
+    acquired: Mutex<Option<Arc<Acquired>>>,
     scripts: Scripts,
 }
 
@@ -109,6 +180,56 @@ fn quoted(text: Option<String>, fields: Value) -> ToolOutcome {
     out
 }
 
+/// The quoted text of one file, cut to what the call asked for.
+fn resource(
+    input: &Value,
+    summary: Value,
+    path: &str,
+    bytes: &[u8],
+    digest: &Digest,
+    changed: bool,
+) -> ToolOutcome {
+    let max = input["maxBytes"].as_u64().unwrap_or(64000).min(65536) as usize;
+    let text = std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.contains('\0'));
+    let visible = text.map(|s| s[..s.floor_char_boundary(max.min(s.len()))].to_owned());
+    let fields = json!({
+        "skill": summary, "path": path,
+        "kind": registry::Skill::kind(path), "bytes": bytes.len(),
+        "digest": digest, "changed": changed, "binary": text.is_none(),
+        "truncated": text.is_some() && bytes.len() > max
+    });
+    let whole = text.is_some_and(|s| s.len() <= max);
+    let mut out = quoted(visible, fields);
+    out.sources = vec![SourceRead {
+        source: Source::File {
+            path: format!("{}/{path}", input["skill"].as_str().unwrap_or_default()),
+            digest: digest.clone(),
+        },
+        whole,
+    }];
+    out
+}
+
+/// Joins `labels` into the outcome's. An outcome with material the kernel
+/// accepts no origin for is refused, since nothing could label it.
+fn labeled(mut outcome: ToolOutcome, labels: Vec<Option<Label>>) -> ToolOutcome {
+    let mut joined = Label::default();
+    for (index, label) in labels.into_iter().enumerate() {
+        let Some(label) = label else {
+            return refused();
+        };
+        joined = if index == 0 {
+            label
+        } else {
+            Label(join_labels(&joined.0, &label.0))
+        };
+        outcome.label = Some(joined.clone());
+    }
+    outcome
+}
+
 fn refused() -> ToolOutcome {
     ToolOutcome::of(Disposition::Refused {
         class: Class::authority(),
@@ -132,8 +253,10 @@ impl Skills {
         }
         let settings: Settings = serde_json::from_value(Value::Object(settings.clone()))
             .map_err(|_| fault("Invalid skill settings."))?;
-        if settings.roots.is_empty() && settings.pins.is_empty() {
-            return Err(fault("Skills require a root or registry pin."));
+        if settings.roots.is_empty() && settings.pins.is_empty() && settings.acquired.is_none() {
+            return Err(fault(
+                "Skills require a root, a registry pin or a store of acquired skills.",
+            ));
         }
         if !settings.pins.is_empty() && !entry.required {
             return Err(fault(
@@ -149,28 +272,81 @@ impl Skills {
                 "The operator has not approved this host script digest.",
             ));
         }
+        let label = entry.default_label.clone().unwrap_or_default();
+        let store = settings
+            .acquired
+            .as_ref()
+            .map(|name| Store::new(home, work, name, &label))
+            .transpose()?;
         Ok(Self {
             settings,
             home: home.into(),
             work: work.into(),
-            label: entry.default_label.clone().unwrap_or_default(),
+            label,
+            store,
+            acquired: Default::default(),
             tools: entry.tools.clone(),
             registry: Default::default(),
             scripts: Default::default(),
         })
     }
 
+    /// The outcome of a call. Its label is that of the acquired text in it,
+    /// if there is any.
     async fn perform(&self, registry: &Registry, call: Call<'_>) -> ToolOutcome {
         if !self.tools.contains(call.tool) || call.canceled.is_canceled() {
             return refused();
         }
+        let acquired = self.acquired.lock().unwrap().clone();
         if call.tool.as_str() == "list_skills" {
-            return quoted(None, registry.catalog());
+            let mut catalog = registry.catalog();
+            let mut labels = Vec::new();
+            if let Some(acquired) = &acquired {
+                let (skills, unreadable) = acquired.skills();
+                for record in skills.values() {
+                    let summary = record.summary(acquired.guest.as_deref());
+                    catalog["skills"].as_array_mut().unwrap().push(summary);
+                    let digest = &record.files["SKILL.md"];
+                    labels.push(ingested(record, "SKILL.md", digest, &self.label));
+                }
+                if unreadable {
+                    catalog["diagnostics"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push("Unreadable record of an acquired skill.".into());
+                }
+            }
+            return labeled(quoted(None, catalog), labels);
         }
         let (Some(name), Some(path)) = (call.input["skill"].as_str(), call.input["path"].as_str())
         else {
             return refused();
         };
+        // Only a registry's name for a skill holds a slash.
+        if call.tool.as_str() == "read_skill_resource"
+            && name.contains('/')
+            && let Some(acquired) = &acquired
+            && let Some(record) = acquired.skills().0.get(name)
+        {
+            return match acquired.store.resource(record, path) {
+                Resource::Missing => ToolOutcome::of(Disposition::Failed {
+                    class: Class::not_found(),
+                    correctable: true,
+                }),
+                Resource::Changed => ToolOutcome::of(Disposition::Refused {
+                    class: Class::new("changed").unwrap(),
+                }),
+                Resource::Bytes(bytes) => {
+                    let digest = Digest::of(&bytes);
+                    let summary = record.summary(acquired.guest.as_deref());
+                    let label = ingested(record, path, &digest, &self.label);
+                    labeled(
+                        resource(call.input, summary, path, &bytes, &digest, false),
+                        vec![label],
+                    )
+                }
+            };
+        }
         let Some(skill) = registry.skills.get(name) else {
             return refused();
         };
@@ -179,26 +355,8 @@ impl Skills {
         };
         let digest = Digest::of(&bytes);
         if call.tool.as_str() == "read_skill_resource" {
-            let max = call.input["maxBytes"].as_u64().unwrap_or(64000).min(65536) as usize;
-            let text = std::str::from_utf8(&bytes)
-                .ok()
-                .filter(|s| !s.contains('\0'));
-            let visible = text.map(|s| s[..s.floor_char_boundary(max.min(s.len()))].to_owned());
-            let fields = json!({
-                "skill": skill.summary(name), "path": path,
-                "kind": registry::Skill::kind(path), "bytes": bytes.len(),
-                "digest": digest, "changed": changed, "binary": text.is_none(),
-                "truncated": text.is_some() && bytes.len() > max
-            });
-            let mut out = quoted(visible, fields);
-            out.sources = vec![SourceRead {
-                source: Source::File {
-                    path: format!("{name}/{path}"),
-                    digest,
-                },
-                whole: text.is_some_and(|s| s.len() <= max),
-            }];
-            return out;
+            let summary = skill.summary(name);
+            return resource(call.input, summary, path, &bytes, &digest, changed);
         }
         if call.tool.as_str() != "run_skill_script"
             || !commonfabric_core_kernel::within_ceiling(&self.label.0, &call.context.ceiling.0)
@@ -244,6 +402,23 @@ impl Provider for Skills {
                 &self.work,
                 &self.label,
             )?;
+            let acquired = match &self.store {
+                Some(store) => Some(Arc::new(Acquired {
+                    guest: registry::guest(
+                        &store.content(),
+                        &store.root,
+                        opening.profile,
+                        &self.label,
+                    )?,
+                    sessions: std::iter::once(opening.session)
+                        .chain(opening.parent.map(|parent| &parent.session))
+                        .cloned()
+                        .collect(),
+                    store: store.clone(),
+                })),
+                None => None,
+            };
+            *self.acquired.lock().unwrap() = acquired;
             *self.registry.lock().unwrap() = Some(Arc::new(registry));
             Ok(self.tools.iter().filter_map(descriptor).collect())
         })
@@ -287,11 +462,21 @@ impl Provider for Skills {
                 .unwrap()
                 .clone()
                 .ok_or_else(|| fault("The skills provider is closed."))?;
+            let conversation = &call.context.conversation;
+            let reads = call.tool.as_str() == "read_skill_resource";
             let mut outcome = self.perform(&registry, call).await;
-            outcome.label = Some(Label(join_labels(
-                &self.label.0,
-                &call.context.conversation.0,
-            )));
+            // Acquired text takes no integrity from this entry's label. One
+            // file keeps the fact of its own ingest, and a listing mixes
+            // material that shares no such fact.
+            let ingested = outcome.label.take();
+            let mut label = join_labels(&self.label.0, &conversation.0);
+            if let Some(ingested) = ingested {
+                label = join_labels(&label, &ingested.0);
+                if reads {
+                    label.integrity = ingested.0.integrity;
+                }
+            }
+            outcome.label = Some(Label(label));
             Ok(outcome)
         })
     }
@@ -315,99 +500,8 @@ impl Provider for Skills {
     fn close(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
             self.registry.lock().unwrap().take();
+            self.acquired.lock().unwrap().take();
             self.scripts.cancel(None).await
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use harness_loop::{Canceled, Files, Progress};
-    use harness_records::{CallContext, FileRef, SnapshotProfile, Timestamp};
-    use std::fs;
-
-    /// The files and the progress of a call that uses neither.
-    struct Unused;
-
-    impl Files for Unused {
-        fn put(&self, _: Vec<u8>, _: Option<String>) -> BoxFuture<'_, Result<FileRef, Fault>> {
-            unreachable!()
-        }
-
-        fn read(&self, _: &Digest) -> Result<Vec<u8>, Fault> {
-            unreachable!()
-        }
-    }
-
-    impl Progress for Unused {
-        fn report(&self, _: &str) {
-            unreachable!()
-        }
-    }
-
-    #[tokio::test]
-    async fn t_tool_18_a_resource_names_its_file_and_whether_all_of_it_is_shown() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
-        let [home, work, skill] = ["home", "work", "skills/starter"].map(|name| base.join(name));
-        for path in [&home, &work, &skill] {
-            fs::create_dir_all(path).unwrap();
-        }
-        let text = "---\nname: starter\ndescription: Feed the starter\n---\nFeed it at noon.";
-        fs::write(skill.join("SKILL.md"), text).unwrap();
-        fs::write(skill.join("photo.png"), [0xff, 0, 1]).unwrap();
-        let entry: ProviderEntry = serde_json::from_value(json!({
-            "name": "skills", "trust": "mediator", "required": true,
-            "tools": ["read_skill_resource"],
-            "source": {"built_in": {"provider": "skills", "settings": {"roots": [base.join("skills")]}}},
-        }))
-        .unwrap();
-        let skills = Skills::new(&entry, &home, &work, BTreeMap::new()).unwrap();
-        let mut profile: SnapshotProfile =
-            serde_json::from_str(include_str!("../../kit/scenarios/profiles/child.json")).unwrap();
-        profile.skills = vec!["starter".into()];
-        profile.providers.clear();
-        profile.mounts.clear();
-        let registry =
-            Registry::discover(&skills.settings, &profile, &home, &work, &skills.label).unwrap();
-        let context = CallContext {
-            call: "read".into(),
-            session: "baker".into(),
-            run: "morning".into(),
-            ceiling: Label::default(),
-            conversation: Label::default(),
-            evidence: vec![],
-            delegate: None,
-            deadline: Timestamp(u64::MAX),
-        };
-
-        for (path, max, whole) in [
-            ("SKILL.md", text.len(), true),
-            ("SKILL.md", text.len() - 1, false),
-            // The model is told that the file is binary, and is not shown it.
-            ("photo.png", 64, false),
-        ] {
-            let call = Call {
-                observations: None,
-                context: &context,
-                ifc: None,
-                tool: &ToolName::new("read_skill_resource").unwrap(),
-                input: &json!({"skill": "starter", "path": path, "maxBytes": max}),
-                references: &[],
-                canceled: &Canceled::new(),
-                files: &Unused,
-                progress: &Unused,
-            };
-            let outcome = skills.perform(&registry, call).await;
-            let read = SourceRead {
-                source: Source::File {
-                    path: format!("starter/{path}"),
-                    digest: Digest::of(&fs::read(skill.join(path)).unwrap()),
-                },
-                whole,
-            };
-            assert_eq!(outcome.sources, [read], "{path} at {max} bytes");
-        }
     }
 }

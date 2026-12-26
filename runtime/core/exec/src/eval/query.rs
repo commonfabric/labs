@@ -5,7 +5,9 @@ use crate::try_map;
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, rc::Rc};
 
-use crate::runtime::{ExecutionOrigin, Limit, Positions, QueryCursor, QueryInputs, QueryOrder};
+use crate::runtime::{
+    ExecutionOrigin, KnownWrites, Limit, Positions, QueryCursor, QueryInputs, QueryOrder,
+};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
     plan::*,
@@ -336,6 +338,7 @@ struct Read<'a, 'b> {
     unavailable: Vec<Unavailable>,
     /// The lists that the functions of this evaluation search for a row.
     positions: Positions,
+    writes: KnownWrites,
 }
 
 /// The state of a read before a shortcut that may be abandoned.
@@ -383,6 +386,7 @@ impl<'a, 'b> Read<'a, 'b> {
             row_bytes: 0,
             unavailable: Vec::new(),
             positions: Default::default(),
+            writes: Default::default(),
         }
     }
 }
@@ -501,6 +505,8 @@ impl Read<'_, '_> {
         Ok(())
     }
 
+    /// Reads a value that decides something as a whole, as a key does. Its label is
+    /// that of everything in it (LABEL-117).
     fn value(&mut self, value: &Datum) -> Result<(), Refusal> {
         if !cfc::readable(value, self.evaluator.session.clearance(), self.labels)
             .map_err(|_| Refusal::Refused)?
@@ -509,7 +515,8 @@ impl Read<'_, '_> {
             return Err(cfc::Cause::Clearance.refused());
         }
         self.complete(value)?;
-        self.observe(&value.label)
+        let label = value.joined_label(self.labels);
+        self.observe(&label.map_err(|_| Refusal::Refused)?)
     }
 
     fn query(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
@@ -2709,6 +2716,7 @@ impl Read<'_, '_> {
     ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         inputs.trace_reads = self.counts.observations.is_some();
         inputs.positions = Some(self.positions.clone());
+        inputs.writes = self.writes.clone();
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {
