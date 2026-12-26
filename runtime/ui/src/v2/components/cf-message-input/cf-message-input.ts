@@ -112,13 +112,13 @@ export class CFMessageInput extends BaseElement {
 
     const message = input.value;
 
-    this._setText("");
+    this.#setText("");
 
     forwardActivation(
       this,
       event,
       new CustomEvent("cf-send", {
-        detail: { message, restore: () => this._restore(message) },
+        detail: { message, restore: () => this.#restore(message) },
         bubbles: true,
         composed: true,
       }),
@@ -129,23 +129,24 @@ export class CFMessageInput extends BaseElement {
   }
 
   /** Changes the text here and in the input, which keeps a value of its own. */
-  private _setText(text: string) {
+  #setText(text: string) {
     Object.assign(this._inputElement!, { value: text });
     this.value = text;
   }
 
-  private _restore(message: string) {
+  /** Puts an unsent message back, below a newer text if there is one. */
+  #restore(message: string) {
     const { value } = this._inputElement as HTMLElement & { value?: string };
     if (value) this.unsent = [...this.unsent, message];
-    else this._setText(message);
+    else this.#setText(message);
   }
 
   /** Removes an unsent message from the list, and can add it to the input. */
-  private _settle(index: number, putBack: boolean) {
+  #settle(index: number, putBack: boolean) {
     const message = this.unsent[index]!;
     this.unsent = this.unsent.toSpliced(index, 1);
     if (putBack) {
-      this._setText(this.value ? `${this.value} ${message}` : message);
+      this.#setText(this.value ? `${this.value} ${message}` : message);
     }
     this._inputElement!.focus();
   }
@@ -197,7 +198,7 @@ export class CFMessageInput extends BaseElement {
                   <cf-button
                     size="sm"
                     variant="outline"
-                    @click="${() => this._settle(index, choice === 0)}"
+                    @click="${() => this.#settle(index, choice === 0)}"
                   >${label}</cf-button>
                 `
               )}

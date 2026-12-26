@@ -162,12 +162,14 @@ const refused = (clientEventId: string, reason: Reason): Change => ({
   event: id(clientEventId),
   reason,
 });
-/** The refusal of a gesture for which the page made no event. */
+
+/** Returns the refusal of a gesture for which the page made no event. */
 const refusedGesture = (reason: Reason): Change => ({
   kind: "Refused",
   event: undefined,
   reason,
 });
+
 const oldHash = "a".repeat(64);
 const newHash = "b".repeat(64);
 const rootTemplate = template({
