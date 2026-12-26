@@ -624,11 +624,11 @@ impl BrowserCore {
     /// subscription whose views read such a field. The server computes those
     /// views, and a new session starts without the values (CLIENT-7).
     ///
-    /// Some values are left out. A selected row and a confidential value are
-    /// forgotten here too, so that a handler does not act on something that the
-    /// page no longer shows. A value that an event can have replaced stays, as
-    /// it does while the connection lasts. So do values that are too large to
-    /// send.
+    /// Some values are left out. A selected row and a value with more
+    /// confidentiality than its field declares are forgotten here too, so that a
+    /// handler does not act on something that the page no longer shows. A value
+    /// that an event can have replaced stays, as it does while the connection
+    /// lasts. So do values that are too large to send.
     pub fn resume_session(&mut self) -> Vec<(u32, SessionFields)> {
         let ids = self.snapshots.keys().copied().collect::<Vec<_>>();
         ids.into_iter()
@@ -714,10 +714,17 @@ impl BrowserCore {
             if views::guarded_editor(&evaluator, &policy, &input, &mut self.labels) {
                 continue;
             }
-            // The message carries no labels. A row that the value names has not
+            // The message carries no labels, so every read of the field has to
+            // add those of the value again. A row that the value names has not
             // been sent to the new session yet.
             let label = views::joined(value, &self.labels)?;
-            if refers_to_row(value) || !label.confidentiality.is_empty() {
+            let declared = world.field_labels.get(&(key.relation, field));
+            let declared = declared.and_then(|label| self.labels.resolve(label).ok());
+            let kept = declared.is_some_and(|declared| {
+                let mut clauses = label.confidentiality.iter();
+                clauses.all(|clause| declared.confidentiality().contains(clause))
+            });
+            if refers_to_row(value) || !kept {
                 lost.insert((key, field));
             } else {
                 values.insert((key, field), value.clone());

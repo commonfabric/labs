@@ -660,7 +660,8 @@ fn pack_output(
     }
     // The host sees only the property name in its scalar value pre-check.
     // Intersect all template destinations here, while the tags are available.
-    let mut restricted = PlanTable::new();
+    let mut restricted = PlanTable::<_, Vec<_>>::new();
+    let mut edited = PlanSet::new();
     let mut display_only = PlanSet::new();
     let mut members = PlanSet::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
@@ -678,21 +679,25 @@ fn pack_output(
             if matches!(&hole.sink,SinkClass::ComponentProperty{property} if commonfabric_core_verify::emptied_property(property.index_key()))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
-                restricted.insert(hole.field, (template_id, *key));
+                restricted
+                    .entry(hole.field)
+                    .or_default()
+                    .push((template_id, *key));
             }
-            if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
-                && plan.text_editor(template_id, *key).is_none()
-                && !targets
+            if matches!(hole.sink, SinkClass::ComponentProperty { .. })
+                && targets
                     .get_or_insert_with(|| render::hole_targets(&template.root))
                     .get(key)
-                    .is_some_and(|target| target.local)
+                    .copied()
+                    .unwrap_or_default()
+                    .text_control(plan, hole)
             {
-                let mut ty = hole.ty;
-                while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
-                    ty = value;
-                }
-                if plan.types[ty.0 as usize] == TypeDef::String {
-                    restricted.insert(hole.field, (template_id, *key));
+                restricted
+                    .entry(hole.field)
+                    .or_default()
+                    .push((template_id, *key));
+                if plan.text_editor(template_id, *key).is_some() {
+                    edited.insert(hole.field);
                 }
             }
         }
@@ -732,11 +737,21 @@ fn pack_output(
                     continue;
                 }
                 let blank;
-                let datum = if let Some(&(template, hole)) = restricted.get(&FieldId(id))
-                    && render::Target::default()
+                // The arms of a conditional control share one column. The
+                // renderer checks the value again for the arm that it mounts.
+                let targets = restricted.get(&FieldId(id));
+                let mut shown = targets.is_none();
+                for &(template, hole) in targets.into_iter().flatten() {
+                    let target = render::Target::default();
+                    if target
                         .display(template, hole, datum, evaluator, display, labels)?
-                        .is_none()
-                {
+                        .is_some()
+                    {
+                        shown = true;
+                        break;
+                    }
+                }
+                let datum = if !shown {
                     let value = if ty.optional
                         || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
                     {
@@ -746,7 +761,14 @@ fn pack_output(
                     } else {
                         Value::Text("".into())
                     };
-                    blank = Datum::new(value, labels.public());
+                    // The column of an editor keeps its label. A session that
+                    // may read public data only then gets the same answer with
+                    // and without a stored text.
+                    let mut label = labels.public();
+                    if edited.contains(&FieldId(id)) {
+                        label = render::wrapped_label(datum, labels)?;
+                    }
+                    blank = Datum::new(value, label);
                     &blank
                 } else {
                     datum

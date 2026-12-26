@@ -5316,6 +5316,348 @@ export default pattern((s: PatternState<State>) => ({
     app.shutdown().await;
 }
 
+/// A page with one private text of `SCOPE`, which its control shows as `VALUE`.
+const PRIVATE_DRAFT: &str = r#"
+import { type Confidential, type CurrentPrincipal, type Default, generateText, handler, pattern, type PatternState, type SCOPE, UI } from "@commonfabric/pattern-language";
+type Mine = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
+interface State {
+  draft: SCOPE<Confidential<string, Mine> | undefined>;
+  title: Default<string, "Notes">;
+  turns: Default<number, 0>;
+}
+const edit = handler<{ detail: { value: string } }, Pick<State, "draft">>(
+  ({ detail }, s) => { s.draft = detail.value; }
+);
+const clear = handler<void, Pick<State, "draft">>((_, s) => { s.draft = undefined; });
+const next = handler<void, Pick<State, "turns">>((_, s) => { s.turns = s.turns + 1; });
+export default pattern((s: PatternState<State>) => ({ [UI]: <main>
+  <cf-input value={VALUE} oncf-input={edit(s)} />
+  <button onClick={clear(s)}>Clear</button><button onClick={next(s)}>Next</button>
+  <p>{s.title}</p>ANSWER
+</main> }));"#;
+
+/// A text control shows its own private field only while that field holds a
+/// text. Before the first letter, and after a handler removed the text, the
+/// control is empty and the rest of the page stays. The directory serves the
+/// page that asks a model, the engine serves the other one.
+#[tokio::test]
+async fn a_control_whose_private_text_is_absent_is_empty() {
+    let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+    for scope in ["PerSession", "PerUser"] {
+        for value in ["s.draft", r#"s.draft ?? """#] {
+            for answer in ["", answer] {
+                let form = format!("{scope} {value} {answer}");
+                let source = PRIVATE_DRAFT
+                    .replace("SCOPE", scope)
+                    .replace("VALUE", value);
+                let plan = compile(&source.replace("ANSWER", answer));
+                let mut app = Harness::install(plan, &[1, 2]).await;
+                let shown = |app: &Harness, viewer: usize| {
+                    let page = app.view(viewer);
+                    assert!(!page.refused, "{form}");
+                    assert_eq!(page.one("p").text, "Notes", "{form}");
+                    page.one("cf-input").value.clone()
+                };
+                assert_eq!(shown(&app, 0), "", "{form}");
+                let other = format!("{:?}", app.view(1));
+                app.fire(0, edit("Milk")).await;
+                assert_eq!(shown(&app, 0), "Milk", "{form}");
+                app.fire(1, click("Next")).await;
+                app.reload(1).await;
+                assert_eq!(format!("{:?}", app.view(1)), other, "{form}");
+                assert!(!app.receives(2, "Milk").await, "{form}");
+                // A new tab has no value of the old one. The same tab keeps its own.
+                if scope == "PerUser" {
+                    app.reload(0).await;
+                } else {
+                    app.reconnect(0).await;
+                }
+                assert_eq!(shown(&app, 0), "Milk", "{form}");
+                app.fire(0, click("Clear")).await;
+                assert_eq!(shown(&app, 0), "", "{form}");
+                app.reload(0).await;
+                assert_eq!(shown(&app, 0), "", "{form}");
+                app.shutdown().await;
+            }
+        }
+    }
+}
+
+/// Two people have a text each in the same field of the same page. Each page
+/// shows and receives only the text of its own person: when the pages open one
+/// directly after the other or at the same time, when one write changes both,
+/// and when one of the two people replaces or removes their text.
+#[tokio::test]
+async fn two_people_with_a_private_text_in_one_field_each_get_only_their_own() {
+    let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+    for scope in ["PerSession", "PerUser"] {
+        for value in ["s.draft", r#"s.draft ?? """#] {
+            for answer in ["", answer] {
+                let form = format!("{scope} {value} {answer}");
+                let source = PRIVATE_DRAFT
+                    .replace("SCOPE", scope)
+                    .replace("VALUE", value)
+                    .replace("ANSWER", &format!("<i>{{`${{s.turns}}`}}</i>{answer}"));
+                let mut app = Harness::install(compile(&source), &[1, 2]).await;
+                let check = |app: &mut Harness, turns: &str, own: [&str; 2], others: [&str; 2]| {
+                    for viewer in [0, 1] {
+                        let page = app.view(viewer);
+                        assert!(!page.refused, "{form} {viewer}");
+                        assert_eq!(page.one("i").text, turns, "{form} {viewer}");
+                        assert_eq!(page.one("cf-input").value, own[viewer], "{form} {viewer}");
+                        let other = others[viewer];
+                        assert!(!app.received(viewer, other), "{form} {viewer}");
+                        assert!(!app.commands_hold(viewer, other), "{form} {viewer}");
+                    }
+                };
+                app.fire(0, edit("Milk")).await;
+                check(&mut app, "0", ["Milk", ""], ["Bread", "Milk"]);
+                app.fire(1, edit("Bread")).await;
+                let (own, others) = (["Milk", "Bread"], ["Bread", "Milk"]);
+                check(&mut app, "0", own, others);
+                for order in [[0, 1], [1, 0]] {
+                    for viewer in order {
+                        // A new tab has no `PerSession` text of the old one.
+                        if scope == "PerUser" {
+                            app.reload(viewer).await;
+                        } else {
+                            app.reconnect(viewer).await;
+                        }
+                    }
+                    check(&mut app, "0", own, others);
+                }
+                let stored = scope == "PerUser";
+                let received = tokio::join!(
+                    app.receives(1, "Milk"),
+                    app.receives(2, "Milk"),
+                    app.receives(1, "Bread"),
+                    app.receives(2, "Bread"),
+                );
+                assert_eq!(received, (stored, false, false, stored), "{form}");
+                app.fire(0, click("Next")).await;
+                check(&mut app, "1", own, others);
+                app.fire(1, click("Next")).await;
+                check(&mut app, "2", own, others);
+                app.fire(0, edit("Oats")).await;
+                check(&mut app, "2", ["Oats", "Bread"], ["Bread", "Oats"]);
+                app.fire(0, click("Clear")).await;
+                check(&mut app, "2", ["", "Bread"], ["Bread", "Oats"]);
+                app.reconnect(1).await;
+                app.reconnect(0).await;
+                check(&mut app, "2", ["", "Bread"], ["Bread", "Oats"]);
+                app.shutdown().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_typed_private_text_is_stored_with_the_label_of_its_field() {
+    use commonfabric_core_kernel::Atom;
+    use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::Value as Stored};
+
+    let source = PRIVATE_DRAFT.replace("SCOPE", "PerUser");
+    let source = source.replace("VALUE", "s.draft").replace("ANSWER", "");
+    let mut app = Harness::install(compile(&source), &[1, 2]).await;
+    app.fire(0, edit("Milk")).await;
+    let dir = app.stop().await;
+    let store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let labels = LabelStore::open(&store).unwrap();
+    let mut stored = Vec::new();
+    for relation in store.read(|s| Ok(s.relations())).unwrap() {
+        for row in store.read(|s| s.scan_relation(relation)).unwrap() {
+            for (field, value) in &row.fields {
+                if *value == Stored::Text("Milk".into()) {
+                    let label = labels.class_shape(row.field_labels[field]).unwrap();
+                    stored.push((row.owner, label.confidentiality().to_vec()));
+                }
+            }
+        }
+    }
+    let [(owner, readers)] = stored.as_slice() else {
+        panic!("{stored:?}")
+    };
+    assert_eq!(*owner, installed::id(1));
+    let person = commonfabric_core_server::auth::did(owner);
+    assert_eq!(*readers, [vec![Atom::User(person)]]);
+}
+
+/// Each control has a value of its own. One that only shows the private text
+/// stays blank, and the one that edits it keeps the text.
+#[tokio::test]
+async fn a_control_that_edits_a_private_text_keeps_it_beside_one_that_shows_it() {
+    let second = "<cf-textarea value={`${s.draft ?? \"\"}`} />";
+    for scope in ["PerSession", "PerUser"] {
+        for value in ["s.draft", r#"s.draft ?? """#] {
+            let source = PRIVATE_DRAFT
+                .replace("SCOPE", scope)
+                .replace("VALUE", value);
+            let plan = compile(&source.replace("ANSWER", second));
+            let mut app = Harness::install(plan, &[1]).await;
+            for text in ["Milk", "Milk and tea"] {
+                app.fire(0, edit(text)).await;
+                app.reconnect(0).await;
+                assert_eq!(app.view(0).one("cf-input").value, text, "{scope} {value}");
+                assert_eq!(app.view(0).one("cf-textarea").value, "", "{scope} {value}");
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
+/// A condition can choose the handler of a control. The control shows the text
+/// while its handler edits the field, so nobody types over a text unseen.
+#[tokio::test]
+async fn a_control_shows_its_private_text_while_its_handler_edits_it() {
+    let texts = [
+        ("Confidential<string, Mine> | undefined", "undefined"),
+        (r#"Confidential<Default<string, "">, Mine>"#, r#""""#),
+    ];
+    for scope in ["PerSession", "PerUser"] {
+        for (text, empty) in texts {
+            for handlers in [
+                "s.turns % 2 ? undefined : edit(s)",
+                "s.turns % 2 ? rename(s) : edit(s)",
+                "s.turns % 2 === 0 ? edit(s) : undefined",
+                "s.turns % 2 === 0 ? edit(s) : rename(s)",
+            ] {
+                let form = format!("{scope} {text} {handlers}");
+                let rename = r#"const rename = handler<{ detail: { value: string } }, Pick<State, "title">>(
+  ({ detail }, s) => { s.title = detail.value; }
+);
+export default"#;
+                let source = PRIVATE_DRAFT
+                    .replace(
+                        "SCOPE<Confidential<string, Mine> | undefined>",
+                        &format!("SCOPE<{text}>"),
+                    )
+                    .replace("s.draft = undefined;", &format!("s.draft = {empty};"))
+                    .replace("SCOPE", scope)
+                    .replace(
+                        "oncf-input={edit(s)}",
+                        &format!("oncf-input={{{handlers}}}"),
+                    )
+                    .replace("export default", rename)
+                    .replace("VALUE", "s.draft")
+                    .replace("ANSWER", "");
+                let mut app = Harness::install(compile(&source), &[1]).await;
+                app.fire(0, edit("Milk")).await;
+                assert_eq!(app.view(0).one("cf-input").value, "Milk", "{form}");
+                for (press, expected) in [("Next", ""), ("Next", "Milk"), ("Clear", "")] {
+                    app.fire(0, click(press)).await;
+                    assert_eq!(app.view(0).one("cf-input").value, expected, "{form}");
+                    app.reconnect(0).await;
+                    assert_eq!(app.view(0).one("cf-input").value, expected, "{form}");
+                }
+                app.shutdown().await;
+            }
+        }
+    }
+}
+
+/// A condition can have readers of its own. The control shows each of them their
+/// own text, because they may read both the text and the condition.
+#[tokio::test]
+async fn a_control_shows_its_private_text_to_a_reader_of_its_condition() {
+    let reader = |signer| socket::key(signer).did().to_string();
+    for scope in ["PerSession", "PerUser"] {
+        for value in [
+            "s.open ? s.draft : undefined",
+            r#"s.open ? s.draft ?? "" : """#,
+        ] {
+            let form = format!("{scope} {value}");
+            let open = format!(
+                r#"open: Confidential<Default<boolean, true>, readonly [AnyOf<readonly [User<"{}">, User<"{}">]>]>;
+  title:"#,
+                reader(1),
+                reader(3),
+            );
+            let source = PRIVATE_DRAFT
+                .replace("SCOPE", scope)
+                .replace("import { type", "import { type AnyOf, type")
+                .replace(
+                    "interface State",
+                    r#"type User<S> = { type: "https://commonfabric.org/cfc/atom/User"; subject: S };
+interface State"#,
+                )
+                .replacen("title:", &open, 1)
+                .replace("VALUE", value)
+                .replace("ANSWER", "");
+            let mut app = Harness::install(compile(&source), &[1, 3]).await;
+            for (viewer, text) in [(0, "Milk"), (1, "Bread")] {
+                app.fire(viewer, edit(text)).await;
+                for again in [false, true] {
+                    if again {
+                        app.reconnect(viewer).await;
+                    }
+                    let page = app.view(viewer);
+                    assert!(!page.refused, "{form}");
+                    assert_eq!(page.one("p").text, "Notes", "{form}");
+                    assert_eq!(page.one("cf-input").value, text, "{form} {viewer}");
+                }
+            }
+            assert!(!app.received(1, "Milk"), "{form}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The renderer hands its commands to the control. They hold the text only
+/// while the handler in use edits the field, and nobody else receives it.
+#[tokio::test]
+async fn a_blank_control_receives_no_command_with_its_private_text() {
+    for scope in ["PerSession", "PerUser"] {
+        // The server computes the rows of a page with an answer.
+        let answer = r#"<b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#;
+        for (handler, answer) in [("undefined", ""), ("rename(s)", ""), ("rename(s)", answer)] {
+            let form = format!("{scope} {handler} {answer}");
+            let source = PRIVATE_DRAFT
+                .replace(
+                    "import { type",
+                    "import { type PerSession as Tab, type",
+                )
+                .replace("SCOPE", scope)
+                .replace("turns: Default<number, 0>;", "turns: Default<number, 0>;\n  away: Tab<Default<boolean, false>>;")
+                .replace(
+                    "export default",
+                    r#"const flip = handler<void, Pick<State, "away">>((_, s) => { s.away = !s.away; });
+const rename = handler<{ detail: { value: string } }, Pick<State, "title">>(
+  ({ detail }, s) => { s.title = detail.value; }
+);
+export default"#,
+                )
+                .replace(
+                    "oncf-input={edit(s)}",
+                    &format!("oncf-input={{s.away ? {handler} : edit(s)}}"),
+                )
+                .replace("VALUE", "s.draft")
+                .replace(
+                    "ANSWER",
+                    &format!("<button onClick={{flip(s)}}>Flip</button>{answer}"),
+                );
+            let mut app = Harness::install(compile(&source), &[1, 2]).await;
+            app.fire(0, edit("Milk")).await;
+            assert_eq!(app.view(0).one("cf-input").value, "Milk", "{form}");
+            app.commands_hold(0, "Milk");
+            let flipped = app.submit(0, click("Flip"));
+            if answer.is_empty() {
+                assert_eq!(flipped.predicted.one("cf-input").value, "", "{form}");
+            }
+            app.settle(flipped).await;
+            app.fire(1, click("Next")).await;
+            app.reconnect(0).await;
+            assert_eq!(app.view(0).one("cf-input").value, "", "{form}");
+            assert!(!app.commands_hold(0, "Milk"), "{form}");
+            app.fire(0, click("Flip")).await;
+            assert_eq!(app.view(0).one("cf-input").value, "Milk", "{form}");
+            assert!(app.commands_hold(0, "Milk"), "{form}");
+            assert!(!app.received(1, "Milk"), "{form}");
+            assert!(!app.commands_hold(1, "Milk"), "{form}");
+            app.shutdown().await;
+        }
+    }
+}
+
 /// A handler sets a field of the tab and then reads it. The press takes the
 /// value to the server that the field had before. The second page of the pair
 /// is served by the directory, which gives the browser no stored field.

@@ -1,7 +1,7 @@
 //! Display destinations shared by row projection and template rendering.
 
 use super::*;
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 
 pub(crate) fn bound_text(
     editor: commonfabric_core_verify::TextEditor,
@@ -11,7 +11,10 @@ pub(crate) fn bound_text(
 ) -> bool {
     let world = evaluator.world;
     let Some((key, field)) = world.inputs.get(&editor.input) else {
-        return false;
+        // The page has no row for this input, so the server computed the value.
+        // It compared the text with its field when it packed the page
+        // (`views::pack_output`), for all arms of the control together.
+        return evaluator.delivered.is_some() && fits_editor(editor, evaluator, datum, labels);
     };
     let Some(relation) = evaluator.plan().relations.get(&key.relation) else {
         return false;
@@ -26,9 +29,13 @@ pub(crate) fn bound_text(
     let Some(column) = relation.fields.get(field) else {
         return false;
     };
-    let mut value = datum;
-    while let Value::Some(child) = &*value.value {
-        value = child;
+    let slot = (key.relation, *field);
+    let Some(declared) = world.field_labels.get(&slot) else {
+        return false;
+    };
+    let value = text(datum);
+    if !fits_field(&value.label, declared, labels) {
+        return false;
     }
     let Some(stored) = world.rows.get(key).and_then(|row| row.fields.get(field)) else {
         return false;
@@ -38,22 +45,76 @@ pub(crate) fn bound_text(
         let Some(policy) = world.destinations.get(&destination) else {
             return false;
         };
-        if labels.can_write_ids(&value.label, &policy.ceiling) != Ok(true)
+        if labels.can_write_ids(declared, &policy.ceiling) != Ok(true)
             || policy
                 .integrity
                 .as_ref()
-                .is_some_and(|floor| labels.satisfies_integrity_id(floor, &value.label) != Ok(true))
+                .is_some_and(|floor| labels.satisfies_integrity_id(floor, declared) != Ok(true))
         {
             return false;
         }
     }
     // A stored default can be public even when its read carries the private
     // field floor. Compare the value as observed through that same floor.
-    let slot = (key.relation, *field);
+    let Ok(projected) = crate::cfc::project_field(world, slot, &column.ty, Some(stored), labels)
+    else {
+        return false;
+    };
     matches!(*value.value, Value::Text(_))
-        && world.field_labels.get(&slot) == Some(&value.label)
-        && crate::cfc::project_field(world, slot, &column.ty, Some(stored), labels)
-            .is_ok_and(|projected| projected == *value || projected == *datum)
+        && text(&projected).value == value.value
+        && fits_field(&text(&projected).label, declared, labels)
+}
+
+/// Whether a text may go into the field that its control edits, judged by the
+/// declarations of the plan. An arm of a conditional control can edit a field
+/// other than the one that the text comes from.
+fn fits_editor(
+    editor: commonfabric_core_verify::TextEditor,
+    evaluator: &crate::eval::Evaluator,
+    datum: &Datum,
+    labels: &mut LabelDictionary,
+) -> bool {
+    let relations = &evaluator.plan().relations;
+    let mut owners = relations
+        .iter()
+        .filter(|(_, r)| r.row_type == editor.row_type);
+    let (Some((&id, relation)), None) = (owners.next(), owners.next()) else {
+        return false;
+    };
+    let declared = evaluator.world.field_labels.get(&(id, editor.field));
+    matches!(relation.scope, Scope::PerSession | Scope::PerUser)
+        && declared.is_some_and(|declared| fits_field(&text(datum).label, declared, labels))
+}
+
+/// The value inside the wrappers of an optional one.
+fn text(datum: &Datum) -> &Datum {
+    let mut value = datum;
+    while let Value::Some(child) = &*value.value {
+        value = child;
+    }
+    value
+}
+
+/// Whether a text is no more confidential than its field. The projection of the
+/// stored value checks the integrity that the field requires. A wrapper can
+/// carry the confidentiality of an optional text. The sink check demands that
+/// the viewer can read the wrapper.
+fn fits_field(text: &TimedLabel, declared: &TimedLabel, labels: &mut LabelDictionary) -> bool {
+    labels.declare(declared, text).as_ref() == Ok(declared)
+}
+
+/// The label of an optional value and of its wrappers.
+pub(crate) fn wrapped_label(
+    datum: &Datum,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let mut value = datum;
+    let mut label = datum.label.clone();
+    while let Value::Some(child) = &*value.value {
+        label = crate::cfc::join(labels, &label, &child.label)?;
+        value = child;
+    }
+    Ok(label)
 }
 
 /// The intersection of the destinations declared for a hole.
@@ -65,6 +126,19 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// Whether the hole is the text of a control that is a component. If the
+    /// component may not receive the text, the control is blank and the rest
+    /// of the page stays (CLIENT-62).
+    pub fn text_control(self, plan: &ExecutablePlan, hole: &Hole) -> bool {
+        let mut ty = hole.ty;
+        while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+            ty = value;
+        }
+        !self.local
+            && matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
+            && plan.types[ty.0 as usize] == TypeDef::String
+    }
+
     pub fn display(
         self,
         template: TemplateId,
@@ -226,6 +300,40 @@ fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonfabric_core_kernel::{Atom, IntegrityAtom, Label};
+
+    #[test]
+    fn a_text_fits_its_field_with_an_author_but_not_with_another_reader() {
+        let mut labels = LabelDictionary::new();
+        let mut label = |readers: &[&str], author: Option<&str>| {
+            let user = |name: &&str| vec![Atom::User((*name).into())];
+            let author = author.map(|name| IntegrityAtom::AuthoredBy {
+                sender: name.into(),
+                message_id: None,
+            });
+            let label = Label {
+                confidentiality: readers.iter().map(user).collect(),
+                integrity: author.into_iter().collect(),
+            };
+            labels.intern(label).unwrap()
+        };
+        let field = label(&["ada"], None);
+        let authored = label(&["ada"], Some("ada"));
+        let cases = [
+            (field.clone(), true),
+            (label(&[], Some("ada")), true),
+            (authored.clone(), true),
+            (label(&["ben"], None), false),
+            (label(&["ada", "ben"], None), false),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(fits_field(&text, &field, &mut labels), expected, "{text:?}");
+        }
+        // The label of a field can have an author too.
+        for text in [&field, &authored] {
+            assert!(fits_field(text, &authored, &mut labels));
+        }
+    }
 
     #[test]
     fn a_hole_that_also_writes_to_the_document_does_not_only_name_an_instance() {

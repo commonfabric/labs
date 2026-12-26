@@ -89,6 +89,58 @@ fn private_text_requires_both_the_viewers_partition_and_display_clearance() {
     }
 }
 
+/// A control that may not show the field gets the same empty text whatever the
+/// field holds, with the label of an empty text that nobody wrote.
+#[test]
+fn a_control_that_may_not_show_its_field_gets_the_same_empty_text() {
+    use commonfabric_core_exec::client::views;
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "owner", 1);
+    let (plan, relation, input) = text_control(Scope::PerUser, "cf-input", false);
+    let verified = verify_plan(&plan).unwrap();
+    let mut packed = |text: &str, writable: bool| {
+        let mut data = world(&labels);
+        let value = Value::Text(text.into());
+        let key = insert_ordered(&mut data, relation, &identity, &labels, 1, [(KEY, value)]);
+        data.partitions.insert(key.clone(), vec![1]);
+        data.field_labels.insert((relation, KEY), private.clone());
+        data.inputs.insert(input, (key, KEY));
+        let ceiling = if writable {
+            private.clone()
+        } else {
+            labels.public()
+        };
+        let policy = WritePolicy {
+            ceiling,
+            integrity: None,
+        };
+        data.destinations
+            .insert(Destination::Field(relation, KEY), policy);
+        let (bindings, authority) = Default::default();
+        let eval = Evaluator::new(&verified, &data, &viewer, &identity, &bindings, &authority);
+        let mut counters = Default::default();
+        let query = plan.views[&VIEW].query;
+        let output = eval.query(query, &[], &mut labels, 65536, &mut counters);
+        let clearance = viewer.clearance();
+        let window = views::pack_window(&eval, clearance, VIEW, &output.unwrap(), &mut labels);
+        window.unwrap().rows[0].fields[&KEY.0].clone()
+    };
+    let shown = packed("first", true);
+    assert_ne!(shown.labels, [Label::default()]);
+    let empty = packed("", false);
+    assert_eq!(empty.labels, shown.labels);
+    for text in ["first", "another text"] {
+        assert_eq!(packed(text, false), empty);
+    }
+}
+
 fn display_plan(tag: &str, name: &str, sink: SinkClass) -> (ExecutablePlan, RelationId) {
     let (mut plan, relation, _) = text_control(Scope::PerSpace, "cf-input", false);
     let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
