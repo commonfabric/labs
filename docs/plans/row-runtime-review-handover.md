@@ -56,6 +56,8 @@ adds the list of findings and what the review read.
   a client asks for `parts` (step 12.3): when the label of an instance cannot be
   read, `watchers` answers that nobody sees who opens it. It has to answer that
   the readers are not known. Both page engines have this fault.
+- #11407 (7877c8dd1f), #11381 (49613b35a5) and #11378 (df5f07453c) are merged.
+  #11383 waits for the owner: see PLAN.md.
 - #11126 is merged (ed17a81b76), read whole. specs#170 is still open, and the
   code has its `SPEC-PENDING` marker. No test covers the 30-second limit of a
   download.
@@ -176,7 +178,6 @@ Both are about #11140, and it does not merge before they are answered:
 | #11448 | 709f864b76 | `main` merged in, complete run with `CF_CHECK_LOADS=1`, Clippy for `store` and `server`, the way back to 31261e72ff, one thread to resolve. |
 | #11409, #11367 | 45cdf7717d, 12c32f3a87 | Out of draft, green CI, complete run. |
 | #11490 | read at eb2b73bed4 | The head is now 757ef02439: read the difference. Out of draft, CI, complete run, figures for 100 and 10,000 rows. |
-| #11407 | 10df16b00d | The complete run 51907858315 passed. The coverage check used an old baseline: merge `main` in after the new baselines are out, then merge. The owner's yes is given. |
 | #11294 | read at a38a65236b | The head is now 2bb5383d53: read the difference. Complete run with `CF_CHECK_LOADS=1`. |
 
 ### Not ready
