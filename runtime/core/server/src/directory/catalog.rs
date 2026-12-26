@@ -814,6 +814,12 @@ impl Revocations for IndexedRevocations {
         self.external.revoked(issuer, id, delegate)
     }
 
+    fn has_home(&self, issuer: &MlDsa65Did) -> bool {
+        self.directory
+            .upgrade()
+            .is_some_and(|directory| directory.has_home(issuer.digest()))
+    }
+
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()> {
         self.external.record(issuer, target)?;
         self.catalog

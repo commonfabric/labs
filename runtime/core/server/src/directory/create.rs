@@ -2078,6 +2078,15 @@ impl Shared {
         self.effects.select(id)
     }
 
+    /// Whether `id`'s home is on this host, also while it cannot be opened.
+    pub(super) fn has_home(&self, id: SpaceId) -> bool {
+        self.admit_local(id).is_ok()
+            && matches!(
+                read_registration(&self.space_root(id), id),
+                Ok(Registration::Active { owner, .. }) if owner == id
+            )
+    }
+
     /// Whether this host answers for the revocations of `id`'s home. The first
     /// answer after a start, an eviction or an unmount puts the revocations in
     /// the home's files on record.

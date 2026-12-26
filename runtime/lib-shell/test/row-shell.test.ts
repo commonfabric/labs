@@ -985,6 +985,24 @@ describe("Compiled-row shell", () => {
     expect(ended).toEqual(["authentication"]);
   });
 
+  it("says that Home may be the cause when the server is unavailable", async () => {
+    const { server, device, listening, deliver } = await handshake();
+    const opening = connectDevice(
+      server,
+      device,
+      device.principal,
+      () => Promise.resolve(),
+    );
+    await listening;
+    deliver({
+      kind: "refused",
+      reason: "unavailable",
+      features: [],
+      retryAfterMs: 1000,
+    });
+    await expect(opening).rejects.toThrow("cannot open your Home");
+  });
+
   it("releases waiting devices immediately when closed during backoff", async () => {
     const request = globalThis.fetch;
     try {

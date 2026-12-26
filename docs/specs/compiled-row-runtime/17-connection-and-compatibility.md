@@ -324,7 +324,11 @@ closes that connection without an `open`.
   | `unavailable` | The server cannot open a session now | Waits the stated time and connects again |
 
   A principal the deployment's configuration does not admit gets
-  `authentication`. Nothing in a `refused` depends on a space.
+  `authentication`. Nothing in a `refused` depends on a space, except for a
+  session under a delegation: while the server cannot open or read the
+  issuer's home space, it cannot tell whether the delegation is revoked
+  (IDENT-20) and refuses with `unavailable`. An issuer without a home space
+  on the server gets `authentication`.
 - **CONN-12.** A session is with a deployment and names no space. Every
   later message names its space, and the principal's role there is
   checked for each message

@@ -463,7 +463,7 @@ impl Deployment {
             now(),
             *self.key.redaction_key(),
         )
-        .map_err(|_| invalid())?;
+        .map_err(|reason| refuse(reason, vec![]))?;
         let verified = Arc::new(verified);
         let signing_key = verified.public_key.clone();
         let interaction = commonfabric_core_protocol::interaction::Session {

@@ -11,6 +11,7 @@ import {
   didFromDigest,
   DirectoryBusy,
   type EarlyStart,
+  endedText,
   ensurePersonalRoot,
   invokeSettled,
   lookupSettled,
@@ -490,7 +491,7 @@ async function browserRuntime(
     release();
     try {
       if (!await session.end(message)) {
-        showEnd("Session ended (" + message.reason + ").");
+        showEnd(endedText(message.reason) + ".");
       }
     } catch {
       showMessage(

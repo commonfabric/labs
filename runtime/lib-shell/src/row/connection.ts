@@ -47,6 +47,17 @@ import {
 /** The transport closed before the server accepted or refused the device. */
 export class DeviceHandshakeInterrupted extends Error {}
 
+/**
+ * What a person reads when the server ends a session or opens none, without the
+ * final period.
+ */
+export function endedText(reason: EndSession["reason"]) {
+  return reason === "unavailable"
+    ? "The server cannot sign you in now. It is busy or cannot open your " +
+      "Home. Try again in a few minutes"
+    : "Session ended (" + reason + ")";
+}
+
 /** Starts control handling before the first challenge and keeps it through renewal. */
 export async function connectDevice(
   deployment: Deployment,
@@ -90,8 +101,7 @@ export async function connectDevice(
       const message = decodeControl(bytes);
       if (message.kind === "closing" || message.kind === "refused") {
         finish(message).then(
-          () =>
-            ready.reject(new Error("Session ended (" + message.reason + ")")),
+          () => ready.reject(new Error(endedText(message.reason))),
           ready.reject,
         );
         return;

@@ -35,6 +35,13 @@ pub trait Revocations: Send + Sync {
 
     fn revoked(&self, issuer: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did)
     -> Option<bool>;
+
+    /// Whether `issuer` has a Home on this server. [`Self::revoked`] can give
+    /// no answer for it while the server cannot open or read that Home.
+    fn has_home(&self, _issuer: &MlDsa65Did) -> bool {
+        false
+    }
+
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
 }
 
@@ -438,6 +445,8 @@ pub(crate) fn verify_delegated(
             return Err(invalid);
         }
     }
+    // The Home that the answer about a link has to come from is closed.
+    let closed = std::cell::Cell::new(false);
     let authority = verify_chain(&links, &signer, stated.as_ref(), time, |link| {
         let Some(p) = policy else { return true };
         // The device proof and its one signed link have both passed. Only
@@ -450,9 +459,17 @@ pub(crate) fn verify_delegated(
                 return true;
             }
         }
-        p.revoked(link)
+        let answer = p.revocations.revoked(&link.issuer, link.id, &link.delegate);
+        closed.set(answer.is_none() && p.revocations.has_home(&link.issuer));
+        answer != Some(false)
     })
-    .map_err(|_| invalid)?;
+    .map_err(|_| {
+        if closed.get() {
+            Refused::Unavailable
+        } else {
+            invalid
+        }
+    })?;
     let read = reads_for
         .map(|bytes| {
             let p = policy.ok_or(invalid)?;
