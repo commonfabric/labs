@@ -16824,6 +16824,25 @@ export const Pages=pattern((s:PatternState<State>)=>{
             })
         }
 
+        /// Creates another instance of the same pattern in the space for event `n`.
+        fn another(&self, turn: &mut Turn, peer: &Peer, n: u8) -> HostResult<Self> {
+            let live = turn.slot.live.as_mut().unwrap();
+            let instance = live.core.instantiate_event(
+                peer.session,
+                self.plan.header.lineage,
+                &Default::default(),
+                false,
+                self.created as i64,
+                Some((&[n; 32], live.position + 1)),
+            );
+            Ok(Self {
+                instance: *instance.unwrap().instance_id.as_bytes(),
+                plan: self.plan.clone(),
+                lock: self.lock.clone(),
+                ..*self
+            })
+        }
+
         /// The relation whose rows have `field`.
         fn relation(&self, field: &str) -> commonfabric_core_store::schema::RelationKey {
             let mut fields = self.lock.fields.iter();
@@ -16959,6 +16978,143 @@ export const Pages=pattern((s:PatternState<State>)=>{
                 Ok(live)
             })
         }
+    }
+
+    /// TEMPORARY: the time of an event beside other instances with 20 rows each.
+    #[tokio::test]
+    async fn measure_an_event_beside_other_instances() -> HostResult<()> {
+        use super::super::application::{DECODED, OLD};
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>; count:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});s.count=s.tasks.length;});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,count:s.count,saved:s.saved.length,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        for instances in [1u8, 10, 100] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let space = RuleSpace::install(&directory, &peer, code, |_| {}).await?;
+            let shared = &directory.shared;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            let mut events = 0;
+            let mut others = vec![];
+            for n in 1..instances {
+                let other = space.another(&mut turn, &peer, 129 + n)?;
+                events += 1;
+                other.submit(shared, &mut turn, events, &peer, "add")?;
+                others.push(other.instance);
+            }
+            events += 1;
+            space.submit(shared, &mut turn, events, &peer, "add")?;
+            let tasks = space.relation("text");
+            let calls = space.key(*space.plan.rules.keys().map(|r| &r.0).next().unwrap());
+            space.edit(shared, &mut turn, |store| {
+                let mut row = store.read(|s| s.scan_relation(tasks))?.pop().unwrap();
+                let mut states = store.read(|s| s.scan_relation(calls))?;
+                let mut state = states.pop().expect("a state of a call");
+                Ok(store.write(|w| {
+                    for (n, owner) in others.iter().enumerate() {
+                        for copy in 0..20u64 {
+                            row.id = [0; 32];
+                            row.id[..8].copy_from_slice(&(n as u64 * 20 + copy).to_le_bytes());
+                            row.owner = *owner;
+                            w.upsert(tasks, &row)?;
+                            state.id = row.id;
+                            let owner =
+                                commonfabric_core_store::schema::Value::Bytes(owner.to_vec());
+                            state.fields.insert(0, owner);
+                            w.upsert(calls, &state)?;
+                        }
+                    }
+                    Ok(())
+                })?)
+            })?;
+            for old in [true, false, true, false] {
+                OLD.set(old);
+                events += 1;
+                space.submit(shared, &mut turn, events, &peer, "add")?;
+                DECODED.set(0);
+                let start = std::time::Instant::now();
+                for _ in 0..3 {
+                    events += 1;
+                    space.submit(shared, &mut turn, events, &peer, "add")?;
+                }
+                let ms = start.elapsed().as_secs_f64() * 1e3 / 3.0;
+                let rows = DECODED.get() / 3;
+                eprintln!("MEASURED {instances} instances, main {old}: {ms:.1} ms, {rows} rows");
+            }
+            OLD.set(false);
+        }
+        panic!("MEASURED all");
+    }
+
+    /// All instances of a pattern in a space keep their rows in the same
+    /// relations. An event and the calls after it decode only the rows of their
+    /// own instance, also of the calls that are made for a row.
+    #[tokio::test]
+    async fn an_event_decodes_no_row_of_another_instance() -> HostResult<()> {
+        use super::super::application::DECODED;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {tasks:Default<{text:string}[],[]>; saved:Default<{note:string}[],[]>; count:Default<number,0>}
+const add=handler<void,State>((_,s)=>{s.tasks.push({text:"task"});s.count=s.tasks.length;});
+const save=handler<{text:string},State>(({text},s)=>{s.saved.push({note:text});});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ return {add:add(s),send,count:s.count,saved:s.saved.length,
+ tasks:s.tasks.map(task=>({pending:once(send,{text:task.text}).pending}))};
+});"#;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let mut decoded = Vec::new();
+        for instances in [1, 30] {
+            let dir = tempfile::tempdir()?;
+            let policy = super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            };
+            let directory = super::super::Directory::open(dir.path(), policy)?;
+            let space = RuleSpace::install(&directory, &peer, code, |_| {}).await?;
+            let shared = &directory.shared;
+            let mut turn = shared.turn(space.id).await.unwrap();
+            turn.slot.wake(shared, space.id)?;
+            let mut events = 0;
+            for n in 1..instances {
+                let other = space.another(&mut turn, &peer, 40 + n)?;
+                events += 1;
+                other.submit(shared, &mut turn, events, &peer, "add")?;
+            }
+            space.submit(shared, &mut turn, events + 1, &peer, "add")?;
+            space.submit(shared, &mut turn, events + 2, &peer, "add")?;
+            DECODED.set(0);
+            space.submit(shared, &mut turn, events + 3, &peer, "add")?;
+            decoded.push(DECODED.get());
+
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            for field in ["text", "note"] {
+                let rows = store.read(|s| s.scan_relation(space.relation(field)))?;
+                let own = rows.iter().filter(|row| row.owner == space.instance);
+                assert_eq!(own.count(), 3, "{field}, {instances} instances");
+                assert_eq!(rows.len(), 2 + usize::from(instances), "{field}");
+            }
+        }
+        assert!(decoded[0] > 0, "The event reads rows");
+        assert_eq!(
+            decoded[0], decoded[1],
+            "Rows decoded with 1 and 30 instances"
+        );
+        Ok(())
     }
 
     #[tokio::test]

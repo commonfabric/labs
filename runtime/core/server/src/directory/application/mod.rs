@@ -19,6 +19,8 @@ pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
 mod root;
+mod selected;
+use selected::{Selected, Wanted};
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
@@ -648,6 +650,14 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The rows that this thread decoded from the image of a space.
+    /// TEMPORARY: decode every state of a call first, as main does.
+    pub(crate) static OLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
@@ -1028,15 +1038,31 @@ impl Execution<'_> {
             })
             .transpose()
             .ok()?;
-        // Only the independent load oracle and historical replay read a full
-        // relation from the snapshot. Live reads share the sequenced root. With
-        // an `owner`, only that instance's rows are decoded.
+        let selected = Selected {
+            plan,
+            instance,
+            principal,
+            partition,
+        };
+        let belongs = |key: RelationKey,
+                       row: &commonfabric_core_store::image::Row,
+                       field: &selected::Field<'_>| {
+            selected.has(key.relation, owns, row, field)
+        };
+        // The rows of a relation that `wanted` selects. The relation also has the
+        // rows of every other instance of the pattern in this space, which are
+        // not decoded. Only the independent load oracle and historical replay
+        // read a full relation from the snapshot. Live reads share the
+        // sequenced root.
         let relation_rows = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
                              key: RelationKey,
-                             owner: Option<[u8; 32]>|
+                             wanted: &Wanted<'_>|
          -> commonfabric_core_store::binding::Result<
             Vec<commonfabric_core_store::image::Row>,
         > {
+            let whole = |row: &commonfabric_core_store::image::Row| {
+                wanted(row, &|id| row.fields.get(&id).cloned())
+            };
             if let Some(render) = &historical {
                 return Ok(render
                     .state
@@ -1044,8 +1070,8 @@ impl Execution<'_> {
                     .get(&key)
                     .into_iter()
                     .flat_map(|r| r.values().cloned())
-                    .filter(|row| owner.is_none_or(|id| row.owner == id))
                     .map(Into::into)
+                    .filter(whole)
                     .collect());
             }
             let scan = || -> commonfabric_core_store::binding::Result<
@@ -1059,7 +1085,7 @@ impl Execution<'_> {
             };
             let Some(live) = self.live else {
                 let mut rows = scan()?;
-                rows.retain(|row| owner.is_none_or(|id| row.owner == id));
+                rows.retain(whole);
                 return Ok(rows);
             };
             // All instances share this image, so it has the table's fields.
@@ -1098,62 +1124,30 @@ impl Execution<'_> {
                     );
                 }
             }
-            let owned = |slot: &_| {
-                let row = owner.zip(source.row_header(*slot));
-                row.is_none_or(|(id, row)| row.owner == id)
-            };
-            source
-                .slots()
-                .filter(owned)
-                .map(|slot| {
-                    source.unindexed_row(slot).ok_or(
-                        commonfabric_core_store::binding::Error::Format("Unreadable directory row"),
-                    )
-                })
-                .collect()
+            let unreadable =
+                || commonfabric_core_store::binding::Error::Format("Unreadable directory row");
+            let mut rows = Vec::new();
+            for slot in source.slots() {
+                #[cfg(test)]
+                if OLD.get() && plan.rules.contains_key(&RuleId(key.relation.0)) {
+                    DECODED.set(DECODED.get() + 1);
+                    let row = source.unindexed_row(slot).ok_or_else(unreadable)?;
+                    if wanted(&row, &|id| row.fields.get(&id).cloned()) {
+                        rows.push(row);
+                    }
+                    continue;
+                }
+                let header = source.row_header(slot).ok_or_else(unreadable)?;
+                if wanted(&header, &|id| source.field(slot, id)) {
+                    #[cfg(test)]
+                    DECODED.set(DECODED.get() + 1);
+                    rows.push(source.unindexed_row(slot).ok_or_else(unreadable)?);
+                }
+            }
+            Ok(rows)
         };
         let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
-            let scope = plan.relations[&key.relation].scope;
-            let marker = plan
-                .rules
-                .get(&RuleId(key.relation.0))
-                .is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. }));
-            // A private demand row has the instance owner and the full
-            // issuer identity in addition to its short partition number.
-            if row.partition != 0
-                && commonfabric_core_verify::upgrade::fixed_response(plan, key.relation)
-                && plan
-                    .rules
-                    .get(&RuleId(key.relation.0))
-                    .is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
-            {
-                if row.owner == instance
-                    && row.partition == partition
-                    && row.issuer == Some(principal)
-                {
-                    rows.push(ConfirmedRow {
-                        relation: key.relation,
-                        row,
-                    });
-                }
-                return;
-            }
-            let belongs = if marker {
-                use commonfabric_core_store::schema::Value;
-                row.fields.get(&0) == Some(&Value::Bytes(instance.to_vec()))
-                    && (scope == Scope::PerSpace
-                        || row.fields.get(&7) == Some(&Value::Bytes(principal.to_vec())))
-            } else {
-                owns(key.relation, row.owner)
-            };
-            if belongs
-                && row.partition
-                    == if scope == Scope::PerSpace {
-                        0
-                    } else {
-                        partition
-                    }
-            {
+            if belongs(key, &row, &|id| row.fields.get(&id).cloned()) {
                 rows.push(ConfirmedRow {
                     relation: key.relation,
                     row,
@@ -1376,7 +1370,9 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
-                                        for row in relation_rows(snapshot, key, None)? {
+                                        for row in relation_rows(snapshot, key, &|row, field| {
+                                            belongs(key, row, field)
+                                        })? {
                                             collect(key, row);
                                         }
                                     }
@@ -1384,7 +1380,9 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
-                                    for row in relation_rows(snapshot, key, None)? {
+                                    for row in relation_rows(snapshot, key, &|row, field| {
+                                        belongs(key, row, field)
+                                    })? {
                                         collect(key, row);
                                     }
                                 }
@@ -1437,7 +1435,9 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
-                                for row in relation_rows(snapshot, key, None)? {
+                                for row in relation_rows(snapshot, key, &|row, field| {
+                                    belongs(key, row, field)
+                                })? {
                                     collect(key, row);
                                 }
                                 continue;
@@ -1447,16 +1447,14 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
-                        // A rule's rows can belong to an instance by a field.
-                        let only = collection.or_else(|| {
-                            let rule = plan.rules.contains_key(&RuleId(relation.0));
-                            (!configured && !rule).then(|| owner(instance, principal, def.scope))
-                        });
-                        for mut row in relation_rows(snapshot, key, only)? {
-                            if let Some(source) = collection {
-                                if row.owner != source {
-                                    continue;
-                                }
+                        let wanted: &Wanted<'_> = &|row, field| {
+                            collection.map_or_else(
+                                || belongs(key, row, field),
+                                |source| row.owner == source,
+                            )
+                        };
+                        for mut row in relation_rows(snapshot, key, wanted)? {
+                            if collection.is_some() {
                                 row.owner = instance;
                             }
                             collect(key, row);
@@ -1706,6 +1704,7 @@ impl Execution<'_> {
                 delegated: &|label| peer.verified.admits_read_label(label),
             };
             let prefix = cursor::prefix(plan, &window, &policy, &rows, &viewer);
+            let shared: &Wanted<'_> = &|row, _| owns(relation, row.owner) && row.partition == 0;
             let selected = reader
                 .read(|snapshot| {
                     if configured {
@@ -1720,7 +1719,7 @@ impl Execution<'_> {
                         {
                             return Ok(Some(found.into_iter().map(Into::into).collect()));
                         }
-                        return relation_rows(snapshot, key, None).map(Some);
+                        return relation_rows(snapshot, key, shared).map(Some);
                     }
                     if !viewer.projection_admitted(
                         snapshot,
@@ -1731,7 +1730,7 @@ impl Execution<'_> {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
-                            return relation_rows(snapshot, key, Some(instance)).map(Some);
+                            return relation_rows(snapshot, key, shared).map(Some);
                         }
                         return Ok(None);
                     }
@@ -1768,7 +1767,7 @@ impl Execution<'_> {
                         withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));
                     }
-                    relation_rows(snapshot, key, Some(instance)).map(Some)
+                    relation_rows(snapshot, key, shared).map(Some)
                 })
                 .ok()??;
             rows.extend(
