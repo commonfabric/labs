@@ -378,7 +378,12 @@ export interface RendererOptions {
   ) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
-  readonly onEvent?: (event: RenderEvent) => void;
+
+  /**
+   * Receives an event. An event that the page made without a person has
+   * `current`, which says whether the element that made it is still shown.
+   */
+  readonly onEvent?: (event: RenderEvent, current?: () => boolean) => void;
   readonly onUnavailable?: (
     change: Extract<Change, { kind: "SlotError" }>,
   ) => void;
@@ -539,6 +544,18 @@ export class Renderer {
       this.#presses?.validate();
     }
     return issues;
+  }
+
+  /** Removes all views and their templates, so that others can take their place. */
+  clear(): void {
+    this.#assertOpen();
+    if (this.#applying) {
+      throw new Error("Cannot clear the renderer during a batch");
+    }
+    // The controls of these signs are removed with the views.
+    this.#pendingSigns.clear();
+    for (const root of this.#roots) this.#unmount(root);
+    this.#templates.clear();
   }
 
   /** Releases mounted content, event registrations, and template blueprints. */
@@ -820,14 +837,16 @@ export class Renderer {
           (value) =>
             // An event cannot be sent while a delivery is being applied.
             queueMicrotask(() => {
-              if (this.#disposed || !this.#root.contains(element)) return;
+              const current = () =>
+                !this.#disposed && this.#root.contains(element);
+              if (!current()) return;
               this.#options.onEvent?.({
                 instance,
                 bindingIndex: change,
                 eventType,
                 handles: inputs(handles, value),
                 payload: inputs(payload, value),
-              });
+              }, current);
             }),
         ),
       );
@@ -1572,7 +1591,11 @@ export class Renderer {
         result?.handled ? result.value : handleValue(element, event, name),
       ];
     }));
-    const payload = Object.fromEntries(payloadNames.flatMap((name) => {
+    // The core makes the record for a handler that takes the whole `detail`.
+    const names = event.type === "cf-selection-change"
+      ? payloadNames.flatMap((name) => name === "detail" ? SELECTION : name)
+      : payloadNames;
+    const payload = Object.fromEntries(names.flatMap((name) => {
       const value = payloadValue(
         this.#options.components,
         element,
@@ -1626,9 +1649,10 @@ export class Renderer {
         );
       }
     }
-    const displayed = (event.type === "click" || event.type === "cf-submit") &&
+    if (event.type === "click" || event.type === "cf-submit") {
       this.#pendingDisplays.capture(gesture, element);
-    if (!displayed) this.#pendingSigns.capture(gesture, element, event);
+    }
+    this.#pendingSigns.capture(gesture, element, event);
     send?.(gesture);
   }
 }

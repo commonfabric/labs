@@ -158,7 +158,9 @@ the responses of external services, and the checkpoint `restore/ab/cd/<id>`,
 which counts the entries. Back up and move both, with the files that SQLite
 keeps beside the entries, such as `<id>.entries-wal`. Each leaf uses the full
 64-character lowercase hexadecimal ID. Readers also accept flat entries directly
-under each tree. A deleted space keeps its registration tombstone and, in the
+under each tree. The server moves the database directory of a deleted space to
+`data/.tmp-<id>` before it removes the files, and a start removes what a stop
+left there. A deleted space keeps its registration tombstone and, in the
 checkpoint, the revocations that it signed.
 
 The entries keep the response of an external service for some time after its
@@ -303,8 +305,11 @@ engine worker, excluding waits for the turn and the lookup queue), the
 the space's projection reader while the request was served, and under `writer`
 the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
 `transactions` it counted on the space's writer connection and auxiliary
-projection readers. A line holds no content of the space. The setting has no
-field in the configuration file and is read once at startup.
+projection readers. `projections` is how often the server collected the rows of
+an instance of the space with `project_with()`. It includes the instances that a
+page refers to. It does not grow with the pages that other people have open. A
+line holds no content of the space. The setting has no field in the
+configuration file and is read once at startup.
 
 Each space decodes and verifies a plan before it first runs it, and keeps the
 verified plan in memory by its hash. Two spaces that run the same plan hold a

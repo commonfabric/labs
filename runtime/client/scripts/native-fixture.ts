@@ -143,7 +143,7 @@ async function link(
 }
 
 // Capture the exact rlibs for the three executables before packaging the
-// fixtures. Two tools named members.rs live under different source roots.
+// fixtures.
 if (import.meta.main) {
   if (Deno.args.length !== 1) {
     throw new Error("Usage: native-fixture.ts OUTPUT_DIRECTORY");
@@ -173,7 +173,6 @@ if (import.meta.main) {
       "runtime/client/scripts/rust-compiler.rs",
       "runtime/core/server/tests/driver.rs",
       "runtime/shell/test/row-interface.rs",
-      "base/pattern-language/fabrichat/members.rs",
     ]
   ) {
     const target = join(out, "fixtures", path);

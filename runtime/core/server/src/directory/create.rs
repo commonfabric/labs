@@ -395,7 +395,13 @@ struct Maintenance {
     queue: VecDeque<SpaceId>,
     checkpoints: VecDeque<(Instant, SpaceId)>,
     pending: BTreeSet<SpaceId>,
+    /// The spaces with old history, and when each asked for a trim. A space whose
+    /// trim could not finish asks at a later time, also if nobody uses it.
+    trims: BTreeMap<SpaceId, Instant>,
 }
+
+/// How long a trim waits after one that could not go on.
+pub(super) const TRIM_RETRY: Duration = Duration::from_secs(60);
 
 impl Maintenance {
     const CHECKPOINT_RETRY: Duration = Duration::from_millis(100);
@@ -438,11 +444,32 @@ struct Registry {
     maintenance: Maintenance,
     #[cfg(test)]
     text_pending_and_deferred: Option<mpsc::Sender<(bool, bool)>>,
+    /// Receives after each trim how long the next one waits.
+    #[cfg(test)]
+    trimmed: Option<mpsc::Sender<Option<Duration>>>,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
 }
 
 impl Registry {
+    /// The space whose history is trimmed next, and when. A trim waits until nobody
+    /// has used the space for a second, because a press waits for a trim that is
+    /// running. A space that is always in use gets one trim each second.
+    fn next_trim(&mut self, now: Instant) -> Option<(Instant, SpaceId)> {
+        const QUIET: Duration = Duration::from_secs(1);
+        const PAUSE: Duration = Duration::from_millis(100);
+        let Self {
+            slots, maintenance, ..
+        } = self;
+        let trims = &mut maintenance.trims;
+        trims.retain(|id, _| slots.get(id).is_some_and(|r| r.open && !r.fenced));
+        let at = |(id, &asked): (&SpaceId, &Instant)| {
+            let quiet = now.saturating_duration_since(slots[id].activity) >= QUIET;
+            (asked + if quiet { PAUSE } else { QUIET }, *id)
+        };
+        trims.iter().map(at).min()
+    }
+
     fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
         std::iter::once(&id)
             .chain(inputs)
@@ -568,6 +595,13 @@ impl Drop for Turn {
             (!self.sweeping && live.application.needs_maintenance())
                 || (!self.slot.fenced() && live.core.store().text_maintenance_pending())
         });
+        let trim = !self.sweeping
+            && !self.slot.fenced()
+            && self
+                .slot
+                .live
+                .as_ref()
+                .is_some_and(|live| live.application.has_old_history());
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -593,7 +627,13 @@ impl Drop for Turn {
                 .any(|&(_, id)| id == self.id);
             let _ = sender.send((self.lease.maintenance, deferred));
         }
-        if (changed || newly_fenced)
+        let asked = trim && {
+            let trims = &mut registry.maintenance.trims;
+            let new = !trims.contains_key(&self.id);
+            trims.entry(self.id).or_insert_with(Instant::now);
+            new
+        };
+        if (changed || newly_fenced || asked)
             && let Some(signal) = &registry.signal
         {
             let _ = signal.try_send(());
@@ -618,6 +658,13 @@ impl Lease {
 struct Parking {
     idle_ms: u64,
     sweep_ms: std::num::NonZeroU64,
+}
+
+fn checkpoint_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<StoreError>(),
+        Some(StoreError::CheckpointBusy)
+    )
 }
 
 struct Sweeper {
@@ -688,10 +735,7 @@ impl Sweeper {
                                 passive
                             }
                             Err(error) => {
-                                if matches!(
-                                    error.downcast_ref::<StoreError>(),
-                                    Some(StoreError::CheckpointBusy)
-                                ) {
+                                if checkpoint_busy(&*error) {
                                     let mut registry = shared.registry.lock().unwrap();
                                     registry.maintenance.defer_checkpoint(id, Instant::now());
                                 } else {
@@ -717,6 +761,7 @@ impl Sweeper {
                             super::measurement::Observation::JournalMaintenance(false),
                         );
                     }
+                    shared.trim_next(&runtime);
                     if swept.elapsed() >= interval {
                         {
                             let mut registry = shared.registry.lock().unwrap();
@@ -769,9 +814,14 @@ impl Sweeper {
                         }
                     }
                     {
-                        let registry = shared.registry.lock().unwrap();
+                        let mut registry = shared.registry.lock().unwrap();
                         if !registry.maintenance.queue.is_empty() {
                             continue;
+                        }
+                        let now = Instant::now();
+                        if let Some((at, _)) = registry.next_trim(now) {
+                            let wait = at.saturating_duration_since(now);
+                            delay = Some(delay.map_or(wait, |d| d.min(wait)));
                         }
                         if let Some(&(at, _)) = registry.maintenance.checkpoints.front() {
                             let wait = at.saturating_duration_since(Instant::now());
@@ -1279,6 +1329,10 @@ impl Directory {
             }
         }
         let catalog = Catalog::open(&root, records || data)?;
+        // The next start tries again. The other spaces do not wait for it.
+        if let Err(error) = remove_moved(&root) {
+            crate::auth::log_error("Cannot remove the files of a deleted space", error);
+        }
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -1688,11 +1742,44 @@ pub(super) fn remove_deleted(
     cleared
 }
 
+/// Removes the directory of a space, which moves away first. Another space can
+/// read the database at this moment, and SQLite then makes a file beside it.
 pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     let path = layout::locate(&root.join("data"), id)?;
+    let moved = moved_data(root, id);
+    let tree = root.join("data");
+    // An earlier removal can have failed.
+    if moved.try_exists()? {
+        fs::remove_dir_all(&moved)?;
+        File::open(&tree)?.sync_all()?;
+    }
     if path.try_exists()? {
-        fs::remove_dir_all(&path)?;
+        fs::rename(&path, &moved)?;
         File::open(path.parent().unwrap())?.sync_all()?;
+        File::open(&tree)?.sync_all()?;
+        fs::remove_dir_all(&moved)?;
+        File::open(&tree)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Begins the name of a space's directory during its removal. The walk over the
+/// spaces leaves such a name out.
+const MOVED: &str = ".tmp-";
+
+fn moved_data(root: &Path, id: SpaceId) -> PathBuf {
+    root.join("data").join(format!("{MOVED}{}", hex(&id)))
+}
+
+/// Finishes the removals that a stop interrupted.
+fn remove_moved(root: &Path) -> HostResult<()> {
+    let tree = root.join("data");
+    for entry in fs::read_dir(&tree)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(MOVED) {
+            fs::remove_dir_all(entry.path())?;
+            File::open(&tree)?.sync_all()?;
+        }
     }
     Ok(())
 }
@@ -1823,6 +1910,7 @@ impl SpaceSlot {
         if core.deleted() {
             return Ok(None);
         }
+        application.schedule_trim(&core)?;
         let mut live = Live::new(core, application, reader, instance, generation);
         live.journal_gap_gen = journal_gap_gen;
         live.position = live
@@ -2204,6 +2292,57 @@ impl Shared {
                 turn.sweeping = true;
                 None
             }
+        }
+    }
+
+    /// Reports after each trim how long the next one waits, if old history is left.
+    #[cfg(test)]
+    pub(super) fn observe_trims(&self) -> mpsc::Receiver<Option<Duration>> {
+        let (sender, trims) = mpsc::channel();
+        self.registry.lock().unwrap().trimmed = Some(sender);
+        trims
+    }
+
+    /// When this space asked for a trim, or will ask for the next one.
+    #[cfg(test)]
+    pub(super) fn trim_asked(&self, id: SpaceId) -> Option<Instant> {
+        let registry = self.registry.lock().unwrap();
+        registry.maintenance.trims.get(&id).copied()
+    }
+
+    /// Trims the history of the space that is next, if its time has come.
+    fn trim_next(&self, runtime: &tokio::runtime::Runtime) {
+        let id = {
+            let mut registry = self.registry.lock().unwrap();
+            let now = Instant::now();
+            let next = registry.next_trim(now).filter(|(at, _)| *at <= now);
+            let Some((_, id)) = next else {
+                return;
+            };
+            registry.maintenance.trims.remove(&id);
+            id
+        };
+        // The gate can refuse the turn for a while.
+        let mut again = Some(TRIM_RETRY);
+        if let Some(mut turn) = runtime.block_on(self.maintenance_turn(id)) {
+            turn.sweeping = true;
+            again = None;
+            if let Some(live) = turn.slot.live.as_mut() {
+                match live.application.trim_history(&mut live.core) {
+                    Ok(wait) => again = wait,
+                    Err(error) if checkpoint_busy(&*error) => again = Some(TRIM_RETRY),
+                    Err(error) => turn.slot.fence(&*error),
+                }
+            }
+        }
+        let mut registry = self.registry.lock().unwrap();
+        if let Some(wait) = again {
+            let trims = &mut registry.maintenance.trims;
+            trims.insert(id, Instant::now() + wait);
+        }
+        #[cfg(test)]
+        if let Some(sender) = &registry.trimmed {
+            let _ = sender.send(again);
         }
     }
 
@@ -2715,6 +2854,7 @@ impl Shared {
             core.reviews().register_creation_grant(review, now)?;
         }
         self.policy.configure(&mut core);
+        application.schedule_trim(&core)?;
         checkpoint(&root, id, core.store())?;
         let generation = core
             .space(actor)
@@ -3143,6 +3283,35 @@ fn checkpoint_delay_survives_writers_before_and_after_the_busy_turn() {
 }
 
 #[tokio::test]
+async fn a_trim_waits_for_a_quiet_space_but_not_for_ever() -> HostResult<()> {
+    let root = tempfile::tempdir()?;
+    let (directory, id) = super::application::test_directory(root.path())?;
+    let mut turn = directory.shared.turn(id).await.unwrap();
+    turn.slot.wake(&directory.shared, id)?;
+    drop(turn);
+    let mut registry = directory.shared.registry.lock().unwrap();
+    let asked = Instant::now();
+    assert_eq!(registry.next_trim(asked), None);
+    registry.maintenance.trims.insert(id, asked);
+    let after = |ms| asked + Duration::from_millis(ms);
+    for (used, now, at) in [(0, 500, 1000), (0, 1000, 100), (900, 1000, 1000)] {
+        registry.slots.get_mut(&id).unwrap().activity = after(used);
+        let next = registry.next_trim(after(now));
+        assert_eq!(
+            next,
+            Some((after(at), id)),
+            "used at {used}, asked at {now}"
+        );
+    }
+    // A closed space asks again when it opens.
+    registry.slots.get_mut(&id).unwrap().open = false;
+    assert_eq!(registry.next_trim(after(1000)), None);
+    assert!(registry.maintenance.trims.is_empty());
+    registry.slots.get_mut(&id).unwrap().open = true;
+    Ok(())
+}
+
+#[tokio::test]
 async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult<()> {
     use commonfabric_core_store::{
         binding::WAL_PAGE_BOUND,
@@ -3252,6 +3421,52 @@ async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostRe
         shared.settlement_blocked(BTreeSet::new(), ancestors),
         [subscriber, hub].into()
     );
+    Ok(())
+}
+
+/// SQLite makes the index of the write-ahead log for whoever opens the database,
+/// which can be while its directory is removed.
+#[test]
+fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
+    use commonfabric_core_store::binding::ParkedRead;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let id = [7; 32];
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("data"))?;
+    let kept = dir.path().join("space.sqlite");
+    Store::open(&kept)?.park()?;
+    ParkedRead::open(&kept)?;
+    let data = layout::prepare(&dir.path().join("data"), id)?;
+    let file = data.join("space.sqlite");
+    let (done, opened) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let removals = || -> HostResult<()> {
+        for _ in 0..100 {
+            fs::create_dir(&data)?;
+            fs::copy(&kept, &file)?;
+            // Somebody reads the space when its removal begins.
+            let before = opened.load(Ordering::Relaxed);
+            while opened.load(Ordering::Relaxed) == before {
+                std::thread::yield_now();
+            }
+            remove_data(dir.path(), id)?;
+        }
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let read = ParkedRead::open(&file);
+                    opened.fetch_add(usize::from(read.is_ok()), Ordering::Relaxed);
+                }
+            });
+        }
+        let removed = removals();
+        done.store(true, Ordering::Relaxed);
+        removed
+    })?;
+    assert!(!data.exists());
+    assert!(!moved_data(dir.path(), id).exists());
     Ok(())
 }
 

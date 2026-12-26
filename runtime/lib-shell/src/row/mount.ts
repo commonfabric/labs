@@ -64,16 +64,61 @@ export type {
   PersonState,
 } from "../../../client/src/bindings/people.ts";
 
+/** Says who may do what a role is needed for. */
+const holders = {
+  sender: "Only members of this space can do this.",
+  reader: "Only people who can read this space can do this.",
+  writer: "Only people who can edit this space can do this.",
+  owner: "Only an owner of this space can do this.",
+};
+
+/** Says why a session cannot do something, whoever its person is. */
+const sessions = {
+  ended: "You were signed out. Sign in to continue.",
+  scope: "The access that this session was given does not cover this action.",
+};
+
 /** Only public handler text carries displayable detail. */
 export function refusalMessage(reason: Reason): string {
-  if (reason.class === "handler" && reason.detail) return reason.detail;
-  if (reason.class === "policy") {
-    return "This action is not allowed by the space’s policy.";
+  switch (reason.class) {
+    case "handler":
+      return reason.detail || "The pattern refused this action.";
+    case "policy":
+      return "This action is not allowed by the space’s policy.";
+    case "role":
+      return reason.case
+        ? holders[reason.case]
+        : "Your role in this space does not allow this.";
+    case "session":
+      return reason.case
+        ? sessions[reason.case]
+        : "This session cannot do this.";
+    case "unsupported":
+      return "This action is not supported yet.";
+    case "not-found":
+      return "What this action needs does not exist, or you cannot open it.";
+    case "invalid":
+      return "This action does not accept what the page sent.";
+    case "expired":
+      return "This action arrived too late. Try it again.";
+    case "dependency":
+      return "An earlier action did not succeed, so this one was not done.";
+    case "guard":
+      return "Something changed at the same time. Look again and try once " +
+        "more.";
+    case "evidence":
+    case "stale-render":
+      return "The page changed before this action arrived. Check the page and " +
+        "try again.";
+    case "budget":
+      return reason.detail
+        ? `This action reached the limit “${reason.detail.limit}” ` +
+          `(${reason.detail.value}).`
+        : "This action reached a limit of the server.";
+    case "unavailable":
+      return "Something that this action needs cannot be reached now. Try it " +
+        "again later.";
   }
-  if (reason.class === "evidence") {
-    return "The page changed before this action arrived. Check the page and try again.";
-  }
-  return "The action could not be completed (" + reason.class + ").";
 }
 
 /** Requests for the embedding application. Only it may navigate or open a tab. */
@@ -165,7 +210,8 @@ export async function mountPattern(
     }
     session.settle(outcome).catch(report);
   };
-  const { socket, engine } = connection;
+  const { socket, engine, welcome } = connection;
+  sub = drawingFor(sub, welcome.offers);
   const first = engine.takeFirst(sub, settleDetached);
   let view = first?.view ?? engine.mount(undefined, settleDetached);
   sub = { ...sub, subId: view.subId };
@@ -349,6 +395,8 @@ export async function mountPattern(
       ),
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
+      onRedrawn: () =>
+        console.warn("The server's first screen differed and was drawn again"),
       onSubscriptionRefused(_, request, bound) {
         report(new Error(viewRefusalMessage(bound)));
         if (request === "subscribe" && !closed) withdraw();
@@ -410,6 +458,21 @@ export async function mountPattern(
   }
 }
 
+/**
+ * Asks for the changes of the first screen only if the server knows that a page
+ * draws them before its core has rendered. Another server can fail the whole
+ * delivery when it cannot make them.
+ */
+export function drawingFor(
+  sub: ViewSubscription,
+  offers: readonly string[] = [],
+): ViewSubscription {
+  return {
+    ...sub,
+    includeChanges: sub.includeChanges && offers.includes("first-drawing"),
+  };
+}
+
 /** A view `mountPattern` drew. */
 type Mounted = NonNullable<Awaited<ReturnType<typeof mountPattern>>>;
 
@@ -440,7 +503,7 @@ export function interfaceView(
     subId: 1,
     parameters: new Uint8Array(),
     window: { cursor: new Uint8Array(), count: 65536 },
-    includeChanges: false,
+    includeChanges: true,
   };
 }
 
