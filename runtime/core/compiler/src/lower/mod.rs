@@ -137,9 +137,8 @@ struct Lower<'a, 'b> {
     /// The function of each `return` lowered before the end of a pure function.
     /// Its value depends on what the earlier passes of a loop around it read.
     early_returns: Vec<FunctionId>,
-
-    /// Where a function without a declared result ends early.
-    stops: Vec<(FunctionId, Span)>,
+    /// The type of the first `open` that `Lower::opened_type` found.
+    opened: Option<TypeId>,
     /// The names that hold a copy of a stored collection's rows.
     copies: Set<Key>,
     sites: Map<(String, u32), String>,
@@ -532,7 +531,7 @@ pub(crate) fn build(
             ordering: None,
             loop_assignments: None,
             early_returns: vec![],
-            stops: vec![],
+            opened: None,
             copies: Set::new(),
             sites,
             regions,
@@ -585,7 +584,7 @@ pub(crate) fn build(
             let start = l.sinks.len();
             let declared = Span::new(key.1, key.1);
             let branch = l
-                .handler(&key.0, id, callback, &ts)
+                .handler(&key, id, callback, &ts)
                 .map_err(|error| l.locate(&key.0, declared, error))?;
             let handler = reports
                 .get(&origin)

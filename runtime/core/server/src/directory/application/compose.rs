@@ -3247,9 +3247,9 @@ pub(super) struct Effects {
     pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
-    pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
-    /// Only the load oracle needs the dictionary that issued the edits' labels.
-    pub edit_labels: Option<Box<LabelDictionary>>,
+    pub edits: Vec<commonfabric_core_exec::runtime::collaborative::durable::Write>,
+    /// Full operation and value labels for the comparison of independent loads.
+    pub edit_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
     /// A call into another space, which is the event's only change.
@@ -3276,6 +3276,27 @@ pub struct Child {
     paths: BTreeMap<RelationId, String>,
 }
 
+#[test]
+fn same_changes_compares_the_deadlines_of_text_labels_across_dictionaries() {
+    use commonfabric_core_kernel::Atom;
+
+    let effects = |deadline| {
+        let mut labels = LabelDictionary::new();
+        let id = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::Expires(deadline)]],
+                ..Default::default()
+            })
+            .unwrap();
+        Effects {
+            edit_labels: vec![labels.resolve(&id).unwrap().clone()],
+            ..Default::default()
+        }
+    };
+    assert!(effects(30).same_changes(&effects(30)));
+    assert!(!effects(30).same_changes(&effects(60)));
+}
+
 impl Effects {
     /// Append hints belong only to the selective loader. Every committed
     /// change, including edits outside the row overlay, must agree.
@@ -3291,6 +3312,7 @@ impl Effects {
             && self.session_columns == other.session_columns
             && self.child == other.child
             && self.edits == other.edits
+            && self.edit_labels == other.edit_labels
             && self.patterns == other.patterns
             && self.flags == other.flags
             && self.call == other.call

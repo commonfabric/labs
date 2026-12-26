@@ -1,0 +1,1 @@
+A handler can return a value from a branch or a loop, end without one elsewhere, and create an instance of a pattern without a view.

@@ -704,7 +704,16 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
     ));
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let verified = verify_plan(&plan).unwrap();
-    let query = plan.views.values().next().unwrap().query;
+    // The query of the list, if the page has one.
+    let lists = |query: &&QueryId| {
+        let nodes = &plan.queries[query].nodes;
+        nodes
+            .iter()
+            .any(|node| matches!(node.operator, Operator::Project { .. }))
+    };
+    let mut views = plan.views.values().map(|view| &view.query);
+    let first = views.clone().next();
+    let query = *views.find(lists).or(first).unwrap();
     let mut labels = LabelDictionary::new();
     let viewer = session(&labels, "Bob", 2);
     let identity = SpaceIdentity::new(&[7; 32]);
@@ -738,8 +747,10 @@ export const Page = pattern((s: PatternState<State>) => ({{ [UI]: {body} }}));
         let output = evaluator
             .available_query(query, &[], &mut labels, 1_000_000, &mut counts)
             .ok()?;
-        let [row] = output.rows.as_slice() else {
-            panic!("one row, not {}", output.rows.len())
+        let row = match output.rows.as_slice() {
+            [] => return Some(vec![]),
+            [row] => row,
+            rows => panic!("one row, not {}", rows.len()),
         };
         let Value::Record(fields) = &*row.record.value else {
             return None;
@@ -803,6 +814,43 @@ fn an_offer_that_cannot_be_read_leaves_the_rest_of_a_page() {
             page(["1", "Hello"]),
         ]
     );
+}
+
+/// The callback of a list gets the reason why the offer has no value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_list_callback_tests_an_offer_that_cannot_be_read() {
+    let wish = r#"offer: Wish<string, "space", "profile">"#;
+    let row = |text: &str| Some(vec![text.to_owned()]);
+    let none = || Some(vec![]);
+    // Only the last offer has a value.
+    for (body, without, with) in [
+        (
+            r#"<ul>{s.saved.map((row) => <li>{isUnavailable(s.offer) ? "none" : s.offer}</li>)}</ul>"#,
+            row("none"),
+            row("Hello"),
+        ),
+        (
+            r#"<ul>{s.saved.filter((row) => isUnavailable(s.offer)).map((row) => <li>{row.note}</li>)}</ul>"#,
+            row("Hello"),
+            none(),
+        ),
+        (
+            r#"<ul>{s.saved.filter((row) => !isUnavailable(s.offer)).map((row) => <li>{s.offer}</li>)}</ul>"#,
+            none(),
+            row("Hello"),
+        ),
+        // The first stage reads the offer that only the second one tests.
+        (
+            r#"<ul>{s.saved.map((row) => ({ text: s.offer })).filter((row) => !isUnavailable(s.offer)).map((row) => <li>{row.text}</li>)}</ul>"#,
+            none(),
+            row("Hello"),
+        ),
+    ] {
+        let mut expected = vec![without; 4];
+        expected.push(with);
+        assert_eq!(pages(wish, body, &offers()), expected, "{body}");
+    }
 }
 
 /// The host leaves a source open if this session may not read it.

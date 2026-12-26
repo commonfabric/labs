@@ -457,12 +457,19 @@ impl Worker {
         &mut self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<Option<super::restore::Passive>> {
-        core.maintain_text_indexes()?;
+        // While the log is copied, merges would fill the room in it that small
+        // commits have, and a reservation would wait for the copy in this turn.
+        let store = core.store();
+        if store.is_copying_log() && (self.low_ingress() || store.log_is_full()?) {
+            return Err(commonfabric_core_store::binding::Error::CheckpointBusy.into());
+        }
+        // A merge can start a copy, so the reservation goes first.
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::IngressReplenished);
         }
+        core.maintain_text_indexes()?;
         if let Some(journal) = &mut self.journal
             && journal.needs_maintenance()
         {
@@ -1265,6 +1272,24 @@ impl Execution<'_> {
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
         let mut pending_windows = Vec::new();
+        let text_edits = named.as_ref().is_none_or(|n| n.text_edits);
+        let position_relations = if named.is_some()
+            && installed.branch.is_none()
+            && historical.is_none()
+            && crate::exec_core::collaborative::enabled(plan)
+        {
+            reader
+                .read(|s| {
+                    commonfabric_core_store::sequencer::text::position_relations(
+                        s,
+                        plan.header.lineage,
+                        plan.relations.keys().copied(),
+                    )
+                })
+                .ok()?
+        } else {
+            Default::default()
+        };
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
         let mut loaded = None;
@@ -1379,6 +1404,7 @@ impl Execution<'_> {
                 if !other_owners.is_empty() {
                     return None;
                 }
+                named.include_positions(&position_relations);
                 let mut load = cursor::loaded(
                     plan,
                     installed.lock.as_deref(),
@@ -1911,7 +1937,21 @@ impl Execution<'_> {
                 .read(|s| {
                     // A release can introduce a relation that has no table yet.
                     let stored = s.relations();
-                    loaded.include_references(&mut rows, |relation, id| {
+                    let positions = |current: &ConfirmedRow| {
+                        if !position_relations.contains(&current.relation) {
+                            return Ok(Vec::new());
+                        }
+                        let key = RelationKey {
+                            lineage: plan.header.lineage,
+                            relation: current.relation,
+                        };
+                        commonfabric_core_store::sequencer::text::position_neighbors(
+                            s,
+                            key,
+                            current.row.id,
+                        )
+                    };
+                    loaded.include_references(&mut rows, positions, |relation, id| {
                         let key = RelationKey {
                             lineage: plan.header.lineage,
                             relation,
@@ -2238,24 +2278,39 @@ impl Execution<'_> {
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
-                use commonfabric_core_store::sequencer::text;
-                for ((row, column), history) in &mut world.text {
-                    let field = text::Field {
-                        relation: RelationKey {
-                            lineage: plan.header.lineage,
-                            relation: row.relation,
-                        },
-                        row: *row.id.as_bytes(),
-                        field: column.0,
-                    };
-                    history.floor = reader.read(|s| text::floor(s, field)).ok()?;
-                    history.edits = reader
-                        .read(|s| text::since(s, field, history.floor))
-                        .ok()?
-                        .ok()?
-                        .into_iter()
-                        .map(|e| e.edit)
-                        .collect();
+                use crate::exec_core::collaborative;
+                let mut timed = None;
+                let fields: Vec<_> = world.text.keys().cloned().collect();
+                for key in fields {
+                    let field = collaborative::field(plan, &key);
+                    if external_fields.contains(&FieldUse {
+                        relation: key.0.relation,
+                        field: key.1,
+                    }) || borrowed.contains(&key.0.relation)
+                    {
+                        continue;
+                    }
+                    if historical.is_some() {
+                        // A signed page holds its own offsets. Current positions
+                        // can refer to rows outside its historical image.
+                        let state = reader
+                            .read(|s| {
+                                commonfabric_core_exec::runtime::collaborative::durable::load(
+                                    s, field, text_edits,
+                                )
+                            })
+                            .ok()?;
+                        world.text.insert(key, state);
+                    } else {
+                        reader
+                            .read(|s| {
+                                collaborative::restore_field(
+                                    &mut world, plan, &store, s, field, labels, &mut timed,
+                                    text_edits,
+                                )
+                            })
+                            .ok()?;
+                    }
                 }
             }
             crate::exec_core::composition::Frame::prepare(plan, &mut world, labels).ok()?;

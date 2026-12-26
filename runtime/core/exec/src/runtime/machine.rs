@@ -346,7 +346,7 @@ struct Machine<'p, 'e, 'k> {
 
     /// Fields of new rows that name who may write them and hold the default
     /// that the plan declares, because the handler gave no value.
-    defaults: std::collections::BTreeSet<(crate::RowKey, FieldId)>,
+    defaults: super::Seen<(crate::RowKey, FieldId)>,
 
     handler: Option<HandlerId>,
     handler_inputs: Option<Vec<TimedLabel>>,

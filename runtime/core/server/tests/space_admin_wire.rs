@@ -1718,6 +1718,14 @@ fn fabrichat_modules() -> &'static [(&'static str, &'static str)] {
             include_str!("../../../../patterns/system/fabrichat/profile-view.ts"),
         ),
         (
+            "fabrichat/catalog.tsx",
+            include_str!("../../../../patterns/system/fabrichat/catalog.tsx"),
+        ),
+        (
+            "fabrichat/note.tsx",
+            include_str!("../../../../patterns/system/fabrichat/note.tsx"),
+        ),
+        (
             "fabrichat/pieces.tsx",
             include_str!("../../../../patterns/system/fabrichat/pieces.tsx"),
         ),
@@ -6672,6 +6680,8 @@ mod removed_patterns;
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
 mod saved_types;
+#[path = "support/shared_text_edits.rs"]
+mod shared_text_edits;
 #[path = "support/stricter_labels.rs"]
 mod stricter_labels;
 #[path = "support/typed_fields.rs"]

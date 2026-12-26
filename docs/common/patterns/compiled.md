@@ -285,7 +285,10 @@ together. If the event is refused, none of them exist.
 An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `unsupported`, and
-none of its changes are saved.
+none of its changes are saved. A handler can create one in several places, such
+as the two branches of an `if`. If it creates them through a `PatternRef`, give
+the constant in each place its own name. An event that reaches more than one of
+these places is refused with `unsupported`, and none of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
@@ -614,7 +617,8 @@ number needs no `default`.
 A function that declares a result needs a `return` only where its end can be
 reached. It needs none after `while (true)` without a `break`, or after a
 `switch` whose cases all return, if the `switch` has a `default` or names every
-value.
+value. A handler can also return a value from a branch or a loop, or end without
+one. What it wrote before the `return` is saved.
 
 What a case reads decides what runs after it. If a case returns early because of
 a private value, a later write to a field with more readers is refused.
@@ -675,12 +679,13 @@ row, a record, a `Map` or a `Set` cannot stand in braces, nor can a list of
 instances that is no `map`. Write the field to show, or a `map` that says what
 to show of each entry.
 
-The instance can use any pattern that exports the declared fields and a
-`[UI]`. Its controls work as on its own page, except for shared editors and
-`PerSession` fields ([their limits](#choose-the-lifetime-and-the-readers)).
+The instance can use any pattern that exports the declared fields. Its controls
+work as on its own page, except for shared editors and `PerSession` fields
+([their limits](#choose-the-lifetime-and-the-readers)).
 
-If the instance was removed, the reader has no access to it, or its view fails,
-its place shows "This item is not available." and the rest of the page stays.
+If the instance was removed, its pattern has no `[UI]`, the reader has no access
+to it, or its view fails, its place shows "This item is not available." and the
+rest of the page stays.
 The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
 
@@ -1281,9 +1286,11 @@ is an offer of another type, or one that this person may not read, either wish
 is unavailable. An expression that uses it then shows nothing, and the rest of
 the page stays. That also holds for a comparison with `undefined`. To show
 something else, ask `isUnavailable` first, and offer to make a profile only
-where the wish reads as `undefined`. A list whose `filter`
-uses the wish shows "This list is not available." instead. Show such a list only
-where `isUnavailable` is false:
+where the wish reads as `undefined`. If the `filter` of a list uses the wish and
+no callback of that list asks `isUnavailable`, the page shows "This list is not
+available." instead. Ask in the callback, as in
+`filter((row) => !isUnavailable(s.profile) && …)`, or show the list only where
+`isUnavailable` is false:
 
 ```tsx
 // Shown at module scope.
@@ -2389,7 +2396,9 @@ confirmed result separate.
 - To request navigation to a new row's address, end the handler with
   `return open(row)`. The result is `Opened<T>`. Only a confirmed gesture in
   the originating mounted view requests navigation. Other callers receive
-  the reference.
+  the reference. A handler can also return `open` from a branch or a loop. If
+  it ends without `open`, nothing is opened, and the result is `undefined`. The
+  type is then `Opened<T | undefined>`. All rows that it opens are in one list.
 - The shell displays an owned row through its instance's `[UI]`. It does
   not assign the row to a selection field. To show details in the current
   view, store the reference in a `PerSession` field with `s.selected = row`
