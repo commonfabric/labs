@@ -33,11 +33,17 @@ use futures_util::{
 };
 use tokio::sync::{mpsc, watch};
 
-/// Reports that the server runs, and names each system pattern whose installed
-/// version stays in use because this server's update of it was refused.
+/// Reports that the server runs, how many spaces it cannot open now, and each
+/// system pattern whose installed version stays in use because this server's
+/// update of it was refused.
 pub(super) async fn alive(State(state): State<Arc<HttpState>>) -> Response {
-    let mut body = serde_json::json!({"status":"ready"});
-    if let Some(refused) = state.directory.shared.policy.supplied.refused() {
+    let shared = &state.directory.shared;
+    let (waiting, damaged) = shared.fenced_counts();
+    let mut body = serde_json::json!({
+        "status": "ready",
+        "spaces": {"waiting": waiting, "damaged": damaged},
+    });
+    if let Some(refused) = shared.policy.supplied.refused() {
         body["refused_updates"] = serde_json::json!(refused);
     }
     Json(body).into_response()

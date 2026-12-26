@@ -6,7 +6,6 @@
  * so a host that overrides the element's tokens by CSS is what the guest sees.
  */
 
-import { debugStr } from "@commonfabric/data-model";
 import type { IframePresentation } from "@commonfabric/iframe-sandbox";
 
 import { selfContainedValue, themePropertyNames } from "../theme-context.ts";
@@ -57,10 +56,12 @@ export function computedThemeValues(element: Element): ThemeValue[] {
 export function guestThemeCss(values: readonly ThemeValue[]): string {
   for (const [name, value] of values) {
     if (!themeVariableNames().includes(name)) {
-      throw new Error(debugStr`Not a \`--cf-theme-*\` property: $quote${name}`);
+      throw new Error(
+        `Not a \`--cf-theme-*\` property: ${JSON.stringify(name)}`,
+      );
     }
     if (typeof value === "string" && !value.trim()) {
-      throw new Error(debugStr`An empty value for $quote${name}`);
+      throw new Error(`An empty value for ${JSON.stringify(name)}`);
     }
     if (!safeThemeValue(name, value)) throw new Error("Invalid theme value");
   }

@@ -4,6 +4,7 @@
  */
 
 import {
+  changedReview,
   componentBindings,
   decodeClientMessage,
   DeploymentUnavailable,
@@ -11,6 +12,7 @@ import {
   type FileSession,
   fileSession,
   FrameReader,
+  isUnseenReview,
   openWorkerCore,
   type Reason,
   type RendererOptions,
@@ -65,6 +67,14 @@ export type {
   PersonState,
 } from "../../../client/src/bindings/people.ts";
 
+/** Shortens a value to what fits into a message. */
+function excerpt(value: string) {
+  const letters = [...value.trim().replace(/\s+/g, " ")];
+  return letters.length > 60
+    ? letters.slice(0, 59).join("") + "…"
+    : letters.join("");
+}
+
 /** Says who may do what a role is needed for. */
 const holders = {
   sender: "Only members of this space can do this.",
@@ -79,8 +89,22 @@ const sessions = {
   scope: "The access that this session was given does not cover this action.",
 };
 
-/** Only public handler text carries displayable detail. */
+/**
+ * Says why an action was refused. From the server, only the public text of a
+ * handler and the name of a limit are shown. A value that a person could not
+ * see comes from their own page, which already holds it.
+ */
 export function refusalMessage(reason: Reason): string {
+  if (reason === changedReview) {
+    return "The page changed while you pressed. Look again and press once more.";
+  }
+  if (isUnseenReview(reason)) {
+    const value = excerpt(reason.value ?? "");
+    const part = value ? `“${value}”` : "a part of this control";
+    return reason.unseen === "covered"
+      ? `Nothing happened, because ${part} is hidden or hard to read. Your press would confirm it.`
+      : `Nothing happened, because ${part} was out of view. Look at it and press once more.`;
+  }
   switch (reason.class) {
     case "handler":
       return reason.detail || "The pattern refused this action.";
@@ -346,7 +370,7 @@ export async function mountPattern(
         get welcome() {
           return current.welcome;
         },
-        send(bytes) {
+        send(bytes, _createdAtMs, independentOf) {
           const message = decodeClientMessage(bytes);
           if (message.kind !== "event") return live.send(bytes);
           // The journal owns retransmission after a busy reply.
@@ -365,6 +389,7 @@ export async function mountPattern(
                 ? message
                 : { ...message, branch: sub.branch },
               "Pattern action",
+              independentOf,
             );
           }
           return true;
@@ -390,7 +415,9 @@ export async function mountPattern(
           console.error("Cannot update saved actions", error)
         );
         if (outcome.kind === "refused" || outcome.kind === "rejected") {
-          refused(outcome.reason);
+          if (!session.discarded(outcome.clientEventId)) {
+            refused(outcome.reason);
+          }
         } else if (outcome.kind === "committed") {
           callbacks.onCommit?.();
         }
@@ -414,6 +441,7 @@ export async function mountPattern(
       drawing.unmount(sub.subId);
       callbacks.onWithdrawn?.();
     };
+    const detach = session.attach((outcome) => drawing.settle(outcome));
     drawing.subscribe(sub);
     root.replaceChildren(provider);
     return {
@@ -434,6 +462,7 @@ export async function mountPattern(
         view.close();
         session.releaseBaseline(sub.space, sub.subId);
         session.releaseRecovered(forwardRecovered);
+        detach();
         notice.remove();
         provider.remove();
         return closing;
@@ -917,7 +946,7 @@ export async function mountAddress(
       report,
       queryOutcome(event) {
         if (!current) throw new Error("Missing active pattern");
-        return current.connection.driver.queryOutcome(event);
+        return current.connection.driver.askOutcome(event);
       },
       send: (bytes) => pattern?.send(bytes) ?? false,
       discard() {

@@ -1069,6 +1069,47 @@ pub(crate) fn dependencies(
     visited
 }
 
+/// The views that a page of `root` evaluates, if one of them reads the rows of
+/// an input: the members of a collection, or a list over an array field. The
+/// evaluator needs a provider for them.
+pub(crate) fn input_views(plan: &ExecutablePlan, root: ViewId) -> Option<BTreeSet<ViewId>> {
+    let is_collection = |input: &InputId| {
+        matches!(
+            plan.types[plan.inputs[input].ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Members { .. }
+            }
+        )
+    };
+    let is_stored = |input: &InputId| plan.inputs[input].wish.is_none();
+    let collections = plan.inputs.keys().any(is_collection);
+    let lists = |input: &InputId| is_stored(input) && plan.is_list(plan.inputs[input].ty);
+    if !collections && !plan.inputs.keys().any(lists) {
+        return None;
+    }
+    let (mut views, _) = super::cursor::mounted(plan, root, false)?;
+    views.insert(root);
+    let reads_rows = views.iter().any(|id| {
+        let query = &plan.queries[&plan.views[id].query];
+        query.nodes.iter().any(|node| {
+            matches!(&node.operator, Operator::Input { input, arguments }
+                if arguments.is_empty() && is_stored(input))
+        })
+    });
+    let reads_members = || {
+        let views = views.iter().map(|&view| ViewInput::View { view });
+        dependencies(plan, views).iter().any(|input| match input {
+            ViewInput::Binding { input }
+            | ViewInput::Members {
+                collection: CollectionSource::Binding { input },
+                ..
+            } => is_collection(input),
+            _ => false,
+        })
+    };
+    (reads_rows || collections && reads_members()).then_some(views)
+}
+
 pub(super) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
     match value {
         Stored::Ref(id) => {
