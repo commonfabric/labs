@@ -141,6 +141,9 @@ export default pattern((s: PatternState<State>) => {
   the unsent text appears below the field with buttons that add or discard it.
   If the component has left the page by then, the text is lost, so keep the
   component mounted after a send.
+  After a long time without a connection the text also comes back when the page
+  cannot learn whether the message was stored. Sending it again can then store
+  it twice.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
 - `<cf-code-editor>` sends the selected text's place with
