@@ -120,6 +120,19 @@ type Shown = { kept: string; list: string[]; word: string };
             r#"if (text === "a") return { kept, list, word };"#,
             [false, false, false],
         ),
+        (
+            r#"for (const one of [text]) if (one === "a") return { kept, list, word };"#,
+            [false, false, false],
+        ),
+        (
+            r#"if (text === "a") { return { kept, list, word }; } else { word = "x"; }"#,
+            [false, false, false],
+        ),
+        // It ends here in any case, but not without the text.
+        (
+            "if (list.length > 0) { note(text); return { kept, list, word }; }",
+            [false, false, false],
+        ),
         // The function does not go on without the text.
         ("note(text);", [false, false, false]),
         // The list has more than one name. The variable `word` is read under

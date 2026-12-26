@@ -1395,12 +1395,7 @@ impl<'p> Machine<'p, '_, '_> {
         }
         if self.isolated && frame.path.is_empty() && self.branch.is_some() {
             let changed = self.label_changes(frame, instruction)?;
-            // Nothing makes an assignment fail.
-            let operation = &instruction.operation;
-            let may_end = instruction.result.is_none()
-                && !matches!(operation, Operation::LocalSet { .. })
-                && (!changed || operation.may_pass_failure());
-            if may_end || frame.control_dependent {
+            if instruction.may_end_view(changed) {
                 frame.reached = self.branch.clone();
             }
         }

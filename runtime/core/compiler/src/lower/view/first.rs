@@ -116,17 +116,13 @@ impl Lower<'_, '_> {
 
     /// Whether an instruction can end the function (VIEW-79). Nobody gets what
     /// stands after it then, and what stands before it can show that it did not.
-    /// A loop that only fills a collection cannot: its failure makes the
-    /// collection unavailable, and what follows runs.
     pub(super) fn can_end(&self, block: &Block) -> bool {
         let mut changes = Changes::new(&self.plan.functions, &self.plan.types);
         let holds = |ty: &TypeId| changes.holds(*ty);
         let mut held: Vec<_> = block.parameters.iter().map(holds).collect();
         block.instructions.iter().any(|ins| {
-            let op = &ins.operation;
-            let gives_nothing = ins.result.is_none() && !matches!(op, Operation::LocalSet { .. });
-            let mut passes = || op.may_pass_failure() || !changes.operation(op, &held, None);
-            let ends = op.may_leave_block() || gives_nothing && passes();
+            let changed = ins.result.is_none() && changes.operation(&ins.operation, &held, None);
+            let ends = ins.may_end_view(changed);
             held.extend(ins.result.map(|ty| changes.holds(ty)));
             ends
         })

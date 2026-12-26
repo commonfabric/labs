@@ -3093,33 +3093,48 @@ fn an_instruction_reports_the_variables_that_its_blocks_assign() {
 }
 
 #[test]
-fn an_instruction_reports_whether_a_failure_in_it_can_pass() {
-    let call = |result| Instruction {
-        result,
-        operation: Operation::Call {
-            function: FunctionId(0),
-            arguments: vec![],
-        },
+fn an_instruction_reports_whether_a_view_can_end_there() {
+    let instruction = |result, operation| Instruction { result, operation };
+    let call = |result| {
+        let function = FunctionId(0);
+        let arguments = vec![];
+        instruction(
+            result,
+            Operation::Call {
+                function,
+                arguments,
+            },
+        )
     };
     let with = |instruction| Block {
         instructions: vec![instruction],
         ..ends(Exit::Yield { value: None })
     };
-    for (body, passes) in [
-        (ends(Exit::Yield { value: None }), false),
-        (with(call(None)), true),
-        (with(call(Some(TypeId(0)))), false),
-        (ends(Exit::Fault { reason: ValueId(0) }), true),
-        (ends(Exit::Return { value: None }), true),
+    let value = Some(TypeId(0));
+    // What each block does to the instruction that holds it: without a value,
+    // also if it changes a collection, and with a value.
+    for (body, passes, leaves) in [
+        (ends(Exit::Yield { value: None }), false, false),
+        (with(call(None)), true, false),
+        (with(call(value)), false, false),
+        (ends(Exit::Fault { reason: ValueId(0) }), true, false),
+        (ends(Exit::Return { value: None }), true, true),
     ] {
         for outer in enclosed(&body) {
-            assert_eq!(outer.may_pass_failure(), passes, "{outer:?}");
-            for outer in enclosed(&holds(outer)) {
-                assert_eq!(outer.may_pass_failure(), passes, "{outer:?}");
+            for outer in enclosed(&holds(outer.clone())).into_iter().chain([outer]) {
+                let gives_nothing = instruction(None, outer.clone());
+                assert!(gives_nothing.may_end_view(false), "{outer:?}");
+                assert_eq!(gives_nothing.may_end_view(true), passes, "{outer:?}");
+                let gives_value = instruction(value, outer);
+                assert_eq!(gives_value.may_end_view(false), leaves, "{gives_value:?}");
             }
         }
     }
-    assert!(call(None).operation.may_pass_failure());
+    assert!(call(None).may_end_view(true));
+    assert!(!call(value).may_end_view(false));
+    let local = LocalId(0);
+    let value = ValueId(0);
+    assert!(!instruction(None, Operation::LocalSet { local, value }).may_end_view(false));
 }
 
 // A policy on data names its module's rules by this digest. Rules that differ

@@ -70,6 +70,19 @@ pub enum EventOrigin {
     Delegate,
 }
 
+impl Instruction {
+    /// Reports whether the function of a view can end at this instruction of its
+    /// own block (VIEW-79). `changes` says whether the instruction can change a
+    /// collection or a variable. One that only fills a collection cannot end the
+    /// function: its failure makes the collection unavailable, and what follows
+    /// runs. Nothing makes an assignment fail.
+    pub fn may_end_view(&self, changes: bool) -> bool {
+        let operation = &self.operation;
+        let fails = self.result.is_none() && !matches!(operation, Operation::LocalSet { .. });
+        operation.may_leave_block() || fails && (!changes || operation.may_pass_failure())
+    }
+}
+
 impl Operation {
     /// A structured exit can choose a value from different control paths.
     pub fn merges_values(&self) -> bool {
@@ -529,7 +542,7 @@ impl Operation {
     /// Reports whether a failure inside this instruction can pass through it,
     /// although a collection that it changes could take the failure (VIEW-79).
     /// That is so after a `throw`, and after a call that gives no value.
-    pub fn may_pass_failure(&self) -> bool {
+    fn may_pass_failure(&self) -> bool {
         let mut pending = Vec::new();
         self.push_blocks(&mut pending);
         while let Some(block) = pending.pop() {
@@ -542,7 +555,7 @@ impl Operation {
                 instruction.operation.push_blocks(&mut pending);
             }
         }
-        matches!(self, Self::Call { .. }) || self.may_throw() || self.may_leave_block()
+        matches!(self, Self::Call { .. }) || self.may_throw()
     }
 
     /// The variables that a block of this instruction can assign.
