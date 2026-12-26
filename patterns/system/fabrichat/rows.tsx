@@ -62,6 +62,8 @@ interface Body {
       TrustedActionWrite<unknown, typeof obliterate, "Obliterate", "FabriChat">,
     ]>
   >;
+  /** When the author posted it. A body from before this field has none. */
+  posted?: Posted<number>;
 }
 
 /** A tombstone keeps its location and time. Obliteration also clears the byline. */
@@ -472,7 +474,7 @@ export const submit: (state: Submission) => Verb<Write> = handler<
     ) throw new Error("Invalid quote.");
     if (root !== undefined) root.replies = root.replies + 1;
     // Read the occurrence created in this transaction to link the timeline row.
-    s.bodies.push({ name, author: issuer, text });
+    s.bodies.push({ name, author: issuer, text, posted: time });
     const body = s.bodies.at(-1);
     if (body === undefined) throw new Error("No body.");
     if (upload !== undefined) {
