@@ -744,7 +744,7 @@ fn read_policy(
                 instance: id_from_bytes(&r.fixed()?),
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
-                changes: views::read(r)?,
+                changes: views::read(r)?.into(),
             };
             record(r.remaining().len());
             Ok(mount)

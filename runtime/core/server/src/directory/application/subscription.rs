@@ -219,7 +219,7 @@ pub(crate) fn delivered_file<'a>(
     });
     let items = mounts
         .iter()
-        .flat_map(|mount| &mount.changes)
+        .flat_map(|mount| mount.changes.iter())
         .filter(|((view, window), _)| view.0 == at.view && *window != 0)
         .flat_map(|(_, edits)| edits)
         .filter_map(delivered_row)
