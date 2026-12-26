@@ -8,7 +8,7 @@ export const shows = test("relatives see what the owner decided", (t) => {
   const plant = Plant({ path: "5", started: "201909" });
   return [
     // Nobody but the owner decides, and a town is needed.
-    nadia.sends(plant.settle, { level: 2, person: "Nadia" }).refused("policy"),
+    nadia.sends(plant.settle, { level: 2, person: "Nadia" }).refused("role"),
     tom.sends(plant.settle, { level: 1, person: "Tom" }).refused("handler"),
     tom.sends(plant.writeTown, { detail: { value: " Hackney " } }),
     nadia.sees(plant.towns, 0),
@@ -42,7 +42,7 @@ export const linked = test("one family across two pages", (t) => {
   return [
     // A plant can be linked only with the one it was cut from.
     ada.sends(third.adopt, { target: first }).refused("handler"),
-    nadia.sends(second.adopt, { target: first }).refused("policy"),
+    nadia.sends(second.adopt, { target: first }).refused("role"),
     ada.sends(second.adopt, { target: first }),
     nadia.sees(second.relatives, 1),
     // The first plant hears of the others when its own page is linked.
@@ -81,7 +81,7 @@ export const asks = test("a visitor asks for a cutting and gets one", (t) => {
     nadia.sends(plant.writeName, { detail: { value: "Nadia" } }),
     nadia.sends(plant.ask, { person: "" }),
     nadia.sends(plant.ask, { person: "Nadia" }).refused("handler"),
-    nadia.sends(plant.cut, { message: "me" }).refused("policy"),
+    nadia.sends(plant.cut, { message: "me" }).refused("role"),
     // Only the owner can read who asked, and what they wrote.
     sam.sees(plant.letters, []),
     nadia.sees(plant.letters, []),
@@ -129,9 +129,9 @@ export const troubles = test("insects and the end of a plant", (t) => {
   return [
     tom.sends(plant.warn, { pest: "", months: 3 }).refused("handler"),
     tom.sends(plant.suspect, { pest: "thrips" }),
-    nadia.sends(plant.warn, { pest: "thrips", months: 3 }).refused("policy"),
+    nadia.sends(plant.warn, { pest: "thrips", months: 3 }).refused("role"),
     tom.sends(plant.warn, { pest: "thrips", months: 3 }),
-    nadia.sends(plant.mourn, { dead: true }).refused("policy"),
+    nadia.sends(plant.mourn, { dead: true }).refused("role"),
     tom.sends(plant.mourn, { dead: true }),
     tom.sends(plant.cut, { message: "Nadia" }).refused("handler"),
     tom.lacks(button("Tell the family that I give cuttings", plant)),

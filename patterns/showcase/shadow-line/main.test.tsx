@@ -8,7 +8,7 @@ export const passage = test("the strip turns dark from west to east", (t) => {
   const page = ShadowLine({});
   return [
     ines.sends(page.open, undefined),
-    guest.sends(page.open, undefined).refused("policy"),
+    guest.sends(page.open, undefined).refused("role"),
     ines.sends(page.move, { to: 31200, over: 0 }),
     ines.sees(page.inDark, 0),
     // 08:47 UTC: from Cádiz to Marbella, but not yet in Málaga.

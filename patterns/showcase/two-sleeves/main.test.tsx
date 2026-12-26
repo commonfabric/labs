@@ -33,7 +33,7 @@ export const seats = test("each knitter reports only their own sleeve", (t) => {
     solveig.sees(sweater.mine, "left"),
     callum.sees(sweater.mine, "right"),
     solveig.sends(sweater.sit, { side: "right" }).refused("handler"),
-    mari.sends(sweater.sit, { side: "left" }).refused("policy"),
+    mari.sends(sweater.sit, { side: "left" }).refused("role"),
 
     solveig.sends(sweater.finishRound, { round: 47 }),
     callum.sees(sweater.sleeves, [

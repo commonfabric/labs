@@ -16,7 +16,7 @@ export const furnish = test("an owner fills an empty room once", (t) => {
   const imre = t.writer("Imre");
   const room = Oven({ bakers: [ama], repairers: [imre] });
   return [
-    imre.sends(room.furnishShared, { pins: [] }).refused("policy"),
+    imre.sends(room.furnishShared, { pins: [] }).refused("role"),
     ama.sends(room.comeIn, undefined),
     ama.sends(room.furnishShared, {
       pins: [{
@@ -305,7 +305,7 @@ export const naming = test("people appear with their profile's name", (t) => {
     tadeo.sends(room.giveJob, ({ read }) => ({
       who: read(room.people)[1].principal,
       job: "boss",
-    })).refused("policy"),
+    })).refused("role"),
     ama.sees(room.people, [{ job: "" }, { job: "morning shift" }]),
     ama.sends(room.addSharedPin, { x: 0.4, y: 0.3, text: "It says 230." }),
     imre.sees(room.sharedPins, ({ read }) => [{

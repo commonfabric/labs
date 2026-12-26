@@ -16,7 +16,7 @@ export const tries = test("a case from the accusation to the stake", (t) => {
   const court = Court({});
   return [
     marek.sends(court.swearIn, { message: "Marek" }).refused("handler"),
-    marek.sends(court.keepCourt, { message: "Marek" }).refused("policy"),
+    marek.sends(court.keepCourt, { message: "Marek" }).refused("role"),
     priya.sends(court.keepCourt, { message: "Priya" }),
     marek.sends(court.swearIn, { message: " Marek " }),
     marek.sends(court.swearIn, { message: "Marek again" }).refused("handler"),

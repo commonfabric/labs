@@ -38,7 +38,7 @@ export const covers =
     return [
       ada.lacks(button("Turn the crank", m)),
       ben.sends(m.crank, undefined).refused("handler"),
-      eve.sends(m.uncover, undefined).refused("policy"),
+      eve.sends(m.uncover, undefined).refused("not-found"),
       ben.presses(button("Take the covers off", m)),
       ada.sees(m.open, true),
       eve.sends(m.crank, undefined).refused("handler"),

@@ -14,7 +14,7 @@ export const seats = test("a seat is offered under one's own name", (t) => {
   const office = BoxOffice({ profile: card });
   return [
     ada.sends(card.rename, { displayName: "Ada of the Workshop" }),
-    ben.sends(office.connect, { machine }).refused("policy"),
+    ben.sends(office.connect, { machine }).refused("role"),
     ada.sends(office.connect, { machine }),
     ada.sees(office.name, "Ada of the Workshop"),
 

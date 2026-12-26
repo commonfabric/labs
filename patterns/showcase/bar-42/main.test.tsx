@@ -10,13 +10,13 @@ export const opened = test("only the conductor opens the score", (t) => {
   const score = Score({});
   return [
     rosa.lacks(button("Open the score")),
-    rosa.sends(score.prepare, { conductor: "Rosa" }).refused("policy"),
+    rosa.sends(score.prepare, { conductor: "Rosa" }).refused("role"),
     marek.presses(button("Open the score")),
     marek.sends(score.prepare, { conductor: "" }).refused("handler"),
     // The invented singers have marks, and no singer reads them.
     marek.sees(score.readable, 18),
     rosa.sees(score.readable, 0),
-    rosa.sends(score.dismiss, { all: true }).refused("policy"),
+    rosa.sends(score.dismiss, { all: true }).refused("role"),
     marek.sends(score.dismiss, { all: true }),
     marek.sees(score.readable, 0),
   ];
@@ -55,7 +55,7 @@ export const rehearsal = test("a tap turns every page once", (t) => {
   return [
     marek.sends(score.prepare, { conductor: "Marek" }),
     rosa.sees(score.from, 1),
-    rosa.sends(score.tap, { bar: 3 }).refused("policy"),
+    rosa.sends(score.tap, { bar: 3 }).refused("role"),
     marek.sends(score.tap, { bar: 47 }),
     rosa.sees(score.now, 47),
     rosa.sees(score.from, 45),
@@ -65,7 +65,7 @@ export const rehearsal = test("a tap turns every page once", (t) => {
     marek.sees(score.from, 45),
     marek.sends(score.tap, { bar: 6 }),
     rosa.sees(score.from, 5),
-    rosa.sends(score.rest, { over: true }).refused("policy"),
+    rosa.sends(score.rest, { over: true }).refused("role"),
     marek.sends(score.rest, { over: true }),
     rosa.sees(score.now, 0),
   ];
@@ -78,7 +78,7 @@ export const plan = test("the conductor plans the next rehearsal", (t) => {
   return [
     marek.sends(score.prepare, { conductor: "Marek" }),
     rosa.sees(score.plan, "The next rehearsal has no plan yet."),
-    rosa.sends(score.pick, { bar: 3, first: 0 }).refused("policy"),
+    rosa.sends(score.pick, { bar: 3, first: 0 }).refused("role"),
     marek.sends(score.pick, { bar: 51, first: 0 }),
     marek.sends(score.pick, { bar: 38, first: 51 }),
     rosa.sees(score.plan, "Tomorrow: bars 38 to 51."),

@@ -224,7 +224,7 @@ export const dries = test("the dryer needs no booking", (t) => {
   return [
     lena.sends(board.settle, { flat: 7 }),
     lena.lacks(button("Add a dryer")),
-    lena.sends(board.addDryer, undefined).refused("policy"),
+    lena.sends(board.addDryer, undefined).refused("role"),
     kamil.presses(button("Add a dryer")),
     kamil.sends(board.addDryer, undefined).refused("handler"),
     lena.sees(

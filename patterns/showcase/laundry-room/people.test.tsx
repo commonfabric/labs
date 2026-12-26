@@ -156,7 +156,7 @@ export const examples = test("example neighbors are nobody's", (t) => {
       (b) => b.washes.length === 27 && !b.washes.some((w) => w.flat === 3),
     ),
     zofia.sends(board.book, { day: 19675, part: "morning", machine: 2 }),
-    zofia.sends(board.clearExamples, undefined).refused("policy"),
+    zofia.sends(board.clearExamples, undefined).refused("role"),
     zofia.lacks(button("Take the examples down")),
     kamil.presses(button("Take the examples down")),
     zofia.sees(
