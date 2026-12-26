@@ -147,6 +147,7 @@ impl PreparedBatch {
             writer.text_appends.replace(Some(BTreeMap::new()));
         }
         let mut inserts = BTreeMap::new();
+        let read = change_index::NamedIndexes::load(writer.db())?;
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
         for ((relation, id), RowChange { before, after }) in std::mem::take(&mut self.rows.changes)
         {
@@ -157,8 +158,8 @@ impl PreparedBatch {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
             };
-            let old_keys = change_index::keys(relation, schema, before.as_ref())?;
-            let new_keys = change_index::keys(relation, schema, after.as_ref())?;
+            let old_keys = change_index::keys(relation, schema, before.as_ref(), &read)?;
+            let new_keys = change_index::keys(relation, schema, after.as_ref(), &read)?;
             let new = before.is_none();
             let mut prior = capture(writer, relation, id, before, after.as_ref())?;
             prior.sender = crate::binding::sender::transition(
