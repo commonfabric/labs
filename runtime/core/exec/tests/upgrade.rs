@@ -1520,6 +1520,109 @@ fn split_and_merge_by_row_identity_then_retire_the_source_relation() {
     }
 }
 
+fn indexed(plan: &ExecutablePlan) -> ExecutablePlan {
+    let mut plan = plan.clone();
+    let keys = [
+        (OrderColumn::Field { field: F }, Direction::Descending),
+        (OrderColumn::RowIdentity, Direction::Ascending),
+    ]
+    .map(|(column, direction)| OrderKey { column, direction });
+    let index = IndexDef::Ordered { keys: keys.into() };
+    let relation = plan.relations.get_mut(&R).unwrap();
+    relation.indexes.insert(SearchIndexId(10), index);
+    plan
+}
+
+/// A new default needs the evidence of its field even when `undefined`
+/// has no bytes in the row. An installed default keeps its empty evidence.
+#[test]
+fn an_undefined_default_is_checked_when_the_release_introduces_it() {
+    let mut plan = plan();
+    plan.types[1] = TypeDef::Optional { value: INT };
+    stored(&mut plan, &[(F, field(INT)), (G, field(TypeId(1)))]);
+    let mut claim = policy(&[], IntegrityExpr::None);
+    claim.represented_principal = Some(PolicyAtom {
+        kind: atom_kind::REPRESENTS_PRINCIPAL,
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("")
+    });
+    plan.policies.insert(P, claim);
+    let slot = plan
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap();
+    slot.floor = Some(P);
+    let mut next = indexed(&plan);
+    next.constants.push(Constant::Value {
+        ty: TypeId(1),
+        value: Literal::None,
+    });
+    let slot = next
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap();
+    slot.default = Some(ConstantId(0));
+    let next = verify_plan(&next).unwrap();
+    let lock = lock(&[G_LOCK, POLICY]);
+    for installed in [false, true] {
+        if installed {
+            plan.constants = next.constants.clone();
+            let slot = plan
+                .relations
+                .get_mut(&R)
+                .unwrap()
+                .fields
+                .get_mut(&G)
+                .unwrap();
+            slot.default = Some(ConstantId(0));
+        }
+        let current = verify_plan(&plan).unwrap();
+        let fixture = Fixture::new();
+        let mut store = fixture.populate(&current, 0);
+        store
+            .write(|w| {
+                let mut r = row(0, 7);
+                r.field_labels.insert(G.0, 0);
+                w.upsert(KEY, &r)
+            })
+            .unwrap();
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let input = check(&current, &next, &lock, &lock);
+        if installed {
+            finish(&mut space, input, event(1)).unwrap();
+            let row = space.row(R, id(0)).unwrap().unwrap();
+            assert!(!row.fields.contains_key(&G.0));
+            assert!(
+                space
+                    .label(row.field_labels[&G.0])
+                    .unwrap()
+                    .integrity()
+                    .is_empty()
+            );
+        } else {
+            let error = refused(&mut space, input, SECOND);
+            assert!(
+                matches!(
+                    error,
+                    Error::Integrity {
+                        target: Target::Field(R, G),
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+    }
+}
+
 /// LIFE-7: a rule that both plans have adds nothing to a row that is copied for
 /// a new index, and asks for no new evidence. The rule can name the current
 /// principal, although nobody is that in a migration.
@@ -1555,18 +1658,6 @@ fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
         .unwrap()
         .policies
         .declared_floor = Some(Q);
-    let indexed = |plan: &ExecutablePlan| {
-        let mut plan = plan.clone();
-        let keys = [
-            (OrderColumn::Field { field: F }, Direction::Descending),
-            (OrderColumn::RowIdentity, Direction::Ascending),
-        ]
-        .map(|(column, direction)| OrderKey { column, direction });
-        let index = IndexDef::Ordered { keys: keys.into() };
-        let relation = plan.relations.get_mut(&R).unwrap();
-        relation.indexes.insert(SearchIndexId(10), index);
-        plan
-    };
     let mut stricter = private.clone();
     let rule = &mut stricter.policies.get_mut(&Q).unwrap().confidentiality;
     rule.clauses.insert(PolicyClause {
@@ -1797,8 +1888,11 @@ fn a_migrated_row_keeps_each_sources_rule_about_existence() {
             .migrations
             .insert(joined, mapping(&add, &[(R, F), (OTHER, G)]));
         finish(&mut space, input, event(3)).unwrap();
-        // `R` has its own rule in both plans, so each read adds it.
-        assert_eq!(readers(&space, R), [[bo.clone()], [bo]], "{case}");
+        assert_eq!(
+            readers(&space, R),
+            [[ada.clone(), bo.clone()], [ada, bo]],
+            "{case}"
+        );
     }
 }
 

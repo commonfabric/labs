@@ -77,7 +77,7 @@ impl Classes {
         relation: RelationId,
         row: &mut Row,
     ) -> Result<()> {
-        Self::project_with(plan, relation, row, |label| {
+        Self::project_with(plan, relation, row, |_, label| {
             self.ids
                 .get(&label)
                 .copied()
@@ -93,14 +93,14 @@ impl Classes {
         relation: RelationId,
         row: &mut Row,
     ) -> Result<()> {
-        Self::project_with(plan, relation, row, |label| self.intern(label))
+        Self::project_with(plan, relation, row, |_, label| self.intern(label))
     }
 
     fn project_with(
         plan: &ExecutablePlan,
         relation: RelationId,
         row: &mut Row,
-        mut class: impl FnMut(FactoredLabel) -> Result<u32>,
+        mut class: impl FnMut(u32, FactoredLabel) -> Result<u32>,
     ) -> Result<()> {
         let def = &plan.relations[&relation];
         row.fields
@@ -124,7 +124,8 @@ impl Classes {
             if let Some(value) = given.value {
                 row.fields.insert(given.field, value);
             }
-            row.field_labels.insert(given.field, class(given.label?)?);
+            row.field_labels
+                .insert(given.field, class(given.field, given.label?)?);
         }
         Ok(())
     }
@@ -170,17 +171,13 @@ impl Classes {
         Ok(())
     }
 
-    /// Projects `row` for `plan`, checks that its evidence meets each rule, and
-    /// restricts it by the rules that `current` does not have.
+    /// Projects `row` for `plan` and applies the rules of the destination.
     ///
-    /// Each read adds the rules of the plan (LABEL-72), and a write does not
-    /// store them. A rule that `current` has in the same place therefore adds
-    /// nothing to a stored row. It can name the current principal, and nobody
-    /// is that in a migration. `copied` says that no function computed a value
-    /// of the row. Its evidence is then the one it was stored with, and a rule
-    /// that `current` has needs no other. A default has no evidence (LIFE-6). One
-    /// that `current` gives the row already is copied, and one that only `plan`
-    /// gives it is checked.
+    /// A copy under an unchanged rule keeps its labels and evidence (LIFE-7).
+    /// Reads apply the rule (LABEL-72), even when it names the current
+    /// principal and the migration has none. A default that the installed
+    /// plan already gives the row is copied without evidence (LIFE-6).
+    /// A new default, a computed row or a changed rule requires a fresh check.
     pub fn apply(
         &mut self,
         current: &ExecutablePlan,
@@ -190,11 +187,14 @@ impl Classes {
         copied: bool,
         indexes: &[Index],
     ) -> Result<()> {
-        let stored: BTreeSet<u32> = row.fields.keys().copied().collect();
-        self.project_for_migration(plan, relation, row)?;
+        let mut defaults = BTreeSet::new();
+        Self::project_with(plan, relation, row, |field, label| {
+            defaults.insert(field);
+            self.intern(label)
+        })?;
         let def = &plan.relations[&relation];
         let p = &def.policies;
-        let installed = current.relations.get(&relation);
+        let installed = current.relations.get(&relation).filter(|_| copied);
         let rules = installed.map(|r| r.policies.clone()).unwrap_or_default();
         let kept = |before: Option<PolicyId>, id: PolicyId| {
             before == Some(id) && current.policies.get(&id) == plan.policies.get(&id)
@@ -208,8 +208,7 @@ impl Classes {
             (p.represented_principal, rules.represented_principal),
         ] {
             let Some(id) = id else { continue };
-            let kept = kept(before, id);
-            if !(kept && copied) {
+            if !kept(before, id) {
                 self.verify(
                     plan,
                     id,
@@ -217,8 +216,6 @@ impl Classes {
                     row.id,
                     row.labels.integrity,
                 )?;
-            }
-            if !kept {
                 let bound = self.intern(declaration(plan, Some(id))?)?;
                 base = self.restrict(base, bound)?;
             }
@@ -227,21 +224,18 @@ impl Classes {
         row.labels.derived = self.restrict(row.labels.derived, base)?;
         row.labels.link = self.restrict(row.labels.link, base)?;
         row.labels.existence = self.restrict(row.labels.existence, base)?;
-        if let Some(id) = p.existence {
-            let kept = kept(rules.existence, id);
-            if !(kept && copied) {
-                self.verify(
-                    plan,
-                    id,
-                    Target::Existence(relation),
-                    row.id,
-                    row.labels.existence,
-                )?;
-            }
-            if !kept {
-                let bound = self.intern(declaration(plan, Some(id))?)?;
-                row.labels.existence = self.restrict(row.labels.existence, bound)?;
-            }
+        if let Some(id) = p.existence
+            && !kept(rules.existence, id)
+        {
+            self.verify(
+                plan,
+                id,
+                Target::Existence(relation),
+                row.id,
+                row.labels.existence,
+            )?;
+            let bound = self.intern(declaration(plan, Some(id))?)?;
+            row.labels.existence = self.restrict(row.labels.existence, bound)?;
         }
         for (&field, slot) in &def.fields {
             let mut class = row.field_labels.get(&field.0).copied().unwrap_or(
@@ -252,8 +246,12 @@ impl Classes {
                 },
             );
             class = self.restrict(class, base)?;
-            let default = row.fields.contains_key(&field.0) && !stored.contains(&field.0);
             let before = installed.and_then(|r| r.fields.get(&field));
+            // An `undefined` default has a label but no stored value. Both
+            // plans can project it for the same row.
+            let default = defaults.contains(&field.0)
+                && (row.fields.contains_key(&field.0)
+                    || before.is_none_or(|f| f.default.is_none()));
             for (id, before) in [
                 (slot.floor, before.and_then(|f| f.floor)),
                 (slot.write_ceiling, before.and_then(|f| f.write_ceiling)),
@@ -263,11 +261,8 @@ impl Classes {
                 ),
             ] {
                 let Some(id) = id else { continue };
-                let kept = kept(before, id);
-                if !(kept && copied && !default) {
+                if default || !kept(before, id) {
                     self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
-                }
-                if !kept {
                     let bound = self.intern(declaration(plan, Some(id))?)?;
                     class = self.restrict(class, bound)?;
                 }

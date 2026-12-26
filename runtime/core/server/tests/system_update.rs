@@ -387,7 +387,7 @@ fn follow(earlier: &Pattern, pattern: &Pattern) -> (String, BTreeMap<u32, usize>
 
 /// Arguments for a verb whose event has only plain values.
 fn arguments(event: &Value) -> Option<Value> {
-    if event.is_null() || event == "unit" {
+    if event == "unit" {
         return Some(json!({}));
     }
     let fields = event["record"].as_array()?.iter().map(|field| {

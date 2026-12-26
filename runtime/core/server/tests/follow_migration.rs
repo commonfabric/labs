@@ -126,10 +126,6 @@ fn follow(s: &Server, owner: u8, source: &str, space: &str, lineage: &str) {
 
 /// Appends one row to the list, and returns the arguments of that call.
 fn append(s: &Server, app: &str) -> String {
-    append_as(s, app, 1, "item")
-}
-
-fn append_as(s: &Server, app: &str, person: u8, title: &str) -> String {
     let description = s.call(1, &["describe", app]);
     let event = description["exports"]
         .as_array()
@@ -139,8 +135,8 @@ fn append_as(s: &Server, app: &str, person: u8, title: &str) -> String {
         .unwrap()["event"]["record"][0]["name"]
         .as_str()
         .unwrap();
-    let args = json!({event:title}).to_string();
-    s.call(person, &["call", &format!("{app}/add"), &args]);
+    let args = json!({event:"item"}).to_string();
+    s.call(1, &["call", &format!("{app}/add"), &args]);
     args
 }
 
@@ -222,20 +218,36 @@ fn a_release_keeps_a_private_list_private() {
         for (person, reads) in [(1, true), (2, false)] {
             s.call(person, &["describe", app]);
             let titles = format!("{app}/titles");
-            let read = s.command(person, &["read", &titles]).output().unwrap();
-            let read = String::from_utf8(read.stdout).unwrap();
-            assert_eq!(read.contains("first"), reads, "{person}: {read}");
+            let output = s
+                .command(person, &["read", &titles, "--named"])
+                .output()
+                .unwrap();
+            let read: Value = serde_json::from_slice(&output.stdout).unwrap();
+            if reads {
+                assert!(output.status.success(), "{read}");
+                assert_eq!(read["status"], "first", "{read}");
+                let edits = read["edits"].as_array().unwrap();
+                let update = edits.iter().find(|edit| edit["op"] == "update").unwrap();
+                assert_eq!(update["fields"]["titles"]["title"], "first", "{read}");
+            } else {
+                assert!(!output.status.success(), "{read}");
+                assert_eq!(read["status"], "refused", "{read}");
+                assert_eq!(read["class"], "not-found", "{read}");
+                assert!(read.get("edits").is_none(), "{read}");
+            }
         }
     };
     private(&s, &app);
 
-    // The space misses two releases and then gets to the last one.
+    // Each release uses its predecessor as its base.
     let field = PRIVATE.replace(
         "{title:string}\n",
         "{title:string; done:Default<boolean,false>}\n",
     );
     assert_ne!(field, PRIVATE);
     release_code(&s, root, &source, lineage, 2, &field);
+    s.wake(&source, lineage, &json!({"current":1}));
+    private(&s, &app);
     let index = field.replace("s.items.map", "s.items.filter(i=>i.title === 'first').map");
     assert_ne!(index, field);
     let last = release_code(&s, root, &source, lineage, 3, &index);
@@ -261,7 +273,12 @@ fn a_follow_tries_a_release_again_that_an_earlier_comparison_refused() {
     let (source, space, first) = follower(&s, root, CODE, "everyone");
     let lineage = first["lineage"].as_str().unwrap();
     s.wake(&source, lineage, &json!({"current":1}));
-    release(&s, root, &source, lineage, 2);
+    drop(s);
+
+    // Publish with the follower closed so it cannot take the release before
+    // the fixture records the refusal.
+    let s = Server::start(root, &cli);
+    release(&s, root, &s.address(&source), lineage, 2);
     drop(s);
 
     let catalog = Store::open(database(root, &source)).unwrap();
@@ -274,7 +291,9 @@ fn a_follow_tries_a_release_again_that_an_earlier_comparison_refused() {
     catalog.park().unwrap();
     for (comparison, state) in [(COMPARISON, "refused"), (COMPARISON - 1, "current")] {
         let mut db = Store::open(database(root, &space)).unwrap();
-        let id = db.list_follows().unwrap()[0].follow_id;
+        let follow = db.list_follows().unwrap()[0];
+        assert_eq!(follow.installed_number, 1);
+        let id = follow.follow_id;
         let refusal = Refusal {
             reason: "guard".into(),
             changes: None,
