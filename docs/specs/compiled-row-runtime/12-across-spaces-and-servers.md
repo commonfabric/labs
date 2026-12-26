@@ -132,6 +132,15 @@ cross-space queries (D51).
   unavailable to its reader in the same way, and what surrounds it stays. Where
   an instance takes some of its fields from another one that the limit leaves
   out, only these fields are unavailable.
+  A read can use the result for an instance again on every path that would
+  give the same result. A cycle or the number of levels that are left can make
+  results differ. A read does not follow the references of an instance to
+  others in its space if the values that its reader takes do not depend on
+  them. A read follows at most 16,384 references of instances other than its
+  page, also counting those that lead to a result it uses again. A reference
+  beyond that is unavailable with reason `Error`. A read that uses results
+  again shows at least what it would show without that, with the same values.
+  How much more it shows is not promised.
 - **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
   edges stay parked when an upstream space commits (SERVER-62). When a
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,

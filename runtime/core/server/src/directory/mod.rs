@@ -318,6 +318,9 @@ fn compact(schedule: &mut ParkSchedule) {
 }
 
 pub(crate) mod application;
+#[doc(hidden)]
+#[cfg(feature = "measure")]
+pub use application::COMPOSITIONS;
 pub use application::{Child, attach};
 mod calls;
 pub mod catalog;

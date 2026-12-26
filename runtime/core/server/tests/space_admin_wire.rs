@@ -6644,6 +6644,8 @@ mod editor_page_instances;
 mod given_records;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/linked_notes.rs"]
+mod linked_notes;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]

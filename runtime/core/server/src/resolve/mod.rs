@@ -127,6 +127,8 @@ pub(crate) struct Passed<T> {
     /// The wrapper whose input the reader may not read, if the path ends there.
     /// Only `Live::member_owner` states it.
     pub hidden: Option<T>,
+    /// The wrappers that the path goes through.
+    pub path: std::collections::BTreeSet<Identifier>,
 }
 
 impl<'a> ExportPath<'a> {
@@ -152,6 +154,7 @@ impl<'a> ExportPath<'a> {
             owner,
             label: self.label,
             hidden: None,
+            path: self.seen,
         }
     }
 

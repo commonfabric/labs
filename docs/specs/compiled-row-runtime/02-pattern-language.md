@@ -1248,7 +1248,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `members()` does (SPACE-21, LANG-129). A `sender` result and the `refused` result
   for a viewer with no role (XSPACE-56) are confidential to the viewer.
   With a reference, the role and the space label come from the space
-  the reference names. If its label is unavailable, the result stays
+  the reference names. A reference shows at most the role that the session's
+  delegation allows. If its label is unavailable, the result stays
   confidential to the viewer. The reference's own label joins the result
   in every case. A call in a handler or in a rule is a compile error.
   What a principal may send is the role its verb declares

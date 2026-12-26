@@ -151,6 +151,15 @@ fn unfit_line(reader: PlanHash, provider: PlanHash) -> String {
     )
 }
 
+/// Reports that a read reached the most instances that it may compose, so that
+/// the references beyond them are unavailable. The page shows only gaps.
+pub(crate) fn left_out(instance: &[u8; 32], limit: usize) {
+    eprintln!(
+        "Instances left out instance={} limit={limit}",
+        crate::auth::redacted_space(instance)
+    );
+}
+
 /// Reports a wish for another type than the one on offer (VIEW-79). The page
 /// shows only a gap. The line has the input's number and not the wished name,
 /// because not everyone who reads the log may read the pattern's source.

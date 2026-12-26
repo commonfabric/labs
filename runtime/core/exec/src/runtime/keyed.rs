@@ -612,6 +612,21 @@ fn removing_a_staged_row_releases_its_key_label_but_keeps_the_order_observation(
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn projection_bytes_charge_the_values_of_other_instances() {
+    use commonfabric_core_ir::{identity::Id, plan::InterfaceId};
+
+    const MIB: usize = 1024 * 1024;
+    let mut world = World::default();
+    let empty = world.projection_bytes();
+    let public = LabelDictionary::new().public();
+    let value = Datum::new(Value::Bytes(Bytes(vec![0; MIB])), public);
+    let member = (Id::from_bytes([1; 32]), InterfaceId(0), None);
+    world.member_values.insert(member, value);
+    assert!(world.projection_bytes() >= empty + MIB);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn projection_bytes_charge_both_owned_copies_of_long_index_keys() {
     use commonfabric_core_ir::identity::Id;
 

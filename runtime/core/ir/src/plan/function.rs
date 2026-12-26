@@ -667,6 +667,36 @@ impl Block {
         used
     }
 
+    /// Reads an export of the instance that a handle names, or its availability.
+    fn reads_member_export(&self) -> bool {
+        self.contains_op(|op| {
+            matches!(
+                op,
+                Operation::Library { op, .. }
+                    if matches!(
+                        op.member_parts(),
+                        Some((
+                            LibraryOpId::MEMBER_VALUE
+                                | LibraryOpId::MEMBER_UNAVAILABLE
+                                | LibraryOpId::MEMBER_SYNCING
+                                | LibraryOpId::MEMBER_QUERY
+                                | LibraryOpId::MEMBER_WINDOW,
+                            _,
+                            _,
+                        ))
+                    )
+            )
+        })
+    }
+
+    /// Reads anything that the instance that a handle names provides. That
+    /// includes parts of an export and whether the instance can be drawn.
+    fn reads_member(&self) -> bool {
+        self.contains_op(
+            |op| matches!(op, Operation::Library { op, .. } if op.member_parts().is_some()),
+        )
+    }
+
     pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {
         let mut pending = vec![self];
         while let Some(block) = pending.pop() {
@@ -883,22 +913,88 @@ impl ExecutablePlan {
             .requires
             .values()
             .any(|contract| !contract.outputs.is_empty() || contract.has_member_queries())
-            && self.functions.iter().any(|f| {
-                f.body.contains_op(|op| {
-                    matches!(
-                        op,
-                        Operation::Library { op, .. }
-                            if matches!(
-                                op.member_parts(),
-                                Some((
-                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE | LibraryOpId::MEMBER_SYNCING | LibraryOpId::MEMBER_QUERY | LibraryOpId::MEMBER_WINDOW,
-                                    _,
-                                    _,
-                                ))
-                            )
-                    )
-                })
+            && self.functions.iter().any(|f| f.body.reads_member_export())
+    }
+
+    /// Whether one of `views`, or a view that it reads, reads an export of an
+    /// instance that a row names or an input holds, or whether that export is
+    /// available.
+    pub fn shows_member_exports(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
+        (!self.interface.member_inputs.is_empty() || self.reads_member_exports())
+            && self.reaches_member(
+                views,
+                |input| self.interface.member_inputs.contains_key(input),
+                Block::reads_member_export,
+            )
+    }
+
+    /// Whether one of `views`, or a view that it reads, reads anything that an
+    /// instance provides that a row names or an input holds. The viewer's role
+    /// in that instance does not count. `passed` tells the inputs that hold
+    /// such an export. Only the lock of a plan names all of them.
+    pub fn reads_through_references(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+    ) -> bool {
+        self.reaches_member(views, passed, Block::reads_member)
+    }
+
+    /// Whether `views` read an input that `passed` accepts, or reach a function
+    /// that `reads` accepts.
+    fn reaches_member(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+        reads: impl Fn(&Block) -> bool,
+    ) -> bool {
+        let mut shown = false;
+        let mut pending = Vec::from_iter(views);
+        let mut seen = PlanKeys::new();
+        let mut functions = PlanKeys::new();
+        while let Some(id) = pending.pop() {
+            if let Some(view) = self.views.get(&id)
+                && seen.insert(id)
+                && let Some(query) = self.queries.get(&view.query)
+            {
+                let mut read = |inputs: &PlanKeys<ViewInput>| {
+                    for input in inputs.iter() {
+                        match input {
+                            ViewInput::View { view } => pending.push(*view),
+                            ViewInput::Binding { input } => shown |= passed(input),
+                            _ => {}
+                        }
+                    }
+                };
+                read(&view.inputs);
+                let walk = query.walk_dependencies(self, |query, _| read(&query.inputs));
+                functions.extend(walk.functions);
+            }
+        }
+        shown
+            || self.reachable(functions).is_some_and(|functions| {
+                let mut functions = functions.iter();
+                functions.any(|id| reads(&self.functions[id.0 as usize].body))
             })
+    }
+
+    /// `functions` with every function that they call, also through a query.
+    pub fn reachable(
+        &self,
+        functions: impl IntoIterator<Item = FunctionId>,
+    ) -> Option<PlanKeys<FunctionId>> {
+        let mut pending = Vec::from_iter(functions);
+        let mut seen = PlanKeys::new();
+        while let Some(id) = pending.pop() {
+            if seen.insert(id) {
+                let function = self.functions.get(id.0 as usize)?;
+                pending.extend(&function.calls);
+                for query in &function.effects.reads.queries {
+                    pending.extend(self.queries.get(query)?.dependencies(self).functions);
+                }
+            }
+        }
+        Some(seen)
     }
 }
 
