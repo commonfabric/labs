@@ -370,6 +370,8 @@ async function browserRuntime(
   }
   let stopped = false;
   let ending = false;
+  // Ends the browser's question before the person leaves the page.
+  let stopAsking = () => {};
   // Whether the page has had content since it was last opened from the start.
   let shown = false;
   // The number of times that the page has lost its connection.
@@ -530,9 +532,14 @@ async function browserRuntime(
 
   /** Shows why the session has ended, after it has saved its actions. */
   function endPage(reason: string) {
+    // The person has given up the actions that could not be saved.
+    if (!session.kept) stopAsking();
     // The tab keeps an open invitation, so a join page shows it again.
     const reopens = current || hasPendingInvitation();
-    const reconnect = () => location.reload();
+    const reconnect = () => {
+      stopAsking();
+      location.reload();
+    };
     showEnd(reason, session.kept, reopens ? reconnect : undefined);
   }
 
@@ -805,7 +812,7 @@ async function browserRuntime(
         () => document.querySelector(".row-shell") ?? document.body,
         report,
       );
-      const stopAsking = askBeforeLeaving(
+      stopAsking = askBeforeLeaving(
         session,
         () =>
           isConnected() && !holdsWrites(primary.socket) &&
@@ -1089,6 +1096,7 @@ async function browserRuntime(
         document.body.replaceChildren();
       },
       replace(build) {
+        stopAsking();
         const resume = current
           ? location.href
           : rowLocation(new URL(location.href), {

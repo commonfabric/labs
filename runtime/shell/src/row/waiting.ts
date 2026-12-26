@@ -267,18 +267,17 @@ export function showWaiting(
  * Lets the browser ask a person who leaves the page while it holds a change
  * that the server does not have. The change would be lost with the page.
  * `received` says whether the server has everything that the session has sent.
- * It listens only while changes wait. The returned function ends this.
+ * It listens only while changes wait. The returned function ends this, for a
+ * page that loads itself again and keeps the changes.
  */
 export function askBeforeLeaving(
-  session: Pick<RowSession, "waiting" | "watch" | "hasUnsent" | "paused">,
+  session: Pick<RowSession, "waiting" | "watch" | "hasUnsent">,
   received: () => boolean,
   page: Pick<EventTarget, "addEventListener" | "removeEventListener"> =
     globalThis,
 ) {
   function ask(event: Event) {
-    // An update of the page stores the changes before it loads the page again,
-    // and the session is paused then. The server runs what it has received.
-    if (session.paused) return;
+    // The server runs what it has received.
     if (session.hasUnsent || !received()) event.preventDefault();
   }
 

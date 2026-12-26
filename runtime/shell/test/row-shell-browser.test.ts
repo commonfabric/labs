@@ -458,6 +458,26 @@ function failStorage(page: Page) {
   });
 }
 
+/**
+ * Dismisses each question of the browser on the page, and records it. `close`
+ * tries to close the page and returns once the browser has asked.
+ */
+function browserQuestions(page: Page) {
+  const asked: string[] = [];
+  page.on("dialog", (dialog) => {
+    asked.push(dialog.type());
+    dialog.dismiss().catch(() => {});
+  });
+  return {
+    asked,
+    async close() {
+      const question = page.waitForEvent("dialog");
+      await page.close({ runBeforeUnload: true });
+      await question;
+    },
+  };
+}
+
 /** Waits until the server has answered every action made on the page. */
 function settled(page: Page) {
   return page.evaluate(() =>
@@ -1436,6 +1456,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         async (page) => {
           const input = page.locator("cf-input input");
           await input.waitFor();
+          const questions = browserQuestions(page);
           let events: string[] = [];
           let withheld: PromiseWithResolvers<() => void> | undefined;
           let blocked = false;
@@ -1500,6 +1521,9 @@ describe("directory instances", { ignore: unavailable }, () => {
           blocked = true;
           end();
           await page.getByText("Session ended (authority).").waitFor();
+          // The kept action goes with the tab.
+          await page.getByText("1 change is kept in this tab").waitFor();
+          await questions.close();
           // The server still refuses this client.
           await page.getByRole("button", { name: "Reconnect" }).click();
           await page.getByText("Session ended (authentication).").waitFor();
@@ -1508,6 +1532,8 @@ describe("directory instances", { ignore: unavailable }, () => {
           const item = page.locator('p:text-is("Milk")');
           await item.waitFor();
           expect(await item.count()).toBe(1);
+          // Reconnect keeps the action, so the browser asks nothing.
+          expect(questions.asked).toEqual(["beforeunload"]);
           const [id] = events;
           expect(events).toEqual(received ? [id] : [id, id]);
           await page.reload();
@@ -1657,6 +1683,7 @@ describe("directory instances", { ignore: unavailable }, () => {
         async (page) => {
           const input = page.locator("cf-input input");
           await input.waitFor();
+          const questions = browserQuestions(page);
           const instance = page.url().split("cfrow1:")[1];
           const socket = new URL("/ws", page.url());
           socket.protocol = "ws:";
@@ -1720,6 +1747,7 @@ describe("directory instances", { ignore: unavailable }, () => {
             const actions = dialog.getByRole("listitem");
             expect(await actions.count()).toBe(1);
             expect(await actions.textContent()).toContain(instance);
+            await questions.close();
             await dialog.getByRole("button", {
               name: "Continue without saving",
             })
@@ -1742,6 +1770,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           await input.waitFor();
           if (stored) await milk.waitFor();
           expect(await milk.count()).toBe(stored ? 1 : 0);
+          expect(questions.asked).toEqual(stored ? [] : ["beforeunload"]);
         },
       );
     });

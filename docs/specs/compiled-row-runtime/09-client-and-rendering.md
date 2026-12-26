@@ -447,6 +447,10 @@ states what a committed outcome and a refusal carry:
   views. Events beyond that are lost with the page, and so are those that wait
   after a `busy` and those without a connection. While the page holds such an
   event of a person, the shell lets the browser ask them before they leave.
+  It also does so after the session has ended, because the events that the
+  client keeps for the next session go with the tab. The browser does not ask
+  when the client loads the page again and keeps the events, or when the person
+  has chosen to go on without the events that could not be saved.
 - **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
   when a space is over its memory budget, or when a space that the view
   reads, such as the viewer's home, is in use or cannot be read at the
