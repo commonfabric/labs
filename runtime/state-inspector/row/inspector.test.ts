@@ -94,7 +94,11 @@ describe("Compiled space inspection", () => {
     expect(versions.map((version) => version.admittedBy)).toEqual([
       "owner",
       "server",
+      "owner",
+      "owner",
     ]);
+    expect(versions[3].plan).toBe(versions[1].plan);
+    expect(versions[3].bundle).toBe(versions[1].bundle);
     expect(versions[1].bundle).toBe(versions[0].bundle);
     expect(versions[1].plan).not.toBe(versions[0].plan);
     const result = new Deno.Command(fixture, { args: [data.file, "--follow"] })

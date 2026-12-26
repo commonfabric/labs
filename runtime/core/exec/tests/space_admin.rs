@@ -2457,7 +2457,7 @@ fn the_server_installs_what_it_compiled_from_the_running_bundle() {
         let result = save(&mut space, session(OWNER), request, p, "main");
         result.map_err(|error| format!("{error:?}"))
     };
-    let Ok(SaveResult::Saved(third)) = save_from_first(3, &handler(1)) else {
+    let Ok(SaveResult::Saved(third, ..)) = save_from_first(3, &handler(1)) else {
         panic!()
     };
     let late = save_from_first(4, &handler(3)).unwrap_err();
@@ -2539,6 +2539,7 @@ fn a_space_keeps_the_last_try_for_the_plan_that_runs() {
     for refused in [None, Some("main.ts does not compile".into())] {
         let entry = Recompile {
             plan: first.plan_hash,
+            bundle: first.bundle_id.unwrap(),
             build: "a build".into(),
             starts: 3,
             time_ms: 5,
@@ -2549,6 +2550,14 @@ fn a_space_keeps_the_last_try_for_the_plan_that_runs() {
         space = f.open();
         assert_eq!(space.recompile(LINEAGE).unwrap(), Some(entry));
     }
+
+    // A source edit can keep the executable. The new source has no refusal.
+    let edited = install(&mut space, 5, &handler(1), "edited");
+    assert_eq!(edited.plan_hash, first.plan_hash);
+    assert_ne!(edited.bundle_id, first.bundle_id);
+    drop(space);
+    space = f.open();
+    assert_eq!(space.recompile(LINEAGE).unwrap(), None);
 
     // The entry says nothing of the next plan, also after a removal.
     install(&mut space, 2, &handler(2), "main");

@@ -396,7 +396,10 @@ pub fn writer_updates(
         let mut item = json!({"lineage":hex(&saved.lineage.0),"revision":position(saved.revision),
             "batch":position(saved.position),"owner":did(saved.actor.0),
             "priorPlan":hex(&prior.0),"plan":hex(&saved.plan_hash.0),"admittedBy":"owner"});
-        if let Some(link) = release {
+        if saved.actor == commonfabric_core_store::history::HOST {
+            item["admittedBy"] = json!("server");
+            item["owner"] = Json::Null;
+        } else if let Some(link) = release {
             item["admittedBy"] = json!(release_admission(link.owner_applied));
             item["recordDigest"] = json!(hex(&link.record));
             // For a follow the saved actor is the issuer. Only a link

@@ -18,10 +18,7 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::InstalledPlan;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value as Json, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    error::Error,
-};
+use std::{collections::BTreeMap, error::Error};
 
 mod following;
 mod sections;
@@ -148,7 +145,7 @@ fn main() -> Result<()> {
     let writer_updates;
     let mut worker_links = BTreeMap::new();
     // Who installed each upgrade: the server, or a person.
-    let mut installers = BTreeMap::<_, BTreeSet<bool>>::new();
+    let mut installers = BTreeMap::<_, Vec<bool>>::new();
     let mut creators = BTreeMap::new();
     let mut active = None;
     let store = if store.space_genesis()?.is_some() {
@@ -169,13 +166,19 @@ fn main() -> Result<()> {
         }
         let actor = PrincipalId(owner);
         writer_updates = following::writer_updates(&space, actor)?;
-        for (_, saved) in space
-            .installations(actor)
-            .map_err(|_| "Missing installation history")?
-        {
-            let version = (saved.lineage.0, saved.plan_hash.0, saved.bundle_id);
-            let by_server = saved.actor == HOST;
-            installers.entry(version).or_default().insert(by_server);
+        // Source history has one entry for adjacent saves of the same
+        // plan. A follow has its own log, so a server compile of a release
+        // can be the first source entry of its lineage.
+        let mut latest = BTreeMap::new();
+        for (saved, _) in SpaceInstance::worker_approvals(space.store())? {
+            let lineage = saved.lineage.0;
+            let plan = saved.plan_hash.0;
+            if latest.insert(lineage, plan) != Some(plan) {
+                installers
+                    .entry((lineage, plan))
+                    .or_default()
+                    .push(saved.actor == HOST);
+            }
         }
         for item in space
             .lineages(actor)
@@ -243,12 +246,9 @@ fn main() -> Result<()> {
                         .and_then(Vec::pop);
                     let mut entry = json!({"lineage":lineage, "position":position,
                         "plan":hex(&plan.0),"bundle":hex(&bundle), "writerChanges":null});
-                    let version = (p.header.lineage.0, plan.0, Some(bundle));
-                    if let Some(by_server) = installers.get(&version)
-                        && by_server.contains(&true)
-                    {
-                        let both = by_server.contains(&false);
-                        entry["admittedBy"] = json!(if both { "unknown" } else { "server" });
+                    let version = (p.header.lineage.0, plan.0);
+                    if installers.get_mut(&version).and_then(Vec::pop) == Some(true) {
+                        entry["admittedBy"] = json!("server");
                     }
                     if let Some(record) = record {
                         entry["writerChanges"] = record["writerChanges"].clone();

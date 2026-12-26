@@ -40,7 +40,7 @@ enum Stopped {
     Gone,
     /// The gate refused the space and may admit it later.
     Refused,
-    Unanswered(Recompile),
+    Unanswered(Option<Duration>),
     Failed(Box<dyn std::error::Error + Send + Sync>),
 }
 
@@ -163,8 +163,10 @@ fn offers(actions: Vec<(u64, Action)>, plan: Hash) -> bool {
 fn last(live: &Live, running: &Saved) -> HostResult<Recompile> {
     let last = live.core.recompile(running.lineage)?;
     let last = last.filter(|last| last.build == build());
+    let bundle = running.bundle_id.ok_or("Missing bundle")?;
     Ok(last.unwrap_or_else(|| Recompile {
         plan: running.plan_hash,
+        bundle,
         build: build(),
         starts: 0,
         time_ms: 0,
@@ -188,6 +190,8 @@ fn wait(last: &Recompile) -> Option<Duration> {
     if left < Duration::from_secs(1) {
         return Some(Duration::ZERO);
     }
+    // LIFE-99 schedules the second and third tries in an open space.
+    // A later opening checks the day-long delay against the stored start.
     (left <= WAITS[1]).then_some(left)
 }
 
@@ -260,7 +264,7 @@ async fn replace(
                 }
                 left = Duration::ZERO;
             }
-            Err(Stopped::Unanswered(last)) => match wait(&last) {
+            Err(Stopped::Unanswered(delay)) => match delay {
                 Some(wait) => left = wait,
                 None => return Ok(()),
             },
@@ -295,7 +299,9 @@ async fn ask(dir: &Arc<Shared>, space: SpaceId, running: Saved) -> Result<Compil
     let begun = in_turn(dir, turn, running, move |live| begin(live, &running));
     let begun = begun.await.map_err(Stopped::Failed)?;
     let (request, entry) = begun.ok_or(Stopped::Gone)?;
-    compile(rt, request).await.ok_or(Stopped::Unanswered(entry))
+    compile(rt, request)
+        .await
+        .ok_or_else(|| Stopped::Unanswered(wait(&entry)))
 }
 
 /// Counts a start and returns the new entry, or nothing where none is due.

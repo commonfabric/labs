@@ -434,8 +434,8 @@ source with the plan.
   evidence that a value carries names no plan and no handler. The forms that
   LABEL-126 describes for both are not built.
 
-  The space records for the lineage which compiler version tried, and why the
-  try gave no plan. If the source does not compile, or the space does not take
+  The space records for the lineage which plan and source bundle the compiler
+  tried, which compiler version tried, and why the try gave no plan. If the source does not compile, or the space does not take
   the result, the same compiler version does not try again.
 
   A try can also end without a lasting result. The compile took too long, or

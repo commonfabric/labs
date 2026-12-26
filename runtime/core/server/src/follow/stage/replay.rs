@@ -68,9 +68,15 @@ pub(in crate::directory::follow) fn lacks_releases(
     let Some(f) = active(live, lineage)?.filter(|f| f.installed_number > 0) else {
         return Ok(false);
     };
-    let records = live.core.store().list_upgrade_records(f.follow_id)?;
+    Ok(missing_releases(live, &f)?.is_some())
+}
+
+/// Returns the signed history of this follow if its last installation is
+/// missing. A restore replays the same records that it checked.
+fn missing_releases(live: &Live, follow: &Follow) -> HostResult<Option<Vec<SignedStatement>>> {
+    let records = live.core.store().list_upgrade_records(follow.follow_id)?;
     let head = records.last().ok_or("Missing upgrade record")?.digest()?;
-    Ok(!api::has_release_link(live.core.store(), head)?)
+    Ok((!api::has_release_link(live.core.store(), head)?).then_some(records))
 }
 
 /// One executable can come from different source bundles.
@@ -244,10 +250,9 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         return Ok(());
     };
     let lineage = LineageId(key.lineage);
-    if !lacks_releases(live, lineage)? {
+    let Some(records) = missing_releases(live, &f)? else {
         return Ok(());
-    }
-    let records = live.core.store().list_upgrade_records(f.follow_id)?;
+    };
     let present = api::release_links(live.core.store())?
         .into_iter()
         .map(|l| l.record)

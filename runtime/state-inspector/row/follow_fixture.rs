@@ -108,7 +108,7 @@ pub fn recompiled(file: &str) -> Result<(), Box<dyn std::error::Error>> {
         acts_for: false,
     };
     let first = space.save(session, request, || Ok(compiled(&old, "1", None)));
-    let SaveResult::Saved(first) = first.map_err(|e| format!("{e:?}"))? else {
+    let SaveResult::Saved(first, ..) = first.map_err(|e| format!("{e:?}"))? else {
         return Err("The first version was not saved".into());
     };
     let second = compiled(&new, "2", Some((first.bundle_id, &lock)));
@@ -116,8 +116,25 @@ pub fn recompiled(file: &str) -> Result<(), Box<dyn std::error::Error>> {
         .install_recompiled(first, &[2; 32], 12, second)
         .map_err(|e| format!("{e:?}"))?
         .map_err(|declined| declined.reason)?;
+    // The owner repeats the same transition with the same source. Only
+    // the first occurrence belongs to the server.
+    for (n, plans) in [(3, &old), (4, &new)] {
+        let again = SaveRequest {
+            client_event_id: &[n; 16],
+            condition: SaveCondition::None,
+            now_ms: i64::from(n) + 10,
+            ..request
+        };
+        let saved = space.save(session, again, || {
+            Ok(compiled(plans, "2", Some((second.bundle_id, &lock))))
+        });
+        let SaveResult::Saved(..) = saved.map_err(|e| format!("{e:?}"))? else {
+            return Err("The repeated version was not saved".into());
+        };
+    }
     let last = Recompile {
         plan: second.plan_hash,
+        bundle: second.bundle_id.unwrap(),
         build: "3".into(),
         starts: 1,
         time_ms: 13,

@@ -30,6 +30,8 @@ pub fn outdated(plan: &ExecutablePlan) -> bool {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Recompile {
     pub plan: PlanHash,
+    /// Different source bundles can give the same executable.
+    pub bundle: [u8; 32],
     /// Names the compiler and the rules of this try. A try under another name
     /// can end differently.
     pub build: String,
@@ -78,7 +80,14 @@ impl super::SpaceInstance {
             return Err(INVALID);
         };
         let plan = PlanHash(plan.as_slice().try_into().map_err(|_| INVALID)?);
-        if self.running(lineage).map(|saved| saved.plan_hash) != Some(plan) {
+        let bundle = match row.fields.get(&6) {
+            Some(Value::Bytes(bytes)) => bytes.as_slice().try_into().map_err(|_| INVALID)?,
+            // A try without a bundle cannot establish a refusal of this source.
+            None => return Ok(None),
+            _ => return Err(INVALID),
+        };
+        let current = self.running(lineage);
+        if current.map(|s| (s.plan_hash, s.bundle_id)) != Some((plan, Some(bundle))) {
             return Ok(None);
         }
         let (Some(&Value::Number(starts)), Some(&Value::Int(time_ms))) =
@@ -88,6 +97,7 @@ impl super::SpaceInstance {
         };
         Ok(Some(Recompile {
             plan,
+            bundle,
             build: text(2)?.ok_or(INVALID)?,
             starts,
             time_ms,
@@ -118,6 +128,7 @@ impl super::SpaceInstance {
         if let Some(reason) = &entry.refused {
             row.fields.insert(5, text(reason));
         }
+        row.fields.insert(6, Value::Bytes(entry.bundle.to_vec()));
         let mut rows = projection::load(self.store(), RECOMPILES)?;
         rows.insert(lineage.0, row);
         self.store
@@ -165,7 +176,7 @@ impl super::SpaceInstance {
             error => error,
         });
         match saved {
-            Ok(SaveResult::Saved(saved)) => Ok(Ok(saved)),
+            Ok(SaveResult::Saved(saved, ..)) => Ok(Ok(saved)),
             Ok(_) => Err(INVALID.into()),
             Err(AdminError::Save(reason)) => Ok(Err(Declined {
                 for_now: matches!(

@@ -141,6 +141,7 @@ fn each_further_start_waits_longer() {
     let left = |starts, ago: Duration| {
         wait(&Recompile {
             plan: PlanHash([1; 32]),
+            bundle: [2; 32],
             build: build(),
             starts,
             time_ms: now() as i64 - ago.as_millis() as i64,
