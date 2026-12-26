@@ -225,6 +225,8 @@ with it.
   an event adds (DATA-17), so a list can have a `push` in both branches of an
   `if`. Another `push` changes neither the entry in the lock nor a row that
   exists.
+  All places in a handler that create one pattern, bind its inputs or read its
+  result are one site in the same way, named by the handler and the pattern.
 
   A lock can also number these sites by their order. Such a lock says
   which entry a site continues only together with the source that it was made
@@ -281,7 +283,7 @@ struct Plan {
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, which is a principal or that of an issue (VIEW-90), and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
-| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query | Instance creation, the executor |
+| Sub-plan uses | For each site that applies a sub-pattern: the sub-plan's hash, or for a site that applies a pattern reference its interface and where it reads the reference (PLAN-88), the bindings of its inputs, and whether it is applied once or per row of a query. A value library that a handler uses in several places has bindings here only if all of them pass the same ones. An instance that a handler creates or binds has none here, because the operation in the handler holds them | Instance creation, the executor |
 | Policies | The portable policy representation of every declaration | The kernel |
 | Label derivations | For each operator output column, each element's existence, each handler write, each effect request, and each function result: an expression over the labels of its inputs | The verifier, the executor |
 | Interface | What the plan exports and what it costs | Binding, installation, the gates |

@@ -2291,6 +2291,58 @@ async fn a_private_root_publishes_only_to_its_reader() {
     server.stop().await;
 }
 
+/// A handler can create a pattern in several places, but one event creates one
+/// instance.
+#[tokio::test]
+async fn an_event_that_creates_two_instances_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let source = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Shown = {name:string};
+export const Shop = pattern((s:PatternState<Shown>)=>({name:s.name,[UI]:<p>{s.name}</p>}));
+type State = {shops:Default<{shop:InstanceRef<Shown>}[],[]>};
+const one = handler<void,State>((_,s)=>{
+    const shop:InstanceRef<Shown> = Shop({name:"first"});
+    s.shops.push({shop});
+});
+const two = handler<void,State>((_,s)=>{
+    const shop:InstanceRef<Shown> = Shop({name:"second"});
+    s.shops.push({shop});
+    const other:InstanceRef<Shown> = Shop({name:"third"});
+    s.shops.push({shop:other});
+});
+export const Page = pattern((s:PatternState<State>)=>({
+    one:one(s), two:two(s), names:s.shops.map(row=>({name:row.shop.name}))
+}));
+"#;
+    let page = pattern(&mut owner, space, source, 1).await;
+    let app = instance(&mut owner, space, &page, 2, &[]).await;
+    invoke_unit(&mut owner, app, "one", 3).await;
+    let names = page.views.active["entry#Page.names"];
+    let before = rows(&mut owner, app, names, None).await;
+    assert_value(&before, text("first"));
+    let call = unit_event(&mut owner, app, "two", 4).await;
+    let reply = invoke(&mut owner, call).await;
+    let Outcome::Refused { reason } = &reply.outcomes[0].kind else {
+        panic!("{reply:?}")
+    };
+    let unsupported = ReasonClass::Unsupported(Unsupported::Instance);
+    assert_eq!(reason.class(), unsupported);
+    assert_eq!(ids(&rows(&mut owner, app, names, None).await), ids(&before));
+    server.stop().await;
+    let data = sharded_path(&dir.path().join("directory/data"), space.0);
+    let database = rusqlite::Connection::open(data.join("space.sqlite")).unwrap();
+    let query = "SELECT count(*) FROM instances WHERE id<>?";
+    let made: i64 = database
+        .query_row(query, [app.1.as_slice()], |row| row.get(0))
+        .unwrap();
+    // The instance of the page is not counted.
+    assert_eq!(made, 1);
+}
+
 /// The stored labels restrict nobody, so only the root's plan can withhold the
 /// title.
 #[tokio::test]

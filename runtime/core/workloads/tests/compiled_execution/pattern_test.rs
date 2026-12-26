@@ -1208,3 +1208,77 @@ export const records=test("records",t=>{
     );
     assert_eq!(report.kind, ResultKind::Passed, "{report}");
 }
+
+#[test]
+fn a_handler_creates_one_pattern_in_several_places() {
+    let report = run(
+        r#"import {pattern,handler,type PatternState,type Default,type InstanceRef,type Verb,UI} from "@commonfabric/pattern-language";
+type Shown={name:string;goods:string[]};
+type Shelf={name:string;stock:Default<{good:string}[],[]>};
+export const Shop=pattern((s:PatternState<Shelf>)=>({
+    name:s.name,goods:s.stock.map(row=>row.good),[UI]:<p>{s.name}</p>,
+}));
+type State={shops:Default<{shop:InstanceRef<Shown>}[],[]>};
+const open=handler<{name:string},State>(({name},s)=>{
+ const small=()=>{
+  const shop:InstanceRef<Shown>=Shop({name:`${name}, small`,stock:[{good:"tea"}]});
+  s.shops.push({shop});
+ };
+ if (name==="bakery") {
+  const shop:InstanceRef<Shown>=Shop({name,stock:[{good:"bread"},{good:"rolls"}]});
+  s.shops.push({shop});
+ } else if (name==="kiosk") {
+  small();
+ } else {
+  const shop:InstanceRef<Shown>=Shop({name});
+  s.shops.push({shop});
+ }
+});
+export default pattern((s:PatternState<State>):{open:Verb<{name:string}>;shops:{name:string;goods:string[]}[]}=>({
+    open:open(s),shops:s.shops.map(row=>({name:row.shop.name,goods:row.shop.goods})),
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const shops=test("shops",t=>{
+ const a=t.owner("ada");
+ const p=P({});
+ return [
+  a.sends(p.open,{name:"bakery"}),
+  a.sees(p.shops,[{name:"bakery",goods:["bread","rolls"]}]),
+  a.sends(p.open,{name:"kiosk"}),
+  a.sends(p.open,{name:"bank"}),
+  a.sees(p.shops,[
+   {name:"bakery",goods:["bread","rolls"]},{name:"kiosk, small",goods:["tea"]},{name:"bank",goods:[]},
+  ]),
+ ];
+});"#,
+        42,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
+
+#[test]
+fn a_handler_uses_one_value_library_in_several_places() {
+    let report = run(
+        r#"import {pattern,handler,type PatternState,type Default,type Verb} from "@commonfabric/pattern-language";
+const Scale=pattern((s:PatternState<{by:number}>)=>({result:s.by-3}));
+type State={ns:Default<number[],[]>;ends:Default<number[],[]>};
+const sort=handler<void,State>((_,s)=>{
+ const least=s.ns.toSorted((a,b)=>(a-b)*Scale({by:4}).result).at(0)??0;
+ const most=s.ns.toSorted((a,b)=>(a-b)*Scale({by:2}).result).at(0)??0;
+ s.ends=[least,most];
+});
+export default pattern((s:PatternState<State>):{sort:Verb<void>;ends:number[]}=>({sort:sort(s),ends:s.ends}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import P from "./main.tsx";
+export const ends=test("ends",t=>{
+ const a=t.owner("ada");
+ const p=P({ns:[5,9,2]});
+ return [a.sends(p.sort,undefined),a.sees(p.ends,[2,9])];
+});"#,
+        42,
+        None,
+    );
+    assert_eq!(report.kind, ResultKind::Passed, "{report}");
+}
