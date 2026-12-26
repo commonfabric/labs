@@ -294,7 +294,11 @@ export declare function myRole(
   ref?: object,
 ): "sender" | "reader" | "writer" | "owner";
 
-/** Reads the current entries in the space containing the reference or this instance. */
+/**
+ * Reads the current entries in the space containing the reference or this instance.
+ * A change of a role moves no entry. The order means nothing to a person, so sort
+ * the entries before you show them.
+ */
 export declare function members(ref?: object): readonly {
   readonly subject: Principal | undefined;
   readonly role: ReturnType<typeof myRole>;

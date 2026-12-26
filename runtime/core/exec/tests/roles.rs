@@ -107,3 +107,39 @@ fn member_projection_rechecks_row_and_field_labels_after_demotion_and_revocation
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A reader that asks for one page after the other must miss no member that
+/// stays (READ-21), so a change of a role moves no row.
+#[test]
+fn members_keep_their_places_when_a_role_changes() {
+    use commonfabric_core_exec::runtime::{MemberSnapshot, SpaceMember};
+    use commonfabric_core_kernel::LabelDictionary;
+
+    let member = |subject: Option<u8>, role| SpaceMember {
+        id: commonfabric_core_ir::identity::Id::from_bytes([subject.unwrap_or(9); 32]),
+        subject: subject.map(|n| [n; 32]),
+        role,
+    };
+    let labels = LabelDictionary::new();
+    let order = |entries: &[SpaceMember]| {
+        let snapshot = MemberSnapshot::new(entries, labels.public());
+        let rows = snapshot.rows.iter();
+        rows.map(|(id, _)| id.as_bytes()[0]).collect::<Vec<_>>()
+    };
+    let everyone = member(None, Role::Reader);
+    let before = [
+        everyone.clone(),
+        member(Some(3), Role::Owner),
+        member(Some(1), Role::Reader),
+        member(Some(2), Role::Writer),
+    ];
+    // The store lists the entry that changed last at the end.
+    let after = [
+        everyone,
+        member(Some(3), Role::Owner),
+        member(Some(2), Role::Writer),
+        member(Some(1), Role::Writer),
+    ];
+    assert_eq!(order(&before), [1, 2, 3, 9]);
+    assert_eq!(order(&after), order(&before));
+}

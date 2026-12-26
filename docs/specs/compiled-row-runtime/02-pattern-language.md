@@ -1254,10 +1254,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `undefined` in the `everyone` entry, and `role`, typed as `myRole` is.
   A row's identity is the entry's identifier
   ([SPACE-9](21-spaces-and-membership.md#members-and-roles)), so a list
-  keyed by it keeps a row's state while the entry's role changes. A
-  view, a derived value, a handler, and a rule read it as they read any
-  collection, each as its reader: the viewer in a view, and the acting
-  principal in a handler and in a rule. A commit that changes the member
+  keyed by it keeps a row's state while the entry's role changes. The
+  rows have a stable order: no change of a role moves a row, so a view of
+  them can be read in pages (READ-21). The order means nothing to a person,
+  and a pattern that shows members sorts them itself. A view, a derived
+  value, a handler, and a rule read it as they read any collection, each
+  as its reader: the viewer in a view, and the acting principal in a
+  handler and in a rule. A commit that changes the member
   relation is a change to it for every view, derived value, and rule
   that reads it. For a reader whose role in that space is below `reader`
   it is unavailable as `refused` (XSPACE-56), and a handler that reads

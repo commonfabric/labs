@@ -1818,8 +1818,7 @@ impl Live {
             let rows = nested.provider_rows.take().unwrap_or_default();
             let classes = nested.portable_classes(&rows)?;
             let entries = if reader.reads_space_members() {
-                let mut current = live.core.store().members().snapshot()?;
-                current.sort_unstable_by_key(|entry| entry.member.changed_at);
+                let current = live.core.store().members().snapshot()?;
                 Some(current.into_iter().map(Into::into).collect())
             } else {
                 None
