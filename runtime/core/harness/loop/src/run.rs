@@ -1575,7 +1575,7 @@ impl Run {
             let attempt = AttemptId(format!("{}-s{step}-a{number}", self.flight.run));
             self.model_destination(&attempt)?;
             let started = self.now();
-            let failed = match self.send(&attempt, number, Purpose::Step).await? {
+            let mut failed = match self.send(&attempt, number, Purpose::Step).await? {
                 Ok(mut response)
                     if response.calls.is_empty() && blank(response.text.as_deref()) =>
                 {
@@ -1610,6 +1610,19 @@ impl Run {
             let wait = failed
                 .retry_after_ms
                 .filter(|_| number < allowed && !self.flight.canceled.is_canceled());
+            let left = self.remaining_ms();
+            let wait = wait.filter(|wait| {
+                let fits = *wait < left;
+                if !fits {
+                    failed.message.push_str(&format!(
+                        " The wait before the next attempt is {} seconds, and the run has {} \
+                         seconds left.",
+                        wait.div_ceil(1000),
+                        left / 1000
+                    ));
+                }
+                fits
+            });
             let result = AttemptResult::Failed {
                 class: failed.class.clone(),
                 retried: wait.is_some(),

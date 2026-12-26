@@ -1116,6 +1116,70 @@ async fn t_agent_16_a_gateway_that_keeps_failing_ends_the_run_after_the_configur
     assert_eq!(world.script.seen().len(), 3);
 }
 
+#[tokio::test]
+async fn agent_17_a_wait_shorter_than_the_time_left_is_waited_for() {
+    let limit = profile().limits.elapsed_ms;
+    let world = World::new(profile(), vec![]);
+    world.script.push([fails_for(limit - 1), says("done")]);
+    let session = world.open("one").await;
+
+    let (report, ()) = tokio::join!(
+        world.turn(&session, vec![part(PromptRole::Context, "go")]),
+        async {
+            until(|| attempts(&world, &session), |seen| !seen.is_empty()).await;
+            world.clock.advance(limit - 2);
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(world.script.seen().len(), 1);
+            world.clock.advance(1);
+        }
+    );
+
+    assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+    assert_eq!(
+        attempts(&world, &session),
+        [(1, Some("gateway".into()), true), (2, None, false)]
+    );
+}
+
+#[tokio::test]
+async fn agent_17_a_wait_that_outlasts_the_run_fails_it_at_once_and_is_stated() {
+    let limit = profile().limits.elapsed_ms;
+    for wait in [limit, limit + 1, 24 * limit, u64::MAX] {
+        let world = World::new(profile(), vec![]);
+        world.script.push([fails_for(wait), says("done")]);
+        let session = world.open("one").await;
+
+        let (report, ()) = tokio::join!(
+            world.turn(&session, vec![part(PromptRole::Context, "go")]),
+            world.time_passes_in_a_wait(|| Some(session.clone())),
+        );
+
+        let failure = failure_of(&report.outcome);
+        assert_eq!(failure.class, Class::gateway());
+        assert_eq!(failure.limit, None);
+        assert_eq!(
+            failure.message,
+            format!(
+                "The gateway failed. The wait before the next attempt is {} seconds, and the run \
+                 has {} seconds left.",
+                wait.div_ceil(1000),
+                limit / 1000
+            )
+        );
+        assert_eq!(
+            failure.detail.as_deref(),
+            Some("the operator's detail of the gateway")
+        );
+        assert_eq!(world.script.seen().len(), 1);
+        assert_eq!(
+            attempts(&world, &session),
+            [(1, Some("gateway".into()), false)]
+        );
+    }
+}
+
 /// The attempts of a session's model requests: each one's number, the class
 /// it failed with, and whether the request was sent again.
 fn attempts(world: &World, session: &SessionId) -> Vec<(u32, Option<String>, bool)> {
