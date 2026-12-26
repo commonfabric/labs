@@ -4,7 +4,7 @@ use super::{Database, Error, Result, Row, Snapshot, from_bytes, rows, to_bytes};
 use crate::schema::{
     Column, Field, Index, RelationKey, Schema, Value, index_id, index_name, table,
 };
-use commonfabric_core_ir::plan::{ExecutablePlan, RelationId};
+use commonfabric_core_ir::plan::{ExecutablePlan, IntegrityExpr, PolicyDef, RelationId};
 use rusqlite::params;
 use std::collections::BTreeMap;
 
@@ -30,9 +30,16 @@ fn additive(previous: &Schema, schema: &Schema) -> bool {
             .all(|(id, field)| field.path.is_none() || previous.fields.contains_key(id))
 }
 
-// LIFE-6. A public literal needs an explicit public class so it cannot
-// inherit writer evidence from the old row. Other labels, packed values
-// and external blob references require a migration.
+fn needs_evidence(policy: &PolicyDef) -> bool {
+    policy.integrity != IntegrityExpr::None
+        || policy.authorship.is_some()
+        || policy.represented_principal.is_some()
+        || policy.authorized_writers.is_some()
+}
+
+// LIFE-6. A literal needs an explicit public class so it cannot inherit writer
+// evidence from the old row. Each read adds the rule of its field. A rule that
+// asks for evidence, a packed value and an external blob require a migration.
 fn column_defaults(
     plan: &ExecutablePlan,
     relation: RelationId,
@@ -52,10 +59,15 @@ fn column_defaults(
         let slot = def.fields.get(&FieldId(id))?;
         if def.source != RelationSource::Stored
             || def.kind != RowKind::Record
-            || def.policies.declared_floor.is_some()
             || slot.storage != StorageClass::Column
-            || slot.floor.is_some()
-            || slot.write_requirement(&def.policies).is_some()
+            || [
+                def.policies.declared_floor,
+                slot.floor,
+                slot.write_requirement(&def.policies),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|id| plan.policies.get(&id).is_none_or(needs_evidence))
         {
             return None;
         }

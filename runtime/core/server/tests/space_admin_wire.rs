@@ -6672,6 +6672,8 @@ mod removed_patterns;
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
 mod saved_types;
+#[path = "support/stricter_labels.rs"]
+mod stricter_labels;
 #[path = "support/typed_fields.rs"]
 mod typed_fields;
 #[path = "support/undone_rows.rs"]
@@ -7409,14 +7411,35 @@ async fn a_runtime_update_of_a_lock_with_numbers_is_no_loosening_by_the_source()
 }
 
 #[tokio::test]
-async fn a_label_that_the_runtime_tightened_still_needs_a_row_rewrite() {
+async fn a_label_that_the_runtime_tightened_closes_stored_rows() {
     let mut notes = Notes::install(84, looser).await;
-    let refused = notes.update(&format!("{NOTES}// edited\n")).await;
-    assert!(refused.unwrap_err().contains("requires a migration"));
-
-    // Source that undoes what the compiler tightened changes no row.
-    let public = NOTES.replace(", Members>;", ", readonly []>;");
-    notes.update(&public).await.unwrap();
+    let (app, view) = (notes.app, notes.view("readNote"));
+    invoke_unit(&mut notes.owner, app, "write", 5).await;
+    let mut reader = notes.server.connect(3).await;
+    let mut stranger = notes.server.connect(4).await;
+    commit(
+        &mut notes.owner,
+        notes.target,
+        6,
+        SpaceVerb::Grant(person(4), Role::Reader),
+    )
+    .await;
+    let written = Value::text(&"a constant".into());
+    for socket in [&mut reader, &mut stranger] {
+        assert_value(&rows(socket, app, view, None).await, written.clone());
+    }
+    let changes = notes.update(&format!("{NOTES}// edited\n")).await.unwrap();
+    assert!(!changes.is_empty());
+    assert!(
+        changes
+            .iter()
+            .all(|c| c.contains("TightenedConfidentiality") && c.ends_with("(runtime update)")),
+        "{changes:?}"
+    );
+    let mut reader = notes.server.connect(3).await;
+    assert_value(&rows(&mut reader, app, view, None).await, written);
+    let mut stranger = notes.server.connect(4).await;
+    assert_hidden(&mut stranger, app, view).await;
     notes.server.stop().await;
 }
 

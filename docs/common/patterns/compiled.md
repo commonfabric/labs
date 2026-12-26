@@ -293,14 +293,13 @@ event that creates an instance is refused with `unsupported`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
 enters there for a field that you removed is not kept. Two things can fail in
-them. They cannot add a row if a field that their version lacks has no default,
-or one whose readers depend on the person. A value that they show from a field
-that you removed is not available if that field had no such default. Creation is
-also refused when its view starts to need another index, for example for the
-first five rows of a list in another order. The server's log names the pattern
-or the list whose fields or indexes changed. Creation works again when you save
-the earlier version. A new list is no problem, because it gets a table of its
-own.
+them. They cannot add a row if a field that their version lacks has no default.
+A value that they show from a field that you removed is not available if that
+field had no default. Creation is also refused when its view starts to need
+another index, for example for the first five rows of a list in another order.
+The server's log names the pattern or the list whose fields or indexes changed.
+Creation works again when you save the earlier version. A new list is no
+problem, because it gets a table of its own.
 
 If you remove the created pattern from the source, its instances stay too. The
 pages that refer to them still show them. If the server cannot load the version

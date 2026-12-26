@@ -273,7 +273,7 @@ fn three_versions_keep_the_renamed_field_then_retire_another_and_tighten_confide
             },
         ]
     );
-    assert_eq!(second.changes[1].row_work(), RowWork::RewriteRowHeaders);
+    assert_eq!(second.changes[1].row_work(), RowWork::NoRowRewrite);
     assert_eq!(first.kept_sites, second.kept_sites);
     assert!(second.retired_sites.is_empty() && second.added_sites.is_empty());
 }

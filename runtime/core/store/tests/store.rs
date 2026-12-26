@@ -1568,7 +1568,9 @@ fn full_row_upsert_requires_every_nonoptional_top_level_field() {
 
 #[test]
 fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
-    use commonfabric_core_ir::plan::{Constant, ConstantId, Literal, Number, PolicyId};
+    use commonfabric_core_ir::plan::{
+        Confidentiality, Constant, ConstantId, IntegrityExpr, Literal, Number, PolicyDef, PolicyId,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("column-default");
@@ -1617,6 +1619,29 @@ fn public_column_defaults_leave_prior_rows_and_writer_evidence_untouched() {
             "Adding a required field to a populated relation requires a lifecycle migration"
         ))
     ));
+    // A rule about who may read asks nothing of the old rows.
+    let mut rule = PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: Default::default(),
+        },
+        integrity: IntegrityExpr::None,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    protected.policies.insert(PolicyId(1), rule.clone());
+    assert!(
+        !store
+            .read(|r| r.needs_column_migration(&protected))
+            .unwrap()
+    );
+    rule.integrity = IntegrityExpr::Any { terms: vec![] };
+    protected.policies.insert(PolicyId(1), rule);
+    assert!(
+        store
+            .read(|r| r.needs_column_migration(&protected))
+            .unwrap()
+    );
     store.install_plan(&p).unwrap();
     assert!(matches!(
         store.write(|tx| tx.upsert(RELATION, &first)),

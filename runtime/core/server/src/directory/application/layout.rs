@@ -8,12 +8,13 @@ use crate::{
     protocol::{ReasonClass, Unsupported},
 };
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_exec::{client::ConfirmedRow, upgrade::missing_defaults};
+use commonfabric_core_exec::{
+    client::ConfirmedRow,
+    upgrade::{FieldDefault, missing_defaults},
+};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
     binding::{Error, Reader, Result, Row, Snapshot},
-    labels::LabelStore,
     schema::{Index, RelationKey, Value},
 };
 use std::{
@@ -57,8 +58,8 @@ struct Later {
     plan: Declared,
     /// The version of the table and that of the writer.
     versions: [PlanHash; 2],
-    /// The defaults of the fields that the writer lacks, with their labels.
-    defaults: Vec<(u32, Option<Value>, FactoredLabel)>,
+    /// The defaults of the fields that the writer lacks.
+    defaults: Vec<FieldDefault>,
     /// The other fields that the writer lacks and that a new row needs a value
     /// for.
     unset: Vec<FieldId>,
@@ -76,18 +77,10 @@ impl Later {
         let invalid = |_| Error::Format("Invalid default of a field");
         let (table, def) = (&plan.relations[&relation], &writer.relations[&relation]);
         let known = |id| def.fields.contains_key(&FieldId(id));
-        let mut defaults = vec![];
-        for given in missing_defaults(&plan, relation, known).map_err(invalid)? {
-            // A label that depends on the person has no class to give.
-            if let Ok(label) = given.label {
-                defaults.push((given.field, given.value, label));
-            }
-        }
+        let defaults = missing_defaults(&plan, relation, known).map_err(invalid)?;
         let mut unset = vec![];
         for (&id, field) in &table.fields {
-            let set = field.default.is_none() && field.ty.optional
-                || defaults.iter().any(|(given, ..)| *given == id.0);
-            if !known(id.0) && !set {
+            if !known(id.0) && field.default.is_none() && !field.ty.optional {
                 unset.push(id);
             }
         }
@@ -145,15 +138,13 @@ impl Layout {
 
     /// Completes a row whose own fields the writer has set, and returns the
     /// definition that the table follows. The row keeps the other fields that
-    /// it has. Those that it lacks take their default with the confidentiality
-    /// of the field, for which `class` gives the number. A value for a field
-    /// that the table no longer has is dropped. The log names such a field once,
-    /// from the lock that `lock` finds for a version.
+    /// it has. Those that it lacks take their default. A value for a field that
+    /// the table no longer has is dropped. The log names such a field once, from
+    /// the lock that `lock` finds for a version.
     pub fn fit<'a>(
         &'a self,
         def: &'a RelationDef,
         row: &mut Row,
-        class: impl Fn(&FactoredLabel) -> std::result::Result<u32, ReasonClass>,
         lock: impl Fn(PlanHash) -> Option<Vec<u8>>,
         reported: &RefCell<BTreeSet<(RelationKey, FieldId)>>,
     ) -> std::result::Result<&'a RelationDef, ReasonClass> {
@@ -183,13 +174,13 @@ impl Layout {
         row.field_labels.retain(|id, _| known(id));
         row.reference_labels.retain(|id, _| known(id));
         let has = |row: &Row, id| row.fields.contains_key(id) || row.field_labels.contains_key(id);
-        for (id, value, label) in &later.defaults {
-            if has(row, id) {
+        for FieldDefault { field, value } in &later.defaults {
+            if has(row, field) {
                 continue;
             }
-            row.field_labels.insert(*id, class(label)?);
+            row.field_labels.insert(*field, 0);
             if let Some(value) = value {
-                row.fields.insert(*id, value.clone());
+                row.fields.insert(*field, value.clone());
             }
         }
         if let Some(id) = later.unset.iter().find(|id| !has(row, &id.0)) {
@@ -227,7 +218,6 @@ fn field_name(lock: Option<&[u8]>, relation: RelationId, field: FieldId) -> Stri
 pub(super) fn fit_earlier_plan(
     plan: &ExecutablePlan,
     snapshot: &Snapshot<'_>,
-    classes: &LabelStore,
     rows: &mut [ConfirmedRow],
 ) -> Result<()> {
     let mut tables = BTreeMap::new();
@@ -254,11 +244,7 @@ pub(super) fn fit_earlier_plan(
         let missing = missing_defaults(plan, relation, has)
             .map_err(|_| Error::Format("Invalid default of an earlier plan"))?;
         for given in missing {
-            let label = given.label.ok();
-            let Some(class) = label.and_then(|label| classes.find_class(&label)) else {
-                continue;
-            };
-            row.field_labels.insert(given.field, class);
+            row.field_labels.insert(given.field, 0);
             if let Some(value) = given.value {
                 row.fields.insert(given.field, value);
             }
@@ -304,16 +290,11 @@ mod tests {
         Layout::load(&mut reader, Some(&plans), key, (writer, own)).unwrap()
     }
 
-    fn class(label: &FactoredLabel) -> std::result::Result<u32, ReasonClass> {
-        panic!("{label:?}")
-    }
-
     #[test]
     fn a_historical_row_loses_a_retired_field_and_its_labels_even_when_the_table_matches() {
         let plan = fixture();
         let mut store = Store::open_in_memory().unwrap();
         store.install_plan(&plan).unwrap();
-        let classes = LabelStore::open(&store).unwrap();
         let mut row = commonfabric_core_store::image::Row::default();
         row.fields.insert(KEY.0, Value::Int(7));
         row.field_labels.insert(KEY.0, 1);
@@ -323,7 +304,7 @@ mod tests {
         row.reference_labels.insert(OTHER.0, Default::default());
         let mut rows = [ConfirmedRow { relation: REL, row }];
         store
-            .read(|s| fit_earlier_plan(&plan, s, &classes, &mut rows))
+            .read(|s| fit_earlier_plan(&plan, s, &mut rows))
             .unwrap();
         assert_eq!(rows[0].row, expected);
     }
@@ -336,15 +317,11 @@ mod tests {
         let reported = RefCell::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
         let mut row = empty([1; 32], [2; 32], 0, &layout.indexes);
-        layout
-            .fit(def, &mut row, class, |_| None, &reported)
-            .unwrap();
+        layout.fit(def, &mut row, |_| None, &reported).unwrap();
         assert!(crate::auth::LOGGED.with_borrow(Vec::is_empty));
         for _ in 0..2 {
             row.fields.insert(OTHER.0, Value::Int(7));
-            layout
-                .fit(def, &mut row, class, |_| None, &reported)
-                .unwrap();
+            layout.fit(def, &mut row, |_| None, &reported).unwrap();
             assert!(!row.fields.contains_key(&OTHER.0));
         }
         // The log names the field once, however often a client writes to it.
@@ -363,14 +340,14 @@ mod tests {
         let mut converted = row.clone();
         converted.fields.insert(OTHER.0, Value::Int(7));
         let reported = RefCell::default();
-        let table = layout.fit(def, &mut converted, class, |_| None, &reported);
+        let table = layout.fit(def, &mut converted, |_| None, &reported);
         let table = table.unwrap();
         assert!(table.fields.contains_key(&OTHER));
         assert_eq!(converted.fields[&OTHER.0], Value::Int(7));
 
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
         for _ in 0..2 {
-            let refused = layout.fit(def, &mut row, class, |_| None, &reported);
+            let refused = layout.fit(def, &mut row, |_| None, &reported);
             let expected = ReasonClass::Unsupported(Unsupported::Tables);
             assert_eq!(refused.unwrap_err(), expected);
         }

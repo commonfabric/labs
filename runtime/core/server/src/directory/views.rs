@@ -770,7 +770,7 @@ impl Live {
 
     /// Finds the plan that an instance runs for `peer`, on main or on a branch.
     /// Returns only the instance if this build does not decode a version that
-    /// was saved on the branch.
+    /// was saved on the branch, or the one on main.
     fn located(
         &self,
         peer: &super::Peer,
@@ -807,6 +807,16 @@ impl Live {
                 hash = PlanHash(v.hash);
                 bytes = v.executable.clone();
                 lock = v.lock.clone();
+                // The labels of the version on the main line apply here too
+                // (LIFE-100), so the page is unavailable without them.
+                if hash != row.plan {
+                    let bytes = self.core.executable_bytes(row.plan).ok().flatten();
+                    let plans = &self.application.plans;
+                    let declared = bytes.and_then(|b| plans.declared_in_snapshot(row.plan, &b));
+                    if declared.is_none() {
+                        return Some(Err(row));
+                    }
+                }
             }
             snapshot = Some((view, image));
         }

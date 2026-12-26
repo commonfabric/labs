@@ -769,7 +769,13 @@ async fn a_version_on_a_branch_that_no_longer_decodes_withholds_only_the_branch(
         );
     }
 
+    // The labels of the version on the main line apply on the branch too.
     UNREADABLE.lock().unwrap().remove(&PlanHash(plan_hash));
+    UNREADABLE.lock().unwrap().insert(app.plan);
+    desk = desk.restart().await;
+    assert_shown_unavailable(&desk.on_branch(&app, branch).await);
+
+    UNREADABLE.lock().unwrap().remove(&app.plan);
     desk = desk.restart().await;
     let page = desk.on_branch(&app, branch).await;
     assert!(matches!(page, ServerMessage::First(_)), "{page:?}");

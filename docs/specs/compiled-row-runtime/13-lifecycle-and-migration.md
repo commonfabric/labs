@@ -65,11 +65,12 @@ permanent identifiers, and a reader and a writer agree by identifier
 | A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
 | A field's type or meaning changes, which includes a new, removed or renamed field of a record inside its value; an optional field becomes required; a relation is split or merged | A migration function | The affected rows, in logged batches |
-| A declared label tightens | No function for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Row headers, in logged batches |
+| A declared label tightens | Nothing for confidentiality. For a raised integrity floor, a verifying migration or a check at each read ([LABEL-53](08-labels-and-policy.md#grants-and-revocation)). | Nothing for confidentiality, because each read adds the installed declaration to the labels that a row stores (LABEL-72). A raised floor rewrites the rows it verifies, in logged batches |
 | A declared label loosens | It is refused where the source loosens it. A runtime update may loosen it (LIFE-90) | No value has to be rewritten. The new declaration applies to stored rows too, and a label that a value has from other data stays |
 
-- **LIFE-6.** A default supplied for old rows carries the declared label of
-  its field and none of the integrity that a write by a principal carries.
+- **LIFE-6.** A default supplied for old rows has the declared label of its
+  field, as each read adds it, and none of the integrity that a write by a
+  principal carries. A field that requires such integrity needs a migration.
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
@@ -119,9 +120,14 @@ source with the plan.
   space holds for that lineage: every entry of the stored lock is in it,
   unchanged. A save whose lock does not extend it is refused (LIFE-12).
   A save rewrites no row, so it also refuses a change that has to, such as a
-  tightened label or a field's new type. Such a change needs a migration
-  (LIFE-8). A tightened confidentiality label needs one too, although its author
-  writes no function.
+  raised integrity floor or a field's new type. Such a change needs a migration
+  (LIFE-8). A tightened confidentiality label needs none and applies to stored
+  rows from the save on. It also applies in an instance that keeps an earlier
+  plan and was given one of the lists, because each read of such a list adds what
+  the plan of its owner declares. The exception is a rule that names the current
+  principal. In a declaration that is whoever reads, so such a rule closes no
+  stored row, and the answer to the save and to its check says which fields and
+  lists it leaves as they were.
   A new index can still change how a relation is stored. The save then copies
   each row unchanged. Where the changed relations hold more rows than one commit
   should rewrite, the save copies them into private tables in earlier commits,
@@ -261,10 +267,10 @@ source with the plan.
   ships, the releases of a follow, and the plans that it compiles again
   (LIFE-99) against the plan the space runs alone.
 
-  Which rows need work follows from the plan the space runs alone, so a
-  label that the compiler tightened still needs its rows rewritten. A
-  looser declaration applies to stored rows too, and no row is rewritten
-  for it. A label that a row stores with its value stays. A handler that
+  Which rows need work follows from the plan the space runs alone. A label
+  that the compiler tightened or loosened applies to stored rows too, and no
+  row is rewritten for it. A label that a row stores with its value stays. A
+  handler that
   computes the field's next value from such a value is refused, because the
   result has a label that the field no longer allows. A check, a rehearsal
   on a branch, and a merge decide as the save does, and the report of a
@@ -320,11 +326,13 @@ source with the plan.
   built for refused and outdated plans (LIFE-99), including followed plans.
   The parts on rewriting stored rows, on statements about the old plan, and on
   a looser label or integrity floor remain open. LIFE-91 through LIFE-93 are
-  not built. LIFE-96 and LIFE-97 are. LIFE-90 also needs a change in how an
-  upgrade tightens a label. It joins the new clauses into the labels that each
-  row stores, and a later correction cannot tell them there from labels of
-  other data. The upgrade has to keep the two apart, or a correction does not
-  reach the rows that a mistaken compiler tightened.
+  not built. LIFE-96 and LIFE-97 are.
+
+  An upgrade that tightens a confidentiality label writes nothing into
+  the rows. A later correction opens the rows that a mistaken compiler closed.
+  A value keeps the declared label if it took it over while the mistake was
+  installed. This includes a value that a handler derived from such a field,
+  one passed to a new instance in a list, and one that an undo restored.
   [Updating patterns and updating the runtime](../../common/concepts/updating-patterns-and-the-runtime.md)
   states the reasons.
 - **LIFE-98.** A space opens when it holds a plan that the core cannot run,
@@ -543,11 +551,11 @@ that space's queue.
   both plans declare have the fields and the indexes of the installed one. The
   instance does not see a field that only the installed plan has. A row that
   it changes keeps the value and the label of such a field. A row that it adds
-  has the default, with the confidentiality that the installed plan declares
-  for the field. An event that would add a row without a value for a required
-  field is refused with `unsupported`. A field that the save removed has the
-  default of the earlier plan in every row, unless the label of that default
-  depends on the reader. What the instance writes there is dropped, and the
+  has the default without a label, as a row that the save converted (LIFE-6),
+  and each read adds the readers that the plan declares for the field. An event
+  that would add a row without a value for a required field is refused with
+  `unsupported`. A field that the save removed has the default of the earlier
+  plan in every row. What the instance writes there is dropped, and the
   server's log names the field. A removed field without such a default is
   unavailable. A view then shows the rest of the row (VIEW-79), and an event
   whose handler takes the row whole is refused. Where a table lacks an index
@@ -607,7 +615,18 @@ anything in this section.
   reports such a column as skipped if the event gave it a value. A restored row
   has an entry in each index of its table's present layout and in no other
   one. The entry has the labels of the columns by which the table orders that
-  index, whatever the version that wrote the row declares.
+  index, whatever the version that wrote the row declares. On a branch, any other
+  instance runs the version with which the branch was made or that was saved on
+  it. A read there also adds the labels that the instance's plan on the main line
+  declares, so a stricter label closes the rows of a branch made before the save.
+  If the main line's plan does not decode, the instance is unavailable on the
+  branch. A relation that the main line's plan no longer has keeps the rules
+  of the last version that had it, because its rows stay stored. The same
+  holds for a field, because a branch can restore a value of it from the log,
+  and for a list that an instance of an earlier version was given. The versions
+  include saves and releases that a follow installed, in installation order.
+  Where the server cannot read a version that may have these rules, or cannot
+  resolve one of them, it withholds only that field or relation.
 - **LIFE-20.** An undo reverts no effect that left and returns no consumed
   claim.
 - **LIFE-21.** A _branch_ is a copy-on-write overlay over a position, with
@@ -1236,7 +1255,7 @@ an outcome, a retry key, and a place in the batch log
   space, for a lineage with a follow and for one without. The follow and
   the lock are unchanged, the recorded input names the host, and an owner
   reads the list of changes in the succession. A compiler that tightens a
-  label installs, and stored rows carry the tighter label. A compiler that
+  label installs, and the tighter label holds for stored rows. A compiler that
   loosens one installs, and a member reads a stored row that the old label
   kept closed. A row whose value was computed from its author's private
   data stays closed. An endorsement of the old plan holds for the new one
@@ -1291,7 +1310,9 @@ an outcome, a retry key, and a place in the batch log
   declaration, and a field whose stored value carries a label of its own is
   not. A save whose source loosens a label is refused, whether or not the
   compiler also changed it. Where that build gave a looser label, a save
-  that would tighten it is refused until its rows can be rewritten. Where a
+  tightens it, and a field of a row written before the save is closed to
+  whoever the new label leaves out, on a page, in a search, on a branch from
+  before or after the save, and to an instance in another space. Where a
   newer compiler gave a stricter label, a save by an older one keeps it. A
   stored lock that numbers its requests (PLAN-12) changes none of this. A
   release that an owner has taken over is judged in the same way once a

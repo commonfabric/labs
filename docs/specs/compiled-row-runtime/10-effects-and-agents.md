@@ -911,7 +911,7 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
 
 - **T-EFFECT-1. Ceilings.** A request above its sink's ceiling refuses its
   event. A request that was within the ceiling at commit, and is above it
-  after a label tightens before dispatch, is not sent. A request whose
+  after the ceiling is lowered before dispatch, is not sent. A request whose
   destination cannot be parsed is not sent. The connector records nothing in
   each case.
 - **T-EFFECT-2. Crash at each step.** The server is killed after each of the

@@ -19,6 +19,7 @@ mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
+pub(crate) mod owner_readers;
 pub(super) use member::Members;
 mod root;
 pub(super) use root::event_reads_home;
@@ -1226,11 +1227,38 @@ impl Execution<'_> {
                 });
             }
         };
+        // The plan that another instance runs, for the rules that it declares.
+        let declared = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>, hash| {
+            let bytes = snapshot.plan_bytes(hash)?;
+            let plans = &self.application.plans;
+            commonfabric_core_store::binding::Result::Ok(
+                bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)),
+            )
+        };
+        // The readers that the owner of a relation declares and the plan that this
+        // projection evaluates does not.
+        let owner_readers = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+                             owner: &commonfabric_core_store::instances::Instance,
+                             relation| {
+            let readers = owner_readers::OwnerReaders::resolve(
+                (snapshot, self.core),
+                &self.application.plans,
+                owner,
+                relation,
+                (installed.hash, plan),
+                &did(&actor.0),
+                &store,
+            )?;
+            commonfabric_core_store::binding::Result::Ok(
+                Some(readers).filter(|readers| !readers.is_empty()),
+            )
+        };
         let mut dependencies = Dependencies {
             read: Default::default(),
             application: self.application,
         };
         let mut borrowed = std::collections::BTreeSet::new();
+        let mut restricted = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
         let mut contextual = context::Rows::new();
@@ -1242,6 +1270,24 @@ impl Execution<'_> {
         let mut loaded = None;
 
         let (bindings, positions) = if let Some((view, image)) = &installed.branch {
+            // A branch keeps the version that it was made with. Its rows are
+            // also under the labels of the version that the instance runs now
+            // (LIFE-100).
+            restricted = reader
+                .read(|snapshot| {
+                    let mut restricted = BTreeMap::new();
+                    if let Some(owner) = snapshot.instance(Id::from_bytes(instance))? {
+                        for (&relation, def) in &plan.relations {
+                            if def.scope != Scope::PerSession
+                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                            {
+                                restricted.insert(relation, readers);
+                            }
+                        }
+                    }
+                    Ok(restricted)
+                })
+                .ok()?;
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
             let mut base = reader
@@ -1420,6 +1466,11 @@ impl Execution<'_> {
                         if let Some(id) = collection {
                             dependencies.insert(id);
                             borrowed.insert(relation);
+                            if let Some(owner) = snapshot.instance(Id::from_bytes(id))?
+                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                            {
+                                restricted.insert(relation, readers);
+                            }
                         }
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
@@ -1640,11 +1691,7 @@ impl Execution<'_> {
                 }
                 let reference = reader
                     .read(|snapshot| {
-                        let plan = |hash| {
-                            let bytes = snapshot.plan_bytes(hash)?;
-                            let plans = &self.application.plans;
-                            Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
-                        };
+                        let plan = |hash| declared(snapshot, hash);
                         inputs::reference(snapshot, &mut store, binding, plan, |id| {
                             live.core.live_instance(id)
                         })
@@ -1893,7 +1940,7 @@ impl Execution<'_> {
             }
         }
         reader
-            .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
+            .read(|s| layout::fit_earlier_plan(plan, s, &mut rows))
             .ok()?;
         if configured || installed.branch.is_some() {
             crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
@@ -1925,7 +1972,10 @@ impl Execution<'_> {
             }
         }
         let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
-            bindings::local_rows(plan, &policy, &rows, |_| true)
+            // The choice of rows for prediction knows only the labels of `plan`.
+            bindings::local_rows(plan, &policy, &rows, |entry| {
+                !restricted.contains_key(&entry.relation)
+            })
         } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
             // Pin candidates before materialization consumes the page. The
             // checked page then says which of them the viewer gets.
@@ -2092,6 +2142,7 @@ impl Execution<'_> {
         let mut preview_rows = None;
         if let Some(capture) = &self.capture
             && references.is_empty()
+            && restricted.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -2127,6 +2178,7 @@ impl Execution<'_> {
             && self.application.directory.strong_count() > 0
             && delegated.is_none()
             && references.is_empty()
+            && restricted.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -2159,6 +2211,9 @@ impl Execution<'_> {
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
+            for (&relation, readers) in &restricted {
+                readers.restrict(relation, &mut world, labels)?;
+            }
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -2342,6 +2397,9 @@ impl Execution<'_> {
                 }
                 for reference in references.values() {
                     admitted(&reference.label(&did(&actor.0))?)?;
+                }
+                for label in restricted.values().flat_map(|readers| readers.labels()) {
+                    admitted(&label.clone().try_into().ok()?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());

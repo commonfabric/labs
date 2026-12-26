@@ -1247,9 +1247,7 @@ impl Projection {
             .collect();
         live.reader
             .borrow_mut()
-            .read(|s| {
-                super::layout::fit_earlier_plan(&installed.plan, s, &self.classes, &mut selected)
-            })
+            .read(|s| super::layout::fit_earlier_plan(&installed.plan, s, &mut selected))
             .ok()?;
         for client::ConfirmedRow { row, .. } in &selected {
             for &id in row

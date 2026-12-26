@@ -230,7 +230,27 @@ fn both_locks_must_cover_their_plans_and_preserve_retirements() {
     let mut b = a.clone();
     stored(&mut b, &[]);
     assert_eq!(compare(&a, &b, &base, &base), Err(InvalidLock));
-    assert!(LockSnapshot::new(LINEAGE, [BASE[0], BASE[0]], BTreeMap::new()).is_err());
+}
+
+#[test]
+fn a_lock_that_contradicts_itself_is_refused() {
+    let [relation, field] = BASE;
+    for entries in [
+        // One number twice, and one name for two numbers.
+        vec![relation, relation],
+        vec![relation, (3, LockScope::Relation, Some("r"))],
+        // A field of a relation that the lock lacks or that is retired.
+        vec![field],
+        vec![(1, LockScope::Relation, None), field],
+        // A site without its identity.
+        vec![(5, LockScope::Site, Some("site"))],
+    ] {
+        let lock = LockSnapshot::new(LINEAGE, entries, BTreeMap::new());
+        assert_eq!(lock.unwrap_err(), InvalidLock);
+    }
+    let sites = BTreeMap::from([(5, SiteId([5; 32]))]);
+    let lock = LockSnapshot::new(LINEAGE, BASE, sites);
+    assert_eq!(lock.unwrap_err(), InvalidLock);
 }
 
 #[test]
@@ -716,7 +736,7 @@ fn label_53_checks_both_axes_even_under_unchanged_policy_ids() {
                 change: Change::TightenedConfidentiality
             }]
         );
-        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
         let report = compare(&b, &c, &lock, &lock).unwrap();
         assert_eq!(
             report.changes,
@@ -1568,10 +1588,54 @@ fn undoing_what_the_compiler_tightened_is_no_loosening() {
         let narrow = labeled(target, policy(&["a"], evidence("a")));
         assert!(judge(&wide, &narrow, &wide).unwrap().changes.is_empty());
 
-        // Existing rows need the tighter label even if no source changed.
+        // The tighter label holds for existing rows, although none is rewritten.
         let report = judge(&wide, &narrow, &narrow).unwrap();
         assert_eq!(report.by_runtime, report.changes);
-        assert_eq!(report.changes[0].row_work(), RowWork::RewriteRowHeaders);
+        assert_eq!(report.changes[0].row_work(), RowWork::NoRowRewrite);
+    }
+}
+
+/// Such a rule admits each person who reads a row that a space shares. Rows of
+/// one person have no other reader.
+#[test]
+fn a_new_rule_that_names_the_person_who_reads_is_reported_for_shared_rows() {
+    let whoever_reads = PolicyAtom {
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("a")
+    };
+    let open_to_reader = |old: &ExecutablePlan, new: &ExecutablePlan| {
+        let report = judge(old, new, new).unwrap();
+        assert_eq!(report.changes.len(), usize::from(old != new));
+        report.open_to_reader
+    };
+    for target in TARGETS {
+        let none = labeled(target, policy(&[], evidence("a")));
+        let named = labeled(target, policy(&["a"], evidence("a")));
+        let with_readers = |alternatives: Vec<PolicyAtom>| {
+            let mut plan = named.clone();
+            let rule = plan.policies.get_mut(&P).unwrap();
+            rule.confidentiality.clauses = [PolicyClause {
+                alternatives: alternatives.into_iter().collect(),
+            }]
+            .into_iter()
+            .collect();
+            plan
+        };
+        let open = with_readers(vec![whoever_reads.clone()]);
+        let wider = with_readers(vec![whoever_reads.clone(), atom("a")]);
+        assert_eq!(open_to_reader(&none, &wider), [target]);
+        assert_eq!(open_to_reader(&wider, &open), []);
+        assert_eq!(open_to_reader(&none, &open), [target]);
+        assert_eq!(open_to_reader(&none, &named), []);
+        assert_eq!(open_to_reader(&open, &open), []);
+        let personal = |plan: &ExecutablePlan| {
+            let mut plan = plan.clone();
+            plan.relations.get_mut(&R).unwrap().scope = Scope::PerUser;
+            plan
+        };
+        assert_eq!(open_to_reader(&personal(&none), &personal(&open)), []);
     }
 }
 

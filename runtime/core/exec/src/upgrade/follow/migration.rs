@@ -1,7 +1,11 @@
 //! Applies the LIFE-7 evaluator and label checks to the directory store's
 //! private tables. A migration never receives a session or issuer evidence.
 
-use super::super::{function::Runner, labels::Classes, *};
+use super::super::{
+    function::Runner,
+    labels::{Classes, project},
+    *,
+};
 use commonfabric_core_store::binding::ReleaseMigration;
 
 /// A release may change the physical column layout even when its types
@@ -118,7 +122,7 @@ fn transform(
     indexes: &[Index],
 ) -> Result<Row> {
     for (&id, row) in &mut sources {
-        classes.project_for_migration(input.current, id, row)?;
+        project(input.current, id, row)?;
     }
     runner.migrate(input, dest, &sources, classes, indexes)
 }
