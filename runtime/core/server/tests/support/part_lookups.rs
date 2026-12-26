@@ -166,6 +166,21 @@ pub(super) async fn send(
     n: u8,
     arguments: Vec<(&str, Argument)>,
 ) -> Option<ReasonClass> {
+    match outcome(caller, target, verb, n, arguments).await {
+        Outcome::Committed { .. } => None,
+        Outcome::Refused { reason } => Some(reason.class()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Invokes a verb and returns its final outcome, including a handler fault.
+pub(super) async fn outcome(
+    caller: &mut Socket,
+    target: Space,
+    verb: &str,
+    n: u8,
+    arguments: Vec<(&str, Argument)>,
+) -> Outcome {
     let describe = Describe {
         request_id: 1,
         space: target.0,
@@ -191,9 +206,7 @@ pub(super) async fn send(
                 let time = std::time::Duration::from_millis((*retry_after_ms).into());
                 tokio::time::sleep(time).await;
             }
-            Outcome::Committed { .. } => return None,
-            Outcome::Refused { reason } => return Some(reason.class()),
-            _ => panic!("{reply:?}"),
+            final_outcome => return final_outcome.clone(),
         }
     }
 }

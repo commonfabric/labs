@@ -439,6 +439,7 @@ fn restore_text(
                         let shape = classes.dictionary().resolve(label).map_err(|_| invalid())?;
                         dictionary.intern(shape.clone()).map_err(|_| invalid())
                     },
+                    true,
                 )?;
             }
             Ok(())
