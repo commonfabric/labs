@@ -60,7 +60,7 @@ pub(super) fn nested(op: &Operation) -> Vec<&Block> {
 }
 
 /// The variables an operation reads and assigns.
-fn locals(op: &Operation) -> (Set<LocalId>, Set<LocalId>) {
+pub(super) fn locals(op: &Operation) -> (Set<LocalId>, Set<LocalId>) {
     let (mut reads, mut writes) = (Set::new(), Set::new());
     let inner = nested(op).into_iter().flat_map(|b| &b.instructions);
     for op in inner.map(|ins| &ins.operation).chain([op]) {

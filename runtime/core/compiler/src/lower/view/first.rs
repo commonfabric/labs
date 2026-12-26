@@ -142,19 +142,20 @@ impl Lower<'_, '_> {
     /// these instructions, the `ends`, move too. Else only a collection can show
     /// the order. It shows a change, and a failure of what could have changed it.
     /// So the `ends` take what used their collections before a possible change with
-    /// them. A column that uses a collection needs whatever used it up to its last
-    /// possible change, or it keeps its place.
+    /// them. All columns that use a collection need whatever used it up to its last
+    /// possible change, or they keep their places. A column that stays behind in an
+    /// arm could otherwise lose a change that moves out of it.
     fn movable(
         &mut self,
         f: &Frame,
         parts: &Parts,
         values: &[(u32, ValueId)],
-        columns: Set<u32>,
+        mut columns: Set<u32>,
         ends: &[usize],
     ) -> Result<Movable> {
         let block = &f.block;
-        let values = values.iter().filter(|(field, _)| columns.contains(field));
-        let mut needs: Vec<_> = values
+        let needs: Vec<_> = values
+            .iter()
             .map(|&(field, id)| (field, id, parts.needed([id])))
             .collect();
         let size = needs.iter().map(|(.., part)| part.len()).sum();
@@ -163,31 +164,46 @@ impl Lower<'_, '_> {
             return Ok(Movable::default());
         };
         let first = before_ends(parts, &collections, ends);
-        let placed = |part: &Set<usize>| part.iter().any(|&at| depends_on_place(block, at));
-        if placed(&first) {
+        // A variable that a statement reads is in `collections`, so what assigned it
+        // comes along.
+        if first.iter().any(|&at| depends_on_place(block, at, false)) {
             return Ok(Movable::default());
         }
-        needs.retain(|(field, _, part)| {
-            !placed(part)
-                && collections.iter().all(|collection| {
-                    let uses = || collection.used.iter().any(|at| part.contains(at));
-                    let mut needed = collection.before_change(usize::MAX).iter();
-                    !(collection.columns.contains(field) || uses())
-                        || needed.all(|at| part.contains(at) || first.contains(at))
-                })
-        });
+        for (field, _, part) in &needs {
+            if part.iter().any(|&at| depends_on_place(block, at, true)) {
+                columns.remove(field);
+            }
+        }
+        for collection in &collections {
+            let needed = collection.before_change(usize::MAX);
+            let users = needs.iter().filter(|(field, _, part)| {
+                collection.columns.contains(field)
+                    || collection.used.iter().any(|at| part.contains(at))
+            });
+            let users: Vec<_> = users.collect();
+            let moves = |part: &Set<usize>, at| part.contains(at) || first.contains(at);
+            if !users
+                .iter()
+                .all(|(.., part)| needed.iter().all(|at| moves(part, at)))
+            {
+                users.iter().for_each(|(field, ..)| {
+                    columns.remove(field);
+                });
+            }
+        }
+        let early = needs.iter().filter(|(field, ..)| columns.contains(field));
         Ok(Movable {
-            columns: needs.iter().map(|(field, ..)| *field).collect(),
-            early: needs.into_iter().flat_map(|(.., part)| part).collect(),
+            early: early.flat_map(|(.., part)| part).copied().collect(),
+            columns,
             ends: first,
             changes: from_before,
         })
     }
 
-    /// The collections of a block that can change in it, and the instructions that
-    /// can change one from before the block. Nothing if there is too much code to
-    /// follow them. A view does not follow a failure further either, and then takes
-    /// every collection for changed.
+    /// The collections and the variables that can change in a block, and the
+    /// instructions that can change a collection from before it. Nothing if there is
+    /// too much code to follow them. A view does not follow a failure further either,
+    /// and then takes every collection for changed.
     fn collections(
         &mut self,
         f: &Frame,
@@ -264,6 +280,18 @@ impl Lower<'_, '_> {
                 });
             }
         }
+        let mut variables: Map<LocalId, Collection> = Map::new();
+        for (at, ins) in block.instructions.iter().enumerate() {
+            let (reads, writes) = shared::locals(&ins.operation);
+            for local in reads.union(&writes) {
+                let variable = variables.entry(*local).or_default();
+                variable.used.push(at);
+                variable
+                    .changed
+                    .extend(writes.contains(local).then_some(at));
+            }
+        }
+        collections.extend(variables.into_values());
         let mut followed = true;
         for changes in &changes {
             let steps = changes.steps();
@@ -300,7 +328,8 @@ impl Lower<'_, '_> {
     }
 }
 
-/// A collection that a block can change.
+/// A collection or a variable that a block can change.
+#[derive(Default)]
 struct Collection {
     /// The columns that show the collection itself.
     columns: Vec<u32>,
@@ -443,14 +472,12 @@ fn read_locals(ins: &Instruction) -> Map<LocalId, TypeId> {
         .collect()
 }
 
-/// Whether an instruction uses a variable, or acts.
-fn depends_on_place(block: &Block, index: usize) -> bool {
+/// Whether an instruction acts, or uses a variable if those count.
+fn depends_on_place(block: &Block, index: usize, variables: bool) -> bool {
     use Operation::*;
-    let placed = |op: &Operation| {
-        matches!(
-            op,
-            LocalGet { .. } | LocalSet { .. } | Embedding { .. } | Issue { .. } | Request { .. }
-        )
+    let placed = |op: &Operation| match op {
+        LocalGet { .. } | LocalSet { .. } => variables,
+        op => matches!(op, Embedding { .. } | Issue { .. } | Request { .. }),
     };
     let op = &block.instructions[index].operation;
     let mut inner = nested(op).into_iter().flat_map(|block| &block.instructions);
