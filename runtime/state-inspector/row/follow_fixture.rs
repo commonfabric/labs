@@ -1,6 +1,9 @@
 //! Builds two independent checkpoints and cuts over one lineage twice.
 
 use super::*;
+use commonfabric_core_exec::space_instance::{
+    CompiledSave, Recompile, SaveCondition, SaveRequest, SaveResult,
+};
 use commonfabric_core_exec::{
     follow_upgrade_statement,
     upgrade::{
@@ -13,25 +16,16 @@ use commonfabric_core_identity::{
     MlDsa65Did, SigningKey,
     releases::{Action, PublicationStatement, Statement},
 };
-use commonfabric_core_ir::plan::{Exit, FunctionId, HandlerId, TypeDef, VerbId};
+use commonfabric_core_ir::plan::{ExecutablePlan, Exit, FunctionId, HandlerId, TypeDef, VerbId};
 use commonfabric_core_store::space::follow::{Mode, Origin, Settings, StandingScope, Target};
 use commonfabric_core_verify::{
     upgrade::{LockScope, LockSnapshot, LockUpgradeInput, UpgradeCheckInput},
     verify_plan,
 };
 
-pub fn create(
-    file: &str,
-    import: Option<commonfabric_core_ir::plan::PlanHash>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let publisher = SigningKey::from_seed(&[21; 32]);
-    let successor = SigningKey::from_seed(&[22; 32]);
-    let server = SigningKey::from_seed(&[23; 32]);
-    let owner = PrincipalId([1; 32]);
-    let space = [9; 32];
-    let source = [8; 32];
+/// A plan with one verb and no rows.
+fn plan() -> ExecutablePlan {
     let mut p = fixture::fixture();
-    let lineage = p.header.lineage;
     p.templates.clear();
     p.relations.clear();
     p.queries.clear();
@@ -51,6 +45,140 @@ pub fn create(
     verb.handler = HandlerId(2);
     verb.effects = Default::default();
     p.interface.verbs.insert(VerbId(1), verb);
+    p
+}
+
+/// Creates a space with a version that an owner saved, and with the one that
+/// the server compiled from the same source later.
+pub fn recompiled(file: &str, edit_bundle: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let owner = PrincipalId([1; 32]);
+    let new = plan();
+    let mut old = new.clone();
+    old.types.push(TypeDef::Bool);
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), b"export default 1;".to_vec())].into(),
+        lock: b"{}".to_vec(),
+    };
+    let lineage = new.header.lineage;
+    let names = [
+        (1, LockScope::Export, Some("add")),
+        (2, LockScope::Handler, Some("add")),
+    ];
+    let lock = LockSnapshot::new(lineage, names, Default::default()).unwrap();
+    let [old, new] = [&old, &new].map(|plan| {
+        [SourcePlan {
+            plan,
+            entry: &files.entry,
+            export: "default",
+            debug: None,
+        }]
+    });
+    let compiled = |plans, compiler_version, previous_lock| CompiledSave {
+        plans,
+        files: &files,
+        compiler_version,
+        lock: &lock,
+        previous_lock,
+        consumers: &[],
+        diagnostics: vec![],
+        recompiled: None,
+    };
+    let mut space = SpaceInstance::create(
+        Store::open(file)?,
+        Genesis {
+            space_id: [9; 32],
+            first_owner: owner,
+            root_lineage: Some(lineage),
+            created_at_ms: 10,
+        },
+        false,
+    )?;
+    let request = SaveRequest {
+        client_event_id: &[1; 16],
+        expected_plan_hash: None,
+        condition: SaveCondition::Absent,
+        check: false,
+        branch: None,
+        now_ms: 11,
+    };
+    let session = Session {
+        principal: owner,
+        session_signing_key: owner.0,
+        acts_for: false,
+    };
+    let first = space.save(session, request, || Ok(compiled(&old, "1", None)));
+    let SaveResult::Saved(first, ..) = first.map_err(|e| format!("{e:?}"))? else {
+        return Err("The first version was not saved".into());
+    };
+    let second = compiled(&new, "2", Some((first.bundle_id, &lock)));
+    let second = space
+        .install_recompiled(first, &[2; 32], 12, second)
+        .map_err(|e| format!("{e:?}"))?
+        .map_err(|declined| declined.reason)?;
+    if edit_bundle {
+        // A source edit that keeps the executable updates the same history entry.
+        let edited = SourceFiles {
+            entry: files.entry.clone(),
+            modules: [(files.entry.clone(), b"export default 1; // edit".to_vec())].into(),
+            lock: files.lock.clone(),
+        };
+        let edit = SaveRequest {
+            client_event_id: &[3; 16],
+            condition: SaveCondition::Revision(second.revision),
+            now_ms: 13,
+            ..request
+        };
+        let saved = space.save(session, edit, || {
+            Ok(CompiledSave {
+                files: &edited,
+                ..compiled(&new, "2", Some((second.bundle_id, &lock)))
+            })
+        });
+        let SaveResult::Saved(..) = saved.map_err(|e| format!("{e:?}"))? else {
+            return Err("The edited bundle was not saved".into());
+        };
+        return Ok(());
+    }
+    // The owner repeats the same transition with the same source. Only
+    // the first occurrence belongs to the server.
+    for (n, plans) in [(3, &old), (4, &new)] {
+        let again = SaveRequest {
+            client_event_id: &[n; 16],
+            condition: SaveCondition::None,
+            now_ms: i64::from(n) + 10,
+            ..request
+        };
+        let saved = space.save(session, again, || {
+            Ok(compiled(plans, "2", Some((second.bundle_id, &lock))))
+        });
+        let SaveResult::Saved(..) = saved.map_err(|e| format!("{e:?}"))? else {
+            return Err("The repeated version was not saved".into());
+        };
+    }
+    let last = Recompile {
+        plan: second.plan_hash,
+        bundle: second.bundle_id.unwrap(),
+        build: "3".into(),
+        starts: 1,
+        time_ms: 13,
+        refused: Some("main.ts does not compile".into()),
+    };
+    Ok(space.record_recompile(lineage, &last)?)
+}
+
+pub fn create(
+    file: &str,
+    import: Option<commonfabric_core_ir::plan::PlanHash>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let publisher = SigningKey::from_seed(&[21; 32]);
+    let successor = SigningKey::from_seed(&[22; 32]);
+    let server = SigningKey::from_seed(&[23; 32]);
+    let owner = PrincipalId([1; 32]);
+    let space = [9; 32];
+    let source = [8; 32];
+    let mut p = plan();
+    let lineage = p.header.lineage;
     if let Some(hash) = import {
         use commonfabric_core_ir::plan::{
             SiteId, SubPlanMode, SubPlanTarget, SubPlanUse, SubPlanUseId,

@@ -71,6 +71,7 @@ import {
   empty,
   type LoadingNotice,
   registrationStatus,
+  whenRunnable,
   whileLoading,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
@@ -1029,6 +1030,66 @@ describe("LoadingNotice", () => {
     await expect(failed).rejects.toThrow("No connection");
     time.tick(1000);
     expect(page.status()).toEqual([]);
+  });
+});
+
+describe("whenRunnable()", () => {
+  const stopped = new RowUnavailable("Request refused", "unavailable");
+
+  /** Returns the next result for each call. */
+  function server(answers: (Error | Described)[]) {
+    const describe = () => {
+      const answer = answers.shift()!;
+      return answer instanceof Error
+        ? Promise.reject(answer)
+        : Promise.resolve(answer);
+    };
+    return { answers, describe };
+  }
+
+  it("reopens the page once the server runs the plan", async () => {
+    using time = new FakeTime();
+    const closed = new RowDisconnected("closed");
+    const asked = server([stopped, closed, {} as Described]);
+    let reopened = 0;
+    const done = whenRunnable(
+      asked,
+      "page",
+      { isConnected: true },
+      () => reopened++,
+    );
+    await time.tickAsync(2_000);
+    await time.tickAsync(4_000);
+    expect([asked.answers.length, reopened]).toEqual([1, 0]);
+    await time.tickAsync(8_000);
+    await done;
+    expect(reopened).toBe(1);
+  });
+
+  it("resolves the address again when the instance is gone", async () => {
+    using time = new FakeTime();
+    const asked = server([new RowUnavailable("Request refused")]);
+    let reopened = false;
+    const done = whenRunnable(asked, "page", { isConnected: true }, () => {
+      reopened = true;
+    });
+    await time.tickAsync(2_000);
+    await done;
+    expect(reopened).toBe(true);
+  });
+
+  it("stops when the message has left the page", async () => {
+    using time = new FakeTime();
+    const asked = server([stopped]);
+    const message = { isConnected: true };
+    const done = whenRunnable(asked, "page", message, () => {
+      throw new Error("reopened");
+    });
+    await time.tickAsync(2_000);
+    message.isConnected = false;
+    await time.tickAsync(4_000);
+    await done;
+    expect(asked.answers).toEqual([]);
   });
 });
 
