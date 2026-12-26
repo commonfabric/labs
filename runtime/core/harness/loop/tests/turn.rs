@@ -1606,17 +1606,27 @@ async fn t_agent_16_only_a_run_that_is_offered_submit_result_is_told_to_call_it(
     // remain.
     let ends = " Call submit_result on the next turn; an accepted result ends the run.";
     let goes_on = " Call submit_result on the next turn.";
-    for (tools, submit) in [
-        (vec![], ""),
-        (vec![LoopTool::Finish], ""),
-        (vec![LoopTool::SubmitResult], ends),
-        (vec![LoopTool::SubmitResult, LoopTool::Finish], goes_on),
+    for (tools, receipt, submit) in [
+        (vec![], false, ""),
+        (vec![LoopTool::Finish], false, ""),
+        (vec![LoopTool::SubmitResult], false, ends),
+        (vec![LoopTool::SubmitResult], true, goes_on),
+        (
+            vec![LoopTool::SubmitResult, LoopTool::Finish],
+            false,
+            goes_on,
+        ),
     ] {
         let mut profile = profile();
         profile.limits.model_requests = 3;
         profile.loop_tools = tools.clone();
-        let world = World::new(profile, vec![look()]);
-        world.script.push([says("done")]);
+        if receipt {
+            profile.owes = vec![ProfileOwed::Receipt {
+                name: "sent".into(),
+            }];
+        }
+        let world = World::new(profile, receipt_tools());
+        world.script.push((0..3).map(|_| says("done")));
         let session = world.open("one").await;
 
         world
@@ -1624,9 +1634,9 @@ async fn t_agent_16_only_a_run_that_is_offered_submit_result_is_told_to_call_it(
             .await;
 
         assert_eq!(
-            limit_notices(&world),
-            [[limit_notice(submit)]],
-            "a run that is offered {tools:?}"
+            limit_notices(&world)[0],
+            [limit_notice(submit)],
+            "a run that is offered {tools:?} and owes a receipt: {receipt}"
         );
     }
 }

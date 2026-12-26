@@ -1113,12 +1113,14 @@ impl Run {
     /// What the model is told at the request after which two remain. Only a
     /// run that is offered `submit_result`, and whose result is still to
     /// come, is told to call it. Its acceptance ends a run that is not also
-    /// offered `finish`.
+    /// offered `finish` and owes no receipt.
     fn limit_text(&self) -> String {
         let offered = &self.live.profile().loop_tools;
         let submit = if !offered.contains(&LoopTool::SubmitResult) || self.state.result.is_some() {
             ""
-        } else if offered.contains(&LoopTool::Finish) {
+        } else if offered.contains(&LoopTool::Finish)
+            || (self.owed().iter()).any(|owed| matches!(owed, Owed::Receipt { .. }))
+        {
             " Call submit_result on the next turn."
         } else {
             " Call submit_result on the next turn; an accepted result ends the run."
