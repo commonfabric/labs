@@ -3,13 +3,14 @@
 On most pages a tick, a new row, a removed row or a renamed row shows only when
 the server has answered. Each change waits for one round trip, on a slow
 connection visibly so. This plan shows the change at once. The counts come from
-the sources of all 111 entries in `patterns/`, and the last section says how
-they were made.
+the compiled plans of all 186 entries in `patterns/`, and the last section says
+how they were made.
 
 - [x] Step 0: a sign on a control that waits
       ([#11262](https://github.com/commonfabric/labs/pull/11262))
-- [ ] Exact count from the compiled plans, and a trial that measures the drawing
-- [ ] Step 1: send the rows of a short list instead of its finished views
+- [x] Exact count from the compiled plans
+- [ ] Step 1: send the rows of a short list instead of its finished views. It
+      measures the drawing, and the bound for "short" follows from that
 - [ ] Step 2: draw choices, ticks, new rows and removed rows at once
 - [ ] Step 3: time in a new row
 - [ ] Step 4: handlers that read a whole list
@@ -81,27 +82,49 @@ board and chat that somebody adds to a space. A root page does too if the
 pattern has one private field per person, one computed link, title or image, or
 one trusted control.
 
+143 of the 186 entries have a page. The table counts the reasons for finished
+views on a page that is the root of its space:
+
+| Reason | Pages | Pages with only this reason |
+| --- | ---: | ---: |
+| None | 80 | |
+| A link, title or image address that the server checks | 49 | 36 |
+| A field with fewer readers than the space | 7 | 5 |
+| A form that names its reviewed writers | 7 | 3 |
+| Embedded patterns that the server puts together | 10 | 1 |
+| Text that several people edit, or an answer from another service | 4 | 4 |
+
+Everywhere else "not the root of its space" is one more reason, for all 143
+pages. So step 1 narrows that reason first, together with the rule for text
+fields, which concerns 52 of the 378 views. Then come the addresses.
+
 There is one exception, only on such a root page (`!directory` in
 `demand.rs`): `prediction_rows` sends a stored row of a list that has an index
 and a fixed length, if every field of the row is already on the page.
 
 ## How many controls each step covers
 
-239 of 364 controls have a handler that the compiler does not predict.
+550 of 1,032 controls have a handler that the compiler does not predict.
 
 | What the handler needs | Controls | Shown at once after |
 | --- | ---: | --- |
-| Only fields of the page (all in Home, which checks who acts) | 17 | Step 2, if their part of the page is not a long list |
-| The row of the click, a new row, a removed row | 65 | Step 2 for a short list, step 5 for a long one |
-| The same, and the time | 9 | Step 3. With a random number: never |
-| A whole list (`find`, `filter`, `length`, `for`) | 93 | Step 4 for a short list, otherwise the answer |
-| A handler of the parent pattern | 6 | Step 2 for a short list, step 5 for a long one |
-| Trusted, only for the owner, a file | 49 | Never. They keep the sign of step 0 |
+| Only fields of the page | 25 | Step 2, if their part of the page is not a long list |
+| The row of the click, a new row, a removed row | 110 | Step 2 for a short list, step 5 for a long one |
+| One of these two, and the time | 22 | Step 3 |
+| A row that is found by the value of a field | 110 | Step 4 for a short list, otherwise the answer |
+| A whole list in another way, such as `length` or `for` | 166 | Step 4 for a short list, otherwise the answer |
+| Another instance, a trusted control, the owner, a file or a random number | 117 | Never. They keep the sign of step 0 |
 
-How many lists are short is not counted yet. The other 125 controls have a
-predicted handler, for example for typed text. How many of them show their
-result at once on a page with finished views only is also part of the exact
-count.
+The other 482 controls have a predicted handler, for example for typed text.
+
+Of all 1,032 controls, 188 change only views that the browser can compute once it
+has the rows. For 799, at least one of the changed views needs the server,
+mostly for an address, for a private field, or because it shows a value of
+another space. The other 45 change nothing that a view of their page reads.
+
+The plans have 235 lists. 167 of them need nothing but rows. The source gives a
+bound for only 15, and it is 200 or less for 13 of these. So whether a list is
+short depends almost always on its rows, and the server has to count them.
 
 ## The steps
 
@@ -131,6 +154,22 @@ server has to do these things:
   is not the root then makes only those views finished views that need it. Each
   reason in `projected_only` is examined before it is narrowed. For example, a
   row can contain the source of a link that the person may not see.
+  "Not the root of its space" protects values that are not in the instance's own
+  rows. The pattern that creates an instance passes inputs to it, and a field
+  can be linked to a value of another instance. The server adds an input where
+  the stored row has no value (`DirectoryInputs::bind`), and puts the linked
+  value with its label for this reader in the place of the stored one
+  (`apply_references`, both in `exec_core/install.rs`). An instance can also
+  lend a list. With the stored row of its fields alone, the browser would
+  compute from another value or from none. So the rule stays for the page's own
+  fields and for lent lists.
+  A list that the instance stores itself holds no such value, but the rule
+  protects it in another way. If the person may no longer read one of the
+  inputs, the server empties the whole page and keeps the subscription, and it
+  can do that only for finished views (`reader_policy` in `exec_core.rs`). So
+  the server sends rows of such a list only while the person may read every
+  input, and it takes them back together with the views. A test covers that
+  change.
 - **Send the rows of a list** if all of this holds:
   - The person and the display may read every row of the list and all of its
     fields, also a field that a row lacks. `Admission::admits` decides this, as
@@ -158,10 +197,13 @@ may switch to the server when a withheld row arrives. That request proposes a
 stricter rule and is open. Until it records the decision, the code of this step
 carries `// SPEC-PENDING https://github.com/commonfabric/specs/pull/143`.
 
-A browser that holds the rows does the same work as the server. In a check list
-each row looks for its own position in the list (`indexOf`), so the work grows
-with the square of the length. The evaluator has to answer such a search without
-reading the whole list before longer lists are sent as rows.
+A browser that holds the rows does the same work as the server. The bound for
+"short" is therefore measured in the browser module, on a page that gets its
+rows: the time and the counted steps with 50, 200 and 1,000 rows, also where
+each row looks for its own position in the list (`indexOf`). The positions of
+one list are found once for all of its rows
+([#11307](https://github.com/commonfabric/labs/pull/11307)), so that work grows
+with the length and not with its square.
 
 ### 2. Choices, ticks, new rows and removed rows
 
@@ -264,8 +306,10 @@ the server withholds may follow only from the plan, which names the fields that
 a handler can read, and from the stored labels. It never follows from a value
 that the person may not read: not from its kind, a `null`, its length, or the
 branch that the handler would take. Then a person learns only that there is
-something that they may not read. A proposed rule of the CFC specification
-accepts that. It is not ruled yet, and step 5 waits for it.
+something that they may not read. The owner accepted that on December 25, 2026
+([Decisions](#decisions)). The CFC specification does not state it yet, so step
+5 needs a specs pull request that does, before its code. It also needs its own
+design with measurements.
 
 Steps 1 and 5 each get a test with two states that differ only in the hidden
 value. The person's page receives the same bytes in both, and the same controls
@@ -285,9 +329,9 @@ those of the finished views and the page's own fields.
 
 The last column is calculated from the encoding of a row with title, done and
 quantity. Compare it with the first figure, 45,555, and not with the one for
-gzip. How small the rows get with gzip is not measured yet. That check list
-opens with 200 items and not with 300, because of the search that step 1
-describes.
+gzip. How small the rows get with gzip is not measured yet. The server of
+89ba795313 opened that check list with 200 items and not with 300. The one of
+d446443222 opens it with 300. More were not tried.
 
 | Step | Browser module, estimated |
 | --- | --- |
@@ -298,14 +342,14 @@ describes.
 | 4 | Below 1 KB |
 | 5 | Unknown |
 
-The limit of the module is 655,360 compressed bytes, of which 646,041 are used
-since [#11382](https://github.com/commonfabric/labs/pull/11382). About 9 KB are
+The limit of the module is 655,360 compressed bytes, of which 631,992 are used
+since [#11450](https://github.com/commonfabric/labs/pull/11450). About 23 KB are
 left for all open changes together, and steps 1, 2 and 4 need about 4 KB. The
 page's script may have 750,000 bytes before compression, and has about 740,000.
 
 ## Decisions
 
-The owner decided the first three on December 25, 2026.
+The owner decided these on December 25, 2026.
 
 1. A new row looks like every other row before it is confirmed. If the server
    refuses it, it goes away and the reason appears. For example, a new item
@@ -314,17 +358,30 @@ The owner decided the first three on December 25, 2026.
    that are sorted by time can then change places once. Step 3 uses this.
 3. The server may change from the rows of a list to finished views without a
    further rule. Step 1 uses this.
+4. In a long list, such as a chat or Topics, a press may show at once on some
+   rows while others wait for the server. A row that waits can reveal that it
+   contains something that the person may not read, but not what. Step 5 uses
+   this.
 
-One is open:
-
-4. May a control wait on one row and not on another, as described under "What
-   may reach the page"? Step 5 waits for this ruling of the CFC specification.
+The limit under [What may reach the page](#what-may-reach-the-page) applies to
+the fourth: what the server withholds follows from the plan and the stored
+labels, and never from the hidden value.
 
 ## How the counts were made
 
-The compiler's CLIENT-50 notices for all 111 entries, 239 in total, of 364 event
-bindings. A script then read the handler of each control and the functions it
-calls with the TypeScript parser. It recognizes names, not types, so single
-controls can be in the wrong row. An exact count needs a small Rust example that
-reads the compiled plans. It is built before step 1, and also counts how many of
-the lists are short.
+`deno task check-row-patterns --out DIR` keeps the compiled plans of all
+entries, and the example `count_pages` of the crate `commonfabric-core-server`
+reads them. Its first lines have the command. It uses the server's own
+`Demand::new` for the reasons. The count treats each entry as a root page and does not
+assume the client has negotiated opening embedded instances on its own.
+`exec_core/facts.rs` places the views and the controls, and the compiler's
+`needs.rs` reads what their functions do.
+
+- The counts say what is possible. Whether a person may read every row of a list
+  follows from the labels of the rows and not from the plan.
+- An embedded pattern has a plan of its own. Its controls are not counted for
+  the page that embeds it.
+- A control counts as changing a view if the view reads the list that the
+  handler writes, also if the handler writes another field.
+- A handler that reads the time and also a list is counted for the list. It
+  needs step 3 as well.

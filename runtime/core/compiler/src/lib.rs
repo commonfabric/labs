@@ -16,6 +16,7 @@ pub mod explanation;
 pub mod flow;
 mod frontend;
 mod lower;
+pub mod needs;
 pub mod observations;
 pub mod pattern_test;
 mod places;
