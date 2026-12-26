@@ -9604,6 +9604,63 @@ export const Page = pattern((s:PatternState<{title:string}>):{title:string;secre
     .await;
 }
 
+// The other instance keeps its version when a save makes the label of the lines
+// that it was given stricter. Its title joins them.
+#[tokio::test]
+async fn a_page_withholds_what_an_instance_reads_of_a_list_whose_label_became_stricter() {
+    let lender = r#"
+import {handler,pattern,type Confidential,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+type Owner = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OWNER"}];
+type Words<T> = T;
+interface Line {rank:number;text:Words<string>}
+interface Bare {}
+export const Lent = pattern((s:PatternState<{lines:Line[]}>):{title:Words<string>}=>({title:s.lines.map(l=>l.text).join("; ")}));
+type State = {lines:Line[];lent:Default<{piece:InstanceRef<Bare>}[],[]>};
+const add = handler<void,State>((_,s)=>{s.lines.push({rank:1,text:`line ${s.lines.length}`});});
+const lend = handler<void,State>((_,s)=>{const piece:InstanceRef<Bare> = Lent({lines:s.lines});s.lent.push({piece});});
+export const Page = pattern((s:PatternState<State>)=>({add:add(s),lend:lend(s)}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let stricter = lender.replace("Words<T> = T;", "Words<T> = Confidential<T,Owner>;");
+    for editing in [false, true] {
+        each_front(|rooted, elsewhere| {
+            let (lender, stricter) = (lender.clone(), stricter.clone());
+            async move {
+                let dir = tempfile::tempdir().unwrap();
+                let source = front_page(editing);
+                let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
+                let (mut owner, place) = (front.server.connect(1).await, front.spaces[1]);
+                let lock = pattern(&mut owner, place, &lender, 30).await;
+                let made = instance(&mut owner, place, &lock, 31, &[]).await;
+                invoke_unit(&mut owner, made, "add", 32).await;
+                let before = ids(&rows(&mut owner, place, 9, None).await);
+                invoke_unit(&mut owner, made, "lend", 33).await;
+                let after = ids(&rows(&mut owner, place, 9, None).await);
+                let lent = after.into_iter().find(|id| !before.contains(id)).unwrap();
+                front.show(front.app, (place.0, lent), 20).await;
+                let has = |reply: &ServerMessage| {
+                    matches!(reply, ServerMessage::First(first)
+                    if contains_value(&first.rows, text("line 0")))
+                };
+                let before = [has(&front.open(1).await), has(&front.open(2).await)];
+                let saved = upgrade(&mut owner, place, &stricter, &lock, 34, 1).await;
+                assert!(matches!(saved, SaveResult::Accepted { .. }), "{saved:?}");
+                let after = [has(&front.open(1).await), has(&front.open(2).await)];
+                // A root and a page with an editor hold one version of each lineage in
+                // their space, so they show nothing of this instance there.
+                let shown = elsewhere || !(rooted || editing);
+                assert_eq!(
+                    (before, after),
+                    ([shown; 2], [shown, false]),
+                    "editor: {editing}"
+                );
+                front.server.stop().await;
+            }
+        })
+        .await;
+    }
+}
+
 /// Declares `Owner`, the label of what only the first person may read.
 fn owned(source: &str) -> String {
     let owner =
