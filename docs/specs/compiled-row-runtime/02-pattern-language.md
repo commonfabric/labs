@@ -935,6 +935,11 @@ ends.
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
   and write the same field.
+  An input whose type is an `interface` refers to a row if a pattern that
+  uses this one has rows of that `interface`, in a list or in an input.
+  Otherwise it is a record if a use of the pattern gives it, or if a pattern
+  reference leaves it to be given. An input that no use gives is a row of
+  the pattern's own.
 - **LANG-60.** An input may be typed as a function from parameters to rows.
   The caller passes a closure over its own collections, such as
   `(route) => orders.filter((o) => o.route === route)`. The recipient calls

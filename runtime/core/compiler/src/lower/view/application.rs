@@ -677,11 +677,12 @@ impl<'a> Lower<'a, '_> {
                 self.providers.forward(state, &self.state[&source])?;
                 bindings.insert(state, Capture::Input { input: writable });
             }
-            // The child makes a reference of this input. An object is no stored row,
-            // and a page that stores no row of the type has nothing to refer to.
+            // Where the child refers to a stored row, an object is none, and a page
+            // that stores no row of the type has nothing to refer to.
             let object = matches!(arg, ArgumentValue::Expression(e)
                 if matches!(e.get_inner_expression(), Expression::ObjectExpression(_)));
             if let Some(key) = schema::referenced_row(field)
+                && app.rows.contains(key)
                 && (object || !self.row_types.contains_key(key))
             {
                 let at = match arg {

@@ -954,6 +954,10 @@ impl<'a> Checker<'a, '_> {
                 return Err(c.error(open.span, &format!("missing attribute {k}")));
             }
         }
+        let place = (c.file.clone(), open.span.start);
+        if c.facts.applications.contains_key(&place) {
+            c.facts.given.insert(place, supplied.clone());
+        }
         if let Some(component) = c.table.components.get(tag) {
             for (k, t) in &component.attributes {
                 if !t.starts_with('?') && !supplied.contains(*k) {

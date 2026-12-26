@@ -6919,15 +6919,24 @@ export const App=pattern((s:PatternState<State>)=>({
     let message = "The state of a handler in `Pair` has `both`, so pass a stored field of this page. \
         To pass another value, leave `both` out of the state and send it with the event";
     refused_with(&state, message, "state");
-    let row = source(interface, own, "void", "press(s)", object);
+    // Without stored rows of the type, an input of an interface is a record too.
+    let record = source(interface, own, "void", "press(s)", object);
+    linked(&record);
     let message = "`Pair` takes a stored row as `both`, because its type is the interface `Both`. \
         To pass an object, declare the type as `type Both = {";
-    refused_with(&row, message, "interface");
-    // It is no stored row either where the page stores others of the type.
+    // An object is no stored row where the page stores others of the type.
     let state = "interface State {";
     let stored = "interface State {rows:Default<Both[],[]>; ";
     let other = source(interface, own, "void", "press(s)", object);
     refused_with(&replaced(&other, state, stored), message, "rows");
+    // A child has one form in a program, so another page's rows count too.
+    let list = r#"const List=pattern((s:PatternState<{rows:Default<Both[],[]>}>)=>({
+    [UI]:<main>{s.rows.map(row=><Pair both={row}/>)}</main>
+}));
+export const App="#;
+    let mixed = replaced(&record, "export const App=", list);
+    let mixed = replaced(&mixed, "<main><Pair", "<main><List/><Pair");
+    refused_with(&mixed, message, "another page");
     let without = |value, input| {
         let page = source(interface, own, "void", "press(s)", value);
         let page = replaced(&page, "both:Both;", input);
@@ -6938,7 +6947,7 @@ export const App=pattern((s:PatternState<State>)=>({
     linked(&without(object, "both:Both|null;"));
     let page = without("undefined", "both?:Both;");
     linked(&replaced(&page, state, stored));
-    refused_with(&page, message, "no value");
+    linked(&page);
 }
 
 #[test]
@@ -13343,6 +13352,9 @@ mod required_authors;
 
 #[path = "lowering/matches.rs"]
 mod matches;
+
+#[path = "lowering/named_records.rs"]
+mod named_records;
 
 #[path = "lowering/nested.rs"]
 mod nested;

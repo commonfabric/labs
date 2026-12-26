@@ -390,7 +390,13 @@ in the other.
 
 A child can also take an object that the view writes, as in
 `<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
-An input whose type is an `interface` refers to a stored row.
+An input whose type is an `interface`, as in `item: Item`, refers to a stored
+row if a page that uses the child has rows of that `interface`, in a list or as
+an input of its own. Pass one of these rows then. Without such a page, the input
+takes an object too. This holds for the whole program, so one page cannot pass a
+row to a child and another page an object. The compiler refuses that. If nothing
+in the program gives the child this input, the child stores a row of its own
+there. For `Part.bind(…)`, the inputs that the contract names count as given.
 
 A handler's state in a child holds stored fields of the page. To give such a
 handler another value, leave the field out of the type of its state and send the
