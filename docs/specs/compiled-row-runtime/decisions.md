@@ -174,7 +174,7 @@ and an implementer does not settle one silently.
 | Q19 | The exit status the command line gives for each class of outcome | 20 |
 | Q20 | May a pattern declare a release of the one fact that an action was taken, for a handler that branches on confidential data? | 20 |
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 09, 21, 24 |
-| Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
+| Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and an operator stop one key or person until a stated time, and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
 | Q26 | How long may one event hold a space's writer? `event-bytes` bounds it, and the large-store targets ask for an event of at least 8 MiB | 20, 06 |
 | Q28 | May a service that keeps a person's root key sign as the person: a device's delegation on the one-time code it made, and each renewal the linked device asks for, with nobody present (IDENT-27 to IDENT-29)? | 22, 24 |
 
