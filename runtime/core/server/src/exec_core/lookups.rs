@@ -6,7 +6,7 @@
 
 use super::*;
 use commonfabric_core_exec::{client::projected, instances::contains_instance_handle};
-use commonfabric_core_ir::plan::{SubPlanTarget, TemplateNode, WishSpec};
+use commonfabric_core_ir::plan::{SubPlanTarget, SubPlanUseId, TemplateNode, WishSpec};
 
 /// One wish that nothing binds, apart from the plan that declares it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,16 +43,44 @@ pub(crate) fn keeps_field(part: &ExecutablePlan, bound: impl Fn(&InputId) -> boo
 pub(crate) struct Parts {
     /// What the parts look up for themselves.
     pub lookups: Vec<Lookup>,
+    /// What the instances look up that handlers of the page or its parts make.
+    /// The page can show them, but it does not compose them.
+    pub made: Vec<Lookup>,
     /// Whether a part keeps a field of its own.
     pub keep_field: bool,
 }
 
 impl Parts {
+    /// Every lookup that a page answers with its own authority: those of its
+    /// parts, and those of the instances that handlers make.
+    pub fn every(&self) -> Vec<Lookup> {
+        self.lookups.iter().chain(&self.made).cloned().collect()
+    }
+
     /// The lookups for which the server composes the page. There are none if a
     /// part keeps a field, because the server does not have its value.
     pub fn composed(&self) -> &[Lookup] {
         if self.keep_field { &[] } else { &self.lookups }
     }
+}
+
+/// The uses of patterns with which a handler of `plan` makes an instance. A page
+/// shows such an instance through a reference and not as a part.
+pub(crate) fn made(plan: &ExecutablePlan) -> BTreeSet<SubPlanUseId> {
+    let mut made = BTreeSet::new();
+    for function in &plan.functions {
+        made.extend(&function.effects.creates_instances);
+    }
+    if !made.is_empty() {
+        for template in plan.templates.values() {
+            for node in projected::sites(&template.root) {
+                if let TemplateNode::Application { sub_plan, .. } = node {
+                    made.remove(sub_plan);
+                }
+            }
+        }
+    }
+    made
 }
 
 /// Describes the parts of `plan`, at any depth. `part` returns the plan of an
@@ -62,20 +90,25 @@ pub(crate) fn in_parts<'a>(
     plan: &ExecutablePlan,
     part: impl Fn(PlanHash) -> Option<(&'a ExecutablePlan, &'a Parts)>,
 ) -> Parts {
-    let mut found = Vec::new();
-    let mut keep_field = false;
-    let mut add = |hash, bound: &dyn Fn(&InputId) -> bool| {
+    let mut found = Parts::default();
+    let mut add = |hash, bound: &dyn Fn(&InputId) -> bool, drawn: bool| {
         let Some((child, nested)) = part(hash) else {
             return;
         };
-        keep_field |= nested.keep_field || keeps_field(child, bound);
+        found.keep_field |= drawn && (nested.keep_field || keeps_field(child, bound));
         let own = open(child, bound).map(|(id, wish)| Lookup {
             wish: wish.clone(),
             instance: contains_instance_handle(child, child.inputs[&id].ty),
         });
-        for lookup in own.chain(nested.lookups.iter().cloned()) {
-            if !found.contains(&lookup) {
-                found.push(lookup);
+        let own = own.chain(nested.lookups.iter().cloned());
+        let made = nested.made.iter().cloned().map(|lookup| (lookup, false));
+        for (lookup, drawn) in own.map(|lookup| (lookup, drawn)).chain(made) {
+            let list = match drawn {
+                true => &mut found.lookups,
+                false => &mut found.made,
+            };
+            if !list.contains(&lookup) {
+                list.push(lookup);
             }
         }
     };
@@ -90,21 +123,20 @@ pub(crate) fn in_parts<'a>(
             };
             if let SubPlanTarget::Plan { hash } = site.target {
                 applied.insert(*sub_plan);
-                add(hash, &|id| {
-                    site.bindings.contains_key(id) || bindings.contains_key(id)
-                });
+                let bound =
+                    |id: &InputId| site.bindings.contains_key(id) || bindings.contains_key(id);
+                add(hash, &bound, true);
             }
         }
     }
+    let made = made(plan);
     for (id, site) in &plan.sub_plans {
         if let SubPlanTarget::Plan { hash } = site.target
             && !applied.contains(id)
         {
-            add(hash, &|id| site.bindings.contains_key(id));
+            let bound = |id: &InputId| site.bindings.contains_key(id);
+            add(hash, &bound, !made.contains(id));
         }
     }
-    Parts {
-        lookups: found,
-        keep_field,
-    }
+    found
 }

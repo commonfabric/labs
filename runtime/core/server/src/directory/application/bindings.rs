@@ -5,7 +5,10 @@
 use super::*;
 pub(super) use crate::exec_core::window::{ReadFailure, view_image};
 use crate::{
-    exec_core::{demand::passes_collection, install},
+    exec_core::{
+        demand::{passes_collection, shows_members},
+        install,
+    },
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
 use commonfabric_core_exec::{
@@ -326,24 +329,22 @@ fn project_windows(
     let Some(assets) = assets else {
         return Some(false);
     };
-    if !assets
-        .entries
-        .get(&installed.hash)?
-        .parts
-        .composed()
-        .is_empty()
-    {
+    let parts = &assets.entries.get(&installed.hash)?.parts;
+    if !parts.composed().is_empty() {
         return Some(true);
     }
     let mut plans = vec![];
-    for hash in assets.delivery_hashes([installed.hash]).ok()? {
+    for hash in assets.part_hashes([installed.hash]).ok()? {
         let child = assets.entries.get(&hash)?.installed.verified();
         if hash != installed.hash && crate::exec_core::demand::needs_mounted_window(&child) {
             return Some(true);
         }
         plans.push(child.executable());
     }
-    Some(passes_collection(assets, plans))
+    // The browser does not get an instance that a row names. Only it has the
+    // fields that a part keeps.
+    let shows = !parts.keep_field && plans.iter().any(|plan| shows_members(plan));
+    Some(shows || passes_collection(assets, plans))
 }
 
 /// Validates a CLIENT-110 destination without contacting it.

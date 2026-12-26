@@ -5176,6 +5176,56 @@ async fn a_handler_can_choose_a_row_that_the_page_does_not_show() {
     app.shutdown().await;
 }
 
+/// A page stays when its handler makes an instance of another pattern that has
+/// fields of its own. The button works again for the next one. Another program of
+/// the server delivers a page that shows the answer of a model.
+#[tokio::test]
+async fn a_page_stays_when_its_handler_makes_an_instance() {
+    const NOTES: &str = r#"
+import { handler, pattern, UI, type Default, type InstanceRef, type PatternState } from "@commonfabric/pattern-language";
+interface Shown { title: string }
+interface Marks { marks: Default<number, 0> }
+export const Note = pattern((s: PatternState<Marks>) => ({ title: "Note", [UI]: <p>{s.marks}</p> }));
+interface State { count: Default<number, 0>; notes: Default<{ note: InstanceRef<Shown> }[], []> }
+const make = handler<void, State>((_, s) => {
+  const note: InstanceRef<Shown> = Note({});
+  s.notes.push({ note });
+  s.count += 1;
+});
+export default pattern((s: PatternState<State>) => ({ make: make(s), [UI]: <div>
+  <h1>{s.count}</h1><button type="button" onClick={make(s)}>Make</button>
+  {s.notes.map(({ note }) => <section>{note}</section>)}
+</div> }));
+"#;
+    let asking = NOTES
+        .replace("import { handler,", "import { generateText, handler,")
+        .replace(
+            "</h1>",
+            r#"</h1><b>{generateText({ prompt: "" }).result ?? "idle"}</b>"#,
+        );
+    for source in [NOTES, &asking] {
+        let compiled = compile(source);
+        let lock = compiled.updated_lock.clone();
+        let app = Harness::install(compiled, &[1, 2]).await;
+        // The handler makes the instance from the saved source. The server starts
+        // again, so that the pages open after it was saved.
+        socket::save_pattern(app.addr, installed::id(7), &lock, 1, source).await;
+        let mut app = app.restart(compile(source), &[1, 2]).await;
+        for count in 1..3 {
+            app.fire(0, click("Make")).await;
+            for viewer in 0..2 {
+                app.wait(viewer, |view| {
+                    view.one("h1").text == count.to_string() && view.all("section").count() == count
+                })
+                .await;
+            }
+        }
+        app.reload(1).await;
+        assert_eq!(app.view(1).all("section").count(), 2);
+        app.shutdown().await;
+    }
+}
+
 const COPIED_DRAFT: &str = r#"
 import { handler, pattern, UI, type Default, type PatternState, type PerSession } from "@commonfabric/pattern-language";
 interface State {
