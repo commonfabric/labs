@@ -38,6 +38,8 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 | 6 | What does "me or the team" mean in a list's readers? ("me" alone is decided: the current user) | — | Second release of group labels |
 | 16 | `#11373`: private plan text stays in browser storage; a false server learns hashes of kept plans; an older build leaves plans longer. Acceptable? | Read `#11373` browser part first | `#11373` |
 | 18 | Daily limits of 5,000 paid requests/space for people and 1,000 for chains nobody started — right? | — | `#11513` |
+| 21 (`#11539`) | Deleting a row with a `TrustedActionWrite` field: require the declared press (assumed in `13.2`), or treat deletion as an ordinary write? | Require press (`13.2` assumed) | Plan 13 (`13.2`) |
+| 22 (`#11539`) | `runtime/agent-browsing/` custom label/consent rules (2026-12-21): keep until `8.7` and `8.8` land (assumed), or drop with `8.7`? | Keep until `8.7`+`8.8` (assumed) | Plan 8 (`8.7`, `8.8`) |
 
 *(Note: Question 14 — pushing `claude/rule-of-the-last-version` and `claude/keep-deleted-fields` — was cleared by Berni on 2026-12-25 21:39 once `#11226` merges and checks pass.)*
 

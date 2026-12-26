@@ -372,16 +372,18 @@ Nobody has estimated the time.
 Most of them wait for nothing, so they are the place to begin. **Merged already although the table lists them:** 1.7 (#11230). **Partly merged:** 6.7 (#11239), 8.2 (#11178).
 I matched changes with pull requests by number, title and notes. Search again before you build one.
 
-1. **The runtime layers:** `docs/plans/runtime-layers/README.md` on main: 16 plans, about 100 changes in steps 0 to 7, with what each needs.
+1. **The runtime layers:** `docs/plans/runtime-layers/README.md` on main (and `#11539`, branch `claude/plans-second-look`, which adds the second-review findings to `docs/plans/runtime-layers/`; until `#11539` is merged, read the plans from `claude/plans-second-look`, and verify each finding before building since they came from code reading): 16 plans, steps 0 to 7, with what each needs.
    Take the changes in that order. Search open pull requests for the change number first.
-   **Copies that left a space:** Berni decided on December 25 at 21:12 ("Yes, keeps it") that Dan can still read a copy of a note that only Dan may read,
-   if Dan saved it in their own Home before leaving the space. The space itself gives Dan no answer after that. This replaces an earlier "no" of 21:01.
-   So changes 9.5, 15.3 and the read part of 10.5 are no longer on hold. Merge #11527 first and build them from its text: the role in the space stays beside the label.
-   specs#173 has to change: its table in §8.12.5 adds the space to every declared label, which would close the copy.
-   For offers to a Home, Berni decided: "Offers: write only, but they can contain instance refs back to something mallory could read and by convention that's where results could be written."
+   - **Order & additions (`#11539`):** `3.8` (a release through a call) moved from "Later" into **step 6**, and `9.5` (files) now needs it (otherwise a stored value passed to another space reads "Not shown to you" once `2.4` lands). **New changes:** `1.9`, `1.10`, `1.11`, `2.6`, `3.11`, `4.7`, `5.12`, `7.7`, `8.12`, `13.11`, `14.5`, `15.8` (`14.5` and `15.8` wait for nothing; `4.7` comes after `13.1` since both edit `state.rs`). **Expanded changes (re-read before building):** `1.3`, `2.2`, `6.7`, `8.7`, `8.11`, `9.2`, `9.8`, `10.4`, `10.5`, `11.8`, `15.3` (`6.7` additions: `cf agent` accepts a session acting for a person, and a failed run records why).
+   - **Invitations & pattern source labels (Dec 26, "Drop the check"):** Nobody is refused an invitation because of the label of a pattern's source (replaces part of the Dec 22 rulings; updates `11.8` and `11.10`). The label decides when somebody reads. What a restricted revision writes carries a clause naming the revision — that clause needs its text in the CFC specification (specs PR D in plan 15) before building `11.8`. A save, merge, follow, or restore that would close a pattern for somebody who can open it still needs a release.
+   - **Copies that left a space:** Berni decided on December 25 at 21:12 ("Yes, keeps it") that Dan can still read a copy of a note that only Dan may read,
+     if Dan saved it in their own Home before leaving the space. The space itself gives Dan no answer after that. This replaces an earlier "no" of 21:01.
+     So changes 9.5, 15.3 and the read part of 10.5 are no longer on hold. #11527 is merged; build them from its text: the role in the space stays beside the label.
+     specs#173 has to change: its table in §8.12.5 adds the space to every declared label, which would close the copy.
+     For offers to a Home, Berni decided: "Offers: write only, but they can contain instance refs back to something mallory could read and by convention that's where results could be written."
 2. **Embedding:** 12.1, then 12.3, 12.4 and 12.5; **this work is the new agent's** (Berni, December 26). 12.1 builds on #11192 and #11248. Only the first step of 12.3 can start earlier: the repair of `watchers` (section 6), in both engines, with a test in each.
-   12.3: the page subscribes to every part over its one session, with no branch for another space or server; the server answers "not supported yet" for an instance on another server until 12.6. 12.6 (the page's server passes the messages on, and neither evaluates nor stores the view) needs 9.6, and first settle how the other server checks event signatures, which are bound to the session with the page's server (CONN-26).
-   #11536 corrects the plan documents; until it is merged, main has the old text. Findings are in the notes of `embedding-state-2026-12-25.md` and `transclusion-design.md` (section 9).
+   12.3: the page subscribes to every part over its one session, with no branch for another space or server; the server answers "not supported yet" for an instance on another server until 12.6. 12.6 (the page's server passes the messages on, and neither evaluates nor stores the view; also covers how uploads, downloads, and guest files reach the other server) needs 9.6, and first settle how the other server checks event signatures, which are bound to the session with the page's server (CONN-26).
+   #11536 is merged, so `docs/plans/runtime-layers/12-embedding.md` on main has the updated plan text. Findings are in the notes of `embedding-state-2026-12-25.md` and `transclusion-design.md` (section 9).
 3. **Language and runtime features:** `docs/plans/language-and-runtime-features.md` on main. Not ticked: steps 1, 3, 4, 6 to 10, 16 to 18, 20, 22 and 25.
    Parts of several are built, so compare with main. Step 10 waits for a ruling.
 4. **Show changes at once:** `docs/plans/show-changes-at-once.md` on main; `H/a7a2.md`.
@@ -420,6 +422,8 @@ Berni typed "questions: agreed with everything except: …" under a table with r
 | 8, 10, 15 | May the new agent merge? | "yes, the new agent can merge finished work if the builder agents don't already do it". This covers #11145, #11156 and #11140 once their conditions in 5.3 are met |
 | 14, in part | May `claude/branch-page-declared-fields` be pushed to the public repository, with a pull request, once it compiles and its test fails without it? | "count that as a yes" |
 | Embedding, December 26 | "why is loading from other spaces special, i thought we treat spaces and peer servers are the same (i'm ok proxying through this from other servers, to make CSP easier)?" | So: spaces and connected servers are treated alike, and a page may reach another server through its own server. `connect-src 'self'` stays. Berni also said that the agent that follows this plan does 12.1 to 12.6 ("leave it to them") |
+| Invitations & source labels, December 26 | Refuse an invitation because of a pattern's source label? | **"Drop the check."** Nobody is refused an invitation due to a pattern's source label (replaces part of Dec 22 rulings; updates `11.8` & `11.10`). The label decides at read time; writes by a restricted revision carry a clause naming the revision (needs CFC spec PR D in plan 15 before `11.8`). A save, merge, follow, or restore that would close a pattern for someone who can open it still needs a release. |
+| 20 (`#11483`), December 26 | Merge `#11483` (nullable-column private lookup leak, SIDE-551)? | **Yes.** Merged as `7189613415`. |
 | 16 in the upgrade list | Homes made in the browser: automatic updates without asking? | "no need to ask, but either way go with what is simpler" |
 
 **specs#157 and #164** sit on a stack of about 18 other pull requests (the Rust translation, about #141 to #155). About those Berni said: "let's keep the PRs open
@@ -442,8 +446,9 @@ Never record your own conclusion as Berni's decision.
 | 6 | What does "me or the team" mean in a list's readers? ("me" alone is decided: the current user) | | Second release of group labels |
 | 14 | May `claude/rule-of-the-last-version` and `claude/keep-deleted-fields` be pushed? | Ask after #11226 is merged | Section 3, Private |
 | 16 | #11373: private plan text stays in browser storage; a false server learns hashes of kept plans; an older build leaves plans longer. Acceptable? | Read first | #11373 |
-| 20 | #11483: a press is refused if its handler looks up a private value in a column that can be empty and stores the answer where everybody can read it. Today it is stored and the private value leaks. A column that cannot be empty is refused already. Merge? | Yes | #11483 |
 | 18 | Daily limits of 5,000 paid requests a space for people and 1,000 for chains that nobody started (the coordinator's numbers). Right? | | #11513 |
+| 21 (`#11539`) | Deleting a row that has a field for a trusted action (`TrustedActionWrite`): require the declared press (plan 13.2 assumed), or treat deletion as an ordinary write? | Require press (`13.2` assumed) | Plan 13 (`13.2`) |
+| 22 (`#11539`) | `runtime/agent-browsing/` custom label & consent rules (from 2026-12-21): keep until `8.7` and `8.8` land (assumed), or drop with `8.7` so kernel + standing instructions decide? | Keep until `8.7`+`8.8` (assumed) | Plan 8 (`8.7`, `8.8`) |
 
 The upgrade work has its own list in `H/plan-upgrades.md`, section 3. Its 16 and 17 are answered above; 3 to 11, 13 to 15 and 18 are open.
 specs#173 waits for its numbers 13 and 14, and for the change in section 7, item 1. #11321 merges before or together with #11316.

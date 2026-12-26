@@ -1,6 +1,6 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 05:31 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** includes `#11483`, `#11536`, `#11537` · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
+> **Last updated:** 2026-12-26 05:33 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** includes `#11483`, `#11536`, `#11537` (`#11539` runtime-layers second-look docs open) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
 > - **W4 — Done:** `#11434` (`94047ed983`) + **`#11535`** (`7bebedc045`, branch-page privacy fix) — both **CI + Cubic green**, in joint complete run `51931727427`.
@@ -33,6 +33,8 @@ Items below involve real trade-offs, spec gaps, or policy calls. Pure wins are m
 | **Q13** | Upgrade policy batch (Q3–Q11, Q15 in `plan-upgrades.md`) | All recommended Yes | Bulk Yes / tweak | Background conversion, blind runs, deleted fields |
 | **Q14** | Showcase open items (Chrome confirmer, mute control, items 2 & 3) | 3 small items | **Yes** to recommendations | Showcase items 2, 3, 15, 29+ |
 | **Q15** | 63 older open PRs (`< #10898`) | 11 keep / 52 propose close | Approve batch close of 52 | Clean PR queue (full table in `DECISIONS.md`) |
+| **Q16** | `#11539` — Deleting a row with a `TrustedActionWrite` field | Open in plan 13 README | Plan assumes press required (`13.2`) | Plan 13 (`13.2`) |
+| **Q17** | `#11539` — `runtime/agent-browsing/` custom label/consent rules | Open in plan 8 README | Plan assumes keep until `8.7`+`8.8` | Plan 8 (`8.7`, `8.8`) |
 
 ---
 
@@ -303,6 +305,47 @@ Full 63-row table is maintained in `handover/DECISIONS.md` on `codex/runtime-fea
 
 </details>
 
+<details>
+<summary><strong>Q16 — #11539 (Plan 13): Should deleting a row with a <code>TrustedActionWrite</code> field require the declared press?</strong></summary>
+
+**Pattern snippet:**
+```tsx
+type State = {
+  // Each row carries an approval/trusted-action field that requires a real
+  // user press (TrustedActionWrite) to write:
+  approvals: {
+    id: string;
+    approvedBy: TrustedActionWrite<string, "Confirm Approval">;
+  }[];
+};
+
+// If a handler deletes a row from `s.approvals` without that press:
+const clearOld = handler<{}, State>((_, s) => {
+  s.approvals.splice(0, 1);
+});
+```
+
+- **Option A (Assumed in plan `13.2` — Require the declared press to delete the row):**
+  - *User impact:* Prevents an untrusted handler from silently erasing a trusted-action record (e.g., wiping out an approval or audit row) without the user pressing the declared control. Compiler reports the requirement early. Downside: cleanup/pruning handlers cannot delete rows containing a `TrustedActionWrite` field unless triggered by that control.
+- **Option B (Treat row deletion as an ordinary write):**
+  - *User impact:* Any space writer (or handler with ordinary write access) can delete/archive rows cleanly; however, erasing an existing `TrustedActionWrite` value is no longer gated by the trusted control.
+- **Why the spec does not already answer it:** `runtime-layers.md` check 3 says the kernel checks field-declared writers and evidence on each stored write, but does not specify whether deleting a whole row counts as writing its `TrustedActionWrite` field.
+
+</details>
+
+<details>
+<summary><strong>Q17 — #11539 (Plan 8): When should <code>runtime/agent-browsing/</code>'s custom label &amp; consent rules be retired?</strong></summary>
+
+**Context:** `runtime/agent-browsing/` has its own custom label and consent rules from a 2026-12-21 design approved before `docs/development/runtime-layers.md` (`#11111`), which states edges must not invent their own label rules and only the kernel + standing instructions decide.
+
+- **Option A (Assumed in plan 8 — Keep them until BOTH `8.7` and `8.8` have landed):**
+  - *User impact:* Safer transitional bridge while standing instructions (`8.8`) are still being built; keeps duplicate edge-layer rules temporarily in place during `8.7`.
+- **Option B (Remove them directly with `8.7`, letting the kernel and standing instructions decide):**
+  - *User impact:* Aligns `runtime/agent-browsing/` with `#11111` one step earlier with less temporary glue code, assuming `8.7` + existing standing-instruction coverage is sufficient for agent browsing flows.
+- **Why the spec does not already answer it:** `#11111` makes the end state clear (edges never add custom label rules); the open question is purely transition timing between `8.7` and `8.8`.
+
+</details>
+
 ---
 
 ## 2. Current Benchmark Stats & Recent Improvements
@@ -401,7 +444,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Removed member can no longer press (SIDE-443, High) | **Next (Wave 2)** | `#11283`, `#11326`, `claude/role-list-with-11200` | Revoking someone from a space immediately cuts off their presses |
 | Release removes clause only when all alternatives released (specs#178/179) | **Next (Wave 2)** | `#11460` | Brings kernel in sync with merged `specs#178`/`#179` (`1ff59ebb`) and drops `SPEC-PENDING` |
 | Withheld field withholds only itself (change 1.5 + SIDE-437 + 1.6) | **Waiting on `top/5046` & `#11531`** | `#11165`, `claude/first-text`, `#11336` | One private field never blanks an entire page, card, or copy button; defaults show cleanly until written |
-| Layer plans Steps 0–7 (~94 unstarted changes across plans 1–15) | **Planned** | Steps 0–1 first (`9.1`, `9.10`, `15.1`/`11.1`, `15.7`, `7.5`, `11.2–11.11`, `10.1`) | Removes all remaining wrong-layer refusals and brings the entire runtime in line with `#11111` |
+| Layer plans Steps 0–7 (~106 unstarted changes across plans 1–15, updated by `#11539`) | **Planned (`#11539` docs open)** | Read `claude/plans-second-look` until `#11539` merges: `3.8` moved to step 6 (prereq for `9.5`); 12 new changes (`1.9`–`1.11`, `2.6`, `3.11`, `4.7` after `13.1`, `5.12`, `7.7`, `8.12`, `13.11`, `14.5` & `15.8` unblocked); 11 expanded changes (`1.3`, `2.2`, `6.7`, `8.7`, `8.11`, `9.2`, `9.8`, `10.4`, `10.5`, `11.8`, `15.3`); Dec 26 "Drop the check" ruling removes invitation source-label refusals (`11.8`/`11.10`, needs specs PR D before `11.8`) | Removes all remaining wrong-layer refusals and brings the entire runtime in line with `#11111` without breaking invitations or cross-space file/value passing |
 | Cross-server row, position hiding | **Waiting on Q6, Q12** | `#11362`, `#11164` | Closes remaining federation-handle and mutation-count leaks |
 
 ---
