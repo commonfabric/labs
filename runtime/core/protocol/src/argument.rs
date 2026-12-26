@@ -51,6 +51,19 @@ pub fn encode_parameters(values: &[Argument]) -> Option<Vec<u8>> {
     Some(w.finish())
 }
 
+/// Encodes the session fields that an event carries: each one's row, its
+/// field and its value.
+pub fn encode_session_values(values: &[(Argument, u32, Argument)]) -> Option<Vec<u8>> {
+    let mut w = Writer::payload();
+    count(&mut w, values.len()).ok()?;
+    for (row, field, value) in values {
+        row.write(&mut w, 0).ok()?;
+        w.u32(*field).ok()?;
+        value.write(&mut w, 0).ok()?;
+    }
+    Some(w.finish())
+}
+
 fn record(w: &mut Writer, fields: &BTreeMap<u32, Argument>, depth: usize) -> Result<()> {
     count(w, fields.len())?;
     for (id, value) in fields {

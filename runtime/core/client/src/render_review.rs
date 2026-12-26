@@ -3,6 +3,7 @@
 use crate::{Client, EngineDelivery, EngineMount, LabeledOutcome, Result, random};
 use commonfabric_core_abi::{MountedEvent, ReviewTerms};
 use commonfabric_core_identity::sha256;
+use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_kernel::trusted::interaction::{
     Binding, Review, discloses_digest, snapshot_digest,
 };
@@ -59,13 +60,13 @@ impl RenderReceipts {
     }
 }
 
-fn evidence_for(
-    proof: &MountedEvent,
+pub(crate) fn evidence_for(
+    (instance, plan): ([u8; 32], PlanHash),
+    subscription: u32,
     terms: &ReviewTerms,
     render_seq: u64,
     time: u64,
 ) -> Result<Review> {
-    let (instance, plan) = proof.root();
     let mut values = BTreeMap::new();
     let mut records = Vec::new();
     for (name, (value, column, labels)) in &terms.disclosed {
@@ -118,7 +119,7 @@ fn evidence_for(
         "nonce":hex::encode(random::<32>()?),
         "gesture_time":time
     });
-    let mut path = proof.subscription().to_le_bytes().to_vec();
+    let mut path = subscription.to_le_bytes().to_vec();
     path.extend(terms.root_view.to_le_bytes());
     path.extend(serde_json::to_vec(&json)?);
     Ok(Review {
@@ -169,7 +170,13 @@ impl Client {
         {
             return Err("Review target changed".into());
         }
-        let review = evidence_for(proof, terms, seq, event.created_at_ms as u64)?;
+        let review = evidence_for(
+            proof.root(),
+            proof.subscription(),
+            terms,
+            seq,
+            event.created_at_ms as u64,
+        )?;
         event.evidence =
             Some(self.sign_invocation(&event, None, Authority::Reviewed(Box::new(review)))?);
         self.submit_bound(mount, event).await

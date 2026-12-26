@@ -38,7 +38,7 @@ export const Panel = pattern((s:PatternState<Input>)=>({
 }));
 "#;
 
-fn install(
+pub(super) fn install(
     store: &mut Store,
     source: &str,
     name: &str,

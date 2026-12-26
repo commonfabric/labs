@@ -31,12 +31,25 @@ use crate::{
 pub(crate) type Cache = Arc<Mutex<BTreeMap<(Id, Id), Described>>>;
 
 #[derive(Default)]
-struct Storage {
+pub(crate) struct Storage {
+    surface: bool,
     retained: Option<Arc<Retained>>,
     #[cfg(feature = "replica")]
     hold: Option<crate::replica::Hold>,
     #[cfg(feature = "replica")]
     output: Option<(Arc<crate::replica::Tracking>, crate::replica::LiveOutput)>,
+}
+
+#[cfg(feature = "engine")]
+impl Storage {
+    /// Reads a view as the surface that it draws, whose controls can be
+    /// pressed, and not as rows.
+    pub(crate) fn surface() -> Self {
+        Self {
+            surface: true,
+            ..Default::default()
+        }
+    }
 }
 
 pub(crate) struct Retained {
@@ -410,6 +423,7 @@ impl Client {
                     options.clone(),
                     once,
                     Storage {
+                        surface: false,
                         retained: retained.take(),
                         #[cfg(feature = "replica")]
                         hold: hold.clone(),
@@ -639,7 +653,7 @@ impl Client {
 
     /// Subscribes, returning the subscription's ID, its inbox and its first
     /// message.
-    async fn start_read(
+    pub(crate) async fn start_read(
         &self,
         address: &Address,
         instance: Id,
@@ -672,7 +686,7 @@ impl Client {
         let bytes = request.encode_scoped(
             &ReadOptions {
                 once,
-                rows: self.config.engine,
+                rows: self.config.engine && !storage.surface,
                 projection: read.projection.clone(),
                 generation: retained.as_ref().map(|r| r.generation),
                 row_image: retained
