@@ -1,14 +1,12 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 08:08 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `3ec8b9affa` (**8 PRs merged today!**) · **Live on Watershed (`toolshed`):** `f5e9057905`
+> **Last updated:** 2026-12-26 08:55 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `ee344685b8` (**8 PRs merged today!**) · **Live on Watershed (`toolshed`):** `3ec8b9affa` (includes `#11400`, `#11402`, `#11511`, `#11534`, `#11538`!)
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
 > - **Merged today (8 PRs):** `#11483`, `#11434`, `#11535`, `#11400`, `#11402`, `#11511`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke).
-> - **In complete run `51949857526` right now (6 PRs):** **`#11187`**, **`#11301`**, **`#11398`**, **`#11490`**, **`#11351`**, **`#11509`** (100-page latency -68%, RSS -56%).
-> - **W6 — Done (queued for next complete run):**
->   - **`#11512`** (`94cff39412`, `rows-of-short-lists` count & `needs.rs`) — **23/23 checks green, Cubic green!**
->   - **`#11540`** (`08cb306ba8`, `codex/show-changes-step1`, stacked on `#11512`) — **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`! Cubic green, WASM unchanged (640,682 B), all hidden-value/row/withdrawal security tests passed!**
-> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W9** (`bench-pages` row-load profiling + structural perf fix), **W10** (`#11237` LIFE-99 recompile + `#11226` stricter labels), **W11** (`#11460` specs#178/#179 kernel + FabriChat Shared pieces §6.1), **W12** (`#11294` conflict fix vs `#11534`/`#11538` + `#11519` multi-field index filter). Disk: 49 GB free.
+> - **In complete run `51956685566` right now (6 PRs):** **`#11398`**, **`#11490`**, **`#11351`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11512`**, **`#11540`** (`show-changes-at-once` Step 1 — Counter `+ Increment` 25 ms / `- Decrement` 32 ms local!).
+> - **W9 — Done (queued for next complete run):** **`#11541`** (`codex/perf-cut-row-reads`, `98cdee3a50`) — **CI 23/23 green, Cubic green!** Reuses validated dictionary/image inputs within a publication & stable writer epoch, slashing **`lunch-poll` 10-visitor vote from 1,729 -> 469 rows (-72.9%)** and **clear from 1,732 -> 472 rows (-72.7%)**, plus fixed the `CF_CHECK_LOADS=1` text-edit label oracle! Also mapped exact SQL causes of the 322-row load floor, 51-row PerSession floor, and 22-row press floor.
+> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W10** (`#11237` LIFE-99 recompile + `#11226` stricter labels), **W11** (`#11460` specs#178/#179 kernel + FabriChat Shared pieces §6.1), **W12** (`#11294` conflict fix + `#11519` multi-field index filter), **W13** (`codex/perf-consolidate-metadata` — slashing the 87 schema checks / 36 blob reads / 51-row PerSession floor across all 27 pages!).
 
 ---
 
@@ -394,9 +392,8 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | **Space open decodes old save sources & every plan** | Slow cold space wake | **Merged (`63f0e82768`, `662a5ac6ec`):** **`#11400` + `#11402`** |
 | **Re-reading every card on list-of-cards press** | **24 `rows_read` + 6 `writer_rows_read` PER CARD** | **CI + Cubic Green (W8):** **`#11294`** (at 100 cards: **2,456 -> 31 `rows_read`**, **642 -> 33 `writer_rows_read`**!) |
 | **Re-reading every card shown on page after any press (SIDE-426)** | **+24 `rows_read` + 6 `writer_rows_read` PER CARD** | **Wave 2/3:** No PR yet — high-value new perf work |
-| **Writer re-reads 2 rows/list-row per open subscriber (SIDE-428)** | `lunch-poll` 308 -> **1,731 rows** at 10 visitors | **Wave 2/3:** High-value new perf work (incremental delta vs full rescan) |
-| **Exponential recomposition of linked instances (SIDE-553)** | Up to **5.5 s** (ordinary) / **2.3 s** (root) at 16,384 paths | **Wave 2:** `#11348` + root/editor memoization |
-| **322-row load floor & 22-row press floor on `counter`** | Even 1-field `counter` reads 322 rows on load, 22 on press | **Wave 2:** Investigate & cut per-load / per-press SQLite overhead (`label_dict` read 5×/settlement noted in `3467.md`) |
+| **Multi-visitor fan-out (`lunch-poll` 1,729 rows) & SIDE-428** | `Execution::project_with` reloaded 126 dict/image rows × 10 visitors (`1,729` rows); multi-page `add` scans per worker (`225 -> 945` for 10 -> 100 items) | **Part 1 CI+Cubic Green (W9): `#11541`** cuts `lunch-poll` **1,729 -> 469 rows (-72.9%)**; Part 2 (preserve worker list projections) queued next |
+| **322-row load floor, 51-row PerSession floor & 22-row press floor** | **Exact SQL breakdown (W9):** Counter load = **87 reader schema checks**, 60 dict rows, 36 instance lookups, 36 writer blobs (0 app rows!); PerSession = 13 schema checks, 7 instances, 6 image counters, 4 `plan_cache_position`, 3 source locks, 6 blobs (0 app rows!) | **In Progress (W13):** `codex/perf-consolidate-metadata` targeting all 27 pages |
 | **1.1 MB initial loads & 50 KB/press wire payloads** | `two-sleeves` (1.19 MB), `line-4-is-bruno` (1.09 MB) | **Wave 2:** `#11373` (plan caching, -71% load bytes) + inspect wire diff size |
 
 ### 2.3 Recent Improvements Landed on `main` (Dec 25–26)
@@ -434,7 +431,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Compose each linked instance once per read (SIDE-553) | **Next (Wave 2)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
 | Skip old text edits on page load / press (`keep-view-results`) | **Next (Wave 2)** | `claude/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
 | Faster index rebuilds, append position, saves during imports | **Next (Wave 2)** | `#10976`, `#11448`, `#11266`, `keep-append-position`, `one-change-entry` | 10× faster text-index rebuild, 3× faster list appends after edits, unblocked saves during imports |
-| New structural perf fixes from `bench-pages` (SIDE-428, SIDE-426, 322-row floor, `label_dict` 5× reads) | **In Progress (W9)** | `codex/perf-cut-row-reads` | Profiling & slashing `lunch-poll` 1,731-row fan-out, card re-reads, and `counter` 322-row load / 22-row press floors |
+| New structural perf fixes from `bench-pages` (multi-visitor fan-out, 322-row load floor, 51-row PerSession floor, SIDE-428/426) | **#11541 CI+Cubic Green (W9); W13 running** | **`#11541`** (`98cdee3a50`), `codex/perf-consolidate-metadata` (W13) | **`#11541` cuts `lunch-poll` 10-visitor vote 1,729 -> 469 rows (-72.9%)**; W13 consolidates 87 schema checks & PerSession metadata across all 27 pages |
 | Cache immutable plans in browser | **Waiting on Q7** | `#11373` | Cuts repeat page-load wire bytes by ~71% |
 
 ---
