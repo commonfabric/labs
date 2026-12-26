@@ -92,6 +92,23 @@ export const Card = pattern((s: PatternState<State>)=>({
 }));
 "#;
 
+/// A card that reads the one it lists. A page counts the cards by the pluses.
+const LINK: &str = r#"
+import {pattern, handler, isUnavailable, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Card = {name: string; next: string; deep: string};
+type Entry = {profile: InstanceRef<Card>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "none">};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), note: s.note, name: "Ada",
+    next: s.profiles.map(row=>isUnavailable(row.profile.name) ? "." : row.profile.name).at(0) ?? "none",
+    deep: "+"+(s.profiles.map(row=>isUnavailable(row.profile.deep) ? "." : row.profile.deep).at(0) ?? "end"),
+    names: s.profiles.map(row=>isUnavailable(row.profile.next) || isUnavailable(row.profile.deep)
+        ? "unavailable" : row.profile.next+" "+row.profile.deep)
+}));
+"#;
+
 /// An instance that exports no view.
 const BLANK: &str = r#"
 import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
@@ -622,6 +639,7 @@ async fn a_cycle_across_servers_is_refused_without_asking() {
         authority,
         exports: Arc::new(names(["name"])),
         path: path.into(),
+        open_levels: 1,
     };
     let spaces = |count| (0..count).map(|n| id(100 + n as u8)).collect::<Vec<_>>();
     let cycle = vec![pair.home.space(), space, id(100)];
@@ -641,6 +659,120 @@ async fn a_cycle_across_servers_is_refused_without_asking() {
     };
     timeout(LIMIT, answered).await.unwrap();
     assert_eq!(pair.cluster.opened().len(), 1);
+    pair.stop().await;
+}
+
+/// XSPACE-59. A chain on another server ends at the level at which it would end
+/// here. What the first card of the chain knows by itself stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_on_another_server_ends_at_the_same_level() {
+    let mut pair = Pair::start_with("source", LINK, LINK).await;
+    // The profile lists the first of fifteen more cards of its space.
+    let base = pair.profile.base.clone();
+    let saved = pair.source.save(&mut pair.owner, &base, 60, LINK).await;
+    let mut last = pair.profile.instance.clone();
+    for n in 0..15 {
+        let args = json!({"lineage": saved["lineage"], "bindings": {}, "root": false});
+        let reply = call(
+            &mut pair.owner,
+            &format!("{base}/instantiate"),
+            args,
+            70 + n,
+        )
+        .await;
+        let card = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+        show(&mut pair.owner, &last, &card, 90 + n).await;
+        last = card;
+    }
+
+    // The home lists a card of its own space, and that one lists the profile.
+    let mut owner = pair.consumer.client(OWNER).await;
+    let lineage = hex::encode(pair.plan.0.header.lineage.0);
+    let args = json!({"lineage": lineage, "bindings": {}, "root": false});
+    let make = format!("{}/instantiate", pair.home.base);
+    let reply = call(&mut owner, &make, args, 44).await;
+    let card = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+    let home = std::mem::replace(&mut pair.home.instance, card.clone());
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 1).await;
+    pair.home.instance = home;
+    show(&mut owner, &pair.home.instance, &card, 50).await;
+
+    let mut session = pair.session(OWNER).await;
+    session.follow("names").await;
+    // The home is the first of seventeen levels.
+    let before = session.shows(&format!("Ada {}.", "+".repeat(16))).await;
+    assert!(
+        before
+            .iter()
+            .all(|text| text == "unavailable" || text.starts_with(". ")),
+        "{before:?}"
+    );
+    drop(owner);
+    pair.stop().await;
+}
+
+/// A card with its own text and the texts of the cards that it lists.
+const TREE: &str = r#"
+import {pattern, handler, isUnavailable, type PatternState, type InstanceRef, type Default}
+    from "@commonfabric/pattern-language";
+type Entry = {profile: InstanceRef<{all: string}>};
+type State = {profiles: Default<Entry[], []>; note: Default<string, "card">};
+const add = handler<Entry,State>(({profile},s)=>{s.profiles.push({profile});});
+const write = handler<{text: string},State>(({text},s)=>{s.note=text;});
+export const Home = pattern((s: PatternState<State>)=>({
+    add: add(s), write: write(s), note: s.note, name: s.note,
+    all: s.note+s.profiles.map(row=>
+        "("+(isUnavailable(row.profile.all) ? "?" : row.profile.all)+")").join(""),
+    names: s.profiles.map(row=>isUnavailable(row.profile.all) ? "?" : row.profile.all)
+}));
+"#;
+
+/// XSPACE-59. A page reads one card of another server at four depths. The server asks
+/// for it once, and a change of the card reaches all four places together.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_that_is_read_at_several_depths_has_one_image() {
+    let mut pair = Pair::start_with("source", TREE, TREE).await;
+    let write = format!("{}/write", pair.profile.instance);
+    call(&mut pair.owner, &write, json!({"text": "Ada"}), 60).await;
+
+    // Each card of the home's space lists the next one and the card of the other server.
+    let mut owner = pair.consumer.client(OWNER).await;
+    let lineage = hex::encode(pair.plan.0.header.lineage.0);
+    let make = format!("{}/instantiate", pair.home.base);
+    let home = pair.home.instance.clone();
+    let mut last = home.clone();
+    for n in 0..3 {
+        let args = json!({"lineage": lineage, "bindings": {}, "root": false});
+        let reply = call(&mut owner, &make, args, 70 + n).await;
+        let card = parse_lenient(reply["instance"].as_str().unwrap(), None).unwrap();
+        show(&mut owner, &last, &card, 80 + n).await;
+        pair.home.instance = last;
+        let mut session = pair.session(OWNER).await;
+        pair.add(&mut session, 1 + n).await;
+        last = card;
+    }
+    pair.home.instance = last;
+    let mut session = pair.session(OWNER).await;
+    pair.add(&mut session, 4).await;
+    pair.home.instance = home;
+
+    let all = |name| format!("card(card(card({name}))({name}))({name})");
+    let mut session = pair.session(OWNER).await;
+    session.follow("names").await;
+    session.shows(&all("Ada")).await;
+    let watches = || {
+        let row = pair.profile.row();
+        let watched = pair.cluster.watched.lock().unwrap();
+        watched.iter().filter(|watch| watch.instance == row).count()
+    };
+    assert_eq!(watches(), 1);
+
+    call(&mut pair.owner, &write, json!({"text": "Grace"}), 61).await;
+    let before = session.shows(&all("Grace")).await;
+    assert!(before.iter().all(|text| text == "Grace"), "{before:?}");
+    assert_eq!(watches(), 1);
+    drop(owner);
     pair.stop().await;
 }
 

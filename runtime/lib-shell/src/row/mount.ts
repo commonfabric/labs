@@ -4,6 +4,7 @@
  */
 
 import {
+  changedReview,
   componentBindings,
   decodeClientMessage,
   DeploymentUnavailable,
@@ -11,6 +12,7 @@ import {
   type FileSession,
   fileSession,
   FrameReader,
+  isUnseenReview,
   openWorkerCore,
   type Reason,
   type RendererOptions,
@@ -65,6 +67,14 @@ export type {
   PersonState,
 } from "../../../client/src/bindings/people.ts";
 
+/** Shortens a value to what fits into a message. */
+function excerpt(value: string) {
+  const letters = [...value.trim().replace(/\s+/g, " ")];
+  return letters.length > 60
+    ? letters.slice(0, 59).join("") + "…"
+    : letters.join("");
+}
+
 /** Says who may do what a role is needed for. */
 const holders = {
   sender: "Only members of this space can do this.",
@@ -79,8 +89,22 @@ const sessions = {
   scope: "The access that this session was given does not cover this action.",
 };
 
-/** Only public handler text carries displayable detail. */
+/**
+ * Says why an action was refused. From the server, only the public text of a
+ * handler and the name of a limit are shown. A value that a person could not
+ * see comes from their own page, which already holds it.
+ */
 export function refusalMessage(reason: Reason): string {
+  if (reason === changedReview) {
+    return "The page changed while you pressed. Look again and press once more.";
+  }
+  if (isUnseenReview(reason)) {
+    const value = excerpt(reason.value ?? "");
+    const part = value ? `“${value}”` : "a part of this control";
+    return reason.unseen === "covered"
+      ? `Nothing happened, because ${part} is hidden or hard to read. Your press would confirm it.`
+      : `Nothing happened, because ${part} was out of view. Look at it and press once more.`;
+  }
   switch (reason.class) {
     case "handler":
       return reason.detail || "The pattern refused this action.";
@@ -211,7 +235,8 @@ export async function mountPattern(
     }
     session.settle(outcome).catch(report);
   };
-  const { socket, engine } = connection;
+  const { socket, engine, welcome } = connection;
+  sub = drawingFor(sub, welcome.offers);
   const first = engine.takeFirst(sub, settleDetached);
   let view = first?.view ?? engine.mount(undefined, settleDetached);
   sub = { ...sub, subId: view.subId };
@@ -401,6 +426,8 @@ export async function mountPattern(
       ),
       onRenderIssues: (issues) =>
         console.warn("Pattern rendering issues", issues),
+      onRedrawn: () =>
+        console.warn("The server's first screen differed and was drawn again"),
       onSubscriptionRefused(_, request, bound) {
         report(new Error(viewRefusalMessage(bound)));
         if (request === "subscribe" && !closed) withdraw();
@@ -462,6 +489,21 @@ export async function mountPattern(
   }
 }
 
+/**
+ * Asks for the changes of the first screen only if the server knows that a page
+ * draws them before its core has rendered. Another server can fail the whole
+ * delivery when it cannot make them.
+ */
+export function drawingFor(
+  sub: ViewSubscription,
+  offers: readonly string[] = [],
+): ViewSubscription {
+  return {
+    ...sub,
+    includeChanges: sub.includeChanges && offers.includes("first-drawing"),
+  };
+}
+
 /** A view `mountPattern` drew. */
 type Mounted = NonNullable<Awaited<ReturnType<typeof mountPattern>>>;
 
@@ -492,7 +534,7 @@ export function interfaceView(
     subId: 1,
     parameters: new Uint8Array(),
     window: { cursor: new Uint8Array(), count: 65536 },
-    includeChanges: false,
+    includeChanges: true,
   };
 }
 

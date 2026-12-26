@@ -12,7 +12,7 @@ out statements 3, 4 and 12 of the guide.
   whoever may see who opened the instance. `admits_server` (plan 9) decides
   about the whole server, and says yes unless the operator blocked it.
 - An outer pattern may cover or shrink an inner one. Only a press is protected
-  (change 3 of plan 3). Otherwise the part needs a rule about drawing.
+  (CLIENT-65). Otherwise the part needs a rule about drawing.
 
 ## Today
 
@@ -21,9 +21,9 @@ engine in the browser's worker.
 
 | Way | Example | Evaluated by | Delivered in | Drawn by | Limits and failures |
 | --- | --- | --- | --- | --- | --- |
-| 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 12, soon 16 |
-| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure of way 1 or 2 refuses the whole page |
-| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 12, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
+| 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 16, counted with the instances around it in all spaces and on all servers. The place of a deeper one says "This item is not available." |
+| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure of way 1 or 2, except too much depth, refuses the whole page |
+| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 16, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
 | 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
 
 Paths under `server/`, `exec/`, `kernel/`, `abi/` and `verify/` are in
@@ -111,7 +111,7 @@ evaluation of other instances inside a page's delivery.
 
 | Change | Needs | Size | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1 | Change 3 of plan 3, because the refusal of today also stops a covered control. Check first whether an event for a handler that a sub-pattern owns passes the comparison of plans (`application/event.rs`, line 2318). | +750, −90 | `client/test/renderer.test.ts`; `client/integration/trusted.browser.test.ts`: a press commits in the second subscription, in a sub-pattern in the third row, and in a pattern passed as a value. Its evidence is refused for another row, subscription or instance. | A trusted button in a sub-pattern works |
+| 1 | Nothing. Check first whether an event for a handler that a sub-pattern owns passes the comparison of plans (`application/event.rs`, line 2318). | +750, −90 | `client/test/renderer.test.ts`; `client/integration/trusted.browser.test.ts`: a press commits in the second subscription, in a sub-pattern in the third row, and in a pattern passed as a value. Its evidence is refused for another row, subscription or instance. | A trusted button in a sub-pattern works |
 | 2 | Nothing | +550, −40 | `server/tests/ui_windows.rs`: the page gets its own rows if the part is in the same or another space, not readable, or deleted. A person who may not read the reference gets no address. If a private value chose an instance that shows who is present, it stays closed, and its members see nobody. | Nothing |
 | 3 | 1, 2, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open says why |
 | 4 | 3 | +70, −330 | The converted one | The profile appears sooner, and one kept in Home itself appears at all |
@@ -194,8 +194,9 @@ evaluation of other instances inside a page's delivery.
    code creates its state. Four pull requests:
 
    - _a:_ a sub-pattern that cannot be drawn loses only its place, as an
-     instance does since labs#11132. The list `undrawn` takes sub-patterns too,
-     and `walk` no longer ends the page. Depends on nothing.
+     instance does since labs#11132. The list `undrawn` takes a sub-pattern past
+     the limit of XSPACE-59 already. It takes the others too, and `walk` no
+     longer ends the page. Depends on nothing.
    - _b:_ a handler of the part writes a stored field that the page passes in.
      The rules of that field decide. Depends on a and on the branch
      `claude/child-session-state-66b773`, which keeps the `PerSession` state.
@@ -262,7 +263,7 @@ are far away.
 
 | What could go wrong | What prevents it, or shows it |
 | --- | --- |
-| The outer pattern covers "Share with everyone" with a drawing of "Next" | Change 3 of plan 3: no evidence from a covered or transparent control. All parts are in one document, so one test finds it. Way 4 has this gap today |
+| The outer pattern covers "Share with everyone" with a drawing of "Next" | CLIENT-65: no evidence from a covered or transparent control. All parts are in one document, so one test finds it. Way 4 has this gap today |
 | The server that delivers the page also delivers its script, which can press at the part's server | Plan 9 accepts this in its first assumption and names it under its risks. `admits_server` only blocks a whole server |
 | A component around a part puts its text into an event of the outer pattern | Change 5 of plan 3 gives such an event the limits of every element inside the component. That has to include parts, whose labels are in their own subscription |
 | Page and part show different moments for a short time | Only if they are in different spaces, or one is evaluated in the background. A pattern that needs one moment reads an export |
