@@ -607,9 +607,9 @@ struct DeclarationCache {
 /// Decodes a scalar subquery on a little-endian metadata counter. An
 /// absent key starts at zero. A present value must contain all eight bytes.
 pub(crate) fn counter(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
-    Ok(row
-        .get::<_, Option<[u8; 8]>>(column)?
-        .map_or(0, u64::from_le_bytes))
+    Ok(crate::log::decode_meta(
+        row.get::<_, Option<[u8; 8]>>(column)?,
+    ))
 }
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
