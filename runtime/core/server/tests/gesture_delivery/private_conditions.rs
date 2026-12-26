@@ -21,6 +21,7 @@ const fill = (names: string[]): string => { names.push("Ada"); return "one"; };
 const last = (names: readonly string[]): string => { let out = ""; for (const name of names) if (name !== "") out = name; return out; };
 interface Contract { inputs: { roster: string }; verbs: { add: { name: string } } }
 const Board = guest<Contract>({ document: "./index.html", script: "./guest.js" });
+const Team = guest<{ inputs: { roster: string[] }; verbs: {} }>({ document: "./index.html", script: "./guest.js" });
 const write = handler<void, State>((_, s) => { s.note = "secret"; s.notes.push({ text: "private" }); });
 const add = handler<void, State>((_, s) => { s.names = [...s.names, "Ada"]; s.items.push({ name: "Ada", hint: "secret" }); });
 const named = handler<{ name: string }, State>(({ name }, s) => { s.names = [...s.names, name]; });
@@ -208,6 +209,36 @@ async fn a_change_that_a_private_value_decides_tells_another_person_nothing() {
         }
         assert_eq!(answers[0], answers[1], "{body}");
         app.shutdown().await;
+    }
+}
+
+/// An element for public data does not learn from such a list, or from a
+/// statement that did not fail, whether there is a note: the page of its writer
+/// is refused with and without one.
+#[tokio::test]
+async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_do() {
+    let names = r#"const names = ["Ada"];"#;
+    let change = r#"{s.note !== "" && <i>{fill(names)}</i>}"#;
+    let team = "<Team roster={names} />";
+    let check = r#"if (s.note !== "") throw new Error("note");"#;
+    for (body, opens) in [
+        (format!("{names}@@{change}{team}"), false),
+        (format!("{names}@@{team}{change}"), false),
+        (format!("{names} {check}@@{team}"), false),
+        (format!("{names}@@{team}<i>{{s.note}}</i>"), true),
+    ] {
+        for note in ["", "secret"] {
+            let mut modules = modules("PerSpace", &owner(), &body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            *source = source.replace(
+                r#"note: PerSpace<Private<Default<string, "">>>"#,
+                &format!("note: PerSpace<Private<Default<string, {note:?}>>>"),
+            );
+            let app = Harness::unopened(compile_modules(modules), 1).await;
+            let refused = app.refusal(1).await;
+            assert_eq!(refused.is_none(), opens, "{note} {body} {refused:?}");
+            app.shutdown().await;
+        }
     }
 }
 

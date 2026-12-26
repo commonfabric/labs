@@ -399,6 +399,13 @@ impl Harness {
         Self::start(dir, plan, signers).await
     }
 
+    /// Serves a space of `owner` whose page nobody opens yet, for a page that
+    /// can be refused.
+    #[allow(dead_code)]
+    pub async fn unopened(plan: CompiledPlan, owner: u8) -> Self {
+        Self::start(Self::seed(&plan, &[owner]), plan, &[]).await
+    }
+
     /// Opens viewers in order with only the owner named in the member list.
     pub async fn everyone_writes(plan: CompiledPlan, signers: &[u8]) -> Self {
         Self::everyone(Role::Writer, plan, signers).await
@@ -1002,12 +1009,13 @@ impl Harness {
     /// Why the server refuses the page to a new session of this signer, if it does.
     pub async fn refusal(&self, signer: u8) -> Option<Refusal> {
         let mut socket = authenticate(self.addr, SPACE, signer).await;
-        let instance = self.viewers[0].socket.instance.to_vec();
+        let prefix = format!("/spaces/{}", hex(&[SPACE; 32]));
+        let instance = bootstrap(self.addr, &prefix, Some(self.hash)).await;
         let request = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: 1,
             request_id: 1,
             space: installed::id(SPACE).to_vec(),
-            instance,
+            instance: instance.to_vec(),
             view: self.root,
             parameters: vec![],
             window: ViewWindow {

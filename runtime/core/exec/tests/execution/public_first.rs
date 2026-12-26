@@ -16,6 +16,14 @@ fn try_view_of(item: &str, text: &str) -> Result<Tasks, String> {
 
 /// The same, with more functions in the module.
 pub(super) fn try_view_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
+    let mut tasks = try_tasks_with(functions, item, text)?;
+    tasks.hide(4);
+    Ok(tasks)
+}
+
+/// The same with a second task in the view. Which tasks there are is public
+/// here, so that a value over all of them can be.
+pub(super) fn try_tasks_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
     let source = format!(
         r#"
 import {{ type Confidential, type CurrentPrincipal, guest, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
@@ -39,7 +47,6 @@ interface State {{ tasks: Task[] }}
     let mut tasks = Tasks::with_plan(*try_compile_pattern(&source)?);
     tasks.insert(3, private(), text, Some(4));
     tasks.insert(4, private(), "parent", None);
-    tasks.hide(4);
     Ok(tasks)
 }
 

@@ -1,5 +1,5 @@
 //! Checks what a statement of a view that can fail tells about a private value.
-use super::public_first::{columns, try_view_with};
+use super::public_first::{columns, try_tasks_with, try_view_with};
 
 const FUNCTIONS: &str = r#"
 const parsed = (text: string): number[] => JSON.parse(text);
@@ -9,6 +9,7 @@ const when = (text: string, names: string[]): string => { if (text === "a") name
 const order = (text: string, names: string[]): number => { if (text === "a") names.push("a"); return 1; };
 const fail = (names: string[]): string => { names.push("a"); if (names.length < 9) throw new Error("few"); return ""; };
 const parse = (text: string): void => { parsed(text); };
+const few = (numbers: number[], rank: number): void => { if (rank > 9) throw new Error("rank"); };
 "#;
 
 /// The columns of the task, or nothing if the row or the view has none.
@@ -46,6 +47,8 @@ fn a_statement_that_can_fail_tells_nothing_about_a_private_value() {
             "z",
             "b",
         ),
+        ("few(parsed(t.text), t.rank);", "a", "[1]"),
+        ("for (const u of s.tasks) check(u.text);", "a", "z"),
     ] {
         for item in [
             format!("{statement} return <div>{rank}</div>;"),
@@ -58,6 +61,28 @@ fn a_statement_that_can_fail_tells_nothing_about_a_private_value() {
             };
             assert_eq!(public(fails), public(passes), "{item}");
         }
+    }
+}
+
+/// One function computes what all rows share. A statement in it that depends on
+/// a private value takes the public values of every row.
+#[test]
+fn a_statement_that_all_rows_share_tells_nothing_about_a_private_value() {
+    for (statement, open) in [
+        ("", true),
+        ("for (const u of s.tasks) check(String(u.rank));", true),
+        ("for (const u of s.tasks) check(u.text);", false),
+    ] {
+        let item = format!(
+            r#"const ranks = s.tasks.map((u) => String(u.rank)).join(""); {statement} return <div><b>{{size(t.rank)}}</b><i>{{ranks}}</i></div>;"#
+        );
+        let mut view = try_tasks_with(FUNCTIONS, &item, "z").unwrap();
+        let columns = columns(&mut view);
+        let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
+        assert_eq!(public, [open; 2], "{item} {columns:?}");
+        // Without the ranks there is no row.
+        let row = view.view().unwrap().rows.remove(0).record;
+        assert_eq!(row.label == view.labels.public(), open, "{item}");
     }
 }
 

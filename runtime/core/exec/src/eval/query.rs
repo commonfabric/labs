@@ -2060,16 +2060,16 @@ impl Read<'_, '_> {
         };
         self.call_observed(*function, args.clone(), checked, calculation)?;
         let (values, reached) = handed.0.take();
-        if let Some(label) = reached {
-            // Without these values there are no rows.
-            self.depend(&label)?;
-        }
         for argument in shared {
             let QueryArgument::Shared { field, .. } = argument else {
                 return Err(Refusal::InvalidInput);
             };
             let value = values.get(*field as usize).ok_or(Refusal::InvalidInput)?;
-            let (value, rows) = value.clone();
+            let (mut value, rows) = value.clone();
+            if let Some(label) = &reached {
+                // Each row receives it, and does not exist without it.
+                value.label = cfc::observe(self.labels, &value.label, label)?;
+            }
             inputs.scans.extend(rows.map(|rows| (args.len(), rows)));
             // The verifier fixed the type that this function returns.
             checked.push(args.len());
