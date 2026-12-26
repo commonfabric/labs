@@ -49,7 +49,7 @@ use commonfabric_core_store::{
 use std::{borrow::Cow, collections::BTreeMap};
 
 use super::{
-    compose::{Effects, Trail, unavailable_instance},
+    compose::{Effects, Trail},
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -497,8 +497,6 @@ impl Live {
         {
             return Ok((self, vec![], false));
         }
-        self.core
-            .retain_outcomes(now() as i64, settings.clock_lead_ms.unwrap_or(60_000))?;
         // A first write by a new principal may need to install private
         // label classes before it can join this space's ordinary batches.
         let classes = LabelStore::open(self.core.store())?;
@@ -1316,6 +1314,7 @@ impl Live {
                     let slice = execution.render_slice.take().or_else(|| {
                         if branch.is_some()
                             || !installed.plan.interface.reviewed_writers.contains(&handler)
+                            || !crate::directory::gesture::recent(peer, message)
                         {
                             return None;
                         }
@@ -1824,31 +1823,78 @@ impl Live {
         Ok(message)
     }
 
+    /// Whether an earlier attempt of the event has an outcome, which every
+    /// later attempt gets.
+    pub(in crate::directory) fn settled_event(
+        &self,
+        peer: &Peer,
+        m: &EventMessage,
+        branch: Option<u64>,
+    ) -> HostResult<bool> {
+        let actor = peer.session.principal;
+        let row = m.owning_row.as_deref().map(<[u8; 32]>::try_from);
+        let (Ok(instance), Ok(owning_row)) = (m.instance.as_slice().try_into(), row.transpose())
+        else {
+            return Ok(false);
+        };
+        let target = EventTarget {
+            instance,
+            handler: m.handler,
+            owning_row,
+        };
+        Ok(match branch {
+            Some(id) => {
+                let receipt = self
+                    .core
+                    .branch_receipt(actor, id, target, &m.client_event_id);
+                match receipt {
+                    Ok(receipt) => receipt.is_some(),
+                    Err(AdminError::Store(e) | AdminError::History(HistoryError::Store(e))) => {
+                        return Err(e.into());
+                    }
+                    // A branch that this person cannot use holds no outcome.
+                    Err(_) => false,
+                }
+            }
+            None => {
+                let store = self.core.store();
+                let receipt = store.space_receipt(actor, target, &m.client_event_id)?;
+                receipt.is_some()
+            }
+        })
+    }
+
     /// Returns the outcome of an event that stopped before its admission.
     /// Both retry keys are still available then, so the client can send the
     /// event again, and `busy` asks it to. Only an admitted invocation can
     /// record an unavailable refusal.
     ///
-    /// Sending it again soon helps while a source is in use. It does not help
-    /// where this host cannot serve the source, or where no source is in use,
-    /// as for an argument that names an instance whose plan does not decode
-    /// (LIFE-98). The host has already waited for an image that is missing
-    /// (XSPACE-66).
+    /// Sending it again soon helps while a source is in use. While a source
+    /// cannot be opened, it helps after the host has tried again (SERVER-65).
+    /// It does not help where this host cannot serve the source, or where no
+    /// source is in use, as for an argument that names an instance whose plan
+    /// does not decode (LIFE-98). The host has already waited for an image that
+    /// is missing (XSPACE-66).
     pub(in crate::directory) fn before_admission(
         &self,
         peer: &Peer,
         class: ReasonClass,
     ) -> Outcome {
         let worker = &self.application;
+        let directory = worker.directory.upgrade();
+        let sources = worker.busy_sources.borrow();
         let return_soon = || {
-            worker.directory.upgrade().is_none_or(|directory| {
-                let sources = worker.busy_sources.borrow();
+            directory.as_ref().is_none_or(|directory| {
                 !sources.is_empty() && sources.iter().all(|&space| directory.returns(space))
             })
         };
         if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+            // The event needs all of its sources, so the longest delay counts.
+            let soon = peer.limits.retry_after_ms;
+            let closed = |&space| directory.as_ref()?.fenced_for_ms(space);
+            let delays = sources.iter().map(|space| closed(space).unwrap_or(soon));
             Outcome::Busy {
-                retry_after_ms: peer.limits.retry_after_ms,
+                retry_after_ms: delays.max().unwrap_or(soon),
             }
         } else {
             rejected(class)
@@ -2491,14 +2537,6 @@ impl Execution<'_> {
             };
             Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
-        // A call without the limits of a session has the access that its person
-        // has now.
-        let unlimited = match input {
-            Input::Call(call) if call.session.is_none() => {
-                Some(Peer::detached(actor).map_err(|_| ReasonClass::Unavailable)?)
-            }
-            _ => None,
-        };
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
@@ -2520,7 +2558,7 @@ impl Execution<'_> {
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
-                call.session.or(unlimited.as_deref()),
+                Some(call.session),
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler),
             ),
@@ -2590,10 +2628,13 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
-            if !projection.seeks.is_empty()
-                || !projection.borrowed.is_empty()
-                || !projection.external_fields.is_empty()
-            {
+            // An index does not have the rows that the edit writes.
+            if !full && !projection.seeks.is_empty() {
+                return self.prepare(
+                    input, installed, instance, handler, event, registry, true, prefix,
+                );
+            }
+            if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
                 return Err(ReasonClass::Invalid);
             }
             let mut written: Vec<_> = rows
@@ -2935,6 +2976,8 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
+                // An event can name the instance that it is sent to.
+                let trail = Trail::outside();
                 for &(id, interface) in edges.union(&wishes).chain(&kept) {
                     // The handler can still pass on an instance of the tab that it
                     // cannot read, or call it. Only a read of its fields is
@@ -2977,32 +3020,48 @@ impl Execution<'_> {
                             (id, interface, &mut audience),
                             target,
                             (&mut labels, &mut Default::default()),
-                            // An event can name the instance that it is sent to.
-                            &Trail::outside(),
+                            &trail,
                         )
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
-                        .filter(|_| target.is_some() || wished || labels.is_public(&audience))
-                        .ok_or(ReasonClass::NotFound)
-                        .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
-                    if let Err(class) = projected {
-                        if let Some((world, observed, missing)) = before {
-                            host.world = world;
-                            self.application.observed.replace(observed);
-                            self.application.remote.borrow_mut().missing = missing;
-                            continue;
-                        }
-                        // Only a handler that reads what a lookup found needs it
-                        // (LANG-114). One that is away for now still ends the event.
-                        let reason = live.absence(target);
-                        if wished && !matches!(reason, UnavailableReason::Syncing) {
-                            let world = &mut host.world;
-                            unavailable_instance(world, plan, id, interface, audience, reason);
-                            continue;
-                        }
-                        self.application.remote.borrow_mut().missing.clear();
-                        return Err(class);
+                        .filter(|_| target.is_some() || wished || labels.is_public(&audience));
+                    // While the other space is closed, a handler can store a
+                    // reference that this space has already, or not use it.
+                    let stored = !wished && self.foreign_instance(&BTreeMap::new(), id).is_some();
+                    if projected.is_none()
+                        && stored
+                        && live.withhold(
+                            &mut host.world,
+                            plan,
+                            (id, interface, audience.clone()),
+                            target,
+                        )
+                    {
+                        continue;
                     }
+                    if matches!(projected, Some(Ok(_))) {
+                        continue;
+                    }
+                    if let Some((world, observed, missing)) = before {
+                        host.world = world;
+                        self.application.observed.replace(observed);
+                        self.application.remote.borrow_mut().missing = missing;
+                        continue;
+                    }
+                    // Only a handler that reads what a lookup found needs it
+                    // (LANG-114).
+                    if wished {
+                        let edge = (id, interface, audience);
+                        let reason = live.absence(target);
+                        live.without_projection(&mut host.world, plan, edge, target, reason);
+                        continue;
+                    }
+                    self.application.remote.borrow_mut().missing.clear();
+                    // The whole event waits for a closed space from here on.
+                    return Err(match projected {
+                        Some(_) => ReasonClass::Invalid,
+                        None => live.unprojected(target),
+                    });
                 }
                 if self.application.awaits_image() {
                     return Err(ReasonClass::Unavailable);
@@ -5179,8 +5238,8 @@ impl Live {
 // A signed review passed the socket's render check before admission.
 // Its delivery can expire while queued or while preparing the write.
 fn review_failure(peer: &Peer, message: &EventMessage) -> ReasonClass {
-    writer_refusal(true, peer.verified.render_deadline(message), now())
-        .unwrap_or(ReasonClass::Evidence)
+    let deadline = crate::directory::gesture::deadline(peer, message);
+    writer_refusal(true, deadline, now()).unwrap_or(ReasonClass::Evidence)
 }
 
 fn invocation(
@@ -5216,6 +5275,176 @@ fn review_expiring_in_the_writer_queue_requests_a_fresh_render() {
         writer_refusal(false, deadline, rendered),
         Some(ReasonClass::ENDED)
     );
+}
+
+/// CLIENT-68. The view that a press names was the latest one when the press was
+/// admitted. The next one can be sent while the write is prepared.
+#[test]
+fn a_delivery_that_is_replaced_before_the_commit_bounds_the_press() -> HostResult<()> {
+    use crate::directory::routing::tests::{attach_signature, connect};
+    use crate::lifecycle::{Deployment, interaction::Evidence};
+    use crate::protocol::{
+        ClientMessage, FirstMessage, Positions, ServerMessage, SubscribeMessage, ViewWindow,
+    };
+    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_kernel::trusted::interaction::Review;
+    use commonfabric_core_protocol::interaction::{
+        Action, Authority, Body, Event, Invocation, Signed, Target,
+    };
+    const VALIDITY: u64 = 60_000;
+    let instance = [3; 32];
+    let plan_hash = [4; 32];
+    let send = |peer: &Peer, seq, at| {
+        let view = ServerMessage::First(FirstMessage {
+            seq,
+            sub_id: 1,
+            request_id: 1,
+            positions: Positions {
+                space: 7,
+                user: None,
+            },
+            dictionaries: Default::default(),
+            rows: vec![],
+            support_rows: vec![],
+            changes: None,
+        });
+        let mut renders = peer.verified.renders.lock().unwrap();
+        renders.delivered(&view.encode().unwrap(), seq, at, VALIDITY);
+    };
+    let evidence = Signed {
+        request_id: 1,
+        session_slot: 0,
+        space: vec![0; 1952],
+        body: Body::Invoke(Invocation {
+            branch: None,
+            client_event_id: vec![1; 32],
+            event_seq: 1,
+            created_at_ms: now(),
+            action: Action::Event(Box::new(Event {
+                target: Target {
+                    instance,
+                    handler: 1,
+                    owning_row: None,
+                },
+                plan_hash,
+                after_burst_id: None,
+                sealed_burst: None,
+                arguments: vec![],
+                dependencies: vec![],
+                session_scope_values: vec![],
+                authority: Authority::Reviewed(Box::new(Review {
+                    template_hash: [0; 32],
+                    action_node: 0,
+                    path: [1u32.to_le_bytes(), 4u32.to_le_bytes()].concat(),
+                    instance_handle: instance.to_vec(),
+                    row_handle: instance.to_vec(),
+                    rendered_positions: 7u64.to_le_bytes().to_vec(),
+                    render_seq: 5,
+                    snapshot_digest: [0; 32],
+                    discloses_digest: [0; 32],
+                    inputs_digest: [0; 32],
+                })),
+            })),
+        }),
+        signature: vec![0; commonfabric_core_identity::SIGNATURE_LEN],
+    };
+    let message = EventMessage {
+        client_event_id: vec![1; 32],
+        space: vec![2; 32],
+        instance: instance.to_vec(),
+        plan: Some(plan_hash),
+        handler: 1,
+        created_at_ms: now() as f64,
+        owning_row: None,
+        arguments: vec![],
+        session_values: vec![],
+        dependencies: vec![],
+        evidence: Some(evidence.encode().unwrap()),
+    };
+    let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    // How long before the commit the next view was sent.
+    for (replaced, commits) in [(None, true), (Some(0), true), (Some(2 * VALIDITY), false)] {
+        let (_lease, mut peer, _output) = connect(&host);
+        std::sync::Arc::get_mut(&mut peer)
+            .unwrap()
+            .verified
+            .validity = VALIDITY;
+        let subscribe = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: message.space.clone(),
+            instance: message.instance.clone(),
+            view: 4,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 64,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+            session_values: vec![],
+        });
+        peer.verified
+            .renders
+            .lock()
+            .unwrap()
+            .request(&subscribe, true);
+        send(&peer, 5, now() - 3 * VALIDITY);
+        attach_signature(&peer, &message);
+        let admitted = crate::directory::gesture::rendered(&peer, &message);
+        if let Some(Evidence::Event(_, proof)) = &mut *peer.verified.invocation.lock().unwrap() {
+            proof.render_deadline = admitted.map(|(_, render)| render.until);
+        }
+        assert_eq!(peer.verified.render_deadline(&message), Some(u64::MAX));
+        if let Some(ago) = replaced {
+            send(&peer, 6, now() - ago);
+        }
+
+        // The end that the delivery had at the admission refuses none of them.
+        let admitted = peer.verified.render_deadline(&message);
+        assert_eq!(writer_refusal(true, admitted, now()), None);
+
+        let report = commit(
+            &mut Store::open_in_memory()?,
+            &mut Default::default(),
+            &Registry::default(),
+            None,
+            QueuedEvent {
+                ingress: 1,
+                principal: peer.session.principal.0,
+                target: vec![1],
+                retry_key: None,
+                plan_hash,
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: now() as i64,
+                random_seed: [0; 32],
+            },
+            (
+                EventOverlay::new(EventOutcome::Accepted(vec![])),
+                vec![],
+                Effects::default(),
+            ),
+            Some(Caller {
+                peer: &peer,
+                message: Some(&message),
+                generation: 1,
+                signed: None,
+                replay: None,
+            }),
+        )?;
+        let stale = Disposition::Refused {
+            reason: call::Reason::new(ReasonClass::StaleRender),
+        };
+        let expected = if commits {
+            EventOutcome::Accepted(vec![])
+        } else {
+            invocation(1, &message, stale, false)
+        };
+        assert_eq!(report.outcomes[0].1, expected, "{replaced:?}");
+    }
+    Ok(())
 }
 
 /// The sequencer charges the detached signature and interns the key separately.
@@ -5562,7 +5791,7 @@ fn commit_batch(
             }) = caller
                 && let Some(reason) = writer_refusal(
                     !pair_expired && peer.active() && peer.verified.live(at).is_ok(),
-                    message.and_then(|m| peer.verified.render_deadline(m)),
+                    message.and_then(|m| crate::directory::gesture::deadline(peer, m)),
                     at,
                 )
             {

@@ -217,12 +217,11 @@ impl Read<'_> {
     }
 
     fn check_existence(&self) -> HostResult<()> {
-        if !crate::describe::visible(
-            self.store,
-            self.actor.principal,
-            self.labels,
-            Id::from_bytes(self.policy.instance),
-        ) {
+        let instance = Id::from_bytes(self.policy.instance);
+        if !self
+            .roots
+            .sees(self.actor, self.store, self.labels, instance)
+        {
             return Err("Instance unavailable".into());
         }
         Ok(())
@@ -603,9 +602,9 @@ impl Read<'_> {
                 self.policy,
                 self.labels,
                 columns::Source::Store(self.store),
-                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                &|id| self.roots.sees(self.actor, self.store, self.labels, id),
                 Some(demand),
-                0,
+                &Trail::new(self.policy.instance),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -697,12 +696,13 @@ impl Read<'_> {
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         self.host.bind_local_roles(
             plan,
+            self.roots.access(self.actor),
             self.policy,
             self.session,
             projection,
             self.labels,
             columns::Source::Store(self.store),
-            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+            |id| self.roots.sees(self.actor, self.store, self.labels, id),
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
@@ -779,6 +779,7 @@ impl Read<'_> {
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
                 &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
+                &Trail::new(self.policy.instance),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -883,12 +884,8 @@ impl Read<'_> {
                     Ok(provider) => provider,
                     Err(_) => return Ok(Err(Refusal::Refused)),
                 };
-                let mut scoped;
-                if !provider.deferred.is_empty() {
-                    scoped = evaluator.world.clone();
-                    scoped.deferred.extend_from_slice(&provider.deferred);
-                    evaluator.world = &scoped;
-                }
+                let scoped = provider.scope(evaluator.world);
+                evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
                 // The template walk returns only evaluator refusals. Carry a
@@ -1146,7 +1143,17 @@ impl Read<'_> {
                         })
                 })
             {
-                return Err(Box::new(roots::WishRefused));
+                // Another wish of the view can be the one that waits. What the
+                // view lacks is known only once every home can be read.
+                let waits = counters
+                    .refused_wish
+                    .iter()
+                    .chain(&demand.wishes)
+                    .filter_map(|id| plan.inputs.get(id)?.wish.as_ref())
+                    .filter_map(|wish| world.wishes.waits(wish, &session))
+                    .map(|home| self.roots.homes.closed.retry_ms(home))
+                    .max();
+                return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(
                 walk,
@@ -1686,7 +1693,7 @@ impl ExecSpaceCore {
             policy: &policy,
         };
         let first = checked(with_release_reader(reader.clone(), || {
-            release.first_views(&baseline, &support, &classes, false, views)
+            release.first_views(&baseline, &support, &classes, None, views)
         }))?;
         let mut prior = Recipient::new(peer.session.clone());
         checked(prior.admit(&first))?;

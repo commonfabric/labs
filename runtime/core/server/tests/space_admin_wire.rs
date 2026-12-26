@@ -2,6 +2,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "support/first_drawing.rs"]
+mod first_drawing;
 #[path = "support/first_view.rs"]
 mod first_view;
 #[allow(dead_code)]
@@ -4646,7 +4649,11 @@ async fn t_conn_13_one_form() {
         .parse()
         .unwrap();
     let health = socket::get(addr, "/health").await;
-    assert_eq!(health, (200, br#"{"status":"ready"}"#.to_vec()));
+    assert_eq!(health.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&health.1).unwrap(),
+        serde_json::json!({"status": "ready", "spaces": {"waiting": 0, "damaged": 0}})
+    );
     assert_eq!(socket::get(addr, "/.well-known/cf-server").await.0, 200);
     let (mut owner, Control::Welcome { .. }) = open_at(addr, 1, vec![], None).await else {
         panic!()
@@ -5523,7 +5530,16 @@ async fn binary_outcome_lookup_reclaims_expired_retries_and_preserves_recent_one
         .encode()
         .unwrap()
     };
-    let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+    // The first question makes the server trim, which happens after the answer. Until
+    // then the server still finds the old outcome.
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let old = loop {
+        let old = Settled::decode(&exchange(&mut owner, query(1)).await).unwrap();
+        if !matches!(old.state, SettledState::Found(_)) {
+            break old;
+        }
+        assert!(std::time::Instant::now() < limit, "The server did not trim");
+    };
     assert!(
         matches!(old.state,SettledState::NotRecorded{trimmed_before_ms} if trimmed_before_ms>ancient),
         "{old:?}"
@@ -6654,6 +6670,8 @@ mod saved_types;
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
 mod wished_instances;
+#[path = "support/work_of_a_press.rs"]
+mod work_of_a_press;
 
 #[tokio::test]
 async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {
