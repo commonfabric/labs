@@ -5,6 +5,10 @@ space, another space or another server. If the person may not open it, or its
 server is down, that place says so and the rest of the page works. This carries
 out statements 3, 4 and 12 of the guide.
 
+**Decided by the owner:** Spaces and connected servers are treated alike. A page
+reaches another server through its own server, so the page's policy keeps
+`connect-src 'self'`.
+
 **Assumes:**
 
 - Opening an instance is a send: its address goes to the server that stores it
@@ -12,7 +16,7 @@ out statements 3, 4 and 12 of the guide.
   whoever may see who opened the instance. `admits_server` (plan 9) decides
   about the whole server, and says yes unless the operator blocked it.
 - An outer pattern may cover or shrink an inner one. Only a press is protected
-  (change 3 of plan 3). Otherwise the part needs a rule about drawing.
+  (CLIENT-65). Otherwise the part needs a rule about drawing.
 
 ## Today
 
@@ -21,9 +25,9 @@ engine in the browser's worker.
 
 | Way | Example | Evaluated by | Delivered in | Drawn by | Limits and failures |
 | --- | --- | --- | --- | --- | --- |
-| 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 12, soon 16 |
-| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure of way 1 or 2 refuses the whole page |
-| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 12, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
+| 1. A sub-pattern applied in the template | `<Row item={x} />`, `TemplateNode::Application` | The server of the page, `collect` in `server/src/exec_core/mounts.rs`, with the outer instance's rows | The page's subscription, as a list of `Mount` | The page's core and renderer, in a slot | Depth 16, counted with the instances around it in all spaces and on all servers. The place of a deeper one says "This item is not available." |
+| 2. A pattern passed as a value | An application whose target is `SubPlanTarget::Reference` | as 1 | as 1 | as 1 | A lookup or input that only the part declares: the part stays empty. Any other failure of way 1 or 2, except too much depth, refuses the whole page |
+| 3. A reference to an instance | `{member}`, `TemplateNode::MemberView` (LANG-84), a wish for an instance, a spread of an instance (`delegate_mount`) | The server of the page, for each part, at each change of the page or of any part | as 1 | as 1 | Works in one space only. If the target is in another space, removed, private, deeper than 16, in a cycle, or has no `[UI]`, its place says "This item is not available." and the rest of the page works (`undrawn`) |
 | 4. `className="cf-inline-space"` with an address in `aria-label` | Home's default profile | The server of the part | A subscription of its own | A second worker, core and renderer: `watchInlineSpaces` in `shell/src/row/panels.ts`, `mountPattern` in `lib-shell/src/row/mount.ts` | Shows nothing for the same space. `localSpace` refuses another server. "Inline space unavailable." and "Retry" |
 
 Paths under `server/`, `exec/`, `kernel/`, `abi/` and `verify/` are in
@@ -46,6 +50,11 @@ Facts that decide the design:
 - **The outer pattern cannot read what a person types in a part.** `#dispatch`
   in `client/src/render/renderer.ts` ignores `input`, `change`, `submit` and
   `cf-*` events of elements inside.
+- **The server can send the address of a part** in place of its view
+  (`release_parts` in `exec/src/client/views.rs`), if the session has the
+  feature `parts` (CONN-7). A `subscribe` can ask for the page of an instance,
+  without a view number (`Choice` in `protocol/src/protocol.rs`). No client uses
+  either yet.
 - Reading exports (`s.recipe.title`) across spaces works by another path
   (`compose_projection`), which this plan does not change.
 
@@ -58,8 +67,8 @@ delivers only the reference.
 | Question | Answer |
 | --- | --- |
 | Who evaluates | The server of each instance, for this person's own session. Ways 1 and 2 stay in the page's delivery, because they are rows of the same instance |
-| How a part arrives | One subscription for each part, over the one session with its server. No server forwards a view |
-| How the client combines | The root of the part's template is inserted at its place in the outer template. One document, one renderer and one core for each server |
+| How a part arrives | One subscription for each part, over the page's one session with its own server. For a part on another server, that server passes the messages on in both directions. It neither evaluates nor stores the view |
+| How the client combines | The root of the part's template is inserted at its place in the outer template. One document, one renderer and one core, for all spaces and servers |
 | How an event finds its instance | By the subscription whose template holds the element. `space` and `instance` come from there, also in the evidence of a press |
 | Which presentation | `[UI.web]`, `[UI]`, or the instance that a spread delegates to: `web_view(plan).or(delegate_mount)`, as `collect` chooses now |
 | Values of the tab | A field is identified by its instance, so the same instance shown twice has one draft |
@@ -95,8 +104,8 @@ whether the people who may see who opened the instance may have this value. The
 labels are those of the reference, of its row and of the condition that chose
 it. The same is asked in one space. If the answer is no, the place shows "Open",
 and pressing it is the person's own act. The page has the address, because this
-person may read it, but "Open" has no `href`, so the browser contacts nobody
-before the press.
+person may read it, but "Open" has no `href`, so nobody is contacted before the
+press.
 
 **Parts far from the screen are not opened.** The page opens a part when its
 place is within one screen of the visible area, or gets the focus. A place that
@@ -111,12 +120,11 @@ evaluation of other instances inside a page's delivery.
 
 | Change | Needs | Size | Tests | A person notices |
 | --- | --- | --- | --- | --- |
-| 1 | Change 3 of plan 3, because the refusal of today also stops a covered control. Check first whether an event for a handler that a sub-pattern owns passes the comparison of plans (`application/event.rs`, line 2318). | +750, −90 | `client/test/renderer.test.ts`; `client/integration/trusted.browser.test.ts`: a press commits in the second subscription, in a sub-pattern in the third row, and in a pattern passed as a value. Its evidence is refused for another row, subscription or instance. | A trusted button in a sub-pattern works |
-| 2 | Nothing | +550, −40 | `server/tests/ui_windows.rs`: the page gets its own rows if the part is in the same or another space, not readable, or deleted. A person who may not read the reference gets no address. If a private value chose an instance that shows who is present, it stays closed, and its members see nobody. | Nothing |
-| 3 | 1, 2, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open says why |
+| 1 | Nothing. Check first whether an event for a handler that a sub-pattern owns passes the comparison of plans (`application/event.rs`, line 2318). | +750, −90 | `client/test/renderer.test.ts`; `client/integration/trusted.browser.test.ts`: a press commits in the second subscription, in a sub-pattern in the third row, and in a pattern passed as a value. Its evidence is refused for another row, subscription or instance. | A trusted button in a sub-pattern works |
+| 3 | 1, change 1 of plan 1 | +950, −120 | A new `parts.browser.test.ts` in `client/integration/`: the same instance, space, server and another server as a parameter; one part refused while others work; a cycle; Tab opens a part below the screen; a part arrives while the person types; of 200 cards only those near the screen open. | Parts from other spaces appear, and one that they may not open says why |
 | 4 | 3 | +70, −330 | The converted one | The profile appears sooner, and one kept in Home itself appears at all |
 | 5 | 4, and measurements for 1 and 20 parts in one space: the time to a full first screen and the bytes for one change are not worse than before. Not at the same time as change 9 of plan 5. | +150, −1,500 | Rewrite `nested_member_mounts_reuse_verified_providers_on_main_and_branch` in `t_tgt_15.rs`, both `directory_delivered_member_view_…` in `routing.rs` and `exec/tests/execution/slots.rs` for two subscriptions. `cf read` prints the address of a part. | A page with many parts reacts faster |
-| 6 | 3, change 6 of plan 9 | +500, −30 | Those of change 3 with another server, which stops and returns; no session without a valid statement; a guest frame still cannot connect. | A page from a friend's server appears in theirs |
+| 6 | 3, change 6 of plan 9 | +700, −30 | Those of change 3 with another server, which stops and returns; the browser connects to the page's server only; a press in a part counts there, and its evidence is refused for another instance; without a valid statement nothing is passed on; in a part, a picture opens, an upload is stored by the other server and its event is accepted there, a video starts in the middle, and a guest loads its files; a person without access gets the same answer as for a missing file. | A page from a friend's server appears in theirs |
 | 7 | Nothing. A trusted control inside such a part needs 1 | +900 | The four cases above | A list row can remember that it is unfolded |
 
 1. **A press names the place where the control was drawn.** _Which
@@ -135,19 +143,16 @@ evaluation of other instances inside a page's delivery.
    evaluates the sub-pattern for that row, as `collect` does. The instance is
    always the one of the subscription, so `Renders` keeps no list of embedded
    instances. Plans 3 and 7 need this change.
-2. **The server delivers addresses and chooses the view.** `release_links` in
-   `exec/src/client/views.rs` also handles the hole that a `MemberView` names,
-   and writes server, space and instance, from `external_instance` or the page's
-   own space, if `may_open(existence, row, labels, people)` allows it, a new
-   function beside `may_follow` in `kernel/src/links.rs`. The people are the
-   readers of the target, if its pattern shows who is present. `subscribe` may
-   name the interface instead of a view number, and `first` states the view that
-   was chosen. Only sessions with the feature `parts` (CONN-7) get this.
-3. **The page opens parts.** `client/src/host/parts.ts`: `Parts` observes the
-   places and calls `subscribe` and `unmount`. `#destination` in `renderer.ts`
-   returns the place for the root of a part. `mount.ts` passes
-   `sessionFor(server)`, which for now knows the page's own server and answers
-   "not supported yet" for others. `contain` becomes a permitted style
+3. **The page opens parts.** Repair first: an instance whose label cannot be
+   read counts as one whose readers are unknown, so that the page asks before it
+   opens it. Today it counts as one that nobody watches (`watchers` in
+   `server/src/exec_core/mounts.rs` and in
+   `server/src/directory/application/bindings.rs`). `client/src/host/parts.ts`:
+   `Parts` observes the places and calls `subscribe` and `unmount`.
+   `#destination` in `renderer.ts` returns the place for the root of a part. The
+   page treats all parts alike: it subscribes to each address over its one
+   session. The server answers "not supported yet" for an instance on another
+   server, until change 6. `contain` becomes a permitted style
    (`client/src/render/css.ts`, `verify/src/css.rs`). Two limits that protect
    memory rise to 256: `max_subscriptions_per_session` (64,
    `server/src/queue.rs`), and `MAX_PLANS` (32, `exec/src/client/mod.rs`,
@@ -168,16 +173,31 @@ evaluation of other instances inside a page's delivery.
    `server/src/directory/application/member.rs`: events of the outer page no
    longer need rows of parts (`with_source`). Older sessions get
    `update-required`.
-6. **Parts on another server.** `sessionFor(server)` reads that server's signed
-   description, opens a session there and starts a core of its own in the page's
-   worker. Both cores draw into one document. The page signs a `CarriedSession`
-   without `through` for that server (plan 9, change 6). Before the address
-   leaves, the page's server asks `admits_server`, and asks the other one,
-   without naming the person, whether the target shows who is present. The other
-   server asks `admits_server` about the page's server. This replaces the list
-   of origins (`admitted` in `session/socket.rs`, `cross_origin` in `http.rs`),
-   and `connect-src 'self'` in `server/src/page_policy.rs` opens. Check that no
-   route relies on a cookie.
+6. **Parts on another server.** The page's server passes on what the page sends
+   for a space on another server: subscriptions, windows and events with their
+   evidence. It passes the answers back. A router does the same today for the
+   servers behind it (`server/src/interconnect.rs`): it splits one session into
+   a stream for each space. _Files_ take another way, because the page sends
+   them as HTTP requests: `/api/upload`, `/api/upload/address`, `/api/fetch` and
+   the files of a guest (`server/src/http.rs`, `client/src/render/files.ts`,
+   `client/src/guest/mount.ts`). Each names its space. If another server stores
+   that space, these handlers send the request over the stream for files of
+   `cf-peer/1` and answer with what comes back. Change 7 of plan 9 needs the
+   same stream, and whichever lands first adds it. The token of the page's
+   session is checked by the page's server and goes no further. The page's
+   server also downloads the picture at an address, once the other server has
+   said that the person may store files there, and passes on the bytes. The
+   other server checks the person's access and its own limits, and issues the
+   receipt that the event carries. For all of this the page's server presents
+   the `CarriedSession` that the page signed, with itself as `through` (plan 9,
+   change 6). Before the address leaves, it asks `admits_server`, and asks the
+   other server, without naming the person, whether the target shows who is
+   present. The other server asks `admits_server` about the page's server. The
+   evidence of a press counts there as on the instance's own page. The page's
+   server can read what it passes on. If it cannot reach the other one, only the
+   places of those parts say so. `connect-src 'self'` stays in
+   `server/src/page_policy.rs`. The list of origins stays too: a page that
+   another host serves uses it (CONN-20).
 
 7. **A sub-pattern keeps state of its own** (ways 1 and 2). Measured on 23
    December with a server and the core of the browser, for one part that counts
@@ -194,8 +214,9 @@ evaluation of other instances inside a page's delivery.
    code creates its state. Four pull requests:
 
    - _a:_ a sub-pattern that cannot be drawn loses only its place, as an
-     instance does since labs#11132. The list `undrawn` takes sub-patterns too,
-     and `walk` no longer ends the page. Depends on nothing.
+     instance does since labs#11132. The list `undrawn` takes a sub-pattern past
+     the limit of XSPACE-59 already. It takes the others too, and `walk` no
+     longer ends the page. Depends on nothing.
    - _b:_ a handler of the part writes a stored field that the page passes in.
      The rules of that field decide. Depends on a and on the branch
      `claude/child-session-state-66b773`, which keeps the `PerSession` state.
@@ -262,18 +283,20 @@ are far away.
 
 | What could go wrong | What prevents it, or shows it |
 | --- | --- |
-| The outer pattern covers "Share with everyone" with a drawing of "Next" | Change 3 of plan 3: no evidence from a covered or transparent control. All parts are in one document, so one test finds it. Way 4 has this gap today |
-| The server that delivers the page also delivers its script, which can press at the part's server | Plan 9 accepts this in its first assumption and names it under its risks. `admits_server` only blocks a whole server |
+| The outer pattern covers "Share with everyone" with a drawing of "Next" | CLIENT-65: no evidence from a covered or transparent control. All parts are in one document, so one test finds it. Way 4 has this gap today |
+| The server that delivers the page reads the parts that it passes on, and delivers the script, which can press at the part's server | The owner decided that a server that a person opens may speak for them (plan 9), and plan 9 names this under its risks. `admits_server` only blocks a whole server |
+| Many parts on other servers load the page's server | It passes messages on without evaluating them, and the limit of 256 parts holds. Measure the processor time and the delay with 1 and 20 such parts |
 | A component around a part puts its text into an event of the outer pattern | Change 5 of plan 3 gives such an event the limits of every element inside the component. That has to include parts, whose labels are in their own subscription |
 | Page and part show different moments for a short time | Only if they are in different spaces, or one is evaluated in the background. A pattern that needs one moment reads an export |
 
 ## Specification
 
-- CLIENT-41: "The page subscribes to each instance that it shows, at the server
-  that stores it. The page's own delivery holds the reference." The sentence
-  about plans in the same response goes, and so does the one that the text is
-  the same whether an instance is missing, refused or failed. T-CLIENT-40
-  changes.
+- CLIENT-41: "The page subscribes to each instance that it shows, over its
+  session with its own server. That server passes on the messages for an
+  instance on another server. The page's own delivery holds the reference." The
+  sentence about plans in the same response goes, and so does the one that the
+  text is the same whether an instance is missing, refused or failed.
+  T-CLIENT-40 changes.
 - LANG-84: it holds for an instance in any space on any server.
 - Module 09: the place and its states, opening near the screen, the cycle rule,
   the path in the evidence, and the interface in `subscribe`.

@@ -9,6 +9,7 @@ import {
   type DeviceConnection,
   DeviceHandshakeInterrupted,
   didFromDigest,
+  DirectoryBusy,
   type EarlyStart,
   ensurePersonalRoot,
   invokeSettled,
@@ -24,7 +25,7 @@ import {
 } from "@commonfabric/lib-shell/row";
 import { newestBuild, type SignedDescription } from "@commonfabric/client";
 import { parseAddressStrict } from "@commonfabric/client/address";
-import { binaryRecords } from "@commonfabric/client/host";
+import { binaryRecords, holdsWrites } from "@commonfabric/client/host";
 import {
   type Bytes,
   decodeClientMessage,
@@ -41,6 +42,7 @@ import {
 import { buildAssets, importMainModule } from "./build-module.ts";
 import { action, element } from "./controls.ts";
 import { embeddingBuild } from "./embed-bridge.ts";
+import { hasPendingInvitation } from "./join-link.ts";
 import { joinRowSpace } from "./leave.ts";
 import {
   isPersonal,
@@ -67,6 +69,7 @@ import {
   type Runtime,
   startSession,
 } from "./update-controller.ts";
+import { askBeforeLeaving, findObstacle, showWaiting } from "./waiting.ts";
 
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
@@ -499,7 +502,8 @@ async function browserRuntime(
   /** Replaces the page with why it ended and how to open it again. */
   function showEnd(why: string) {
     document.body.replaceChildren(element("p", why));
-    if (current) {
+    // The tab keeps an open invitation, so a join page shows it again.
+    if (current || hasPendingInvitation()) {
       action(document.body, "Reconnect", () => {
         location.reload();
         return Promise.resolve();
@@ -670,7 +674,10 @@ async function browserRuntime(
   const record: RecordStatement = (verb, bytes) =>
     recordFor(rootDevice, verb, bytes);
   const registerPending = () =>
-    registrationStatus(statements.read(statementKey).then(register));
+    registrationStatus(
+      statements.read(statementKey).then(register),
+      () => primary,
+    );
 
   /** Persists a pending grant and prepares Home for the sidebar. */
   async function register(statement: unknown) {
@@ -682,6 +689,64 @@ async function browserRuntime(
         (bytes, repeated) =>
           recordFor(rootDevice, "record-delegation", bytes, repeated),
       );
+  }
+
+  let spaceNames: Promise<Map<string, string>> | undefined;
+
+  /** Reads the names in the person's list of spaces. */
+  async function readSpaceNames() {
+    const names = new Map<string, string>();
+    try {
+      const personal = await directoryFor(connect, principal);
+      for (const space of await personal.spaces()) {
+        names.set(space.did, space.name.trim());
+      }
+    } catch {
+      // The list is a help only. The change waits also without a name.
+    }
+    // The next question reads the list again.
+    if (!names.size) spaceNames = undefined;
+    return names;
+  }
+
+  /** Names a space by the title of its page, or by its last characters. */
+  function shortSpaceName(did: string) {
+    const here = current && localSpace(current.address) === did;
+    return here && title || "Space · " + did.slice(-6);
+  }
+
+  const isConnected = () => primary?.socket.readyState === WebSocket.OPEN;
+
+  /** What the changes to a space wait for, or nothing without a connection. */
+  async function obstacle(space: string) {
+    if (!isConnected()) return;
+    const { driver, socket } = primary;
+    try {
+      return await findObstacle(
+        didFromDigest(Uint8Array.fromHex(space)),
+        principal,
+        {
+          async name(did) {
+            spaceNames ??= readSpaceNames();
+            return (await spaceNames).get(did);
+          },
+          shortName: shortSpaceName,
+          async closed(did) {
+            const address = `cf://${location.host}/${did}/~space`;
+            try {
+              return (await driver.resolve(address)).kind === "unavailable";
+            } catch (error) {
+              // A server without capacity says nothing about the space.
+              if (error instanceof DirectoryBusy) return false;
+              throw error;
+            }
+          },
+        },
+      );
+    } catch (error) {
+      // The notice asks again on the next connection.
+      if (socket.readyState === WebSocket.OPEN) throw error;
+    }
   }
 
   const origin = document.querySelector<HTMLMetaElement>(
@@ -701,8 +766,22 @@ async function browserRuntime(
       : undefined,
     listen(active) {
       session = active;
+      const stopWaiting = showWaiting(
+        session,
+        obstacle,
+        () => document.querySelector(".row-shell") ?? document.body,
+        report,
+      );
+      const stopAsking = askBeforeLeaving(
+        session,
+        () =>
+          isConnected() && !holdsWrites(primary.socket) &&
+          !primary.driver.holdsWrites,
+      );
       return () => {
         stopped = true;
+        stopWaiting();
+        stopAsking();
         release();
         server.channels?.close();
       };
@@ -966,7 +1045,7 @@ async function browserRuntime(
         const connection = await connect(
           didFromDigest(Uint8Array.fromHex(event.space)),
         );
-        return connection.driver.queryOutcome(event);
+        return connection.driver.askOutcome(event);
       },
       report,
       send(bytes) {
@@ -1031,14 +1110,22 @@ export async function startRowShell(
   async function invitation(address: string) {
     const did = localSpace(address);
 
-    joining ??= deployment().then((server) => browserRuntime(server, login))
-      .then(
-        async (app) => {
-          await startSession(app.runtime);
-          return app;
-        },
-      );
-    const app = await joining;
+    const starting = joining ??= deployment().then((server) =>
+      browserRuntime(server, login)
+    ).then(
+      async (app) => {
+        await startSession(app.runtime);
+        return app;
+      },
+    );
+    let app;
+    try {
+      app = await starting;
+    } catch (error) {
+      // The person can try again, which needs a session of its own.
+      if (joining === starting) joining = undefined;
+      throw error;
+    }
     const remote = await app.connect(did);
     return { ...app, did, remote };
   }

@@ -28,7 +28,7 @@ use positions::Searched;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use projection::Projection;
 
-const MAX_CALLS: usize = 16;
+use commonfabric_core_ir::plan::MAX_CALLS;
 const MAX_FRAMES: usize = 64;
 
 // A step propagates faults through many instruction arms. Keep the
@@ -336,6 +336,11 @@ struct Machine<'p, 'e, 'k> {
     operands: Option<TimedLabel>,
     overlay: super::Overlay,
     represented_rows: super::RowTable<String>,
+
+    /// Fields of new rows that name who may write them and hold the default
+    /// that the plan declares, because the handler gave no value.
+    defaults: std::collections::BTreeSet<(crate::RowKey, FieldId)>,
+
     handler: Option<HandlerId>,
     handler_inputs: Option<Vec<TimedLabel>>,
     ingress: u64,
@@ -451,6 +456,7 @@ pub(crate) fn execute(
         handler,
         handler_inputs: None,
         represented_rows: Default::default(),
+        defaults: Default::default(),
         ingress,
         ordinals: PlanTable::new(),
         occurrence_ordinal: 0,

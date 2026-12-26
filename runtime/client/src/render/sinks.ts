@@ -194,7 +194,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-cell-link", "cell label link spaceName static".split(" ")],
   [
     "cf-cfc-authorship",
-    "allowLiteralText author authorName avatar badgePlacement requiredTextIntegrity value verifyTextIntegrity"
+    "allowLiteralText author authorName badgePlacement requiredTextIntegrity value verifyTextIntegrity"
       .split(" "),
   ],
   ["cf-cfc-label", "atom kind text value variant".split(" ")],
@@ -241,7 +241,6 @@ const componentProperties = new Map<string, readonly string[]>([
     "allowRepeat alt code ctrl ignoreEditable meta name preventDefault shift stopPropagation"
       .split(" "),
   ],
-  ["cf-link-preview", "url".split(" ")],
   [
     "cf-list-item",
     "description disabled expandable expanded label".split(" "),

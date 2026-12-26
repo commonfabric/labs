@@ -20,9 +20,7 @@ other code wrote releases both. The write input gate, sink egress and the
 display's read fit now evaluate each observation, then the join ("How the gates
 evaluate"). What remains is a specification ruling on the join within one
 location, and the display's fit of a cell's stored label, which still pools.
-The removal of a clause only after every alternative is released waits for a
-ruling too (commonfabric/specs#157). The kernel of the compiled rows already
-follows it, under a `SPEC-PENDING` marker.
+The compiled row kernel applies the whole-clause rule of §4.4.5.
 [Input requirements on arguments](cfc-argument-input-requirements.md) depends
 on the gates holding.
 

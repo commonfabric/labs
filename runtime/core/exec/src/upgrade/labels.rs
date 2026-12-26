@@ -77,7 +77,7 @@ impl Classes {
         relation: RelationId,
         row: &mut Row,
     ) -> Result<()> {
-        Self::project_with(plan, relation, row, |label| {
+        Self::project_with(plan, relation, row, |_, label| {
             self.ids
                 .get(&label)
                 .copied()
@@ -93,14 +93,14 @@ impl Classes {
         relation: RelationId,
         row: &mut Row,
     ) -> Result<()> {
-        Self::project_with(plan, relation, row, |label| self.intern(label))
+        Self::project_with(plan, relation, row, |_, label| self.intern(label))
     }
 
     fn project_with(
         plan: &ExecutablePlan,
         relation: RelationId,
         row: &mut Row,
-        mut class: impl FnMut(FactoredLabel) -> Result<u32>,
+        mut class: impl FnMut(u32, FactoredLabel) -> Result<u32>,
     ) -> Result<()> {
         let def = &plan.relations[&relation];
         row.fields
@@ -124,7 +124,8 @@ impl Classes {
             if let Some(value) = given.value {
                 row.fields.insert(given.field, value);
             }
-            row.field_labels.insert(given.field, class(given.label?)?);
+            row.field_labels
+                .insert(given.field, class(given.field, given.label?)?);
         }
         Ok(())
     }
@@ -170,42 +171,62 @@ impl Classes {
         Ok(())
     }
 
+    /// Projects `row` for `plan` and applies the rules of the destination.
+    ///
+    /// A copy under an unchanged rule keeps its labels and evidence (LIFE-7).
+    /// Reads apply the rule (LABEL-72), even when it names the current
+    /// principal and the migration has none. A default that the installed
+    /// plan already gives the row is copied without evidence (LIFE-6).
+    /// A new default, a computed row or a changed rule requires a fresh check.
     pub fn apply(
         &mut self,
+        current: &ExecutablePlan,
         plan: &ExecutablePlan,
         relation: RelationId,
         row: &mut Row,
+        copied: bool,
         indexes: &[Index],
     ) -> Result<()> {
-        self.project_for_migration(plan, relation, row)?;
+        let mut defaults = BTreeSet::new();
+        Self::project_with(plan, relation, row, |field, label| {
+            defaults.insert(field);
+            self.intern(label)
+        })?;
         let def = &plan.relations[&relation];
         let p = &def.policies;
+        let installed = current.relations.get(&relation).filter(|_| copied);
+        let rules = installed.map(|r| r.policies.clone()).unwrap_or_default();
+        let kept = |before: Option<PolicyId>, id: PolicyId| {
+            before == Some(id) && current.policies.get(&id) == plan.policies.get(&id)
+        };
         let mut base = row.labels.declared;
-        for id in [
-            p.declared_floor,
-            p.write_ceiling,
-            p.authorship,
-            p.authorized_writers,
-            p.represented_principal,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.verify(
-                plan,
-                id,
-                Target::Relation(relation),
-                row.id,
-                row.labels.integrity,
-            )?;
-            let bound = self.intern(declaration(plan, Some(id))?)?;
-            base = self.restrict(base, bound)?;
+        for (id, before) in [
+            (p.declared_floor, rules.declared_floor),
+            (p.write_ceiling, rules.write_ceiling),
+            (p.authorship, rules.authorship),
+            (p.authorized_writers, rules.authorized_writers),
+            (p.represented_principal, rules.represented_principal),
+        ] {
+            let Some(id) = id else { continue };
+            if !kept(before, id) {
+                self.verify(
+                    plan,
+                    id,
+                    Target::Relation(relation),
+                    row.id,
+                    row.labels.integrity,
+                )?;
+                let bound = self.intern(declaration(plan, Some(id))?)?;
+                base = self.restrict(base, bound)?;
+            }
         }
         row.labels.declared = base;
         row.labels.derived = self.restrict(row.labels.derived, base)?;
         row.labels.link = self.restrict(row.labels.link, base)?;
         row.labels.existence = self.restrict(row.labels.existence, base)?;
-        if let Some(id) = p.existence {
+        if let Some(id) = p.existence
+            && !kept(rules.existence, id)
+        {
             self.verify(
                 plan,
                 id,
@@ -225,13 +246,26 @@ impl Classes {
                 },
             );
             class = self.restrict(class, base)?;
-            for id in [slot.floor, slot.write_ceiling, slot.ty.requires_integrity]
-                .into_iter()
-                .flatten()
-            {
-                self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
-                let bound = self.intern(declaration(plan, Some(id))?)?;
-                class = self.restrict(class, bound)?;
+            let before = installed.and_then(|r| r.fields.get(&field));
+            // An `undefined` default has a label but no stored value. Both
+            // plans can project it for the same row.
+            let default = defaults.contains(&field.0)
+                && (row.fields.contains_key(&field.0)
+                    || before.is_none_or(|f| f.default.is_none()));
+            for (id, before) in [
+                (slot.floor, before.and_then(|f| f.floor)),
+                (slot.write_ceiling, before.and_then(|f| f.write_ceiling)),
+                (
+                    slot.ty.requires_integrity,
+                    before.and_then(|f| f.ty.requires_integrity),
+                ),
+            ] {
+                let Some(id) = id else { continue };
+                if default || !kept(before, id) {
+                    self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
+                    let bound = self.intern(declaration(plan, Some(id))?)?;
+                    class = self.restrict(class, bound)?;
+                }
             }
             if class != row.labels.derived || row.field_labels.contains_key(&field.0) {
                 row.field_labels.insert(field.0, class);

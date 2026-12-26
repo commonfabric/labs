@@ -136,8 +136,22 @@ export default pattern((s: PatternState<State>) => {
   `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
   `e.files` with `oncf-files`. The compiler lists the fields if you name another
   one.
+- `cf-message-input` empties its field when it sends. If the message is refused,
+  the field gets the text back. If the person has typed something else by then,
+  the unsent text appears below the field with buttons that add or discard it.
+  If the component has left the page by then, the text is lost, so keep the
+  component mounted after a send.
+  After a long time without a connection the text also comes back when the page
+  cannot learn whether the message was stored. Sending it again can then store
+  it twice.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
+- `<cf-code-editor>` sends the selected text's place with
+  `oncf-selection-change`, in `detail`: the offsets `from` and `to`, the
+  `version` of the text they count in, and `hasUnconfirmedBefore`. An arrow can
+  pass one of them, as in `(e) => end(s)({ to: e.detail.to })`. Bind a handler
+  without an arrow, as in `oncf-selection-change={select(s)}`, if it takes
+  `detail` with all four fields.
 - An event that sends nothing, such as a click, takes an arrow without a
   parameter.
 
@@ -270,12 +284,12 @@ together. If the event is refused, none of them exist.
 
 An event can create one instance, and it must be an event that someone sends:
 from a control on the page, or by calling the verb. When `once` or the response
-to a web request runs the handler, the event is refused with `policy`, and none
-of its changes are saved.
+to a web request runs the handler, the event is refused with `unsupported`, and
+none of its changes are saved.
 
 The first instance of a pattern gives the space the tables for all its later
 instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unavailable`. The instances that
+event that creates an instance is refused with `unsupported`. The instances that
 exist keep their version of the pattern and go on working. A row that one of
 them adds has the default of each field that its version lacks. What a person
 enters there for a field that you removed is not kept. Two things can fail in
@@ -356,7 +370,7 @@ To share a collection instead, pass it by name, as in
 `Bakery({ name, reviews: state.reviews })`. Both instances then read the same
 rows, also the ones that you add later. Only the instance that owns the
 collection can change them. The server refuses a change from the new instance
-with `policy`. Neither pattern may give that collection a default, and both
+with `unsupported`. Neither pattern may give that collection a default, and both
 declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
@@ -373,6 +387,59 @@ A view can also pass a collection to a child, as in
 may be optional or allow `null`, and the list of the parent may not be a `Wish`.
 If the patterns are in two files, export the `interface` from one and import it
 in the other.
+
+A child can also take an object that the view writes, as in
+`<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
+An input whose type is an `interface`, as in `item: Item`, refers to a stored
+row if a page that uses the child has rows of that `interface`, in a list or as
+an input of its own. Pass one of these rows then. Without such a page, the input
+takes an object too. This holds for the whole program, so one page cannot pass a
+row to a child and another page an object. The compiler refuses that. If nothing
+in the program gives the child this input, the child stores a row of its own
+there. For `Part.bind(…)`, the inputs that the contract names count as given.
+
+A handler's state in a child holds stored fields of the page. To give such a
+handler another value, leave the field out of the type of its state and send the
+value with the event:
+
+```tsx
+// Shown as a compiled pattern.
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  type PerSession,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Both = { title: string; price: string };
+interface Part {
+  both: Both;
+  picks: PerSession<Default<number, 0>>;
+}
+const pick = handler<{ both: Both }, Pick<Part, "picks">>(({ both }, s) => {
+  if (both.title) s.picks += 1;
+});
+const Pair = pattern((s: PatternState<Part>) => ({
+  [UI]: (
+    <button type="button" onClick={() => pick(s)({ both: s.both })}>
+      {s.both.title}: {s.picks}
+    </button>
+  ),
+}));
+
+interface State {
+  title: Default<string, "Pear">;
+}
+export default pattern((s: PatternState<State>) => ({
+  [UI]: (
+    <main>
+      <Pair both={{ title: s.title, price: "x" }} />
+    </main>
+  ),
+}));
+```
 
 A new instance starts with public data only:
 
@@ -474,7 +541,8 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing. The
+supply it. A rule does not run on a value that is missing. In a mapped list of
+instances, the test answers for each instance. The
 [counter list example](../../../patterns/examples/counter/list.tsx) stores
 references to counters in other spaces and shows which of them it cannot read.
 
@@ -484,10 +552,10 @@ while its server cannot be reached. `isUnavailable` is true then too, so test
 `isSyncing` first, and show "Loading…" for a value that is on its way. Every
 other reason, such as a reader without access, leaves `isSyncing` false.
 
-A provider can itself read an instance in another space. Such a chain can
-pass through 16 spaces. An instance beyond that, or one that lies in a space
-the chain already passed through, is unavailable to its reader. For example,
-when two pages in different spaces read each other, each page shows the
+A provider can itself read an instance, in its own space or in another one. Such
+a chain can have 16 instances after the page. An instance beyond that, or one
+that lies in a space the chain already left, is unavailable to its reader. For
+example, when two pages in different spaces read each other, each page shows the
 other's own fields, and what the other reads back from it is unavailable.
 
 ## Choose with a switch
@@ -616,6 +684,12 @@ If the instance was removed, the reader has no access to it, or its view fails,
 its place shows "This item is not available." and the rest of the page stays.
 The pattern cannot tell that this happened. An instance is never drawn inside
 itself, so two boards that show each other end in the same text.
+
+A page that shows or reads an instance can have up to 16 instances and
+sub-patterns inside each other, in all spaces and on all servers together. The
+place of a deeper one shows that text too. The same limit applies to a value that
+one instance reads from another, which reads it from a third, and so on. Past the
+limit, the value is unavailable.
 
 An instance of another space, on this server or on another one, shows that text
 too, because only instances of the page's own space are drawn. Its exported
@@ -1168,7 +1242,24 @@ in the draft too. To keep a value from others, declare its readers with
 A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
-the home of a person without a home reads as `undefined`.
+the home of a person without a home reads as `undefined`. While the server
+cannot open the home, `isSyncing` is true for the wish. An expression that reads
+the wish shows nothing until then, and the rest of the page stays. A page with a
+list that is filtered by the wish shows nothing at all until then. An event
+whose handler reads the wish waits.
+
+A handler can read a `PerSession` list and store what it finds there, as in
+`s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
+of the list to the server, with the fields that the handler reads. A long list
+or long texts can therefore make a press too large. It then changes nothing, and
+the person sees `budget`. A press is also refused if the handler reads a list
+with a value that not everybody may read, or stores a reference to a row of the
+list. Store the texts and numbers of the row instead. If a handler reads a
+stored value as well, as in `s.count = s.count + 1`, the page can lose what the
+handler changes in the list. Change the list in a handler that reads no stored
+value. A page cannot show a `PerSession` list of objects yet: in a view it has
+no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
+field.
 
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A
@@ -1830,7 +1921,7 @@ call gets the `error` `creator-lost-access`. It keeps the error, because an
 event that was refused is not tried again. Other events are sent once the
 creator has access. A creator who can no longer write to the space also stops
 the `agent` calls of the instance and the calls in the scope of a person, with
-the error `policy`. To go on without the creator, another person makes a new
+the error `role`. To go on without the creator, another person makes a new
 instance.
 
 An order can be private to some members, so that the creator may not read it.
@@ -2082,6 +2173,13 @@ control discloses is fixed at that moment.
 `TrustedActionUiContract<T, "Reserve", "Bakery">` requires the gesture
 independently of any restriction on which handler writes the field.
 
+A handler can add a row and leave out a field that needs a press or names its
+writer. The row then starts with the default that you declare for the field.
+Nobody wrote that default, so it does not count as pressed or written by the
+named writer. The same holds for a field that belongs to one person: somebody
+else can add the row, and only that person can fill the field later. A handler that gives the field a value, in the new row or later, has to
+meet every restriction that the field declares.
+
 For a conditional event binding, put the three attributes on the control
 itself and show the disclosed values inside it. Each branch has its own
 template. Bind reviewed clicks to the control itself. A click on a `<label>`
@@ -2093,6 +2191,21 @@ activation signs the matching control directly. A control without
 `data-ui-action` supplies no gesture proof, even when it forwards a key
 press. A deployment can require independent
 [endorsement](../../development/cf.md#reviewed-pattern-actions).
+
+A press counts only if the person could see the text of the control and every
+value in `discloses`. The page ignores a press on something covered,
+transparent or cut off, or on text less than 8 pixels high, and says so. If the
+control is scrolled out of view, the page scrolls to it and asks for another
+press. A disclosed value outside of the control may be scrolled away. A change
+of a disclosed value cancels a press that has begun, and a new press counts at
+once. Do not disclose a value that changes all the time, and do not place a
+sticky header or a badge over a disclosed value. Text that is not disclosed,
+such as a count of votes, can change at any time.
+
+A disclosed value that ends in an ellipsis is cut off, so no press on its
+control counts. `cf-chip` shortens a label over 200 pixels, `cf-list-item`
+shortens a label that does not fit, and so does `cf-text` with `truncate`. Let
+the text of a disclosed value wrap, or show it in full beside the control.
 
 Check the audience separately. The
 [Staged Publish example](../../../patterns/examples/cfc-staged-publish/main.tsx)
@@ -2106,6 +2219,22 @@ the compiled language has no rule that releases the copy to everyone on
 a signed click. A [module policy](../../../runtime/core/compiler/README.md#module-exchange-declarations)
 can satisfy its own clause. It cannot remove the bakers' clause.
 Making the draft public and hiding it in the view leaves it unprotected.
+
+A pattern in a view can require integrity too. If its input has the type
+`RequiresIntegrity<string, Reviewed>` and gets a text without the claim, nothing
+is shown at its position. A list of texts counts as one value, so
+`RequiresIntegrity<string, Reviewed>[]` requires the claim of the whole list, as
+`RequiresIntegrity<string[], Reviewed>` does. A stored list can have the claim.
+A list that the view makes does not have it, even if each text in it does. Where
+the input requires an author, the compiler refuses such a list. Show one pattern
+for each text instead: `{texts.map((text) => <Quote text={text} />)}`. Each one
+then decides about its own text. A text that the view computes, such as
+`text.trim()`, has no author, so nothing is shown for it.
+
+For a list of stored rows, require the claim on a field of the `interface`, as
+in `interface Item { text: RequiresIntegrity<string, Reviewed> }`. If a text in
+one row does not have the claim, a view that shows these texts is refused as a
+whole, also with `listWithSkip`.
 
 The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path
@@ -2214,8 +2343,9 @@ used, and the sign ends when the server has accepted or refused every press of
 the control, or when the view is gone. While the connection is lost, the sign of
 a press stays. Only a press on a reviewed control that still waited in the page
 is refused then, with a message, and its sign ends. A control that sets
-`aria-busy` in the view keeps its own value and gets no sign. Neither does a
-control with a pending text, as the rest of this section describes.
+`aria-busy` in the view keeps its own value and gets no sign. The sign also ends
+when the page shows the pending text of the press, as the rest of this section
+describes, and does not come back if that text goes away before the answer.
 
 A browser may have enough information to show a proposed value even when a
 handler reads rows outside the window. Give a button or a submitting
@@ -2493,7 +2623,7 @@ export const shares = test("shares a count", (t) => {
     owner.sees(app.count, 0),
     writer.presses(button("Add batch")),
     reader.sees(app.count, 1),
-    reader.sends(app.add, undefined).refused("policy"),
+    reader.sends(app.add, undefined).refused("role"),
     reader.sees(app.count, 1),
   ];
 });
