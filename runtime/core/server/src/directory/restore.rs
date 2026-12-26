@@ -50,6 +50,11 @@ struct ListedAttempt {
 }
 
 impl Restore {
+    /// Whether the entries must hold an attempt to send a request.
+    pub fn attempted(&self) -> bool {
+        self.rows.get(ATTEMPT).is_some_and(|&count| count > 0)
+    }
+
     /// Requires the entries to hold as many rows as the lists named.
     fn count_lists(&mut self) {
         let attempts = std::mem::take(&mut self.attempts);
@@ -2809,7 +2814,6 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
                         digest: [3; 32],
                         principal: id,
                         binding: Binding {
-                            grant: [4; 32],
                             idempotent: true,
                             response_label: Default::default(),
                             instance: [5; 32],

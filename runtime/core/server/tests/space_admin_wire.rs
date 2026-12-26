@@ -3033,8 +3033,13 @@ export const Page = pattern((s: PatternState<State>) => {
         let mut reader = server.connect(1).await;
         let rows = rows(&mut reader, app, view, scope).await;
         // No payer is configured for the model.
-        assert_value(&rows, Value::Text("MissingPayer".into()));
+        assert_value(&rows, Value::Text("MissingService".into()));
     }
+    server.stop().await;
+    // From its next start on, the space opens with this instance as its root.
+    let server = Server::start(dir.path(), 99).await;
+    let rows = rows(&mut server.connect(1).await, app, view, None).await;
+    assert_value(&rows, Value::Text("MissingService".into()));
     server.stop().await;
 }
 

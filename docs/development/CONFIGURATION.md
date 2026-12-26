@@ -9,8 +9,8 @@ signed client. Run `bin/cf identity` to check the selected principal.
 
 `cf serve DIR` reads `DIR/server.json`. See [server settings](../../runtime/core/server/README.md#server-settings)
 for listeners, storage and deployment settings and
-[connector bindings](cf.md#bind-a-space-to-a-connector) for destinations,
-credentials and timeouts. Keep credentials outside browser assets.
+[services](cf.md#configure-services) for addresses, credentials and timeouts.
+Keep credentials outside browser assets.
 
 ## Agents and tests
 

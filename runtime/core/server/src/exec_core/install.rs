@@ -272,6 +272,8 @@ impl DirectoryInputs {
 
 pub(super) struct State {
     pub lineage: LineageId,
+    /// Who made the instance, if the space lists it.
+    pub creator: Option<PrincipalId>,
     pub selection: Arc<Selection>,
     pub members: BTreeMap<u32, MemberInput>,
     pub owner: [u8; 32],
@@ -628,6 +630,7 @@ impl BrowserBindings {
                 root.map(|root| s.bindings(root.id)).transpose()
             })?;
             state.bound = seed::bound_columns(&state.inputs, &bindings.unwrap_or_default());
+            state.creator = space.instance_creator(owner);
             state.rebound = space.last_rebinding(owner);
         }
         self.reference_consumers.clear();
@@ -721,6 +724,7 @@ impl BrowserBindings {
                 owner,
                 State {
                     lineage,
+                    creator: Some(view.created_by),
                     owner,
                     inputs,
                     selection: Arc::new(Selection {
@@ -1088,6 +1092,7 @@ impl BrowserBindings {
                     owner,
                     State {
                         lineage,
+                        creator: None,
                         members: current.members.clone(),
                         selection: Arc::new(Selection {
                             directory: None,

@@ -23,7 +23,7 @@ use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Row, RowLabels},
     events::{EventTarget, PrincipalId},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::EventOutcome,
     outbox::Outbox,
     schema::{RelationKey, Value},
@@ -72,6 +72,14 @@ pub struct DerivedRequestKey {
 }
 
 impl DerivedRequestKey {
+    /// Names the response that the same request stored under another sink.
+    pub fn with_sink(self, sink: SinkId, payload: &[u8]) -> Self {
+        Self {
+            digest: request_digest(sink, &[], payload),
+            ..self
+        }
+    }
+
     pub fn row_id(&self, space: &SpaceIdentity) -> [u8; 32] {
         *mint(
             space,
@@ -91,7 +99,6 @@ impl DerivedRequestKey {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DerivedFailure {
-    MissingPayer,
     Budget,
     Unknown,
     Sink(Failure),
@@ -114,8 +121,8 @@ pub enum DerivedState {
     },
 }
 
-/// The host chooses a payer for each bound sink. The grant authorizing a send
-/// belongs to the rule principal independently of the billing account.
+/// Whom the host charges for a request. The role that a request needs is the one
+/// of the rule's principal, independently of the payer.
 #[derive(Clone, Copy, Debug)]
 pub enum PayerConfig {
     Installer(PrincipalId),
@@ -128,8 +135,7 @@ pub struct Binding {
     pub sink_id: SinkId,
     pub parameters: Vec<u8>,
     pub allow_demand: bool,
-    pub payer: Option<PayerConfig>,
-    pub grant: GrantId,
+    pub payer: PayerConfig,
     pub expires_at_ms: i64,
     pub debounce_ms: u64,
     pub max_requests: u32,
@@ -175,6 +181,18 @@ impl Site {
     pub fn freshness_bucket(&self, time_ms: u64) -> u64 {
         self.freshness_period_ms()
             .map_or(0, |period| time_ms / period)
+    }
+
+    /// Finds the site whose requests this handler answers.
+    pub fn answered_by(plan: &VerifiedPlan<'_>, instance: [u8; 32], receiver: u32) -> Option<Self> {
+        let p = plan.executable();
+        p.rules.keys().find_map(|&rule| {
+            let def = p.effects.get(&EffectId(rule.0))?;
+            let sink = std::str::from_utf8(def.sink.index_key()).ok()?;
+            (def.receiver.0 == receiver)
+                .then(|| Self::from_plan(plan, instance, rule, sink).ok())
+                .flatten()
+        })
     }
 
     /// Resolves the compiler's linked rule, effect and stored input. Demand
@@ -673,10 +691,6 @@ impl DerivedRequests {
                     if view.get(relation, &id)?.is_some() {
                         continue;
                     }
-                    let Some(payer) = binding.payer else {
-                        errors.insert(key, DerivedFailure::MissingPayer);
-                        continue;
-                    };
                     let Some(&(partition, issuer)) = partitions.get(&input.class) else {
                         errors.insert(key, DerivedFailure::Sink(Failure::Denied));
                         continue;
@@ -708,7 +722,7 @@ impl DerivedRequests {
                     used.fuel += input.fuel;
                     let ordinal = requests.len() as u64;
                     let request = idempotency_key(&space, event.ingress, key.call_site, ordinal);
-                    let payer = match payer {
+                    let payer = match binding.payer {
                         PayerConfig::Installer(p) => p.0,
                         PayerConfig::Viewer => input.viewer.0,
                         PayerConfig::SpaceBudget(account) => account,
@@ -747,7 +761,6 @@ impl DerivedRequests {
                         payload_bytes: input.payload.clone(),
                         request_label: input.class,
                         branch_label: input.class,
-                        grant: binding.grant,
                         expires_at_ms: binding.expires_at_ms,
                         response_target: EventTarget {
                             instance: key.instance,
@@ -779,17 +792,31 @@ impl DerivedRequests {
         self.errors.get(key).map(|e| &e.0)
     }
 
-    /// Consumes the dispatcher's logged response by ingress. A late response
-    /// can settle only the row that still names its request ID.
+    /// Consumes an answer of this binding's sink, as [`Site::receive`] does.
     pub fn receive(&self, outbox: &mut Outbox, event: QueuedEvent) -> Result<BatchReport> {
-        self.receive_with_firings(outbox, event, &[], false)
+        let request = outbox
+            .response_for_ingress(event.ingress)?
+            .map(|response| outbox.request(response.request_id))
+            .transpose()?
+            .flatten();
+        if request.is_none_or(|request| request.sink_id != self.binding.sink_id) {
+            return Err(invalid_row());
+        }
+        self.site.receive(outbox, event, &[], false)
     }
+}
 
+impl Site {
+    /// Consumes the dispatcher's logged response by ingress. A late response
+    /// can settle only the row that still names its request ID. The row gets the
+    /// answer also after the service is gone, or after the person for whom the
+    /// request was sent has lost their role.
+    ///
     /// Queue dependent rules in the response batch only when the request
     /// still owns the pending row. A `lost` answer has no plan left to run
     /// in, so its row shows the error of an expired request in place of a
     /// value. A failure stays the failure it is.
-    pub fn receive_with_firings(
+    pub fn receive(
         &self,
         outbox: &mut Outbox,
         mut event: QueuedEvent,
@@ -804,15 +831,14 @@ impl DerivedRequests {
             .ok_or_else(invalid_row)?;
         let id = request.binding.owning_row.ok_or_else(invalid_row)?;
         let target = EventTarget {
-            instance: self.site.instance,
-            handler: self.site.receiver,
+            instance: self.instance,
+            handler: self.receiver,
             owning_row: Some(id),
         };
-        if event.plan_hash != self.site.plan_hash
+        if event.plan_hash != self.plan_hash
             || event.target != target.encode()
             || request.binding.instance != target.instance
             || request.binding.handler != target.handler
-            || request.sink_id != self.binding.sink_id
             || request.principal.0 != event.principal
         {
             return Err(invalid_row());
@@ -824,7 +850,7 @@ impl DerivedRequests {
             answer => answer,
         };
         let time = event.admitted_at_ms;
-        let relation = self.site.relation;
+        let relation = self.relation;
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
         let coarse_time_ms = time.max(seq.coarse_time_ms());
         event.admitted_at_ms = coarse_time_ms;

@@ -15,7 +15,7 @@ use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Store},
     events::{EventTarget, PrincipalId},
-    labels::{GrantId, LabelStore},
+    labels::LabelStore,
     log::RefusalReason,
     outbox::{Binding, Outbox, Request, bind},
     schema::outcome::ReasonClass,
@@ -24,7 +24,7 @@ use commonfabric_core_store::{
     },
 };
 
-use crate::roles::{Role, SpaceRoles, role};
+use crate::roles::{Role, SpaceMembers, SpaceRoles, role};
 
 pub use commonfabric_core_store::outbox::{
     Failure, OutboxResponse, RequestId, ResponseEvent, SinkId, State,
@@ -45,9 +45,29 @@ pub struct SinkSpec {
     /// Maximum size of the encoded response. Chunks that only preview it have
     /// the same limit of their own.
     pub max_response_bytes: usize,
+    pub recipient: Recipient,
+}
+
+/// Who learns what a service receives.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Recipient {
+    /// The service alone. An answer depends on nothing that another request sent.
+    #[default]
+    Deployment,
+    /// Others can see what arrives, or read it back later.
+    Everyone,
 }
 
 impl SinkSpec {
+    /// Whether a request may leave a space with these `roles`. Data without
+    /// declared readers has no label that names the readers of its space. So a
+    /// service whose recipient is everyone takes requests only from a space that
+    /// everybody may read.
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/166
+    pub fn serves(&self, roles: &SpaceRoles) -> bool {
+        self.recipient == Recipient::Deployment || roles.everyone_reads()
+    }
+
     pub fn fits(&self, source: &Label) -> bool {
         let ceiling = Label {
             confidentiality: self.ceiling.clone(),
@@ -84,7 +104,6 @@ pub struct OutboxRequest {
     pub payload_bytes: Vec<u8>,
     pub request_label: LabelClassId,
     pub branch_label: LabelClassId,
-    pub grant: GrantId,
     pub expires_at_ms: i64,
     pub response_target: EventTarget,
 }
@@ -124,32 +143,17 @@ fn current_labels(store: &Store) -> Result<LabelStore> {
     LabelStore::open(store).map_err(|_| Error::Format("Cannot resolve outbox labels"))
 }
 
-/// Trusted space bindings and the host's canonical principal encoding.
+/// Whether somebody may cause a request, whose answer the space stores.
+fn authorized(roles: &SpaceRoles, principal: PrincipalId) -> bool {
+    role(principal, roles).is_some_and(Role::can_write)
+}
+
+/// The services that the operator configured.
 pub struct OutboxCheck<'a> {
     pub sinks: &'a BTreeMap<SinkId, SinkSpec>,
-    pub subject: fn(&[u8; 32]) -> String,
 }
 
 impl OutboxCheck<'_> {
-    fn authorized(
-        &self,
-        labels: &LabelStore,
-        roles: &SpaceRoles,
-        principal: PrincipalId,
-        sink: SinkId,
-        grant: GrantId,
-        now_ms: i64,
-    ) -> bool {
-        role(principal, roles).is_some_and(Role::can_write)
-            && labels.grant(&grant).is_some_and(|g| {
-                g.kind == "send"
-                    && g.resource == sink
-                    && g.grantee == Atom::User((self.subject)(&principal.0))
-                    && g.deadline
-                        .is_none_or(|end| u64::try_from(now_ms).is_ok_and(|t| t < end.millis()))
-            })
-    }
-
     /// Submits handler or rule overlays through the sequencer. The joined
     /// request class must be installed with the plan's other data classes.
     pub fn submit(
@@ -223,14 +227,8 @@ impl OutboxCheck<'_> {
                 };
                 if sink.sink_id != request.sink_id
                     || !sink.fits(&source)
-                    || !self.authorized(
-                        &labels,
-                        &roles,
-                        PrincipalId(event.principal),
-                        request.sink_id,
-                        request.grant,
-                        event.admitted_at_ms,
-                    )
+                    || !sink.serves(&roles)
+                    || !authorized(&roles, PrincipalId(event.principal))
                 {
                     invalid.set(true);
                     break;
@@ -249,7 +247,6 @@ impl OutboxCheck<'_> {
                     event.admitted_at_ms,
                     sink.repeatable,
                     Binding {
-                        grant: request.grant,
                         idempotent: sink.idempotent,
                         response_label: sink.stamp(&source),
                         instance: request.response_target.instance,
@@ -312,7 +309,8 @@ impl OutboxCheck<'_> {
         )
     }
 
-    /// Reopens the grant snapshot on every attempt, including crash retries.
+    /// Checks the roles again on every attempt, including crash retries. The
+    /// connector decides whether the service still takes such a request.
     pub fn verify(
         &self,
         store: &Store,
@@ -328,26 +326,30 @@ impl OutboxCheck<'_> {
         if !request.digest_matches() {
             return Err(Failure::Digest);
         }
+        let roles = SpaceRoles::new(store.members());
+        // Nobody asks any more. The page of a derived request can ask again for
+        // somebody else, because its row goes with the canceled request.
+        if !authorized(&roles, request.principal) {
+            return Err(Failure::Canceled);
+        }
+        // The page of a request that was never sent finds the reason itself, and
+        // asks again if the service takes its requests later.
+        let gone = match request.attempt {
+            0 => Failure::Canceled,
+            _ => Failure::Destination,
+        };
         let sink = self
             .sinks
             .get(&request.sink_id)
-            .ok_or(Failure::Destination)?;
+            .filter(|sink| sink.sink_id == request.sink_id && sink.serves(&roles))
+            .ok_or(gone)?;
+        // The service may have done what an earlier attempt asked for.
+        if request.state == State::Pending && request.attempt > 0 && !sink.idempotent {
+            return Err(Failure::Destination);
+        }
         let labels = current_labels(store).map_err(|_| Failure::Denied)?;
         let source = source_label(&labels, request.request_label).ok_or(Failure::Denied)?;
-        if sink.sink_id != request.sink_id
-            || sink.idempotent != request.binding.idempotent
-            || sink.repeatable != request.repeatable
-            || !sink.fits(&source)
-            || sink.stamp(&source) != request.binding.response_label
-            || !self.authorized(
-                &labels,
-                &SpaceRoles::new(store.members()),
-                request.principal,
-                request.sink_id,
-                request.binding.grant,
-                now_ms,
-            )
-        {
+        if !sink.fits(&source) || sink.stamp(&source) != request.binding.response_label {
             return Err(Failure::Denied);
         }
         Ok(sink)
@@ -369,7 +371,13 @@ pub fn recover(
                 .ok_or(Error::Format("Missing egress record"))?
                 .response
         }
-        State::Reserved if !can_resume(&request, sinks) => OutboxResponse::Unknown,
+        // The operator can bring back a service that is gone.
+        State::Reserved
+            if !request.binding.idempotent
+                || sinks.contains_key(&request.sink_id) && !can_resume(&request, sinks) =>
+        {
+            OutboxResponse::Unknown
+        }
         _ => return Ok(Some(request)),
     };
     outbox.settle(&request, response)?;

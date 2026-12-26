@@ -1558,7 +1558,21 @@ impl Machine<'_, '_, '_> {
                     if self.trace_reads {
                         self.overlay.reads.rows.insert(stored.clone());
                     }
-                    if let Some(row) = self.environment.world.rows.get(&stored) {
+                    let rows = &self.environment.world.rows;
+                    let current = rows.get(&stored);
+                    let answer = current.or_else(|| {
+                        let sink = host.previous_sink(rule)?;
+                        let previous = key.with_sink(sink, &request.bytes);
+                        let stored = crate::RowKey {
+                            relation: RelationId(rule.0),
+                            id: Id::from_bytes(previous.row_id(self.environment.identity)),
+                        };
+                        if self.trace_reads {
+                            self.overlay.reads.rows.insert(stored.clone());
+                        }
+                        rows.get(&stored)
+                    });
+                    let reply = if let Some(row) = answer {
                         self.operand(&row.existence)?;
                         for field in row.fields.values() {
                             self.operand(&field.label)?;
@@ -1573,6 +1587,14 @@ impl Machine<'_, '_, '_> {
                         let reply = request
                             .reply(row, &label)
                             .ok_or_else(Failure::invalid_value)?;
+                        Some(reply)
+                    } else {
+                        None
+                    };
+                    // Only settled answers survive a change of destination.
+                    if let Some(reply) = reply
+                        && (current.is_some() || !matches!(reply, Reply::Pending))
+                    {
                         if !matches!(reply, Reply::Settled(Ok(_))) {
                             host.unsettled(asked, matches!(reply, Reply::Pending));
                         }

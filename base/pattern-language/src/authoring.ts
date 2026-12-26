@@ -611,9 +611,9 @@ export type Text = string & {
 /** Reads the offsets attached to a stored text field. */
 export declare function anchorsOf(field: Text): FieldAnchors;
 
-/** A demand read at a repeatable destination configured by the host. */
+/** A demand read at a repeatable service of the server. */
 interface DemandOptions {
-  /** Installed destination name. */
+  /** Name of the service, `"http"` or `"model"` if left out. */
   sink?: string;
 
   /** Permission to issue requests from a view. */
@@ -728,10 +728,13 @@ interface Generation extends DemandOptions {
   /** Instructions included in the model request. */
   system?: string;
 
-  /** Model name allowed by the destination. */
+  /**
+   * The name of a model that the service offers. Without it, the service
+   * chooses the model.
+   */
   model?: string;
 
-  /** Generation limit. */
+  /** The length of the answer, 16,384 tokens if left out. */
   maxTokens?: number;
 }
 
@@ -807,7 +810,7 @@ type DialogTool =
 
 /** Messages and bound actions of one durable dialog. */
 export declare function llmDialog(options: {
-  /** Installed model destination. */
+  /** Name of the model service, `"model"` if left out. */
   sink?: string;
 
   /** Model name allowed by the destination. */
