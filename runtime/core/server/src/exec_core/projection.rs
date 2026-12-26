@@ -394,6 +394,7 @@ impl Read<'_> {
             bindings: _,
             controls: _,
             prediction: _,
+            holds: _,
             projected_editors: _,
             expiry,
             // `unchanged` or its caller compares these.
@@ -516,7 +517,10 @@ impl Read<'_> {
             && basis.positions.current(&self.page_positions(plan, demand))
             && self.check_existence().is_ok();
         if same && cursor::check_loads() {
-            let fresh = self.fresh(verified, demand).map(|(image, ..)| image);
+            let fresh = self.fresh(verified, demand).map(|(mut image, ..)| {
+                demand.holds.omit(&mut image);
+                image
+            });
             assert!(
                 fresh.is_ok_and(|image| Some(&image) == shown),
                 "A page that was not computed again has changed"
@@ -1568,6 +1572,12 @@ impl ExecSpaceCore {
             installation.selection.directory.is_some(),
             (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
         )?;
+        // A retained position cannot distinguish an input hold from a
+        // finished window after an earlier withdrawal. A diff cannot erase
+        // that window. Send the fresh checked baseline in either case.
+        if !demand.holds.is_empty() {
+            return Err("Input holds require a fresh baseline".into());
+        }
         // These inputs have no historical representation in the row log. Whether
         // an instance input is set does not decide this, because a reconnecting
         // reader sees the difference and may have no access to the input.

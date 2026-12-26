@@ -424,8 +424,12 @@ These wait for the [compiled-row cutover](compiled-row-cutover.md) to finish.
   yet.
 - **A lasting record of omitted rows.** The server prints how many rows a list
   left out, except on a page that it loads without those rows, such as a page
-  that waits for a generated answer. LABEL-84 wants a record that is written with
-  the read.
+  that waits for a generated answer. An input hold can also end because
+  the viewer loses access to a field that the view never uses. Record the
+  skips for the whole collection even if the visible window stays the same
+  (REPLICA-10). LABEL-84 requires a durable record written with the read and
+  readable only by the audience the policy names. The count must stay out of
+  ordinary process logs (LABEL-41).
 - **Held events after a failed retry.** The server tries an event that the rate
   limit held again after the interval (VIEW-69). If the whole trigger query
   fails in that retry, an event that runs as a person stays held and is never

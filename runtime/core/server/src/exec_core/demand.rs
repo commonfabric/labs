@@ -28,6 +28,7 @@ pub(super) struct Demand {
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
+    pub holds: holds::Holds,
     pub prediction: BTreeSet<RelationId>,
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
@@ -91,7 +92,7 @@ impl ProjectedEditor {
     }
 }
 
-fn checked_destinations(plan: &ExecutablePlan) -> bool {
+pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
     plan.templates
         .values()
         .flat_map(|t| t.holes.values())
@@ -239,6 +240,7 @@ impl Demand {
         self.prediction
             .iter()
             .copied()
+            .chain(self.holds.relations())
             .chain(editors.map(|editor| editor.field.relation))
     }
 
@@ -430,8 +432,8 @@ impl Demand {
             }
             let template = &plan.templates[&id];
 
-            // An ordinary property can refuse text that the viewer may read.
-            // Send a checked projection so a local query cannot refill the hole.
+            // The server checks a text property against the display. A view
+            // can replace it locally only with fully admitted inputs.
             for (&hole_id, hole) in &template.holes {
                 if matches!(
                     hole.sink,
@@ -624,6 +626,7 @@ impl Demand {
                 })
             })
             .collect();
+        // Keep the checked text for a page that loses an input hold.
         remote.extend(text_properties.keys());
         // A member's plan is selected by the released occurrence. Check
         // potential providers here without authorizing them as mounted.
@@ -725,7 +728,8 @@ impl Demand {
         })
         .collect();
         slots.retain(|(id, _)| remote.contains(id));
-        Ok(Self {
+        let mut demand = Self {
+            holds: Default::default(),
             join_responses,
             missing_requests: vec![],
             wishes,
@@ -784,7 +788,9 @@ impl Demand {
             } else {
                 relations
             },
-        })
+        };
+        demand.holds = holds::Holds::new(&verified, policy, &demand);
+        Ok(demand)
     }
 }
 
