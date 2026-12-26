@@ -1745,7 +1745,7 @@ fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
 }
 
 #[test]
-fn independent_creates_and_empty_prediction_masks() {
+fn independent_creates_update_counts_with_either_legacy_mask() {
     for masked in [false, true] {
         let mut plan = fixture();
         if masked {
@@ -1764,11 +1764,7 @@ fn independent_creates_and_empty_prediction_masks() {
         let one = core.submit(click(instance), 1.).unwrap();
         let two = core.submit(click(instance), 2.).unwrap();
         assert!(two.event.unwrap().dependencies.is_empty());
-        if masked {
-            assert!(two.render.changes.is_empty());
-        } else {
-            hole(&two.render, 3);
-        }
+        hole(&two.render, 3);
         core.frame(Frame {
             sequence: 2,
             plans: vec![],
@@ -1781,16 +1777,7 @@ fn independent_creates_and_empty_prediction_masks() {
         })
         .unwrap();
         let batch = core.tick(3.).unwrap();
-        if masked {
-            assert!(
-                !batch
-                    .changes
-                    .iter()
-                    .any(|c| matches!(c, Change::SetHole { .. }))
-            );
-        } else {
-            hole(&batch, 2);
-        }
+        hole(&batch, 2);
     }
 }
 
@@ -4693,91 +4680,126 @@ fn repeatedly_finalizing_one_session_field_does_not_consume_pending_capacity() {
     }
 }
 
+/// Changes a single field between a press and its answer.
+fn replay_creations(body: &str) -> (BrowserCore, Submission, Frame) {
+    use commonfabric_core_store::schema::Value as Stored;
+    // A change to a single field causes the replay to create its first
+    // row, without asking the page to predict a scan of the collection.
+    let compiled = compile_pattern(
+        &r#"
+import { handler, pattern, type Default, type PatternState, UI } from "@commonfabric/pattern-language";
+interface Item { done: boolean }
+interface State { enabled: Default<boolean, false>; items: Default<Item[], []> }
+const add = handler<void, State>((_, s) => { CREATE });
+const tick = handler<{item: Item}, State>(({item},s) => {
+    if (s.items.includes(item)) item.done = !item.done;
+});
+export const ListView = pattern((s: PatternState<State>) => {
+  const toggle = tick(s);
+  return { [UI]: <main><button onClick={add(s)}>Add</button>
+    {s.items.map(item => <button onClick={() => toggle({item})}>Tick</button>)}
+  </main> };
+});
+"#.replace("CREATE", body),
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let (&number, fields) = lock
+        .fields
+        .iter()
+        .find(|(_, f)| f.active.contains_key("enabled"))
+        .unwrap();
+    let relation = RelationId(number);
+    let enabled = fields.active["enabled"];
+    let mut first = baseline(&plan);
+    let mut row = confirmed(7, 1);
+    row.relation = relation;
+    row.row.fields = [(enabled, Stored::Bool(false))].into();
+    first.rows = vec![row.clone()];
+    first.subscription.view = ViewId(lock.views.active["entry#ListView.[UI]"]);
+    first.subscription.instance = vec![7; 32];
+    first.policy.instance = [7; 32];
+    for prefix in ["input", "state"] {
+        first.policy.inputs.insert(
+            InputId(lock.exports.active[&format!("{prefix}:entry#ListView.enabled")]),
+            FieldUse {
+                relation,
+                field: FieldId(enabled),
+            },
+        );
+    }
+    let policy = first.policy.clone();
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let first = core.tick(0.).unwrap();
+    let instance = first
+        .changes
+        .iter()
+        .find_map(|c| match c {
+            Change::Mount { instance, .. } => Some(*instance),
+            _ => None,
+        })
+        .unwrap();
+    let creator = core.submit(click(instance), 1.).unwrap();
+    row.row.version = 2;
+    row.row.fields = [(enabled, Stored::Bool(true))].into();
+    let mut change = delta(2, vec![RowEdit::Put(Box::new(row))]);
+    change.deltas[0].policy = Some(policy);
+    (core, creator, change)
+}
+
+#[test]
+fn changed_loop_creations_lose_their_elements_before_the_answer() {
+    let (mut core, creator, change) = replay_creations(
+        "for (let i = 0; i < 2; i++) { if (s.enabled || i === 1) s.items.push({done: i === 0}); }",
+    );
+    let key = creator
+        .render
+        .changes
+        .iter()
+        .find_map(|change| match change {
+            Change::ListInsert { key, .. } => Some(*key),
+            _ => None,
+        })
+        .expect("only B");
+    core.frame(change).unwrap();
+    let replayed = core.tick(2.).unwrap();
+    assert!(
+        replayed
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::ListRemove { key: old, .. } if key == *old))
+    );
+    assert!(
+        !replayed
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::ListInsert { key: old, .. } if key == *old))
+    );
+}
+
 #[test]
 fn a_new_allocation_on_replay_can_be_named_then_settled() {
-    let mut plan = fixture();
-    let binding = scan_template(&mut plan, REL, ROW);
-    binding.lookups.push(EventLookup {
-        query: QUERY,
-        parameters: Default::default(),
-    });
-    plan.types.push(TypeDef::Bool);
-    plan.constants.push(Constant::Value {
-        ty: INT,
-        value: Literal::Int { value: 0 },
-    });
-    let function = &mut plan.functions[1];
-    function.effects.reads.queries.insert(QUERY);
-    function.effects.reads.relations.insert(REL);
-    let arm = |exit| {
-        Box::new(Arm {
-            arguments: vec![],
-            body: Block {
-                parameters: vec![],
-                result: None,
-                instructions: vec![],
-                exit,
-            },
+    let (mut core, creator, change) =
+        replay_creations("if (s.enabled) s.items.push({done: false});");
+    let creator = creator.event.unwrap();
+    core.frame(change).unwrap();
+    let tick = core.tick(2.).unwrap();
+    let added = tick
+        .changes
+        .iter()
+        .find_map(|c| match c {
+            Change::ListInsert { item, .. } => Some(*item),
+            _ => None,
         })
-    };
-    function.body.instructions.splice(
-        0..0,
-        [
-            instruction(
-                Some(TypeId(7)),
-                Operation::Query {
-                    query: QUERY,
-                    arguments: vec![],
-                    cardinality: Cardinality::Many,
-                },
-            ),
-            instruction(Some(INT), Operation::ArrayLen { array: ValueId(1) }),
-            instruction(
-                Some(INT),
-                Operation::Constant {
-                    constant: ConstantId(1),
-                },
-            ),
-            instruction(
-                Some(TypeId(9)),
-                Operation::IntCompare {
-                    op: Comparison::Equal,
-                    left: ValueId(2),
-                    right: ValueId(3),
-                },
-            ),
-            instruction(
-                None,
-                Operation::If {
-                    condition: ValueId(4),
-                    yes: arm(Exit::Yield { value: None }),
-                    no: arm(Exit::Return { value: None }),
-                },
-            ),
-        ],
-    );
-    plan.handlers.get_mut(&HANDLER).unwrap().effects = function.effects.clone();
-    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = function.effects.clone();
-    verify_plan(&plan).unwrap();
-    let mut core = BrowserCore::default();
-    core.first(baseline(&plan)).unwrap();
-    let instance = hole(&core.tick(0.).unwrap(), 7);
-    let creator = core.submit(click(instance), 1.).unwrap().event.unwrap();
-    core.frame(delta(
-        2,
-        vec![RowEdit::Remove {
-            relation: REL,
-            id: [1; 32],
-        }],
-    ))
-    .unwrap();
-    core.tick(2.).unwrap();
-    let follow = core.submit(click(instance), 3.).unwrap().event.unwrap();
+        .expect("row created during replay");
+    let follow = core.submit(click(added), 3.).unwrap().event.unwrap();
     assert_eq!(follow.dependencies, vec![creator.id.clone()]);
     assert_eq!(follow.causes.len(), 1);
+    let site = follow.causes.values().next().unwrap().creation.site;
     let mut commit = settled(3, creator.id, Outcome::Committed);
     commit.settlements[0].allocations.push(Allocation {
-        site: SiteId([3; 32]),
+        site,
         ordinal: 0,
         confirmed: [8; 32],
     });
@@ -7287,8 +7309,19 @@ fn a_public_handle_preserves_evidence_only_on_the_certified_member() {
     }
 }
 
+/// A handler that scans a relation must wait for the server.
+fn confirm_scan(plan: &mut ExecutablePlan) {
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    events.get_mut(&"click".into()).unwrap().prediction = Prediction::ConfirmedOnly;
+}
+
 fn scan_plan(count: bool) -> ExecutablePlan {
     let mut plan = fixture();
+    confirm_scan(&mut plan);
     let refs = plan_type(&mut plan, TypeDef::Array { element: REF });
     let result = if count { INT } else { refs };
     let mut body = PureBody::new(vec![ROW]);

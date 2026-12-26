@@ -117,7 +117,7 @@ impl PageRows {
     }
 
     fn remember(&mut self, key: StoredKey, row: &image::Row) {
-        if self.rows.len() < Self::LIMIT {
+        if self.rows.len() < Self::LIMIT && !self.rows.contains_key(&key) {
             // Include map slots, labels, occurrence keys and external payloads.
             let cost = 2 * size_of::<(StoredKey, image::Row)>()
                 + row.occurrence.as_ref().map_or(0, Vec::capacity)
@@ -798,7 +798,9 @@ impl Projected<'_> {
         let result = query.store.read_accounted(|s| {
             for &r in &relations {
                 let owner = directory.collection_instance(r);
-                for id in s.collection_ids(key(plan, r), &owner)? {
+                let ids = s.collection_ids(key(plan, r), &owner)?;
+                projection.inspected.insert(r, ids.len());
+                for id in ids {
                     if projection.references.insert(id, r).is_some() {
                         return Err(binding::Error::Format("Duplicate row identity"));
                     }
@@ -812,6 +814,12 @@ impl Projected<'_> {
                         let row = image::Row::from(row);
                         if !reader.visible(plan, r, &row) {
                             return Err(binding::Error::Format("Unexpected collection owner"));
+                        }
+                        // Keep the stored form of a short collection in
+                        // the same bounded cache as an indexed page. The
+                        // browser's admission check needs every field label.
+                        if projection.inspected[&r] <= holds::MAX_ROWS {
+                            projection.pages.remember((key(plan, r), row.id), &row);
                         }
                         rows.push(confirmed_row(r, row));
                     }
@@ -855,7 +863,52 @@ impl Drop for Projected<'_> {
     }
 }
 
+pub(super) enum Collection {
+    Complete(Vec<ConfirmedRow>),
+    TooLong,
+}
+
 impl Worlds {
+    /// Reuses only a complete collection from this reader's projection.
+    /// A partial index page never establishes the size of its collection.
+    pub(super) fn collection(
+        &self,
+        read: &projection::Read,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        relation: RelationId,
+        limit: usize,
+    ) -> Option<Collection> {
+        let plan = verified.executable();
+        let viewer = (
+            plan.header.lineage,
+            read.policy.instance,
+            read.actor.principal.0,
+        );
+        let session = columns::session_local(plan).then_some(read.actor.id);
+        let entry = self.entries.get(&(viewer, session))?;
+        let pos = read.root.positions();
+        if entry.head != (pos.generation, pos.batch)
+            || entry.plan != Some(verified.hash())
+            || !entry.dirty.is_empty()
+            || entry.loaded.contains(&relation)
+        {
+            return None;
+        }
+        let count = *entry.inspected.get(&relation)?;
+        if count > limit {
+            return Some(Collection::TooLong);
+        }
+        let k = key(plan, relation);
+        let rows = entry
+            .pages
+            .rows
+            .iter()
+            .filter(|((source, _), _)| *source == k)
+            .map(|(_, row)| confirmed_row(relation, row.clone()))
+            .collect::<Vec<_>>();
+        (rows.len() == count).then_some(Collection::Complete(rows))
+    }
+
     /// Drops every projection after a source install or a failed batch, and
     /// registers the subscriptions that remain.
     pub(crate) fn reset<B: Bindings>(&mut self, host: &ExecSpaceCore<B>) {
@@ -996,6 +1049,11 @@ impl Worlds {
             self.entries.retain(|((lineage, _, _), _), entry| {
                 if *lineage == k.0.lineage {
                     entry.dirty.insert(k);
+                    if entry.activated.contains(&k.0.relation) {
+                        // An activated world can update just the changed
+                        // rows. Its stored copies no longer form a full list.
+                        entry.inspected.remove(&k.0.relation);
+                    }
                 }
                 entry.dirty.len() <= MAX_DIRTY_ROWS
             });
@@ -1654,6 +1712,10 @@ mod tests {
         pages.remember((relation, row.id), &row);
         assert_eq!(pages.rows.len(), 1);
         assert!(pages.bytes >= 1024);
+        // A window and the full list can use the same stored row.
+        let retained = pages.bytes;
+        pages.remember((relation, row.id), &row);
+        assert_eq!(pages.bytes, retained);
         let mut pages = PageRows::default();
         row.fields.clear();
         for id in 0..=PageRows::LIMIT {

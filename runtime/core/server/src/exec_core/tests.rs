@@ -1862,12 +1862,16 @@ export const Page = pattern((s: PatternState<State>) => ({
     let seed = tempfile::tempdir()?;
     let database = seed.path().join("db");
     Store::open(&database)?.park()?;
+    enum Page {
+        Added(bool),
+        Configured(bool),
+    }
     let subscribe =
         |hidden: Option<&str>,
          hidden_rows: u8,
          count: u8,
          added: u8,
-         siblings: bool|
+         page: Page|
          -> HostResult<_> {
             let dir = tempfile::tempdir()?;
             std::fs::copy(&database, dir.path().join("db"))?;
@@ -1879,7 +1883,19 @@ export const Page = pattern((s: PatternState<State>) => ({
             let state = core.bindings.installations.get_mut(&instance).unwrap();
             Arc::make_mut(&mut state.selection).directory = Some(
                 install::DirectoryInputs::unbound(instance, actor.principal, hash),
-            );
+            )
+            .filter(|_| matches!(page, Page::Added(_)));
+            let siblings = match page {
+                Page::Added(with_rows) => with_rows,
+                Page::Configured(with_rows) => {
+                    core.bindings.directory_instances = Some(BTreeSet::new());
+                    let selection = Arc::make_mut(&mut state.selection);
+                    if with_rows {
+                        selection.excluded.insert([3; 32]);
+                    }
+                    with_rows
+                }
+            };
             let private = labels.intern_labels(&mut store, &[private(&did(&[2; 32]))])?[0];
             let indexes = store.indexes(list)?;
             let write = |store: &mut Store, id, hidden: Option<&str>, withhold| {
@@ -2061,9 +2077,17 @@ export const Page = pattern((s: PatternState<State>) => ({
             ))
         };
     let open = |hidden: Option<&str>, hidden_rows, count, added| {
-        subscribe(hidden, hidden_rows, count, added, false)
+        subscribe(hidden, hidden_rows, count, added, Page::Added(false))
     };
-    assert_eq!(open(None, 0, 2, 0)?, subscribe(None, 0, 2, 0, true)?);
+    assert_eq!(
+        open(None, 0, 2, 0)?,
+        subscribe(None, 0, 2, 0, Page::Added(true))?
+    );
+    // Sibling owners must not affect a configured root's choice of hold.
+    assert_eq!(
+        subscribe(None, 0, 2, 0, Page::Configured(false))?,
+        subscribe(None, 0, 2, 0, Page::Configured(true))?
+    );
     let hidden = open(Some("x"), 0, 2, 0)?;
     assert_eq!(hidden, open(Some("a longer secret"), 0, 2, 0)?);
     assert_eq!(hidden, open(Some(""), 0, 2, 0)?);

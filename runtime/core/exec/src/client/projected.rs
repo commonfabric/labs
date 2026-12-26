@@ -440,6 +440,7 @@ impl Windows {
             row: node.row.clone(),
             binding,
             projected: Some(target),
+            parent: None,
         })
     }
 
@@ -887,4 +888,38 @@ impl Windows {
             .retain(|(p, a)| *p == 0 || self.renderer.contains(*p, a));
         Ok(removals)
     }
+}
+
+/// Finds the local handlers that a page binds to a child's verb input. A
+/// forwarded handle or a capture from another instance needs the server.
+pub fn parent_verbs(
+    parent: &ExecutablePlan,
+    child: PlanHash,
+    input: InputId,
+) -> Option<PlanTable<SiteId, HandlerId>> {
+    let mut handlers = PlanTable::new();
+    for template in parent.templates.values() {
+        for node in sites(&template.root) {
+            let TemplateNode::Application { sub_plan, bindings } = node else {
+                continue;
+            };
+            let site = &parent.sub_plans[sub_plan];
+            if site.target != (SubPlanTarget::Plan { hash: child }) {
+                continue;
+            }
+            let Binding::Verb { handler, state } =
+                bindings.get(&input).or_else(|| site.bindings.get(&input))?
+            else {
+                return None;
+            };
+            let bound = &parent.handlers[handler].state;
+            if !state.iter().all(|(at, capture)| matches!(capture, Binding::Input { input } if bound.get(at) == Some(input)))
+                || !commonfabric_core_verify::predictable(parent, *handler, |_| true)
+                || handlers.insert(site.site, *handler).is_some_and(|old| old != *handler)
+            {
+                return None;
+            }
+        }
+    }
+    (!handlers.is_empty()).then_some(handlers)
 }

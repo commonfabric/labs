@@ -1,0 +1,130 @@
+//! Decides which stored handlers a browser can replay from individual rows.
+
+use commonfabric_core_ir::plan::*;
+
+use crate::BootstrapLibraryOp;
+
+/// Checks the handler and every function it can call. The verifier charges the
+/// walk to the plan. The compiler uses the same decision when it binds a control.
+pub fn predictable(
+    plan: &ExecutablePlan,
+    id: HandlerId,
+    mut charge: impl FnMut(usize) -> bool,
+) -> bool {
+    let Some(handler) = plan.handlers.get(&id) else {
+        return false;
+    };
+    let effects = &handler.effects;
+    if !charge(1 + handler.state.len())
+        || plan.interface.reviewed_writers.contains(&id)
+        || plan.interface.trusted_actions.contains_key(&id)
+        || plan.interface.owner_handlers.contains(&id)
+        || plan.interface.event_floors.contains_key(&id)
+        || plan.interface.member_requirements.contains_key(&id)
+        || plan.field_actions(id).next().is_some()
+        || handler.state.values().any(|input| {
+            plan.inputs
+                .get(input)
+                .is_none_or(|def| def.wish.is_some() || def.requires_integrity.is_some())
+        })
+        || !effects.effects.is_empty()
+        || !effects.sends.is_empty()
+        || !effects.creates_instances.is_empty()
+        || !effects.reads.queries.is_empty()
+        || effects
+            .context
+            .iter()
+            .any(|context| *context != ContextValue::Principal)
+    {
+        return false;
+    }
+    let mut pending = vec![handler.function];
+    let mut seen = PlanKeys::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(function) = plan.functions.get(id.0 as usize) else {
+            return false;
+        };
+        if !charge(1 + function.calls.len()) {
+            return false;
+        }
+        pending.extend(&function.calls);
+        let mut needs = Needs::default();
+        let mut available = true;
+        function.body.operations(&mut |op| {
+            needs.add(plan, op);
+            available &= charge(1)
+                && !matches!(
+                    op,
+                    Operation::Embedding { .. }
+                        | Operation::Request { .. }
+                        | Operation::Issue { .. }
+                        | Operation::MyRole { .. }
+                );
+        });
+        if !available || needs.server || needs.elsewhere || needs.lookup || needs.whole_list {
+            return false;
+        }
+    }
+    true
+}
+
+/// What at least one of some functions does.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Needs {
+    /// It reads a value, a role or the members of an instance or a space that a
+    /// reference names.
+    pub elsewhere: bool,
+    /// It calls an operation that only the server has.
+    pub server: bool,
+    /// It finds rows by the value of a field.
+    pub lookup: bool,
+    /// It reads a whole list in another way.
+    pub whole_list: bool,
+    /// It reads, adds, moves or removes a row that it is given.
+    pub row: bool,
+}
+
+impl Needs {
+    /// Adds what a single instruction needs, apart from the types of its operands.
+    pub fn add(&mut self, plan: &ExecutablePlan, operation: &Operation) {
+        match operation {
+            Operation::MyRole { reference, .. } => self.elsewhere |= reference.is_some(),
+            Operation::Library { op, arguments, .. } => {
+                self.server |= BootstrapLibraryOp::server_only(op.0);
+                self.elsewhere |= match *op {
+                    LibraryOpId::SPACE_MEMBERS => !arguments.is_empty(),
+                    // The first argument is the viewer.
+                    LibraryOpId::VIEWER_MEMBERS => arguments.len() > 1,
+                    op => op.member_parts().is_some(),
+                };
+            }
+            Operation::OutputRead { .. } => self.server = true,
+            Operation::RowSeek { .. } => self.lookup = true,
+            Operation::RowScan { .. }
+            | Operation::CollectionRead { .. }
+            | Operation::QueryRef { .. }
+            | Operation::TextSearch { .. }
+            | Operation::Nearest { .. }
+            | Operation::SearchRanks { .. } => self.whole_list = true,
+            Operation::Query { query, .. } => {
+                self.whole_list |= plan.queries.get(query).is_none_or(|q| !q.reads_presence());
+            }
+            Operation::CollectionPointRead { .. }
+            | Operation::RowExists { .. }
+            | Operation::RowCreate { .. }
+            | Operation::RowSet { .. }
+            | Operation::RowProbe { .. }
+            | Operation::RowMoveAfter { .. }
+            | Operation::RowResolve { .. }
+            | Operation::RowRemove { .. }
+            | Operation::CollectionAppend { .. }
+            | Operation::CollectionInsert { .. }
+            | Operation::CollectionMove { .. }
+            | Operation::CollectionRemove { .. } => self.row = true,
+            _ => {}
+        }
+    }
+}

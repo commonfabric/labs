@@ -2585,6 +2585,13 @@ fn verifies_event_lookups_session_reads_and_prediction() {
     mutation(&plan, EventSessionReads, |plan| {
         event_mut(plan).session_reads.clear()
     });
+    // The handler reads a query. Even a page that shows its result
+    // cannot run a scan against the rows of a partial window.
+    mutation(&plan, EventPrediction, |plan| {
+        event_mut(plan).prediction = Prediction::Predict {
+            holes: PlanKeys::new(),
+        }
+    });
     plan.functions[1].effects.context.insert(ContextValue::Time);
     plan.functions[1].body.instructions.push(instruction(
         Some(TIME),

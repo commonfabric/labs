@@ -393,6 +393,7 @@ pub fn reads_call(plan: &ExecutablePlan, view: ViewId, rule: RuleId) -> bool {
 pub(super) struct BrowserInputs {
     pub provider: bool,
     pub predicted: BTreeSet<ViewId>,
+    pub handlers: BTreeSet<HandlerId>,
 }
 
 pub(super) fn inspect(
@@ -425,11 +426,15 @@ pub(super) fn inspect(
             if let TemplateNode::Element { events, .. }
             | TemplateNode::Component { events, .. }
             | TemplateNode::Guest { events, .. } = node
-                && events
-                    .values()
-                    .any(|event| matches!(event.prediction, Prediction::Predict { .. }))
             {
-                inputs.predicted.insert(template.view);
+                for event in events.values() {
+                    if matches!(event.prediction, Prediction::Predict { .. }) {
+                        inputs.predicted.insert(template.view);
+                        if let EventBindingTarget::Handler { handler } = event.target {
+                            inputs.handlers.insert(handler);
+                        }
+                    }
+                }
             }
             match node {
                 TemplateNode::Fragment { children }
@@ -475,7 +480,13 @@ pub(super) fn inspect(
                                 }
                                 captures.extend(captured.values());
                             }
-                            Binding::Verb { state, .. } => captures.extend(state.values()),
+                            Binding::Verb { handler, state } => {
+                                if commonfabric_core_verify::predictable(plan, *handler, |_| true) {
+                                    inputs.predicted.insert(template.view);
+                                    inputs.handlers.insert(*handler);
+                                }
+                                captures.extend(state.values());
+                            }
                             Binding::Input { .. } if !resolve_relations => {}
                             Binding::Input { input } => include_type_targets(
                                 plan,

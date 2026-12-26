@@ -2268,11 +2268,8 @@ impl Schema<'_> {
                         template.holes.get(&hole).ok_or(UnknownHole(hole))?;
                     }
                     require(
-                        effects.effects.is_empty()
-                            && effects.sends.is_empty()
-                            && effects.creates_instances.is_empty()
-                            && !effects.context.contains(&ContextValue::Random)
-                            && !effects.context.contains(&ContextValue::Time),
+                        source != EventSource::File
+                            && crate::predictable(self.plan, id, |n| self.charge(n).is_ok()),
                         EventPrediction,
                     )?;
                 }
@@ -2288,7 +2285,15 @@ impl Schema<'_> {
             require(lookups.is_empty(), EventLookups)?;
             require(event.session_reads.is_empty(), EventSessionReads)?;
             require(
-                event.prediction == Prediction::ConfirmedOnly,
+                event.prediction == Prediction::ConfirmedOnly
+                    || source != EventSource::File
+                        && matches!(
+                            event.target,
+                            EventBindingTarget::VerbRef {
+                                reference: Binding::Input { .. }
+                            }
+                        )
+                        && matches!(&event.prediction, Prediction::Predict { holes } if holes.is_empty()),
                 EventPrediction,
             )?;
         }

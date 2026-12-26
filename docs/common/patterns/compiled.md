@@ -2327,6 +2327,13 @@ can be used as soon as the server has answered.
 
 ## Show a pending action
 
+A press can change an item and its counts together before the server
+answers. Where the page holds the rows, a handler can check
+`items.includes(item)`, change a field, add a row or remove one. The page
+uses the same filter and order as it does for confirmed rows. A refusal
+undoes the prediction. Trusted displays and evidence of who authored a
+new value wait for confirmation.
+
 The browser shows the result of some events before the server answers. For each
 event binding where it cannot, `cf check` and `cf save` return a `CLIENT-50`
 notice, and the page shows the result only when the answer arrives. The notice

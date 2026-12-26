@@ -63,7 +63,6 @@ struct Projection {
     view: ViewId,
     values: Vec<(FieldId, Value)>,
     holes: Map<HoleId, Hole>,
-    affected: Map<InputId, Set<HoleId>>,
     nodes: u32,
     disclosures: Vec<Vec<ValueId>>,
     /// For each entry of `disclosures`, the error for a control that sends more.
@@ -99,7 +98,6 @@ impl Projection {
             item: false,
             values: vec![],
             holes: Map::new(),
-            affected: Map::new(),
             nodes: 0,
             disclosures: vec![],
             undisclosed: vec![],
@@ -369,36 +367,9 @@ impl<'a> Lower<'a, '_> {
             && writes.keys().all(|param| {
                 slot(param).is_some_and(|slot| !slot.explicit_ref && session(&slot.relation))
             });
-        // Singleton inputs are present in the browser image. Collection reads,
-        // external references and server context can require a larger snapshot.
-        let predict = !external
-            && !direct
-            && !writes.is_empty()
-            && effects.context.is_empty()
-            && effects.reads.queries.is_empty()
-            && effects.reads.relations.is_empty()
-            && effects.reads.fields.is_empty()
-            && writes
-                .keys()
-                .chain(effects.reads.through_parameters.keys())
-                .all(|param| {
-                    let Some(slot) = slot(param) else {
-                        return false;
-                    };
-                    let Some(field) = slot.field else {
-                        return false;
-                    };
-                    let relation = &self.plan.relations[&slot.relation];
-                    let column = &relation.fields[&field];
-                    !slot.explicit_ref
-                        && column.floor.is_none()
-                        && column.write_ceiling.is_none()
-                        && column.ty.requires_integrity.is_none()
-                        && relation.policies.authorized_writers.is_none()
-                });
         if local {
             Prediction::SessionLocal
-        } else if predict {
+        } else if commonfabric_core_verify::predictable(&self.plan, id, |_| true) {
             Prediction::Predict { holes: Set::new() }
         } else {
             Prediction::ConfirmedOnly
@@ -587,10 +558,10 @@ impl<'a> Lower<'a, '_> {
                 };
                 let mut arguments = Map::new();
                 let call = invocation.ok_or_else(|| f.fail("supply the verb arguments"))?;
-                let Ty::Verb(event) = self.graph.operation(&f.file, call)? else {
+                let Ty::Verb(payload) = self.graph.operation(&f.file, call)? else {
                     return Err(f.fail("expected a verb"));
                 };
-                let names = event
+                let names = payload
                     .fields()
                     .ok_or_else(|| f.fail("expected a record event"))?
                     .keys()
@@ -623,7 +594,15 @@ impl<'a> Lower<'a, '_> {
                     };
                     arguments.insert(id, argument);
                 }
-                self.unpredicted(f, e.span());
+                // The binding site decides which parent handler receives this press.
+                let prediction = if event.index_key() == b"cf-files" {
+                    self.unpredicted(f, e.span());
+                    Prediction::ConfirmedOnly
+                } else {
+                    Prediction::Predict {
+                        holes: Default::default(),
+                    }
+                };
                 return Ok(EventBinding {
                     target: EventBindingTarget::VerbRef {
                         reference: commonfabric_core_ir::plan::Binding::Input { input },
@@ -632,7 +611,7 @@ impl<'a> Lower<'a, '_> {
                     arguments,
                     lookups: vec![],
                     session_reads: Set::new(),
-                    prediction: Prediction::ConfirmedOnly,
+                    prediction,
                 });
             }
             if let Expression::StaticMemberExpression(m) = callee.get_inner_expression()
@@ -756,39 +735,6 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
-    // A button can precede the holes its handler updates in the same template.
-    fn prediction_holes(&self, node: &mut TemplateNode, affected: &Map<InputId, Set<HoleId>>) {
-        let (events, children): (_, &mut [TemplateNode]) = match node {
-            TemplateNode::Element {
-                events, children, ..
-            }
-            | TemplateNode::Component {
-                events, children, ..
-            } => (Some(events), children),
-            TemplateNode::Guest { events, .. } => (Some(events), &mut []),
-            TemplateNode::Fragment { children } => (None, children),
-            _ => return,
-        };
-        if let Some(events) = events {
-            for event in events.values_mut() {
-                let (EventBindingTarget::Handler { handler }, Prediction::Predict { holes }) =
-                    (&event.target, &mut event.prediction)
-                else {
-                    continue;
-                };
-                let h = &self.plan.handlers[handler];
-                for param in h.effects.writes_through_parameters.keys() {
-                    if let Some(ids) = affected.get(&h.state[param]) {
-                        holes.extend(ids);
-                    }
-                }
-            }
-        }
-        for child in children {
-            self.prediction_holes(child, affected);
-        }
-    }
-
     /// Records the properties of a finished page or list item that take public
     /// data only. The trace of a computed value holds the conditions around it
     /// by now.
@@ -866,18 +812,6 @@ impl<'a> Lower<'a, '_> {
                 _ => {}
             }
         }
-        for (&id, hole) in &p.holes {
-            if matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title) {
-                continue;
-            }
-            let (_, value) = &p.values[hole.field.0 as usize];
-            for read in &value.trace {
-                if let Some(input) = self.state.get(&read.read).and_then(|slot| slot.writable) {
-                    p.affected.entry(input).or_default().insert(id);
-                }
-            }
-        }
-        self.prediction_holes(&mut root, &p.affected);
         self.private_texts.extend(
             std::mem::take(&mut p.private_texts)
                 .into_iter()
@@ -1372,11 +1306,7 @@ impl<'a> Lower<'a, '_> {
             let root = build(self, &mut inner, &mut arm, index, &value)?;
             f.merge_bindings(&inner, self.graph.budget)?;
             self.install_template(Some(&inner), *id, root, &mut arm)?;
-            // The renderer refreshes the active arm through its selector,
-            // including when only a value inside that arm changes.
-            for input in arm.affected.into_keys() {
-                p.affected.entry(input).or_default().insert(selector);
-            }
+
             p.values = arm.values;
             p.deferred.extend(arm.deferred);
             p.public.extend(arm.public);
@@ -1779,7 +1709,6 @@ impl<'a> Lower<'a, '_> {
         }
         p.holes.clone_from(&shared.holes);
         p.nodes = shared.nodes;
-        p.affected.clone_from(&shared.affected);
         // Shared children keep their editor and disclosure bindings in each arm.
         p.editors.clone_from(&shared.editors);
         p.private_texts.clone_from(&shared.private_texts);

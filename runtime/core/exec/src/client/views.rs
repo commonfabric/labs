@@ -427,6 +427,22 @@ fn withheld() -> Field {
     }
 }
 
+/// A root that scans rows to build a single summary needs no window.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn single_summary(plan: &ExecutablePlan, view: ViewId) -> bool {
+    let query = &plan.queries[&plan.views[&view].query];
+    let Operator::ApplyWithArguments { function, .. } =
+        query.nodes[query.output.node.0 as usize].operator
+    else {
+        return false;
+    };
+    let body = &plan.functions[function.0 as usize].body;
+    let Exit::Return { value: Some(root) } = body.exit else {
+        return false;
+    };
+    single_record(body, root).is_some() && !has_nested_return(body)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool {
     let query = &plan.queries[&plan.views[&view].query];
@@ -1609,10 +1625,32 @@ pub fn controllers(
     root: ViewId,
     remote: impl Iterator<Item = ViewId>,
 ) -> PlanKeys<ViewId> {
+    controller_views(plan, root, remote, None)
+}
+
+/// An unbound collection is always evaluated by the server, even while
+/// its complete rows replace the window. Keep sending its controls so a
+/// withdrawal can resume at the same tab selection.
+pub fn browser_controllers(
+    plan: &ExecutablePlan,
+    policy: &BrowserPolicy,
+    root: ViewId,
+    remote: impl Iterator<Item = ViewId>,
+) -> PlanKeys<ViewId> {
+    controller_views(plan, root, remote, Some(policy))
+}
+
+fn controller_views(
+    plan: &ExecutablePlan,
+    root: ViewId,
+    remote: impl Iterator<Item = ViewId>,
+    browser: Option<&BrowserPolicy>,
+) -> PlanKeys<ViewId> {
     let mut result = remote.collect::<PlanKeys<_>>();
-    if result.is_empty() {
+    if result.is_empty() && browser.is_none() {
         return result;
     }
+    let mut parents = PlanKeys::new();
     let mut templates = plan.views[&root]
         .template
         .into_iter()
@@ -1622,6 +1660,14 @@ pub fn controllers(
     while let Some((owner, id, conditional)) = templates.pop() {
         if !seen.insert((owner, id, conditional)) {
             continue;
+        }
+        if browser.is_some_and(|policy| {
+            plan.views[&owner].inputs.iter().any(|input| {
+                matches!(input, ViewInput::Relation { relation } | ViewInput::NextExpiry { relation }
+                    if !policy.inputs.values().any(|f| f.relation == *relation))
+            })
+        }) {
+            result.insert(owner);
         }
         let mut nodes = vec![&plan.templates[&id].root];
         while let Some(node) = nodes.pop() {
@@ -1634,13 +1680,16 @@ pub fn controllers(
                 }
                 TemplateNode::List { view, item, .. } => {
                     if conditional {
-                        result.insert(owner);
+                        parents.insert(owner);
                     }
                     templates.push((*view, *item, false));
                 }
                 _ => {}
             }
         }
+    }
+    if !result.is_empty() {
+        result.extend(parents);
     }
     result
 }

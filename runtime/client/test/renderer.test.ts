@@ -557,6 +557,13 @@ describe("Renderer", () => {
           removes: 0,
           writes: [],
         });
+        // The server put the matching creation after the other row.
+        expect(renderer.apply([{ kind: "ListMove", list, key: "confirmed" }]))
+          .toEqual([]);
+        expect(root.elements("input")[1]).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe("composing");
+        expect([input.selectionStart, input.selectionEnd]).toEqual([2, 5]);
         expect(
           renderer.apply([{ kind: "ListRemove", list, key: "provisional" }]),
         ).toEqual([

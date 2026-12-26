@@ -768,6 +768,7 @@ fn a_nested_pattern_shows_private_text_only_in_properties_that_stay_with_the_vie
             &self,
             _: &ChildKey,
             _: &PlanTable<InputId, Datum>,
+            _: &mut commonfabric_core_kernel::LabelDictionary,
         ) -> Result<ChildSnapshot<'_>, Refusal> {
             Ok(ChildSnapshot {
                 installed: self.0,

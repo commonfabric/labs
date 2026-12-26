@@ -975,6 +975,7 @@ impl render::Snapshot for Snapshot<'_> {
         &self,
         key: &render::ChildKey,
         _: &PlanTable<InputId, Datum>,
+        _: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<render::ChildSnapshot<'_>, Refusal> {
         let (target, instance) = match key {
             render::ChildKey::Member { instance, .. } => {

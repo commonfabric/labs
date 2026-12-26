@@ -8,6 +8,7 @@
 //! A pattern that the page embeds has a plan of its own. Its views and controls
 //! are not among the facts about the page.
 
+use super::holds::Written;
 use super::{
     demand::{Demand, dependencies, finished},
     *,
@@ -218,29 +219,6 @@ struct Facts<'a> {
     demand: &'a Demand,
 }
 
-/// The stored values that a handler can change.
-#[derive(Default)]
-struct Written {
-    fields: BTreeSet<FieldUse>,
-    /// The relations to which it adds rows, or from which it removes some.
-    rows: BTreeSet<RelationId>,
-}
-
-impl Written {
-    fn touches(&self, relation: RelationId) -> bool {
-        self.rows.contains(&relation) || self.fields.iter().any(|f| f.relation == relation)
-    }
-
-    fn changes(&self, field: &FieldUse) -> bool {
-        self.rows.contains(&field.relation) || self.fields.contains(field)
-    }
-
-    fn relations(&self) -> impl Iterator<Item = RelationId> {
-        let fields = self.fields.iter().map(|field| field.relation);
-        self.rows.iter().copied().chain(fields)
-    }
-}
-
 impl Facts<'_> {
     /// Whether `relation` holds fields of the page, and not rows of a list.
     fn is_own(&self, relation: RelationId) -> bool {
@@ -423,67 +401,6 @@ impl Facts<'_> {
         }
     }
 
-    fn written(&self, handler: &HandlerDef) -> Written {
-        let effects = &handler.effects;
-        let mut written = Written {
-            fields: effects.writes.iter().cloned().collect(),
-            rows: effects
-                .creates
-                .iter()
-                .chain(&effects.removes)
-                .copied()
-                .collect(),
-        };
-        for (parameter, fields) in &effects.writes_through_parameters {
-            let Some(input) = handler.state.get(parameter) else {
-                continue;
-            };
-            if let Some(field) = self.policy.inputs.get(input) {
-                written.fields.insert(field.clone());
-                continue;
-            }
-            // The input refers to rows that the page does not name.
-            if let TypeDef::Reference {
-                kind:
-                    RefKind::RowRef { row_type }
-                    | RefKind::FieldRef { row_type, .. }
-                    | RefKind::Writable { row_type, .. },
-            } = &self.plan.types[self.plan.inputs[input].ty.0 as usize]
-            {
-                let relations = self.plan.relations.iter();
-                let named = relations.filter(|(_, def)| def.row_type == *row_type);
-                written.fields.extend(named.flat_map(|(&relation, _)| {
-                    fields
-                        .iter()
-                        .map(move |&field| FieldUse { relation, field })
-                }));
-            }
-        }
-        written
-    }
-
-    fn reads(&self, view: ViewId, written: &Written) -> bool {
-        self.inputs(view).iter().any(|input| match input {
-            ViewInput::Relation { relation }
-            | ViewInput::BindingRelation { relation, .. }
-            | ViewInput::NextExpiry { relation }
-            | ViewInput::Members {
-                collection: CollectionSource::Relation { relation },
-                ..
-            } => written.touches(*relation),
-            ViewInput::ThroughField { field, target } => {
-                written.changes(field) || written.touches(*target)
-            }
-            ViewInput::Binding { input } => self
-                .policy
-                .inputs
-                .get(input)
-                .is_some_and(|field| written.changes(field)),
-            ViewInput::Override { field } => written.changes(field),
-            _ => false,
-        })
-    }
-
     fn control(
         &self,
         (name, event): (&Text, &EventBinding),
@@ -506,8 +423,10 @@ impl Facts<'_> {
             };
         };
         let handler = &self.plan.handlers[id];
-        let written = self.written(handler);
-        let affected = views.iter().filter(|(id, _)| self.reads(**id, &written));
+        let written = Written::of(self.plan, self.policy, handler);
+        let affected = views
+            .iter()
+            .filter(|(id, _)| written.affects(self.plan, self.policy, **id));
         let (rows, held): (Vec<&View>, Vec<_>) = affected
             .map(|(_, view)| view)
             .partition(|view| view.follows_from_rows());

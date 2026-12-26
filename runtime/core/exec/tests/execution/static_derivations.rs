@@ -53,6 +53,7 @@ fn policy(name: &str) -> PolicyDef {
 
 fn scenario(case: Case, strict: bool) -> ExecutablePlan {
     let mut plan = fixture();
+    confirm_scan(&mut plan);
     plan.policies = [(ALICE, policy("alice")), (BOB, policy("bob"))].into();
     plan.types.extend([
         TypeDef::Array { element: LINK },
@@ -554,7 +555,9 @@ fn replay(
         assert_eq!(s.event.unwrap().handler, HANDLER);
         s.render.changes
     });
-    assert_eq!(submitted.is_err(), exhausted, "{case:?} {submitted:?}");
+    // Even when the server runs out of fuel, the browser sends the scan
+    // without inspecting the hidden branch of the handler.
+    assert_eq!(submitted, Ok(vec![]), "{case:?}");
     (low, high, partial, submitted)
 }
 

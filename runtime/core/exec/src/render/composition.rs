@@ -46,6 +46,7 @@ pub trait Snapshot {
         &self,
         key: &ChildKey,
         inputs: &PlanTable<InputId, Datum>,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<ChildSnapshot<'_>, Refusal>;
     /// Resolve a contract input using the installed provider's local table.
     fn slot_input(&self, _hash: PlanHash, field: ExportFieldId) -> Option<InputId> {
@@ -459,7 +460,7 @@ impl Frame<'_> {
             self.clear(&address, old);
             return Ok(());
         }
-        let child = match self.snapshot.child(&key, &inputs) {
+        let child = match self.snapshot.child(&key, &inputs, self.labels) {
             Err(Refusal::Missing | Refusal::Refused | Refusal::InvalidInput) if dynamic => {
                 self.slot_error(&address, old);
                 return Ok(());
