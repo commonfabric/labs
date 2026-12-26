@@ -35,47 +35,56 @@ They are in the worktree `row-runtime-review-strategy-413f72`, under
 Keep the list and the report out of public places. A few findings are to stay out
 of public text until they are repaired; the rows say which.
 
-## Update of 25 December, 20:45
+## Start here: one plan for the next agent
 
-The owner let one session continue: "Download outside images into stored files"
-(#11126). All others stay paused.
+The plan to work from is `tmp/runtime-features/handover/PLAN.md` in the main
+checkout on the owner's machine. It is not in Git, because its folder names
+faults that are not repaired. It has the order of all open pull requests, the
+rules and the questions. Where it differs from this file, it wins. This file
+adds the list of findings and what the review read.
 
-- **#11200** (fab8142e23) has all its results. Joined with `main` 2f6f962025 it
-  passes Clippy and the server tests (run 51846328295). Its browser run
-  51840853131 had 134 passes and no failure, and stopped at the limit of 60
-  minutes. The only file without a result was `row-entry` (WebKit), which has a
-  run of its own, 51845124049. It has not merged.
-- **#11210** (fd78d000cc) is ready. #11508 changed `#dispatch` in `renderer.ts`,
-  and #11210 changes other functions of that file. It touches neither
-  `row-client-host.ts` nor `pending.ts`.
+## Update of 25 December, 21:15
+
+- #11200 and #11210 are on `main` (96f139eed7, 6d08e76882). "After #11200" below
+  now means: take `main` in, then test.
+- commonfabric/specs#158 is merged (7b2a7018cf). The repair for SIDE-34 can go on.
 - **SIDE-443**: the five press tests and Clippy pass at b23ae50360 (run
-  51846933652).
-- **#11483**: every named test and Clippy passed in run 51846889858, but the job
-  ended with exit code 1 for a reason that nobody has looked up.
-- **`main`**: cb4bea1018 failed only in a server test that #11520 has repaired.
-  3ab558bf24 failed in one browser step, "files a topic and synchronizes a reply
-  in Topics UI". Look at the run of f8ba5f9768.
+  51846933652). **#11483**: every named test and Clippy passed (run 51846889858).
+- The device-key test of #11468 needs no download. The checks on GitHub run the
+  pinned WebKit.
+- #11175 is at 3264965a55. Read `watchers` in `mounts.rs`: it now asks
+  `roots.sees`, and the earlier review covered 428cacede3.
+- The page counts of a store test also vary on `main`, because all SQLite
+  connections of a process share one page memory. Nobody repairs that yet.
+
+## What the owner answered on 25 December, about 21:00
+
+| Question | Answer |
+| --- | --- |
+| #11407 after its complete run | Yes |
+| #11311 once its failing tests are fixed | Yes |
+| #11237 without a rehearsal on a copy | Yes |
+| #11168 and #11163 after a check against the new `main` | Yes |
+| #11316 refuses some saves that are accepted today | Yes, if the message says why |
+| An agent's waiting work stops when its access ends | Yes |
+| Refuse a card whose field needs proof and has none | Yes |
+| Homes made in the browser update by themselves | Without asking, or whatever is simpler |
+| Hide "Shared pieces" and "Attach a piece" in FabriChat | No. Keep them and make them work |
+| An agent comments on commonfabric/specs#64 and #50 | Yes. Both comments are posted |
 
 ## Questions that wait for the owner
 
-1. May commonfabric/specs#158 be merged? It says that pressing a declared button
-   releases what the button showed. The recommendation is yes. The repair for
-   private drafts that are stored as public (SIDE-34) depends on it.
-2. May an agent comment on mathpirate's commonfabric/specs#64 and
-   commonfabric/specs#50 with the owner's decisions about default values, and say
-   that an agent wrote it? Or does the owner tell mathpirate?
-3. May the session that protects the device key download WebKit build 2413 from
-   Playwright's server (size unknown) and install it on the owner's machine? The
-   device-key test of #11468 needs it. If not, #11468 stays open.
-4. May #11407 merge once its complete run has passed? With it, a page loads only
-   from its own server (change 14.2). Its session reports that the owner's
-   general yes to the permissions did not cover this change.
+1. commonfabric/specs#164: does an approval of a function cover only what the
+   function read? It merges after commonfabric/specs#157.
+2. Somebody copies a private note from a space into their own Home and leaves the
+   space. Can they still read the copy? The owner gave two answers: "Dan keeps the
+   copy" in the groups session at 20:53, and "no" to a shorter form of the
+   question at about 21:00. Hold #11527 and what depends on it.
 
-Later the owner has to type one line in the session "Removing an instance can
-lock its whole space", once #11200 is on `main`: "Yes, run the complete server
-tests, Clippy and the previous-deployment check for #11140 on GitHub yourself, on
-the final version once #11176 and #11200 have merged." (#11176 is closed, because
-#11200 contains it.)
+The owner also has to type the line for #11140 in the session "Removing an
+instance can lock its whole space": "Yes, run the complete server tests, Clippy
+and the previous-deployment check for #11140 on GitHub yourself, on the final
+version once #11176 and #11200 have merged."
 
 ## What the owner decided
 
