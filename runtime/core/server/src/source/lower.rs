@@ -46,24 +46,49 @@ pub mod other_compiler {
 
     use commonfabric_core_compiler::CompiledPlan;
     use commonfabric_core_ir::plan::{
-        ExecutablePlan, decode_plan, encode_executable, encode_plan, executable_hash,
+        ExecutablePlan, SubPlanTarget, decode_plan, encode_executable, encode_plan, executable_hash,
     };
 
-    /// Changes the plan of the entry pattern. Linked plans keep theirs.
-    pub type Edit = Arc<dyn Fn(&mut ExecutablePlan) + Send + Sync>;
+    #[derive(Clone)]
+    struct Build {
+        version: String,
+        edit: Arc<dyn Fn(&mut ExecutablePlan) + Send + Sync>,
+        edits_links: bool,
+    }
 
-    static BUILDS: Mutex<BTreeMap<String, (String, Edit)>> = Mutex::new(BTreeMap::new());
+    static BUILDS: Mutex<BTreeMap<String, Build>> = Mutex::new(BTreeMap::new());
 
-    /// Selects the build that compiles `lineage` from now on.
+    fn insert(
+        lineage: &str,
+        version: &str,
+        edits_links: bool,
+        edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
+    ) {
+        let build = Build {
+            version: version.into(),
+            edit: Arc::new(edit),
+            edits_links,
+        };
+        BUILDS.lock().unwrap().insert(lineage.into(), build);
+    }
+
+    /// Selects the build that compiles `lineage` from now on. It changes the
+    /// plan of the entry pattern, and linked plans stay as they are.
     pub fn select(
         lineage: &str,
         version: &str,
         edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
     ) {
-        BUILDS
-            .lock()
-            .unwrap()
-            .insert(lineage.into(), (version.into(), Arc::new(edit)));
+        insert(lineage, version, false, edit);
+    }
+
+    /// Selects a build that changes the linked plans too.
+    pub fn select_with_links(
+        lineage: &str,
+        version: &str,
+        edit: impl Fn(&mut ExecutablePlan) + Send + Sync + 'static,
+    ) {
+        insert(lineage, version, true, edit);
     }
 
     /// Returns `lineage` to the compiler of this build.
@@ -72,27 +97,41 @@ pub mod other_compiler {
     }
 
     pub(super) fn apply(lineage: &str, mut compiled: Box<CompiledPlan>) -> Box<CompiledPlan> {
-        let Some((version, edit)) = BUILDS.lock().unwrap().get(lineage).cloned() else {
+        let Some(build) = BUILDS.lock().unwrap().get(lineage).cloned() else {
             return compiled;
         };
+        let mut hashes = BTreeMap::new();
         // One compile names one compiler, in the debug frame of each plan.
-        let rebuild = |bytes: &mut Vec<u8>, frame: &mut Vec<u8>, edit: Option<&Edit>| {
+        let mut rebuild = |hash: [u8; 32], bytes: &mut Vec<u8>, frame: &mut Vec<u8>, edits| {
             let mut plan = decode_plan(&[bytes.as_slice(), frame].concat()).unwrap();
-            plan.debug.as_mut().unwrap().compiler_version = version.clone();
-            if let Some(edit) = edit {
-                edit(&mut plan.executable);
+            plan.debug.as_mut().unwrap().compiler_version = build.version.clone();
+            for sub_plan in plan.executable.sub_plans.values_mut() {
+                if let SubPlanTarget::Plan { hash } = &mut sub_plan.target {
+                    hash.0 = hashes[&hash.0];
+                }
+            }
+            if edits {
+                (build.edit)(&mut plan.executable);
             }
             *bytes = encode_executable(&plan.executable).unwrap();
             *frame = encode_plan(&plan).unwrap().split_off(bytes.len());
-            executable_hash(&plan.executable).unwrap().0
+            let new = executable_hash(&plan.executable).unwrap().0;
+            hashes.insert(hash, new);
+            new
         };
         for link in &mut compiled.links {
-            rebuild(&mut link.plan_bytes, &mut link.debug_frame, None);
+            link.plan_hash = rebuild(
+                link.plan_hash,
+                &mut link.plan_bytes,
+                &mut link.debug_frame,
+                build.edits_links,
+            );
         }
         compiled.plan_hash = rebuild(
+            compiled.plan_hash,
             &mut compiled.plan_bytes,
             &mut compiled.debug_frame,
-            Some(&edit),
+            true,
         );
         compiled
     }

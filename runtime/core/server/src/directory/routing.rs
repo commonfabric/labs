@@ -2034,7 +2034,7 @@ impl Shared {
             replies,
             changed,
             None,
-            Publication::Application(instance, None, DeliveryOrigin::Other),
+            Publication::Application(instance, None, DeliveryOrigin::Other, None),
         );
         let sources = self.finish_sources(live);
         release.and(sources)
@@ -5918,7 +5918,15 @@ pub(super) enum Publication {
     Private,
     Rebind(SpaceId),
     Removed(SpaceId),
-    Application(SpaceId, Option<SpaceId>, DeliveryOrigin),
+    /// The instance of an event, the other instance that it wrote, and the
+    /// person who owns each row that changed, if they all have one owner. Only
+    /// their pages can have such a row.
+    Application(
+        SpaceId,
+        Option<SpaceId>,
+        DeliveryOrigin,
+        Option<PrincipalId>,
+    ),
     Session(SpaceId, DeliveryOrigin),
 }
 
@@ -6014,7 +6022,7 @@ impl Live {
             None,
             true,
             None,
-            Publication::Application(instance, None, DeliveryOrigin::Other),
+            Publication::Application(instance, None, DeliveryOrigin::Other, None),
         )
     }
 
@@ -6121,7 +6129,7 @@ impl Live {
         let mut author_result = Ok(());
         let mut release = Release {
             origin: match publication {
-                Publication::Application(_, _, origin) | Publication::Session(_, origin)
+                Publication::Application(_, _, origin, _) | Publication::Session(_, origin)
                     if branch.is_none() =>
                 {
                     origin
@@ -6162,7 +6170,7 @@ impl Live {
         if changed {
             let before = self.subscribers.len();
             let mut subscribers = std::mem::take(&mut self.subscribers);
-            let mut fanout = super::application::Fanout::default();
+            let mut fanout = super::application::Fanout::new(before);
             let mut pending = Vec::new();
             let mut publish = |subscriber: &mut Subscriber, outcome: Option<Vec<EventOutcome>>| {
                 let Some(peer) = subscriber.peer.upgrade() else {
@@ -6187,6 +6195,7 @@ impl Live {
                     if branch.is_some() && branch != demand.branch {
                         return true;
                     }
+                    let mut spared = false;
                     // A membership or plan change can end an application read
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
@@ -6201,21 +6210,55 @@ impl Live {
                         (_, Publication::Home(_)) => return true,
                         (Some(read), Publication::Clock(now)) if read.expiry.passed(*now) => {}
                         (_, Publication::Clock(_)) => return true,
-                        (Some(read), Publication::Application(instance, destination, _)) => {
+                        (
+                            Some(read),
+                            Publication::Application(instance, destination, _, person),
+                        ) => {
                             // A delegated write can affect both the caller's
                             // instance and its destination in one batch.
                             let affected = |id: &SpaceId| {
                                 read.instance() == *id || read.dependencies.contains(id)
                             };
-                            if branch != demand.branch
-                                || !affected(instance)
-                                    && !destination.as_ref().is_some_and(affected)
-                                    && (branch.is_some()
-                                        || !self
-                                            .with_space_engine(|engine| {
-                                                Ok(read.window.changed(engine))
-                                            })
-                                            .unwrap_or(true))
+                            if branch != demand.branch {
+                                return true;
+                            }
+                            // A session can read the Home of the person it represents.
+                            // An incomplete page may recover on any change.
+                            let complete = branch.is_none()
+                                && !read.deferred
+                                && read.limit.is_none()
+                                && read.overlay.is_none()
+                                && read.missing_requests.is_empty()
+                                && !read.expiry.passed((crate::lifecycle::now() / 1000) as i64);
+                            spared = complete && person.is_some_and(|p| !peer.uses_home(p.0));
+                            if !spared
+                                && !affected(instance)
+                                && !destination.as_ref().is_some_and(affected)
+                            {
+                                if branch.is_some() {
+                                    return true;
+                                }
+                                use crate::exec_core::window::Change;
+                                let change = self.with_space_engine(|engine| {
+                                    Ok(read.window.change(engine, peer.session.principal))
+                                });
+                                match change.unwrap_or(Change::Shown) {
+                                    Change::Shown => {}
+                                    Change::Elsewhere => spared = complete,
+                                    Change::None => return true,
+                                }
+                            }
+                            // A concurrent change in another space can invalidate
+                            // the comparison with the page in the browser.
+                            if spared
+                                && (!crate::exec_core::cursor::check_loads()
+                                    || !read.upstream.is_empty()
+                                    || read
+                                        .window
+                                        .lease
+                                        .targets()
+                                        .iter()
+                                        .any(|target| self.application.leases.contains_key(target)))
                             {
                                 return true;
                             }
@@ -6288,7 +6331,7 @@ impl Live {
                             &mut tables,
                             true,
                             Some(&mut fanout),
-                            background,
+                            background.filter(|_| !spared),
                         );
                         if result.is_some() {
                             self.queue_missing_requests(&peer, sub, &read);
@@ -6308,10 +6351,15 @@ impl Live {
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
                         // Of a request, not even the sender may know them.
-                        if (outcome.is_none() || demand.view == 18)
-                            && demand.suppress_unchanged(self, &peer, sub)
-                        {
-                            return true;
+                        if outcome.is_none() || demand.view == 18 || spared {
+                            let same = demand.suppress_unchanged(self, &peer, sub);
+                            assert!(
+                                same || !spared,
+                                "CF_CHECK_LOADS: rows that a page does not have changed it"
+                            );
+                            if same {
+                                return true;
+                            }
                         }
                         let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())
                         {
@@ -6338,6 +6386,10 @@ impl Live {
                     } else if demand.application.as_ref().is_some_and(|r| r.deferred) {
                         true
                     } else {
+                        assert!(
+                            !spared,
+                            "CF_CHECK_LOADS: another person's rows ended a page"
+                        );
                         ended.push((sub, demand.request));
                         false
                     }
@@ -18268,6 +18320,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// Closes a space. The sweeper can have its turn just now, to look at a
+    /// refused plan (LIFE-99).
+    async fn park(directory: &super::super::Directory, space: SpaceId) -> HostResult<()> {
+        loop {
+            directory.park_idle(std::time::Duration::ZERO)?;
+            if directory.shared.readers(space).is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
     #[tokio::test]
     async fn a_scan_waits_while_its_plan_cannot_run() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -18338,7 +18402,7 @@ export const Marks=pattern((s:PatternState<State>)=>{
             refusals.collect::<Vec<_>>()
         };
         drop(turn);
-        directory.park_idle(std::time::Duration::ZERO)?;
+        park(&directory, space.id).await?;
         refusals();
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;
@@ -18434,7 +18498,7 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
             turn.slot.wake(shared, source.id)?;
             source.submit(shared, &mut turn, n, &first, "add")?;
             drop(turn);
-            directory.park_idle(std::time::Duration::ZERO)?;
+            park(&directory, source.id).await?;
             let read = commonfabric_core_store::binding::ParkedRead::open(&path)?;
             let position = (read.head().generation, read.head().space_position);
             let cut = RuleCut {
@@ -18479,7 +18543,7 @@ export const Source=pattern((s:PatternState<State>)=>({add:add(s),count:s.count}
 
         // A change that can have installed another plan takes up the rule.
         refused.lock().unwrap().remove(&PlanHash(space.hash));
-        directory.park_idle(std::time::Duration::ZERO)?;
+        park(&directory, space.id).await?;
         let mut turn = shared.turn(space.id).await?;
         turn.slot.wake(shared, space.id)?;
         let live = turn.slot.live.as_mut().unwrap();
@@ -18557,7 +18621,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             } else {
                 refused.lock().unwrap().insert(hash);
             }
-            directory.park_idle(std::time::Duration::ZERO)?;
+            park(&directory, space.id).await?;
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             for _ in 0..2 {
@@ -21950,6 +22014,7 @@ export const Letter=pattern((s:PatternState<State>)=>({{send:send(s),sent:s.sent
         );
         register(7, &[(before, old, 1), (after, added, 2)])?;
         register(8, &[(after, old, 3)])?;
+        assert!(registry.names_plans());
 
         let mut turn = shared.turn(space.id).await.unwrap();
         turn.slot.wake(shared, space.id)?;

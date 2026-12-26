@@ -22,7 +22,8 @@ use commonfabric_core_compiler::{
     is_older,
 };
 use commonfabric_core_exec::space_instance::{
-    self as core, AdminError, CompiledSave, SaveCondition, SaveRefusal, SaveRequest, Saved,
+    self as core, AdminError, CompiledSave, Declined, SaveCondition, SaveRefusal, SaveRequest,
+    Saved,
 };
 use commonfabric_core_ir::{
     bundle::content_hash,
@@ -1502,6 +1503,62 @@ impl Prepared {
             lock: compiled.updated_lock,
         })
     }
+
+    /// Hands the declarations to `install` for a version that follows `current`
+    /// and extends the lock of `request`. `stored` holds the files of a bundle
+    /// that the space already has. Fails where the lock, the files or the
+    /// declarations do not fit together.
+    fn save<T>(
+        mut self,
+        request: CompileRequest,
+        stored: Option<SourceFiles>,
+        current: Option<Saved>,
+        install: impl FnOnce(CompiledSave<'_>) -> T,
+    ) -> Result<T, &'static str> {
+        let previous = request
+            .lock
+            .as_ref()
+            .map(PlanLock::upgrade_snapshot)
+            .transpose()
+            .map_err(|_| "Invalid system lock")?;
+        let mut imports = std::mem::take(&mut self.installed);
+        let plans = self.plans().map_err(|_| "Invalid declaration")?;
+        let lock = self
+            .lock
+            .upgrade_snapshot()
+            .map_err(|_| "Invalid bundled lock")?;
+        let files = match stored {
+            Some(files) => files,
+            None => SourceFiles {
+                entry: request.entry,
+                modules: request
+                    .modules
+                    .into_iter()
+                    .map(commonfabric_core_ir::bundle::file_bytes)
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|_| "Invalid bundle bytes")?,
+                lock: self
+                    .lock
+                    .to_json()
+                    .map_err(|_| "Invalid bundled lock")?
+                    .into_bytes(),
+            },
+        };
+        let compiled = CompiledSave {
+            plans: &plans,
+            files: &files,
+            compiler_version: &self.version,
+            lock: &lock,
+            previous_lock: previous
+                .as_ref()
+                .map(|p| (current.and_then(|s| s.bundle_id), p)),
+            recompiled: None,
+            consumers: &[],
+            diagnostics: vec![],
+        };
+        Ok(with_plan_imports(&mut imports, || install(compiled)))
+    }
+
     fn plans(&self) -> HostResult<Vec<SourcePlan<'_>>> {
         let plans = self
             .declarations
@@ -1524,6 +1581,13 @@ impl Prepared {
 
         Ok(plans)
     }
+}
+
+/// Identifies an installation that no client has sent.
+fn host_event() -> HostResult<[u8; 32]> {
+    let mut event = [0; 32];
+    getrandom::fill(&mut event).map_err(|_| "Missing event randomness")?;
+    Ok(event)
 }
 
 pub(super) struct Prior {
@@ -1719,16 +1783,7 @@ impl Live {
                     ..
                 } => compiled,
                 CompileResponse::Rejected(diagnostics) => {
-                    let detail = diagnostics
-                        .iter()
-                        .map(|d| {
-                            format!(
-                                "{}:{}:{} [{}] {}",
-                                d.file, d.line, d.column, d.rule, d.message
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ");
+                    let detail = report(&diagnostics);
                     let detail = format!("Cannot extend the deployment's system lock: {detail}");
                     return Err(SystemRefusal::compile(detail).into());
                 }
@@ -1756,39 +1811,12 @@ impl Live {
         compiled: Box<CompiledPlan>,
     ) -> HostResult<()> {
         let current = self.core.running(lineage);
-        let previous = request
-            .lock
-            .as_ref()
-            .map(PlanLock::upgrade_snapshot)
-            .transpose()
-            .map_err(|_| SystemRefusal::compile("Invalid system lock"))?;
-        let mut prepared = Prepared::new(&request, compiled).map_err(SystemRefusal::compile)?;
-        let mut imports = std::mem::take(&mut prepared.installed);
-        let plans = prepared.plans().map_err(SystemRefusal::compile)?;
-        let lock = prepared
-            .lock
-            .upgrade_snapshot()
-            .map_err(|_| SystemRefusal::compile("Invalid bundled lock"))?;
-        let files = SourceFiles {
-            entry: request.entry,
-            modules: request
-                .modules
-                .into_iter()
-                .map(commonfabric_core_ir::bundle::file_bytes)
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|_| SystemRefusal::compile("Invalid bundle bytes"))?,
-            lock: prepared
-                .lock
-                .to_json()
-                .map_err(|_| SystemRefusal::compile("Invalid bundled lock"))?
-                .into_bytes(),
-        };
-        let mut event = [0; 32];
-        getrandom::fill(&mut event).map_err(|_| "Missing system event randomness")?;
-        let result = with_plan_imports(&mut imports, || {
-            self.core.save(
-                session,
-                SaveRequest {
+        let prepared = Prepared::new(&request, compiled).map_err(SystemRefusal::compile)?;
+        let hash = PlanHash(prepared.hash);
+        let event = host_event()?;
+        let result = prepared
+            .save(request, None, current, |compiled| {
+                let request = SaveRequest {
                     client_event_id: &event,
                     condition: current.map_or(SaveCondition::Absent, |v| {
                         SaveCondition::Revision(v.revision)
@@ -1796,24 +1824,11 @@ impl Live {
                     check: false,
                     branch: None,
                     now_ms: now() as i64,
-                    expected_plan_hash: Some(PlanHash(prepared.hash)),
-                },
-                || {
-                    Ok(CompiledSave {
-                        plans: &plans,
-                        files: &files,
-                        compiler_version: &prepared.version,
-                        lock: &lock,
-                        previous_lock: previous
-                            .as_ref()
-                            .map(|p| (current.and_then(|s| s.bundle_id), p)),
-                        recompiled: None,
-                        consumers: &[],
-                        diagnostics: vec![],
-                    })
-                },
-            )
-        });
+                    expected_plan_hash: Some(hash),
+                };
+                self.core.save(session, request, || Ok(compiled))
+            })
+            .map_err(SystemRefusal::compile)?;
         match result {
             Ok(core::SaveResult::Saved(_)) => Ok(()),
             Err(AdminError::Save(reason)) => Err(SystemRefusal::save(reason).into()),
@@ -1825,6 +1840,94 @@ impl Live {
             other => Err(format!("System save failed: {other:?}").into()),
         }
     }
+
+    /// Installs the plan that this server compiled from the stored bundle of
+    /// `running` (LIFE-90). Returns why the space does not take the plan.
+    pub(crate) fn install_recompiled(
+        &mut self,
+        running: Saved,
+        installed: binding::StoredSourceBundle,
+        request: CompileRequest,
+        compiled: Box<CompiledPlan>,
+    ) -> HostResult<Result<Saved, Declined>> {
+        let declined = |reason: &str| Ok(Err(Declined::from(reason.to_owned())));
+        let prepared = match Prepared::new(&request, compiled) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // The server's log gets this without the pattern's name.
+                let error = error.to_string();
+                return declined(error.rsplit(": ").next().unwrap_or_default());
+            }
+        };
+        if running.bundle_id != Some(installed.bundle_hash) {
+            return declined("The bundle differs from the running plan's source");
+        }
+        if !is_older(&installed.compiler_version, &prepared.version) {
+            return declined("The plan is not from an older compiler");
+        }
+        if prepared.hash == running.plan_hash.0 {
+            return declined("This compiler gives the same plan");
+        }
+        let head = |space: &core::SpaceInstance| -> HostResult<_> {
+            Ok(space.store().reader()?.read(|s| s.image_positions())?)
+        };
+        let before = head(&self.core)?.batch;
+        // The lock can be formatted otherwise than this server writes it.
+        let files = installed.files;
+        let event = host_event()?;
+        let result = prepared.save(request, files, Some(running), |compiled| {
+            self.core
+                .install_recompiled(running, &event, now() as i64, compiled)
+        });
+        let result = match result {
+            Ok(result) => {
+                result.map_err(|error| format!("Installing a recompiled plan failed: {error:?}"))?
+            }
+            Err(reason) => return declined(reason),
+        };
+        let head = head(&self.core)?;
+        if result.is_ok() {
+            self.position = head.space_position + 1;
+        } else if head.batch != before {
+            // The recorded refusal of an oversized commit takes a batch, which
+            // the image must hold.
+            self.retire_engine()?;
+        }
+        Ok(result)
+    }
+}
+
+/// Returns the plan that the compiler made for `request`, or its errors.
+pub(crate) fn emitted(
+    request: &CompileRequest,
+    response: CompileResponse,
+) -> Result<Box<CompiledPlan>, String> {
+    match checked_response(response) {
+        CompileResponse::Rejected(errors) => Err(report(&errors)),
+        CompileResponse::Analyzed { bundle_hash, .. }
+            if request.bundle_hash().ok() != Some(bundle_hash) =>
+        {
+            Err("The compiler returned another bundle".into())
+        }
+        CompileResponse::Analyzed {
+            lineage,
+            analysis,
+            executable,
+            ..
+        } => NativeEmitter
+            .emit(request, &lineage, &analysis, executable)
+            .map_err(|errors| report(&errors)),
+    }
+}
+
+fn report(errors: &[Diagnostic]) -> String {
+    let lines = errors.iter().map(|d| {
+        format!(
+            "{}:{}:{} [{}] {}",
+            d.file, d.line, d.column, d.rule, d.message
+        )
+    });
+    lines.collect::<Vec<_>>().join("; ")
 }
 
 /// The rule that refused a save, with a message for its author. A condition on

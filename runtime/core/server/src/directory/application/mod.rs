@@ -145,6 +145,9 @@ pub(super) struct Worker {
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// While a page is computed, what was read for the instances on it that
+    /// failed. A change there can repair them.
+    failed_reads: RefCell<Option<std::collections::BTreeSet<super::SpaceId>>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
@@ -191,6 +194,33 @@ struct Sequencing {
     misfits: std::collections::BTreeSet<PlanHash>,
 }
 
+/// The instances that a projection has read so far. If it fails, they count for
+/// the page that shows it as failed.
+struct Dependencies<'a> {
+    read: std::collections::BTreeSet<super::SpaceId>,
+    application: &'a Worker,
+}
+
+impl std::ops::Deref for Dependencies<'_> {
+    type Target = std::collections::BTreeSet<super::SpaceId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.read
+    }
+}
+
+impl std::ops::DerefMut for Dependencies<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.read
+    }
+}
+
+impl Drop for Dependencies<'_> {
+    fn drop(&mut self) {
+        self.application.failed(std::mem::take(&mut self.read));
+    }
+}
+
 impl Sequencing {
     /// The position an earlier commit left, if the store is as it left it.
     fn position(&self, store: &Store, relation: RelationKey, owner: [u8; 32]) -> Option<u64> {
@@ -211,6 +241,13 @@ impl Sequencing {
 }
 
 impl Worker {
+    /// Records what a failed projection has read.
+    fn failed(&self, read: std::collections::BTreeSet<super::SpaceId>) {
+        if let Some(failed) = &mut *self.failed_reads.borrow_mut() {
+            failed.extend(read);
+        }
+    }
+
     pub(super) fn clear_page(&mut self) {
         self.plans.forget_roots();
         self.pages.get_mut().page.lock().expect("index page").take();
@@ -403,7 +440,9 @@ impl Worker {
     }
 
     pub(super) fn needs_maintenance(&self) -> bool {
-        self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
+        self.journal.as_ref().is_some_and(|j| j.needs_maintenance())
+            || self.low_ingress()
+            || self.plans.has_unreplaced()
     }
 
     fn low_ingress(&self) -> bool {
@@ -496,6 +535,7 @@ impl Worker {
             catalog_edges: Default::default(),
             watching: Default::default(),
             remote_dependencies: Default::default(),
+            failed_reads: Default::default(),
             busy_sources: Default::default(),
             blocked: Default::default(),
             held: Default::default(),
@@ -602,7 +642,7 @@ impl ProviderExpiry {
 }
 
 enum Capture {
-    Window,
+    Window(Option<subscription::Publication>),
     Provider,
     Preview,
 }
@@ -640,6 +680,7 @@ struct Projection {
     home_inputs: BTreeMap<InputId, commonfabric_core_exec::Datum>,
     labels: LabelDictionary,
     classes: LabelStore,
+    publication: Option<subscription::PublicationRead>,
     positions: Positions,
     dependencies: std::collections::BTreeSet<[u8; 32]>,
     omissions: BTreeMap<(QueryId, commonfabric_core_exec::RowKey), (PlanHash, ViewId)>,
@@ -975,10 +1016,13 @@ impl Execution<'_> {
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
-        let (store, head) = reader
-            .read(|s| Ok((LabelStore::load(s), s.image_positions()?)))
-            .ok()?;
-        let mut store = store.ok()?;
+        let publication = match &self.capture {
+            Some(Capture::Window(publication)) => publication.as_ref(),
+            _ => None,
+        };
+        let (mut store, head, mut publication) = reader
+            .read(|s| Ok(subscription::PublicationRead::load(s, publication)))
+            .ok()??;
         let mut rows = vec![];
         // One time decides which rows have expired, at the load and after it.
         let time = reader.snapshot_time().unwrap_or_else(|| now() / 1000);
@@ -1182,7 +1226,10 @@ impl Execution<'_> {
                 });
             }
         };
-        let mut dependencies = std::collections::BTreeSet::new();
+        let mut dependencies = Dependencies {
+            read: Default::default(),
+            application: self.application,
+        };
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
         let mut branch_keys = None;
@@ -1579,6 +1626,10 @@ impl Execution<'_> {
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
+                dependencies.insert(edge.instance);
+                // Resolving a reference can intern joins and bind row deadlines.
+                // Keep that dictionary private to this projection.
+                publication = None;
                 let live = self.live?;
                 let peer = peer?;
                 if installed.branch.is_some()
@@ -1602,7 +1653,6 @@ impl Execution<'_> {
                 if !reference.readable(&did(&actor.0), admits, policy.time) {
                     return None;
                 }
-                dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
                 inputs::readable(binding, &store, admits)?;
@@ -1910,7 +1960,7 @@ impl Execution<'_> {
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
         // A window adds the periods of the views that its template can show.
-        let mut provider_expiry = if matches!(self.capture, Some(Capture::Window)) {
+        let mut provider_expiry = if matches!(self.capture, Some(Capture::Window(_))) {
             ProviderExpiry::default()
         } else {
             ProviderExpiry::plan(plan, policy.time)
@@ -2051,7 +2101,7 @@ impl Execution<'_> {
             && plan.inputs.values().all(|d| d.wish.is_none())
         {
             match capture {
-                Capture::Window => {}
+                Capture::Window(_) => {}
                 Capture::Provider => provider_rows = Some(rows.clone()),
                 Capture::Preview => {
                     let directory = self.application.directory.upgrade()?;
@@ -2071,7 +2121,7 @@ impl Execution<'_> {
         };
         // A self-contained page can be decoded and updated entirely on
         // the engine worker. Composed sources need the host's live turns.
-        let direct = matches!(self.capture, Some(Capture::Window))
+        let direct = matches!(self.capture, Some(Capture::Window(_)))
             && installed.branch.is_none()
             && historical.is_none()
             && self.application.directory.strong_count() > 0
@@ -2327,9 +2377,10 @@ impl Execution<'_> {
             world,
             labels: std::mem::take(labels),
             classes: store,
+            publication,
             session,
             home_inputs,
-            dependencies,
+            dependencies: std::mem::take(&mut dependencies.read),
             omissions: Default::default(),
             positions,
         })
