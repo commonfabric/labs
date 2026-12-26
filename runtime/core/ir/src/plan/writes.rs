@@ -150,7 +150,9 @@ struct Run<'p> {
     /// The functions that were followed since then.
     walked: BTreeSet<FunctionId>,
     done: Done,
-    called: BTreeMap<(usize, FunctionId), Done>,
+    // One slot per called function. Its summary is shared by all passes
+    // over the same outer instruction and expires at the next instruction.
+    called: Vec<(usize, Done)>,
     /// The instructions outside of the called functions that change something.
     changes: BTreeSet<*const Instruction>,
 }
@@ -171,7 +173,7 @@ impl<'p> Run<'p> {
             grew: false,
             walked: BTreeSet::new(),
             done: Done::default(),
-            called: BTreeMap::new(),
+            called: Vec::new(),
             changes: BTreeSet::new(),
         }
     }
@@ -463,19 +465,26 @@ impl<'p> Run<'p> {
         for (index, held) in arguments.iter().enumerate() {
             self.add(Variable::Parameter(self.at, body, index), held);
         }
+        // The lookup above checked the function index before we grow the table.
+        let index = id.0 as usize;
+        if self.called.len() <= index {
+            self.called.resize_with(index + 1, Default::default);
+        }
+        if self.called[index].0 != self.at {
+            self.called[index] = (self.at, Done::default());
+        }
         if self.walked.insert(id) {
             let before = std::mem::take(&mut self.done);
             let blocks = std::mem::take(&mut self.blocks);
             self.enter(body, &[], Some((id, body)));
             self.blocks = blocks;
             let done = std::mem::replace(&mut self.done, before);
-            let known = self.called.entry((self.at, id)).or_default();
+            let known = &mut self.called[index].1;
             let before = known.clone();
             known.extend(&done);
             self.grew |= *known != before;
         }
-        self.done
-            .extend(self.called.get(&(self.at, id)).unwrap_or(&Done::default()));
+        self.done.extend(&self.called[index].1);
         self.read(&Variable::Result(self.at, body))
     }
 
