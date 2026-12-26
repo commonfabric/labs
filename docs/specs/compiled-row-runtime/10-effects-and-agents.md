@@ -324,8 +324,9 @@ declares one.
   the row and one per byte. If that exceeds the rule's entire budget and no
   response is stored, the page reads `Unsent` without using a rate slot.
   For other failures to store a request, the server remembers up to 256 per
-  instance for one hour in memory. The page reads `Unsent` for these and can
-  still show pending for further failures. Each new evaluation tries again.
+  instance for one hour in memory. A failure belongs to the response and its
+  label. A page reads `Unsent` for these and can still show pending for
+  further failures. Each new evaluation tries again.
   Other requests can proceed. A request over the rate or waiting for a busy
   source is tried again in the next interval. A rule that reads an unsent
   request sees it as pending.

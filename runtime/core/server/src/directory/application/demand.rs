@@ -787,13 +787,14 @@ impl Live {
         for asked in &call.asked {
             let (relation, response) = (call.site.relation, asked.response);
             let mut reader = self.reader.borrow_mut();
+            let key = (response, asked.label.clone());
             if reader.read(|s| s.get(relation, &response))?.is_some() {
-                unsent.remove(&target.instance, &response);
+                unsent.remove(&target.instance, &key);
             } else if settled
                 && !waits.contains(&response)
-                && unsent.insert(target.instance, response)
+                && unsent.insert(target.instance, key.clone())
             {
-                failed.insert(response);
+                failed.insert(key);
             }
         }
         if !failed.is_empty() {
@@ -1061,8 +1062,17 @@ impl Host for Requests {
         } else {
             Err("Budget")
         };
+        let label = labels
+            .resolve(&asked.label)
+            .ok()
+            .and_then(super::bindings::portable)
+            .ok_or("Denied")?;
         let response = *asked.response.as_bytes();
-        let sent = if self.waits.get() || !self.unsent.contains(&self.instance, &response) {
+        let sent = if self.waits.get()
+            || !self
+                .unsent
+                .contains(&self.instance, &(response, label.clone()))
+        {
             Ok(())
         } else {
             Err("Unsent")
@@ -1070,11 +1080,6 @@ impl Host for Requests {
         if let Some(missing) = self.missing.borrow().get(&asked.response) {
             return missing.held_until.map_or(sent, |_| over_rate);
         }
-        let label = labels
-            .resolve(&asked.label)
-            .ok()
-            .and_then(super::bindings::portable)
-            .ok_or("Denied")?;
         let admitted = self.reserve(asked.rule, &asked.key, world);
         let budget = &sponsor.budget;
         if budget.effects == 0 {

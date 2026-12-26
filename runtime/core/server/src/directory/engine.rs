@@ -1819,7 +1819,7 @@ impl Live {
     /// requests could not be made. No commit tells them.
     pub(super) fn refresh_unsent(
         self,
-        responses: &std::collections::BTreeSet<[u8; 32]>,
+        responses: &std::collections::BTreeSet<crate::connectors::UnsentKey>,
     ) -> HostResult<Self> {
         let Some(engine) = &self.engine else {
             return Ok(self);

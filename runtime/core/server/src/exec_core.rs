@@ -3868,13 +3868,17 @@ impl ExecSpaceCore {
     }
 
     /// Whether a page of the session asks for one of the `responses`.
-    pub(crate) fn asks_for(&self, id: SessionId, responses: &BTreeSet<[u8; 32]>) -> bool {
+    pub(crate) fn asks_for(
+        &self,
+        id: SessionId,
+        responses: &BTreeSet<crate::connectors::UnsentKey>,
+    ) -> bool {
         let peer = self.bindings.peers.get(&id);
         let demands = peer.into_iter().flat_map(|peer| peer.demand.values());
         demands
             .filter(|demand| demand.withdrawn.is_none())
             .flat_map(|demand| &demand.missing_requests)
-            .any(|missing| responses.contains(&missing.response))
+            .any(|missing| responses.contains(&(missing.response, missing.label.clone())))
     }
 
     pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
