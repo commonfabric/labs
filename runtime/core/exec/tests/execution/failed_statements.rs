@@ -72,15 +72,21 @@ fn a_statement_that_all_rows_share_tells_nothing_about_a_private_value() {
         ("", true),
         ("for (const u of s.tasks) check(String(u.rank));", true),
         ("for (const u of s.tasks) check(u.text);", false),
+        // Only the value is shared. The function of the row does not read it, but
+        // does not run without it.
+        (
+            r#"below(without(s.tasks.map((u) => u.text).join("")), t.rank);"#,
+            false,
+        ),
     ] {
         let item = format!(
             r#"const ranks = s.tasks.map((u) => String(u.rank)).join(""); {statement} return <div><b>{{size(t.rank)}}</b><i>{{ranks}}</i></div>;"#
         );
-        let mut view = try_tasks_with(FUNCTIONS, &item, "z").unwrap();
+        let mut view = try_tasks_with(FUNCTIONS, &item, "b").unwrap();
         let columns = columns(&mut view);
         let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
         assert_eq!(public, [open; 2], "{item} {columns:?}");
-        // Without the ranks there is no row.
+        // The row does not exist without them.
         let row = view.view().unwrap().rows.remove(0).record;
         assert_eq!(row.label == view.labels.public(), open, "{item}");
     }
