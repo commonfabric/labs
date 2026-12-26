@@ -11238,7 +11238,13 @@ export const Work = pattern((s: PatternState<State>) => {
         let modified = marker.metadata()?.modified()?;
         // Re-arm the idle job twice with exactly the same marker timestamp.
         for bytes in [b"first".as_slice(), b"second"] {
-            let result = shared.upload(shared.turn(id).await?, &peer, "text/plain".into(), bytes);
+            let result = shared.upload(
+                shared.turn(id).await?,
+                &peer,
+                "text/plain".into(),
+                bytes,
+                false,
+            );
             assert!(matches!(result, Ok(Some(Ok(_)))));
             assert_eq!(marker.metadata()?.modified()?, modified);
             assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
@@ -14792,6 +14798,39 @@ export default pattern((s: PatternState<State>) => {{
             );
             assert_eq!(refused.err(), Some(expected));
         }
+        Ok(())
+    }
+
+    /// EFFECT-76. An agent has its person's role, and may have a picture
+    /// downloaded as it may fetch text.
+    #[tokio::test]
+    async fn t_effect_20_a_session_that_acts_for_a_writer_has_an_address_downloaded()
+    -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, writer, _output) = connect_as(&host, AuthorityCase::Direct, 5);
+        let (_agent_lease, agent, _agent_output) =
+            connect_as(&host, AuthorityCase::DelegateWriter, 5);
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            max_file_bytes: 16,
+            max_pending_file_bytes: 16,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
+        let (id, _) = create_space(&directory, &writer)?;
+        let shared = &directory.shared;
+        assert!(shared.may_download(shared.turn(id).await?, &writer));
+        assert!(shared.may_download(shared.turn(id).await?, &agent));
+        let stored = shared.upload(
+            shared.turn(id).await?,
+            &agent,
+            "image/png".into(),
+            b"loaf",
+            true,
+        );
+        assert!(matches!(stored, Ok(Some(Ok(_)))));
         Ok(())
     }
 

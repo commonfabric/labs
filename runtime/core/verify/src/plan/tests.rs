@@ -7303,6 +7303,31 @@ fn t_client_39_elements_take_only_the_attributes_listed_for_them() {
     }
 }
 
+/// The host draws a field for the address of a picture, and requests what the
+/// person puts in it. A plan names no part of that field, also a stored one.
+#[test]
+fn t_client_26_a_plan_cannot_set_the_address_field_of_a_file_picker() {
+    for (name, valid) in [
+        ("address", false),
+        ("value", false),
+        ("addPicture", false),
+        ("add-picture", false),
+        ("transfer", false),
+        ("downloadUrl", false),
+        ("name", true),
+        ("aria-label", true),
+    ] {
+        let plan = plan_with_constants(&[name], |properties| TemplateNode::Component {
+            component: "cf-file".into(),
+            children: vec![],
+            events: PlanTable::new(),
+            properties,
+        });
+        assert_eq!(admits_new(&plan), valid, "{name}");
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+    }
+}
+
 /// A space verifies its stored plans whenever it opens, so a plan from an
 /// earlier compiler must verify even where a new one is refused.
 #[test]

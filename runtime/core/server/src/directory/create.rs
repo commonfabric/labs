@@ -61,6 +61,9 @@ pub struct CreationPolicy {
     pub composition: CompositionPolicy,
     #[serde(skip)]
     pub supplied: Arc<super::system::Supplied>,
+    /// Replaces the network of this machine in a test of downloads (EFFECT-76).
+    #[serde(skip)]
+    pub network: Option<Arc<dyn commonfabric_core_fetch::Network>>,
     #[serde(default)]
     pub max_file_bytes: usize,
     #[serde(default)]

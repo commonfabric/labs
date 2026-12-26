@@ -9,7 +9,6 @@ import {
   decodeClientMessage,
   DeploymentUnavailable,
   type EndSession,
-  type FileSession,
   fileSession,
   FrameReader,
   isUnseenReview,
@@ -272,19 +271,13 @@ export async function mountPattern(
     live.connect(socket, view);
     worker ??= startWorker();
     // Each request carries the token of the session the view is on now.
-    const currentFiles = (instance: string): FileSession => {
-      const files = () =>
-        fileSession(
-          server.base,
-          current.welcome.token.toHex(),
-          sub.space,
-          instance,
-        );
-      return {
-        upload: (file, signal) => files().upload(file, signal),
-        read: (location, signal) => files().read(location, signal),
-      };
-    };
+    const currentFiles = (instance: string) =>
+      fileSession(
+        server.base,
+        () => current.welcome.token.toHex(),
+        sub.space,
+        instance,
+      );
     const notice = new RefusalNotice(root, document.createElement("p"));
     const refused = (reason: Reason) => notice.show(refusalMessage(reason));
     const guests = guestSession(

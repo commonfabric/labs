@@ -1,4 +1,5 @@
 use super::*;
+use commonfabric_core_fetch::{Hold, REDIRECTS, Reply};
 use std::{collections::VecDeque, net::SocketAddr};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -58,24 +59,29 @@ impl Stub {
     }
 }
 
-impl network::Network for Stub {
-    async fn resolve(&self, _: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
-        Ok(self
+impl Network for Stub {
+    fn resolve<'a>(&'a self, _: &'a str, port: u16, _: Hold) -> Reply<'a, Vec<SocketAddr>> {
+        let answers = self
             .answers
             .lock()
             .unwrap()
             .pop_front()
-            .expect("unexpected lookup")
+            .expect("unexpected lookup");
+        let addresses = answers
             .iter()
             .map(|ip| SocketAddr::new(ip.parse().unwrap(), port))
-            .collect())
+            .collect();
+        Box::pin(async { Ok(addresses) })
     }
-    async fn connect(&self, address: SocketAddr) -> Result<TcpStream, Error> {
+
+    fn connect(&self, address: SocketAddr) -> Reply<'_, TcpStream> {
         assert_eq!(address.ip().to_string(), PUBLIC);
         self.sockets.lock().unwrap().push(address);
-        Ok(TcpStream::connect(self.listener.local_addr().unwrap())
-            .await
-            .unwrap())
+        Box::pin(async {
+            Ok(TcpStream::connect(self.listener.local_addr().unwrap())
+                .await
+                .unwrap())
+        })
     }
 }
 
