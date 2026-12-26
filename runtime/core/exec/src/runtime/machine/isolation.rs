@@ -111,7 +111,8 @@ impl Machine<'_, '_, '_> {
             ArraySort {
                 array, captures, ..
             } => [&[*array][..], captures].concat(),
-            // What has no code of its own changes its collection in any case.
+            // What has no code of its own changes its collection in any case, and
+            // has labelled it.
             _ if instruction.result.is_none() => {
                 certain = true;
                 let mut operands = vec![];

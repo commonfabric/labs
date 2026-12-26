@@ -115,6 +115,10 @@ type Shown = { kept: string; list: string[]; word: string };
         // An assignment cannot end the function.
         ("word = text;", [true, true, false]),
         ("word = add([], text);", [true, true, false]),
+        (
+            r#"if (first(text) === "a") word = "x";"#,
+            [true, true, false],
+        ),
         // The function ends here with other values.
         (
             r#"if (text === "a") return { kept, list, word };"#,
