@@ -178,7 +178,7 @@ Home's `protocolRuns` stay.
 | 2. One check for an act | Changes 1 and 3 of plan 3 | +600, −400 | `ReviewEvidence`, `SpaceProof` | `exec/tests/space_instance.rs`, `server/tests/space_admin_wire.rs`: another person, role or space is refused; a server that forwarded an act sends it again after a `take`, and is refused; a writer is refused with the reason `role`; an agent redeems, leaves and withdraws; an act of an agent is refused with `evidence` until change 9 of plan 8 | Their agent accepts an invitation, or leaves a space |
 | 3. Handlers call the space | 1, 2, change 4a of plan 5. For another space, change 2 of plan 9; for another server, its change 7 | +1,000, −400 | The result verbs of `loom`, `profile` and `fabrichat/main` | With the place as a parameter: Ana invites Ben with one press, and Ben reads the space; in one space the roster row is in the same commit; Mallory presses the same button and nothing changes; a handler that gives another role than shown is refused with its roster row; a handler writes to a room and leaves it | "Invite", "Remove" and "Leave" are one press |
 | 4. The sidebar shows Home | 3, change 2 of plan 9, changes 1 and 3 of plan 12 | +1,000, −3,000 | `members.ts`, `leave.ts`, `membership.ts`, the lists in `panels.ts`, and in `space-act.ts` and `cf-space-act` every act except creating. `directory.ts` keeps `spaces`, `recordSpace` and `personas` | Those of `row-members.test.ts` and `row-shell-directory.ts` as pattern tests in `patterns/system/home/`. In the browser, also 390 pixels wide: another pattern than Home accepts an invitation; Home's server stops, the last list appears and opens a space, and "Try again" works; another person on the same browser does not see it; a link from before the change works | One list instead of two, and people with names |
-| 5. `sender` ends | Changes 1 and 2 of plan 2, change 1 of plan 5, change 1 of plan 13, change 5a of plan 11; not 1 to 4 | +450, −900 | `space_instance/sender.rs` except the queue's shares, `project_sender`, `Role::Sender`. The settings `sender_role` and `invitation_by_secret` go with change 5 of plan 11 | T-SHARE-9 and T-SHARE-10 without an entry in the members: Ana reads Mallory's offer; Mallory gets the outcome of sending it, and then the answer of a missing space for the page, for a count, for Ben's offer and for their own; a stranger's `join` in Loom gets "not found"; a verb without the declaration answers as if the space did not exist | An invitation by name arrives |
+| 5. `sender` ends | Changes 1 and 2 of plan 2, change 1 of plan 5, change 1 of plan 13, change 5a of plan 11; not 1 to 4 | +450, −900 | `space_instance/sender.rs` except the queue's shares, `project_sender`, `Role::Sender`. The settings `sender_role` and `invitation_by_secret` go with change 5 of plan 11 | T-SHARE-9 and T-SHARE-10 without an entry in the members: Ana reads Mallory's offer; Mallory gets the outcome of sending it, and then the answer of a missing space for the page, for a count, for Ben's offer and for their own; a stranger's `join` in Loom gets "not found"; a verb without the declaration answers as if the space did not exist; all of this also through a call from another space, and in a session with limits | An invitation by name arrives |
 | 6. An answer to an offer | 5, change 2 of plan 9, change 8 of plan 3. If a handler sends the offer to another space, change 4 of plan 9; for another server, its change 7 | +200, only in patterns | nothing | `patterns/system/home/`, with the place as a parameter: Ana declines, and Mallory reads that in their own Home and still nothing in Ana's; "Dismiss" sends nothing; Ben answers an offer that went to Ana, and Mallory's list does not change; an offer without a place can be declined; an offer that names an instance which Mallory cannot read is refused with "not found" | They learn that their offer was declined |
 
 1, 2 and 5 do not need each other.
@@ -227,7 +227,11 @@ Home's `protocolRuns` stay.
    answer of a missing space, in equal bytes, also a subscription and the
    address of a row that names them. So the read path tests a role in one place,
    where it computes the access of the session
-   ([plan 16](16-groups.md#who-gets-an-answer)). Remove the `is_home` tests in
+   ([plan 16](16-groups.md#who-gets-an-answer)). A call from another space to
+   such a verb is admitted in the same way, in `receive_call`
+   (`application/event/calls.rs`). For a session with limits, it asks today
+   whether the caller can read the instance. For such a verb it no longer does.
+   Remove the `is_home` tests in
    `SpaceInstance::check`, `issue`, `preview` and `redeem_digest`
    (`exec/src/space_instance/verbs.rs` and `invitations.rs`). An owner who adds
    a reader to a Home all the same shows them every row that was stored before
@@ -237,17 +241,21 @@ Home's `protocolRuns` stay.
    that its sender can read, normally the sender's Home. The interface
    `OfferAnswers` in `patterns/system/` has one verb, `answer({ id, result, note
    })`. Home declares it `"anyone"`, because Ana has no role in Mallory's Home.
-   - "Decline" in Ana's Home marks the offer and calls this verb. The call runs
-     as Ana. Mallory's handler looks for an offer with this `id` that went to
-     the person who answers, and drops every other answer.
+   - "Decline" in Ana's Home names the row of the offer. The handler marks it,
+     reads `answers` from it and calls the verb, and the call runs as Ana. A
+     call through a stored reference does not ask whether the caller can read
+     the instance, and today a person with the role `sender` there can make one.
+     Only a reference in the argument of an event is resolved for whoever sends
+     it (CALL-4), so the control does not pass `answers`.
+   - Mallory's handler looks for an offer with this `id` that went to the person
+     who answers, and drops every other answer.
    - "Declined" tells Mallory something that only Ana knows. So it is a release
      and needs the press (change 8 of plan 3) or other evidence that statement 9
      of the guide accepts. "Dismiss" sends nothing.
-   - Mallory can name only an instance that Mallory can read. The server already
-     resolves a reference in an event for whoever sends it, and refuses the
-     event with "not found" otherwise (CALL-4). The reference gives nobody
-     access: Ana cannot read the place through it, and Mallory still cannot read
-     Ana's Home.
+   - Mallory can name only an instance that Mallory can read, because Mallory's
+     event carries the reference. Otherwise the server already refuses the event
+     with "not found". The reference gives nobody access: Ana cannot read the
+     place through it, and Mallory still cannot read Ana's Home.
    - An invitation that Ana accepts needs no answer. Mallory sees in the shared
      space that Ana is there.
 
