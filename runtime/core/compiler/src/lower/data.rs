@@ -443,7 +443,9 @@ impl<'a> Lower<'a, '_> {
             }
             match &self.plan.types[ty.0 as usize] {
                 TypeDef::Reference { .. } => return true,
-                TypeDef::Optional { value: ty } | TypeDef::Array { element: ty } => next.push(*ty),
+                TypeDef::Optional { value: ty }
+                | TypeDef::Available { value: ty }
+                | TypeDef::Array { element: ty } => next.push(*ty),
                 TypeDef::Record { fields } => next.extend(fields.values().map(|field| field.ty)),
                 TypeDef::Union { cases } => next.extend(cases.values()),
                 _ => {}

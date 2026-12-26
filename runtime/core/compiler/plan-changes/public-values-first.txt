@@ -1,1 +1,1 @@
-A property that takes public data only is computed before the other expressions of its page or list row.
+A property that takes public data only can be computed, with all that it depends on, before the other expressions of its page or list row. Everything it reads is then declared public, and no change of a collection and no early end of the function shows the order.

@@ -1407,15 +1407,14 @@ impl<'a> Lower<'a, '_> {
                 let literal = self.inactive_value(f, v.ty)?;
                 empty.push(self.constant(v.ty, literal));
             }
-            let early = self.split_columns(&p.public_only, &inner, &computed);
+            let mut computed = computed.into_iter().zip(empty).collect::<Vec<_>>();
+            let early = self.split_arm(&mut p.public_only, &mut inner, &mut computed)?;
+            let (frame, first) = early.unzip();
             let (first, rest): (Vec<_>, Vec<_>) = computed
                 .into_iter()
-                .zip(empty)
-                .partition(|((field, _), _)| early.contains(&field.0));
-            for mut part in [first, rest] {
-                if part.is_empty() {
-                    continue;
-                }
+                .partition(|((field, _), _)| first.iter().any(|first| first.contains(&field.0)));
+            let parts = frame.map(|frame| (frame, first)).into_iter();
+            for (mut active, mut part) in parts.chain([(inner, rest)]) {
                 let values = part.iter().map(|((_, v), _)| v.clone()).collect::<Vec<_>>();
                 let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
                 let mut inactive = self.branch_frame(f, index as u32)?;
@@ -1425,7 +1424,6 @@ impl<'a> Lower<'a, '_> {
                 });
                 let empty = empty.collect::<Vec<_>>();
                 let blank = self.value_record(&mut inactive, ty, &empty);
-                let mut active = inner.clone();
                 let record = self.value_record(&mut active, ty, &values);
                 let mut yes = Box::new(active.arm(ty, Some(record.id)));
                 let mut no = Box::new(inactive.arm(ty, Some(blank.id)));
@@ -3041,7 +3039,7 @@ impl<'a> Lower<'a, '_> {
                     caller_slot,
                 )?
             };
-            self.compute_first(&mut f, 0, &public)?;
+            self.compute_first(&mut f, &public)?;
             // A response projection also depends on its request and the
             // stored row selected by the request key.
             for rule in self.plan.rules.values() {

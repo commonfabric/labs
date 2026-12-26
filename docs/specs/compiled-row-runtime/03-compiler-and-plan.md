@@ -648,7 +648,10 @@ The instructions, by group:
   flow check (LABEL-31). In a view, the compiler therefore computes a
   property that takes public data only before the other expressions of its
   page or list row, where each value it reads, also in the conditions
-  around it, is public by its declaration.
+  around it, is public by its declaration. Nothing changes its place in a
+  page, a list row or an arm of a condition if an expression there changes
+  a list, a `Map` or a `Set` that another one can read, or if a statement
+  there can end the function (VIEW-79).
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues

@@ -20,6 +20,7 @@ interface State {
   wished?: Wish<string, "home", "title">;
 }
 const firstRow = (items: readonly Item[]): string => { for (const item of items) if (item.rank > 1) return item.name; return "none"; };
+const strict = (text: string): string => { if (text === "z") throw new Error("z"); return text; };
 const last = (names: readonly string[]): string => { let out = ""; for (const name of names) if (name !== "") out = name; return out; };
 export const Page = pattern((s: PatternState<State>) => { BEFORE return { [UI]: <main>{s.note !== "" && <i>{s.note}</i>}BODY</main> }; });
 "#
@@ -106,4 +107,22 @@ fn a_property_that_reads_a_variable_keeps_its_place() {
             "{value}"
         );
     }
+}
+
+/// A rule or a handler that reads the rows fails where the function does, also
+/// if no value of the row needs it.
+#[test]
+fn a_function_that_can_fail_stays_beside_the_property() {
+    let calls = ["cf-copy-button text", "p title"].map(|property| {
+        let body = format!(
+            r#"{{s.others.length > 0 && ["x"].map((n) => {{ strict(s.note); return <{property}={{n + s.others.join("")}} />; }})}}"#
+        );
+        plans("", &body).map(|plan| {
+            let calls = |body: &Block| format!("{body:?}").matches("Call {").count();
+            let calls: usize = plan.functions.iter().map(|f| calls(&f.body)).sum();
+            assert!(calls > 0);
+            calls
+        })
+    });
+    assert_eq!(calls[0], calls[1]);
 }
