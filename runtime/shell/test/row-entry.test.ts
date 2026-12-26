@@ -336,6 +336,12 @@ describe("Shipped row shell", () => {
             const start = preview
               ? page.getByRole("button", { name: "Preview invitation" })
               : join;
+            // A server that cannot be reached leaves the invitation open.
+            const description = server.url + "/.well-known/cf-server";
+            await page.route(description, (route) => route.abort());
+            await start.click();
+            await page.getByText(/^Invitation unavailable/).waitFor();
+            await page.unroute(description);
             await start.click();
             expect(page.url()).toBe(server.url + "/join");
             await page.getByLabel("Identity key file").setInputFiles(path);

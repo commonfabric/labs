@@ -855,7 +855,21 @@ impl super::Worlds {
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        let mut eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        // Such a page has no members, so its lists need no other plans.
+        let (assets, lists);
+        if let Some(views) = super::demand::input_views(plan, request.view) {
+            assets = super::PlanAssets::default();
+            lists = super::Provider::arrays(
+                &eval,
+                &assets,
+                super::Id::from_bytes(policy.instance),
+                &mut labels,
+                views.iter().map(|id| &plan.views[id]),
+            )
+            .ok()?;
+            eval.query_bindings = Some(&lists);
+        }
         let image = match view_image(plan, &request, &eval, &display, &mut labels, project, None) {
             Ok(image) => image,
             Err(error) => return Some(Err((error, error.visible(&world, &display, &mut labels)))),

@@ -526,9 +526,9 @@ impl Read<'_, '_> {
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
             // Each expression that uses a failed value fails by itself, and so
-            // does one that uses a wish whose offer is unavailable. Another
-            // value that is refused or not there yet stops the query, and so
-            // does a required wish that nothing answers.
+            // does one that uses a wish whose offer is unavailable or cannot be
+            // read now. Another value that is refused or not there yet stops
+            // the query, and so does a required wish that nothing answers.
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(input) = self.isolated_wish(query, parameter, &value) {
                 // If the view cannot be computed after all, this is why.

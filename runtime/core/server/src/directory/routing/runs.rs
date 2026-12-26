@@ -484,6 +484,10 @@ impl Shared {
         }
         #[cfg(test)]
         let ran = matches!(refreshed, Refreshed::Done);
+        #[cfg(test)]
+        if ran {
+            waves.tried.extend(causes.iter().map(|cause| cause.id));
+        }
         let mut failed = None;
         let causes = match refreshed {
             // The fence has ended since. Reopening the space resumed no rules of a

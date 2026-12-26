@@ -431,9 +431,72 @@ fn holds_rows(
     })?)
 }
 
-/// Finds the inputs that a root binds to a private member collection. The
-/// relation that declares the input identifies the collection, so a relation
-/// has one. Of several, only one that is `known` is bound.
+/// Why a root cannot have a collection of instances.
+enum Unsupported {
+    /// The space does not share the field.
+    Scope,
+
+    /// The state that declares the field declares another collection too.
+    Several,
+}
+
+/// Checks the collection of instances that an input names. The relation that
+/// declares the input identifies the collection, so a relation has one.
+/// Returns `None` for an input of another type.
+fn unsupported_collection(
+    plan: &ExecutablePlan,
+    inputs: &BTreeMap<InputId, FieldUse>,
+    id: InputId,
+) -> Option<Unsupported> {
+    member_interface(plan, id)?;
+    let relation = inputs[&id].relation;
+    if plan.relations[&relation].scope != Scope::PerSpace {
+        return Some(Unsupported::Scope);
+    }
+    inputs
+        .iter()
+        .any(|(&other, field)| {
+            other != id && field.relation == relation && member_interface(plan, other).is_some()
+        })
+        .then_some(Unsupported::Several)
+}
+
+/// The interface of the instances that an input collects.
+fn member_interface(plan: &ExecutablePlan, id: InputId) -> Option<InterfaceId> {
+    match plan.types[plan.inputs[&id].ty.0 as usize] {
+        TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        } => Some(interface),
+        _ => None,
+    }
+}
+
+/// Says why the root of a new home cannot have one of the collections of
+/// instances in `plan`, and names the field. Returns `None` if it can have
+/// them all. `cf home setup` asks before it makes the home, because the server
+/// answers with a reason class alone. A root with a directory collection does
+/// not come here (`Inputs::directory_members`).
+pub fn collection_refusal(plan: &ExecutablePlan, lock: &PlanLock) -> Option<String> {
+    let inputs = crate::directory::application::input_columns(plan, lock, &Default::default())?;
+    inputs.keys().find_map(|&id| {
+        let reason = match unsupported_collection(plan, &inputs, id)? {
+            Unsupported::Scope => "the space does not share it, and a root's collection is shared",
+            Unsupported::Several => {
+                "the same state has another collection of instances, and a root can have one"
+            }
+        };
+        let name =
+            lock.exports.active.iter().find_map(|(path, &number)| {
+                path.strip_prefix("input:").filter(|_| number == id.0)
+            })?;
+        Some(format!(
+            "The root cannot have the collection of instances {name}: {reason}."
+        ))
+    })
+}
+
+/// Finds the inputs that a root binds to a private member collection. Of
+/// several in one relation, only one that is `known` is bound.
 fn member_collections(
     plan: &ExecutablePlan,
     inputs: &BTreeMap<InputId, FieldUse>,
@@ -441,24 +504,15 @@ fn member_collections(
     owner: Id,
     known: &BTreeMap<u32, MemberInput>,
 ) -> HostResult<BTreeMap<u32, MemberInput>> {
-    let interface = |id: InputId| match plan.types[plan.inputs[&id].ty.0 as usize] {
-        TypeDef::Reference {
-            kind: RefKind::Members { interface },
-        } => Some(interface),
-        _ => None,
-    };
     let mut members = BTreeMap::new();
     for (&id, field) in inputs {
-        let Some(required) = interface(id) else {
+        let Some(required) = member_interface(plan, id) else {
             continue;
         };
-        let sole = !inputs.iter().any(|(&other, f)| {
-            other != id && f.relation == field.relation && interface(other).is_some()
-        });
-        if plan.relations[&field.relation].scope != Scope::PerSpace
-            || !sole && !known.contains_key(&id.0)
-        {
-            continue;
+        match unsupported_collection(plan, inputs, id) {
+            None => {}
+            Some(Unsupported::Several) if known.contains_key(&id.0) => {}
+            Some(_) => continue,
         }
         let contract = plan
             .interface
@@ -1255,6 +1309,9 @@ pub(crate) fn initial_state(
         .verified()
         .executable();
     let lock = PlanLock::parse(std::str::from_utf8(lock)?).map_err(|_| "Invalid installed lock")?;
+    if let Some(reason) = collection_refusal(plan, &lock) {
+        return Err(reason.into());
+    }
     let policy = resolve_inputs(&lock, plan, instance, bindings)?;
     let mut seed = Bootstrap::default();
     let identity = store.space_identity()?;
@@ -1265,18 +1322,6 @@ pub(crate) fn initial_state(
         instance.id,
         &Default::default(),
     )?;
-    if policy.inputs.iter().any(|(id, field)| {
-        matches!(
-            plan.types[plan.inputs[id].ty.0 as usize],
-            TypeDef::Reference {
-                kind: RefKind::Members { .. }
-            }
-        ) && (!seed.members.contains_key(&id.0)
-            || plan.relations[&field.relation].fields.len() != 1
-            || bindings.contains_key(id))
-    }) {
-        return Err("Expected a private member collection".into());
-    }
     seed.inputs = columns(&policy.inputs, &seed.members).collect();
     let name = subject(actor);
     let mut scalar_rows: BTreeMap<u32, (bool, BTreeMap<u32, serde_json::Value>)> = BTreeMap::new();

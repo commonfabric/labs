@@ -1451,13 +1451,15 @@ impl<'a> Lower<'a, '_> {
                             .ok_or_else(|| f.fail("unknown row column"))?,
                     );
                     let def = &self.plan.relations[&relation].fields[&field];
-                    let trace =
-                        [self.influence(f, &name, s, def.floor, def.write_ceiling.is_some())]
-                            .into();
+                    let read =
+                        self.influence(f, &name, s, def.floor, def.write_ceiling.is_some());
+                    if self.holds_reference(def.ty.ty) {
+                        self.reference_reads.insert(read.place());
+                    }
                     Ok(f.push(
                         self.read_type(&def.ty.clone()),
                         Operation::RowGet { row, field },
-                        trace,
+                        [read].into(),
                     ))
                 }
                 Binding::ContextField(name) if f.pure && name == "time" => Err(self.graph.error(
@@ -3311,12 +3313,7 @@ impl<'a> Lower<'a, '_> {
             let mut inner = self.branch_frame(f, index as u32)?;
             inner.rows = rows.clone();
             lower(self, &mut inner, index)?;
-            if inner.branch != f.branch {
-                for mut read in inner.branch.difference(&f.branch).cloned() {
-                    Rc::make_mut(&mut read).dynamic = true;
-                    after.insert(read);
-                }
-            }
+            data::some_reads(&mut after, &inner.branch, &mut self.path_reads);
             f.merge_bindings(&inner, self.graph.budget)?;
             arms.push(Box::new(Arm {
                 arguments: (0..f.types.len() as u32).map(ValueId).collect(),

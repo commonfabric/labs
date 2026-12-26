@@ -245,7 +245,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | --- | --- | --- | --- | --- |
 | 9.6 + 2.3b | The statement and the decision; membership on another server | 2.1, 2.2, 2.3a, 2.4; the router changes first | C | All servers need it before a client does. Pages reload |
 | 9.7 | Calls to another server | 9.2, 9.6 | C |  |
-| 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8 | C |  |
+| 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8, [labs#11186](https://github.com/commonfabric/labs/pull/11186) | C |  |
 | 9.9 | Rules that read another server | 9.8, [labs#11112](https://github.com/commonfabric/labs/pull/11112) | C |  |
 | 9.11 | A handler creates a space | 9.2, 10.3 | B |  |
 | 12.6 | Parts on another server | 12.3, 9.6 | C | `connect-src` opens. Check that no route relies on a cookie |
@@ -257,7 +257,8 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Change | Needed when |
 | --- | --- |
 | 1.8 A branch with a version that the server cannot read | A new server no longer reads a stored plan |
-| 3.8 A release through a call | A pattern has a composer in another instance |
+| 3.8 A release through a call | A pattern has a composer in another instance, or 10.6 is built |
+| 3.10 A sudden change does not take over a press | Before patterns of people outside of the team are pressed, or somebody confirms a value that changed under the pointer |
 | 5.10 The front page is an instance | No older server has to open a space any more. It rewrites the record of every Home |
 | 5.11 `cf test` uses the server | The trial of step 0 succeeds, and `cf test patterns/` takes at most 20% longer |
 | 6.3 An answer survives an update | A person reports a summary that an update lost |
@@ -268,6 +269,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Plan 9: a list of uses | A person asks what happened with their sign-in |
 | Plan 9: servers that do not know each other | A person follows a link to such a server |
 | Plan 12: first parts sent with the page | The measurement of 12.3 shows the second round trip |
+| 10.6 An answer to an offer | Somebody who sent an offer wants to hear that it was declined |
 | 13.4 A total over the rows that each person can read | CFC §8.17.1 is ruled |
 | Plan 13: an atom for a role in an instance | A new baker has to read old reviews |
 | Plan 14: the map background as a service | A pattern in use shows a map that not everyone may read |

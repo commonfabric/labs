@@ -4649,7 +4649,11 @@ async fn t_conn_13_one_form() {
         .parse()
         .unwrap();
     let health = socket::get(addr, "/health").await;
-    assert_eq!(health, (200, br#"{"status":"ready"}"#.to_vec()));
+    assert_eq!(health.0, 200);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&health.1).unwrap(),
+        serde_json::json!({"status": "ready", "spaces": {"waiting": 0, "damaged": 0}})
+    );
     assert_eq!(socket::get(addr, "/.well-known/cf-server").await.0, 200);
     let (mut owner, Control::Welcome { .. }) = open_at(addr, 1, vec![], None).await else {
         panic!()
