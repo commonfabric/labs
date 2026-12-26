@@ -7,7 +7,6 @@ import type { Page } from "playwright-core";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { roomRows } from "../scripts/bench-chat.ts";
 import { compile, install, tools } from "../bench/bench-install.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
@@ -52,7 +51,7 @@ async function open(
       if (message.kind === "frame") {
         for (const outcome of message.outcomes) {
           if (outcome.kind !== "committed") {
-            errors.push(JSON.stringify(outcome));
+            errors.push(Deno.inspect(outcome));
           }
         }
       }
@@ -591,7 +590,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
     }
   });
 
-  it("delivers a FabriChat message in a new room and restores it on reload", async () => {
+  it("delivers a FabriChat message with a shared piece in an empty room", async () => {
     const dir = await Deno.makeTempDir();
     try {
       const bin = testBinDir();
@@ -619,10 +618,15 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         0,
         assets,
         app,
-        roomRows(false).filter((row) => row.relation === "cards"),
+        [],
         2,
         home,
         profile,
+        await compile(
+          join(dir, "poll"),
+          bin,
+          join(system, "fabrichat/poll.fixture.tsx"),
+        ),
       );
       await space.seed((url) =>
         chrome(async (page) => {
@@ -643,8 +647,14 @@ describe("parity-browser", { ignore: unitOnly }, () => {
               .waitFor();
             await room(page);
           }
-          // LANG-54. The per-message Preview receives the optional card
-          // through a computed capture on both clients.
+          for (const { page } of [alice, bob]) {
+            await page.getByText("No pieces shared yet.", exact).waitFor();
+            await page.getByText("Share a piece", exact).click();
+          }
+          expect(await peer.getByText("Share · Best day?", exact).count())
+            .toBe(0);
+          await alice.click("Share · Best day?");
+          await peer.locator("nav").getByText("Best day?", exact).waitFor();
           await alice.page.getByText("＋ Attach a piece", exact).click();
           await alice.page.getByRole("button", {
             name: "Best day?",
@@ -674,10 +684,12 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             const article = page.locator("article");
             await article.getByText(text, exact).waitFor();
             expect(await article.locator("strong").innerText()).toBe(author);
-            const preview = page.getByText("Saturday or Sunday", exact);
+            const preview = page.getByRole("button", {
+              name: "Toggle pin · Best day?",
+            });
             await preview.waitFor();
-            expect(await preview.locator("..").locator("strong").innerText())
-              .toBe("Best day?");
+            await page.locator("cf-vscroll").getByText("Best day?", exact)
+              .waitFor();
           };
           await message(bob.page, "Member 1");
           await message(alice.page, "You");
@@ -685,6 +697,13 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           await bob.reload();
           await room(bob.page);
           await message(bob.page, "Member 1");
+          await bob.click("Toggle pin · Best day?");
+          // Read the saved title from the provider again in both sessions.
+          await Promise.all([alice.reload(), bob.reload()]);
+          for (const { page } of [alice, bob]) {
+            await page.locator("nav").getByText("Poll · Pinned", exact)
+              .waitFor();
+          }
           const next = "Also bring a watering can.";
           await alice.commit(() => draft.fill(next));
           await alice.commit(() => draft.press("Control+Enter"));
@@ -730,7 +749,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           });
           expect(await removed.locator("strong").innerText()).toBe("");
           // The remaining live message has a card. Its deletion replaces the
-          // region around the mounted preview on both clients.
+          // region around the preview on both clients.
           await bob.click("Quote");
           const composer = bob.page.locator("footer");
           await composer.getByText("Replying to " + text).waitFor();
@@ -740,10 +759,12 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           for (const { page } of [alice, bob]) {
             await page.locator("article").first()
               .getByText("Message deleted", exact).waitFor();
-            await page.getByText("Saturday or Sunday", exact).waitFor({
+            await page.getByText("Toggle pin · Poll · Pinned", exact).waitFor({
               state: "detached",
             });
           }
+          await alice.click("Remove · Poll · Pinned");
+          await peer.getByText("No pieces shared yet.", exact).waitFor();
           const question = "Who has the ladder?";
           await alice.commit(() => draft.fill(question));
           await alice.click("Send");
@@ -767,6 +788,21 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             await viewer.locator("article").last().locator("blockquote")
               .getByText("Message deleted", exact).waitFor();
           }
+          const note = alice.input("New shared note");
+          await alice.page.getByText("Share a piece", exact).click();
+          await note.fill("Garden notes");
+          await alice.commit(() => note.press("Enter"));
+          await peer.locator("nav").getByText("Garden notes", exact).waitFor();
+          await alice.page.getByText("＋ Attach a piece", exact).click();
+          await alice.click("Garden notes");
+          await alice.click("Send");
+          await bob.click("Toggle pin · Garden notes");
+          await alice.page.locator("nav").getByText("Note · Pinned", exact)
+            .waitFor();
+          await alice.click("Remove · Garden notes");
+          await peer.locator("cf-vscroll").getByText("Piece removed", exact)
+            .waitFor();
+          await peer.getByText("No pieces shared yet.", exact).waitFor();
           await Promise.all([page.close(), peer.close()]);
           expect(errors).toEqual([]);
         })

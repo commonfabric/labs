@@ -3,8 +3,14 @@
 
 /** A private, single-owner Home over compiled rows. */
 
-import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+import {
+  isUnavailable,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
 
+import { forgetPiece, savePiece, selectPiece } from "./saved-pieces.ts";
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
   acceptOffer,
@@ -73,6 +79,12 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const archive = changeMembership(state);
   const status = filterMembership(state);
   const kind = filterKind(state);
+  const selectForSharing = selectPiece(state);
+  const selected = state.selectedPiece ?? state.savedPieces.at(0);
+  const shareablePieces = state.savedPieces.filter(() =>
+    viewer === state.owner
+  );
+  const forget = forgetPiece(state);
   const registerProfile = addProfile(state);
   const selectProfile = chooseProfile(state);
   const retire = setRetired(state);
@@ -111,6 +123,11 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       retired: row.retired,
       isDefault: row === chosen,
     })),
+    shareablePieces,
+    shareablePiece: viewer === state.owner ? selected?.item : undefined,
+    selectPiece: selectForSharing,
+    savePiece: savePiece(state),
+    forgetPiece: forget,
     addProfile: registerProfile,
     chooseProfile: selectProfile,
     setRetired: retire,
@@ -432,6 +449,37 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                         </button>
                       </div>
                     )}
+                    <section>
+                      <h3>Pieces for sharing</h3>
+                      {shareablePieces.length === 0 && (
+                        <p>No pieces saved for sharing.</p>
+                      )}
+                      {shareablePieces.map((piece) => {
+                        const title = isUnavailable(piece.item.title)
+                          ? "Unavailable piece"
+                          : piece.item.title;
+                        return (
+                          <div>
+                            {piece === selected
+                              ? <strong>Ready to share · {title}</strong>
+                              : (
+                                <button
+                                  type="button"
+                                  onClick={() => selectForSharing({ piece })}
+                                >
+                                  Choose · {title}
+                                </button>
+                              )}{" "}
+                            <button
+                              type="button"
+                              onClick={() => forget({ piece })}
+                            >
+                              Forget · {title}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </section>
                     <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid #dae6e4;padding-top:16px">
                       <h3 style="margin:0;font-size:14px">Create Space</h3>
                       <cf-input

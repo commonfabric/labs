@@ -166,6 +166,10 @@ pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
                 "model.ts",
                 include_str!("../../../../../patterns/system/home/model.ts"),
             ),
+            (
+                "saved-pieces.ts",
+                include_str!("../../../../../patterns/system/home/saved-pieces.ts"),
+            ),
         ],
         Some(HOME_LINEAGE),
         BTreeMap::new(),

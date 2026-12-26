@@ -13,6 +13,7 @@ import {
 
 import { FabriChat } from "./main.tsx";
 import { People } from "./people.fixture.tsx";
+import { Poll } from "./poll.fixture.tsx";
 
 /** A refusal leaves the text in the composer for another attempt. */
 export const composer = controlTest(
@@ -719,39 +720,47 @@ export const pages = controlTest(
   },
 );
 
-/** A card can be sent without any text. */
+/** A room starts empty. Members share a live piece, post it and withdraw it. */
 export const attachments = controlTest(
-  "sends an attached piece and drops one the author detaches",
+  "shares a poll with another member who can pin it",
   (t) => {
     const ada = t.owner("Ada");
     const ben = t.writer("Ben");
     const people = People({});
-    const room = FabriChat({
-      attachments: [],
-      profile: people,
-      cards: [{
-        kind: "note",
-        pinChanges: 0,
-        room: "studio",
-        title: "Field notes",
-        value: "Meet at the north gate.",
-      }],
-    });
+    const reader = t.reader("Reader");
+    const poll = Poll({});
+    const room = FabriChat({ attachments: [], profile: people });
     return [
       ada.sends(people.rename, { displayName: "Ada" }),
-      ada.presses(button("Field notes", room)),
-      ada.sees(button("Field notes ×", room).count, 1),
-      ben.sees(button("Field notes ×", room).count, 0),
-      ada.presses(button("Field notes ×", room)),
-      ada.lacks(button("Field notes ×", room)),
+      ada.sees(room.cards, []),
+      reader.sends(room.share, { item: poll }).refused("role"),
+      ada.sends(room.share, { item: poll }),
+      ben.sees(room.cards, [{ title: "Shared piece" }]),
+      reader.sends(room.unshare, ({ read }) => ({ card: read(room.cards)[0] }))
+        .refused("role"),
+      ada.sends(room.share, { item: poll }).refused("handler"),
+      ada.presses(button("Best day?", room)),
+      ada.sees(button("Best day? ×", room).count, 1),
+      ben.sees(button("Best day? ×", room).count, 0),
+      ada.presses(button("Best day? ×", room)),
+      ada.lacks(button("Best day? ×", room)),
       ada.presses(button("Send", room)).refused("handler"),
-      ada.presses(button("Field notes", room)),
+      ada.presses(button("Best day?", room)),
       ada.presses(button("Send", room)),
-      ada.lacks(button("Field notes ×", room)),
+      ada.lacks(button("Best day? ×", room)),
       ben.sees(room.messages, [{
         body: { text: "" },
-        card: { title: "Field notes", value: "Meet at the north gate." },
+        card: { title: "Shared piece" },
       }]),
+      ben.sees(button("Toggle pin · Best day?", room).count, 1),
+      ben.presses(button("Best day?", room)),
+      ben.sends(poll.toggle, undefined),
+      ada.sees(poll.pinned, true),
+      ada.presses(button("Remove · Poll · Pinned", room)),
+      ben.sees(room.cards, []),
+      ben.lacks(button("Poll · Pinned", room)),
+      ben.lacks(button("Poll · Pinned ×", room)),
+      ben.lacks(button("Toggle pin · Poll · Pinned", room)),
     ];
   },
 );

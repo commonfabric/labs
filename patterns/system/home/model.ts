@@ -15,6 +15,7 @@ import {
   type PerUser,
   type Principal,
   type RequiresOwner,
+  type Verb,
 } from "@commonfabric/pattern-language";
 
 import type { Piece, Refusal, SharedSpace } from "./cards.tsx";
@@ -106,6 +107,12 @@ interface Journal {
   timestamp: number;
 }
 
+/** A live piece whose reference the owner can offer to other patterns. */
+export interface SavedPiece {
+  /** Provider of the title, preview and pin action. */
+  item: InstanceRef<{ title: string; toggle: Verb<void> }>;
+}
+
 /** The owner's private directory and activity. */
 interface HomeInput extends InboxState {
   /** Optional custom heading for the owner's directory. */
@@ -148,12 +155,20 @@ interface HomeInput extends InboxState {
   selected: Draft;
   title: Draft;
   spaceLabel: Draft;
+
+  /** References saved for reuse. The provider controls access to its content. */
+  savedPieces: PerSpace<
+    MaxConfidentiality<Default<SavedPiece[], []>, readonly []>
+  >;
+
+  selectedPiece?: PerSpace<MaxConfidentiality<SavedPiece, readonly []>>;
+
   pieces: PerSpace<Private<Default<Piece[], []>>>;
   favorites: PerSpace<Private<Default<Favorite[], []>>>;
 }
 
 /** Every durable action requires the authenticated Home owner. */
-function requireOwner(owner: Principal, issuer: Principal): void {
+export function requireOwner(owner: Principal, issuer: Principal): void {
   if (owner !== issuer) {
     throw new Error("Only the Home owner can make this change.");
   }
