@@ -55,7 +55,8 @@ pub struct Worlds {
 
 // Keep only decoded storage rows. Every read still seeks the live prefix,
 // checks visibility and references, and builds a disposable execution world.
-// These relations are in inspected, so edits rebuild the owning projection.
+// These relations are in inspected, so edits rebuild the owning projection. A
+// projection that has since loaded such a relation no longer reads these rows.
 #[derive(Default)]
 pub(super) struct PageRows {
     rows: BTreeMap<StoredKey, image::Row>,
@@ -1002,6 +1003,33 @@ impl Worlds {
         self.touched.clear();
     }
 
+    /// Ends a batch that did not go through a sequencer.
+    #[cfg(test)]
+    pub(super) fn settle(&mut self) {
+        self.batch.finish();
+        self.touched.clear();
+    }
+
+    /// The rows of each kept copy with their positions, for a comparison.
+    #[cfg(test)]
+    pub(super) fn copies(&self) -> Vec<Vec<String>> {
+        let rows = |entry: &Projection| {
+            let mut rows = vec![format!("{:?} {:?}", entry.references, entry.expired)];
+            for (key, row) in &entry.world.rows {
+                let position = entry.world.row_order.get(key).map(|order| order.0);
+                let owner = entry.world.partitions.get(key);
+                let fields = row
+                    .fields
+                    .iter()
+                    .map(|(field, value)| (field, &value.value));
+                let fields: Vec<_> = fields.collect();
+                rows.push(format!("{key:?} {position:?} {owner:?} {fields:?}"));
+            }
+            rows
+        };
+        self.entries.values().map(|entry| rows(entry)).collect()
+    }
+
     pub(super) fn project<'a, 'r, 'store: 'r>(
         &'a mut self,
         verified: &commonfabric_core_exec::VerifiedPlan<'a>,
@@ -1037,7 +1065,7 @@ impl Worlds {
         let mut rebuild = entry.head != head
             || entry.loaded != loaded
             || entry.dirty.iter().any(|(k, _)| {
-                entry.activated.contains(&k.relation) || entry.inspected.contains_key(&k.relation)
+                !entry.activated.contains(&k.relation) && entry.inspected.contains_key(&k.relation)
             })
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
@@ -1048,6 +1076,19 @@ impl Worlds {
                     || (p != policy.position && policy.position != labels.position())
             })
             || entry.expiry.is_some_and(|t| t < policy.time as i64);
+        let own = |&&(k, id): &&StoredKey| {
+            entry.activated.contains(&k.relation)
+                && !loaded.contains(&k.relation)
+                && !self.touched.contains(&(k, id))
+        };
+        let own: Vec<_> = entry.dirty.iter().filter(own).copied().collect();
+        // Then loading the relations again reads less.
+        rebuild |= own.len() > entry.world.rows.len();
+        let mut stored = if rebuild {
+            BTreeMap::new()
+        } else {
+            viewer.stored(&own)?
+        };
         if rebuild {
             entry.dirty.clear();
             entry.dirty.extend(
@@ -1058,7 +1099,8 @@ impl Worlds {
         }
         let mut changed = Vec::new();
         for &(k, id) in &entry.dirty {
-            if !loaded.contains(&k.relation) {
+            let shared = loaded.contains(&k.relation);
+            if !shared && (rebuild || !entry.activated.contains(&k.relation)) {
                 continue;
             }
             let row_key = RowKey {
@@ -1078,9 +1120,11 @@ impl Worlds {
                     .ok_or("Uncommitted view read")?
                     .get(k, &id)?
                     .map(image::Row::from)
-            } else {
+            } else if shared {
                 let source = root.relation(k).ok_or("Missing loaded relation")?;
                 source.slot(&id).and_then(|slot| source.row(slot))
+            } else {
+                stored.remove(&(k, id))
             };
             let current = current.filter(|row| reader.visible(plan, k.relation, row));
             // Other rows can still refer to a disappearing target. A replaced
@@ -1118,6 +1162,8 @@ impl Worlds {
             }
         }
         if rebuild {
+            // The new copy has only the shared relations.
+            changed.retain(|row| loaded.contains(&row.relation));
             *entry = Projection {
                 plan: Some(verified.hash()),
                 session,

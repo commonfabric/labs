@@ -576,7 +576,10 @@ impl Machine<'_, '_, '_> {
                                 self.overlay.reads.read_member(instance, true);
                                 self.use_label(&list.label)?;
                             }
-                            None => self.use_read_label(&list.label)?,
+                            None => {
+                                self.overlay.reads.people = true;
+                                self.use_read_label(&list.label)?;
+                            }
                         }
                         if list.rows.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
                             return Err(Failure::limit());
@@ -654,7 +657,7 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let result = if let Some(source) = source {
+                            let result = if let Some(Ok(source)) = source {
                                 let result = source.call(
                                     self.environment,
                                     contract,
@@ -669,16 +672,14 @@ impl Machine<'_, '_, '_> {
                                 self.overlay.reads.read_member(handle, plain);
                                 result.map(|answer| (answer.value, answer.bytes))
                             } else {
+                                let window = kind == LibraryOpId::MEMBER_WINDOW;
                                 let slot = (handle, interface, Some(field));
-                                let plain = world.plain_members.contains(&slot);
+                                // A query can have the number of a field.
+                                let plain = window && world.plain_members.contains(&slot);
                                 self.overlay.reads.read_member(handle, plain);
-                                let array = world
-                                    .member_values
-                                    .get(&slot)
-                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let array = world.member_values.get(&slot).filter(|_| window);
                                 let Some(array) = array else {
                                     // An instance without values has no queries either.
-                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
                                     let slot = (handle, interface, window.then_some(field));
                                     let name = if window {
                                         contract.outputs.get(&field).map(|o| &o.name)
@@ -686,10 +687,12 @@ impl Machine<'_, '_, '_> {
                                         let query = contract.queries.get(&ExportQueryId(field.0));
                                         query.map(|q| &q.name)
                                     };
-                                    return self.missing_member(
-                                        world.member_unavailable.get(&slot),
-                                        name.map(|name| &name.current),
-                                    );
+                                    let status = match source {
+                                        Some(Err(status)) => Some(status),
+                                        _ => world.member_unavailable.get(&slot),
+                                    };
+                                    return self
+                                        .missing_member(status, name.map(|name| &name.current));
                                 };
                                 crate::eval::member::window(
                                     array,
@@ -1291,6 +1294,10 @@ impl Machine<'_, '_, '_> {
                 use commonfabric_core_ir::identity::Id;
                 let event = self.frozen_arg(frame, *event)?;
                 let key = self.frozen_arg(frame, *key)?;
+                // The marker depends on the whole key, so the event and the
+                // answer have the label of everything in it (LABEL-117).
+                let inside = key.joined_label(self.labels)?;
+                self.operand(&inside)?;
                 let owner = if let Some(slot) = owner {
                     let row = self.arg(frame, *slot)?;
                     let Value::Reference(Reference::Row(key)) = &*row.value else {

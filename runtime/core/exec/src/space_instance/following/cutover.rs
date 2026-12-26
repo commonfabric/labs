@@ -219,19 +219,24 @@ pub fn release_links(store: &Store) -> binding::Result<Vec<ReleaseLink>> {
 }
 
 /// A plan import supplies executable bytes without installing a second
-/// schema for a declaration from the root compilation.
+/// schema for a declaration from the root compilation. Writes nothing if the
+/// space holds every import.
 pub fn retain_imports(store: &mut Store, imports: Vec<(PlanHash, Vec<u8>)>) -> binding::Result<()> {
-    if imports.is_empty() {
-        return Ok(());
-    }
-    let mut rows = projection::load(store, GENERATIONS)?;
+    let mut lacking = Vec::new();
     for (hash, bytes) in imports {
         if content_hash(&bytes) != hash.0 {
             return Err(INVALID);
         }
-        rows.entry(hash.0)
-            .or_insert_with(|| projection::row(hash.0, 0, Value::Bytes(bytes)));
+        if projection::get(store, GENERATIONS, hash.0)?.is_none() {
+            let row = projection::row(hash.0, 0, Value::Bytes(bytes));
+            lacking.push((hash.0, row));
+        }
     }
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    let mut rows = projection::load(store, GENERATIONS)?;
+    rows.extend(lacking);
     store.write(|writer| projection::publish(writer, GENERATIONS, rows))
 }
 
@@ -790,6 +795,66 @@ mod tests {
         assert_eq!(lock(second), Some(vec![2]));
         // The space holds no lock for this plan.
         assert_eq!(lock(unknown), Some(vec![2]));
+    }
+
+    /// The hash of a plan leaves out the names of the fields of a list, so a
+    /// release that renames one can carry the plan that already runs.
+    /// This reads the names. The test writes the record of each release itself.
+    #[test]
+    fn a_plan_that_comes_again_has_the_names_of_the_later_release() {
+        let mut space = space();
+        let lineage = LineageId([3; 32]);
+        let [page, card, next] = [4, 5, 6].map(|n| PlanHash([n; 32]));
+        for (batch, plan) in [(1, page), (2, page), (3, next)] {
+            let mut row = projection::row(plan.0, batch, Value::Bytes(vec![]));
+            row.fields.insert(2, Value::Bytes(vec![batch as u8]));
+            let imports = if plan == page {
+                card.0.to_vec()
+            } else {
+                vec![]
+            };
+            row.fields.insert(3, Value::Bytes(imports));
+            let mut rows = projection::load(&space.store, GENERATIONS).unwrap();
+            rows.insert(plan.0, row);
+            space
+                .store
+                .write(|w| projection::publish(w, GENERATIONS, rows))
+                .unwrap();
+            space.releases.take();
+            space
+                .admin
+                .applied_release(OWNER, lineage, plan, None, batch)
+                .unwrap();
+            // The third release brings neither plan, so both keep their names.
+            let names = Some(vec![batch.min(2) as u8]);
+            for plan in [page, card] {
+                assert_eq!(space.instance_lock(lineage, plan).unwrap(), names);
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_import_that_the_space_lacks_is_written() {
+        let mut store = space().store;
+        let import = |bytes: &[u8]| (PlanHash(content_hash(bytes)), bytes.to_vec());
+        let (first, second) = (import(b"first"), import(b"second"));
+        retain_imports(&mut store, vec![first.clone()]).unwrap();
+        let kept = projection::load(&store, GENERATIONS).unwrap();
+
+        let unchanged = store.unchanged();
+        retain_imports(&mut store, vec![first.clone()]).unwrap();
+        assert!(unchanged(&store));
+
+        retain_imports(&mut store, vec![first.clone(), second.clone()]).unwrap();
+        let rows = projection::load(&store, GENERATIONS).unwrap();
+        assert!(
+            rows.keys().eq([first.0.0, second.0.0]
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>())
+        );
+        assert!(rows[&first.0.0] == kept[&first.0.0]);
+        let mismatched = vec![(first.0, second.1)];
+        assert!(retain_imports(&mut store, mismatched).is_err());
     }
 
     #[test]

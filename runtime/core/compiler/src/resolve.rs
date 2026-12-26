@@ -191,6 +191,14 @@ impl<'a> Body<'a> {
 }
 
 impl<'a> Graph<'a, '_> {
+    /// The name in the source of the interface that declares a row.
+    pub(crate) fn interface_name(&self, (file, id): &Key) -> &'a str {
+        match self.sources[file.as_str()].decls.get(id) {
+            Some(AstKind::TSInterfaceDeclaration(row)) => row.id.name.as_str(),
+            _ => "Row",
+        }
+    }
+
     pub fn error(
         &self,
         file: &str,

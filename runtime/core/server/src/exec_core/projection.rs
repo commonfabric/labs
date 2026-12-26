@@ -94,6 +94,12 @@ pub(super) struct Read<'a> {
 }
 
 impl Read<'_> {
+    /// Whether the viewer's page can show why a list has no rows.
+    pub(super) fn list_reasons(&self) -> bool {
+        let session = self.roots.sessions.get(&self.actor.id);
+        session.is_some_and(|session| session.list_reason)
+    }
+
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
@@ -211,12 +217,11 @@ impl Read<'_> {
     }
 
     fn check_existence(&self) -> HostResult<()> {
-        if !crate::describe::visible(
-            self.store,
-            self.actor.principal,
-            self.labels,
-            Id::from_bytes(self.policy.instance),
-        ) {
+        let instance = Id::from_bytes(self.policy.instance);
+        if !self
+            .roots
+            .sees(self.actor, self.store, self.labels, instance)
+        {
             return Err("Instance unavailable".into());
         }
         Ok(())
@@ -368,15 +373,84 @@ impl Read<'_> {
         demand: &Demand,
         classes: &BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
     ) -> HostResult<Option<Box<Basis>>> {
-        let elsewhere = demand.join_responses
-            || demand.project_children
-            || !demand.missing_requests.is_empty()
-            || !demand.applied.is_empty()
-            || !demand.member_interfaces.is_empty()
-            || !demand.wishes.is_empty()
-            || !demand.targets_read.is_empty()
-            || self.host.has_instances(self.policy.instance)
-            || self.roots.has_read_grant(self.actor);
+        // Both patterns name every field, so that a new one does not compile
+        // before it has a place here. What can change with no change of a
+        // position belongs into `elsewhere` or into `Basis`.
+        let Demand {
+            // A page with one of these is computed at each commit.
+            join_responses,
+            // A basis for a page with parts also has to have the instance that
+            // each stored pattern reference comes from, the parts that failed,
+            // and the values that the tab holds for each drawn instance.
+            project_children,
+            opens_parts,
+            missing_requests,
+            applied,
+            member_interfaces,
+            wishes,
+            targets_read,
+            // The basis has the positions of what these name, and the expiry.
+            mounted: _,
+            bindings: _,
+            controls: _,
+            prediction: _,
+            projected_editors: _,
+            expiry,
+            // `unchanged` or its caller compares these.
+            position: _,
+            viewer_role: _,
+            role_revision: _,
+            withdrawn: _,
+            cache: _,
+            read: _,
+            // These follow from the plan and the subscription.
+            subscription: _,
+            request_id: _,
+            parameters: _,
+            relations: _,
+            targets: _,
+            deferred: _,
+            children: _,
+            captures: _,
+            slots: _,
+            display_views: _,
+            session_inputs: _,
+            session_editors: _,
+            text_properties: _,
+            projected_only: _,
+            remote: _,
+            // These are results of a projection, or calls that wait for one.
+            links: _,
+            leaves: _,
+            waiting: _,
+        } = demand;
+        let Read {
+            roots,
+            host,
+            // The basis has the positions in these, and the policy.
+            root: _,
+            revisions: _,
+            labels: _,
+            policy: _,
+            store: _,
+            // An index for a search changes how it is computed, not its result.
+            sites: _,
+            // These stay the same for the subscription and its plan.
+            assets: _,
+            actor: _,
+            session: _,
+            identity: _,
+        } = self;
+        let elsewhere = *join_responses
+            || *project_children
+            || *opens_parts
+            || !missing_requests.is_empty()
+            || !applied.is_empty()
+            || !member_interfaces.is_empty()
+            || !wishes.is_empty()
+            || !targets_read.is_empty()
+            || host.has_instances(self.policy.instance)
+            || roots.has_read_grant(self.actor);
         let interface = &plan.interface;
         let outside_rows = !interface.field_scopes.is_empty()
             || !interface.text_contracts.is_empty()
@@ -403,7 +477,7 @@ impl Read<'_> {
                 .into_iter()
                 .try_for_each(|relation| due.schedule_expiry(snapshot, relation, now))
         })?;
-        let mut expiry = demand.expiry;
+        let mut expiry = *expiry;
         for (input, &end) in &due.inputs {
             if matches!(input, ViewInput::NextExpiry { .. }) && end > 0 {
                 expiry.include(ProviderExpiry(i64::try_from(end - 1).ok()));
@@ -467,6 +541,7 @@ impl Read<'_> {
                 .selection
                 .directory
                 .is_some(),
+            (self.roots.sessions.get(&self.actor.id)).is_some_and(|s| s.parts),
         )?;
         cold.controls.clone_from(&demand.controls);
         cold.deferred.clone_from(&demand.deferred);
@@ -530,9 +605,9 @@ impl Read<'_> {
                 self.policy,
                 self.labels,
                 columns::Source::Store(self.store),
-                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                &|id| self.roots.sees(self.actor, self.store, self.labels, id),
                 Some(demand),
-                0,
+                &Trail::new(self.policy.instance),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -624,12 +699,13 @@ impl Read<'_> {
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         self.host.bind_local_roles(
             plan,
+            self.roots.access(self.actor),
             self.policy,
             self.session,
             projection,
             self.labels,
             columns::Source::Store(self.store),
-            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+            |id| self.roots.sees(self.actor, self.store, self.labels, id),
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
@@ -706,6 +782,7 @@ impl Read<'_> {
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
                 &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
+                &Trail::new(self.policy.instance),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -810,12 +887,8 @@ impl Read<'_> {
                     Ok(provider) => provider,
                     Err(_) => return Ok(Err(Refusal::Refused)),
                 };
-                let mut scoped;
-                if !provider.deferred.is_empty() {
-                    scoped = evaluator.world.clone();
-                    scoped.deferred.extend_from_slice(&provider.deferred);
-                    evaluator.world = &scoped;
-                }
+                let scoped = provider.scope(evaluator.world);
+                evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
                 // The template walk returns only evaluator refusals. Carry a
@@ -948,18 +1021,24 @@ impl Read<'_> {
                             demand.project_children,
                             Refusal::Refused,
                         );
-                        if attempt.is_err() {
+                        // A list can fail for want of rows that are not loaded.
+                        if attempt.as_ref().map_or(true, |(output, _)| output.is_err())
+                            && !missing_inputs.is_empty()
+                        {
                             needed.extend(&missing_inputs);
+                            return Err(attempt.err().unwrap_or(Refusal::Missing));
                         }
                         let (output, mut packed) = attempt?;
-                        if let Some(properties) = demand.text_properties.get(&id) {
+                        if let Ok(output) = &output
+                            && let Some(properties) = demand.text_properties.get(&id)
+                        {
                             step = "component_property";
                             redact_properties(
                                 &evaluator,
                                 &display,
                                 id,
                                 properties,
-                                &output,
+                                output,
                                 &mut packed,
                                 dictionary,
                             )?;
@@ -1021,10 +1100,15 @@ impl Read<'_> {
                     if demand.remote.contains(&id) {
                         result.insert((id, slot), window.pop_first().expect("single window").1);
                     }
-                    Ok(restored
+                    let restored = restored
                         .remove(&(view.query, slot))
-                        .ok_or(Refusal::Missing)?
-                        .rows)
+                        .ok_or(Refusal::Missing)?;
+                    // Such a page may also compute the list itself, so it is
+                    // not enough to look for the reason in what it gets.
+                    if restored.is_err() && !self.list_reasons() {
+                        return Err(Refusal::Refused);
+                    }
+                    Ok(restored.map(|output| output.rows))
                 });
                 if let Some(error) = page_error {
                     // Do not reuse the walk's placeholder refusal on retry.
@@ -1062,7 +1146,17 @@ impl Read<'_> {
                         })
                 })
             {
-                return Err(Box::new(roots::WishRefused));
+                // Another wish of the view can be the one that waits. What the
+                // view lacks is known only once every home can be read.
+                let waits = counters
+                    .refused_wish
+                    .iter()
+                    .chain(&demand.wishes)
+                    .filter_map(|id| plan.inputs.get(id)?.wish.as_ref())
+                    .filter_map(|wish| world.wishes.waits(wish, &session))
+                    .map(|home| self.roots.homes.closed.retry_ms(home))
+                    .max();
+                return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(
                 walk,
@@ -1113,7 +1207,8 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            let mounts = if demand.project_children {
+            let mut parts = Default::default();
+            let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
                 let complete = std::cell::OnceCell::new();
@@ -1143,6 +1238,7 @@ impl Read<'_> {
                     &display,
                     self.host.publication.role_revision,
                 );
+                let draws = demand.project_children;
                 let mut children = mounts::Windows {
                     owners: Some(owners),
                     previous,
@@ -1152,7 +1248,7 @@ impl Read<'_> {
                     applied: &mut applied,
                     places: Default::default(),
                 };
-                mounts::collect(
+                parts = mounts::collect(
                     &mut children,
                     &evaluator,
                     request,
@@ -1162,12 +1258,13 @@ impl Read<'_> {
                     &mounts::Roster::new(&with_members),
                 )
                 .ok_or("Child projection unavailable")?;
-                Some(children.places)
+                draws.then_some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
                 None
             };
+            views::release_parts(&mut result, &parts);
             self.release_links(
                 plan,
                 &mut result,
@@ -1469,6 +1566,7 @@ impl ExecSpaceCore {
             subscription.clone(),
             &policy,
             installation.selection.directory.is_some(),
+            (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
         )?;
         // These inputs have no historical representation in the row log. Whether
         // an instance input is set does not decide this, because a reconnecting
@@ -1477,6 +1575,7 @@ impl ExecSpaceCore {
             || provider::declares_instances(plan)
             || plan.reads_membership()
             || demand.project_children
+            || demand.opens_parts
             || demand.join_responses
             || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
@@ -1602,7 +1701,7 @@ impl ExecSpaceCore {
             policy: &policy,
         };
         let first = checked(with_release_reader(reader.clone(), || {
-            release.first_views(&baseline, &support, &classes, false, views)
+            release.first_views(&baseline, &support, &classes, None, views)
         }))?;
         let mut prior = Recipient::new(peer.session.clone());
         checked(prior.admit(&first))?;
