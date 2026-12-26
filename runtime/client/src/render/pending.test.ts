@@ -170,6 +170,15 @@ describe("pending", () => {
     expect(target.textContent).toBe("");
   });
 
+  it("shows the values at the turn of a gesture that waited", () => {
+    const { target, pending, capture, edit } = setup();
+    const event = capture();
+    edit("later");
+    pending.renew(event);
+    expect(pending.start(event, "post")).toBe(true);
+    expect(target.textContent).toBe("later");
+  });
+
   it("waits for all conflicting receipts before accepting another preview", () => {
     const { target, pending, capture } = setup();
     for (const id of ["a", "b", "c"]) pending.start(capture(), id);

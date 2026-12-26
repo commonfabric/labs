@@ -40,7 +40,9 @@ pub(crate) struct Provider<'a> {
     members: BTreeMap<(InterfaceId, Id, Id), Datum>,
     handles: BTreeSet<(InterfaceId, Id)>,
     mounted: BTreeMap<Id, (Id, PlanHash)>,
-    pub(crate) deferred: Vec<(TypeId, Datum)>,
+    deferred: Vec<(TypeId, Datum)>,
+    /// Whether the viewer lacks an export of a member, for a view that asks.
+    unavailable: BTreeMap<(Id, InterfaceId, Option<ExportFieldId>), Datum>,
 }
 
 impl projection::Read<'_> {
@@ -68,12 +70,9 @@ impl projection::Read<'_> {
             self.policy.time.saturating_mul(1000).try_into()?,
         )?;
         if policy.instance != *member.instance.as_bytes()
-            || !crate::describe::visible(
-                self.store,
-                self.actor.principal,
-                self.labels,
-                member.instance,
-            )
+            || !self
+                .roots
+                .sees(self.actor, self.store, self.labels, member.instance)
         {
             return Err("Member unavailable".into());
         }
@@ -103,8 +102,62 @@ impl projection::Read<'_> {
 }
 
 impl<'a> Provider<'a> {
-    /// Builds array inputs from the authenticated singleton for these views.
-    /// Empty arrays carry the same membership label as populated ones.
+    fn new(evaluator: &Evaluator<'a>, assets: &'a PlanAssets, labels: &LabelDictionary) -> Self {
+        Self {
+            plan: evaluator.plan(),
+            assets,
+            identity: evaluator.identity,
+            public: labels.public(),
+            inputs: Default::default(),
+            members: Default::default(),
+            handles: Default::default(),
+            mounted: Default::default(),
+            deferred: Default::default(),
+            unavailable: Default::default(),
+        }
+    }
+
+    /// Returns a world that also has what the members withhold from the viewer,
+    /// or `None` if `world` needs no addition.
+    pub(crate) fn scope(&self, world: &World) -> Option<World> {
+        if self.deferred.is_empty() && self.unavailable.is_empty() {
+            return None;
+        }
+        let mut scoped = world.clone();
+        scoped.deferred.extend_from_slice(&self.deferred);
+        for (slot, status) in &self.unavailable {
+            scoped.member_unavailable.insert(*slot, status.clone());
+        }
+        Some(scoped)
+    }
+
+    /// Provides the collections of an instance that has no members. Nothing
+    /// can add a member to an instance that was made in the space.
+    pub(crate) fn without_members(
+        evaluator: &Evaluator<'a>,
+        assets: &'a PlanAssets,
+        labels: &LabelDictionary,
+    ) -> Self {
+        let mut provider = Self::new(evaluator, assets, labels);
+        for (&input, def) in &provider.plan.inputs {
+            if let TypeDef::Reference {
+                kind: RefKind::Members { .. },
+            } = provider.plan.types[def.ty.0 as usize]
+            {
+                provider.inputs.insert(
+                    input,
+                    QueryOutput {
+                        rows: vec![],
+                        existence: labels.public(),
+                        cursors: Default::default(),
+                    },
+                );
+            }
+        }
+        provider
+    }
+
+    /// Provides the lists that these views read from array fields.
     pub(crate) fn arrays<'v>(
         evaluator: &Evaluator<'a>,
         assets: &'a PlanAssets,
@@ -112,30 +165,33 @@ impl<'a> Provider<'a> {
         labels: &mut LabelDictionary,
         views: impl Iterator<Item = &'v ViewDef>,
     ) -> HostResult<Self> {
-        let plan = evaluator.plan();
-        let mut provider = Self {
-            plan,
-            assets,
-            identity: evaluator.identity,
-            public: labels.public(),
-            inputs: BTreeMap::new(),
-            members: BTreeMap::new(),
-            handles: BTreeSet::new(),
-            mounted: Default::default(),
-            deferred: Default::default(),
-        };
+        let mut provider = Self::new(evaluator, assets, labels);
+        provider.add_arrays(evaluator, collection, labels, views)?;
+        Ok(provider)
+    }
+
+    /// Builds array inputs from the authenticated singleton for these views.
+    /// Empty arrays carry the same membership label as populated ones.
+    pub(crate) fn add_arrays<'v>(
+        &mut self,
+        evaluator: &Evaluator,
+        collection: Id,
+        labels: &mut LabelDictionary,
+        views: impl Iterator<Item = &'v ViewDef>,
+    ) -> HostResult<()> {
+        let plan = self.plan;
         for view in views {
             for binding in &view.inputs {
                 if let ViewInput::Binding { input } = binding
                     && plan.is_list(plan.inputs[input].ty)
-                    && !provider.inputs.contains_key(input)
+                    && !self.inputs.contains_key(input)
                     && plan.inputs[input].wish.is_none()
                 {
-                    provider.array(evaluator, labels, *input, collection)?;
+                    self.array(evaluator, labels, *input, collection)?;
                 }
             }
         }
-        Ok(provider)
+        Ok(())
     }
 
     fn array(
@@ -180,17 +236,7 @@ impl<'a> Provider<'a> {
         text: &mut MemberText<'_>,
     ) -> HostResult<Self> {
         let plan = evaluator.plan();
-        let mut provider = Self {
-            plan,
-            assets,
-            identity: evaluator.identity,
-            public: labels.public(),
-            inputs: Default::default(),
-            members: Default::default(),
-            handles: Default::default(),
-            mounted: Default::default(),
-            deferred: Default::default(),
-        };
+        let mut provider = Self::new(evaluator, assets, labels);
         for dep in demand::dependencies(plan, views.iter().map(|&view| ViewInput::View { view })) {
             match dep {
                 ViewInput::Binding { input }
@@ -308,6 +354,7 @@ impl<'a> Provider<'a> {
                 live_keys[a].0.cmp(&live_keys[b].0).then(a.cmp(b))
             });
         }
+        let tested = plan.reads_member_exports();
         for (id, row) in entries {
             let hash = PlanHash(row.plan);
             if let Some(asset) = self.assets.entries.get(&hash) {
@@ -394,6 +441,20 @@ impl<'a> Provider<'a> {
                 };
                 fields.insert(field.0, checked(packed.restore(plan, &column.ty, labels))?);
             }
+            if tested {
+                for (&field, value) in &fields {
+                    let mut status = composition::unavailable(Some(value), &label, labels)?;
+                    let slot = (instance, interface, Some(ExportFieldId(field)));
+                    // The collection can hold one instance more than once.
+                    if let Some(other) = self.unavailable.get(&slot) {
+                        status.label = labels.join_ids(&status.label, &other.label)?;
+                        if *other.value == Value::Bool(true) {
+                            status.value = other.value.clone();
+                        }
+                    }
+                    self.unavailable.insert(slot, status);
+                }
+            }
             self.handles.insert((interface, instance));
             self.members.insert(
                 (interface, id, instance),
@@ -435,6 +496,7 @@ impl<'a> Provider<'a> {
             handles: BTreeSet::new(),
             mounted: Default::default(),
             deferred: Default::default(),
+            unavailable: Default::default(),
         };
         let mut worlds = Worlds::default();
         let inputs = demand
@@ -727,6 +789,7 @@ impl BrowserBindings {
     pub(super) fn bind_local_roles(
         &self,
         plan: &ExecutablePlan,
+        access: Option<composition::SpaceAccess>,
         policy: &BrowserPolicy,
         reader: &BrowserSession,
         projection: &mut world::Projection,
@@ -737,7 +800,7 @@ impl BrowserBindings {
         let Some(live) = &self.directory_instances else {
             return Ok(());
         };
-        let Some(role) = policy.viewer_role.filter(|r| r.can_read()) else {
+        let Some(access) = access else {
             return Ok(());
         };
         if !plan.reads_membership() || plan.interface.requires.is_empty() {
@@ -772,9 +835,10 @@ impl BrowserBindings {
         }
         for id in handles.into_iter().filter(|&id| visible(id)) {
             let existence = instance_existence(source, classes, id, labels)?;
-            world
-                .instance_roles
-                .insert(id, (reader.principal.as_str().into(), role, existence));
+            world.instance_roles.insert(
+                id,
+                (reader.principal.as_str().into(), access.role(), existence),
+            );
         }
         Ok(())
     }
@@ -930,8 +994,9 @@ impl BrowserBindings {
         }
     }
 
-    /// Follows authenticated input edges in the reader's image. The provider
-    /// gets its own policies and dictionary, including the accepted event prefix.
+    /// Follows the authenticated input edges of the last instance of `trail` in
+    /// the reader's image. The provider gets its own policies and dictionary,
+    /// including the accepted event prefix.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compose_inputs(
         &self,
@@ -943,7 +1008,7 @@ impl BrowserBindings {
         source: columns::Source,
         visible: &dyn Fn(Id) -> bool,
         mut demand: Option<&mut Demand>,
-        depth: usize,
+        trail: &Trail,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
         if !self.has_instances(policy.instance) {
@@ -994,9 +1059,6 @@ impl BrowserBindings {
             if !parent.dictionary.can_access_id(caller.clearance(), &mark)? {
                 continue;
             }
-            if depth >= 12 {
-                return Err("Instance reference depth exceeded".into());
-            }
             // The readers of the instance's space or the label of its existence,
             // once they are known.
             let mut audience = parent.dictionary.public();
@@ -1022,6 +1084,7 @@ impl BrowserBindings {
                         interface,
                         &mut audience,
                         demand.is_some(),
+                        trail,
                     )?
                 } else {
                     Err(UnavailableReason::Refused)
@@ -1098,13 +1161,14 @@ impl BrowserBindings {
                 .get(&PlanHash(edge.provider))
                 .is_some_and(|p| p.declaration().plan.interface.delegate.is_some());
             let mut sources = BTreeMap::new();
-            let unavailable_field = |parent: &mut world::Projection, field, path| {
+            let unavailable_field = |parent: &mut world::Projection, field, path, reason| {
                 let slot = (id, interface, Some(field));
                 let audience = passed_on(&mut parent.dictionary, &audience, path)?;
-                parent.world.member_values.remove(&slot);
-                parent.world.member_unavailable.insert(
+                crate::directory::application::unavailable_member(
+                    &mut parent.world,
                     slot,
-                    Datum::new(commonfabric_core_exec::Value::Bool(true), audience),
+                    audience,
+                    reason,
                 );
                 HostResult::Ok(())
             };
@@ -1121,7 +1185,8 @@ impl BrowserBindings {
                     let name = String::from_utf16(&required.name.current.to_utf16())?;
                     let passed = self.field_provider(edge, &name, &reach)?;
                     let Some(owner) = passed.owner else {
-                        unavailable_field(parent, field, passed.label)?;
+                        let reason = UnavailableReason::Refused;
+                        unavailable_field(parent, field, passed.label, reason)?;
                         continue;
                     };
                     let (_, _, fields) =
@@ -1158,11 +1223,16 @@ impl BrowserBindings {
             }
             let mut supplied = BTreeMap::new();
             for (edge, path, selected) in sources.into_values() {
-                let unavailable = |parent: &mut world::Projection| {
+                let unavailable = |parent: &mut world::Projection, reason| {
                     if let Some(members) = &selected {
-                        for &field in &members.fields {
-                            unavailable_field(parent, field, path.clone())?;
-                        }
+                        let known = passed_on(&mut parent.dictionary, &audience, path.clone())?;
+                        crate::directory::application::unavailable_members(
+                            &mut parent.world,
+                            (id, interface),
+                            members,
+                            &known,
+                            reason,
+                        );
                     } else {
                         crate::directory::application::unavailable_instance(
                             &mut parent.world,
@@ -1170,7 +1240,7 @@ impl BrowserBindings {
                             id,
                             interface,
                             audience.clone(),
-                            UnavailableReason::Refused,
+                            reason,
                         );
                     }
                     HostResult::Ok(())
@@ -1183,7 +1253,11 @@ impl BrowserBindings {
                         && self.installations.contains_key(&edge.instance)
                         && visible(provider_id)
                 }) else {
-                    unavailable(parent)?;
+                    unavailable(parent, UnavailableReason::Refused)?;
+                    continue;
+                };
+                let Some(trail) = trail.enter(edge.instance) else {
+                    unavailable(parent, UnavailableReason::Error)?;
                     continue;
                 };
                 let plan = provider.declaration().plan;
@@ -1195,7 +1269,7 @@ impl BrowserBindings {
                     policy.time.saturating_mul(1000).try_into()?,
                 )?
                 else {
-                    unavailable(parent)?;
+                    unavailable(parent, UnavailableReason::Refused)?;
                     continue;
                 };
                 let mut guard = worlds.project(
@@ -1215,7 +1289,7 @@ impl BrowserBindings {
                     source,
                     visible,
                     demand.as_deref_mut(),
-                    depth + 1,
+                    &trail,
                 )?;
                 let source = &mut *guard;
                 self.roots
@@ -1240,7 +1314,7 @@ impl BrowserBindings {
                     // A refused wish withdraws this provider. Continue tracking
                     // siblings so the consumer can recover in any order.
                     if demand.is_some() && error.is::<roots::WishRefused>() {
-                        unavailable(parent)?;
+                        unavailable(parent, UnavailableReason::Refused)?;
                         continue;
                     }
                     return Err(error);
@@ -1259,7 +1333,7 @@ impl BrowserBindings {
                     selected,
                     audience: audience.clone(),
                     path: path.clone(),
-                    role: nested.viewer_role.ok_or("Missing reader role")?,
+                    access: self.roots.access(actor).ok_or("Missing read access")?,
                 };
                 // A query may run after this projection returns. Its dictionary
                 // must stay paired with the owned world until the final call.
@@ -1447,6 +1521,7 @@ pub(super) fn resolve_external_handles(
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     is_read: &dyn Fn(InputId) -> bool,
     read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    trail: &Trail,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     if plan.interface.requires.is_empty() {
@@ -1487,11 +1562,12 @@ pub(super) fn resolve_external_handles(
         &mut handles,
     ))?;
     project_handles(
-        verified, world, session, labels, handles, homes, resolver, external, read,
+        verified, world, session, labels, handles, homes, resolver, external, read, trail,
     )
 }
 
-/// Projects each instance that has no projection yet into the world of its reader.
+/// Projects each instance that has no projection yet into the world of its reader,
+/// which is on the last level of `trail`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_handles(
     verified: &VerifiedPlan,
@@ -1506,6 +1582,7 @@ pub(super) fn project_handles(
     )
         -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     mut read: Option<(&mut BTreeSet<Target>, &mut ProviderExpiry)>,
+    trail: &Trail,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
     let mut resolved = Vec::new();
@@ -1538,6 +1615,7 @@ pub(super) fn project_handles(
                     interface,
                     &mut audience,
                     read.is_some(),
+                    trail,
                 )?,
                 None => Err(UnavailableReason::Refused),
             };
@@ -1610,6 +1688,7 @@ mod tests {
             handles: Default::default(),
             mounted: Default::default(),
             deferred: Default::default(),
+            unavailable: Default::default(),
         };
         let reference = Datum::new(
             Value::Reference(Reference::Pattern {

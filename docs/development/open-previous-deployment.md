@@ -96,7 +96,9 @@ report names it. The exit code is then 2, except for Topics and the lunch poll.
 - A publisher with two releases, a follower on the first, an updated instance
   and a removed one.
 - A space that is restored to an earlier position.
-- An uploaded file.
+- An uploaded file. The new server adds a picture that it downloads from a web
+  address, so the check needs a connection to the internet. The previous server
+  then has to show the page with that picture.
 - Two Homes with proposals of an agent, one of them on the release that the
   previous server published. One proposal is approved and one is rejected on the
   new server.

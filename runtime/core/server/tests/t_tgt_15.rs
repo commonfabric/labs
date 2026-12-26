@@ -111,11 +111,15 @@ export default pattern((s:PatternState<State>)=>({
 
 const EDITOR: &str = r#"
 import {pattern,handler,UI,type PatternState,type Default,type TrustedActionWrite} from "@commonfabric/pattern-language";
-type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">};
+type State={title:Default<string,"Room">;saved:TrustedActionWrite<Default<string,"">,typeof send,"Send","Room">;
+ notes:Default<{key:string;at:{day:number}}[],[]>;found:Default<string,"">};
 const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
 const edit=handler<{value:string},Pick<State,"title">>(({value},s)=>{s.title=value;});
+const find=handler<{value:string},Pick<State,"notes"|"found">>(({value},s)=>{
+ s.found=s.notes.find(n=>n.key===value)===undefined?"nothing":value;
+});
 export const Board=pattern((s:PatternState<State>)=>({
- send:send(s),saved:s.saved,edit:edit(s),title:s.title,
+ send:send(s),saved:s.saved,edit:edit(s),title:s.title,find:find(s),
  [UI]:<div>{s.title}<cf-input data-ui-pattern="Room" data-ui-event-integrity="Room" data-ui-action="Send" discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}</div>
 }));
 "#;
@@ -1249,7 +1253,11 @@ async fn exercise_burst(
                         created_at_ms: now(),
                         branch: None,
                         action: wire::Action::Event(Box::new(wire::Event {
-                            target: target.clone(),
+                            // It looks up a row through an index.
+                            target: wire::Target {
+                                handler: lock.exports.active["verb:entry#Board.find"],
+                                ..target.clone()
+                            },
                             plan_hash: hash,
                             arguments: args("Ordinary"),
                             authority: wire::Authority::Ordinary,

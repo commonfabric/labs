@@ -3,34 +3,46 @@ use crate::{Datum, Refusal, Value, World};
 use commonfabric_core_ir::plan::SinkClass;
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hasher};
 
-/// Style texts that passed the check, in order. A paint checks each computed
-/// style again, and most texts are those of the paint before. A sorted list
-/// needs less code in the browser module than a set.
+/// A paint often repeats the same public styles. Keep four recently checked
+/// texts per bucket so that a stream of new styles never moves a long list.
+/// The hash only selects a bucket. A hit needs the entire declaration text.
 #[derive(Default)]
-struct SafeStyles(Vec<Box<str>>);
+struct SafeStyles(Vec<[String; 4]>);
 
 impl SafeStyles {
-    /// The largest number of texts. A list that reaches it starts again.
-    const TEXTS: usize = 2048;
-    /// The length in bytes over which a text is checked each time.
-    const BYTES: usize = 512;
+    const GROUPS: usize = 512;
+    // Short styles cost little to check. Limit the memory of longer ones.
+    const BYTES: std::ops::RangeInclusive<usize> = 16..=512;
 
-    /// Answers with the result of `check`, which has to depend on the text only.
+    fn group(text: &str) -> usize {
+        let mut hash = DefaultHasher::new();
+        hash.write(text.as_bytes());
+        (hash.finish() as usize) % Self::GROUPS
+    }
+
     fn accepts(&mut self, text: &str, check: impl FnOnce(&str) -> bool) -> bool {
-        let Err(mut at) = self.0.binary_search_by(|kept| (**kept).cmp(text)) else {
+        if !Self::BYTES.contains(&text.len()) {
+            return check(text);
+        }
+        let at = Self::group(text);
+        if self
+            .0
+            .get(at)
+            .is_some_and(|group| group.iter().any(|kept| kept == text))
+        {
             return true;
-        };
+        }
         if !check(text) {
             return false;
         }
-        if text.len() <= Self::BYTES {
-            if self.0.len() == Self::TEXTS {
-                self.0.clear();
-                at = 0;
-            }
-            self.0.insert(at, text.into());
+        if self.0.is_empty() {
+            self.0.resize_with(Self::GROUPS, Default::default);
         }
+        let group = &mut self.0[at];
+        group.rotate_right(1);
+        text.clone_into(&mut group[0]);
         true
     }
 }
@@ -39,7 +51,7 @@ thread_local! {
     static SAFE_STYLES: RefCell<SafeStyles> = RefCell::default();
 }
 
-fn safe_style(text: &str) -> bool {
+fn safe_public_style(text: &str) -> bool {
     SAFE_STYLES.with_borrow_mut(|safe| safe.accepts(text, commonfabric_core_verify::safe_style))
 }
 
@@ -129,8 +141,17 @@ pub(crate) fn sink_at(
             }
             labels.public()
         }
-        SinkClass::Style if absent || string.is_some_and(safe_style) => {
-            return Ok(true);
+        SinkClass::Style => {
+            // One thread can serve several readers. Keep only public text
+            // between paints. Every style passes the same grammar check.
+            return Ok(absent
+                || string.is_some_and(|text| {
+                    if labels.is_public(&datum.label) {
+                        safe_public_style(text)
+                    } else {
+                        commonfabric_core_verify::safe_style(text)
+                    }
+                }));
         }
         // Patterns can request an integrity check but cannot report its
         // result, inject a host label or grant a declassification.
@@ -162,16 +183,6 @@ pub(crate) fn sink_at(
             labels.public()
         }
         SinkClass::ComponentProperty { property }
-            if !native
-                && (property.index_key().eq_ignore_ascii_case(b"url")
-                    || property.index_key().eq_ignore_ascii_case(b"avatar")) =>
-        {
-            if !absent && !string.is_some_and(commonfabric_core_verify::safe_preview_url) {
-                return Ok(false);
-            }
-            labels.public()
-        }
-        SinkClass::ComponentProperty { property }
             if !native && property.index_key() == b"profile" =>
         {
             labels.public()
@@ -180,12 +191,7 @@ pub(crate) fn sink_at(
             if commonfabric_core_verify::safe_property(property)
                 && (!native || native_property_value(&datum.value)) =>
         {
-            // Markdown image syntax can fetch a resource without a gesture.
-            // Include reference images whose destination is defined elsewhere.
-            if local
-                && (property.index_key() != b"content"
-                    || string.is_some_and(|text| !text.contains("![")))
-            {
+            if local {
                 return Ok(true);
             }
             labels.public()
@@ -249,30 +255,96 @@ mod tests {
                 commonfabric_core_verify::safe_style(text)
             })
         };
-        assert!(accepts(&mut safe, "color: red"));
-        assert!(accepts(&mut safe, "color: red"));
+        assert!(accepts(&mut safe, "background-color: red"));
+        assert!(accepts(&mut safe, "background-color: red"));
         // Each other text has its own check, also one that only differs in its
         // spaces or that starts with an accepted text.
-        assert!(accepts(&mut safe, "color:red"));
-        assert!(!accepts(&mut safe, "color: red; background: url(//x)"));
-        assert!(!accepts(&mut safe, "color: red; background: url(//x)"));
+        assert!(accepts(&mut safe, "background-color:red"));
+        assert!(!accepts(
+            &mut safe,
+            "background-color: red; background: url(//x)"
+        ));
+        assert!(!accepts(
+            &mut safe,
+            "background-color: red; background: url(//x)"
+        ));
         assert_eq!(checks, 4);
+    }
+
+    #[test]
+    fn only_public_styles_are_kept_and_each_paint_checks_the_reader() {
+        use commonfabric_core_oplib::text::Text;
+
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let reader = Atom::User("reader".into());
+        let clearance = |atom| {
+            let principal = make_principal(0, std::slice::from_ref(&atom));
+            Clearance::new(&principal, &[], MemoPosition::default())
+        };
+        let display = clearance(reader.clone());
+        let other = clearance(Atom::User("other".into()));
+        let secret = labels
+            .intern(Label {
+                confidentiality: vec![vec![reader]],
+                ..Default::default()
+            })
+            .unwrap();
+        let world = World::default();
+        let mut shown = |text, label, to: &Clearance| {
+            let datum = Datum::new(Value::Text(text), label);
+            sink_allowed(&SinkClass::Style, false, &datum, &world, to, &mut labels).unwrap()
+        };
+        SAFE_STYLES.with_borrow_mut(|safe| safe.0.clear());
+        assert!(shown(
+            "background-color: red".into(),
+            secret.clone(),
+            &display
+        ));
+        assert!(!shown(
+            "background: url(//x)".into(),
+            secret.clone(),
+            &display
+        ));
+        SAFE_STYLES.with_borrow(|safe| assert!(safe.0.is_empty()));
+        assert!(shown(
+            "background-color: red".into(),
+            public.clone(),
+            &display
+        ));
+        SAFE_STYLES.with_borrow(|safe| assert!(!safe.0.is_empty()));
+        assert!(!shown("background-color: red".into(), secret, &other));
+        assert!(!shown(Text::from_utf16(&[0xd800]), public, &display));
     }
 
     #[test]
     fn accepted_styles_take_limited_memory() {
         let mut safe = SafeStyles::default();
-        let long = format!("width: {}px", "1".repeat(SafeStyles::BYTES));
-        assert!(safe.accepts(&long, |_| true));
-        assert!(safe.0.is_empty());
-        for n in 0..SafeStyles::TEXTS {
-            assert!(safe.accepts(&format!("width: {n}px"), |_| true));
+        let long = "x".repeat(SafeStyles::BYTES.end() + 1);
+        for text in ["color: red", &long] {
+            assert!(safe.accepts(text, |_| true));
+            assert!(!safe.accepts(text, |_| false));
         }
-        assert_eq!(safe.0.len(), SafeStyles::TEXTS);
-        assert!(safe.accepts("width: 0px", |_| false));
-        assert!(safe.accepts("color: red", |_| true));
-        assert_eq!(safe.0.len(), 1);
-        assert!(!safe.accepts("width: 0px", |_| false));
+        assert!(safe.0.is_empty());
+
+        // Five distinct texts in one bucket force its oldest entry out.
+        let mut groups = vec![Vec::new(); SafeStyles::GROUPS];
+        for n in 0..=SafeStyles::GROUPS * 4 {
+            let text = format!("background-color: red; width: {n}px");
+            let group = &mut groups[SafeStyles::group(&text)];
+            group.push(text);
+            if group.len() == 5 {
+                break;
+            }
+        }
+        let texts = groups.iter().find(|group| group.len() == 5).unwrap();
+        for text in texts {
+            assert!(safe.accepts(text, |_| true));
+        }
+        assert!(!safe.accepts(&texts[0], |_| false));
+        for text in &texts[1..] {
+            assert!(safe.accepts(text, |_| false));
+        }
     }
 
     #[test]
@@ -296,13 +368,7 @@ mod tests {
             ("DATA-UI-ACTION", "CreateProfile", false),
             ("data-ui-pattern", "Profile", false),
             ("data-ui-event-integrity", "Profile", false),
-            ("url", "https://example.org/", true),
-            ("url", "javascript:alert(1)", false),
-            ("url", "//example.org", false),
             ("author", "alice", true),
-            ("avatar", "https://example.org/alice", true),
-            ("avatar", "javascript:alert(1)", false),
-            ("avatar", "//example.org", false),
             ("cfcLabel", "verified", false),
             ("authorshipState", "verified", false),
             ("textIntegrityState", "ok", false),
@@ -334,6 +400,36 @@ mod tests {
         }
     }
 
+    /// The page draws a picture in Markdown as its `alt` text, so nothing leaves.
+    #[test]
+    fn private_markdown_with_a_picture_reaches_its_reader() {
+        let mut labels = LabelDictionary::new();
+        let reader = Atom::User("reader".into());
+        let clearance = |atom| {
+            let principal = make_principal(0, std::slice::from_ref(&atom));
+            Clearance::new(&principal, &[], MemoPosition::default())
+        };
+        let displays = [
+            (clearance(reader.clone()), true),
+            (clearance(Atom::User("other".into())), false),
+        ];
+        let secret = Label {
+            confidentiality: vec![vec![reader]],
+            ..Default::default()
+        };
+        let secret = labels.intern(secret).unwrap();
+        let content = Value::Text("![map](https://example.org/a.png)".into());
+        let content = Datum::new(content, secret);
+        let sink = SinkClass::ComponentProperty {
+            property: "content".into(),
+        };
+        let world = World::default();
+        for (display, shown) in displays {
+            let allowed = sink_at(&sink, false, true, &content, &world, &display, &mut labels);
+            assert_eq!(allowed.unwrap(), shown);
+        }
+    }
+
     #[test]
     fn a_failed_value_needs_no_valid_text_but_keeps_to_the_ceiling() {
         use commonfabric_core_ir::plan::UnavailableReason;
@@ -358,8 +454,7 @@ mod tests {
             (SinkClass::Style, true, true),
             (SinkClass::BlobSource, true, true),
             (SinkClass::Url, true, false),
-            (property("url"), true, false),
-            (property("avatar"), true, false),
+            (property("message"), true, false),
             // Without its claim the component could show any author's text.
             (property("requiredTextIntegrity"), false, false),
             (property("data-ui-action"), false, false),
