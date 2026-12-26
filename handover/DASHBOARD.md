@@ -1,15 +1,17 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 10:35 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `9f0e5467bc` (**12 PRs merged today!**) · **Live on Watershed (`toolshed`):** `ee344685b8`
+> **Last updated:** 2026-12-26 11:15 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `5252810365` (**13 PRs merged today!**) · **Live on Watershed (`toolshed`):** `ee344685b8`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (12 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (`9f0e5467bc`, skips unrelated pages!).
-> - **In complete run `51963995219` right now:** **`#11512`** + **`#11541`** (**`lunch-poll` 10-visitor vote 1,729 -> 469 rows, -72.9%!** — `clippy` & `previous deployment` already green!).
-> - **Finished & Queued for next complete runs:**
->   - **W13 (`#11543`, `codex/perf-consolidate-metadata`, `a986931fc4` — CI + Cubic running, 0 failures so far!):** **Across all 27 `bench-pages`, opens dropped 58% in rows and presses dropped 64% in rows!** (27/27 opens lower, 57/57 nonzero presses lower, 0 regressions: `counter` open **327 → 134** / press **22 → 13**, `two-sleeves` **367 → 156** / **49 → 16**, `topics` **338 → 145** / **28 → 21**, **`lunch-poll` 10-visitor press 1,729 → 196 & 1,732 → 200**; WASM 640,507 B!).
->   - **W2 (`#11393`, `#11387`, `#11389` — 15–26% fewer instructions/press, CI + Cubic green):** `#11393` (`6742ed2b1c`, browser fuel bug fixed!, WASM 655,100 B), `#11387` (`f3dd6c1a1d`, +71 B), `#11389` (`cd9389a253`, +2,019 B). *Note: `#11533` raised `main` WASM to 653,892 B (ceiling 655,360 B), so `#11393`+`#11387` fit now and `#11389` needs ~2 KB WASM trim.*
+> - **Merged today (13 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (skips unrelated pages), **`#11512`** (`5252810365`, `rows-of-short-lists` count & `needs.rs` — passed complete run `51963995219`!).
+> - **Passed complete run `51963995219`, merging next:** **`#11541`** (**`lunch-poll` 10-visitor vote 1,729 -> 469 rows, -72.9%** — resolved 1-file merge with `#11351`, waiting on PR CI to squash-merge!).
+> - **In solo complete run `51971225670` right now:** **`#11237`** (`f148d17783`, LIFE-99 server recompile — CI + Cubic green, 0 open comments).
+> - **Queued for next joint complete run:**
+>   - **W13 (`#11543`, `5bb016b3ee`, Cubic P2 fixed & replied):** **Across all 27 `bench-pages`, opens dropped 58% in rows and presses dropped 64% in rows!** (`counter` open **327 → 134** / press **22 → 13**, `two-sleeves` **367 → 156** / **49 → 16**, `topics` **338 → 145** / **28 → 21**, **`lunch-poll` 10-visitor press 1,729 → 196 & 1,732 → 200**; WASM 640,507 B!).
+>   - **W11/W15 (`#11542`, `934feaca7f`, CI + Cubic green, `CLEAN`, 0 open comments):** FabriChat "Shared pieces" & "Attach a piece" (`PLAN.md` §6.1).
+>   - **W2 (`#11393`, `#11387`, `#11389` — 15–26% fewer instructions/press, CI + Cubic green):** `#11393` (`6742ed2b1c`, browser fuel bug fixed!, WASM 655,100 B), `#11387` (`f3dd6c1a1d`, +71 B), `#11389` (`cd9389a253`, +2,019 B — waits for W16 WASM trim).
 >   - **W11 (`#11460`, CI + Cubic green):** `8c871328ea` (specs#178/#179 clause release, `SPEC-PENDING` removed, WASM 639,882 B).
-> - **Running (4 slots, launching W16 now):** **W10** (`#11237` CLEAN at `f148d17783` + `#11226`), **W12** (`#11294` + `#11519`), **W14** (fixing `#11540` + `#11187`/`#11301`), **W15** (`#11542` 2 Cubic fixes + `#11348` SIDE-553 compose-once speed PR).
+> - **Running (5 slots):** **W10** (`#11226`), **W12** (`#11294` + `#11519`), **W14** (fixing `#11540` + `#11187`/`#11301`), **W15** (`#11348` SIDE-553 compose-once speed PR), **W16** (`codex/trim-browser-wasm` + `codex/keep-view-results` Place 2).
 
 ---
 
@@ -431,10 +433,10 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Evaluator steps + cheaper style check + repaint changed parts | **CI + Cubic Green (W2)** | `#11393` (`6742ed2b1c`, fuel bug fixed!), `#11387` (`f3dd6c1a1d`), `#11389` (`cd9389a253`, needs ~2 KB WASM headroom) | **15–26% fewer instructions** on every button press on the heaviest pages |
 | Wake spaces without decoding old sources / every stored plan | **Merged (`63f0e82768`, `662a5ac6ec`)** | **`#11400`, `#11402`** | Cold spaces open much faster without scanning historical save sources or unrelated plans |
 | Multi-condition filter via single index | **In Progress (W12, unblocked by `#11534`!)** | `#11519` | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
-| Local clicks for short lists & text fields (`show-changes-at-once`) | **PRs Ready (W6)** | `#11512` (CI+Cubic green) + **`#11540`** (Step 1, Cubic green) | **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`**; unlocks Step 2 for Habit Tracker, Topics, Two Sleeves |
+| Local clicks for short lists & text fields (`show-changes-at-once`) | **`#11512` Merged (`5252810365`); `#11540` W14** | **`#11512`** (`5252810365`), **`#11540`** (Step 1) | **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`**; unlocks Step 2 for Habit Tracker, Topics, Two Sleeves |
 | Don't load every card on card-list press + per-user page compute + list sharing | **`#11490`, `#11509`, `#11351` Merged; `#11294` W12** | **`#11490`** (`4e710bed33`), **`#11509`** (`3837154aeb`), **`#11351`** (`9f0e5467bc`), `#11294` | **`#11509` cuts 100-page latency 68% (294 -> 94 ms) & RSS 56% (336 -> 149 MiB)**; **`#11351` skips unrelated pages**; `#11294` cuts 100-card `hit` **2,456 -> 31 `rows_read` (-98.7%)** |
 | Compose each linked instance once per read (SIDE-553) | **In Progress (W15)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
-| Skip old text edits on page load / press (`keep-view-results`) | **Next (Wave 2)** | `claude/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
+| Skip old text edits on page load / press (`keep-view-results`) | **In Progress (W16)** | `codex/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
 | Faster index rebuilds, append position, saves during imports | **Next (Wave 2)** | `#10976`, `#11448`, `#11266`, `keep-append-position`, `one-change-entry` | 10× faster text-index rebuild, 3× faster list appends after edits, unblocked saves during imports |
 | New structural perf fixes from `bench-pages` (multi-visitor fan-out, 322-row load floor, 51-row PerSession floor, SIDE-428/426) | **`#11541` in complete run; `#11543` CI running (W13)** | **`#11541`** (`98cdee3a50`), **`#11543`** (`a986931fc4`) | **`#11543` cuts 58% of open rows & 64% of press rows across all 27 pages** (`counter` 327→134/22→13, `two-sleeves` 367→156/49→16, `lunch-poll` 10-visitor **1,729→196**!); `#11541` cuts multi-visitor fan-out 73% |
 | Cache immutable plans in browser | **Waiting on Q7** | `#11373` | Cuts repeat page-load wire bytes by ~71% |
@@ -464,7 +466,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
 | Homes with private rows take releases again | **Merged (`359b99f234`)** | **`#11434`** | Unstuck pre-Dec-23 Homes and lets future upgrades add indexes/fields to private lists; **unblocks `#11226`!** |
-| Server recompiles refused/outdated stored plans (LIFE-99) | **In Progress (W10)** | `#11237` (Berni approved) | Existing spaces keep opening seamlessly when server/verifier versions advance |
+| Server recompiles refused/outdated stored plans (LIFE-99) | **In solo complete run `51971225670`** | **`#11237`** (`f148d17783`, CI+Cubic green) | Existing spaces keep opening seamlessly when server/verifier versions advance |
 | Browser-created Homes auto-update + Proposals CI check | **Next (Wave 2)** | `claude/updates-compare-ci-browser-homes`, `...-proposals-rows` | Browser-created Homes automatically receive updates just like CLI-created Homes |
 | `"never-relax"` upgrade guard + save after instance removal | **After `#11226`/`#11237`** | `#11257`, `claude/save-after-removal` | Authors/owners can forbid runtime updates from loosening labels; deleted instances stop blocking saves |
 | Lookup repair & 1-day deleted-field recovery + SHOW-57 recompile | **After `#11226`/`#11237`** | `claude/rule-of-the-last-version`, `claude/keep-deleted-fields`, `claude/recompile-for-marked-changes` | Accidental field deletions stay recoverable for ~1 day; existing spaces automatically get 34–65% compiler speedups |
@@ -517,7 +519,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
-| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **CI + Cubic Green (W11)** | **`#11542`** (`29b54e6678`, 25/25 CI, 9 Chrome tests) | Users can attach, share, view, and remove live pieces from Home in an empty FabriChat room; queued for next complete run |
+| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **CI + Cubic Green (`CLEAN`, queued for complete run)** | **`#11542`** (`934feaca7f`, 0 open comments, 9 Chrome tests) | Users can attach, share, view, and remove live pieces from Home in an empty FabriChat room; queued for next complete run |
 | `CF_CHECK_LOADS=1` comparison fixes + hanging `gesture_delivery` test diagnosis | **Planned** | `PLAN.md` §6 Faults | Makes load-check verification trustworthy on `main` and ensures no server rate-limit hang hits users |
 | Remaining ~25 showcase gaps (`plan-showcase.md` §2) | **Planned** | Various | Every real-world showcase pattern works cleanly end-to-end |
 | Review findings sweep (54 high, 312 medium, 353 low) | **High alongside speed; Med/Low after** | `tmp/row-review/REPORT.md` | Systematically burns down remaining runtime edge cases after speed goals are hit |
