@@ -29,10 +29,7 @@ impl<'a> Lower<'a, '_> {
                     .is_none()
             {
                 let message = "Return the verb that `once` calls from the pattern";
-                return Err(match self.issue_site(id) {
-                    Some((file, span)) => self.graph.error(&file, span, "LANG-136", message),
-                    None => Error::error("", "LANG-136", message),
-                });
+                return Err(self.issue_error(id, message));
             }
             // A rule runs its query without arguments.
             let mut queries = self.plan.queries.iter().rev().filter(|(query, q)| {
@@ -45,11 +42,17 @@ impl<'a> Lower<'a, '_> {
                 Error::error("", "PLAN-105", "Use the issued value in a projection")
             })?;
             if !self.plan.issue_scope_allows(q, scope) {
-                return Err(Error::error(
-                    "",
-                    "LANG-136",
-                    "An issue cannot read session or presence fields. Use PerUser for user fields",
-                ));
+                let message = match self.instance_field(q) {
+                    Some(field) => format!(
+                        "`once` and `agent` cannot read `{field}`, because it belongs to another \
+                         instance. Copy the value into a field of this pattern in a handler, and \
+                         read that field."
+                    ),
+                    None => "`once` and `agent` cannot read session or presence fields. They read \
+                             a user field only with `PerUser` around their result type."
+                        .into(),
+                };
+                return Err(self.issue_error(id, &message));
             }
             self.plan.rules.get_mut(&id).unwrap().query = query;
             if let Some((file, span)) = self.issue_site(id).filter(|_| silent) {
@@ -59,6 +62,28 @@ impl<'a> Lower<'a, '_> {
             }
         }
         Ok(())
+    }
+
+    fn issue_error(&self, rule: RuleId, message: &str) -> Error {
+        match self.issue_site(rule) {
+            Some((file, span)) => self.graph.error(&file, span, "LANG-136", message),
+            None => Error::error("", "LANG-136", message),
+        }
+    }
+
+    /// A field that `query` reads from an instance that the pattern was given,
+    /// as `source.title`.
+    fn instance_field(&self, query: &QueryDef) -> Option<&str> {
+        let read = |input: &ViewInput| match input {
+            ViewInput::Binding { input } => Some(input.0),
+            _ => None,
+        };
+        let read: Set<u32> = query.inputs.iter().filter_map(read).collect();
+        let mut names = self.lock.exports.active.iter();
+        let (name, _) =
+            names.find(|(name, id)| name.starts_with("member:") && read.contains(id))?;
+        // The name starts with the pattern.
+        Some(name.split_once('.')?.1)
     }
 
     /// Where the request of `rule` is in the source.
