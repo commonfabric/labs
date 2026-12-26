@@ -119,6 +119,11 @@ type Shown = { kept: string; list: string[]; word: string };
             r#"if (first(text) === "a") word = "x";"#,
             [true, true, false],
         ),
+        // Only the other arm has the list.
+        (
+            r#"if (text === "a") word = "x"; else list.push("b");"#,
+            [true, false, false],
+        ),
         // The function ends here with other values.
         (
             r#"if (text === "a") return { kept, list, word };"#,
