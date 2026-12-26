@@ -10,10 +10,10 @@ use commonfabric_core_kernel::{
     trusted::{Evidence as TemplateEvidence, SessionCrypto, Values},
 };
 use commonfabric_core_store::{
-    binding::{Row, SourceFiles, SourcePlan, Store},
+    binding::{Row, SourceFiles, SourcePlan, Store, thread_io},
     history,
     instances::{Binding, Instance, Labeled, Link, Source},
-    log::{EventOutcome, RefusalReason},
+    log::{EventOutcome, LoggedArgument, RefusalReason},
     schema::{
         Index, RelationKey, Value,
         outcome::{Disposition, ReasonClass},
@@ -1754,6 +1754,57 @@ fn main_value(store: &Store) -> Value {
         .unwrap()
         .read(|s| Ok(s.get(REL, &[10; 32])?.unwrap().fields[&F.0].clone()))
         .unwrap()
+}
+
+/// The list names the position and the time of each batch. It must not read what
+/// the batches hold, which would make its cost grow with the size of the inputs.
+#[test]
+fn a_space_lists_its_history_without_reading_the_inputs_of_its_batches() {
+    const INPUT_BYTES: u64 = 16 * 1024;
+    for batches in [10, 1_000] {
+        let f = Fixture::new(&format!("history-{batches}"));
+        let s = populated(&f);
+        let earlier = s.history(OWNER).unwrap().len() as u64;
+        let mut store = s.into_store().unwrap();
+        let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        for n in 1..=batches {
+            let mut input = event(3_000 + n, WRITER);
+            input.arguments.push(LoggedArgument {
+                value: n.to_le_bytes().repeat(INPUT_BYTES as usize / 8),
+                label: 0,
+            });
+            let options = BatchOptions {
+                coarse_time_ms: 110 + n as i64,
+                ..Default::default()
+            };
+            sequencer
+                .submit(
+                    vec![input],
+                    &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(edit(n as i64)),
+                    options,
+                )
+                .unwrap();
+        }
+        drop(sequencer);
+        let s = SpaceInstance::open(store, false).unwrap();
+        // Opening a connection must not count as a part of the list's reads.
+        s.store().read(|s| s.image_positions()).unwrap();
+
+        let before = thread_io().bytes_read;
+        let history = s.history(OWNER).unwrap();
+        let read = thread_io().bytes_read - before;
+
+        assert_eq!(history.len() as u64, earlier + batches);
+        assert_eq!(
+            history.last(),
+            Some(&HistoryView {
+                position: earlier + batches,
+                time_ms: 110 + batches as i64
+            })
+        );
+        let limit = 64 * 1024 + batches * INPUT_BYTES / 8;
+        assert!(read <= limit, "{batches} batches: {read} bytes read");
+    }
 }
 
 #[test]

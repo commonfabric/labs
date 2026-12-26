@@ -1153,16 +1153,17 @@ impl SpaceInstance {
         Ok(self.admin.instances.values().copied().collect())
     }
 
+    /// Lists the retained batches. Reads only the header of each, not its
+    /// inputs or changes.
     pub fn history(&self, actor: PrincipalId) -> Result<Vec<HistoryView>> {
         self.owner(actor)?;
         Ok(self.store.read(|s| {
             let head = s.image_positions()?;
             (log::history_floor(s)?.max(1)..=head.batch)
                 .map(|position| {
-                    let record = log::read_batch(s, head.generation, position)?.ok_or(INVALID)?;
                     Ok(HistoryView {
                         position,
-                        time_ms: record.header.coarse_time_ms,
+                        time_ms: log::batch_time(s, position)?,
                     })
                 })
                 .collect()
