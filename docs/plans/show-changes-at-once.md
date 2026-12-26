@@ -190,11 +190,12 @@ A reconnect tells the server the position of the page. That position
 cannot tell it whether an earlier frame replaced rows with a window.
 Where the choice can vary, the server sends a fresh first message.
 
-A scan of the in-memory table visits at most 51 slots. If it cannot
-finish there, the server seeks the instance's rows by owner in the store.
-A configured collection in a directory can have several authors as owners,
-so it retains its window. A sibling instance's size cannot change the
-choice.
+A scan of the in-memory table visits at most 51 slots. If the scan
+cannot finish there, an ordinary root keeps its window. For an instance
+added to a directory, the server can instead seek that instance's rows
+by owner in the store. A configured collection in a directory can have
+several authors as owners, so it keeps its window without a scan. A
+sibling instance's size cannot change the choice.
 
 The limit across the page is 50 rows and 512 KiB of decoded field values.
 Positions start at zero and have no gaps. A large value or an unreadable
