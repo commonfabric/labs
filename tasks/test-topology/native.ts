@@ -104,6 +104,8 @@ export const COMPILER_TESTS: Readonly<Record<string, readonly string[]>> = {
     "base/api/cfc-authoring.ts",
     "base/api/cfc.ts",
     "base/pattern-language/src/",
+    "runtime/client/src/bindings/controls.ts",
+    "runtime/client/src/bindings/tabs.ts",
     "runtime/client/src/render/sinks.ts",
     "runtime/ui/src/v2/row-components.ts",
   ],
