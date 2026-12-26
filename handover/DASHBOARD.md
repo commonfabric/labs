@@ -1,14 +1,14 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 06:56 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `99936dd98e` (**merged:** `#11483`, `#11434`, `#11535`!) · **Live on Watershed (`toolshed`):** `f5e9057905`
+> **Last updated:** 2026-12-26 07:32 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `99936dd98e` (**merged:** `#11483`, `#11434`, `#11535`!) · **Live on Watershed (`toolshed`):** `f5e9057905`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
 > - **Merged today:** **`#11483`** (`7189613415`, SIDE-551), **`#11434`** (`359b99f234`, Homes w/ private rows upgrade again — unblocks `#11226`!), **`#11535`** (`99936dd98e`, branch-page declared-fields privacy fix).
-> - **In complete run `51941322405` right now (5 PRs):** **`#11400`**, **`#11402`**, **`#11511`** (WASM -357 B), **`#11534`** (`sorted-window`: 2,001 -> 1 row), **`#11538`** (`typed-field-check`: 20,004 -> 10,004 rows/keystroke).
-> - **W8 — Done (queued for next complete run, all 4 CI + Cubic green, 0 open comments, clean join on `99936dd98e`):**
->   - **`#11294`** (`b63f17ca31`): **At 100 title cards, `hit` dropped from 2,456 -> 31 `rows_read` (-98.7%) and 642 -> 33 `writer_rows_read` (-94.9%)!**
->   - **`#11187`** (`b74c55766d`, 6.1 Services by name, 148 tests, WASM 640,507 B), **`#11301`** (`a5e24da850`, SIDE-178/202, 18 tests), **`#11398`** (`05a957c141`, SIDE-332, 34 tests, WASM 641,087 B).
-> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W6** (`#11512` + `show-changes-at-once` Step 1), **W7** (`#11490`/`#11351`/`#11509`), **W9** (`bench-pages` row-load profiling + structural perf fix), **W10** (`#11237` LIFE-99 recompile + `#11226` stricter labels / followed-release privacy fix).
+> - **In complete run `51941322405` (5 PRs — 5/7 parts passed, only `browser 1/2` & `2/2` left):** **`#11400`**, **`#11402`**, **`#11511`** (WASM -357 B), **`#11534`** (`sorted-window`: 2,001 -> 1 row), **`#11538`** (`typed-field-check`: 20,004 -> 10,004 rows/keystroke). `clippy`, `previous deployment`, `rust 1/2`, `servers` green; `rust 2/2` clean (only the 2 known `main` `CF_CHECK_LOADS=1` failures).
+> - **Queued for next complete run (7 PRs CI green, clean join on `99936dd98e`):**
+>   - **W8 (`#11294`, `#11187`, `#11301`, `#11398`):** `#11294` cuts 100-card `hit` **2,456 -> 31 `rows_read` (-98.7%)** & **642 -> 33 `writer_rows_read` (-94.9%)**; 6.1 Services by name + SIDE-178/202 + SIDE-332.
+>   - **W7 (`#11490`, `#11351`, `#11509`):** `#11509` cuts 100-page update latency **68% (294 -> 94 ms)** and RSS **56% (336 -> 149 MiB)** at 10,000 rows; `#11490` 10k-row save 111 -> 104.5 ms; `#11351` skips unrelated pages.
+> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W6** (`#11512` + `show-changes-at-once` Step 1), **W9** (`bench-pages` row-load profiling + structural perf fix), **W10** (`#11237` LIFE-99 recompile + `#11226` stricter labels), **W11** (`#11460` specs#178/#179 kernel rule + FabriChat Shared pieces §6.1). Disk: 69 GB free.
 
 ---
 
@@ -425,7 +425,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Wake spaces without decoding old sources / every stored plan | **CI + Cubic Green (W3)** | `#11400`, `#11402` | Cold spaces open much faster without scanning historical save sources or unrelated plans; queued for next complete run |
 | Multi-condition filter via single index | **Next (Wave 2)** | `#11519` (builds on `#11534`) | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
 | Local clicks for short lists & text fields (`show-changes-at-once`) | **Next (Wave 2)** | `#11512` -> Step 1 | Turns **`local: false` -> `local: true`** on ~70% of pages (`counter`, `topics`, `habit-tracker`, `two-sleeves`) so clicks feel instant |
-| Don't load every card on card-list press + per-user page compute | **#11294 CI+Cubic Green (W8); others W7** | `#11294` (`b63f17ca31`), `#11490`, `#11351`, `#11509` | **`#11294` slashes 100-card `hit` from 2,456 -> 31 `rows_read` (-98.7%) and 642 -> 33 `writer_rows_read` (-94.9%)**; `#11351`/`#11509` stop recomputing unrelated users' pages |
+| Don't load every card on card-list press + per-user page compute + list sharing | **All 4 CI Green (W8 & W7)** | `#11294` (`b63f17ca31`), `#11490` (`4aca11078c`), `#11351` (`7159f98237`), `#11509` (`39f6be28a9`) | **`#11294` slashes 100-card `hit` 2,456 -> 31 `rows_read` (-98.7%)**; **`#11509` cuts 100-page latency 68% (294 -> 94 ms) & RSS 56% (336 -> 149 MiB)**; `#11351` skips unrelated pages |
 | Compose each linked instance once per read (SIDE-553) | **Next (Wave 2)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
 | Skip old text edits on page load / press (`keep-view-results`) | **Next (Wave 2)** | `claude/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
 | Faster index rebuilds, append position, saves during imports | **Next (Wave 2)** | `#10976`, `#11448`, `#11266`, `keep-append-position`, `one-change-entry` | 10× faster text-index rebuild, 3× faster list appends after edits, unblocked saves during imports |
@@ -444,7 +444,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Verifier rejects answer handlers that can act (SIDE-538) | **CI + Cubic Green (W3)** | `#11511` (`43bd839952`, WASM -357 B) | Ensures answer receivers cannot execute unintended side effects; queued for next complete run |
 | Stricter labels on save & followed-release delete | **In Progress (W10, unblocked by `#11434`!)** | `#11226` | Authors can tighten a field's privacy and retroactively protect stored rows and branches |
 | Removed member can no longer press (SIDE-443, High) | **Next (Wave 2)** | `#11283`, `#11326`, `claude/role-list-with-11200` | Revoking someone from a space immediately cuts off their presses |
-| Release removes clause only when all alternatives released (specs#178/179) | **Next (Wave 2)** | `#11460` | Brings kernel in sync with merged `specs#178`/`#179` (`1ff59ebb`) and drops `SPEC-PENDING` |
+| Release removes clause only when all alternatives released (specs#178/179) | **In Progress (W11)** | `#11460` | Brings kernel in sync with merged `specs#178`/`#179` (`1ff59ebb`) and drops `SPEC-PENDING` |
 | Withheld field withholds only itself (change 1.5 + SIDE-437 + 1.6) | **Waiting on `top/5046` & `#11531`** | `#11165`, `claude/first-text`, `#11336` | One private field never blanks an entire page, card, or copy button; defaults show cleanly until written |
 | Layer plans Steps 0–7 (~106 unstarted changes across plans 1–15, updated by `#11539`) | **Planned (`#11539` docs open)** | Read `claude/plans-second-look` until `#11539` merges: `3.8` moved to step 6 (prereq for `9.5`); 12 new changes (`1.9`–`1.11`, `2.6`, `3.11`, `4.7` after `13.1`, `5.12`, `7.7`, `8.12`, `13.11`, `14.5` & `15.8` unblocked); 11 expanded changes (`1.3`, `2.2`, `6.7`, `8.7`, `8.11`, `9.2`, `9.8`, `10.4`, `10.5`, `11.8`, `15.3`); Dec 26 "Drop the check" ruling removes invitation source-label refusals (`11.8`/`11.10`, needs specs PR D before `11.8`) | Removes all remaining wrong-layer refusals and brings the entire runtime in line with `#11111` without breaking invitations or cross-space file/value passing |
 | Cross-server row, position hiding | **Waiting on Q6, Q12** | `#11362`, `#11164` | Closes remaining federation-handle and mutation-count leaks |
@@ -510,7 +510,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
-| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **Next (Wave 2/3)** | New PR (one stored list, add/remove verbs, Home picker, empty-room browser test) | Users can actually attach, share, view, and remove pieces in FabriChat instead of empty/mock-only cards |
+| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **In Progress (W11)** | `codex/fabrichat-shared-pieces` (one stored list, add/remove verbs, Home picker, empty-room browser test) | Users can actually attach, share, view, and remove pieces in FabriChat instead of empty/mock-only cards |
 | `CF_CHECK_LOADS=1` comparison fixes + hanging `gesture_delivery` test diagnosis | **Planned** | `PLAN.md` §6 Faults | Makes load-check verification trustworthy on `main` and ensures no server rate-limit hang hits users |
 | Remaining ~25 showcase gaps (`plan-showcase.md` §2) | **Planned** | Various | Every real-world showcase pattern works cleanly end-to-end |
 | Review findings sweep (54 high, 312 medium, 353 low) | **High alongside speed; Med/Low after** | `tmp/row-review/REPORT.md` | Systematically burns down remaining runtime edge cases after speed goals are hit |
