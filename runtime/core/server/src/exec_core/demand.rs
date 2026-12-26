@@ -1003,7 +1003,8 @@ pub(crate) fn input_views(plan: &ExecutablePlan, root: ViewId) -> Option<BTreeSe
     (reads_rows || collections && reads_members()).then_some(views)
 }
 
-pub(super) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
+/// Adds every identifier in `value`: those of rows, and those of instances.
+pub(crate) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
     match value {
         Stored::Ref(id) => {
             ids.insert(*id);

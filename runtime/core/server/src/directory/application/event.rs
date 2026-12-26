@@ -2615,8 +2615,19 @@ impl Execution<'_> {
             };
             argument.and_then(|argument| {
                 let ty = definition.argument_row_type;
-                let targets = client::event_relations(plan, ty, argument)?;
-                super::cursor::handler(plan, handler, targets)
+                let mut rows = std::collections::BTreeSet::new();
+                client::visit_event_rows(plan, ty, argument, |row| {
+                    rows.insert(*row.id.as_bytes());
+                })?;
+                // A control can belong to a row that its argument omits.
+                // Its ID alone gives no relation to load for may_name_owner.
+                if let Input::Verb(_, message, ..) = input
+                    && let Some(owner) = message.owning_row.as_deref()
+                    && !rows.contains(owner)
+                {
+                    return None;
+                }
+                super::cursor::handler(plan, handler, rows)
             })
         };
         let mut projection = match direct {

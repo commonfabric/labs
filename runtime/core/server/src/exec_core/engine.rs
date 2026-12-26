@@ -662,12 +662,15 @@ impl ExecSpaceCore {
     }
 
     /// Promotes a relation once on the read that needs its complete contents.
-    /// An index-only demand leaves the relation in the durable index.
+    /// An index-only demand leaves the relation in the durable index. Of the
+    /// relations that its rows can reference, the ones that `scans` accepts are
+    /// loaded with it, because several can load at the same time.
     pub(crate) fn directory_root(
         &mut self,
         store: &Store,
         plan: &ExecutablePlan,
         relation: RelationId,
+        scans: impl Fn(RelationId) -> bool,
         at: &image::Positions,
     ) -> HostResult<(image::Root, commonfabric_core_store::binding::Work)> {
         // Administrative commits and source replacement have no row report.
@@ -685,12 +688,15 @@ impl ExecSpaceCore {
         let image = self.image.as_mut().ok_or("Missing directory image")?;
         let mut work = commonfabric_core_store::binding::Work::default();
         if image.sequenced().relation(key(plan, relation)).is_none() {
+            let mut relations = [relation].into();
+            demand::include_targets(plan, &mut relations);
+            relations.retain(|&r| r == relation || scans(r));
             work = world::promote_counted(
                 &self.bindings.publication.dependencies,
                 image,
                 store,
                 plan,
-                [relation].into(),
+                relations,
             )?;
             self.bindings.publish(image.sequenced());
         }

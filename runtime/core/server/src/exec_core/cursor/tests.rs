@@ -133,10 +133,13 @@ fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
             plan,
             Some(lock().as_bytes()),
             Default::default(),
+            Default::default(),
             configured,
             true,
+            &Default::default(),
         )
         .unwrap()
+        .relations
     };
     assert!(!read(&plan, false).contains(&REL));
     let value = TypeId(plan.types.len() as u32);
@@ -211,20 +214,42 @@ fn a_missing_effect_query_prevents_a_selective_load() {
 fn an_unresolved_row_reference_prevents_a_selective_load() {
     let mut plan = fixture();
     plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
-    assert!(verb(&plan).unwrap().relations.contains(&REL));
+    assert!(verb(&plan).unwrap().references.contains(&REL));
     plan.relations.clear();
     assert!(verb(&plan).is_none());
 }
 
 #[test]
 fn a_missing_lock_cannot_identify_the_singletons() {
-    assert!(scanned(&fixture(), None, Default::default(), false, true).is_none());
+    assert!(
+        scanned(
+            &fixture(),
+            None,
+            Default::default(),
+            Default::default(),
+            false,
+            true,
+            &Default::default()
+        )
+        .is_none()
+    );
 }
 
 #[test]
 fn an_invalid_lock_cannot_identify_the_singletons() {
     for bad in [&b"{}"[..], &[255]] {
-        assert!(scanned(&fixture(), Some(bad), Default::default(), false, true).is_none());
+        assert!(
+            scanned(
+                &fixture(),
+                Some(bad),
+                Default::default(),
+                Default::default(),
+                false,
+                true,
+                &Default::default()
+            )
+            .is_none()
+        );
     }
 }
 
@@ -265,7 +290,18 @@ fn interface(source: CollectionSource) {
         interface: InterfaceId(0),
         fields: Default::default(),
     };
-    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false, true).is_none());
+    assert!(
+        scanned(
+            &plan,
+            Some(lock().as_bytes()),
+            [REL].into(),
+            Default::default(),
+            false,
+            true,
+            &Default::default()
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -298,12 +334,74 @@ fn a_borrowed_collection_always_loads_its_rows() {
 }
 
 #[test]
-fn an_argument_target_overrides_an_append() {
-    let plan = fixture();
-    let names = handler(&plan, HANDLER, [REL].into()).unwrap();
+fn a_handler_can_read_a_selection_supplied_by_the_tab() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, handler, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
+interface Item {title: string}
+interface State {items: Default<Item[], []>; selected?: PerSession<Item>; said: Default<string, "">}
+const tell = handler<void, State>((_, s) => {s.said = s.selected?.title ?? "none";});
+export const Feed = pattern((s: PatternState<State>) => ({tell: tell(s), said: s.said}));
+"#,
+    );
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    let tell = HandlerId(lock.handlers.active["entry#tell"]);
+    let named = handler(&plan, tell, Default::default()).unwrap();
+    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
+    assert!(load.scan(items, false));
+}
+
+#[test]
+fn an_argument_target_is_read_beside_an_append() {
+    let mut plan = fixture();
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
+    let names = handler(&plan, HANDLER, [[7; 32]].into()).unwrap();
     let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
-    assert!(load.scan(REL, false));
-    assert!(load.appends.is_empty());
+    assert!(!load.scan(REL, false));
+    assert!(load.appends.contains(&REL));
+    assert!(load.referenced.contains(&REL));
+    assert_eq!(load.arguments, [[7; 32]].into());
+}
+
+#[test]
+fn an_already_loaded_note_still_brings_in_the_item_it_references() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface Item {title: string}
+interface Note {about: Item}
+interface State {items: Default<Item[], []>; notes: Default<Note[], []>; selected?: Note}
+export const Feed = pattern((s: PatternState<State>) => ({title: s.selected?.about.title}));
+"#,
+    );
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    let notes = RelationId(lock.relations.active["entry#Feed.notes"]);
+    let names = Named::rows(Default::default());
+    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), names, None).unwrap();
+    let selected = *load.singletons.first().unwrap();
+    let referring = |relation: RelationId, field: &str, id, target| {
+        let mut row = empty([id; 32], [1; 32], 0, &[]);
+        row.fields.insert(
+            lock.fields[&relation.0].active[field],
+            Value::Ref([target; 32]),
+        );
+        ConfirmedRow {
+            relation,
+            row: row.into(),
+        }
+    };
+    let mut rows = vec![
+        referring(selected, "selected", 1, 2),
+        referring(notes, "about", 2, 3),
+    ];
+    load.include_references(&mut rows, |relation, id| {
+        assert_eq!(*id, [3; 32]);
+        Ok((relation == items).then(|| empty(*id, [1; 32], 0, &[]).into()))
+    })
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2].relation, items);
+    assert_eq!(rows[2].row.id, [3; 32]);
 }
 
 fn window() -> SortedWindow {
@@ -327,6 +425,8 @@ fn a_mixed_template_needs_a_bounded_order_for_each_collection() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        references: Default::default(),
+        arguments: Default::default(),
         evaluates: true,
     };
     assert!(!named.independent_windows());
@@ -348,6 +448,8 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
+        references: Default::default(),
+        arguments: Default::default(),
         evaluates: true,
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
@@ -531,8 +633,10 @@ fn a_missing_relation_has_no_source_summary() {
             &fixture(),
             Some(lock().as_bytes()),
             [RelationId(42)].into(),
+            Default::default(),
             false,
-            true
+            true,
+            &Default::default(),
         )
         .is_none()
     );
@@ -994,6 +1098,149 @@ export const Feed = pattern((s: PatternState<State>) => {{
         let loaded = named.windows.get(&items).and_then(|window| window.rows);
         assert_eq!(loaded, rows, "{value}");
     }
+}
+
+#[test]
+fn a_window_whose_rows_are_mapped_first_loads_only_them() {
+    for (maps, rows) in [
+        (".map(i => ({rank: i.rank, n: 0}))", Some(3)),
+        (
+            ".map(i => ({rank: i.rank * 2, n: 1})).map(i => ({rank: i.rank, n: i.n + 1}))",
+            Some(3),
+        ),
+        (".map(i => ({rank: i.rank, n: s.items.length}))", None),
+        (
+            ".map(i => ({rank: i.rank, n: s.items.filter(j => j.rank > i.rank).length}))",
+            None,
+        ),
+    ] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type Default}} from "@commonfabric/pattern-language";
+interface State {{ items: Default<{{rank: number}}[], []> }}
+export const Feed = pattern((s: PatternState<State>) => ({{
+  [UI]: <main>{{s.items.toSorted((a,b) => b.rank-a.rank).slice(0,3)
+    {maps}.map(i => <p>{{i.rank}} {{i.n}}</p>)}}</main>
+}}));"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        let loaded = named.windows.get(&items).and_then(|window| window.rows);
+        assert_eq!(loaded, rows, "{maps}");
+    }
+}
+
+#[test]
+fn a_map_with_a_captured_input_between_maps_keeps_the_full_scan() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern, UI, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface State {items: Default<{at: number; title: string}[], []>; suffix: Default<string, "!">}
+export const Feed = pattern((s: PatternState<State>) => ({
+  [UI]: <main>{s.items.toSorted((a,b) => b.at-a.at).slice(0,3)
+    .map(i => i.title).map(title => title+s.suffix).map(title => <p>{title}</p>)}</main>
+}));
+"#,
+    );
+    let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+    let items = RelationId(lock.relations.active["entry#Feed.items"]);
+    let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+    assert!(!named.windows.contains_key(&items));
+    assert!(plan.interface.index_reads.is_empty());
+}
+
+#[test]
+fn a_window_and_a_selected_title_load_only_the_window_and_the_chosen_row() {
+    for (extra, scan) in [("", false), ("<b>{s.items.length}</b>", true)] {
+        let (plan, lock) = compile(&format!(
+            r#"
+import {{pattern, UI, type PatternState, type PerUser, type Default}} from "@commonfabric/pattern-language";
+interface Item {{title: string; at: number}}
+interface State {{items: Default<Item[], []>; selected: PerUser<Item | undefined>}}
+export const Feed = pattern((s: PatternState<State>) => ({{
+  [UI]: <main><i>{{s.selected?.title}}</i>{extra}
+    {{s.items.toSorted((a,b) => b.at-a.at).slice(0,20).map(i => <p>{{i.title}}</p>)}}
+  </main>
+}}));"#
+        ));
+        let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
+        let items = RelationId(lock.relations.active["entry#Feed.items"]);
+        let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
+        assert_eq!(named.independent_windows(), !scan, "{extra}");
+        let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
+        assert_eq!(load.scan(items, false), scan, "{extra}");
+        assert_eq!(load.referenced.contains(&items), !scan, "{extra}");
+        if !scan {
+            assert_eq!(load.windows[&items].rows, Some(20));
+            assert_eq!(load.scanned, load.singletons);
+            check_selected_row(&plan, &lock, items, &load);
+        }
+    }
+}
+
+/// Counts the work of following the selection separately from reading the
+/// twenty rows of the window. The titles together exceed 32 MiB.
+fn check_selected_row(plan: &ExecutablePlan, lock: &PlanLock, items: RelationId, load: &Loaded) {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(plan).unwrap();
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: items,
+    };
+    let indexes = store.indexes(key).unwrap();
+    let fields = &lock.fields[&items.0].active;
+    let id = |n: u64| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&n.to_be_bytes());
+        bytes
+    };
+    let title = |n: u64| Value::text(&format!("{n:017000}").as_str().into());
+    for start in (0..2000).step_by(100) {
+        store
+            .write(|w| {
+                for n in start..start + 100 {
+                    let mut row = empty(id(n), [1; 32], 0, &indexes);
+                    row.occurrence = Some(n.to_be_bytes().to_vec());
+                    row.fields.insert(fields["at"], Value::number(n as f64));
+                    row.fields.insert(fields["title"], title(n));
+                    w.upsert(key, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let selected = *load.singletons.first().unwrap();
+    let mut input = empty([3; 32], [2; 32], 2, &[]);
+    input.fields.insert(
+        lock.fields[&selected.0].active["selected"],
+        Value::Ref(id(7)),
+    );
+    let mut rows = vec![ConfirmedRow {
+        relation: selected,
+        row: input.into(),
+    }];
+    let follow = |store: &Store, rows: &mut Vec<ConfirmedRow>| {
+        let (_, work) = store
+            .read_counted(|s| {
+                load.include_references(rows, |relation, id| {
+                    assert_eq!(relation, items);
+                    Ok(s.get(key, id)?.map(Into::into))
+                })
+            })
+            .unwrap();
+        work.rows_decoded
+    };
+    assert_eq!(follow(&store, &mut rows), 1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].row.fields[&fields["title"]], title(7));
+    // A target already present in the page needs no second read.
+    assert_eq!(follow(&store, &mut rows), 0);
+    assert_eq!(rows.len(), 2);
+    assert!(store.write(|w| w.delete(key, &id(7))).unwrap());
+    rows.truncate(1);
+    assert_eq!(follow(&store, &mut rows), 0);
+    assert_eq!(rows.len(), 1);
 }
 
 /// The lock names a presence relation by its storage, and not by the scope

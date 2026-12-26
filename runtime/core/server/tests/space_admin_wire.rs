@@ -7618,3 +7618,6 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
     server.stop().await;
 }
+
+#[path = "support/referenced_rows.rs"]
+mod referenced_rows;
