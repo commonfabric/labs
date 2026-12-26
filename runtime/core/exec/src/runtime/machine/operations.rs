@@ -657,7 +657,7 @@ impl Machine<'_, '_, '_> {
                                 .ok_or_else(Failure::invalid_plan)?;
                             let budget = self.fuel.remaining();
                             let mut remaining = budget;
-                            let result = if let Some(source) = source {
+                            let result = if let Some(Ok(source)) = source {
                                 let result = source.call(
                                     self.environment,
                                     contract,
@@ -672,16 +672,14 @@ impl Machine<'_, '_, '_> {
                                 self.overlay.reads.read_member(handle, plain);
                                 result.map(|answer| (answer.value, answer.bytes))
                             } else {
+                                let window = kind == LibraryOpId::MEMBER_WINDOW;
                                 let slot = (handle, interface, Some(field));
-                                let plain = world.plain_members.contains(&slot);
+                                // A query can have the number of a field.
+                                let plain = window && world.plain_members.contains(&slot);
                                 self.overlay.reads.read_member(handle, plain);
-                                let array = world
-                                    .member_values
-                                    .get(&slot)
-                                    .filter(|_| kind == LibraryOpId::MEMBER_WINDOW);
+                                let array = world.member_values.get(&slot).filter(|_| window);
                                 let Some(array) = array else {
                                     // An instance without values has no queries either.
-                                    let window = kind == LibraryOpId::MEMBER_WINDOW;
                                     let slot = (handle, interface, window.then_some(field));
                                     let name = if window {
                                         contract.outputs.get(&field).map(|o| &o.name)
@@ -689,10 +687,12 @@ impl Machine<'_, '_, '_> {
                                         let query = contract.queries.get(&ExportQueryId(field.0));
                                         query.map(|q| &q.name)
                                     };
-                                    return self.missing_member(
-                                        world.member_unavailable.get(&slot),
-                                        name.map(|name| &name.current),
-                                    );
+                                    let status = match source {
+                                        Some(Err(status)) => Some(status),
+                                        _ => world.member_unavailable.get(&slot),
+                                    };
+                                    return self
+                                        .missing_member(status, name.map(|name| &name.current));
                                 };
                                 crate::eval::member::window(
                                     array,
@@ -1479,7 +1479,10 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Value> {
         use crate::{
-            outbox::native::{self, Request},
+            outbox::{
+                derived::request_fuel,
+                native::{self, Request},
+            },
             requests::{Asked, Reply},
         };
         use commonfabric_core_ir::identity::Id;
@@ -1538,6 +1541,7 @@ impl Machine<'_, '_, '_> {
                 Ok(key) => {
                     let asked = Asked {
                         rule,
+                        fuel: request_fuel(&request.bytes),
                         response: Id::from_bytes(key.row_id(self.environment.identity)),
                         key,
                         rows: selected,

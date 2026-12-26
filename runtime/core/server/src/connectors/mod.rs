@@ -206,6 +206,24 @@ impl UnsentRequests {
     }
 }
 
+#[test]
+fn unsent_requests_are_bounded_separately_for_each_instance() {
+    let unsent = UnsentRequests::default();
+    let instance = [1; 32];
+    for n in 0..UnsentRequests::LIMIT {
+        let mut response = [0; 32];
+        response[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        assert!(unsent.insert(instance, response));
+    }
+    let next = [1; 32];
+    assert!(!unsent.insert(instance, next));
+    assert!(!unsent.contains(&instance, &next));
+    assert!(unsent.insert([2; 32], next));
+    unsent.remove(&instance, &[0; 32]);
+    assert!(unsent.insert(instance, next));
+    assert!(unsent.contains(&instance, &next));
+}
+
 /// Names in the log why a service gets no request.
 pub(crate) fn note_refusal(service: &str, reason: &str) {
     let service: String = service.chars().take(100).collect();

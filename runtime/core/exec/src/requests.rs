@@ -98,6 +98,8 @@ pub struct Asked {
     pub rule: RuleId,
     pub key: DerivedRequestKey,
     pub response: Id,
+    /// The fuel the rule needs to store this request.
+    pub fuel: u64,
     /// The caller arguments of the rule's query.
     pub rows: Vec<RowKey>,
     /// The stored row whose projection asked.

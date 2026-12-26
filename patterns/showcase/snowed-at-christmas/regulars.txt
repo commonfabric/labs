@@ -1,0 +1,62 @@
+# What the regulars of the pub in Holmsby remember, in the order in which they
+# wrote it down. The people and their memories are invented.
+#
+# sign  | name | year of birth
+# week  | name | first day of the week | warmth, or - | snow, or - | text
+# christmas and winters | name | answer | text
+# doubt | name | first day of the week
+#
+# Warmth, snow and answers are steps of the scales in words.ts.
+sign | Ragnhild | 1978
+sign | Dag | 1959
+sign | Solveig | 1951
+sign | Unni | 1963
+sign | Bjarne | 1955
+sign | Torfinn | 1948
+sign | Aslaug | 1957
+sign | Kjell | 1961
+sign | Gerd | 1953
+sign | Leif | 1950
+sign | Ines | 1982
+sign | Petter | 1999
+week | Dag | 1978-12-23 | - | 4 | Snow up to the window sill. My father climbed out through the kitchen window to get the herring.
+week | Solveig | 1978-12-23 | - | 2 | Over the shoes. I swept the step with the flour brush. At the window sill I would have used a shovel, Dag.
+week | Unni | 1978-12-23 | 2 | - | Rain, all week. And Dag was in Las Palmas that Christmas. I fed his cat.
+week | Dag | 1966-02-10 | 0 | - | The harbor froze and we walked to the lighthouse. The keeper gave us cocoa and told us to walk back faster.
+week | Dag | 1969-07-22 | 5 | - | The summer of the moon landing. We swam every day until our lips were blue.
+week | Unni | 1969-07-22 | 4 | - | Nobody swam. We sat inside in our shirtsleeves and watched the moon on the neighbors' television.
+week | Dag | 1962-12-23 | - | 3 | Up to the knees. I was three, so these were small knees.
+week | Torfinn | 1963-01-13 | 0 | - | The ferry stood still for three weeks and my father was at home. Nobody talks about that part.
+week | Gerd | 1975-07-15 | 4 | - | Our wedding. The sun shone and everyone danced in shirtsleeves.
+week | Leif | 1975-07-15 | 3 | - | Our wedding. It was cold and I wore two shirts. I have never told Gerd.
+week | Solveig | 1969-12-23 | - | 2 | Over the shoes on Christmas Eve and gone by New Year. It is in the bakery's book, between the flour and the eggs.
+week | Torfinn | 1965-12-23 | - | 4 | Up to the window sill. We lived in a cellar then.
+week | Aslaug | 1965-12-23 | - | 2 | Over the shoes. Father let me hold the ruler.
+week | Bjarne | 1987-01-13 | 0 | - | I drove the Volvo across the harbor on a bet. Arvid saw it from his window and never said a word.
+week | Solveig | 1987-01-13 | 0 | - | So cold that the dough would not rise. I took it to bed with me for two nights.
+week | Aslaug | 1987-01-13 | 0 | - | Father had the flu and did not go out once. He was proud that he still never missed a reading.
+doubt | Bjarne | 1987-01-13
+doubt | Aslaug | 1987-01-13
+week | Dag | 1989-12-23 | - | 2 | Over the shoes. I know because I lost one on the way home from the pub and found it in March.
+week | Bjarne | 1989-12-23 | 3 | 0 | Green and mild. Dag lost his shoe in a puddle.
+week | Dag | 1981-05-12 | - | 1 | Snow on the seventeenth of May. The brass band played until the tuba froze.
+week | Bjarne | 1981-12-23 | - | 5 | Over the door handle. I dug my way down to the door, and it was the neighbor's.
+week | Kjell | 1981-12-23 | - | 3 | Up to the knees. I will argue about this one until I close the pub.
+week | Unni | 1986-06-23 | 3 | - | Midsummer in a wool sweater. We stood very close to the bonfire and called it romantic.
+week | Torfinn | 1970-03-17 | 2 | - | Fog and raincoats. I sailed to Little Holm and back and never saw Little Holm.
+week | Torfinn | 1979-02-03 | 0 | - | Ice in the harbor. The passengers got out and pushed.
+week | Solveig | 1975-08-05 | 5 | - | We swam after work, all four of us from the bakery. The water was as warm as the beer.
+week | Bjarne | 1997-08-05 | 5 | - | We swam at midnight. So did the Volvo, but only up to the axles.
+week | Kjell | 1999-12-30 | 2 | - | Midnight in raincoats, holding sparklers that would not light. The computers were fine.
+week | Petter | 2006-12-23 | - | 0 | Bare ground. I got a sled.
+week | Unni | 2009-12-23 | - | 2 | Over the shoes. Mother said it was nothing compared with 1978. Mother was also in Las Palmas in 1978.
+week | Ines | 2009-12-16 | 0 | - | My first winter here. The sea was hard. I called my mother in Porto and she told me to sleep more.
+week | Ines | 2010-01-13 | 0 | - | Everyone told me that this was nothing. I wore two coats to bed.
+week | Dag | 2010-01-13 | 1 | - | A little frost on the nets. People have become soft.
+week | Ines | 2010-07-08 | 3 | - | They told me that it was summer. I wore a sweater and I was right.
+week | Petter | 2010-12-23 | - | 3 | Up to the knees. I was eleven and I had long legs.
+week | Solveig | 2012-02-03 | 0 | - | Frozen out to the second buoy. The young people took photographs of it.
+week | Petter | 2018-07-22 | 5 | - | We swam every day. The old people told us that 1969 was warmer.
+week | Ragnhild | 2026-11-18 | 2 | - | Raincoat weather. I am the keeper now, so I wrote this down before I looked.
+christmas | Kjell | 2 | About half. It depends on who is at the bar.
+winters | Kjell | 1 | One degree, perhaps. I only notice it in the heating bill.

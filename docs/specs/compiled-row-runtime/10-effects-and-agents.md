@@ -313,13 +313,15 @@ declares one.
   expires. One without a reserved attempt is then canceled in the same way. A
   consumer reads a stored answer also when a new request could not be sent.
   A page and the rule that sends its requests each compute the request. A
-  page can have more fuel than the rule, whose budget also pays one unit for
-  each byte of the request. If the rule cannot make the request, nothing is
-  stored and the page reads an error. The other requests of the page are
-  sent. Each new evaluation of the page asks again. A request over the rate,
-  or one whose rule could not read a source, stays pending and is tried again
-  in the next interval. A rule that reads a request that cannot be made
-  reads it as pending.
+  page can have more fuel than the rule. Storing a request costs one unit for
+  the row and one per byte. If that exceeds the rule's entire budget and no
+  response is stored, the page reads `Unsent` without using a rate slot.
+  For other failures to store a request, the server remembers up to 256 per
+  instance for one hour in memory. The page reads `Unsent` for these and can
+  still show pending for further failures. Each new evaluation tries again.
+  Other requests can proceed. A request over the rate or waiting for a busy
+  source is tried again in the next interval. A rule that reads an unsent
+  request sees it as pending.
 - **EFFECT-75.** The result of `fetch` for a GET is a record with the `status`,
   `ok`, which is true for a status from 200 to 299, the body as `text`, and
   `headers`. A response of any status is a result. The results of `fetchText`
@@ -823,6 +825,41 @@ to them.
   the hash, the media type, the size, and a time at which it lapses. The
   response is the same in bytes and in what it does whether or not the
   store already held those bytes.
+- **EFFECT-76.** A client may instead give the server the web address of a
+  picture, in the body of a request that is authenticated as an upload is.
+  The server downloads the picture, stores it as an upload of the session's
+  principal, and returns a receipt as for an upload. The receipt's code also
+  covers that the server downloaded the file, so the label of the stored
+  picture says so (LABEL-105).
+  - A person and a session that acts for one may both make the request. The
+    owner ruled on 2026-12-25 that an agent's request for a picture is treated
+    as its request for text. An agent chooses the address itself and could
+    write into it what it has read. As for text, that is checked where the
+    agent runs: a tool of the harness that asks for this download has the
+    destination `open-internet` in its profile entry, so AGENT-56 applies to
+    it as to `web_fetch`. No tool of the harness asks for it yet. **The server
+    makes no such check**, since it does not know what the agent has read. The
+    host lets no pattern supply the address (CLIENT-92).
+  - The server checks the role before it resolves the address, and again before
+    it stores the file.
+  - The request is a GET with no cookie, credential, referrer or body, over
+    HTTP or HTTPS. Its `User-Agent` is the same for every person and server.
+    The server resolves the host itself, refuses the address unless every
+    answer is a public address that is on none of its own networks, and
+    connects to the answer it checked. It does the same for each redirect,
+    and follows at most five.
+  - The server reads no more than one file's size allows, and stops after 30
+    seconds or when the session closes. It makes one such request at a time
+    for a principal, and at most 16 at a time in all. A name lookup that the
+    operating system cannot stop counts until it ends.
+  - The bytes decide whether the reply is a picture, and which media type the
+    file has. PNG, JPEG, GIF and WebP are pictures here. SVG is not, because
+    an SVG document can hold text and script. The type that the reply
+    declares decides nothing.
+  - A refusal says whether the reply was too large or was no picture. It
+    gives one answer for an address that is not public, a host that does not
+    answer, and a reply with an error status. No event, label or log has the
+    address, and the response does not repeat it.
 - **EFFECT-58.** An event's argument of type `BlobRef` that a client
   supplies carries a receipt. Admission verifies the receipt's code, and
   that it names this space and the acting principal and has not lapsed.
@@ -1044,6 +1081,15 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   A page that shows a file of another space gives its bytes to a reader
   with a role in both spaces, and refuses a reader without one in the
   other space.
+  A writer has the server add a picture by its address, and its event stores
+  the file that a second member fetches. The label of the stored picture says
+  that it is from the web, and no part of it is the address. An address on the
+  server's own machine or a private network, one that redirects there, a reply
+  over the size bound, a reply that is not a picture, and a reply with an error
+  status each store nothing, and the server connects to no address that is
+  not public. The server makes no request for a `reader`, or while it already
+  makes one for the same principal. It makes one for a session that acts for a
+  writer.
 
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
@@ -1138,6 +1184,10 @@ supplier's integrity counted.
   person who created the instance. Change 2a of
   [the plan for services](../../plans/runtime-layers/06-services.md) counts
   the request for the person whose page is open.
+- **What an agent writes into a web address.** What an agent has read should
+  mark what it writes, so that the server can compare an address that the
+  agent writes with the open internet itself. This is one piece of work for
+  text and for pictures (EFFECT-23, EFFECT-76), and neither waits for it.
 - **Read-only access to SQLite for connectors.** A connector may need to
   read a space's data from outside the engine. If it does, it reads a
   snapshot through an interface that enforces labels, and never the store's

@@ -20,7 +20,7 @@ use commonfabric_core_exec::{
     eval::{Evaluator, constant_datum},
     outbox::{
         DerivedRequestKey, DerivedRequests, OutboxCheck, PayerConfig, SinkSpec,
-        derived::{Binding, Demand, DerivedFailure, Site, request_digest},
+        derived::{Binding, Demand, DerivedFailure, Site, request_digest, request_fuel},
         native,
     },
     requests::{Asked, Classes, Host},
@@ -426,8 +426,7 @@ impl Activation {
                 }
                 let mut request = native::Request::encode(payload, &mut viewer.labels)
                     .ok_or(ReasonClass::Invalid)?;
-                // The commit charges one unit for the row and one for each byte.
-                if request.bytes.len() as u64 >= whole {
+                if request_fuel(&request.bytes) > whole {
                     return Err(ReasonClass::Invalid);
                 }
                 request.label = record.label.clone();
@@ -989,8 +988,18 @@ impl Host for Requests {
         world: &World,
         labels: &LabelDictionary,
     ) -> Result<(), &'static str> {
-        if let Err(error) = &self.sponsor(asked.rule)?.asks {
+        let sponsor = self.sponsor(asked.rule)?;
+        if let Err(error) = &sponsor.asks {
             return Err(error);
+        }
+        // A stored answer takes precedence. Without one, a request that can
+        // never fit needs neither a rate slot nor a remembered failure.
+        if asked.fuel > sponsor.budget.fuel {
+            if self.waits.get() {
+                return Ok(());
+            }
+            crate::connectors::note("A page request exceeds the fuel of its rule".into());
+            return Err("Unsent");
         }
         let over_rate = if self.waits.get() {
             Ok(())
@@ -1012,7 +1021,7 @@ impl Host for Requests {
             .and_then(super::bindings::portable)
             .ok_or("Denied")?;
         let admitted = self.reserve(asked.rule, &asked.key, world);
-        let budget = &self.sponsor(asked.rule)?.budget;
+        let budget = &sponsor.budget;
         if budget.effects == 0 {
             return admitted;
         }

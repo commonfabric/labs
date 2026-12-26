@@ -48,6 +48,11 @@ pub fn embedding_parameters(model: [u8; 32], dimension: usize) -> Vec<u8> {
     [&model[..], &(dimension as u64).to_be_bytes()].concat()
 }
 
+/// A demand rule pays for one response row and each byte of the request.
+pub fn request_fuel(payload: &[u8]) -> u64 {
+    1 + payload.len() as u64
+}
+
 /// The binding includes canonical model parameters, including vector dimension.
 /// Length framing separates the parameters from the connector's payload.
 pub fn request_digest(sink: SinkId, parameters: &[u8], payload: &[u8]) -> [u8; 32] {
@@ -461,7 +466,7 @@ impl DerivedRequests {
         now_ms: u64,
     ) {
         let digest = request_digest(self.binding.sink_id, &self.binding.parameters, &payload);
-        let fuel = 1 + payload.len() as u64;
+        let fuel = request_fuel(&payload);
         self.track(
             demand,
             Input {

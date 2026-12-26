@@ -8,9 +8,6 @@ import {
   handler,
   type InstanceRef,
   isReady,
-  isRefused,
-  isUnavailable,
-  type Members,
   myRole,
   pattern,
   type PatternState,
@@ -23,19 +20,19 @@ import {
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import type { EditorSlot, LiveRoom } from "./adapter.tsx";
+import type { EditorSlot } from "./adapter.tsx";
 import {
   displayName,
   type ProfileView,
   viewDisplayName,
 } from "./profile-view.ts";
 import {
-  beginStart,
   type Conversation,
   created,
   moveShortcut,
   outcomes,
   type Proposal,
+  reserveProposal,
   selection,
   type Starts,
 } from "./starts.ts";
@@ -43,7 +40,6 @@ import {
 /** The source instance and lock IDs belong to the same installed room plan. */
 interface Manager extends Starts {
   editor?: EditorSlot;
-  linked: Members<LiveRoom>;
   root: string;
 
   /** Number of the room's `firstTitle` input, which takes the typed name. */
@@ -92,9 +88,7 @@ const prepare: (s: Draft) => Verb<Start> = handler<RequiresOwner<Start>, Draft>(
       title === "" || recipient === issuer ||
       (direct && recipient === undefined)
     ) throw new Error("Name the group or choose a direct chat recipient.");
-    const old = s.proposals.at(0);
-    if (old !== undefined) s.proposals.remove(old);
-    const session = beginStart(s);
+    const session = reserveProposal(s);
     s.proposals.push({ title, direct, recipient, session });
     s.prepared = true;
   },
@@ -137,7 +131,7 @@ export const FabriChatManager = pattern(
     const title = s.name;
     const peer = s.recipient;
     const recipient = peer ?? viewer;
-    const proposal = s.prepared ? s.proposals.at(0) : undefined;
+    const proposal = s.prepared ? s.proposals.at(-1) : undefined;
     const move = moveShortcut(s);
     const results = outcomes(s.requests, s.startSession);
     const selected = selection(s.rooms, s.selected, results.at(0));
@@ -180,18 +174,6 @@ export const FabriChatManager = pattern(
                   )}
                 </div>
               ))}
-              {s.linked.map((room) =>
-                isRefused(myRole(room)) || isUnavailable(room.title)
-                  ? <p>Chat unavailable.</p>
-                  : (
-                    <details>
-                      <summary>
-                        <a href={room}>{room.title}</a> · {myRole(room)}
-                      </summary>
-                      {room}
-                    </details>
-                  )
-              )}
               <h3>Offered</h3>
               {isReady(s.offers) &&
                 s.offers.filter((offer) => offer.note.startsWith("cf://")).map((

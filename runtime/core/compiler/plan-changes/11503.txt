@@ -1,0 +1,1 @@
+A handler looks up a row whose optional reference a test found present, instead of reading the list.

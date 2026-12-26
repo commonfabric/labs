@@ -15,12 +15,16 @@ mod socket;
 
 #[path = "support/bundle.rs"]
 mod bundle;
+#[path = "support/collection_reads.rs"]
+mod collection_reads;
 #[path = "support/gesture.rs"]
 mod gesture;
 #[path = "gesture_delivery/missed_changes.rs"]
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/private_conditions.rs"]
+mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/tab_lists.rs"]
@@ -457,6 +461,44 @@ async fn a_button_in_a_part_sends_the_name_that_the_part_looks_up() {
     app.shutdown().await;
 }
 
+/// A handler takes the selection of an editor whole, or single fields of it.
+#[tokio::test]
+async fn a_handler_bound_without_an_arrow_gets_the_selection() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type Text, UI,
+} from "@commonfabric/pattern-language";
+type Selection = {
+  detail: { from: number; to: number; version: number; hasUnconfirmedBefore: boolean };
+};
+type Note = { body: Default<Text, "abc">; shown: Default<string, "nothing"> };
+const select = handler<Selection, Pick<Note, "shown">>(({ detail }, s) => {
+  const { from, to, version, hasUnconfirmedBefore } = detail;
+  s.shown = `${from} to ${to} of ${version}, ${hasUnconfirmedBefore}`;
+});
+const end = handler<{ to: number }, Pick<Note, "shown">>(({ to }, s) => {
+  s.shown = `up to ${to}`;
+});
+export default pattern((s: PatternState<Note>) => ({
+  [UI]: <div>
+    <cf-code-editor $value={s.body} oncf-selection-change={select(s)}/>
+    <cf-code-editor
+      $value={s.body}
+      oncf-selection-change={(e) => end(s)({ to: e.detail.to })}
+    />
+    <h4>{s.shown}</h4>
+  </div>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    let detail = json!({"from": 1, "to": 3, "version": 7, "hasUnconfirmedBefore": true});
+    for (editor, shown) in ["1 to 3 of 7, true", "up to 3"].into_iter().enumerate() {
+        let select = on("cf-code-editor", "cf-selection-change", detail.clone());
+        app.fire(0, select.nth(editor)).await;
+        assert_eq!(app.view(0).one("h4").text, shown);
+    }
+    app.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_child_reads_the_rows_that_a_stored_list_names() {
     let source = r#"
@@ -625,6 +667,35 @@ export const Board = pattern((s: PatternState<State>) => ({
     check(&app, "3", "1");
     app.reload(1).await;
     check(&app, "3", "1");
+    app.shutdown().await;
+}
+
+/// The child's handler gets the object with the event, since no field stores it.
+#[tokio::test]
+async fn a_child_handles_an_object_that_its_page_writes() {
+    let source = r#"
+import {
+  type Default, handler, pattern, type PatternState, type PerSession, UI,
+} from "@commonfabric/pattern-language";
+type Both = { title: string; price: string };
+interface State { title: Default<string, "Pear"> }
+interface Part { both: Both; presses: PerSession<Default<number, 0>> }
+const use = handler<{ both: Both }, Pick<Part, "presses">>(({ both }, s) => {
+  if (both.title === "Pear" && both.price === "x") s.presses += 1;
+});
+const Pair = pattern((s: PatternState<Part>) => ({
+  [UI]: <div>
+    <button onClick={() => use(s)({ both: s.both })}>Use</button>
+    <h4>{`${s.both.title} ${s.both.price} ${s.presses}`}</h4>
+  </div>,
+}));
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <main><Pair both={{ title: s.title, price: "x" }} /></main>,
+}));"#;
+    let mut app = Harness::install(compile(source), &[1]).await;
+    assert_eq!(app.view(0).one("h4").text, "Pear x 0");
+    app.fire(0, click("Use")).await;
+    assert_eq!(app.view(0).one("h4").text, "Pear x 1");
     app.shutdown().await;
 }
 
@@ -1449,6 +1520,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let [_, source] = draft_pages();
     let mut app = Harness::install(compile(&source), &[1]).await;
     app.fire(0, edit("Bread")).await;
+    assert!(has_text(&app.resumed_values(0).unwrap(), "Bread"));
     let save = app.submit(0, click("Save draft"));
     app.lose_reply(&save).await;
     assert_eq!(app.view(0).one("span").text, "");
@@ -1456,7 +1528,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
     let kept = app.resumed_values(0).unwrap();
-    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
+    assert!(!has_text(&kept, "Bread"), "{kept:?}");
     app.shutdown().await;
 }
 
@@ -3457,25 +3529,6 @@ export default pattern((s: PatternState<State>) => {{ {body} }});
     )
 }
 
-/// How long a page can go without an update while it waits for answers. Many
-/// tests run at the same time, so this is much longer than an update takes.
-const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// Counts the requests by their state, and the answers that no commit has taken
-/// yet. The server can have the store open.
-fn stored_requests(root: &std::path::Path) -> Vec<(String, i64)> {
-    use rusqlite::{Connection, OpenFlags};
-
-    let store = installed::path(root, 7);
-    let store = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let count = "SELECT 'requests in state ' || state, count(*) FROM outbox GROUP BY state
-        UNION ALL SELECT 'waiting answers', count(*) FROM outbox_responses
-            JOIN events USING (ingress) WHERE outcome IS NULL";
-    let mut query = store.prepare(count).unwrap();
-    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
-    rows.unwrap().collect::<Result<_, _>>().unwrap()
-}
-
 /// Returns the size of each commit that sent requests, in commit order.
 fn request_commits(
     root: &std::path::Path,
@@ -3662,17 +3715,7 @@ async fn answers_for_a_viewer(count: usize) -> Vec<usize> {
                 .unwrap();
             let mut shown = BTreeSet::new();
             while shown.len() < if click == 1 { count } else { 1 } {
-                let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
-                let Ok(update) = update.await else {
-                    panic!(
-                        "No update for {LONGEST_WAIT:?} after click {click}. The page shows {} \
-                         answers, the service got {} prompts, and the store has {:?}",
-                        shown.len(),
-                        prompts.lock().unwrap().len(),
-                        stored_requests(dir.path())
-                    )
-                };
-                let ServerMessage::Frame(frame) = update else {
+                let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
                     panic!("Expected an update")
                 };
                 let prompts = prompts.lock().unwrap();
@@ -3718,7 +3761,7 @@ export default pattern((s: PatternState<State>) => ({
     <button onClick={fill(s)}>Fill</button>
     <button onClick={shorten(s)}>Shorten</button>
     {s.asks.map(ask => {
-      const answer = generateText({ prompt: ask.text });
+      const answer = generateText({ prompt: ask.text, maxRequests: 2 });
       return <p>{answer.pending ? "waiting" : answer.error ?? answer.result}</p>;
     })}
   </div>,
@@ -3728,14 +3771,22 @@ export default pattern((s: PatternState<State>) => ({
 /// text changes. The other rows get their answers.
 #[tokio::test]
 async fn a_request_that_its_rule_cannot_store_reads_as_an_error() {
-    exercise_long_request(LONG_REQUEST).await;
+    exercise_long_request(LONG_REQUEST, &compile(LONG_REQUEST)).await;
 }
 
-/// The queue sends the updates of a page with an editor.
+/// A small request can cost the rule too much to compute. The page with an
+/// editor gets the error through the queue when the rule reports the failure.
 #[tokio::test]
 async fn a_page_with_an_editor_reads_the_error_of_an_unsent_request() {
+    use commonfabric_core_ir::plan::{encode_executable, executable_hash};
+
     let mut source = LONG_REQUEST.to_owned();
     for (from, to) in [
+        (r#""\u0001".repeat(170000)"#, r#""very long text""#),
+        (
+            "prompt: ask.text, maxRequests: 2",
+            "prompt: ask.text.length > 10 ? ask.text.repeat(2000).slice(0, 1) : ask.text, maxRequests: 3",
+        ),
         ("import { ", "import { type Text, "),
         (
             "type State = { ",
@@ -3746,24 +3797,34 @@ async fn a_page_with_an_editor_reads_the_error_of_an_unsent_request() {
         assert_eq!(source.matches(from).count(), 1, "{from}");
         source = source.replace(from, to);
     }
-    exercise_long_request(&source).await;
+    // Repeating the text costs 28,000 units, but the prompt has one byte.
+    let mut compiled = compile(&source);
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let rule = plan
+        .rules
+        .values_mut()
+        .find(|rule| matches!(rule.trigger, RuleTrigger::Demand { .. }))
+        .unwrap();
+    rule.budget.fuel = 10_000;
+    compiled.plan_hash = executable_hash(&plan).unwrap().0;
+    compiled.plan_bytes = encode_executable(&plan).unwrap();
+    exercise_long_request(&source, &compiled).await;
 }
 
-async fn exercise_long_request(source: &str) {
+async fn exercise_long_request(source: &str, compiled: &CompiledPlan) {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{HandlerId, PlanHash};
     use commonfabric_core_server::{launch, protocol::ServerMessage};
     use futures_util::SinkExt;
     use tokio_tungstenite::tungstenite::Message;
 
-    let compiled = compile(source);
     let dir = tempfile::tempdir().unwrap();
     let DemandServer {
         ready,
         task,
         service,
         ..
-    } = serve_demand(dir.path(), source, &compiled, "model").await;
+    } = serve_demand(dir.path(), source, compiled, "model").await;
     let launch::Ready {
         address: addr,
         stop,
@@ -3785,12 +3846,13 @@ async fn exercise_long_request(source: &str) {
         let event = Message::Binary(Core::encode_event(&event).unwrap().into());
         browser.send(event).await.unwrap();
         while !texts.is_empty() {
-            let update = tokio::time::timeout(LONGEST_WAIT, socket::receive(&mut browser));
-            let update = update.await;
-            let update = update.unwrap_or_else(|_| panic!("The page never shows {texts:?}"));
-            let ServerMessage::Frame(frame) = update else {
-                panic!("Expected an update")
+            let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+                panic!("Expected an update with {texts:?}")
             };
+            // The long request must leave room for both short ones.
+            if click == 1 {
+                assert!(!frame.deltas.iter().any(|d| has_text(&d.delta, "Budget")));
+            }
             texts.retain(|text| !frame.deltas.iter().any(|d| has_text(&d.delta, text)));
         }
     }
