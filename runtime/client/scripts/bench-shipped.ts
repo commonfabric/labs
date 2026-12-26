@@ -233,6 +233,8 @@ async function measure(page: Page, home: string, board: string, room: string) {
     discussions.push({ title, replies });
   }
   console.error("Seeded discussions", discussions);
+  // A press on a reviewed control counts when the page has stood for 500 ms.
+  const look = () => page.waitForTimeout(500);
   await page.goto(room);
   const send = page.getByRole("button", { name: "Send", exact: true });
   const draft = page.locator("footer cf-textarea textarea");
@@ -243,6 +245,7 @@ async function measure(page: Page, home: string, board: string, room: string) {
   for (let i = 1; i <= 100; i++) {
     const text = "Baseline " + i;
     await compose(text);
+    if (i === 1) await look();
     await send.click();
     await page.locator("article").getByText(text, { exact: true }).waitFor();
     await settled();
@@ -292,6 +295,7 @@ async function measure(page: Page, home: string, board: string, room: string) {
   for (let i = 0; i <= iterations; i++) {
     const text = "Measured " + i;
     await compose(text);
+    if (!i) await look();
     await send.evaluate(
       (node, text) => (window as ScreenProbe).arm(node, { text }),
       text,
