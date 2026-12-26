@@ -121,16 +121,34 @@ fn the_values_of_a_row_stay_public_beside_a_statement_on_public_values() {
     }
 }
 
-/// A fault: no label requires that `rank` is private here. Whether the row ends
-/// depends on public data only, but the branch label also has the private values
-/// that were computed before that statement. It should be `[true, false]`.
+/// Whether the row ends depends on public data only here, so the values stay
+/// public, also if private ones stand before that statement. A list that such a
+/// statement reads can need a private value.
 #[test]
-fn a_statement_on_public_values_after_a_private_one_takes_too_much() {
-    let item = "const rank = size(t.rank); const word = kind(t.text); check(String(t.rank)); return <div><b>{rank}</b><i>{word}</i></div>;";
-    for text in ["a", "z"] {
-        let columns = shown(item, text);
-        let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
-        assert_eq!(public, [false, false], "{text}");
+fn a_statement_on_public_values_after_a_private_one_takes_nothing_away() {
+    let private = "const rank = size(t.rank); const word = kind(t.text);";
+    for (statements, open) in [
+        ("check(String(t.rank));", true),
+        ("if (t.rank > 9) throw new Error(\"a\");", true),
+        ("const names = [rank]; named(names); check(rank);", true),
+        ("check(String(t.rank)); check(word);", false),
+        (
+            r#"const names: string[] = [rank]; const low = when(t.text, names); named(names);"#,
+            false,
+        ),
+        (
+            r#"const seen = new Set<string>(); seen.add(word); if (seen.size > 2) throw new Error("a");"#,
+            false,
+        ),
+    ] {
+        let item = format!(
+            "{private} {statements} return <div><b>{{rank}}</b><i>{{word}}</i><cf-copy-button text={{String(t.rank)}} /></div>;"
+        );
+        for text in ["b", "z"] {
+            let columns = shown(&item, text);
+            let public: Vec<_> = columns.iter().map(|(_, public)| *public).collect();
+            assert_eq!(public, [open, false, open], "{statements} {text}");
+        }
     }
 }
 
@@ -296,14 +314,20 @@ fn a_property_moves_beside_a_loop_that_fills_a_collection() {
             "String(t.rank)",
             ("3", true),
         ),
-        // The loop or a function in it can end the row.
+        // The loop or a function in it can end the row. It then runs first, and
+        // the property stays public if the loop reads public data only.
         (
             r#"for (const one of names) if (one === "") throw new Error("a");"#,
             "String(t.rank)",
-            ("3", false),
+            ("3", true),
         ),
         (
             "for (const one of names) { check(one); seen.add(one); }",
+            "String(t.rank)",
+            ("3", true),
+        ),
+        (
+            "for (const one of [t.text]) { check(one); seen.add(one); }",
             "String(t.rank)",
             ("3", false),
         ),

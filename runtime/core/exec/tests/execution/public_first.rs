@@ -177,6 +177,15 @@ fn a_property_costs_the_same_wherever_it_stands() {
         .map(|parts| cost(&format!("return <div>{}</div>;", parts.concat())));
     assert_eq!(after, before);
 
+    let statements = ["const word = kind(t.text);", "check(String(t.rank));"];
+    let [after, before] = [[0, 1], [1, 0]].map(|order| {
+        let statements = order.map(|at| statements[at]).concat();
+        cost(&format!(
+            "{statements} return <div><i>{{word}}</i>{copy}</div>;"
+        ))
+    });
+    assert_eq!(after, before);
+
     // Nothing under the condition is private, so it is not split.
     let [with, without] = ["cf-copy-button text", "p title"].map(|property| {
         cost(&format!(
