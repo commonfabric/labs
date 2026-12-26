@@ -162,7 +162,15 @@ with it.
   unchanged pattern fails the same check. A lock can list an input for the
   response of a request that is not a dialog, `response:` and the request's
   name, which the compiler does not make. The input keeps its number while
-  the source has a request of that name.
+  the source has a request of that name. A contract with another pattern,
+  such as the type of an `InstanceRef`, is named by a hash of its fields, so
+  its name changes with them, and with those of a contract inside it. Where
+  one such name is gone and one is new, the new contract takes the identifier
+  of the earlier one, which stored references have. That holds also where the
+  source replaced one contract by an unrelated one. What the contract declares
+  goes with it by name. Where more names are gone or new, the compiler asks
+  which contract continues which (LIFE-3). It asks about contracts and about
+  other names apart, because neither can continue the other.
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
@@ -637,7 +645,17 @@ The instructions, by group:
   label. The representation has no field that says so, and the rule of the
   reference interpreter, that the branch label never shrinks (D12), is the
   only rule for the reference interpreter, the executor, and the static
-  flow check (LABEL-31).
+  flow check (LABEL-31). In a view, the compiler therefore computes a
+  property that takes public data only before the other expressions of its
+  page or list row, where each value it reads, also in the conditions
+  around it, is public by its declaration. All expressions that use a
+  list, a `Map` or a `Set` need whatever used it up to the last instruction
+  that could change it, or they keep their places. An instruction that
+  could change it makes it unavailable by a failure too (VIEW-79). A
+  property can leave an arm of a condition for a copy of the arm that holds
+  only what it needs, unless both would change a collection from before the
+  condition. Nothing changes its place in a page, a list row or an arm of a
+  condition if a statement there can end the function.
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues

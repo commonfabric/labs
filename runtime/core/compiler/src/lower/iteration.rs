@@ -1352,6 +1352,22 @@ impl<'a> Lower<'a, '_> {
             Some(Binding::EventField(name)) if f.events.contains_key(&name) => f.events[&name].1,
             _ => return Ok(None),
         };
+        // The checker can know that a row is present although its declaration
+        // allows `undefined`. A handler cannot read a wished list, so an optional
+        // reference is not looked up in one.
+        let wished = self.plan.inputs[&self.state[source].input].wish.is_some();
+        let ty = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value }
+                if !wished
+                    && self
+                        .graph
+                        .checked(&f.file, target.get_inner_expression().span())?
+                        .excludes_absence() =>
+            {
+                value
+            }
+            _ => ty,
+        };
         let relation = self.state[source].relation;
         let rel = &self.plan.relations[&relation];
         if !matches!(self.plan.types[ty.0 as usize],TypeDef::Reference{kind:RefKind::RowRef{row_type}} if row_type==rel.row_type)
@@ -1365,7 +1381,8 @@ impl<'a> Lower<'a, '_> {
             rel.policies.existence,
             rel.policies.write_ceiling != rel.policies.declared_floor,
         );
-        let mut probe = self.expr(f, target)?;
+        let probe = self.expr(f, target)?;
+        let mut probe = self.present_or(f, probe, None)?;
         probe.trace.insert(membership);
         f.branch.extend(probe.trace.iter().cloned());
         let found = f.push(
@@ -2391,7 +2408,7 @@ impl<'a> Lower<'a, '_> {
                 let ty = if name == "filter" {
                     array.ty
                 } else {
-                    self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?
+                    self.made(&self.graph.checked(&f.file, c.span)?.clone())?
                 };
                 f.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new())
             }
@@ -2581,6 +2598,30 @@ impl<'a> Lower<'a, '_> {
             f.refresh(&mut result);
         }
         Ok(result)
+    }
+
+    /// Puts the elements of a list one after the other, as a page shows them.
+    /// An element that is absent or `null` adds nothing.
+    pub(super) fn run_together(&mut self, f: &mut Frame, list: Value, item: &Ty) -> Result<Value> {
+        self.graph.budget.charge(&f.file, 64)?;
+        let string = self.ty(TypeDef::String);
+        let nothing = Literal::String { value: "".into() };
+        let between = self.literal(f, TypeDef::String, nothing.clone());
+        let empty = self.constant(string, nothing.clone());
+        let item = item.present();
+        let strings = self.map_values(f, list, string, |this, inner, mut v| {
+            if this.admits_null(v.ty) {
+                v = this.absent_if_null(inner, v)?;
+            }
+            let v = this.map_optional(inner, v, |this, inner, v| match &item {
+                Ty::Array(child, _) => this.run_together(inner, v, child),
+                Ty::Null => Ok(this.literal(inner, TypeDef::String, nothing.clone())),
+                _ => this.stringify(inner, v),
+            })?;
+            this.present_or(inner, v, Some(empty))
+        })?;
+        let values = vec![strings, between];
+        Ok(self.library(f, Op::ArrayJoin, TypeDef::String, values))
     }
 
     // Nested arrays and entry pairs use commas regardless of the outer

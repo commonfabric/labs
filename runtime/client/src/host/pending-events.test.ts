@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -58,6 +59,17 @@ function track(store: PendingEventsStore) {
   events().forEach((event, i) => store.track(event, labels[i]));
 }
 
+function committed(clientEventId: string): EventOutcome {
+  return {
+    kind: "committed",
+    clientEventId,
+    generation: 1n,
+    positions: { space: 1n },
+    result: { kind: "withheld" },
+    minted: [],
+  };
+}
+
 async function sent(store: PendingEventsStore, now = 1) {
   const bytes: Bytes[] = [];
   await store.load();
@@ -104,15 +116,6 @@ describe("pending-events", () => {
       };
       return { queue, flush };
     }
-
-    const committed = (clientEventId: string): EventOutcome => ({
-      kind: "committed",
-      clientEventId,
-      generation: 1n,
-      positions: { space: 1n },
-      result: { kind: "withheld" },
-      minted: [],
-    });
 
     it("sends one more event for each answered one, in order", () => {
       const { queue, flush } = waiting();
@@ -233,6 +236,34 @@ describe("pending-events", () => {
       expect(queue.pending).toBe(true);
     });
 
+    it("sends every event at once on a new connection", () => {
+      const queue = new PendingEvents();
+      const other = { ...burst[0], clientEventId: "ff", space: "ab" };
+      for (const event of [other, ...burst.slice(1, 3)]) queue.add(1, event);
+      const flush = (now: number, paused = new Map()) => {
+        const sent: string[] = [];
+        const retry = queue.flush(now, paused, (bytes) => {
+          const event = decodeClientMessage(bytes);
+          if (event.kind === "event") sent.push(event.clientEventId);
+          return true;
+        });
+        return { sent, retry };
+      };
+      const busy = (retryAfterMs: number) =>
+        queue.settle([{ kind: "busy", clientEventId: "ff", retryAfterMs }], 1);
+      flush(1);
+      busy(300_000);
+      queue.disconnect([]);
+      queue.resend();
+      expect(flush(2).sent).toEqual(["ff", ...ids.slice(1, 3)]);
+      queue.resend();
+      const paused = new Map([["ab", new Set([1])]]);
+      expect(flush(3, paused).sent).toEqual(ids.slice(1, 3));
+      busy(300_000);
+      queue.add(1, burst[3]);
+      expect(flush(4)).toEqual({ sent: [ids[3]], retry: 300_001 });
+    });
+
     it("sends more of the backlog before the tab closes", () => {
       const store = new PendingEventsStore("server", "actor", "tab", storage());
       for (const event of burst) store.track(event, "Type");
@@ -337,6 +368,99 @@ describe("pending-events", () => {
       expect(queries).toEqual([later.clientEventId]);
       expect(problems).toEqual(["unknowable"]);
       expect(writes).toEqual([encodeMessage(branch), encodeMessage(later)]);
+    });
+
+    it("sends the changes of other spaces while one space cannot be opened", async () => {
+      using time = new FakeTime();
+      const queue = new PendingEventsStore("server", "actor", "tab", storage());
+      const [one, , three] = events().map((event) => ({
+        ...event,
+        dependencies: [],
+        evidence: undefined,
+      }));
+      const closed = { ...one, clientEventId: "c1", space: "cc" };
+      const behind = { ...one, clientEventId: "c2", space: "cc" };
+      const open = { ...three, space: "aa" };
+      for (const event of [closed, behind, open]) queue.track(event, "Edit");
+      const flushed: string[] = [];
+      const flush = () => {
+        queue.flush((bytes) => {
+          const event = decodeClientMessage(bytes);
+          if (event.kind === "event") flushed.push(event.clientEventId);
+          return true;
+        }, Date.now());
+      };
+      flush();
+      flushed.length = 0;
+      let opened = false;
+      const asked: string[] = [];
+      await queue.resume(
+        (event) => {
+          asked.push(event.clientEventId);
+          return Promise.resolve(
+            opened || event.space === "aa"
+              ? { kind: "not-recorded", generation: 0n, trimmedBeforeMs: 0n }
+              : { kind: "busy", retryAfterMs: 1000 },
+          );
+        },
+        () => {
+          throw new Error("Nothing has settled");
+        },
+        flush,
+        (error) => {
+          throw error;
+        },
+      );
+      expect(flushed).toEqual([open.clientEventId]);
+      // One answer holds for every change to the space.
+      expect(asked).toEqual(["c1", open.clientEventId]);
+
+      opened = true;
+      await time.tickAsync(999);
+      expect(asked).toHaveLength(2);
+      await time.tickAsync(1);
+      await time.runMicrotasks();
+      expect(asked.slice(2)).toEqual(["c1", "c2"]);
+      expect(flushed).toEqual([open.clientEventId, "c1", "c2"]);
+      queue.stopRecovery();
+    });
+
+    it("asks a closed space again only after its delay, also for another change", async () => {
+      using time = new FakeTime();
+      const queue = new PendingEventsStore("server", "actor", "tab", storage());
+      const [one] = events();
+      for (const clientEventId of ["c1", "c2"]) {
+        const event = { ...one, dependencies: [], evidence: undefined };
+        queue.track({ ...event, clientEventId, space: "cc" }, "Edit");
+      }
+      queue.flush(() => true, Date.now());
+      const asked: string[] = [];
+      await queue.resume(
+        ({ clientEventId }) => {
+          asked.push(clientEventId);
+          // The server still runs the first change. Its space closes then.
+          return Promise.resolve(
+            clientEventId === "c1" && asked.length === 1
+              ? { kind: "admitted" }
+              : { kind: "busy", retryAfterMs: 60_000 },
+          );
+        },
+        () => {
+          throw new Error("Nothing has settled");
+        },
+        () => {},
+        (error) => {
+          throw error;
+        },
+      );
+      expect(asked).toEqual(["c1", "c2"]);
+      await time.tickAsync(59_999);
+      await time.runMicrotasks();
+      expect(asked).toHaveLength(2);
+      await time.tickAsync(1);
+      await time.runMicrotasks();
+      expect(asked).toHaveLength(3);
+      queue.stopRecovery();
     });
 
     it("holds admitted events on reconnect and resumes the same bytes only after a conclusive miss", async () => {
@@ -497,6 +621,80 @@ describe("pending-events", () => {
       ["bytes", "clientEventId", "instance", "label", "space"],
     );
     expect(await sent(open())).toEqual([encodeMessage(events()[2])]);
+  });
+
+  describe("a change behind one that waits (CLIENT-24)", () => {
+    const [join, tick, publish, note] = ["0a", "0b", "0c", "0d"];
+    const all = [join, tick, publish, note];
+
+    /**
+     * A page with four changes of one space. `publish` depends on `join`. The
+     * server answers `join` with `busy`, and sends nothing for the others.
+     */
+    function page(retryAfterMs: number) {
+      const queue = new PendingEvents();
+      const independentOf = [[], [join], [tick], [join, publish]];
+      const add = (id: string, i: number) => {
+        const event = { ...events()[0], clientEventId: id };
+        queue.add(1, event, undefined, undefined, independentOf[i]);
+      };
+      const flush = (now: number) => {
+        const sent: string[] = [];
+        const retry = queue.flush(now, new Map(), (bytes) => {
+          const event = decodeClientMessage(bytes);
+          if (event.kind === "event") sent.push(event.clientEventId);
+          return true;
+        });
+        return { sent, retry };
+      };
+      const busy = (now: number, id = join, delay = retryAfterMs) =>
+        queue.settle([
+          { kind: "busy", clientEventId: id, retryAfterMs: delay },
+        ], now);
+      add(join, 0);
+      expect(flush(0).sent).toEqual([join]);
+      busy(0);
+      all.slice(1).forEach((id, i) => add(id, i + 1));
+      return { queue, flush, busy };
+    }
+
+    it("is sent after five seconds if it can run first", () => {
+      const { queue, flush, busy } = page(30_000);
+      expect(flush(4999)).toEqual({ sent: [], retry: 5000 });
+      expect(flush(5000)).toEqual({ sent: [tick, note], retry: 30_000 });
+      queue.settle([committed(tick), committed(note)], 5100);
+      expect(flush(29_999).sent).toEqual([]);
+      expect(flush(30_000).sent).toEqual([join, publish]);
+      busy(30_100);
+      busy(30_100, publish, 100);
+      expect(flush(30_200)).toEqual({ sent: [], retry: 60_100 });
+      expect(flush(60_100).sent).toEqual([join, publish]);
+    });
+
+    it("keeps its place if the delay is short or nearly over", () => {
+      const short = page(4000);
+      expect(short.flush(3999)).toEqual({ sent: [], retry: 4000 });
+      expect(short.flush(4000).sent).toEqual(all);
+      const late = page(30_000);
+      expect(late.flush(29_001)).toEqual({ sent: [], retry: 30_000 });
+      expect(late.flush(30_000).sent).toEqual(all);
+    });
+
+    it("waits for an earlier one whose result the page has to ask for", () => {
+      const { queue, flush } = page(30_000);
+      queue.hold(join, true);
+      expect(flush(10_000)).toEqual({ sent: [], retry: undefined });
+      queue.hold(join, false);
+      expect(flush(30_000).sent).toEqual(all);
+    });
+
+    it("is not sent twice when the server answers an earlier one again", () => {
+      const { flush, busy } = page(30_000);
+      expect(flush(5000).sent).toEqual([tick, note]);
+      flush(30_000);
+      busy(30_001);
+      expect(flush(35_001).sent).toEqual([]);
+    });
   });
 
   it("keeps actions separate across principals, deployments and tabs", async () => {

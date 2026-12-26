@@ -5,6 +5,7 @@ import {
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
+  DirectoryBusy,
   interfaceView,
   newSpace,
   resolveSettled,
@@ -26,12 +27,7 @@ import {
   HistoryScrubberController,
   mountHistoryScrubber,
 } from "./history-scrubber.ts";
-import {
-  acceptRowOffer,
-  joinRowSpace,
-  leaveRowSpace,
-  resumeRun,
-} from "./leave.ts";
+import { acceptRowOffer, joinRowSpace, leaveRowSpace } from "./leave.ts";
 import { type RowLocation, rowLocation } from "./location.ts";
 import { committed, membersPanel } from "./members.ts";
 import {
@@ -49,7 +45,8 @@ import {
   projectionFor,
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
-import { resumeSpaceAct } from "./space-act.ts";
+import { endDismissal, resumeInterrupted } from "./space-act.ts";
+import { SAY_SO_MS } from "./waiting.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -349,8 +346,17 @@ export interface Panels {
 /**
  * Report enrollment separately from the panel mount.
  * A queued retry can still use Home. A rejected enrollment cannot.
+ *
+ * @param connection Returns the page's connection. If the one that the page has
+ *   when the registration starts ends before it fails, there is no notice,
+ *   because the page registers again on the next connection.
  */
-export async function registrationStatus(recording: Promise<boolean>) {
+export async function registrationStatus(
+  recording: Promise<boolean>,
+  connection: () => Pick<DeviceConnection, "socket"> | undefined = () =>
+    undefined,
+) {
+  const socket = connection()?.socket;
   try {
     if (await recording) {
       return {
@@ -360,6 +366,7 @@ export async function registrationStatus(recording: Promise<boolean>) {
     }
     return { ready: true };
   } catch {
+    if (socket && socket.readyState !== WebSocket.OPEN) return { ready: false };
     return {
       ready: false,
       notice: "Device registration failed. Reload to try again.",
@@ -389,47 +396,115 @@ export async function describeRunnable(
   }
 }
 
+/**
+ * Resolves an address. While the server cannot open its space, this asks again,
+ * for as long as `panel` is on the page. `panel` says so after `quietMs`, and
+ * `waited` is then called once.
+ */
+export async function resolveOpening(
+  panel: HTMLElement,
+  driver: Pick<RowDriver, "resolve">,
+  address: string,
+  waited: () => void = () => {},
+  quietMs = SAY_SO_MS,
+  signal?: AbortSignal,
+) {
+  const lines = [
+    element("h2", "This page is not available right now"),
+    element(
+      "p",
+      "The server cannot open its space. The page opens when it can.",
+    ),
+  ];
+  let said = false;
+  try {
+    while (true) {
+      try {
+        const result = await resolveSettled(driver, address, quietMs);
+        if (result.kind !== "unavailable") return result;
+      } catch (error) {
+        if (!(error instanceof DirectoryBusy)) throw error;
+      }
+      if (!panel.isConnected || signal?.aborted) {
+        throw new Error("Server unavailable");
+      }
+      if (said) continue;
+      said = true;
+      panel.append(...lines);
+      waited();
+    }
+  } finally {
+    for (const line of lines) line.remove();
+  }
+}
+
 /** How long a page stays empty before it says that it is loading. */
 const loadingDelay = 500;
 
 /**
- * Says beside `app` that the page is loading if it is still empty after a short
- * delay. The notice goes away with the first content, or when it is disposed.
- * Screen readers announce only what changes in a status line, so the line is
- * there from the start and gets its text later.
+ * Says beside a page's content that the page is loading if it is still empty
+ * after a short delay. The notice goes away with the first content, or at its
+ * end. Screen readers announce only what changes in a status line, so the line
+ * is there from the start and gets its text later.
  */
-export function loadingNotice(app: HTMLElement) {
-  const notice = element("p");
-  notice.setAttribute("role", "status");
-  app.after(notice);
-  const stop = () => {
-    clearTimeout(timer);
-    content.disconnect();
-    notice.remove();
-  };
-  const content = new MutationObserver(() => {
-    // A pattern draws into a theme element that is empty at first.
-    if (app.textContent || app.querySelector(":not(cf-theme)")) stop();
-  });
-  content.observe(app, { childList: true, subtree: true });
-  const timer = setTimeout(() => {
-    notice.textContent = "Loading…";
-  }, loadingDelay);
-  let drawing = false;
-  return {
-    /** Keeps the notice after its disposal until `settled` ends. */
-    keepUntil(settled: Promise<void>) {
-      drawing = true;
-      settled.then(stop, stop);
-    },
-    [Symbol.dispose]() {
-      if (!drawing) stop();
-    },
-  };
+export class LoadingNotice {
+  #stop = () => {};
+  #drawing = false;
+
+  /** Starts to watch `app`, which is in the page and empty. */
+  show(app: HTMLElement) {
+    const notice = element("p");
+    notice.setAttribute("role", "status");
+    app.after(notice);
+    this.#stop = () => {
+      clearTimeout(timer);
+      content.disconnect();
+      notice.remove();
+    };
+    const content = new MutationObserver(() => {
+      // A pattern draws into a theme element that is empty at first.
+      if (app.textContent || app.querySelector(":not(cf-theme)")) this.#stop();
+    });
+    content.observe(app, { childList: true, subtree: true });
+    const timer = setTimeout(() => {
+      notice.textContent = "Loading…";
+    }, loadingDelay);
+  }
+
+  /** Keeps the notice after `end()` until `settled` ends. */
+  keepUntil(settled: Promise<void>) {
+    this.#drawing = true;
+    settled.then(this.#stop, this.#stop);
+  }
+
+  /** Opening the page is over, also when it failed. */
+  end() {
+    if (!this.#drawing) this.#stop();
+  }
 }
 
+/** Runs `draw` with a notice that ends with it, also when it fails. */
+export async function whileLoading<T>(
+  draw: (loading: LoadingNotice) => Promise<T>,
+) {
+  const loading = new LoadingNotice();
+  try {
+    return await draw(loading);
+  } finally {
+    loading.end();
+  }
+}
+
+type PanelArguments = Parameters<typeof drawPanels> extends
+  [LoadingNotice, ...infer View] ? View : never;
+
+/** Draws what an address shows, and says that it is loading in the meantime. */
+export const displayPanels = (...view: PanelArguments) =>
+  whileLoading((loading) => drawPanels(loading, ...view));
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
-export async function displayPanels(
+async function drawPanels(
+  loading: LoadingNotice,
   state: RowLocation,
   device: DeviceIdentity,
   session: RowSession,
@@ -523,7 +598,7 @@ export async function displayPanels(
   if (directoryFirst) page.append(notices, app);
   else page.append(app, notices);
   document.body.replaceChildren(page);
-  using loading = loadingNotice(app);
+  loading.show(app);
 
   const connection = await connecting;
   // The page outlives its connection. `reconnected` replaces the driver.
@@ -598,45 +673,33 @@ export async function displayPanels(
     }
   }
 
+  /** Reads everything around the page's own content once more. */
+  async function readAgain(connection: DeviceConnection, recordVisit: boolean) {
+    titles.disconnect();
+    currentLink = undefined;
+    clearSidebar();
+    await Promise.all([
+      showProposals(connection),
+      registeredSidebar(recordVisit),
+    ]);
+  }
+
   /** Returns whether recovery could have changed access to this address. */
   async function populateSidebar(recordVisit: boolean) {
     const [rows, messages] = [list, notices];
     let pendingHere = false;
     try {
       const personal = await directory();
-      if (!state.embed && self === top) {
-        for (const pending of await personal.pendingSpaceActs()) {
-          action(messages, "Resume space action", async () => {
-            await resumeSpaceAct(device, connect, personal, pending);
-            location.reload();
-          });
-        }
-      }
-      const pending = await personal.pending();
+      const { pending } = await resumeInterrupted(
+        messages,
+        device,
+        connect,
+        personal,
+        target,
+        !state.embed && self === top,
+      );
       pendingHere = pending.some((run) => run.did === did);
-      for (const run of pending) {
-        if (!messages.isConnected) return pendingHere;
-        try {
-          const status = await resumeRun(
-            personal,
-            await target(run.did, run.instance),
-            run.id,
-          );
-          if (status === "needs-secret") {
-            messages.append(
-              element(
-                "p",
-                "Join pending. Reopen the original invitation link for " +
-                  run.did,
-              ),
-            );
-          }
-        } catch (error) {
-          messages.append(
-            element("p", run.kind + " pending · " + String(error)),
-          );
-        }
-      }
+      if (!messages.isConnected) return pendingHere;
       const spaces = await personal.spaces();
       if (!messages.isConnected) return pendingHere;
       const showSpace = (space: typeof spaces[number]) => {
@@ -661,6 +724,10 @@ export async function displayPanels(
         action(line, "Leave", async () => {
           const instance = await (await connect(space.did)).driver
             .spaceInstance();
+          await endDismissal(personal, {
+            did: space.did,
+            membership: space.membershipId,
+          });
           await leaveRowSpace(await target(space.did, instance), personal);
           location.assign(url(root(principal)));
         });
@@ -710,7 +777,9 @@ export async function displayPanels(
         messages.append(line);
       }
     } catch (error) {
-      messages.append(element("p", String(error)));
+      messages.append(
+        element("p", error instanceof Error ? error.message : String(error)),
+      );
     }
     return pendingHere;
   }
@@ -718,22 +787,43 @@ export async function displayPanels(
   const address = parseAddressStrict(state.address).entity
     ? state.address
     : root(did);
+  // The list of spaces can come first and wait for Home. The page then
+  // already says why nothing opens.
+  let waited = false;
+  const opening = new AbortController();
+  const opened = resolveOpening(
+    app,
+    driver,
+    address,
+    () => {
+      waited = true;
+    },
+    undefined,
+    opening.signal,
+  );
+  opened.catch(() => {});
   // Home recovery can retire its own engine. On other spaces, a pending
   // join can make an initially missing address accessible.
-  const initial = directoryFirst
-    ? undefined
-    : await resolveSettled(driver, address);
+  const initial = directoryFirst ? undefined : await opened;
   const deferSidebar = initial?.kind === "found";
-  if (!deferSidebar && !await registrationReady()) return;
+  if (!deferSidebar && !await registrationReady()) {
+    opening.abort();
+    return;
+  }
   const retry = !deferSidebar && await populateSidebar(false);
   if (state.panel === "members") {
+    opening.abort();
     await membersPanel(app, device, connection, did, directory);
     return;
   }
+  await opened;
   const result = initial && !retry
     ? initial
-    : await resolveSettled(driver, address);
-  if (result.kind === "unavailable") throw new Error("Server unavailable");
+    : await resolveOpening(app, driver, address);
+  if (waited && directoryFirst) {
+    // Everything around the page was read before its space opened.
+    readAgain(connection, false).catch((error) => notify(String(error)));
+  }
   if (result.kind === "notFound") {
     const reserved = await resolveSettled(
       driver,
@@ -806,13 +896,7 @@ export async function displayPanels(
             ({ driver } = connection);
             recording = registration;
             inline?.retry();
-            titles.disconnect();
-            currentLink = undefined;
-            clearSidebar();
-            await Promise.all([
-              showProposals(connection),
-              registeredSidebar(deferSidebar),
-            ]);
+            await readAgain(connection, deferSidebar);
           },
         },
         async close() {
