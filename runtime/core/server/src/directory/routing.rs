@@ -18425,6 +18425,125 @@ export const Marks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
+    /// The instance of another space that the tests of a list of instances name.
+    const SIGN: &str = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State {n:Default<number,3>}
+const add=handler<void,State>((_,s)=>{s.n+=1;});
+export const Board=pattern((s:PatternState<State>)=>({n:s.n,add:add(s)}));"#;
+
+    /// Installs `code` in one space and `SIGN` in another one, and calls `hang`
+    /// with a reference to the board.
+    async fn install_wall(
+        directory: &super::super::Directory,
+        peer: &Arc<Peer>,
+        code: &str,
+    ) -> HostResult<(RuleSpace, RuleSpace)> {
+        let wall = RuleSpace::install(directory, peer, code, |_| {}).await?;
+        let board = RuleSpace::install_seeded(directory, peer, 9, SIGN, |_| {}).await?;
+        let shared = &directory.shared;
+        let mut turn = shared.turn(board.id).await?;
+        turn.slot.wake(shared, board.id)?;
+        // A handler can store a value of another space in a list for everybody
+        // only if everybody may read that space.
+        board.edit(shared, &mut turn, |store| {
+            use commonfabric_core_exec::space_instance::Subject;
+            Ok(store.set_member(Subject::Everyone, Some(Role::Reader))?)
+        })?;
+        drop(turn);
+        peer.ids.lock().unwrap().sent(board.id, board.instance);
+        let reference = commonfabric_core_protocol::argument::Argument::ExternalInstance {
+            space: board.id,
+            instance: board.instance,
+        };
+        let mut turn = shared.turn(wall.id).await?;
+        turn.slot.wake(shared, wall.id)?;
+        wall.submit_with(shared, &mut turn, (1, peer), "hang", Some(reference))?;
+        Ok((wall, board))
+    }
+
+    /// Whether an event stored a note with `text`.
+    fn noted(space: &RuleSpace, turn: &Turn, text: &str) -> HostResult<bool> {
+        let relation = space.relation("note");
+        let field = space.lock.fields[&relation.relation.0].active["note"];
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let rows = store.read(|s| s.scan_relation(relation))?;
+        let text = commonfabric_core_store::schema::Value::text(&text.into());
+        Ok(rows.iter().any(|row| row.fields[&field] == text))
+    }
+
+    /// T-VIEW-28: a stored list refers to an instance of another space. Only the
+    /// event whose handler reads the list reads the other space.
+    #[tokio::test]
+    async fn an_event_reads_another_space_only_if_its_handler_does() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let shared = &directory.shared;
+        let code = r#"
+import {pattern,handler,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {boards:Default<{board:Board}[],[]>; notes:Default<{note:string}[],[]>}
+const hang=handler<{board:Board},State>(({board},s)=>{s.boards.push({board});});
+const write=handler<void,State>((_,s)=>{s.notes.push({note:"a"});});
+const total=handler<void,State>((_,s)=>{
+ let sum=0;
+ for(const row of s.boards) sum+=row.board.n;
+ s.notes.push({note:`${sum}`});
+});
+export const Wall=pattern((s:PatternState<State>)=>({hang:hang(s),write:write(s),total:total(s)}));"#;
+        let (wall, board) = install_wall(&directory, &peer, code).await?;
+        let mut turn = shared.turn(wall.id).await?;
+        turn.slot.wake(shared, wall.id)?;
+        for (n, name, reads) in [(2, "write", false), (3, "total", true)] {
+            let application = &mut turn.slot.live.as_mut().unwrap().application;
+            application.remote_dependencies.get_mut().clear();
+            wall.submit(shared, &mut turn, n, &peer, name)?;
+            let application = &turn.slot.live.as_ref().unwrap().application;
+            let read = application.remote_dependencies.borrow();
+            // The check loads everything as well.
+            let reads = reads || crate::exec_core::cursor::check_loads();
+            assert_eq!(read.contains(&board.id), reads, "{name}");
+        }
+        assert!(noted(&wall, &turn, "a")? && noted(&wall, &turn, "3")?);
+        Ok(())
+    }
+
+    /// T-VIEW-28: a rule's event carries an instance that its handler reads. The
+    /// handler does not read the list from which the instance came.
+    #[tokio::test]
+    async fn an_event_of_a_rule_reads_the_instance_in_its_argument() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(dir.path(), policy)?;
+        let code = r#"
+import {pattern,handler,once,type PatternState,type Default,type InstanceRef} from "@commonfabric/pattern-language";
+type Board=InstanceRef<{n:number}>;
+interface State {boards:Default<{board:Board}[],[]>; notes:Default<{note:string}[],[]>}
+const hang=handler<{board:Board},State>(({board},s)=>{s.boards.push({board});});
+const tell=handler<{board:Board},State>(({board},s)=>{s.notes.push({note:`${board.n}`});});
+export const Wall=pattern((s:PatternState<State>)=>{
+ const send=tell(s);
+ return {hang:hang(s),send,
+ boards:s.boards.map(row=>({pending:once(send,{board:row.board}).pending}))};
+});"#;
+        let (wall, _board) = install_wall(&directory, &peer, code).await?;
+        let mut turn = directory.shared.turn(wall.id).await?;
+        turn.slot.wake(&directory.shared, wall.id)?;
+        assert!(noted(&wall, &turn, "3")?);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_change_in_another_space_waits_for_a_rule_whose_plan_is_refused() -> HostResult<()> {
         use commonfabric_core_ir::plan::{PlanHash, RulePrincipal, Scope};

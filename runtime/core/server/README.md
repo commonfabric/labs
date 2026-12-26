@@ -362,18 +362,20 @@ no timer for that page.
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
 the rows loaded for a rule with a full load of the instance. The server panics
 if the two evaluations disagree on rows, labels, positions, dependencies,
-bounds, or the events of the rule. It compares no events if a space that the
-narrowed evaluation asked for could not be read in one of the two, for example
-because it was in use. The events can then differ without an error. It also
-evaluates each rule that a commit skips because nothing that its query reads has
-changed, and panics if the rule has an event to send. It also computes pages
-that a commit skips because their inputs did not change. When a change concerns
-only another instance or another person's rows, the comparison leaves out pages
-that depend on another space, which can change between reads. The server panics
-if a skipped page would change or end. The comparison deliberately scans
-relations and disables page reuse. Leave it unset when measuring indexed read
-costs. It does not apply to projections over already resident inputs. The server
-reads the setting once at startup. It has no field in the configuration file.
+bounds, or the events of the rule. For a handler it compares the results and
+omits the set of spaces read, because a full load can read more spaces. For a
+rule it skips the event comparison if either evaluation could not read a space
+that the narrowed evaluation needed, for example because it was in use. The
+events can then differ without an error. It also evaluates each rule that a
+commit skips because nothing that its query reads has changed, and panics if
+that rule has an event to send. It also computes pages that a commit skips
+because their inputs did not change. When a change concerns only another
+instance or another person's rows, the comparison leaves out pages that depend
+on another space, which can change between reads. The server panics if a skipped
+page would change or end. The comparison deliberately scans relations and
+disables page reuse. Leave it unset when measuring indexed read costs. It does
+not apply to projections over already resident inputs. The server reads the
+setting once at startup. It has no field in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact

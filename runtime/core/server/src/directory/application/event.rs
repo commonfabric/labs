@@ -2675,7 +2675,11 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                super::cursor::handler(plan, handler, rows)
+                // A press resolves its instance handles below. Other events
+                // need the stored rows that refer to those instances.
+                let unresolved = !matches!(input, Input::Verb(..))
+                    && commonfabric_core_exec::instances::contains_instance_handle(plan, ty);
+                super::cursor::handler(plan, handler, rows, unresolved)
             })
         };
         let mut projection = match direct {

@@ -544,6 +544,11 @@ read or return a short page.
   only the rows entering or changing in a window delta, while engine
   clients continue to receive the cleared base rows of the window for local
   prediction.
+  A bounded event does not load a list merely because its rows refer to
+  instances. If the event has no other reason to read their space, it skips
+  that read too. The server can still load the list where it cannot bound
+  what the event needs. Examples include a rule's event whose argument has an
+  instance, a reviewed writer, and a handler that sends an event.
 - **VIEW-93.** Every `first` response for a maintained subscription (an
   initial `subscribe` without `once` and a slow-session or gap resync,
   CONN-15, SERVER-18, CONN-18) delivers the subscription's confirmed baseline
@@ -1002,6 +1007,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
 | A view that reads a wish, a link, a file reference, membership, or a dynamic instance disables its demand cache or falls back to a full-relation scan, or evicts active viewer classes at a small fixed slot cap | VIEW-31, VIEW-91, VIEW-92 | T-VIEW-28 | |
 | Discovering foreign references scans every row of a loaded relation on each turn, or link projection withholds confirmed base rows from predicting clients | VIEW-92 | T-VIEW-28 | |
+| Each event loads the rows that refer to another space and reads that space, although its handler reads neither | VIEW-92 | T-VIEW-28 | |
 | A view's work grows with its data until it reaches a bound, and the first report anyone receives is the error every viewer sees | VIEW-11, VIEW-94 | T-VIEW-29 | [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#3-warn-before-a-bound) |
 | An unsealed speculative micro-frame triggers a durable rule or writes a durable derived relation before its batch signature arrives | VIEW-93, STORE-88 | T-VIEW-28 | |
 
@@ -1235,17 +1241,18 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   that orders on a viewer-dependent field executes the declared per-member
   read of VIEW-86). Two rows sharing one foreign target keep its demand
   lease open when one row retargets and release the lease once when the
-  second row unloads. While a session streams unsealed micro-frames,
-  maintained subscriptions receive `provisional` deltas on the frame tick
-  while a concurrent `subscribe` with `once` receives only the durable
-  baseline; when writer B seals while writer A's overlay remains open and A
-  then expires (including with a `first` taken between those two steps),
-  subscribers receive B's explicit confirmed delta plus A's remaining
-  overlay and then converge to a fresh `read` at each durable position; a
-  late subscriber and a CONN-18 resynchronized subscriber converge whether
-  `seal` or `reverted` follows; an armed rule over the edited relation
-  fires zero times until the seal arrives; and an unsealed chain whose
-  deadline passes emits a `reverted` delta that restores the durable output.
+  second row unloads. A bounded event that needs neither the list nor the
+  other space reads neither. While a session streams unsealed
+  micro-frames, maintained subscriptions receive `provisional` deltas on the
+  frame tick while a concurrent `subscribe` with `once` receives only the
+  durable baseline; when writer B seals while writer A's overlay remains open
+  and A then expires (including with a `first` taken between those two steps),
+  subscribers receive B's explicit confirmed delta plus A's remaining overlay
+  and then converge to a fresh `read` at each durable position; a late
+  subscriber and a CONN-18 resynchronized subscriber converge whether `seal`
+  or `reverted` follows; an armed rule over the edited relation fires zero
+  times until the seal arrives; and an unsealed chain whose deadline passes
+  emits a `reverted` delta that restores the durable output.
 - **T-VIEW-29. A warning before a bound.** A maintained view whose
   predicate is not a key range walks a relation that grows by generated
   writes. Below the share of VIEW-94 nothing is reported. The first
