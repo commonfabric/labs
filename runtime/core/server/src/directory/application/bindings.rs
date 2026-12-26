@@ -2663,6 +2663,13 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
                         row.fields.insert(fields["room"], text(["x", "y"]));
                         let tag = text(["x", "y"]);
                         row.fields.insert(fields["open"], Value::Bool(next(2) == 0));
+                        // Only the last row reaches the private condition.
+                        // None passes the final test of the filter.
+                        if round == 4 {
+                            let room = if n == 11 { "x" } else { "a" };
+                            row.fields.insert(fields["room"], Value::text(&room.into()));
+                            row.fields.insert(fields["open"], Value::Bool(false));
+                        }
                         row.fields
                             .insert(fields["kind"], Value::Enum(next(2) as u32));
                         row.fields
@@ -2741,6 +2748,9 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
             let row = inputs.iter_mut().find(|r| r.relation == on.relation);
             let row = &mut row.unwrap().row;
             row.fields.insert(on.field.0, Value::Bool(round % 3 != 0));
+            if round == 4 {
+                row.field_labels.insert(on.field.0, private);
+            }
             let (session, display) = policy.session(&member, 0, &labels).unwrap();
             let viewer = cursor::Viewer {
                 store: &classes,
@@ -2790,7 +2800,9 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,room:Default
                     view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap()
                 };
                 let full = evaluate(store.read(|s| s.scan_relation(key)).unwrap());
-                if round == 0 && name == "entry#Feed.partial" {
+                if round == 0 && name == "entry#Feed.partial"
+                    || round == 4 && name == "entry#Feed.after"
+                {
                     assert_eq!(full[&(root, 0)].existence, secret);
                     assert!(page.is_some() && shared.is_some());
                 }

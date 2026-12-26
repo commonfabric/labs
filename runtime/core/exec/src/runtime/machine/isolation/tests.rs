@@ -2,7 +2,7 @@ use super::*;
 use crate::{World, cfc::Session};
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_ir::identity::SpaceIdentity;
-use commonfabric_core_kernel::{Atom, Clearance, MemoPosition, make_principal};
+use commonfabric_core_kernel::{Atom, Clearance, Label, MemoPosition, make_principal};
 
 /// Compiles the functions of a pattern that shows `whole(state.text)`.
 fn compiled(functions: &str) -> ExecutablePlan {
@@ -39,15 +39,20 @@ export const Work = pattern((s: PatternState<{{ text: string }}>) => ({{ shown: 
 /// Runs `whole` as the expression of a view, where a failure stays within the
 /// statement that caused it.
 fn run(body: &str, text: &str) -> Value {
-    let plan = compiled(&format!(
-        "const whole = (text: string): number => {{ {body} }};"
-    ));
-    let (whole, _) = plan
-        .functions
-        .iter()
-        .enumerate()
-        .find(|(_, function)| !function.locals.is_empty())
-        .unwrap();
+    let functions = format!("const whole = (text: string): number => {{ {body} }};");
+    let (value, _) = run_whole(&functions, text, PUBLIC);
+    (*value.value).clone()
+}
+
+const PUBLIC: Label = Label {
+    confidentiality: vec![],
+    integrity: vec![],
+};
+
+/// The result of `whole` for a text with this label, and the public label.
+fn run_whole(functions: &str, text: &str, label: Label) -> (Datum, TimedLabel) {
+    let plan = compiled(functions);
+    let whole = plan.functions.iter().position(|f| !f.locals.is_empty());
     let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
     let mut labels = LabelDictionary::new();
     let public = labels.public();
@@ -68,10 +73,10 @@ fn run(body: &str, text: &str) -> Value {
     let evaluator = Evaluator::new(
         &verified, &world, &session, &identity, &bindings, &authority,
     );
-    let text = Datum::new(Value::Text(text.into()), public);
-    let function = FunctionId(whole as u32);
+    let text = Datum::new(Value::Text(text.into()), labels.intern(label).unwrap());
+    let function = FunctionId(whole.unwrap() as u32);
     let run = evaluator.capture_function(function, vec![text], &mut labels, 100_000);
-    (*run.unwrap().result.unwrap().value).clone()
+    (run.unwrap().result.unwrap(), public)
 }
 
 #[test]
@@ -89,6 +94,72 @@ fn a_failed_statement_makes_only_the_variables_unavailable_that_it_can_change() 
         assert_eq!(run(&body, "fig"), number(good), "{shown}");
         let failed = Value::Reason(UnavailableReason::Error);
         assert_eq!(run(&body, ""), bad.map_or(failed, number), "{shown}");
+    }
+}
+
+/// Which values of a record stay public beside a private text. The answer is the
+/// same for two texts, or it would tell which one it was.
+#[test]
+fn the_values_of_a_record_take_the_label_of_what_a_statement_did_not_do() {
+    let functions = r#"
+const note = (text: string): void => {};
+const add = (list: string[], text: string): string => { if (text === "a") list.push("b"); return "x"; };
+type Shown = { kept: string; list: string[]; word: string };
+"#;
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("reader".into())]],
+        integrity: vec![],
+    };
+    for (statements, expected) in [
+        ("", [true, true, true]),
+        // An assignment cannot end the function.
+        ("word = text;", [true, true, false]),
+        ("word = add([], text);", [true, true, false]),
+        (
+            r#"if (first(text) === "a") word = "x";"#,
+            [true, true, false],
+        ),
+        // The function ends here with other values.
+        (
+            r#"if (text === "a") return { kept, list, word };"#,
+            [false, false, false],
+        ),
+        (
+            r#"for (const one of [text]) if (one === "a") return { kept, list, word };"#,
+            [false, false, false],
+        ),
+        (
+            r#"if (text === "a") { return { kept, list, word }; } else { word = "x"; }"#,
+            [false, false, false],
+        ),
+        // It ends here in any case, but not without the text.
+        (
+            "if (list.length > 0) { note(text); return { kept, list, word }; }",
+            [false, false, false],
+        ),
+        // The function does not go on without the text.
+        ("note(text);", [false, false, false]),
+    ] {
+        let whole = format!(
+            r#"{functions}const whole = (text: string): Shown => {{ const kept = "k"; const list = ["a"]; let word = ""; word = "w"; {statements} return {{ kept, list, word }}; }};"#
+        );
+        let rows = whole.replace("): Shown =>", "): Shown[] =>").replace(
+            "return { kept, list, word }",
+            "return [{ kept, list, word }]",
+        );
+        let texts = ["a", "b"].into_iter();
+        for (text, functions) in texts.flat_map(|text| [(text, &whole), (text, &rows)]) {
+            let (shown, public) = run_whole(functions, text, private.clone());
+            let row = match &*shown.value {
+                Value::Array(rows) => &rows[0],
+                _ => &shown,
+            };
+            let Value::Record(fields) = &*row.value else {
+                panic!("{statements}: {shown:?}")
+            };
+            let open: Vec<_> = fields.values().map(|v| v.label == public).collect();
+            assert_eq!(open, expected, "{text} {statements}");
+        }
     }
 }
 

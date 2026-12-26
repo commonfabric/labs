@@ -57,8 +57,8 @@ mod lookup;
 mod profile;
 mod query;
 pub use lookup::{
-    Equality, Filter, Lookup, Operand, ReferenceLookup, Test, member_lookup, plain_columns,
-    plain_type, reference_lookup, row_lookup,
+    Equality, Filter, Lookup, Operand, ReferenceLookup, Test, declared_lookup, member_lookup,
+    plain_columns, plain_type, reference_lookup, row_lookup,
 };
 pub use query::{numeric_window_sort, row_field_sort, sorted_window_key};
 mod schema;

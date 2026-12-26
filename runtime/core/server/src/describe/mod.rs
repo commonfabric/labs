@@ -619,28 +619,22 @@ pub(crate) fn describe_plan(
                 )
             })
             .collect();
-        let expr = commonfabric_core_verify::row_lookup(plan, query)?;
+        let expr = commonfabric_core_verify::declared_lookup(plan, query)?;
         let mut expression = export.name.clone();
-        let mut tests = Vec::new();
-        for test in &expr.filter.tests {
-            let value = match &test.value {
-                Operand::Argument { argument, member } => {
-                    let source = match argument {
-                        QueryArgument::Constant { id } => format!("constant({})", id.0),
-                        QueryArgument::Parameter { id } => format!("parameter({})", id.0),
-                        _ => return None,
-                    };
-                    let member = member.map_or_else(String::new, |n| format!(".{n}"));
-                    format!("{source}{member}")
-                }
-                Operand::NegatedZero => "-0".into(),
-                Operand::Flag(value) => value.to_string(),
-                Operand::Absent => "undefined".into(),
+        if let Some(test) = expr.filter.tests.first() {
+            let Operand::Argument { argument, member } = &test.value else {
+                return None;
             };
-            tests.push(format!("field({}) === {value}", test.field.0));
-        }
-        if !tests.is_empty() {
-            expression.push_str(&format!(" filter({})", tests.join(" && ")));
+            let source = match argument {
+                QueryArgument::Constant { id } => format!("constant({})", id.0),
+                QueryArgument::Parameter { id } => format!("parameter({})", id.0),
+                _ => return None,
+            };
+            let member = member.map_or_else(String::new, |n| format!(".{n}"));
+            expression.push_str(&format!(
+                " filter(field({}) === {source}{member})",
+                test.field.0
+            ));
         }
         if let Some((field, direction)) = expr.sort {
             let order = if direction == Direction::Ascending {

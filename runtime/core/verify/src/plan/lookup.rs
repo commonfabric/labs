@@ -35,16 +35,7 @@ impl Lookup {
             nodes.last().map(|n| &n.operator),
             Some(Operator::Project { filter: false, .. })
         );
-        let one_test = match self.filter.tests.as_slice() {
-            [] => true,
-            [test] => {
-                !relation.fields[&test.field].ty.optional
-                    && matches!(test.value, Operand::Argument { .. })
-                    && (!projects || self.window.is_some())
-            }
-            _ => false,
-        };
-        if !one_test || self.filter.conditional {
+        if declared_lookup(plan, query).is_none() {
             // An older verifier refuses a declared read of these forms. The server
             // finds the index without the entry, but only for such a list.
             let served = relation.scope == Scope::PerSpace && plain_columns(plan, relation);
@@ -105,6 +96,17 @@ impl Lookup {
 
 /// Recognizes one chain of row-preserving operators and a final projection.
 pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
+    lookup::<true>(plan, id)
+}
+
+/// The plan format declares at most one equality. The compiler and server
+/// can also infer a compound lookup from the ordered keys. Checking a
+/// declaration in the browser needs only the grammar of a declared read.
+pub fn declared_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
+    lookup::<false>(plan, id)
+}
+
+fn lookup<const INFER: bool>(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
     let q = plan.queries.get(&id)?;
     let [scan, rest @ ..] = q.nodes.as_slice() else {
         return None;
@@ -216,8 +218,23 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                 filter: true,
                 first: false,
             } if filtering && sources.is_empty() => {
-                let next = Filter::new(plan, relation, *function, arguments)?;
-                read.filter = std::mem::take(&mut read.filter).and(next)?;
+                if INFER {
+                    let next = Filter::new(plan, relation, *function, arguments)?;
+                    read.filter = std::mem::take(&mut read.filter).and(next)?;
+                } else {
+                    if i != 0 {
+                        return None;
+                    }
+                    let eq = equality(plan, relation, *function, arguments)?;
+                    read.filter.tests.push(Test {
+                        field: eq.field,
+                        value: Operand::Argument {
+                            argument: eq.argument,
+                            member: eq.member,
+                        },
+                    });
+                    read.filter.unconditional = 1;
+                }
                 from
             }
             Operator::Sort { from, compare } if read.sort.is_none() && read.window.is_none() => {
@@ -274,7 +291,8 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                 filter: false,
                 function,
                 ..
-            } if !read.filter.tests.is_empty()
+            } if INFER
+                && !read.filter.tests.is_empty()
                 && i + 1 == rest.len()
                 && sources.is_empty()
                 && !filter::lists_rows(plan, *function)? =>
@@ -300,7 +318,9 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                     return None;
                 }
                 let reads = &plan.functions.get(function.0 as usize)?.effects.reads;
-                if (!read.filter.tests.is_empty() && filter::lists_rows(plan, *function)?)
+                // A declaration describes the index. Actually substituting
+                // its rows also requires the map to leave the list alone.
+                if (INFER && !read.filter.tests.is_empty() && filter::lists_rows(plan, *function)?)
                     || reads.relations.iter().any(|r| *r != relation)
                     || reads.fields.iter().any(|r| r.relation != relation)
                     || !reads.queries.is_empty()
@@ -420,33 +440,130 @@ pub fn member_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<(RelationId, 
     {
         return None;
     }
-    let filter = Filter::new(plan, relation, *function, arguments)?;
-    let ([test], false) = (filter.tests.as_slice(), filter.conditional) else {
+    let key = equality(plan, relation, *function, arguments)?;
+    let QueryArgument::Parameter { id } = key.argument else {
         return None;
     };
-    let Operand::Argument {
-        argument: argument @ QueryArgument::Parameter { id },
-        member,
-    } = &test.value
-    else {
-        return None;
-    };
-    if plan.relations[&relation].fields[&test.field].ty.optional {
-        return None;
-    }
     if !q
         .parameters
         .iter()
-        .any(|p| p.id == *id && p.source == ParameterSource::Caller)
+        .any(|p| p.id == id && p.source == ParameterSource::Caller)
     {
         return None;
     }
-    let key = Equality {
-        field: test.field,
-        argument: argument.clone(),
-        member: *member,
-    };
     Some((relation, key))
+}
+
+// The complete body must compute the equality. A residual condition could
+// discard a row after the index has already stopped at the window boundary.
+fn equality(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    function: FunctionId,
+    args: &[QueryArgument],
+) -> Option<Equality> {
+    let body = &plan.functions.get(function.0 as usize)?.body;
+    let n = body.parameters.len();
+    // A shared value is only calculated once a row reaches the projection.
+    if n != args.len() + 1
+        || n > 2
+        || body.instructions.len() > 7
+        || matches!(args, [QueryArgument::Shared { .. }])
+    {
+        return None;
+    }
+    let (last, prefix) = body.instructions.split_last()?;
+    let result = (n + prefix.len()) as u32;
+    if !matches!(body.exit,Exit::Return{value:Some(ValueId(id))} if id==result) {
+        return None;
+    }
+    let (left, right, prefix) = match last.operation {
+        Operation::BoolEq { left, right }
+            if matches!(prefix.last()?.operation, Operation::Library { .. }) =>
+        {
+            let [before @ .., less, greater] = prefix else {
+                return None;
+            };
+            let (
+                Operation::Library {
+                    op: a,
+                    arguments,
+                    regex: None,
+                },
+                Operation::Library {
+                    op: b,
+                    arguments: other,
+                    regex: None,
+                },
+            ) = (&less.operation, &greater.operation)
+            else {
+                return None;
+            };
+            if a.0 != BootstrapLibraryOp::StringLess as u32
+                || b.0 != BootstrapLibraryOp::StringGreater as u32
+                || arguments != other
+                || left.0 != result - 2
+                || right.0 != result - 1
+            {
+                return None;
+            }
+            let [a, b] = arguments.as_slice() else {
+                return None;
+            };
+            (*a, *b, before)
+        }
+        Operation::IntCompare {
+            op: Comparison::Equal,
+            left,
+            right,
+        }
+        | Operation::NumberCompare {
+            op: Comparison::Equal,
+            left,
+            right,
+        }
+        | Operation::BoolEq { left, right }
+        | Operation::EnumEq { left, right } => (left, right, prefix),
+        _ => return None,
+    };
+    let mut resolved = None;
+    let mut column = None;
+    let mut bound = args.first().cloned().map(|arg| (ValueId(0), arg, None));
+    for (i, ins) in prefix.iter().enumerate() {
+        let id = ValueId((n + i) as u32);
+        match ins.operation {
+            Operation::RowResolve { relation: r, row }
+                if r == relation && row.0 as usize == n - 1 && resolved.is_none() =>
+            {
+                resolved = Some(id)
+            }
+            Operation::RowGet { row, field } if Some(row) == resolved && column.is_none() => {
+                column = Some((id, field))
+            }
+            Operation::Constant { constant } if bound.is_none() => {
+                bound = Some((id, QueryArgument::Constant { id: constant }, None))
+            }
+            Operation::RecordGet {
+                record: ValueId(0),
+                field,
+            } if n == 2 && bound.as_ref()?.2.is_none() => {
+                bound = Some((id, args[0].clone(), Some(field)))
+            }
+            _ => return None,
+        }
+    }
+    let (value, argument, member) = bound?;
+    let (row, field) = column?;
+    let def = plan.relations.get(&relation)?.fields.get(&field)?;
+    (!def.ty.optional
+        && def.nested_path.is_none()
+        && def.ty.requires_integrity.is_none()
+        && ((left, right) == (row, value) || (right, left) == (row, value)))
+        .then_some(Equality {
+            field,
+            argument,
+            member,
+        })
 }
 
 /// A necessary condition for a filtering projection to keep a reference.
