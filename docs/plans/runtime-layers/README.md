@@ -64,7 +64,7 @@ These give people the most:
 | 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1 |
 | 6.7 | `agent()` works in every space | 6.1 |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
-| 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
+| 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#178, specs#158 |
 | 2.5 with 3.5 | A private price in a shared list. Private text in menus, forms and charts | 2.3a, 2.5b, 3.1, 3.4, 4.1, 4.2 |
 | 8.9 | "Invite Ben to Family", said to an agent, is done. So is "add my note to the shared list" | 3.1, 3.2, 8.2, 10.2 |
 | 10.3 | "Invite" and "Remove" are one press, in any pattern | labs#11033, 3.1, 5.4a, 10.1, 10.2 |
@@ -90,7 +90,7 @@ only a part of the change needs it.
 | 15.1 + 11.1 | Text and markers out of date |  |  |  |
 | 15.7 | Review rules |  |  |  |
 | 5.11 trial | Can `Live` open the store of a test? One day, no merge |  |  | Until 5.11, every change to a write or a role is also made in `workloads/src/pattern_test/execution.rs` |
-| 15.2 | The first specs pull requests: specs#172, specs#161, #157, #158, A, #166, B, F |  |  |  |
+| 15.2 | The first specs pull requests: specs#172, specs#161, #178, #158, A, #166, B, F |  |  |  |
 
 ### Step 1: these need nothing that is missing
 
@@ -136,7 +136,7 @@ One after the other, because they edit the same file: `event.rs`: 6.1, then
 | 6.7 | The agent queue is the outbox | 6.1 |  | Look for stored requests in deployed `HarnessRequests` first |
 | 2.2 | Data of a space carries the clause | 2.1, [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  | An agent that read two private spaces cannot add to a shared list until 8.9, or until 2.5 if the list hides rows, as after [labs#11075](https://github.com/commonfabric/labs/pull/11075). Open pages reload |
 | 2.5b | A replaced value does not limit the other writes | 13.1 | A | A handler that writes a private `Text` again and a shared field stays refused |
-| 3.2 | The kernel's release | 2.1 | specs#157, specs#158 | No caller |
+| 3.2 | The kernel's release | 2.1 | specs#178, specs#158 | No caller |
 | 4.2 | Values of other instances keep their author | 4.1 | specs#50 (in part) |  |
 | 8.2 | Pages for every session | 8.1, 11.3 |  | Its first part alone first: a server with the second part needs the `cf` and the harness of the first |
 | 10.2 | One check for an act | 3.1 | B | An agent cannot invite until 8.9, as today. It can leave a space. Pages reload |
@@ -157,7 +157,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
-| 3.4 | Declare and use the release | 3.2, 12.1; tests in another space: 2.2 | specs#157, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
+| 3.4 | Declare and use the release | 3.2, 12.1; tests in another space: 2.2 | specs#178, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
 | 12.3 | The page opens parts | 12.1 |  | Another server reads "not supported yet" until 12.6 |
 | 1.4 | A refused write says why | 1.3 |  |  |
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |

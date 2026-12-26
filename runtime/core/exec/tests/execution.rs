@@ -7592,25 +7592,54 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
         space: [7; 32],
     };
     let mut labels = LabelDictionary::new();
-    let private = labels
-        .intern(Label {
-            confidentiality: vec![vec![Atom::ModulePolicy(Box::new(reference.clone()))]],
-            ..Default::default()
-        })
-        .unwrap();
+    let policy = Atom::ModulePolicy(Box::new(reference.clone()));
+    let [private, shared] =
+        [vec![policy.clone()], vec![Atom::User("ana".into()), policy]].map(|clause| {
+            labels
+                .intern(Label {
+                    confidentiality: vec![clause],
+                    ..Default::default()
+                })
+                .unwrap()
+        });
     labels.install_exchange(vec![kernel::ModulePolicy {
         reference,
-        rules: vec![kernel::ExchangeRule::Transform {
-            required: vec![kernel::Operation::Verified {
-                code_hash: module,
-                operation: "tally".into(),
-            }],
-            to_seal: false,
-        }],
+        rules: vec![
+            kernel::ExchangeRule::Reader,
+            kernel::ExchangeRule::Transform {
+                required: vec![kernel::Operation::Verified {
+                    code_hash: module,
+                    operation: "tally".into(),
+                }],
+                to_seal: false,
+            },
+        ],
     }]);
     let viewer = session(&labels, "reader", 0);
     let world = world(&labels);
     let identity = SpaceIdentity::new(&[42; 32]);
+    let tally =
+        |installed: &InstalledPlan, input: &kernel::TimedLabel, labels: &mut LabelDictionary| {
+            let verified = installed.verified();
+            let run = Evaluator::new(
+                &verified,
+                &world,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .function(
+                id,
+                vec![Datum::new(Value::Int(3), input.clone())],
+                labels,
+                1000,
+            )
+            .unwrap();
+            let result = run.result.unwrap();
+            assert_eq!(*result.value, Value::Int(3));
+            result
+        };
     let mut check = |installed: &InstalledPlan, allowed| {
         let verified = installed.verified();
         let bindings = Default::default();
@@ -7631,16 +7660,7 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             labels.can_write_ids(&result.label, &labels.public()),
             Ok(false)
         );
-        let run = evaluator
-            .function(
-                id,
-                vec![Datum::new(Value::Int(3), private.clone())],
-                &mut labels,
-                1000,
-            )
-            .unwrap();
-        let result = run.result.unwrap();
-        assert_eq!(*result.value, Value::Int(3));
+        let result = tally(installed, &private, &mut labels);
         assert_eq!(
             labels.can_write_ids(&result.label, &labels.public()),
             Ok(allowed)
@@ -7658,6 +7678,26 @@ fn an_export_needs_an_independent_endorsement_for_this_exact_plan_and_slot() {
             .is_err()
     );
     check(&installed, false);
+
+    // Ana or a reader of the space may read the input. The release needs both
+    // alternatives, so the result stays readable to that reader.
+    installed.endorse_operations(hash, &[binding]).unwrap();
+    let facts = [
+        Atom::User("bob".into()),
+        Atom::SpaceReader {
+            space: [7; 32],
+            principal: "bob".into(),
+        },
+    ];
+    let bob = kernel::Clearance::new(
+        &kernel::make_principal(0, &facts),
+        &[],
+        kernel::MemoPosition::default(),
+    );
+    let result = tally(&installed, &shared, &mut labels);
+    for label in [&shared, &result.label] {
+        assert_eq!(labels.can_access_id(&bob, label), Ok(true));
+    }
 }
 
 #[test]

@@ -156,7 +156,7 @@ it in between. Otherwise composers store posts that nobody else can read.
 | Change | Needs | Lines | Removed | Tests | A person notices |
 | --- | --- | --- | --- | --- | --- |
 | 1. Carry provenance | nothing | +900, −50 | nothing | Round trips in `server/tests/protocol.rs`. A debug assertion that a reviewed event's provenance equals `captures`, if both have the same delivery number | nothing |
-| 2. The kernel's release | specs#157, specs#158, change 1 of plan 2 | +250 | nothing | The cases of both, beside `release.rs` | nothing |
+| 2. The kernel's release | specs#178, specs#158, change 1 of plan 2 | +250 | nothing | The cases of specs#158 beside the new file `release.rs`. The cases of specs#178 are beside `exchange.rs` | nothing |
 | 4. Declare and use the release | 2 and 3. The tests in another space follow change 2 of plan 2, the embedded ones change 1 of plan 12 | +1,300, −250 | The setting `release_by_gesture`: `server/src/directory/create.rs`, `server/src/launch.rs`, `workloads/chat-extensions/tests.rs`, `client/test/chat-extensions/` | `server/tests/gesture_delivery.rs`, `compiler/tests/lowering.rs`: each row under [Risks](#risks), with `push`, with evidence, and with the control and its list in the same space, in another space and on another server. In the last two, the page embeds the control of the other pattern | "Post" publishes a private draft with one press |
 | 5. Use provenance, and remove rules 1 and 2 | 1, 4, and in this order changes 1 and 2 of plan 4 and change 5 of plan 2. Change 3 of plan 4 follows | +670, −900 | What applies rules 1 and 2 (see [Today](#today)), and `drawn_properties`. `TextEditor` stays only to restore the cursor and the edit | With two people, in `server/tests/engine_verb_routing.rs`, `exec/tests/execution/row_events.rs` and `session_draft.rs`: private text in `cf-select`, `cf-textarea` and a chart; the same text passed by a click into an open field, which the other person cannot read; Ben's text in a field, whose argument names Ben if Ana sends it unedited, and nobody if Ana edits it; a button that exists only if a private value is true; an agent that sends `typed` | Private text is no longer blank in a menu, a form or a chart |
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
@@ -185,7 +185,7 @@ plan 5 lands first, `exec_core.rs` drops out.
    decodes and logs provenance, with a class for each value, and does not use it
    yet.
 2. **The kernel's release.** `release` and `may_lift`, with the rule of
-   specs#157 for several alternatives. No caller.
+   CFC §4.4.5 for several alternatives. No caller.
 3. **A press names an act that the person could see.** The browser tests the
    control and the values that it discloses (`client/src/render/visible.ts`,
    CLIENT-65). Change 1 of plan 10 adds each component that names an act
@@ -321,7 +321,7 @@ plan 5 lands first, `exec_core.rs` drops out.
   no author. LANG-122: a released argument has to be displayed. Remove the
   public-only rules around CLIENT-62, and `release_by_gesture` from modules 08
   and 16.
-- CFC: specs#157 and specs#158 need their rulings. specs#158 states the rule of
+- CFC: specs#178 covers releases of whole clauses. specs#158 states the rule of
   `release` and `may_lift`, the audience of a field without readers, when a
   press releases that the control was shown, and that the evidence names the
   audience.

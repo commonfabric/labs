@@ -19,7 +19,7 @@ their specification functions by section and digest.
 | Label join | Concatenate confidentiality conjunctions and meet hereditary integrity witnesses (§3.1).                                       |
 | Read       | Construct a principal from the clock and authenticated facts. Satisfy an alternative in every confidentiality clause (§4.4.5). |
 | Write      | Check the confidentiality ordering (§8.12.4), the target's integrity floor (§8.12.4.1) and writer identity (§8.15).            |
-| Exchange   | Derive a transformed label for an operation and check rule matches and endorsed transformations.                               |
+| Exchange   | Check endorsed transformations. Release nonempty clauses only when all alternatives are released, then add alternatives (§4.4.5). |
 | Writer reauthorization | Preserve required gestures on each retained writer set (§8.15.12). |
 
 The integrity floor is matched by `integrity_satisfies_floor` in
