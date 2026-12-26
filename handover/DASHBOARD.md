@@ -1,6 +1,6 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 05:21 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `7189613415` (`#11483` merged!) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
+> **Last updated:** 2026-12-26 05:31 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** includes `#11483`, `#11536`, `#11537` · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
 > - **W4 — Done:** `#11434` (`94047ed983`) + **`#11535`** (`7bebedc045`, branch-page privacy fix) — both **CI + Cubic green**, in joint complete run `51931727427`.
@@ -440,9 +440,9 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
-| Broken-space resilience, closed-space recovery, cross-space event sessions, part addresses (12.2) | **Merged** | `#11297`, `#11163`, `#11437`, `#11510`, `#11168`, `#11175` | One broken or slow space no longer freezes a page; pages know the addresses of embedded parts |
-| Root shows linked instance value | **Waiting on Q5** | `#11140` (complete run active) | Home and space roots can surface live data from child instances |
-| Embedding plans 12.1, 12.3 (`watchers` fix), 12.4, 12.5, 12.6 | **Planned** | Plan 12 (`embedding-state-2026-12-25.md`) | Full embedded sub-patterns with independent controls, privacy boundaries, and reactive updates |
+| Broken-space resilience, closed-space recovery, cross-space event sessions, part addresses (12.2), single-session embedding plan (`#11536`) | **Merged** | `#11297`, `#11163`, `#11437`, `#11510`, `#11168`, `#11175`, **`#11536`** | One broken or slow space no longer freezes a page; pages know embedded part addresses; `12-embedding.md` updated for single-session proxying |
+| Root shows linked instance value | **Waiting on Q5** | `#11140` (`b3c6d4d41a`, needs repeat complete run) | Home and space roots can surface live data from child instances |
+| **Embedding 12.1–12.6 (owned here, Dec 26 ruling)** | **Planned (`watchers` fix unblocked now)** | `12-embedding.md` (`#11536` merged); order `12.1 -> 12.3 -> 12.4 -> 12.5 -> 12.6` (`12.1` builds on `#11192` + `#11248`; `watchers` "readers unknown" fix in both engines can start immediately; `12.6` needs `9.6` + settling `CONN-26` event signatures) | Browser keeps `connect-src 'self'` and subscribes to every embedded part over its one session with no cross-space/server branch; page's server proxies remote-server messages in both directions in `12.6` without evaluating or storing the view |
 | Groups in labels & space membership (plan 16, ~4,400 lines) | **Planned (16.1–16.2 unblocked)** | `H/plan-groups.md`, `claude/group-readers-test` | Open a space or private field to a dynamic group; joining/leaving the group updates access automatically |
 
 ---
