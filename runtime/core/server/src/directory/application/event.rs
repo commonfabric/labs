@@ -2615,12 +2615,23 @@ impl Execution<'_> {
             };
             argument.and_then(|argument| {
                 let ty = definition.argument_row_type;
-                let targets = client::event_relations(plan, ty, argument)?;
-                // The instances in the argument of a press are resolved below.
-                // Those in any other argument come from stored rows.
+                let mut rows = std::collections::BTreeSet::new();
+                client::visit_event_rows(plan, ty, argument, |row| {
+                    rows.insert(*row.id.as_bytes());
+                })?;
+                // A control can belong to a row that its argument omits.
+                // Its ID alone gives no relation to load for may_name_owner.
+                if let Input::Verb(_, message, ..) = input
+                    && let Some(owner) = message.owning_row.as_deref()
+                    && !rows.contains(owner)
+                {
+                    return None;
+                }
+                // A press resolves its instance handles below. Other events
+                // need the stored rows that refer to those instances.
                 let unresolved = !matches!(input, Input::Verb(..))
                     && commonfabric_core_exec::instances::contains_instance_handle(plan, ty);
-                super::cursor::handler(plan, handler, targets, unresolved)
+                super::cursor::handler(plan, handler, rows, unresolved)
             })
         };
         let mut projection = match direct {
@@ -6131,7 +6142,17 @@ impl Live {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }
-        let projection = self.projection(peer, instance, installed, false)?;
+        // The mounted views and their input bindings identify the session
+        // fields. A refresh neither selects a list row nor reads its values.
+        let projection = self.execution().project_with(
+            peer.session.principal,
+            Some(peer),
+            instance,
+            installed,
+            false,
+            &mut commonfabric_core_kernel::LabelDictionary::new(),
+            Some(super::cursor::Named::rows(Default::default())),
+        )?;
         let plan = &installed.plan;
         let controllers = self
             .subscribers

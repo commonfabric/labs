@@ -862,33 +862,94 @@ fn reference_registration_and_scoped_follow_commit_together() {
     assert_eq!(store.list_standing_follows().unwrap().len(), 1);
 }
 
+/// FOLLOW-24. A comparison without a number gets one more attempt. Each
+/// server can still read its own record after the other writes a refusal.
 #[test]
-fn automatic_refusal_is_local_to_one_follow_and_release_across_restart() {
+fn a_refusal_without_a_comparison_survives_a_retry_by_a_new_server() {
     use commonfabric_core_store::space::follow::Refusal;
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("space.sqlite");
     let mut store = Store::open(&path).unwrap();
     owner(&mut store);
     let id = follow(&mut store);
+    let release = [4u8; 32];
+    drop(store);
+
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE release_refusals(
+            follow_id BLOB PRIMARY KEY, release BLOB, reason TEXT,
+            changes BLOB, difference BLOB) WITHOUT ROWID",
+    )
+    .unwrap();
+    let write = "INSERT OR REPLACE INTO release_refusals VALUES(?,?,?,NULL,NULL)";
+    db.execute(write, rusqlite::params![id, release, "earlier"])
+        .unwrap();
+    drop(db);
+
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.release_refusal(id, release, 1).unwrap().is_none());
+    let refusal = Refusal {
+        reason: "current".into(),
+        changes: None,
+        difference: None,
+    };
+    store.refuse_release(id, release, 1, refusal).unwrap();
+    drop(store);
+
+    let db = Connection::open(&path).unwrap();
+    let read = "SELECT reason FROM release_refusals WHERE follow_id=? AND release=?";
+    let reason: String = db.query_row(read, [id, release], |r| r.get(0)).unwrap();
+    assert_eq!(reason, "earlier");
+    db.execute(write, rusqlite::params![id, release, "retry"])
+        .unwrap();
+    drop(db);
+    let store = Store::open(&path).unwrap();
+    let refusal = store.release_refusal(id, release, 1).unwrap().unwrap();
+    assert_eq!(refusal.reason, "current");
+}
+
+#[test]
+fn a_refusal_holds_for_one_follow_and_release_until_a_later_comparison() {
+    use commonfabric_core_store::space::follow::Refusal;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("space.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    owner(&mut store);
+    let id = follow(&mut store);
+    let refusal = |reason: &str| Refusal {
+        reason: reason.into(),
+        changes: Some(vec![1]),
+        difference: Some(vec![2]),
+    };
     store
-        .refuse_release(
-            id,
-            [4; 32],
-            Refusal {
-                reason: "guard".into(),
-                changes: Some(vec![1]),
-                difference: Some(vec![2]),
-            },
-        )
+        .refuse_release(id, [4; 32], 2, refusal("guard"))
         .unwrap();
     drop(store);
-    let store = Store::open(&path).unwrap();
-    assert!(store.release_refusal(id, [5; 32]).unwrap().is_none());
-    assert!(store.release_refusal([3; 32], [4; 32]).unwrap().is_none());
-    let r = store.release_refusal(id, [4; 32]).unwrap().unwrap();
-    assert_eq!(r.reason, "guard");
-    assert_eq!(r.changes, Some(vec![1]));
-    assert_eq!(r.difference, Some(vec![2]));
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.release_refusal(id, [5; 32], 2).unwrap().is_none());
+    assert!(
+        store
+            .release_refusal([3; 32], [4; 32], 2)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.release_refusal(id, [4; 32], 3).unwrap().is_none());
+    // A server that went back to an earlier version keeps the refusal too.
+    for comparison in [1, 2] {
+        let r = store
+            .release_refusal(id, [4; 32], comparison)
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.reason, "guard");
+        assert_eq!(r.changes, Some(vec![1]));
+        assert_eq!(r.difference, Some(vec![2]));
+    }
+    store
+        .refuse_release(id, [4; 32], 3, refusal("again"))
+        .unwrap();
+    let r = store.release_refusal(id, [4; 32], 3).unwrap().unwrap();
+    assert_eq!(r.reason, "again");
     assert!(store.list_upgrade_records(id).unwrap().is_empty());
 }
 

@@ -303,9 +303,9 @@ impl WindowRead<'_> {
 
 use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
-    Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
-    OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
-    ValueId, WindowAnchor,
+    Comparison, Direction, ExecutablePlan, Exit, FieldId, FunctionId, IndexDef, Operation,
+    Operator, OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope,
+    TypeDef, ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use std::collections::BTreeMap;
@@ -1173,16 +1173,51 @@ impl Evaluator<'_> {
     }
 }
 
-/// Returns the handler's equality indexes, excluding any relation also
-/// reached by a scan or a move. Nested arms and called helpers count.
-pub fn handler_seeks(
+/// How a handler reaches the rows that it reads. It has a reference to every
+/// other row.
+pub struct HandlerReads {
+    /// The equality indexes that it reads, without those of `scans`.
+    pub seeks: BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>,
+    /// The relations that it scans, or moves rows of.
+    pub scans: BTreeSet<RelationId>,
+}
+
+/// Returns the equality indexes and the scans of the handler. Nested arms and
+/// called helpers count.
+pub fn handler_reads(
     plan: &ExecutablePlan,
     handler: &commonfabric_core_ir::plan::HandlerDef,
-) -> Option<BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>> {
+) -> Option<HandlerReads> {
+    function_reads(plan, vec![handler.function], Some(handler))
+}
+
+/// Whether the functions of a scalar query can read rows only through
+/// references. A nested query can have its own collection sources.
+pub fn reads_by_reference(
+    plan: &ExecutablePlan,
+    query: &commonfabric_core_ir::plan::QueryDef,
+) -> bool {
+    let functions = query.dependencies(plan).functions;
+    functions.iter().all(|id| {
+        plan.functions[id.0 as usize]
+            .effects
+            .reads
+            .queries
+            .is_empty()
+    }) && function_reads(plan, functions.into_iter().collect(), None)
+        .is_some_and(|r| r.scans.is_empty() && r.seeks.is_empty())
+}
+
+/// Collects index lookups and scans across calls. In a scalar view a probe
+/// checks one field through its row reference. A handler also has to account
+/// for unavailable rows and moves in its write set.
+fn function_reads(
+    plan: &ExecutablePlan,
+    mut functions: Vec<FunctionId>,
+    handler: Option<&commonfabric_core_ir::plan::HandlerDef>,
+) -> Option<HandlerReads> {
     let mut seeks = BTreeSet::new();
     let mut mandatory = BTreeSet::new();
-    let effects = &handler.effects;
-    let mut functions = vec![handler.function];
     let mut visited = BTreeSet::new();
     while let Some(id) = functions.pop() {
         if !visited.insert(id) {
@@ -1199,10 +1234,11 @@ pub fn handler_seeks(
                     } => {
                         seeks.insert((*relation, *index));
                     }
+                    Operation::RowProbe { .. } if handler.is_none() => {}
                     Operation::RowScan { relation } | Operation::RowProbe { relation, .. } => {
                         mandatory.insert(*relation);
                     }
-                    Operation::RowMoveAfter { .. } => mandatory.extend(&effects.removes),
+                    Operation::RowMoveAfter { .. } => mandatory.extend(&handler?.effects.removes),
                     Operation::Block { arm } => blocks.push(&arm.body),
                     Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
                     Operation::Loop { body, .. } => blocks.push(body),
@@ -1215,5 +1251,8 @@ pub fn handler_seeks(
         }
     }
     seeks.retain(|(r, _)| !mandatory.contains(r));
-    Some(seeks)
+    Some(HandlerReads {
+        seeks,
+        scans: mandatory,
+    })
 }

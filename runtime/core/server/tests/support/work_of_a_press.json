@@ -95,5 +95,16 @@
       "transactions": 0.0,
       "writer_rows_read": 6.0
     }
+  },
+  "`type` on a page of rows, for each row": {
+    "reason": "The server loads the list once to send the updated page to the person typing.",
+    "growth": {
+      "projections": 0.0,
+      "rows_loaded": 1.0,
+      "rows_read": 0.0,
+      "syncs": 0.0,
+      "transactions": 0.0,
+      "writer_rows_read": 0.0
+    }
   }
 }
