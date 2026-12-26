@@ -35,6 +35,27 @@ They are in the worktree `row-runtime-review-strategy-413f72`, under
 Keep the list and the report out of public places. A few findings are to stay out
 of public text until they are repaired; the rows say which.
 
+## Update of 25 December, 20:45
+
+The owner let one session continue: "Download outside images into stored files"
+(#11126). All others stay paused.
+
+- **#11200** (fab8142e23) has all its results. Joined with `main` 2f6f962025 it
+  passes Clippy and the server tests (run 51846328295). Its browser run
+  51840853131 had 134 passes and no failure, and stopped at the limit of 60
+  minutes. The only file without a result was `row-entry` (WebKit), which has a
+  run of its own, 51845124049. It has not merged.
+- **#11210** (fd78d000cc) is ready. #11508 changed `#dispatch` in `renderer.ts`,
+  and #11210 changes other functions of that file. It touches neither
+  `row-client-host.ts` nor `pending.ts`.
+- **SIDE-443**: the five press tests and Clippy pass at b23ae50360 (run
+  51846933652).
+- **#11483**: every named test and Clippy passed in run 51846889858, but the job
+  ended with exit code 1 for a reason that nobody has looked up.
+- **`main`**: cb4bea1018 failed only in a server test that #11520 has repaired.
+  3ab558bf24 failed in one browser step, "files a topic and synchronizes a reply
+  in Topics UI". Look at the run of f8ba5f9768.
+
 ## Questions that wait for the owner
 
 1. May commonfabric/specs#158 be merged? It says that pressing a declared button
