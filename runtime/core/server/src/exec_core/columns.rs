@@ -191,15 +191,19 @@ pub(crate) fn flags(
 /// singletons stay local so a committed edit can finalize its own draft.
 pub(super) fn private(plan: &ExecutablePlan) -> bool {
     !plan.interface.field_scopes.is_empty()
-        || plan.relations.values().any(|r| {
-            r.scope == Scope::PerUser
-                && r.policies
-                    .existence
-                    .into_iter()
-                    .chain(r.policies.declared_floor)
-                    .chain(r.fields.values().filter_map(|f| f.floor))
-                    .any(|id| !plan.policies[&id].confidentiality.clauses.is_empty())
-        })
+        || plan.relations.values().any(|r| limits_a_person(plan, r))
+}
+
+/// Whether `relation` holds a value for each person and declares its readers.
+pub(super) fn limits_a_person(plan: &ExecutablePlan, relation: &RelationDef) -> bool {
+    relation.scope == Scope::PerUser
+        && relation
+            .policies
+            .existence
+            .into_iter()
+            .chain(relation.policies.declared_floor)
+            .chain(relation.fields.values().filter_map(|f| f.floor))
+            .any(|id| !plan.policies[&id].confidentiality.clauses.is_empty())
 }
 
 /// Cached provider arguments can carry session state from any depth.
@@ -266,6 +270,31 @@ impl BrowserBindings {
 impl Viewer<'_, '_> {
     pub fn session(&self) -> Option<SessionId> {
         self.access.map(|(_, id, _)| id)
+    }
+
+    /// Reads rows of relations that the shared image does not hold. The result
+    /// has no entry for a row that does not exist.
+    pub fn stored(
+        &self,
+        rows: &[(RelationKey, [u8; 32])],
+    ) -> HostResult<BTreeMap<(RelationKey, [u8; 32]), image::Row>> {
+        if rows.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let read = |snapshot: &binding::Snapshot<'_>| {
+            let mut found = BTreeMap::new();
+            for &(relation, id) in rows {
+                if let Some(row) = snapshot.get(relation, &id)? {
+                    found.insert((relation, id), image::Row::from(row));
+                }
+            }
+            Ok::<_, binding::Error>(found)
+        };
+        let (_, _, source) = self.access.ok_or("Missing row reader")?;
+        Ok(match source {
+            Source::Store(store) => store.read_accounted(read)?,
+            Source::Overlay(view) => read(view.durable_snapshot())?,
+        })
     }
 
     /// A viewer without a host reads only stored rows.

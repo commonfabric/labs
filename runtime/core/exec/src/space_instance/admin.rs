@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
@@ -634,17 +634,7 @@ impl Administration {
             if batch > head.batch {
                 continue;
             }
-            if batch >= floor
-                && !store.read(|s| {
-                    Ok(
-                        log::read_batch(s, head.generation, batch)?.is_some_and(|b| {
-                            b.events
-                                .iter()
-                                .any(|e| e.ingress == ingress && e.principal == actor.0)
-                        }),
-                    )
-                })?
-            {
+            if batch >= floor && store.read(|s| s.event_batch(ingress, actor))? != Some(batch) {
                 continue;
             }
             if let Some(prefix) = row.fields.get(&4) {
@@ -697,6 +687,7 @@ impl SpaceInstance {
         self.store.prepare_instances()?;
         // Adopt a store populated before its first administration turn.
         let mut held = BTreeMap::new();
+        let mut uninstalled = BTreeMap::<_, Vec<_>>::new();
         for (hash, lineage) in self.store.retained_lineages()? {
             if self.admin.versions.contains_key(&lineage) {
                 continue;
@@ -707,12 +698,19 @@ impl SpaceInstance {
             }
             let bundle = self.store.source_bundle_hash(hash)?;
             if active.is_none() && bundle.is_none() {
-                held.entry(lineage).or_insert(vec![(hash, None)]);
+                uninstalled.entry(lineage).or_default().push(hash);
                 continue;
             }
             let versions = configured_history(&self.store, lineage, active)?;
             if !versions.is_empty() {
                 held.insert(lineage, versions);
+            }
+        }
+        for (lineage, plans) in uninstalled {
+            if let Entry::Vacant(entry) = held.entry(lineage)
+                && let Some(hash) = self.store.first_decodable(&plans)?
+            {
+                entry.insert(vec![(hash, None)]);
             }
         }
         for (lineage, versions) in held {

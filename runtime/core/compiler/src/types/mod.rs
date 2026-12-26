@@ -549,7 +549,8 @@ pub(crate) struct Source<'a> {
     /// The symbols declared outside every function.
     module: Set<SymbolId>,
     pub early_read: Option<&'a IdentifierReference<'a>>,
-    stable: Set<SymbolId>,
+    /// The names that nothing assigns after their declaration.
+    pub stable: Set<SymbolId>,
     /// The variables that assignments write, by the position of the assignment.
     assigned: Map<u32, SymbolId>,
     /// The variables that a function inside their own function assigns.
@@ -818,6 +819,8 @@ pub(crate) struct Facts<'a> {
     /// Calls of `map` that a page shows and that give instances.
     pub shown: Set<(String, u32, u32)>,
     pub applications: Map<(String, u32), Key>,
+    /// The inputs that each element or call of a pattern gives.
+    pub given: Map<(String, u32), Set<String>>,
     pub slots: Map<(String, u32), (Key, Option<String>)>,
     pub bound_contracts: Map<(String, u32), (Ty, Ty)>,
     pub instance_args: Map<(String, u32), Ty>,

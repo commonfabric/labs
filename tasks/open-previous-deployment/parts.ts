@@ -11,7 +11,15 @@ import { maxOf } from "@commonfabric/collections/math";
 import { output, PATIENCE_MS, updates } from "./cf.ts";
 import type { App, Folder, Person, Run } from "./run.ts";
 import { Service, sinks } from "./service.ts";
-import { decide, download, grant, recover, spaceOf, upload } from "./spaces.ts";
+import {
+  decide,
+  download,
+  grant,
+  recover,
+  spaceOf,
+  upload,
+  uploadFrom,
+} from "./spaces.ts";
 import { parked, queued, recordGrant } from "./stores.ts";
 
 /**
@@ -574,6 +582,13 @@ export class History extends Part {
 /** The content of the file that the previous server stores. */
 const RECIPE = "Two eggs, one cup of flour";
 
+/**
+ * A picture that the checked server downloads. A server connects to public
+ * addresses only, so the check cannot serve the picture itself.
+ */
+const PICTURE = "https://raw.githubusercontent.com/commonfabric/labs/" +
+  "b5286fedd084fdc89342b7a40db2583379cb90bc/patterns-legacy/examples/iframe-donut-menu/assets/glazed.png";
+
 /** A space with an uploaded file. */
 export class Files extends Part {
   #app!: App;
@@ -582,9 +597,9 @@ export class Files extends Part {
     super("files");
   }
 
-  async #add(run: Run, name: string, text: string) {
+  async #add(run: Run, name: string, content: string, send = upload) {
     const { space, instance } = this.#app;
-    const file = await upload(await run.owner("ada"), space, text);
+    const file = await send(await run.owner("ada"), space, content);
     await run.call("ada", `${instance}/add`, { name, file });
   }
 
@@ -604,6 +619,11 @@ export class Files extends Part {
       await this.#add(run, "second", "Bake it");
       return fetched();
     }, [RECIPE, "Bake it"]);
+    // The previous server has to show the page with this picture, too.
+    await check("a picture is stored from its web address", async () => {
+      await this.#add(run, "picture", PICTURE, uploadFrom);
+      return (await fetched()).length;
+    }, 3);
   }
 }
 

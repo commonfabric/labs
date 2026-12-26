@@ -229,19 +229,44 @@ export function upload(
   address: string,
   text: string,
 ): Promise<Record<string, unknown>> {
+  return send(owner, address, "/api/upload", "text/plain", text);
+}
+
+/**
+ * Has the server download the picture at `picture` and returns what a call
+ * passes on as the file.
+ */
+export function uploadFrom(
+  owner: Owner,
+  address: string,
+  picture: string,
+): Promise<Record<string, unknown>> {
+  const body = JSON.stringify({ address: picture });
+  return send(owner, address, "/api/upload/address", "application/json", body);
+}
+
+/** Asks the server at `path` to store a file in the space of `address`. */
+function send(
+  owner: Owner,
+  address: string,
+  path: string,
+  type: string,
+  body: string,
+): Promise<Record<string, unknown>> {
   return withToken(owner, async (token) => {
-    const response = await fetch(new URL("/api/upload", owner.origin), {
+    const response = await fetch(new URL(path, owner.origin), {
       method: "POST",
       headers: {
         "Authorization": `Bearer ${token}`,
-        "Content-Type": "text/plain",
+        "Content-Type": type,
         "X-CF-Space": spaceOf(address),
       },
-      body: text,
-      signal: AbortSignal.timeout(20_000),
+      body,
+      signal: AbortSignal.timeout(40_000),
     });
     if (!response.ok) {
-      throw new Error(`The upload was refused: ${await response.text()}`);
+      const text = await response.text();
+      throw new Error(`The upload was refused: ${response.status} ${text}`);
     }
     return response.json();
   });
@@ -268,7 +293,12 @@ export async function download(
   if (!view) throw new Error(`The instance has no list ${name}`);
   return withToken(owner, async (token, socket) => {
     const space = spaceOf(address);
-    const files = fileSession(new URL(owner.origin), token, space, instance);
+    const files = fileSession(
+      new URL(owner.origin),
+      () => token,
+      space,
+      instance,
+    );
     const first = Promise.withResolvers<FirstMessage>();
     socket.addEventListener("message", ({ data }) => {
       const message = decodeServerMessage(new Uint8Array(data));

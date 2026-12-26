@@ -383,10 +383,12 @@ impl Page {
 
 /// A page in the first viewer's browser.
 pub(super) struct Tab {
-    socket: Socket,
+    pub(super) socket: Socket,
     browser: commonfabric_core_abi::Core,
     /// The message that opened the page.
     pub(super) first: Vec<u8>,
+    /// Every message about the page, one after the other.
+    received: Vec<u8>,
 }
 
 impl Tab {
@@ -409,29 +411,41 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let shown = Self::attempt(socket, app, lock).await;
+        shown.unwrap_or_else(|reason| panic!("{page}: {reason:?}"))
+    }
+
+    /// The same, or the reason why the server does not open the page.
+    pub(super) async fn attempt(
+        socket: Socket,
+        app: Space,
+        lock: &PlanLock,
+    ) -> Result<(Self, Vec<u8>), Refusal> {
         let mut tab = Self {
             socket,
             browser: Default::default(),
             first: vec![],
+            received: vec![],
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
-        assert!(
-            matches!(reply, ServerMessage::First(_)),
-            "{page}: {reply:?}"
-        );
+        if let ServerMessage::Refusal(refusal) = reply {
+            return Err(refusal.reason);
+        }
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         tab.first = reply.encode().unwrap();
         let render = tab.paint(&tab.first.clone());
-        (tab, render)
+        Ok((tab, render))
     }
 
-    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
-        let reply = self.browser.deliver(message);
-        assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
-        let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
-        let render = self.browser.tick(&clock);
-        assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
-        render
+    /// Whether a message had the text, painted or not.
+    pub(super) fn received(&self, text: &str) -> bool {
+        super::cross_space_verbs::holds(&self.received, text)
+    }
+
+    pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+        self.received.extend(message);
+        paint(&mut self.browser, message)
     }
 
     /// Waits until the open page has painted each text.
@@ -450,6 +464,16 @@ impl Tab {
             texts.retain(|text| !paints(&render, text));
         }
     }
+}
+
+/// Gives a message to a browser and returns what it paints.
+pub(super) fn paint(browser: &mut commonfabric_core_abi::Core, message: &[u8]) -> Vec<u8> {
+    let reply = browser.deliver(message);
+    assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");
+    let clock = [b"CRAB\x01".as_slice(), &0f64.to_le_bytes()].concat();
+    let render = browser.tick(&clock);
+    assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
+    render
 }
 
 pub(super) fn paints(render: &[u8], text: &str) -> bool {

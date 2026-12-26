@@ -7,8 +7,10 @@ use sha2::Sha256;
 
 const DOMAIN: &[u8] = b"cf-row-identity/v1\0";
 const EVENT_DOMAIN: &[u8] = b"cf-row-identity/v2\0";
+
 /// The bytes of an event's time in whole seconds. They last for 34,000 years.
 const TIME_BYTES: usize = 5;
+
 const TEXT_TAG: &str = "cfrow1:";
 
 /// An opaque row identity in the version 1 text form. Comparison orders its
@@ -186,9 +188,9 @@ pub fn mint(space: &SpaceIdentity, cause: &Cause<'_>) -> Id {
     Id(space.mac(cause).finalize().into_bytes().into())
 }
 
-/// Mints an identifier for a row, an instance or an occurrence that a handler
-/// creates. It begins with the event's time in whole seconds, so a table in the
-/// order of identifiers adds the rows of new events in one place (DATA-17).
+/// Mints an identifier for a row, instance, captured verb handle, or occurrence
+/// a handler creates. The event's time in whole seconds comes first, so a table
+/// ordered by identifier adds the rows of new events in one place (DATA-17).
 /// The keyed hash of the time and the cause fills the other 27 bytes.
 pub fn mint_in_event(space: &SpaceIdentity, seconds: i64, cause: &Cause<'_>) -> Id {
     let seconds = seconds.clamp(0, (1 << (8 * TIME_BYTES)) - 1).to_be_bytes();

@@ -27,6 +27,7 @@ use commonfabric_core_ir::plan::{
     TemplateNode, ViewId, ViewInput,
 };
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_store::events::PrincipalId;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -40,7 +41,12 @@ type Evaluation = (
 
 pub(crate) struct Window {
     pub lease: super::WindowLease,
-    revision: u64,
+    /// The last change to a relation of the plan, in any instance, that was
+    /// compared with the page.
+    revision: std::cell::Cell<u64>,
+    /// The instances whose rows the page shows, and the last change to them.
+    /// `None` stands for all instances.
+    shown: Option<(BTreeSet<[u8; 32]>, u64)>,
     pub plan: Arc<PlanAsset>,
     pub session_independent: bool,
     pub delivery: Option<Delivery>,
@@ -84,7 +90,8 @@ impl ExecSpaceCore {
         lease.reattach(self);
         Some(Window {
             lease,
-            revision: 0,
+            revision: Default::default(),
+            shown: None,
             slot: ViewId(request.view),
             session_independent: cursor::session_independent(&plan),
             plan,
@@ -94,6 +101,14 @@ impl ExecSpaceCore {
             range: None,
         })
     }
+}
+
+/// How the rows of a page's relations have changed.
+pub(crate) enum Change {
+    None,
+    /// Only rows that the page does not have changed.
+    Elsewhere,
+    Shown,
 }
 
 impl Window {
@@ -109,8 +124,37 @@ impl Window {
             .unwrap_or_default()
     }
 
-    pub(crate) fn changed(&self, engine: &ExecSpaceCore) -> bool {
-        self.revision != self.revision(engine)
+    /// The last change to the rows that `person` can have in `instances`.
+    fn revision_in(
+        &self,
+        engine: &ExecSpaceCore,
+        instances: &BTreeSet<[u8; 32]>,
+        person: PrincipalId,
+    ) -> u64 {
+        let relations = self.plan.relations.iter().flat_map(|(&id, relation)| {
+            let key = super::key(&self.plan, id);
+            instances.iter().map(move |&instance| {
+                let owner =
+                    crate::directory::application::owner(instance, person.0, relation.scope);
+                engine.bindings.revisions.of(key, owner)
+            })
+        });
+        relations.max().unwrap_or_default()
+    }
+
+    /// What has changed since the page was computed, or since the last call.
+    pub(crate) fn change(&self, engine: &ExecSpaceCore, person: PrincipalId) -> Change {
+        let revision = self.revision(engine);
+        if self.revision.get() == revision {
+            return Change::None;
+        }
+        match &self.shown {
+            Some((instances, last)) if *last == self.revision_in(engine, instances, person) => {
+                self.revision.set(revision);
+                Change::Elsewhere
+            }
+            _ => Change::Shown,
+        }
     }
 
     pub(crate) fn observe(
@@ -118,9 +162,15 @@ impl Window {
         engine: &ExecSpaceCore,
         pins: &super::WindowTargets,
         targets: BTreeSet<super::Target>,
+        instances: Option<BTreeSet<[u8; 32]>>,
+        person: PrincipalId,
     ) {
         self.lease.update(engine, pins, targets);
-        self.revision = self.revision(engine);
+        self.revision.set(self.revision(engine));
+        self.shown = instances.map(|instances| {
+            let last = self.revision_in(engine, &instances, person);
+            (instances, last)
+        });
     }
     pub(crate) fn sources(
         &mut self,
@@ -855,7 +905,21 @@ impl super::Worlds {
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        let mut eval = Evaluator::new(&verified, &world, &caller, &identity, &bindings, &authority);
+        // Such a page has no members, so its lists need no other plans.
+        let (assets, lists);
+        if let Some(views) = super::demand::input_views(plan, request.view) {
+            assets = super::PlanAssets::default();
+            lists = super::Provider::arrays(
+                &eval,
+                &assets,
+                super::Id::from_bytes(policy.instance),
+                &mut labels,
+                views.iter().map(|id| &plan.views[id]),
+            )
+            .ok()?;
+            eval.query_bindings = Some(&lists);
+        }
         let image = match view_image(plan, &request, &eval, &display, &mut labels, project, None) {
             Ok(image) => image,
             Err(error) => return Some(Err((error, error.visible(&world, &display, &mut labels)))),

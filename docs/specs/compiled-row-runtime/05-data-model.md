@@ -210,22 +210,24 @@ decided by the person's access.
   | What is created | Cause |
   | --- | --- |
   | A row a handler creates | The event's ingress identifier, the allocation site, and the ordinal of this allocation at that site within the event |
-  | An instance | The same, for the site that applies the pattern |
+  | An instance or a handle for a captured verb | The same, for the site that applies the pattern |
   | A row of state owned by a row or an instance | The owner's identifier, the site, and for user and session scope the partition's key |
   | An occurrence in a collection | The collection, the event's ingress identifier, and the ordinal |
   | An element of a derived collection | The site, and what DATA-41 gives for the operator: the input row's identifier, the pair's identifiers, the grouping value, the distinct value, or a row's identifier with a sub-key |
 
-  A row, an instance, or an occurrence that a handler creates has an
-  identifier that begins with the time of its event
+  A row, instance, captured verb handle, or occurrence that a handler creates
+  has an identifier that begins with the time of its event
   ([SERVER-16](11-server-host.md#sessions)). The first 5 bytes
   are that time in whole seconds, with the most significant byte first. A
   time before 1970 counts as zero, and a time that needs more than 5 bytes as
-  the largest that fits. The other 27 are the first 27 bytes of the keyed hash of the time and the
-  cause. The store keeps the rows of a relation in the order of their
-  identifiers, so the rows of new events go to one place in it, however many
-  rows the relation holds. Every other identifier is the whole hash.
+  the largest that fits. The other 27 are the first 27 bytes of the keyed
+  hash of the time and the cause. The store keeps the rows of a relation
+  in the order of their identifiers, so the rows of new events go to one
+  place in it, however many rows the relation holds. Every other identifier
+  is the whole hash.
 
-- **DATA-18.** The same event, delivered again, mints the same identifiers.
+- **DATA-18.** The same event, run again with the same version of the
+  identity recipe (DATA-20), mints the same identifiers.
   Two different events never mint the same identifier, whether or not the
   process restarted between them. This rests on the ingress identifier that
   [Store and commit](06-store-and-commit.md#events) assigns durably. An event
@@ -240,9 +242,10 @@ decided by the person's access.
   if the row itself is refused to them. The identifier tells nothing about
   the ingress identifier, from which the holder could count the events of
   other principals ([CALL-13](20-invocation-and-outcomes.md#the-states-of-an-event)).
-  A list shows rows that are equal in every order key in the order of their
-  identifiers (CORE-91), so whoever may read such a list can tell which of
-  two rows was created first, even if their fields do not say when.
+  When identifiers break a tie in a list (CORE-91) and both carry different
+  event seconds, the order reveals which event was admitted earlier, even
+  if the fields do not say when. An explicit comparator preserves input
+  order on ties.
 - **DATA-20.** There is one recipe: one hash function, one canonical byte
   encoding of each cause, one length, and one text encoding. The hashed
   message begins with its version. Version 1 is a cause alone, and version 2

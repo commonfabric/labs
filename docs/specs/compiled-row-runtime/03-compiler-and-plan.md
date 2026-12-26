@@ -645,7 +645,20 @@ The instructions, by group:
   label. The representation has no field that says so, and the rule of the
   reference interpreter, that the branch label never shrinks (D12), is the
   only rule for the reference interpreter, the executor, and the static
-  flow check (LABEL-31).
+  flow check (LABEL-31). In a view, the compiler therefore computes a
+  property that takes public data only before the other expressions of its
+  page or list row, where each value it reads, also in the conditions
+  around it, is public by its declaration. All expressions that use a
+  list, a `Map` or a `Set` need whatever used it up to the last instruction
+  that could change it, or they keep their places. An instruction that
+  could change it makes it unavailable by a failure too (VIEW-79). A
+  property can leave an arm of a condition for a copy of the arm that holds
+  only what it needs, unless both would change a collection from before the
+  condition. A statement that can end the function of a page or a list row
+  runs before all of this, because each value shows that it did not end the
+  function. With it moves what it needs, and what used one of its collections
+  before a change that it can see. If it cannot run first, or if it
+  stands in an arm of a condition, nothing changes its place there.
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues
@@ -1010,6 +1023,7 @@ and allows the build to proceed.
 | Changing capture | A closure captures a variable assigned after the closure is created | Error |
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
+| Requirement that cannot hold | A view gives an array that it makes to an input that requires a claim about one value, such as an author (LANG-91) | Error |
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
 | Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |

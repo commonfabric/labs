@@ -1,0 +1,54 @@
+<style>
+html,
+body {
+  margin: 0;
+  background: #f5f0e3;
+  color: #2b2723;
+  font: 17px/1.4 Optima, Candara, "Gill Sans", "Trebuchet MS", sans-serif;
+}
+main {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+}
+button {
+  min-height: 44px;
+  padding: 8px 15px;
+  border: 1.5px solid #7b2d26;
+  border-radius: 4px;
+  background: #fffdf7;
+  color: #7b2d26;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+#play {
+  background: #7b2d26;
+  color: #ffffff;
+}
+button:disabled {
+  display: none;
+}
+label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 44px;
+}
+input {
+  accent-color: #7b2d26;
+  width: 120px;
+}
+input[type="checkbox"] {
+  width: 22px;
+  height: 22px;
+}
+</style>
+<main>
+  <button id="play" type="button">Play</button>
+  <button id="note" type="button">My first note</button>
+  <label>Other voices <input id="others" type="range" min="0" max="100" value="35"></label>
+  <label><input id="slow" type="checkbox"> Slowly</label>
+  <span id="where" role="status"></span>
+</main>
