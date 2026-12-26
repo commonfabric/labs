@@ -1,6 +1,6 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
-import { changedReview } from "@commonfabric/client";
+import { changedReview, type UnseenReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
@@ -62,6 +62,7 @@ import {
   DeviceHandshakeInterrupted,
   DeviceIdentity,
   DirectoryBusy,
+  drawingFor,
   exchangeGenesis,
   guestChannel,
   hostChannel,
@@ -361,9 +362,26 @@ function first(generation: bigint, subId = 1): FirstMessage {
   };
 }
 
+const unseen = (unseen: UnseenReview["unseen"], value?: string) =>
+  ({ class: "evidence", unseen, value }) satisfies UnseenReview;
+
 describe("Compiled-row shell", () => {
   it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
+      "The page changed while you pressed. Look again and press once more.",
+    );
+    expect(refusalMessage(unseen("covered"))).toBe(
+      "Nothing happened, because a part of this control is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("covered", " 20 euros\n to Ana "))).toBe(
+      "Nothing happened, because “20 euros to Ana” is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("away", "a".repeat(80)))).toBe(
+      `Nothing happened, because “${
+        "a".repeat(59)
+      }…” was out of view. Look at it and press once more.`,
+    );
+    expect(refusalMessage({ class: "evidence" })).toBe(
       "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
@@ -371,6 +389,9 @@ describe("Compiled-row shell", () => {
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
       "Choose a room",
+    );
+    expect(refusalMessage({ class: "evidence" })).toBe(
+      "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "policy" })).toBe(
       "This action is not allowed by the space’s policy.",
@@ -441,6 +462,14 @@ describe("Compiled-row shell", () => {
       ],
     };
     expect(interfaceView(page, api)?.view).toBe(5);
+    // The page draws the server's changes before its worker is ready.
+    const drawn = interfaceView(page, api)!;
+    expect(drawn.includeChanges).toBe(true);
+    expect(drawingFor(drawn, ["first-view", "first-drawing"])).toEqual(drawn);
+    const plain = { ...drawn, includeChanges: false };
+    expect(drawingFor(drawn, ["first-view"])).toEqual(plain);
+    expect(drawingFor(drawn)).toEqual(plain);
+    expect(drawingFor(plain, ["first-drawing"])).toEqual(plain);
     const wrapped: Described = {
       ...api,
       delegated: true,
@@ -844,6 +873,55 @@ describe("Compiled-row shell", () => {
       ]
     ) expect(await port.receive(message)).toEqual({ kind: "refused" });
     expect(went).toEqual([]);
+  });
+
+  it("asks the device for one delegation and hides why it fails", async () => {
+    const statement = { payload: Uint8Array.of(7) };
+    const asked: unknown[] = [];
+    let fails = false;
+    const bindings = {
+      navigate() {},
+      device: {
+        delegate(...input: unknown[]) {
+          asked.push(input);
+          return fails
+            ? Promise.reject(new Error("sensitive diagnostics"))
+            : Promise.resolve(statement);
+        },
+      } as unknown as DeviceIdentity,
+      prompt: () => Promise.reject(new Error("Unexpected prompt")),
+      record: () => Promise.reject(new Error("Unexpected record")),
+      lifetimeMs: 1000n,
+    };
+    const request = {
+      kind: "delegate",
+      space: "did:key:z6MkSpace",
+      key: Uint8Array.of(1),
+      signature: Uint8Array.of(2),
+    };
+    const { kind: _, ...input } = request;
+    const port = hostChannel("https://host.invalid", bindings);
+    expect(await port.receive(request)).toEqual({
+      kind: "delegation",
+      statement,
+    });
+    expect(asked).toEqual([[
+      {
+        ...input,
+        origin: "https://host.invalid",
+        challenge: port.challenge,
+        lifetimeMs: 1000n,
+      },
+      bindings.prompt,
+      bindings.record,
+    ]]);
+    expect(await port.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(1);
+
+    fails = true;
+    const other = hostChannel("https://host.invalid", bindings);
+    expect(await other.receive(request)).toEqual({ kind: "refused" });
+    expect(asked).toHaveLength(2);
   });
 
   it("locates a guest holder on the page's origin only where one is named", () => {
