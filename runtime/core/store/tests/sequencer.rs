@@ -3042,9 +3042,21 @@ fn save_source_fixture(
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     provenance: Option<commonfabric_core_store::space::Provenance>,
 ) -> (Store, Result<BatchReport>) {
+    let saver = PrincipalId(SPACE_PRINCIPAL);
+    save_source_as(saver, store, declarations, text, signer, provenance)
+}
+
+fn save_source_as(
+    saver: PrincipalId,
+    store: Store,
+    declarations: &[(&ExecutablePlan, &str)],
+    text: &str,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    provenance: Option<commonfabric_core_store::space::Provenance>,
+) -> (Store, Result<BatchReport>) {
     use commonfabric_core_store::{
         binding::{SourceFiles, SourceInstall, SourcePlan},
-        events::{Admission, EventAdmission, EventTarget, PrincipalId},
+        events::{Admission, EventAdmission, EventTarget},
     };
     let mut queue = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
     let target = EventTarget {
@@ -3052,10 +3064,7 @@ fn save_source_fixture(
         handler: 0,
         owning_row: None,
     };
-    let Admission::New(entry) = queue
-        .admit(PrincipalId(SPACE_PRINCIPAL), target, None, 10, 10)
-        .unwrap()
-    else {
+    let Admission::New(entry) = queue.admit(saver, target, None, 10, 10).unwrap() else {
         panic!()
     };
     let mut store = queue.into_store();
@@ -3090,6 +3099,43 @@ fn save_source_fixture(
         provenance,
     );
     (store, result)
+}
+
+#[test]
+fn only_the_host_saves_a_lineage_that_the_space_follows() {
+    use commonfabric_core_store::{
+        history::HOST,
+        space::follow::{Mode, Origin, Settings, Target},
+    };
+    let owner = PrincipalId(SPACE_PRINCIPAL);
+    let root = plan();
+    let mut store = Store::open_in_memory().unwrap();
+    let origin = Origin {
+        owner,
+        position: 1,
+        recorded_at_ms: 1,
+        delegate: None,
+    };
+    let target = Target {
+        lineage: root.header.lineage.0,
+        source_space: [8; 32],
+        publisher: PrincipalId([9; 32]),
+    };
+    let settings = Settings {
+        mode: Mode::Auto,
+        hold_ms: 0,
+        keeps_source: true,
+    };
+    store
+        .write(|w| w.record_follow(origin, target, settings))
+        .unwrap();
+    let plans = [(&root, "Entry")];
+    let (store, saved) = save_source_as(owner, store, &plans, "one", None, None);
+    let refused = Error::Format("Cannot save a followed lineage").to_string();
+    assert_eq!(saved.unwrap_err().to_string(), refused);
+    let (store, saved) = save_source_as(HOST, store, &plans, "one", None, None);
+    saved.unwrap();
+    assert!(store.is_lineage_followed(root.header.lineage.0).unwrap());
 }
 
 #[test]

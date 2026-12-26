@@ -440,7 +440,9 @@ impl Worker {
     }
 
     pub(super) fn needs_maintenance(&self) -> bool {
-        self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
+        self.journal.as_ref().is_some_and(|j| j.needs_maintenance())
+            || self.low_ingress()
+            || self.plans.has_unreplaced()
     }
 
     fn low_ingress(&self) -> bool {
