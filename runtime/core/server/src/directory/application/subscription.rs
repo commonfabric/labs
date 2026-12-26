@@ -672,11 +672,7 @@ impl Subscription {
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();
-        for (&(recipient, space, instance, ..), provider) in
-            live.application.foreign.borrow().iter()
-        {
-            let handle =
-                commonfabric_core_store::instances::ExternalInstance { space, instance }.handle();
+        for (&(recipient, handle, ..), provider) in live.application.foreign.borrow().iter() {
             if recipient == peer.id && dependencies.contains(handle.as_bytes()) {
                 self.upstream.extend(provider.upstream());
             }

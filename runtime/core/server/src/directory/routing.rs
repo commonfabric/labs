@@ -2893,24 +2893,19 @@ impl Shared {
         }
         let mut retry = BTreeSet::new();
         let mut waits = vec![];
-        live.application
-            .foreign
-            .get_mut()
-            .retain(|&(peer, source, instance, ..), entry| {
-                let handle = commonfabric_core_store::instances::ExternalInstance {
-                    space: source,
-                    instance,
-                }
-                .handle();
-                let retained = live.subscribers.get(&peer).is_some_and(|sub| {
+        let reads = live.creator_reads();
+        let foreign = live.application.foreign.get_mut();
+        foreign.retain(|&(peer, handle, ..), entry| {
+            let retained = reads.contains(&(peer, handle)) && entry.answers()
+                || live.subscribers.get(&peer).is_some_and(|sub| {
                     sub.demands.values().any(|d| {
                         d.application
                             .as_ref()
                             .is_some_and(|r| r.dependencies.contains(handle.as_bytes()))
                     })
                 });
-                retained && entry.current(self.heads.get(source).as_ref())
-            });
+            retained && entry.current(self.heads.get(entry.space).as_ref())
+        });
         let mut watchers = self.watchers.lock().unwrap();
         for source in std::mem::take(&mut live.application.watching) {
             if let Some(entries) = watchers.get_mut(&source) {
@@ -6636,6 +6631,8 @@ fn install_pre_select_refused_hook(
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod creator;
+
     use super::*;
     use crate::{
         lifecycle::{Deployment, open_bytes},
@@ -16672,6 +16669,19 @@ export const Pages=pattern((s:PatternState<State>)=>{
     const QUERY_FUEL: u64 = 2048;
     const COPIES: u64 = 256;
 
+    /// Runs `test` on the stack of a directory worker. An evaluation nests deeply.
+    fn on_worker_stack<F: Future<Output = HostResult<()>>>(test: impl FnOnce() -> F + Send) {
+        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
+        std::thread::scope(|scope| {
+            let thread = std::thread::Builder::new().stack_size(STACK);
+            let run = || runtime.unwrap().block_on(test()).unwrap();
+            let run = thread.spawn_scoped(scope, run).unwrap();
+            run.join().unwrap();
+        });
+    }
+
     /// One instance of a compiled pattern whose rules fire in its commits.
     #[derive(Clone)]
     pub(in crate::directory) struct RuleSpace {
@@ -16848,6 +16858,24 @@ export const Pages=pattern((s:PatternState<State>)=>{
             name: &str,
         ) -> HostResult<()> {
             self.submit_with(shared, turn, (n, peer), name, None)
+        }
+
+        /// Another instance of the pattern in the same space.
+        fn another(&self, turn: &mut Turn, peer: &Peer, seed: u8) -> HostResult<Self> {
+            let live = turn.slot.live.as_mut().unwrap();
+            let instance = live.core.instantiate_event(
+                peer.session,
+                self.plan.header.lineage,
+                &Default::default(),
+                false,
+                self.created as i64,
+                Some((&[seed; 32], live.position + 1)),
+            );
+            let instance = *instance.unwrap().instance_id.as_bytes();
+            Ok(Self {
+                instance,
+                ..self.clone()
+            })
         }
 
         /// Calls the verb `name` as event `n`, with a value for its first field.
@@ -20288,9 +20316,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     /// arrives starts it.
     #[test]
     fn an_answer_starts_an_agent_only_for_the_person_who_began() {
-        /// The stack of a directory worker. An evaluation nests deeply.
-        const STACK: usize = crate::launch::EVALUATION_STACK_BYTES;
-        let test = async {
+        on_worker_stack(|| async {
             let principal = |seed: u8| SigningKey::from_seed(&[seed; 32]).did().digest();
             let (writer, sender) = ((5, Role::Writer), (6, Role::Sender));
             // The store does not return them in the order of their names.
@@ -20304,14 +20330,6 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             }
             check_agent_after_answers(&writers, false, true).await?;
             check_agent_after_answers(&[writer], true, false).await
-        };
-        let mut runtime = tokio::runtime::Builder::new_current_thread();
-        let runtime = runtime.enable_all().thread_stack_size(STACK).build();
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(STACK);
-            let run = || runtime.unwrap().block_on(test).unwrap();
-            let run = thread.spawn_scoped(scope, run).unwrap();
-            run.join().unwrap();
         });
     }
 

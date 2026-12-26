@@ -1252,6 +1252,10 @@ impl Live {
         self.attach_head(&directory)?;
         self.application.clear_page();
         self.application.leases.clear();
+        // Another plan may have none of the calls that read other spaces.
+        for creator in self.application.creators.values_mut() {
+            creator.forget_reads();
+        }
         self.engine = None;
         // A role or installation change may leave unaffected windows open.
         // Transfer their demands even if they need no new projection.
