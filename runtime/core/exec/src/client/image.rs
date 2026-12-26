@@ -25,6 +25,12 @@ impl ConfirmedRow {
     pub fn expired(&self, time: u64) -> bool {
         self.row.expiry.is_some_and(|end| expired(end, time))
     }
+
+    /// Whether [`update_rows`] states a place for the row in its collection.
+    /// Without one, a caller takes the row's earlier place away.
+    pub fn placed(&self, time: u64) -> bool {
+        self.row.occurrence.is_some() && !self.expired(time)
+    }
 }
 
 fn expired(end: i64, time: u64) -> bool {
@@ -664,9 +670,11 @@ pub fn update_rows(
                 .as_slice()
                 .try_into()
                 .map_err(|_| Refusal::InvalidInput)?;
-            world
-                .row_order
-                .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
+            // A new place makes every filter over the collection start again.
+            let order = (u64::from_be_bytes(bytes), existence.clone());
+            if world.row_order.get(&key) != Some(&order) {
+                world.row_order.insert(key.clone(), order);
+            }
         }
         let mut fields = Vec::with_capacity(row.fields.len());
         for (id, value) in row.fields {

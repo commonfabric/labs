@@ -295,7 +295,7 @@ mod tracked {
         }
 
         pub fn remove(&mut self, key: &RowKey) -> Option<V> {
-            if self.usage.is_some() && !self.data.contains_key(key) {
+            if !self.data.contains_key(key) {
                 return None;
             }
             self.changed(key);
@@ -366,6 +366,13 @@ impl World {
             + self.rows.cache.borrow().estimated_bytes()
             + self.rows.slices.borrow().bytes()
             + self.rows.keyed.borrow().estimated_bytes()
+    }
+
+    /// Drops the indexes of filters, which a later read builds again, and
+    /// returns their size. A host calls this before it gives up an image that
+    /// is too large with them.
+    pub fn forget_filters(&mut self) -> usize {
+        self.rows.cache.take().estimated_bytes()
     }
 }
 

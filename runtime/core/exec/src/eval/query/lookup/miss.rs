@@ -2,6 +2,11 @@
 //! parameter probe misses. A row whose execution can differ is a candidate.
 
 use super::*;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp;
+use std::hash::{Hash, Hasher};
+
+const LESS: LibraryOpId = LibraryOpId(BootstrapLibraryOp::StringLess as u32);
+const GREATER: LibraryOpId = LibraryOpId(BootstrapLibraryOp::StringGreater as u32);
 
 /// An equality operand independent of the scanned row.
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -22,7 +27,13 @@ impl Input {
         labels: &LabelDictionary,
     ) -> Option<Rc<Value>> {
         match self {
-            Self::Argument(i) => Some(args.get(*i)?.value.clone()),
+            Self::Argument(i) => {
+                let value = &args.get(*i)?.value;
+                Some(match &**value {
+                    Value::Some(inner) => inner.value.clone(),
+                    _ => value.clone(),
+                })
+            }
             Self::Literal(id) => Some(e.constant(*id, labels).ok()?.value),
             Self::Arithmetic(pc, operands) => {
                 let op = match &e.plan().functions[function.0 as usize].body.instructions[*pc]
@@ -42,18 +53,69 @@ impl Input {
     }
 }
 
-#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Eq, PartialEq)]
 pub(super) enum Scalar {
     Int(i64),
     Number(u64),
     Bool(bool),
     Enum(u32),
     Row(RowKey),
+    Text(Shared),
+    Principal(Shared),
+}
+
+/// The text of a row's value or of an argument, compared by its content.
+pub(super) struct Shared(Rc<Value>);
+
+impl Shared {
+    fn text(&self) -> &Text {
+        let (Value::Text(text) | Value::Principal(text)) = &*self.0 else {
+            unreachable!("only a text or a principal is shared");
+        };
+        text
+    }
+}
+
+impl Eq for Shared {}
+
+impl PartialEq for Shared {
+    fn eq(&self, other: &Self) -> bool {
+        self.text() == other.text()
+    }
+}
+
+/// Equal values have equal hashes. Those of different kinds can share one.
+impl Hash for Scalar {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Int(n) => n.hash(state),
+            Self::Number(n) => n.hash(state),
+            Self::Bool(b) => b.hash(state),
+            Self::Enum(n) => n.hash(state),
+            Self::Row(key) => hash_row(key, state),
+            Self::Text(text) | Self::Principal(text) => text.text().index_key().hash(state),
+        }
+    }
+}
+
+/// A row that a predicate reads through a reference, as a key of postings.
+#[derive(Clone, Copy)]
+pub(super) struct Target<'a>(pub &'a RowKey);
+
+impl Hash for Target<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_row(self.0, state);
+    }
+}
+
+fn hash_row(key: &RowKey, state: &mut impl Hasher) {
+    key.relation.0.hash(state);
+    key.id.hash(state);
 }
 
 impl Scalar {
-    pub(super) fn new(value: &Value) -> Option<Self> {
-        Some(match value {
+    pub(super) fn new(value: &Rc<Value>) -> Option<Self> {
+        Some(match &**value {
             Value::Number(n) => Self::Number(if f64::from_bits(n.bits()) == 0.0 {
                 0
             } else {
@@ -63,8 +125,50 @@ impl Scalar {
             Value::Bool(b) => Self::Bool(*b),
             Value::Enum(n) => Self::Enum(*n),
             Value::Reference(Reference::Row(key)) => Self::Row(key.clone()),
+            Value::Text(_) => Self::Text(Shared(value.clone())),
+            Value::Principal(_) => Self::Principal(Shared(value.clone())),
             _ => return None,
         })
+    }
+
+    /// The bytes that one inspection of the value charges for.
+    fn width(&self) -> usize {
+        match self {
+            Self::Text(text) | Self::Principal(text) => text.text().index_key().len(),
+            _ => 0,
+        }
+    }
+}
+
+/// Which optional arguments of a call are absent.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Absent {
+    known: u32,
+    absent: u32,
+}
+
+impl Absent {
+    /// Reads the parameters alone. The value of a computed argument is not
+    /// known before the call.
+    pub(super) fn new(arguments: &[QueryArgument], params: &Params<'_>) -> Self {
+        let mut result = Self {
+            known: 0,
+            absent: 0,
+        };
+        for (i, argument) in arguments.iter().enumerate().take(32) {
+            if let QueryArgument::Parameter { id } = argument
+                && let Some((_, value)) = params.get(id)
+            {
+                result.known |= 1 << i;
+                result.absent |= u32::from(*value.value == Value::Undefined) << i;
+            }
+        }
+        result
+    }
+
+    fn get(self, argument: usize) -> Option<bool> {
+        let bit = 1_u32.checked_shl(argument.try_into().ok()?)?;
+        (self.known & bit != 0).then_some(self.absent & bit != 0)
     }
 }
 
@@ -72,13 +176,18 @@ impl Scalar {
 enum Symbol<'a> {
     Input(Input),
     Row(RowKey),
-    Field(&'a Value),
+    Field(&'a Rc<Value>),
     Absent,
     Test(bool),
+    /// Whether the first text is less than the second, or greater.
+    Order(LibraryOpId, Rc<(Symbol<'a>, Symbol<'a>)>),
+    /// A set with one member.
+    Set(Rc<Symbol<'a>>),
 }
 
-/// Equal traces execute the same operations with the same operand labels
-/// and fixed-width costs on a miss. Values used only by a hit stay opaque.
+/// Equal traces execute the same operations with the same operand labels on a
+/// miss, and at the same cost apart from the width of the compared texts.
+/// Values used only by a hit stay opaque.
 #[derive(Default, Eq, PartialEq)]
 pub(super) struct Trace {
     labels: Vec<Option<TimedLabel>>,
@@ -118,6 +227,15 @@ impl Trace {
 pub(super) struct Miss {
     pub keys: Vec<(Input, Scalar)>,
     pub targets: Vec<RowKey>,
+    /// The predicate holds although every probe misses, or its outcome is not
+    /// known here. Such a row is always tested.
+    pub kept: bool,
+    /// The outcome is not known because of an operation outside every branch.
+    /// Every row meets that operation, so the filter gets no index, even if
+    /// only this row's value is out of its reach.
+    pub hopeless: bool,
+    /// What the predicate charges for the length of the row's texts.
+    pub width: u32,
 }
 
 /// Reuse temporary buffers across a scan. Only distinct traces, keys and
@@ -139,12 +257,17 @@ struct Walk<'a, 'k> {
     trace: &'k mut Trace,
     arithmetic: usize,
     parameterized: bool,
+    absent: Absent,
 }
 
 impl<'a> Walk<'a, '_> {
     fn test(&self, value: &Symbol<'_>) -> Option<bool> {
         match value {
-            Symbol::Test(b) | Symbol::Field(Value::Bool(b)) => Some(*b),
+            Symbol::Test(b) => Some(*b),
+            Symbol::Field(value) => match &***value {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            },
             Symbol::Input(Input::Literal(id)) => match &self.plan.constants[id.0 as usize] {
                 Constant::Value {
                     value: Literal::Bool { value },
@@ -158,11 +281,88 @@ impl<'a> Walk<'a, '_> {
 
     fn row(value: &Symbol<'_>) -> Option<RowKey> {
         match value {
-            Symbol::Row(key) | Symbol::Field(Value::Reference(Reference::Row(key))) => {
-                Some(key.clone())
+            Symbol::Row(key) => Some(key.clone()),
+            Symbol::Field(value) => match &***value {
+                Value::Reference(Reference::Row(key)) => Some(key.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Charges for the length of a value that belongs to the row.
+    fn inspect(&mut self, value: &Symbol<'_>) -> Option<()> {
+        match value {
+            Symbol::Field(value) => self.charge(Scalar::new(value)?.width()),
+            _ => Some(()),
+        }
+    }
+
+    /// Adds what a miss charges for the length of a row's text. A longer text
+    /// could bring one call near its bound on allocated bytes.
+    fn charge(&mut self, width: usize) -> Option<()> {
+        const MAX_WIDTH: usize = 262_144;
+        let width = self.miss.width as usize + width;
+        self.miss.width = u32::try_from(width).ok().filter(|_| width <= MAX_WIDTH)?;
+        Some(())
+    }
+
+    /// The two texts of an equality, which holds if neither text is less than
+    /// the other.
+    fn texts<'s>(
+        less: &'s Symbol<'a>,
+        greater: &'s Symbol<'a>,
+    ) -> Option<(&'s Symbol<'a>, &'s Symbol<'a>)> {
+        let (Symbol::Order(less, a), Symbol::Order(greater, b)) = (less, greater) else {
+            return None;
+        };
+        let same = |a: &Symbol<'_>, b: &Symbol<'_>| match (a, b) {
+            (Symbol::Field(a), Symbol::Field(b)) => Rc::ptr_eq(a, b),
+            (Symbol::Input(a), Symbol::Input(b)) => a == b,
+            _ => false,
+        };
+        (less != greater && same(&a.0, &b.0) && same(&a.1, &b.1)).then_some((&a.0, &a.1))
+    }
+
+    /// The operand that every row shares and the one that belongs to the row.
+    fn sides(pair: (&Symbol<'_>, &Symbol<'_>)) -> Option<(Input, Scalar)> {
+        match pair {
+            (Symbol::Input(needle), Symbol::Field(field))
+            | (Symbol::Field(field), Symbol::Input(needle)) => {
+                Some((needle.clone(), Scalar::new(field)?))
             }
             _ => None,
         }
+    }
+
+    /// The outcome of an equality if the probe misses. An equality with a
+    /// literal is decided here where another equality has a parameter, so
+    /// that a constant guard partitions the misses without making every row
+    /// that passes it a candidate.
+    fn equality(&mut self, needle: Input, field: Scalar) -> Option<Symbol<'a>> {
+        if self.parameterized
+            && let Input::Literal(id) = needle
+        {
+            let Constant::Value { value, .. } = &self.plan.constants[id.0 as usize] else {
+                return None;
+            };
+            let equal = match (&field, value) {
+                (Scalar::Int(a), Literal::Int { value: b }) => a == b,
+                // Sets and equalities treat NaN in different ways.
+                (Scalar::Number(a), Literal::Number { value: b })
+                    if !f64::from_bits(*a).is_nan() =>
+                {
+                    f64::from_bits(*a) == f64::from_bits(b.bits())
+                }
+                (Scalar::Bool(a), Literal::Bool { value: b }) => a == b,
+                (Scalar::Enum(a), Literal::Enum { tag: b }) => a == b,
+                (Scalar::Text(a), Literal::String { value: b }) => a.text() == b,
+                _ => return None,
+            };
+            return Some(Symbol::Test(equal));
+        }
+        self.miss.keys.push((needle, field));
+        Some(Symbol::Test(false))
     }
 
     fn read(&mut self, key: &RowKey) -> Option<Option<&'a crate::Row>> {
@@ -202,6 +402,9 @@ impl<'a> Walk<'a, '_> {
     ) -> Option<Symbol<'a>> {
         use Operation::*;
         for (pc, step) in block.instructions.iter().enumerate() {
+            if root {
+                self.miss.hopeless = !matches!(step.operation, If { .. } | Block { .. });
+            }
             let get = |v: ValueId| slots.get(v.0 as usize);
             let result = match &step.operation {
                 Constant { constant } => Symbol::Input(Input::Literal(*constant)),
@@ -224,7 +427,10 @@ impl<'a> Walk<'a, '_> {
                     continue;
                 }
                 Copy { value } => match get(*value)? {
-                    Symbol::Field(v) if Scalar::new(v).is_none() => return None,
+                    // A copy of a text costs its length once more.
+                    Symbol::Field(v) if Scalar::new(v).is_none_or(|v| v.width() != 0) => {
+                        return None;
+                    }
                     v => v.clone(),
                 },
                 RowResolve { row, relation } => {
@@ -257,31 +463,74 @@ impl<'a> Walk<'a, '_> {
                         self.trace.labels.push(Some(source.label.clone()));
                     }
                     self.trace.labels.push(stored.map(|v| v.label.clone()));
-                    match stored.map(|v| &*v.value) {
-                        None | Some(Value::Undefined) => Symbol::Absent,
-                        Some(v) => Symbol::Field(v),
+                    match stored.map(|v| &v.value) {
+                        Some(v) if **v != Value::Undefined => Symbol::Field(v),
+                        _ => Symbol::Absent,
                     }
                 }
                 OptionalIsSome { value } => match get(*value)? {
                     Symbol::Absent => Symbol::Test(false),
-                    Symbol::Field(v) => Symbol::Test(!matches!(v, Value::Undefined)),
+                    Symbol::Field(v) => Symbol::Test(***v != Value::Undefined),
                     Symbol::Row(_) => Symbol::Test(true),
+                    Symbol::Input(Input::Argument(i)) => Symbol::Test(!self.absent.get(*i)?),
                     _ => return None,
                 },
                 OptionalGet { value } => match get(*value)? {
-                    Symbol::Field(Value::Some(inner)) => {
-                        self.trace.branches.push(true);
-                        self.trace.labels.push(Some(inner.label.clone()));
-                        Symbol::Field(&inner.value)
-                    }
                     Symbol::Row(key) => Symbol::Row(key.clone()),
-                    Symbol::Field(v) if Scalar::new(v).is_some() => {
-                        self.trace.branches.push(false);
-                        Symbol::Field(v)
+                    Symbol::Field(v) => {
+                        if let Value::Some(inner) = &***v {
+                            self.trace.branches.push(true);
+                            self.trace.labels.push(Some(inner.label.clone()));
+                            Symbol::Field(&inner.value)
+                        } else {
+                            Scalar::new(v)?;
+                            self.trace.branches.push(false);
+                            Symbol::Field(v)
+                        }
+                    }
+                    Symbol::Input(Input::Argument(i)) if !self.absent.get(*i)? => {
+                        Symbol::Input(Input::Argument(*i))
                     }
                     _ => return None,
                 },
                 Not { value } => Symbol::Test(!self.test(get(*value)?)?),
+                Library {
+                    op,
+                    arguments,
+                    regex: None,
+                } if [LESS, GREATER].contains(op) => {
+                    let [left, right] = arguments.as_slice() else {
+                        return None;
+                    };
+                    let operands = Rc::new((get(*left)?.clone(), get(*right)?.clone()));
+                    for side in [&operands.0, &operands.1] {
+                        if let Symbol::Field(value) = side {
+                            // The argument costs its length. The comparison
+                            // costs it again, and at least one.
+                            let width = Scalar::new(value)?.width();
+                            self.charge(width + width.max(1))?;
+                        }
+                    }
+                    Symbol::Order(*op, operands)
+                }
+                SetNew { values } => {
+                    let [value] = values.as_slice() else {
+                        return None;
+                    };
+                    let value = get(*value)?.clone();
+                    self.inspect(&value)?;
+                    Symbol::Set(Rc::new(value))
+                }
+                SetHas { set, value } => {
+                    let Symbol::Set(member) = get(*set)? else {
+                        return None;
+                    };
+                    // The set has inspected its member already.
+                    let (member, value) = (member.clone(), get(*value)?);
+                    self.inspect(value)?;
+                    let (needle, field) = Self::sides((&member, value))?;
+                    self.equality(needle, field)?
+                }
                 NumberCompare {
                     op: Comparison::Equal,
                     left,
@@ -295,46 +544,22 @@ impl<'a> Walk<'a, '_> {
                 | BoolEq { left, right }
                 | EnumEq { left, right }
                 | RefEq { left, right } => {
-                    let (needle, field) = match (get(*left)?, get(*right)?) {
-                        (Symbol::Input(i), Symbol::Field(v))
-                        | (Symbol::Field(v), Symbol::Input(i)) => (i.clone(), *v),
-                        _ => return None,
-                    };
-                    let scalar = Scalar::new(field)?;
-                    if !matches!(
-                        (&step.operation, &scalar),
-                        (NumberCompare { .. }, Scalar::Number(_))
-                            | (IntCompare { .. }, Scalar::Int(_))
-                            | (BoolEq { .. }, Scalar::Bool(_))
-                            | (EnumEq { .. }, Scalar::Enum(_))
-                            | (RefEq { .. }, Scalar::Row(_))
-                    ) {
+                    let (left, right) = (get(*left)?, get(*right)?);
+                    let texts = Self::texts(left, right);
+                    let (needle, field) = Self::sides(texts.unwrap_or((left, right)))?;
+                    if texts.is_none()
+                        && !matches!(
+                            (&step.operation, &field),
+                            (NumberCompare { .. }, Scalar::Number(_))
+                                | (IntCompare { .. }, Scalar::Int(_))
+                                | (BoolEq { .. }, Scalar::Bool(_))
+                                | (EnumEq { .. }, Scalar::Enum(_))
+                                | (RefEq { .. }, Scalar::Row(_))
+                        )
+                    {
                         return None;
                     }
-                    if self.parameterized
-                        && let Input::Literal(id) = needle
-                    {
-                        // A constant guard before a dynamic equality partitions
-                        // the misses without making the entire guard a hit.
-                        let super::Constant::Value { value, .. } =
-                            &self.plan.constants[id.0 as usize]
-                        else {
-                            return None;
-                        };
-                        let equal = match (&scalar, value) {
-                            (Scalar::Int(a), Literal::Int { value: b }) => a == b,
-                            (Scalar::Number(a), Literal::Number { value: b }) => {
-                                f64::from_bits(*a) == f64::from_bits(b.bits())
-                            }
-                            (Scalar::Bool(a), Literal::Bool { value: b }) => a == b,
-                            (Scalar::Enum(a), Literal::Enum { tag: b }) => a == b,
-                            _ => return None,
-                        };
-                        Symbol::Test(equal)
-                    } else {
-                        self.miss.keys.push((needle, scalar));
-                        Symbol::Test(false)
-                    }
+                    self.equality(needle, field)?
                 }
                 If { condition, yes, no } => {
                     let take = self.test(get(*condition)?)?;
@@ -362,11 +587,12 @@ pub(super) fn classify<'a>(
     f: &Function,
     key: &RowKey,
     data: &'a crate::Row,
-    references: bool,
+    site: Site,
     scratch: &mut Scratch<'a>,
 ) -> Option<()> {
     scratch.miss.keys.clear();
     scratch.miss.targets.clear();
+    scratch.miss.width = 0;
     let trace = &mut scratch.trace;
     trace.labels.clear();
     trace.relations.clear();
@@ -383,6 +609,7 @@ pub(super) fn classify<'a>(
         miss: &mut scratch.miss,
         arithmetic: 0,
         parameterized: f.body.parameters.len() > 1,
+        absent: site.absent,
     };
     let args = &mut scratch.slots;
     args.clear();
@@ -390,21 +617,23 @@ pub(super) fn classify<'a>(
         (0..f.body.parameters.len().checked_sub(1)?).map(|i| Symbol::Input(Input::Argument(i))),
     );
     args.push(Symbol::Row(key.clone()));
-    if !references {
+    if !site.references {
         let mut fields = PlanTable::new();
         for field in e.plan().relations[&key.relation].fields.keys() {
             let value = data.fields.get(field)?;
-            Scalar::new(&value.value)?;
+            if Scalar::new(&value.value)?.width() != 0 {
+                return None;
+            }
             walk.trace.labels.push(Some(value.label.clone()));
             fields.insert(field.0, value.clone());
         }
         let record = Datum::new(Value::Record(fields), data.existence.clone());
         crate::eval::types::check(e.plan(), *f.body.parameters.last()?, &record).ok()?;
     }
-    let result = walk.block(&f.body, args, true)?;
-    if walk.test(&result)? {
-        return None;
-    }
+    let result = walk.block(&f.body, args, true);
+    let kept = result.and_then(|result| walk.test(&result));
+    walk.miss.hopeless &= kept.is_none();
+    walk.miss.kept = kept.unwrap_or(true);
     walk.miss.targets.dedup();
     Some(())
 }
@@ -428,7 +657,7 @@ mod tests {
                 )
                 .unwrap();
                 if equal == Value::Bool(true) {
-                    assert!(Scalar::new(&left) == Scalar::new(&right));
+                    assert!(Scalar::new(&Rc::new(left)) == Scalar::new(&Rc::new(right.clone())));
                 }
             }
         }

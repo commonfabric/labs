@@ -1,55 +1,64 @@
 //! Native access path for a single-consumer scan and its filtering projection.
 
 use super::*;
-use commonfabric_core_store::image::SecondaryIndex;
-use std::collections::{BTreeSet, btree_map};
+use std::collections::BTreeSet;
 
 mod miss;
-use miss::{Input, Scalar, Trace};
+mod postings;
+use miss::{Absent, Input, Scalar, Target, Trace};
+use postings::Postings;
 
-type Site = (PlanHash, RelationId, FunctionId, bool);
+/// One use of a predicate over a collection. The rows that it can keep
+/// depend on which of its optional arguments are absent.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct Site {
+    plan: PlanHash,
+    relation: RelationId,
+    function: FunctionId,
+    /// The predicate takes a reference to a row, and not a copy of its fields.
+    references: bool,
+    absent: Absent,
+}
 
 #[derive(Default)]
 pub(crate) struct LookupCache(BTreeMap<Site, Index>);
 
 impl LookupCache {
     pub(crate) fn estimated_bytes(&self) -> usize {
+        let mut orders = Vec::new();
         self.0
             .values()
             .map(|index| {
-                index.ids.capacity() * size_of::<Id>()
-                    + index.positions.capacity() * size_of::<usize>()
-                    + index.entries.capacity() * size_of::<Entry>()
-                    + index.entry_bytes
-                    + index.members.estimated_bytes()
-                    + index.postings.estimated_bytes()
-                    + index.dependents.estimated_bytes()
-                    + index.inputs.len() * size_of::<(Input, usize)>()
-                    + index.groups.capacity() * size_of::<Trace>()
-                    + index.groups.iter().map(Trace::heap_bytes).sum::<usize>()
-                    + 64 * index.dirty.len()
+                let order = Rc::as_ptr(&index.order);
+                let shared = orders.contains(&order);
+                orders.push(order);
+                index.heap_bytes() + if shared { 0 } else { index.order.heap_bytes() }
             })
             .sum()
     }
 
     pub(crate) fn changed(&mut self, key: &RowKey) {
-        for ((_, relation, _, _), index) in &mut self.0 {
-            if *relation == key.relation || !index.dependents.positions(key).is_empty() {
+        for (site, index) in &mut self.0 {
+            if site.relation == key.relation
+                || index.dependents.positions(&Target(key)).next().is_some()
+            {
                 index.dirty.insert(key.clone());
             }
         }
     }
-}
 
-struct Entry {
-    keys: Box<[(Input, Scalar)]>,
-    targets: Box<[RowKey]>,
-    group: usize,
-}
-
-impl Entry {
-    fn heap_bytes(&self) -> usize {
-        size_of_val(&*self.keys) + size_of_val(&*self.targets)
+    /// The order of a relation's rows, if an index that is up to date has it.
+    fn order(&self, world: &crate::World, relation: RelationId) -> Option<Rc<Order>> {
+        let version = world.row_order.order_version(relation);
+        self.0
+            .iter()
+            .find(|(site, index)| {
+                site.relation == relation
+                    && index.dirty.is_empty()
+                    && index.is_current(world)
+                    && Rc::ptr_eq(&index.order.version, &version)
+            })
+            .map(|(_, index)| index.order.clone())
     }
 }
 
@@ -80,77 +89,31 @@ fn versions(world: &crate::World) -> [Rc<()>; 8] {
     ]
 }
 
-/// A position identifies a source row in the exact order of the scan.
-/// Reverse postings also cover missing targets of optional resolutions.
-struct Index {
-    metadata: [Rc<()>; 8],
+/// The rows of a relation in the exact order of the scan. A position in it
+/// identifies a row. All filters of the relation share it.
+struct Order {
     version: Rc<()>,
     sort_cost: u64,
     ids: Vec<Id>,
     // Scan positions in ascending ID order, the inverse of the sort.
-    positions: Vec<usize>,
+    positions: Vec<u32>,
     existence: TimedLabel,
-    order: Option<TimedLabel>,
-    groups: Vec<Trace>,
-    members: SecondaryIndex<usize>,
-    // Each input owns one operand tree shared by all its row keys and
-    // posting buckets. Count row keys, including duplicates within a row.
-    inputs: BTreeMap<Input, usize>,
-    postings: SecondaryIndex<(Input, Scalar)>,
-    dependents: SecondaryIndex<RowKey>,
-    entries: Vec<Entry>,
-    // Maintain the total on refresh so cache admission stays independent of row count.
-    entry_bytes: usize,
-    dirty: BTreeSet<RowKey>,
+    label: Option<TimedLabel>,
 }
 
-impl Index {
-    fn build(
-        e: &Evaluator<'_>,
-        site: Site,
-        counts: &mut EvalCounters,
-        budget: u64,
-    ) -> Option<Self> {
-        let (_, relation, function, _) = site;
-        let world = e.world;
+impl Order {
+    /// Returns `None` for no rows, for `limit` rows and more, and if the
+    /// labels of the rows differ.
+    fn build(world: &crate::World, relation: RelationId, limit: usize) -> Option<Self> {
         let mut rows = Vec::new();
-        let mut data = world
+        let data = world
             .rows
             .range(RowKey::start(relation)..)
-            .take_while(|(k, _)| k.relation == relation)
-            .peekable();
-        let (first, row) = *data.peek()?;
-
-        let function = &e.plan().functions[function.0 as usize];
-        // Bound cold construction by the scan and the minimum predicate work.
-        if !function.calls.is_empty()
-            || !function.effects.reads.queries.is_empty()
-            || !function.effects.reads.inputs.is_empty()
-            || !function.effects.context.is_empty()
-            || !function.body.instructions.iter().any(|step| {
-                matches!(
-                    step.operation,
-                    Operation::NumberCompare {
-                        op: Comparison::Equal,
-                        ..
-                    } | Operation::IntCompare {
-                        op: Comparison::Equal,
-                        ..
-                    } | Operation::RefEq { .. }
-                        | Operation::EnumEq { .. }
-                        | Operation::BoolEq { .. }
-                        | Operation::If { .. }
-                        | Operation::Block { .. }
-                )
-            })
-        {
-            return None;
-        }
-        let minimum = function.body.instructions.len() as u64 + 1;
+            .take_while(|(k, _)| k.relation == relation);
         let mut orders = world.row_order.range(RowKey::start(relation)..).peekable();
-        let order = world.row_order.get(first).map(|o| o.1.clone());
+        let mut labels = None;
         for (key, source) in data {
-            if rows.len() as u64 >= budget / minimum || rows.len() >= MAX_VALUE_BYTES / 256 {
+            if rows.len() >= limit {
                 return None;
             }
             // Merge the two ID-ordered ranges once, including sparse orders.
@@ -158,49 +121,180 @@ impl Index {
                 orders = world.row_order.range(key.clone()..).peekable();
             }
             let position = orders.next_if(|(k, _)| *k == key).map(|(_, p)| p);
-            if source.existence != row.existence || position.map(|p| &p.1) != order.as_ref() {
+            let label = (&source.existence, position.map(|p| &p.1));
+            if *labels.get_or_insert(label) != label {
                 return None;
             }
-            rows.push((
-                QueryOrder::Scan {
-                    occurrence: position.map(|p| p.0),
-                    id: key.id,
-                },
-                key,
-                source,
-            ));
+            rows.push(QueryOrder::Scan {
+                occurrence: position.map(|p| p.0),
+                id: key.id,
+            });
         }
+        let (existence, label) = labels?;
         let mut fuel = Fuel::new(u64::MAX);
-        let sorted = sorted_positions(&rows, &mut fuel, |r| &r.0).ok()?;
-        let mut index = Self {
-            metadata: versions(world),
+        let sorted = sorted_positions(&rows, &mut fuel, |r| r).ok()?;
+        let mut positions = vec![0; rows.len()];
+        let mut ids = Vec::with_capacity(rows.len());
+        for (i, original) in sorted.into_iter().enumerate() {
+            positions[original] = i as u32;
+            let QueryOrder::Scan { id, .. } = &rows[original] else {
+                unreachable!("only the order of the scan was collected");
+            };
+            ids.push(*id);
+        }
+        Some(Self {
             version: world.row_order.order_version(relation),
             sort_cost: u64::MAX - fuel.remaining(),
-            positions: vec![0; rows.len()],
-            ids: Vec::with_capacity(rows.len()),
-            existence: row.existence.clone(),
-            order,
-            groups: vec![],
-            members: Default::default(),
-            inputs: Default::default(),
-            postings: Default::default(),
-            dependents: Default::default(),
-            entries: Vec::with_capacity(rows.len()),
-            entry_bytes: 0,
-            dirty: Default::default(),
-        };
-        let mut scratch = miss::Scratch::default();
-        for (i, original) in sorted.into_iter().enumerate() {
-            let (_, key, source) = rows[original];
-            index.positions[original] = i;
-            index.ids.push(key.id);
-            counts.index_rows += 1;
-            miss::classify(e, function, key, source, site.3, &mut scratch)?;
-            index.record(i, &scratch.miss, &mut scratch.trace, site.3)?;
-        }
-        (!index.inputs.is_empty()).then_some(index)
+            ids,
+            positions,
+            existence: existence.clone(),
+            label: label.cloned(),
+        })
     }
 
+    fn position(&self, id: &Id) -> Option<usize> {
+        let at = self
+            .positions
+            .binary_search_by_key(id, |&i| self.ids[i as usize])
+            .ok()?;
+        Some(self.positions[at] as usize)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.ids.capacity() * size_of::<Id>()
+            + self.positions.capacity() * size_of::<u32>()
+    }
+}
+
+/// The class of a row that is tested at every read.
+const TESTED: u8 = u8::MAX;
+/// The most classes of rows that miss alike.
+const CLASSES: usize = 16;
+
+/// Finds the rows that a predicate can keep, and what the others cost.
+struct Index {
+    metadata: [Rc<()>; 8],
+    order: Rc<Order>,
+    // The rows of a class execute the same operations on a miss.
+    classes: Vec<Trace>,
+    // The class of each row, or `TESTED`.
+    class: Vec<u8>,
+    // What each row's miss charges for the length of its texts.
+    widths: Vec<u32>,
+    // The rows by the value that an input has to equal.
+    postings: BTreeMap<Input, Postings>,
+    // The rows by each other row that they read, also by a missing one.
+    dependents: Postings,
+    dirty: BTreeSet<RowKey>,
+}
+
+impl Index {
+    fn new(world: &crate::World, order: Rc<Order>) -> Self {
+        Self {
+            metadata: versions(world),
+            classes: vec![],
+            class: vec![TESTED; order.ids.len()],
+            widths: vec![0; order.ids.len()],
+            order,
+            postings: Default::default(),
+            dependents: Default::default(),
+            dirty: Default::default(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.class.capacity()
+            + self.widths.capacity() * size_of::<u32>()
+            + self.classes.capacity() * size_of::<Trace>()
+            + self.classes.iter().map(Trace::heap_bytes).sum::<usize>()
+            + self
+                .postings
+                .iter()
+                .map(|(input, rows)| {
+                    size_of::<(Input, Postings)>() + input_heap_bytes(input) + rows.heap_bytes()
+                })
+                .sum::<usize>()
+            + self.dependents.heap_bytes()
+            + 64 * self.dirty.len()
+    }
+
+    fn is_current(&self, world: &crate::World) -> bool {
+        self.metadata
+            .iter()
+            .zip(versions(world))
+            .all(|(a, b)| Rc::ptr_eq(a, &b))
+    }
+
+    fn build(
+        e: &Evaluator<'_>,
+        site: Site,
+        order: Option<Rc<Order>>,
+        counts: &mut EvalCounters,
+        budget: u64,
+    ) -> Option<Self> {
+        let function = &e.plan().functions[site.function.0 as usize];
+        if !function.calls.is_empty()
+            || !function.effects.reads.queries.is_empty()
+            || !function.effects.reads.inputs.is_empty()
+            || !function.effects.context.is_empty()
+        {
+            return None;
+        }
+        let mut scratch = miss::Scratch::default();
+        let (first, row) = e
+            .world
+            .rows
+            .range(RowKey::start(site.relation)..)
+            .next()
+            .filter(|(key, _)| key.relation == site.relation)?;
+        miss::classify(e, function, first, row, site, &mut scratch)?;
+        if scratch.miss.hopeless {
+            return None;
+        }
+        // Bound cold construction by the scan and the minimum predicate work.
+        let minimum = function.body.instructions.len() as u64 + 1;
+        let limit = usize::try_from(budget / minimum).unwrap_or(usize::MAX);
+        let limit = limit.min(MAX_VALUE_BYTES / 256);
+        let order = match order {
+            Some(order) => (order.ids.len() <= limit).then_some(order)?,
+            None => Rc::new(Order::build(e.world, site.relation, limit)?),
+        };
+        let mut index = Self::new(e.world, order);
+        index.classify(e, site, 0..index.class.len(), counts)?;
+        Some(index)
+    }
+
+    /// Reads the rows at `positions` and files them.
+    fn classify(
+        &mut self,
+        e: &Evaluator<'_>,
+        site: Site,
+        positions: impl Iterator<Item = usize>,
+        counts: &mut EvalCounters,
+    ) -> Option<()> {
+        let function = &e.plan().functions[site.function.0 as usize];
+        let mut scratch = miss::Scratch::default();
+        for i in positions {
+            let key = RowKey {
+                relation: site.relation,
+                id: self.order.ids[i],
+            };
+            counts.index_rows += 1;
+            let source = e.world.rows.get(&key)?;
+            if source.existence != self.order.existence
+                || e.world.row_order.get(&key).map(|o| &o.1) != self.order.label.as_ref()
+            {
+                return None;
+            }
+            miss::classify(e, function, &key, source, site, &mut scratch)?;
+            self.record(i, &scratch.miss, &mut scratch.trace, site.references)?;
+        }
+        self.sort();
+        Some(())
+    }
+
+    /// Files a row that is in none of the postings.
     fn record(
         &mut self,
         i: usize,
@@ -208,107 +302,74 @@ impl Index {
         trace: &mut Trace,
         references: bool,
     ) -> Option<()> {
-        let group = self
-            .groups
-            .iter()
-            .position(|t| t == trace)
-            .unwrap_or_else(|| {
-                self.groups.push(std::mem::take(trace));
-                self.groups.len() - 1
-            });
-        // Keep label diversity and the number of probes bounded. Record
-        // scans also require identical projection checks for every row.
-        if group >= 16 || (!references && group != 0) || miss.keys.len() > 16 {
+        // Record scans require identical projection checks for every row.
+        if !references && (miss.kept || self.classes.first().is_some_and(|t| t != trace)) {
             return None;
         }
-        // A linked equality retains one key and one target per row. Keep
-        // spare capacity in the shared scan buffers alone.
-        let entry = Entry {
-            keys: Box::from(miss.keys.as_slice()),
-            targets: Box::from(miss.targets.as_slice()),
-            group,
-        };
-        self.entry_bytes += entry.heap_bytes();
-        if i < self.entries.len() {
-            let old = std::mem::replace(&mut self.entries[i], entry);
-            self.entry_bytes -= old.heap_bytes();
-            for key in old.keys {
-                self.postings.remove(&key, i);
-                let count = self.inputs.get_mut(&key.0).unwrap();
-                *count -= 1;
-                if *count == 0 {
-                    self.inputs.remove(&key.0);
-                    self.entry_bytes -= input_heap_bytes(&key.0);
-                }
-            }
-            for target in old.targets {
-                self.dependents.remove(&target, i);
-            }
-            self.members.remove(&old.group, i);
+        // Keep label diversity and the number of probes bounded.
+        let class = if miss.kept || miss.keys.len() > 16 {
+            None
+        } else if let Some(class) = self.classes.iter().position(|t| t == trace) {
+            Some(class)
+        } else if self.classes.len() < CLASSES {
+            self.classes.push(std::mem::take(trace));
+            Some(self.classes.len() - 1)
         } else {
-            self.entries.push(entry);
-        }
-        for key in &mut self.entries[i].keys {
-            match self.inputs.entry(key.0.clone()) {
-                btree_map::Entry::Vacant(bucket) => {
-                    self.entry_bytes += input_heap_bytes(bucket.key());
-                    bucket.insert(1);
+            None
+        };
+        self.class[i] = class.map_or(TESTED, |class| class as u8);
+        self.widths[i] = miss.width;
+        if class.is_some() {
+            for (input, value) in &miss.keys {
+                if !self.postings.contains_key(input) {
+                    self.postings.insert(input.clone(), Default::default());
                 }
-                btree_map::Entry::Occupied(mut bucket) => {
-                    key.0 = bucket.key().clone();
-                    *bucket.get_mut() += 1;
-                }
+                self.postings.get_mut(input)?.push(value, i);
             }
-            self.postings.insert(key.clone(), i);
         }
-        for target in &self.entries[i].targets {
-            self.dependents.insert(target.clone(), i);
+        for target in &miss.targets {
+            self.dependents.push(&Target(target), i);
         }
-        self.members.insert(group, i);
         Some(())
+    }
+
+    fn sort(&mut self) {
+        self.postings.retain(|_, rows| {
+            rows.sort();
+            !rows.is_empty()
+        });
+        self.dependents.sort();
     }
 
     fn refresh(&mut self, e: &Evaluator<'_>, site: Site, counts: &mut EvalCounters) -> Option<()> {
-        if self
-            .metadata
-            .iter()
-            .zip(versions(e.world))
-            .any(|(a, b)| !Rc::ptr_eq(a, &b))
-            || !Rc::ptr_eq(&self.version, &e.world.row_order.order_version(site.1))
+        if !self.is_current(e.world)
+            || !Rc::ptr_eq(
+                &self.order.version,
+                &e.world.row_order.order_version(site.relation),
+            )
         {
             return None;
         }
+        if self.dirty.is_empty() {
+            return Some(());
+        }
         let mut updates = BTreeSet::new();
         for key in std::mem::take(&mut self.dirty) {
-            if key.relation == site.1 {
-                let at = self
-                    .positions
-                    .binary_search_by_key(&key.id, |&i| self.ids[i])
-                    .ok()?;
-                updates.insert(self.positions[at]);
+            if key.relation == site.relation {
+                updates.insert(self.order.position(&key.id)?);
             }
-            updates.extend(self.dependents.positions(&key));
+            updates.extend(self.dependents.positions(&Target(&key)));
         }
-        let mut scratch = miss::Scratch::default();
-        for i in updates {
-            let key = RowKey {
-                relation: site.1,
-                id: self.ids[i],
-            };
-            counts.index_rows += 1;
-            let source = e.world.rows.get(&key)?;
-            if source.existence != self.existence
-                || e.world.row_order.get(&key).map(|o| &o.1) != self.order.as_ref()
-            {
-                return None;
-            }
-            let function = &e.plan().functions[site.2.0 as usize];
-            miss::classify(e, function, &key, source, site.3, &mut scratch)?;
-            self.record(i, &scratch.miss, &mut scratch.trace, site.3)?;
+        let updates: Vec<_> = updates.into_iter().collect();
+        for rows in self.postings.values_mut() {
+            rows.retire(&updates);
         }
-        Some(())
+        self.dependents.retire(&updates);
+        self.classify(e, site, updates.into_iter(), counts)
     }
 
+    /// The rows that can hit, in scan order, beside those that are tested at
+    /// every read.
     fn candidates(
         &self,
         e: &Evaluator<'_>,
@@ -316,16 +377,13 @@ impl Index {
         args: &[Datum],
         labels: &mut LabelDictionary,
     ) -> Option<Vec<usize>> {
-        for trace in &self.groups {
+        for trace in &self.classes {
             trace.check(e, labels)?;
         }
         let mut hits = Vec::new();
-        for input in self.inputs.keys() {
+        for (input, rows) in &self.postings {
             let value = input.value(e, function, args, labels)?;
-            hits.extend_from_slice(
-                self.postings
-                    .positions(&(input.clone(), Scalar::new(&value)?)),
-            );
+            hits.extend(rows.positions(&Scalar::new(&value)?));
         }
         hits.sort_unstable();
         hits.dedup();
@@ -348,8 +406,10 @@ impl Read<'_, '_> {
         let id = mount.query;
         let access = mount.access;
         let source = access.source;
-        let (_, relation, function, references) = site;
-        if !references
+        let Site {
+            relation, function, ..
+        } = site;
+        if !site.references
             || !e.world.positions.is_empty()
             || !e.world.references.is_empty()
             || e.plan.interface.listing_reads.contains_key(&id)
@@ -421,6 +481,8 @@ impl Read<'_, '_> {
             || e.derivations.is_some()
             || !self.unavailable.is_empty()
             || !e.world.reasons.is_empty()
+            // The classes of rows know nothing about rows of other spaces.
+            || !e.world.references.is_empty()
         {
             return None;
         }
@@ -469,7 +531,13 @@ impl Read<'_, '_> {
         {
             return None;
         }
-        let site = (e.plan.hash(), relation, function, references);
+        let site = Site {
+            plan: e.plan.hash(),
+            relation,
+            function,
+            references,
+            absent: Absent::new(arguments, params),
+        };
         if i == 0 && project && e.mounted.is_some() {
             let start = self.mark();
             // A nested collection read shares its caller's scan allowance.
@@ -490,14 +558,16 @@ impl Read<'_, '_> {
             if cache.0.len() >= 32 {
                 cache.0.pop_first();
             }
+            let order = cache.order(e.world, relation);
             cache.0.insert(
                 site,
-                Index::build(e, site, self.counts, self.fuel.remaining())?,
+                Index::build(e, site, order, self.counts, self.fuel.remaining())?,
             );
         }
         let index = &cache.0[&site];
-        let n = index.ids.len();
-        if !windowed && n > MAX_ELEMENTS {
+        let n = index.order.ids.len();
+        // References travel as a scan, which has no array bound.
+        if !windowed && !references && n > MAX_ELEMENTS {
             return None;
         }
         let start = self.mark();
@@ -510,7 +580,9 @@ impl Read<'_, '_> {
 
     /// Charges the whole logical scan. Within an eligible index every row has
     /// identical existence and order labels. Materialized records additionally
-    /// have fixed-width scalar slots with identical projection labels.
+    /// have fixed-width scalar slots with identical projection labels. A
+    /// skipped row costs what a row of its class cost, with the length of its
+    /// own texts in place of that row's.
     fn probe(
         &mut self,
         index: &Index,
@@ -520,111 +592,88 @@ impl Read<'_, '_> {
         first: bool,
         project: bool,
     ) -> Option<Rows> {
-        let n = index.ids.len();
-        self.existence(site.1).ok()?;
+        let n = index.order.ids.len();
+        self.existence(site.relation).ok()?;
         let fuel = self.fuel.remaining();
-        let sample = self
-            .for_row(|read| read.index_row(index, site.1, site.3, 0))
-            .ok()?;
+        let sample = self.for_row(|read| read.index_row(index, site, 0)).ok()?;
         let cost = fuel - self.fuel.remaining();
         self.fuel
             .charge(
                 cost.checked_mul(n as u64 - 1)?
-                    .checked_add(index.sort_cost)?,
+                    .checked_add(index.order.sort_cost)?,
             )
             .ok()?;
         self.reserve_rows(&sample, n).ok()?;
         self.charge(n + 1).ok()?;
         let mut args = Vec::new();
         self.append_arguments(&mut args, arguments, params).ok()?;
-        let hits = index.candidates(self.evaluator, site.2, &args, self.labels)?;
+        let mut hits = index.candidates(self.evaluator, site.function, &args, self.labels)?;
+        // The end of the scan ends the last run of misses.
+        hits.push(n);
         let scan_label = sample.record.label.clone();
         let mut output = vec![];
         let mut cursor = 0;
-        let mut costs: Vec<Option<(u64, u64)>> = vec![None; index.groups.len()];
-        for hit in hits.into_iter().chain([n]) {
-            // Each gap consists entirely of misses. Run the first of each
-            // class in encounter order until observations stabilize.
-            while cursor < hit {
-                let mut next = hit;
-                for (group, cost) in costs.iter().enumerate() {
-                    if cost.is_none() {
-                        let members = index.members.positions(&group);
-                        if let Some(&at) = members.get(members.partition_point(|p| *p < cursor)) {
-                            next = next.min(at);
-                        }
-                    }
+        // What one row of each class charges, once one has run to its end
+        // without a new observation.
+        let mut costs = [None::<(u64, u64)>; CLASSES];
+        for hit in hits {
+            while cursor <= hit {
+                let (mut fuel, mut steps) = (0_u64, 0_u64);
+                while cursor < hit
+                    && let Some(Some(cost)) = costs.get(usize::from(index.class[cursor]))
+                {
+                    let width = u64::from(index.widths[cursor]);
+                    fuel = fuel.checked_add(cost.0 + width)?;
+                    steps = steps.checked_add(cost.1 + width)?;
+                    cursor += 1;
                 }
-                if next > cursor {
-                    for (group, cost) in costs.iter().enumerate() {
-                        if let Some((cost, steps)) = cost {
-                            let members = index.members.positions(&group);
-                            let count = members.partition_point(|p| *p < next)
-                                - members.partition_point(|p| *p < cursor);
-                            let total = cost.checked_mul(count as u64)?;
-                            self.fuel.charge(total).ok()?;
-                            self.counts.function_steps += steps.checked_mul(count as u64)?;
-                        }
-                    }
-                    cursor = next;
-                    continue;
+                self.fuel.charge(fuel).ok()?;
+                self.counts.function_steps += steps;
+                if cursor == n {
+                    return Some(output);
                 }
+                // The row can hit, or is the first of its class to miss.
+                let class = index.class[cursor];
+                let misses = cursor < hit && class != TESTED;
                 let branch = (self.observation.clone(), self.shared.clone());
                 let fuel = self.fuel.remaining();
                 let steps = self.counts.function_steps;
                 let mut row = self.materialize(index, site, cursor, &scan_label, &sample)?;
-                if self
-                    .filter_row(site.2, &args, project, first, &mut row)
-                    .ok()?
-                {
+                let kept = self
+                    .filter_row(site.function, &args, project, first, &mut row)
+                    .ok()?;
+                if kept && misses {
                     return None;
                 }
-                if (&self.observation, &self.shared) == (&branch.0, &branch.1) {
-                    costs[index.entries[cursor].group] = Some((
-                        fuel - self.fuel.remaining(),
-                        self.counts.function_steps - steps,
-                    ));
-                } else {
+                if kept {
+                    self.push_row(&mut output, row).ok()?;
+                    if first {
+                        return Some(output);
+                    }
+                }
+                if (&self.observation, &self.shared) != (&branch.0, &branch.1) {
                     costs.fill(None);
+                } else if misses {
+                    let width = u64::from(index.widths[cursor]);
+                    costs[usize::from(class)] = Some((
+                        fuel - self.fuel.remaining() - width,
+                        self.counts.function_steps - steps - width,
+                    ));
                 }
                 cursor += 1;
             }
-            if hit == n {
-                break;
-            }
-            let branch = (self.observation.clone(), self.shared.clone());
-            let mut row = self.materialize(index, site, hit, &scan_label, &sample)?;
-            if self
-                .filter_row(site.2, &args, project, first, &mut row)
-                .ok()?
-            {
-                self.push_row(&mut output, row).ok()?;
-                if first {
-                    break;
-                }
-            }
-            if (&self.observation, &self.shared) != (&branch.0, &branch.1) {
-                costs.fill(None);
-            }
-            cursor = hit + 1;
         }
         Some(output)
     }
 
-    fn index_row(
-        &mut self,
-        index: &Index,
-        relation: RelationId,
-        references: bool,
-        i: usize,
-    ) -> Result<OutputRow, Refusal> {
+    fn index_row(&mut self, index: &Index, site: Site, i: usize) -> Result<OutputRow, Refusal> {
         self.counts.rows_scanned += 1;
         self.charge(1)?;
         let key = RowKey {
-            relation,
-            id: index.ids[i],
+            relation: site.relation,
+            id: index.order.ids[i],
         };
-        self.scan_row(&key, &self.evaluator.world.rows[&key], references)
+        self.scan_row(&key, &self.evaluator.world.rows[&key], site.references)
     }
 
     fn materialize(
@@ -642,7 +691,7 @@ impl Read<'_, '_> {
         let fuel = std::mem::replace(&mut self.fuel, Fuel::new(u64::MAX));
         let row = self.for_row(|read| {
             read.shared.clone_from(scan_label);
-            read.index_row(index, site.1, site.3, i)
+            read.index_row(index, site, i)
         });
         let row = row.ok()?;
         self.observation = observation;
@@ -676,127 +725,127 @@ impl Read<'_, '_> {
 }
 
 #[cfg(test)]
-fn empty_index(world: &crate::World, relation: RelationId) -> Index {
-    Index {
-        metadata: versions(world),
-        version: world.row_order.order_version(relation),
-        sort_cost: 0,
-        ids: vec![],
-        positions: vec![],
-        existence: LabelDictionary::new().public(),
-        order: None,
-        groups: vec![],
-        members: Default::default(),
-        inputs: Default::default(),
-        postings: Default::default(),
-        dependents: Default::default(),
-        entries: vec![],
-        entry_bytes: 0,
-        dirty: Default::default(),
+mod tests {
+    use super::*;
+
+    fn site(function: u32) -> Site {
+        Site {
+            plan: PlanHash([0; 32]),
+            relation: RelationId(0),
+            function: FunctionId(function),
+            references: true,
+            absent: Absent::new(&[], &Default::default()),
+        }
     }
-}
 
-#[test]
-fn projection_bytes_charge_arithmetic_operands_until_the_last_posting_is_removed() {
-    let mut world = crate::World::default();
-    let relation = RelationId(0);
-    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
-    let empty = world.projection_bytes();
-    let index = empty_index(&world, relation);
-    world.rows.cache.borrow_mut().0.insert(site, index);
-    let record = |world: &crate::World, i, input, value| {
-        let miss = miss::Miss {
-            keys: vec![(input, Scalar::Int(value))],
-            targets: vec![],
-        };
-        let mut cache = world.rows.cache.borrow_mut();
-        let index = cache.0.get_mut(&site).unwrap();
-        index.record(i, &miss, &mut Trace::default(), true).unwrap();
-    };
-    let record_arithmetic = |world: &crate::World, i, value| {
-        let left = Input::Arithmetic(
-            0,
-            Rc::new((Input::Argument(0), Input::Literal(ConstantId(0)))),
-        );
-        let operands = Rc::new((left, Input::Argument(1)));
-        let tree = Rc::downgrade(&operands);
-        record(world, i, Input::Arithmetic(1, operands), value);
-        tree
-    };
-    for i in 0..3 {
-        record(&world, i, Input::Argument(0), 1);
+    fn order(world: &crate::World, rows: usize) -> Rc<Order> {
+        Rc::new(Order {
+            version: world.row_order.order_version(RelationId(0)),
+            sort_cost: 0,
+            ids: vec![Id::from_bytes([0; 32]); rows],
+            positions: (0..rows as u32).collect(),
+            existence: LabelDictionary::new().public(),
+            label: None,
+        })
     }
-    let baseline = world.projection_bytes();
-    let original = record_arithmetic(&world, 0, 1);
-    let charged = world.projection_bytes();
 
-    // Replace the original owner while another row keeps the posting live.
-    let duplicate = record_arithmetic(&world, 2, 1);
-    assert!(duplicate.upgrade().is_none());
-    assert_eq!(world.projection_bytes(), charged);
-    record(&world, 0, Input::Argument(0), 1);
-    assert!(original.upgrade().is_some());
-    assert_eq!(world.projection_bytes(), charged);
-
-    // A second scalar keeps the input live after the first bucket empties.
-    let duplicate = record_arithmetic(&world, 0, 2);
-    assert!(duplicate.upgrade().is_none());
-    record(&world, 2, Input::Argument(0), 1);
-    assert!(original.upgrade().is_some());
-    assert_eq!(world.projection_bytes(), charged);
-    record(&world, 0, Input::Argument(0), 1);
-    assert!(original.upgrade().is_none());
-    assert_eq!(world.projection_bytes(), baseline);
-
-    // An argument creates the same buckets without an operand tree.
-    record(&world, 0, Input::Argument(1), 1);
-    let node = size_of::<(Input, Input)>() + 2 * size_of::<usize>();
-    assert_eq!(charged, world.projection_bytes() + 2 * node);
-    let retained = record_arithmetic(&world, 0, 1);
-    world.rows.cache.borrow_mut().0.remove(&site);
-    assert!(retained.upgrade().is_none());
-    assert_eq!(world.projection_bytes(), empty);
-}
-
-#[test]
-fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
-    let mut world = crate::World::default();
-    let relation = RelationId(0);
-    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
-    let mut index = empty_index(&world, relation);
-    let target = RowKey {
-        relation: RelationId(1),
-        id: Id::from_bytes([1; 32]),
-    };
-    const ROWS: usize = 2048;
-    let mut miss = miss::Miss {
-        keys: Vec::with_capacity(16),
-        targets: Vec::with_capacity(256),
-    };
-    miss.keys.push((Input::Argument(0), Scalar::Int(1)));
-    let record = |index: &mut Index, miss: &miss::Miss| {
-        for i in 0..ROWS {
+    /// Files rows again, as an update does.
+    fn replace(index: &mut Index, rows: &[usize], miss: &miss::Miss) {
+        for postings in index.postings.values_mut() {
+            postings.retire(rows);
+        }
+        index.dependents.retire(rows);
+        for &i in rows {
             index.record(i, miss, &mut Trace::default(), true).unwrap();
         }
-    };
-    record(&mut index, &miss);
-    let keys = ROWS * size_of::<(Input, Scalar)>();
-    assert_eq!(index.entry_bytes, keys);
-    world.rows.cache.borrow_mut().0.insert(site, index);
-    let baseline = world.projection_bytes();
-    let mut index = world.rows.cache.borrow_mut().0.remove(&site).unwrap();
-    miss.targets.resize(256, target.clone());
-    miss.targets.dedup();
-    record(&mut index, &miss);
-    let buffers = ROWS * size_of::<RowKey>();
-    assert_eq!(index.entry_bytes, keys + buffers);
-    assert_eq!(index.dependents.positions(&target).len(), ROWS);
-    world.rows.cache.borrow_mut().0.insert(site, index);
-    assert!(world.projection_bytes() >= baseline + buffers + ROWS * size_of::<usize>());
-    let mut index = world.rows.cache.borrow_mut().0.remove(&site).unwrap();
-    miss.targets.clear();
-    record(&mut index, &miss);
-    assert!(index.dependents.positions(&target).is_empty());
-    world.rows.cache.borrow_mut().0.insert(site, index);
-    assert_eq!(world.projection_bytes(), baseline);
+        index.sort();
+    }
+
+    fn equal(input: Input, value: i64) -> miss::Miss {
+        miss::Miss {
+            keys: vec![(input, Scalar::Int(value))],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_row_costs_thirteen_bytes_for_each_filter_and_36_for_all_of_them() {
+        const ROWS: usize = 10_000;
+        let mut world = crate::World::default();
+        let empty = world.projection_bytes();
+        let order = order(&world, ROWS);
+        let all: Vec<_> = (0..ROWS).collect();
+        for filter in 0..3 {
+            let mut index = Index::new(&world, order.clone());
+            replace(&mut index, &all, &equal(Input::Argument(0), 1));
+            world.rows.cache.borrow_mut().0.insert(site(filter), index);
+        }
+        let bytes = world.projection_bytes() - empty;
+        let expected = ROWS * (36 + 3 * 13);
+        assert!((expected..expected + 4096).contains(&bytes), "{bytes}");
+    }
+
+    #[test]
+    fn projection_bytes_charge_arithmetic_operands_until_the_last_row_leaves() {
+        let mut world = crate::World::default();
+        let empty = world.projection_bytes();
+        let mut index = Index::new(&world, order(&world, 3));
+        let argument = equal(Input::Argument(0), 1);
+        replace(&mut index, &[0, 1, 2], &argument);
+        let baseline = index.heap_bytes();
+        let arithmetic = |value| {
+            let literal = Input::Literal(ConstantId(0));
+            let left = Input::Arithmetic(0, Rc::new((Input::Argument(0), literal)));
+            let operands = Rc::new((left, Input::Argument(1)));
+            let tree = Rc::downgrade(&operands);
+            (equal(Input::Arithmetic(1, operands), value), tree)
+        };
+        let (miss, original) = arithmetic(1);
+        replace(&mut index, &[0], &miss);
+        drop(miss);
+        let charged = index.heap_bytes();
+        // Every row with the same operands shares the first tree.
+        for value in [1, 2] {
+            let (miss, duplicate) = arithmetic(value);
+            replace(&mut index, &[2], &miss);
+            drop(miss);
+            assert!(duplicate.upgrade().is_none());
+        }
+        replace(&mut index, &[2], &argument);
+        assert!(original.upgrade().is_some());
+        assert_eq!(index.heap_bytes(), charged);
+        replace(&mut index, &[0], &argument);
+        assert!(original.upgrade().is_none());
+        assert_eq!(index.heap_bytes(), baseline);
+
+        // An argument has the same postings without an operand tree.
+        replace(&mut index, &[0], &equal(Input::Argument(1), 1));
+        let node = size_of::<(Input, Input)>() + 2 * size_of::<usize>();
+        assert_eq!(charged, index.heap_bytes() + 2 * node);
+        world.rows.cache.borrow_mut().0.insert(site(0), index);
+        assert!(world.projection_bytes() > empty);
+        world.rows.cache.borrow_mut().0.clear();
+        assert_eq!(world.projection_bytes(), empty);
+    }
+
+    #[test]
+    fn a_row_is_found_by_the_other_rows_that_its_filter_reads() {
+        const ROWS: usize = 2048;
+        let world = crate::World::default();
+        let mut index = Index::new(&world, order(&world, ROWS));
+        let target = RowKey {
+            relation: RelationId(1),
+            id: Id::from_bytes([1; 32]),
+        };
+        let all: Vec<_> = (0..ROWS).collect();
+        let mut miss = equal(Input::Argument(0), 1);
+        replace(&mut index, &all, &miss);
+        let baseline = index.heap_bytes();
+        miss.targets.push(target.clone());
+        replace(&mut index, &all, &miss);
+        assert!(index.dependents.positions(&Target(&target)).eq(0..ROWS));
+        assert_eq!(index.heap_bytes(), baseline + ROWS * 8);
+        replace(&mut index, &all[1..], &equal(Input::Argument(0), 1));
+        assert!(index.dependents.positions(&Target(&target)).eq([0]));
+    }
 }

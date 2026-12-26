@@ -1470,7 +1470,12 @@ unambiguously, so use distinct interfaces for separate collections.
   `interface Note { lesson: Lesson; body: string }`, append
   `s.notes.push({ lesson, body })` and read
   `s.notes.filter((n) => n.lesson === lesson)`. The same comparison works for
-  `PerUser` and `Confidential` collections.
+  `PerUser` and `Confidential` collections. In a `PerSpace` list that everyone
+  in the space may read, the server does not run the comparison for rows that
+  cannot match, so a filter of a long list that keeps few rows is fast. This
+  also holds for `===` with a text, a `Principal` or a flag, and for conditions
+  joined with `&&` and `||`. It does not hold for `.length`, `.find` and
+  `.some` directly after the filter, which test every row.
   [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
   each user's notes to shared expenses and marks the description confidential.
 

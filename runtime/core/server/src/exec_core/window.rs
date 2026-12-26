@@ -817,16 +817,22 @@ impl super::Worlds {
                 .filter(|r| prior.remove(&(r.relation, r.row.id)) != Some(&r.row))
                 .cloned()
                 .collect::<Vec<_>>();
-            for (relation, id) in prior
+            let gone = prior
                 .into_keys()
-                .chain(changed.iter().map(|r| (r.relation, r.row.id)))
-            {
+                .map(|(relation, id)| (relation, id, false));
+            let time = policy.time;
+            let replaced = changed
+                .iter()
+                .map(|r| (r.relation, r.row.id, r.placed(time)));
+            for (relation, id, placed) in gone.chain(replaced) {
                 let key = commonfabric_core_exec::RowKey {
                     relation,
                     id: commonfabric_core_ir::identity::Id::from_bytes(id),
                 };
                 old.world.rows.remove(&key);
-                old.world.row_order.remove(&key);
+                if !placed {
+                    old.world.row_order.remove(&key);
+                }
                 old.world.partitions.remove(&key);
             }
             labels = std::mem::take(&mut old.labels);
@@ -883,6 +889,9 @@ impl super::Worlds {
             if let Err(cause) = check(eval, &request, display, &image, &mut labels) {
                 return Some(Err((ReadFailure { cause, bound: None }, false)));
             }
+        }
+        if retain && world.projection_bytes() > PAGE_BYTES {
+            world.forget_filters();
         }
         if retain && world.member_queries.is_empty() && world.projection_bytes() <= PAGE_BYTES {
             if self.windows.len() == 4 {

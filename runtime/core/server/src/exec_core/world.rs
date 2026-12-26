@@ -886,29 +886,34 @@ impl Worlds {
         }
         // The row table accounts for only dirty rows after the first read.
         // Secondary indexes may grow even on a read with no changed rows.
-        projection.retained_bytes = projection.world.projection_bytes()
-            + projection.pages.bytes
+        let beside = projection.pages.bytes
             // Expired rows are still reference targets even though they
             // have no decoded row in the world.
             + projection.references.len() * size_of::<([u8; 32], RelationId)>()
             + projection.expired.len() * size_of::<RelationId>()
             + projection.classes.len() * 128
             + projection.local_classes.len() * 128;
+        projection.retained_bytes = projection.world.projection_bytes() + beside;
+        let fits =
+            |bytes| rows <= MAX_CACHED_PROJECTION_ROWS && bytes <= MAX_CACHED_PROJECTION_BYTES;
+        let active = !fits(projection.retained_bytes)
+            && projection.retained_bytes <= MAX_ACTIVE_BYTES
+            && (projection.session.is_some() || !columns::session_local(plan))
+            && self.subscribed(key, projection.session)
+            && projection.reserve();
+        if !active {
+            projection.reservation = None;
+            if !fits(projection.retained_bytes) {
+                projection.retained_bytes -= projection.world.forget_filters();
+                if !fits(projection.retained_bytes) {
+                    return;
+                }
+            }
+        }
         let mut bytes = projection.retained_bytes;
-        if rows > MAX_CACHED_PROJECTION_ROWS || bytes > MAX_CACHED_PROJECTION_BYTES {
-            if bytes > MAX_ACTIVE_BYTES
-                || (projection.session.is_none() && columns::session_local(plan))
-                || !self.subscribed(key, projection.session)
-            {
-                return;
-            }
-            if !projection.reserve() {
-                return;
-            }
+        if active {
             rows = 0;
             bytes = 0;
-        } else {
-            projection.reservation = None;
         }
         for entry in self
             .entries
@@ -917,6 +922,14 @@ impl Worlds {
         {
             rows += entry.world.rows.len() + entry.pages.rows.len();
             bytes += entry.retained_bytes;
+        }
+        // Building an index again costs less than decoding an image again.
+        for entry in self.entries.values_mut() {
+            if bytes > MAX_CACHED_PROJECTION_BYTES && entry.reservation.is_none() {
+                let freed = entry.world.forget_filters();
+                entry.retained_bytes -= freed;
+                bytes -= freed;
+            }
         }
         while self.entries.len() >= MAX_CACHED_PROJECTIONS
             || rows > MAX_CACHED_PROJECTION_ROWS
@@ -1109,7 +1122,6 @@ impl Worlds {
             };
             let was_visible = entry.references.remove(&id).is_some();
             entry.world.rows.remove(&row_key);
-            entry.world.row_order.remove(&row_key);
             entry.world.partitions.remove(&row_key);
             // A mutable borrow alone invalidates every cached predicate.
             if entry.world.tombstones.contains_key(&row_key) {
@@ -1142,6 +1154,10 @@ impl Worlds {
             {
                 rebuild = true;
             }
+            let current = current.map(|row| confirmed_row(k.relation, row));
+            if !current.as_ref().is_some_and(|row| row.placed(policy.time)) {
+                entry.world.row_order.remove(&row_key);
+            }
             if let Some(row) = current {
                 if reader.selection.directory.is_some()
                     && policy.inputs.values().any(|f| f.relation == k.relation)
@@ -1149,16 +1165,14 @@ impl Worlds {
                     // Only an in-place replacement preserves the singleton
                     // lookup, including its uniqueness and reference targets.
                     if !was_visible
-                        || row
-                            .expiry
-                            .is_some_and(|end| end < 0 || (end as u64) < policy.time)
+                        || row.expired(policy.time)
                         || !entry.world.inputs.values().any(|(key, _)| *key == row_key)
                     {
                         rebuild = true;
                     }
                     changed_input = true;
                 }
-                changed.push(confirmed_row(k.relation, row));
+                changed.push(row);
             }
         }
         if rebuild {
@@ -2518,6 +2532,149 @@ mod tests {
         assert!(std::rc::Rc::ptr_eq(&saved, &read(&mut cache)?));
         cache.set_subscription(second, None);
         assert!(cache.entries.is_empty());
+        Ok(())
+    }
+
+    /// The rows that a filter over the collection keeps, how many rows its index
+    /// read, and how many rows the filter tested (one more, for the lookup), for
+    /// each of a series of images. A page that a press opens again reads them as the server does.
+    fn filtered(
+        cache: &mut Worlds,
+        viewer: u8,
+        images: &[(&[image::Row], Option<usize>)],
+    ) -> HostResult<Vec<(usize, u64, u64)>> {
+        use commonfabric_core_exec::eval::EvalCounters;
+        use fixture::REL;
+        let source = fixture::filter_plan("k7");
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let viewer = PrincipalId([viewer; 32]);
+        cache.set_subscription(
+            (SessionId(viewer.0[0].into()), 1),
+            Some((source.header.lineage, policy.instance, viewer.0)),
+        );
+        let columns = client::storage_columns(&source, REL).unwrap();
+        let relation = key(&source, REL);
+        let mut seen = vec![];
+        for (rows, edited) in images {
+            let mut image = MemoryImage::new(Default::default());
+            let stored = rows.iter().cloned();
+            let built = image
+                .accounting()
+                .build_relation(relation, &columns, stored)?;
+            image.install_relation(built, &Default::default(), &[])?;
+            cache.mark_changed(edited.iter().map(|&n| (relation, rows[n].id)));
+            cache.touched.clear();
+            let mut projected =
+                cache.project(&plan, viewer, &policy, &labels, image.sequenced(), None)?;
+            let projection = &mut *projected;
+            let session = fixture::baseline(&source).session;
+            let (session, _) = policy.session(&session, 0, &projection.dictionary).unwrap();
+            let mut counts = EvalCounters::default();
+            let output = Evaluator::new(
+                &plan,
+                &projection.world,
+                &session,
+                &SpaceIdentity::new(&[1; 32]),
+                &Default::default(),
+                &Default::default(),
+            )
+            .query(
+                fixture::QUERY,
+                &[],
+                &mut projection.dictionary,
+                u64::MAX,
+                &mut counts,
+            )
+            .unwrap();
+            seen.push((output.rows.len(), counts.index_rows, counts.rows_scanned));
+        }
+        Ok(seen)
+    }
+
+    /// A row with a text and a place in its collection.
+    fn placed(n: u64, text: &str, place: u64) -> image::Row {
+        let mut row = fixture::confirmed(1, 1).row;
+        row.id[..8].copy_from_slice(&n.to_be_bytes());
+        row.occurrence = Some(place.to_be_bytes().to_vec());
+        row.fields
+            .insert(fixture::KEY.0, Stored::text(&Text::from(text)));
+        row
+    }
+
+    #[test]
+    fn an_edit_files_only_its_own_row_again_in_the_index_of_a_filter() -> HostResult<()> {
+        let first: Vec<_> = (0..100)
+            .map(|n| placed(n, &format!("k{}", n % 10), n))
+            .collect();
+        let mut edited = first.clone();
+        edited[3] = placed(3, "k7", 3);
+        // A row with another place starts the index again.
+        let mut moved = first.clone();
+        moved[3] = placed(3, "k7", 1_000);
+        let images = [
+            (&first[..], None),
+            (&first, None),
+            (&edited, Some(3)),
+            (&moved, Some(3)),
+        ];
+        let seen = filtered(&mut Worlds::default(), 1, &images)?;
+        // The second image is that of a press that has nothing to do with the list.
+        assert_eq!(
+            seen,
+            [(10, 100, 11), (10, 0, 11), (11, 1, 12), (11, 100, 12)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_in_a_slot_for_large_readers_keeps_the_index_of_a_filter() -> HostResult<()> {
+        let mut rows: Vec<_> = (0..1_600)
+            .map(|n| placed(n, &format!("{n}{}", "a".repeat(12 * 1024)), n))
+            .collect();
+        rows[0] = placed(0, "k7", 0);
+        let mut cache = Worlds::default();
+        let seen = filtered(&mut cache, 1, &[(&rows, None), (&rows, None)])?;
+        let entry = cache.entries.values().next().unwrap();
+        assert!(entry.retained_bytes > MAX_CACHED_PROJECTION_BYTES);
+        assert_eq!(seen, [(1, 1_600, 2), (1, 0, 2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn two_images_that_fit_without_their_filter_indexes_are_both_kept() -> HostResult<()> {
+        const ROWS: u64 = 2_000;
+        let rows = |text: usize| -> Vec<_> {
+            (0..ROWS)
+                .map(|n| placed(n, &format!("{n}{}", "a".repeat(text)), n))
+                .collect()
+        };
+        let retained = |cache: &Worlds| -> Vec<usize> {
+            cache.entries.values().map(|e| e.retained_bytes).collect()
+        };
+        let alone = |text: usize| -> HostResult<usize> {
+            let mut cache = Worlds::default();
+            filtered(&mut cache, 1, &[(&rows(text), None)])?;
+            Ok(retained(&cache)[0])
+        };
+        // Choose texts with which the two images are too large by less than
+        // their indexes.
+        let first = alone(3_000)?;
+        let each = (alone(3_400)? - first).div_ceil(400);
+        let text = 3_000 + (MAX_CACHED_PROJECTION_BYTES + 40_000 - 2 * first) / each;
+        let second = alone(text)?;
+        let mut cache = Worlds::default();
+        let rows = [rows(3_000), rows(text)];
+        filtered(&mut cache, 1, &[(&rows[0], None)])?;
+        filtered(&mut cache, 2, &[(&rows[1], None)])?;
+        let kept = retained(&cache);
+        assert_eq!(kept.len(), 2, "{first} + {second} bytes");
+        assert!(first + second > MAX_CACHED_PROJECTION_BYTES);
+        assert!(kept.iter().sum::<usize>() <= MAX_CACHED_PROJECTION_BYTES);
         Ok(())
     }
 

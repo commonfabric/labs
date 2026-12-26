@@ -128,6 +128,16 @@ nothing more.
   faster form runs on the recomputing evaluator. No composition is accepted
   and then evaluated to something else, and none is accepted and then
   returns nothing.
+- **VIEW-111.** A filter of a loaded relation can run its function only for the
+  rows that can match. For this the evaluator builds a lookup from the rows'
+  values at the filter's first run. After an edit it reads only the edited
+  rows again. After a row is added, removed or moved it reads all rows again.
+  The lookup exists only in memory. It serves a filter whose function compares
+  fields of the row, or whether they are absent, with values that do not
+  depend on the row. The read charges the fuel of the full pass, and with too
+  little fuel it ends as the full pass does. Its result, labels, and refusal
+  are those of the full pass (VIEW-8). A reader therefore learns nothing from
+  the lookup about a row that they may not read.
 - **VIEW-10.** A read that is asked for once runs the query as one pass,
   over the memory image if the relation is loaded and through an index if it
   is not. It registers no subscription, writes nothing durable, and keeps no
@@ -987,6 +997,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A firing over budget still runs its handler, and neither it nor a faulted run is charged | VIEW-69 | T-VIEW-15 | C-139 |
 | A collection grows until its rule's trigger query passes a bound, the rule never fires again, and nothing reports it | VIEW-95 | T-VIEW-15 | |
 | A rule takes another space that is occupied for a moment for a refusal, and never fires for that change | VIEW-95 | T-VIEW-15 | |
+| A filter that keeps few rows runs its function for every row of the relation, or a faster way shows by its fuel or its refusal whether a private row matches | VIEW-111, VIEW-8 | T-VIEW-31 | |
 | One row of a shared list that a writer may not read, that faults, or that is expensive stops the events of all rows, or shows in the event of another row | VIEW-110 | T-VIEW-30 | |
 | Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
 | Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
@@ -1265,6 +1276,16 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   and a later commit sends it once the row is mended. A list that is sorted and shortened, or whose callback reads the
   index, the array or another list, sends all of its events or none, each with
   the label of the whole list.
+
+- **T-VIEW-31. A lookup gives the result of the full pass.** Filters over
+  text, identities, references, closed sets of texts, flags, and optional
+  fields run with the lookup and with a full pass. The rows, labels, refusal,
+  and fuel are the same after generated changes of rows and arguments, and with
+  a budget that ends the read before its last step. An edit of one of 100 rows
+  makes the lookup read one row. A reader who may not read
+  one row gets the same answer and spends the same fuel whether or not the row
+  matches. A filter that keeps 20 of 400 rows runs its function for at most 24
+  of them.
 
 ## Interfaces to other modules
 
