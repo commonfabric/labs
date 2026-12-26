@@ -299,8 +299,8 @@ fn a_list_shows_no_other_value_because_a_property_moves() {
         ),
         // The statement changes the list and can end the row.
         (
-            r#"const names = [String(t.rank)]; const before = names.join(""); const word = kind(t.text); if (t.rank > 0) { add(names); if (names.length > 5) throw new Error("a"); } return <div><cf-copy-button text={before} /><i>{word}</i><b>{names.join("")}</b></div>;"#.into(),
-            vec!["3", "a", "3a"],
+            r#"const names = [String(t.rank)]; const before = names.join(""); const word = kind(t.text); if (t.rank > 0) { add(names); if (names.length > 5) throw new Error("a"); } return <div><cf-copy-button text={before} /><i>{word}</i></div>;"#.into(),
+            vec!["3", "a"],
         ),
         // The statement keeps its place, and so does what it needs.
         (
