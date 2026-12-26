@@ -49,6 +49,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
+    roles::SpaceRoles,
     space_instance::SpaceInstance,
 };
 use commonfabric_core_ir::{
@@ -2213,18 +2214,21 @@ impl Execution<'_> {
                     &store,
                     &caller,
                     &self.application.effects,
-                    &|installer| {
-                        self.core
-                            .and_then(|core| core.role(installer))
-                            .is_some_and(|r| r.can_write())
-                    },
+                    self.core.and_then(|core| {
+                        let creator = core.instance_creator(Id::from_bytes(policy.instance))?;
+                        Some((
+                            core.space_id(),
+                            SpaceRoles::new(core.store().members()),
+                            creator,
+                        ))
+                    }),
                 ));
                 provider_expiry.include(host.expiry(&world));
                 world.requests = Some(host.clone());
                 // A branch sends no request (LIFE-21), so a view waits for a
                 // response that the branch does not have.
                 if installed.branch.is_some() {
-                    host.wait_over_rate();
+                    host.wait_for_requests();
                 } else {
                     requests = Some(host);
                 }

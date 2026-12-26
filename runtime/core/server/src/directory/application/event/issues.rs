@@ -1280,7 +1280,7 @@ impl Live {
             .session(&projected.session, 0, &projected.labels);
         let (caller, _) = session.ok()?;
         if let Some(requests) = &projected.requests {
-            requests.wait_over_rate();
+            requests.wait_for_requests();
         }
         let sent = issues::trigger(
             verified,

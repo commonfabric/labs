@@ -18,7 +18,7 @@ use commonfabric_core_kernel::{
 use commonfabric_core_store::{
     binding::{Result, Row, Store},
     events::{AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
-    labels::{Grant, LabelStore},
+    labels::LabelStore,
     members::{Role, Subject},
     outbox::{Egress, Outbox},
     schema::{Index, RelationKey, Value},
@@ -114,7 +114,6 @@ fn plan() -> ExecutablePlan {
 fn destination(n: u8) -> Destination {
     Destination {
         sink: [n; 32],
-        grant: [n + 1; 32],
         site: SiteId([n + 2; 32]),
         receiver: n.into(),
         expires_at_ms: 10000,
@@ -216,13 +215,6 @@ impl Fixture {
                     2
                 );
                 for dest in [destination(20), destination(30)] {
-                    tx.record_grant(Grant {
-                        id: dest.grant,
-                        kind: "send".into(),
-                        resource: dest.sink,
-                        grantee: Atom::User("alice".into()),
-                        deadline: None,
-                    })?;
                     sinks.insert(
                         dest.sink,
                         SinkSpec {
@@ -234,6 +226,7 @@ impl Fixture {
                             idempotent: false,
                             max_retries: 0,
                             max_response_bytes: 8192,
+                            recipient: Default::default(),
                         },
                     );
                 }
@@ -317,6 +310,7 @@ impl Fixture {
             rule: 2,
             stop: 3,
             approve: 4,
+            subject: |_| "alice".into(),
             verify_gesture: |event, proposal| {
                 (event.evidence.as_deref() == Some(&proposal.id)).then_some(2)
             },
@@ -456,10 +450,7 @@ impl Fixture {
         };
         d.run_compiled(
             self.outbox.as_mut().unwrap(),
-            &OutboxCheck {
-                sinks: &self.sinks,
-                subject: |_| "alice".into(),
-            },
+            &OutboxCheck { sinks: &self.sinks },
             event,
             Command::Action(action),
             &mut |_, _, _, _, _| {
@@ -635,6 +626,28 @@ fn an_export_with_an_unexpired_deadline_is_refused_and_leaves_a_readable_label()
     assert_eq!(result.text, "Tool refused");
     let labels = LabelStore::open(f.queue().store()).unwrap();
     assert!(labels.label(result.label).is_some());
+}
+
+/// A service that passes on what a model wrote returns one text.
+#[test]
+fn a_dialog_reads_the_calls_in_the_text_that_a_model_wrote() {
+    let call = json!({"name":"send","input":"task"});
+    for (written, shown, calls) in [
+        (json!({"text":"Sent","calls":[call]}), "Sent", 1),
+        (json!({"text":"Sent"}), "Sent", 0),
+        (json!({"note":"Sent"}), r#"{"note":"Sent"}"#, 0),
+    ] {
+        let mut f = Fixture::new();
+        f.start();
+        let id = f.reply(json!({"text":written.to_string()}));
+        let shows = f.rows().iter().filter(|row| row.text == shown).count();
+        assert_eq!(shows, 1, "{written}");
+        let called = f.rows().iter().filter(|row| row.call.is_some()).count();
+        assert_eq!(called, calls, "{written}");
+        if calls > 0 {
+            assert_eq!(f.run(Action::Dispatch(id)).unwrap().outbox.len(), calls);
+        }
+    }
 }
 
 #[test]

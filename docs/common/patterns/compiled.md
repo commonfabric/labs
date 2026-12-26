@@ -1178,10 +1178,44 @@ export default pattern((s: PatternState<State>) => {
 ```
 
 `headers.get` takes a name from `responseHeaders`, written the same way, and
-gives `undefined` if the response has no such header. The server that runs the
-pattern has to allow each header for the destination. If it does not, `error` is
-`Destination`, nothing is sent, and the server prints the name of the header.
-Cookies and authentication headers never reach a pattern.
+gives `undefined` if the response has no such header. The service has to allow
+each header. If it does not, `error` is `Destination`, nothing is sent, and the
+server prints the name of the header. Cookies and authentication headers never
+reach a pattern.
+
+A request goes to a _service_ that the operator of the server
+[configured](../../development/cf.md#configure-services) under a name. Web
+requests use the name `http`, and model calls use the name `model`. Choose
+another one with `sink`, as in `fetch({ sink: "maps", url: "/tiles/7" })`. The
+same name works in every space of the server. If the server has no service with
+this name, or if a value in the request has declared readers, nothing is sent
+and `error` is set. A service whose answers or requests everybody can read, such
+as a public web API, takes requests only from a space that everybody may read.
+
+Each server offers its own models, and it chooses one for a call that names
+none. State `model` only if the pattern needs that model.
+
+`error` is one of these names:
+
+| `error` | What happened |
+| --- | --- |
+| `MissingService` | The server has no service with this name. If the operator adds it, the request is sent |
+| `Destination` | The service cannot do what the call asks for. It does not offer the model, the method or the response header, the model does not accept the `schema` of a `generateObject`, or a filter for content stopped the answer. The server's log names the reason. Also a second attempt at a request that `Unsupported` would now refuse |
+| `Denied` | A value in the request has declared readers |
+| `Unsupported` | Everybody can read what this service receives, and not everybody may read the space. Or the request uses a `PerSession` value |
+| `Canceled` | The server asks for the person who made the instance, or for an owner of the space. This person may not write in the space any more |
+| `Budget` | The call site has used its requests of this second. The request is sent later |
+| `Unsent` | The rule could not store the request. A request of 1,000,000 bytes or more uses more than the rule’s fuel and always gets this error if no answer is stored. The server remembers up to 256 other failures per instance for one hour. Beyond that limit, a request can stay pending. The page tries again when its inputs change |
+| `Expired` | The server did not send the request in time |
+| `Timeout` | The service did not answer in time |
+| `Closed`, `Connector` | The service could not be reached, or it failed |
+| `Decode` | The answer is too long, or it does not have the form that the call asks for. A text that ends at your own `maxTokens` is an answer |
+| `Unknown` | The server stopped before the answer arrived, and it cannot ask this service again |
+
+Not every model can answer a `generateObject`. For example, on December 24,
+2026, one gateway accepted the schema for `gpt-5.6-luna` and `gemini-3.5-flash`,
+refused it for `claude-sonnet-5` (`Destination`), and returned plain text from
+`claude-opus-5` (`Decode`).
 
 A response is stored and used again, whatever its status is. This page asks
 again after a minute because it sets `freshness_interval_ms`.
@@ -1899,6 +1933,9 @@ send events to the space. The call always runs as the creator of the instance.
 It reads what the creator may read, and its result has the readers of what it
 read. It is not a gesture of the creator, so it cannot call a verb that needs
 one.
+
+No server can run an agent for a pattern yet. On a server, an `agent` call gets
+the `error` `unsupported` at once. In `cf test`, a mock answers it.
 
 An `agent` call works for the person whose change made it due, with that
 person's access, and storing its result needs somebody who may write. If the

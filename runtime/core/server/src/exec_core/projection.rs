@@ -74,6 +74,8 @@ pub(super) struct Basis {
     positions: Positions,
     policy: BrowserPolicy,
     grants: (usize, usize),
+    /// Which members can make the requests of a page.
+    roles: u64,
     // Includes rows that a query read through an index.
     expiry: ProviderExpiry,
 }
@@ -488,6 +490,7 @@ impl Read<'_> {
             positions,
             policy: self.policy.clone(),
             grants: self.labels.grant_revision(),
+            roles: self.host.publication.role_revision,
             expiry,
         })))
     }
@@ -512,6 +515,7 @@ impl Read<'_> {
             && demand.position == self.policy.position
             && policy == *self.policy
             && basis.grants == self.labels.grant_revision()
+            && basis.roles == self.host.publication.role_revision
             && basis.policy.time <= self.policy.time
             && !basis.expiry.passed(self.policy.time as i64)
             && basis.positions.current(&self.page_positions(plan, demand))
@@ -755,7 +759,9 @@ impl Read<'_> {
                     self.labels,
                     &session,
                     &self.host.effects,
-                    &|installer| role(installer, &self.roots.roles).is_some_and(Role::can_write),
+                    self.host.installations[&self.policy.instance]
+                        .creator
+                        .map(|creator| (self.roots.space, self.roots.roles.clone(), creator)),
                 ))
             });
             if let Some(requests) = &requests {

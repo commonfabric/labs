@@ -160,7 +160,7 @@ export const Work = pattern((s: PatternState<State>) => {
 }
 
 #[derive(Default)]
-struct Requests(RefCell<Vec<Asked>>);
+struct Requests(RefCell<Vec<Asked>>, Option<[u8; 32]>);
 
 impl Host for Requests {
     fn key(
@@ -172,10 +172,18 @@ impl Host for Requests {
         Ok(DerivedRequestKey {
             instance: [0; 32],
             call_site: SiteId([rule.0 as u8; 32]),
-            digest: request_digest([0; 32], &[], &request.bytes),
+            digest: request_digest(
+                if self.1.is_some() { [1; 32] } else { [0; 32] },
+                &[],
+                &request.bytes,
+            ),
             label_class: (request.label != labels.public()).into(),
             freshness_bucket: 0,
         })
+    }
+
+    fn previous_sink(&self, _: RuleId) -> Option<[u8; 32]> {
+        self.1
     }
 
     fn absent(&self, asked: Asked, _: &World, _: &LabelDictionary) -> Result<(), &'static str> {
@@ -235,6 +243,35 @@ fn answered(tasks: &mut Tasks) -> (Vec<Asked>, Vec<Event>) {
         assert_eq!(*first_text(event), Value::Text("spam".into()));
     }
     (asked, events)
+}
+
+#[test]
+fn a_named_service_asks_only_for_the_rows_without_an_answer() {
+    let mut tasks = Tasks::new(CLASSIFY);
+    let public = tasks.labels.public();
+    tasks.insert(1, &public, &[("text", "answered")]);
+    tasks.insert(2, &public, &[("text", "failed")]);
+    let (asked, _) = answered(&mut tasks);
+    let key = RowKey {
+        relation: RelationId(tasks.rule(true).0),
+        id: asked[1].response,
+    };
+    let row = tasks.world.rows.get_mut(&key).unwrap();
+    row.fields
+        .insert(FieldId(8), Datum::new(Value::Int(2), public.clone()));
+    row.fields.insert(
+        FieldId(10),
+        Datum::new(Value::Bytes(Bytes(b"Unknown".to_vec())), public.clone()),
+    );
+    tasks.insert(3, &public, &[("text", "new")]);
+    let host = Rc::new(Requests(Default::default(), Some([0; 32])));
+    tasks.world.requests = Some(host.clone());
+    let events = tasks.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(*first_text(&events[0]), Value::Text("spam".into()));
+    let missing = host.0.take();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].rows[0].id, Id::from_bytes([3; 32]));
 }
 
 #[test]

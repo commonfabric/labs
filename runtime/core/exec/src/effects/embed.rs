@@ -164,7 +164,7 @@ mod index {
             if binding.dimension == 0
                 || binding.sink_id != policy.sink_id
                 || binding.parameters() != policy.parameters
-                || matches!(policy.payer, Some(PayerConfig::Viewer))
+                || matches!(policy.payer, PayerConfig::Viewer)
             {
                 return Err(Error::Format("Invalid embedding index binding"));
             }

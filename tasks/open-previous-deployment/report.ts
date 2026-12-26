@@ -32,13 +32,17 @@ export interface Verdict {
  * The kinds of log lines that say nothing about the checked server. A rule is
  * tried for each person who could run it, and the server logs each person it
  * passes over. The check waits for the call that the rule makes. The check
- * configures its web service in two fields, and a server names the one that it
- * does not read.
+ * configures its web service in two fields, and a server can say which one
+ * it uses to send requests.
  */
+const READS_SINKS =
+  /^The field "sinks" of the configuration only identifies stored answers\./;
+const IGNORES_SERVICES =
+  /^This release does not read the field "services" of the configuration\./;
 const EXPECTED_LINES = [
   /^Rule did not run for /,
-  /^The field "sinks" of the configuration has no effect\./,
-  /^This release does not read the field "services" of the configuration\./,
+  READS_SINKS,
+  IGNORES_SERVICES,
 ];
 
 /** Replaces what differs between two runs in a line of a log. */
@@ -85,6 +89,19 @@ export function compare(control: Outcome, checked: Outcome): Verdict {
     }
   }
   const known = new Set(control.log.map(({ text }) => normalized(text)));
+  // The reservation for /held stays with its sink until it expires or the
+  // control server returns. The named service must still answer the page,
+  // and none of the three answered requests can reach it again.
+  if (
+    control.log.some(({ text }) => IGNORES_SERVICES.test(text)) &&
+    checked.log.some(({ text }) => READS_SINKS.test(text)) &&
+    works(checked.items.get("a request without an answer gets one")) &&
+    works(checked.items.get("answered requests are not sent again"))
+  ) {
+    known.add(
+      "Stored requests wait for a service that this server no longer has",
+    );
+  }
   for (const { text: line } of checked.log) {
     if (EXPECTED_LINES.some((kind) => kind.test(line))) continue;
     if (known.has(normalized(line))) continue;
