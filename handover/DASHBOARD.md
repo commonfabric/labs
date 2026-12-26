@@ -1,17 +1,15 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 11:25 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `755e267925` (**14 PRs merged today!**) · **Live on Watershed (`toolshed`):** `ee344685b8`
+> **Last updated:** 2026-12-26 12:48 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `dfab1ba0c5` (**15 PRs merged today!**) · **Live on Watershed (`toolshed`):** `755e267925`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (14 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (skips unrelated pages), **`#11512`** (`rows-of-short-lists`), **`#11541`** (`755e267925`, **`lunch-poll` 10-visitor vote 1,729 -> 469 rows, -72.9%!**).
-> - **In solo complete run `51971225670` right now:** **`#11237`** (`f148d17783`, LIFE-99 server recompile — `clippy`, `rust 1/2`, `rust 2/2`, and `previous deployment` all passed; 3 jobs left).
-> - **In 5-PR joint complete run (`5692695b09` against `755e267925`):** **`#11460`**, **`#11393`**, **`#11387`**, **`#11542`**, **`#11543`** (all 5 `CLEAN`, 0 open comments!).
-> - **Ready & Queued for NEXT complete runs (CI + Cubic green, 0 open comments):**
->   - **W10 (`#11226`, `b17a65de7a`, `CLEAN`, solo complete run after `#11237`):** Stricter labels + closes followed-release privacy leak on `main` (regression proved on `main`, `COMPARISON` 1 → 2, `me` ruling preserved, 33/33 CI, 0 Cubic findings across 41 files, WASM 653,892 B).
->   - **W12 (`#11294`, `a7b93577be`, `CLEAN`):** 100-card `hit` **2,456 → 31 rows read (-98.7%)**!
->   - **W12 (`#11519`, `a0f1a0df94`, `CLEAN`):** Multi-field `.filter(a && b)` index lookup: **100 → 1 row decoded (-99%)**, **10,000 → 100 rows (-99%)**, hosted WASM **shrunk 653,607 → 653,345 B (-262 B)**!
+> - **Merged today (15 PRs):** `#11483`, `#11434`, `#11535`, `#11511`, `#11398`, `#11400`, `#11402`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke), **`#11490`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11351`** (skips unrelated pages), **`#11512`** (`rows-of-short-lists`), **`#11541`** (`lunch-poll` 10-visitor vote -72.9%), **`#11237`** (`dfab1ba0c5`, LIFE-99 server recompile — passed solo complete run `51971225670`!).
+> - **In 5-PR speed + instant-clicks + services complete run right now:** **`#11294`** (100-card `hit` **2,456 → 31 rows, -98.7%**), **`#11519`** (compound `.filter(a && b)` **100→1 / 10k→100 rows, WASM -262 B**), **`#11540`** (instant clicks Step 1 — Counter `local: true`, all 6 tests fixed!), **`#11187`** (services by name — upgrade compat fixed), **`#11301`** (shown service errors).
+> - **Ready & Queued for NEXT complete runs:**
+>   - **W10 (`#11226`, solo after doc-conflict sync with `#11237` in W19):** Stricter labels + closes followed-release privacy leak on `main` (regression proved on `main`, `COMPARISON` 1 → 2).
+>   - **Fixing 3 issues caught in `51975870365` (W19):** `#11542` (missing `./saved-pieces.ts` in `cf/tests/directory.rs`), `#11543` (`t_view_74` 63 vs 62 rows), and `cross_space_verbs` `CF_CHECK_LOADS: admission` across `{#11460, #11393, #11387, #11543}`.
 >   - **W2 (`#11389`, `cd9389a253`, `CLEAN`):** Repaint only changed embedded parts (+2,019 B WASM — waits for W16 WASM trim).
-> - **Running (5 slots):** **W14** (fixing `#11540` + `#11187`/`#11301`), **W15** (`#11348` SIDE-553 compose-once speed PR), **W16** (`codex/trim-browser-wasm` + `codex/keep-view-results` Place 2), **W17** (SIDE-443 high-severity security chain: `#11283` + `#11326` + `codex/role-follows-list`), **W18** (`#10976` + `#11448` + `#11266` storage/index speed cluster).
+> - **Running (5 slots):** **W15** (`#11348` SIDE-553 compose-once speed PR), **W16** (`codex/trim-browser-wasm` + `codex/keep-view-results` Place 2), **W17** (SIDE-443 high-severity security chain: `#11283` + `#11326` + `codex/role-follows-list`), **W18** (`#10976` + `#11448` + `#11266` storage/index speed cluster), **W19** (`#11226` sync + `#11542`/`#11543`/`51975870365` fixes).
 
 ---
 
@@ -403,6 +401,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 ### 2.3 Recent Improvements Landed on `main` (Dec 25–26)
 
+- **`#11237` (`dfab1ba0c5`, LIFE-99):** Server automatically recompiles refused/outdated stored plans on space open (passed solo complete run `51971225670`, unblocking the post-`#11237` upgrade chain!).
 - **`#11541` (`755e267925`) & `#11512` (`5252810365`):** Reuse validated label/image publication state across subscribers — **`lunch-poll` 10-visitor vote dropped 1,729 → 469 rows (-72.9%)** and eliminated the second known `CF_CHECK_LOADS=1` failure on `main`; `#11512` tracks `rows-of-short-lists` count & `needs.rs` for local clicks.
 - **`#11509` (`3837154aeb`):** Copy a loaded list into a page only when the page reads it — **100-page update latency -68% (294.1 → 94.2 ms)** and **RSS -56% (336.2 → 148.6 MiB)** at 10,000 rows!
 - **`#11490` (`4e710bed33`, SIDE-528) & `#11398` (`cc30b63b58`, SIDE-332):** New main page loads its lists cleanly (10k-row save 111.0 → 104.5 ms); fixed-text keys cleaned up.
@@ -434,7 +433,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Evaluator steps + cheaper style check + repaint changed parts | **CI + Cubic Green (W2)** | `#11393` (`6742ed2b1c`, fuel bug fixed!), `#11387` (`f3dd6c1a1d`), `#11389` (`cd9389a253`, needs ~2 KB WASM headroom) | **15–26% fewer instructions** on every button press on the heaviest pages |
 | Wake spaces without decoding old sources / every stored plan | **Merged (`63f0e82768`, `662a5ac6ec`)** | **`#11400`, `#11402`** | Cold spaces open much faster without scanning historical save sources or unrelated plans |
 | Multi-condition filter via single index | **CI + Cubic Green (`CLEAN`, queued for complete run — W12)** | **`#11519`** (`a0f1a0df94`, WASM **-262 B**) | Compound `.filter(a && b)` queries hit one SQLite index: **100 → 1 row (-99%)**, **10,000 → 100 rows (-99%)** |
-| Local clicks for short lists & text fields (`show-changes-at-once`) | **`#11512` Merged (`5252810365`); `#11540` W14** | **`#11512`** (`5252810365`), **`#11540`** (Step 1) | **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`**; unlocks Step 2 for Habit Tracker, Topics, Two Sleeves |
+| Local clicks for short lists & text fields (`show-changes-at-once`) | **`#11512` Merged (`5252810365`); `#11540` in complete run!** | **`#11512`** (`5252810365`), **`#11540`** (`500beeb701`) | **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`**; all 6 tests fixed with zero budget increase; unlocks Step 2 for Habit Tracker, Topics, Two Sleeves |
 | Don't load every card on card-list press + per-user page compute + list sharing | **`#11490`, `#11509`, `#11351` Merged; `#11294` `CLEAN` (queued — W12)** | **`#11490`** (`4e710bed33`), **`#11509`** (`3837154aeb`), **`#11351`** (`9f0e5467bc`), **`#11294`** (`a7b93577be`) | **`#11509` cuts 100-page latency 68% (294 -> 94 ms) & RSS 56% (336 -> 149 MiB)**; **`#11351` skips unrelated pages**; **`#11294` cuts 100-card `hit` 2,456 -> 31 `rows_read` (-98.7%)** |
 | Compose each linked instance once per read (SIDE-553) | **In Progress (W15)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
 | Skip old text edits on page load / press (`keep-view-results`) | **In Progress (W16)** | `codex/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
@@ -467,7 +466,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
 | Homes with private rows take releases again | **Merged (`359b99f234`)** | **`#11434`** | Unstuck pre-Dec-23 Homes and lets future upgrades add indexes/fields to private lists; **unblocks `#11226`!** |
-| Server recompiles refused/outdated stored plans (LIFE-99) | **In solo complete run `51971225670`** | **`#11237`** (`f148d17783`, CI+Cubic green) | Existing spaces keep opening seamlessly when server/verifier versions advance |
+| Server recompiles refused/outdated stored plans (LIFE-99) | **Merged (`dfab1ba0c5`)** | **`#11237`** (passed solo complete run `51971225670`) | Existing spaces keep opening seamlessly when server/verifier versions advance |
 | Browser-created Homes auto-update + Proposals CI check | **Next (Wave 2)** | `claude/updates-compare-ci-browser-homes`, `...-proposals-rows` | Browser-created Homes automatically receive updates just like CLI-created Homes |
 | `"never-relax"` upgrade guard + save after instance removal | **After `#11226`/`#11237`** | `#11257`, `claude/save-after-removal` | Authors/owners can forbid runtime updates from loosening labels; deleted instances stop blocking saves |
 | Lookup repair & 1-day deleted-field recovery + SHOW-57 recompile | **After `#11226`/`#11237`** | `claude/rule-of-the-last-version`, `claude/keep-deleted-fields`, `claude/recompile-for-marked-changes` | Accidental field deletions stay recoverable for ~1 day; existing spaces automatically get 34–65% compiler speedups |
@@ -482,7 +481,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 |---|---|---|---|
 | Named-interface inputs, safe view lists, merged part events, `cf-message-input` draft recovery, keyboard collapsible | **Merged** | `#11378`, `#11381`, `#11359`, `#11364`, `#11365`, `#11329`, `#11484`, `#11493`, `#11496`, `#11518`, `#11485`, `#11486`, `#11499` | Cleaner pattern composition, reliable form input & leave/invite flows, accessible UI primitives |
 | New compiler plan forms (unblocked now that `#11382` is live!) | **Next (Wave 2)** | `#11300`, `#11343`, `#11236`, `#11281` | Handlers can return from any branch and create patterns dynamically without breaking open browser tabs |
-| Services by name + shown errors + fixed-text keys (`#11187`/`#11301`/`#11398`); list resilience (`#11204`) | **#11187/#11301/#11398 CI+Cubic Green (W8)** | `#11187`, `#11301`, `#11398` (queued for complete run), `#11204` | Model/fetch services work cleanly across spaces; deleting a referenced row no longer breaks lists |
+| Services by name + shown errors + fixed-text keys (`#11187`/`#11301`/`#11398`); list resilience (`#11204`) | **`#11398` Merged; `#11187`/`#11301` in complete run (W14)** | **`#11398`**, **`#11187`** (`a989e5119b`), **`#11301`** (`53c89ee907`), `#11204` | Model/fetch services work cleanly across spaces with upgrade compat; deleting a referenced row no longer breaks lists |
 | Part defaults, unsaved-text hints, per-tab button values, editor resilience | **Next (Wave 2)** | `#11443`, `#11321`, `#11144`, `#11192`, `#11453`, `#11441`, `#11492` | Embedded parts work smoothly with defaults, per-tab state, and multi-editor typing without page crashes |
 | Resolved `#11200` conflicts batch + error messages + load-check repairs | **Next (Wave 2)** | `#11481`, `#11474`, `#11477`, `#11047`, `#11456`, `#11249`/`#11280`/`#11354`/`#11372` | Clears ~15 nearly-done runtime & compiler bug fixes off the backlog |
 | Rules & time (`once`, scheduled events, reactive cross-instance calls) | **Planned (Wave 3)** | `#11161`, `#11063`, `#11064`, `#11068`, `#11251`, `#11254`, `#11342` | Automated background rules run on schedule and on data changes without waiting for a user to open a page |
