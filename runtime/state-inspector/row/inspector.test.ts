@@ -101,6 +101,22 @@ describe("Compiled space inspection", () => {
     expect(versions[3].bundle).toBe(versions[1].bundle);
     expect(versions[1].bundle).toBe(versions[0].bundle);
     expect(versions[1].plan).not.toBe(versions[0].plan);
+    using edited = backup();
+    const resave = new Deno.Command(fixture, {
+      args: [edited.file, "--edited-bundle"],
+    }).outputSync();
+    if (!resave.success) {
+      throw new Error(new TextDecoder().decode(resave.stderr));
+    }
+    const { succession } = inspectCompiledRowSpace(
+      edited.file,
+      undefined,
+      decoder,
+    );
+    expect(succession.length).toBe(2);
+    expect(succession[1].plan).toBe(versions[1].plan);
+    expect(succession[1].bundle).not.toBe(versions[1].bundle);
+    expect(succession[1].admittedBy).toBe("owner");
     const result = new Deno.Command(fixture, { args: [data.file, "--follow"] })
       .outputSync();
     if (!result.success) {

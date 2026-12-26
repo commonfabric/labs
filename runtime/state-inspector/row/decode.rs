@@ -173,12 +173,20 @@ fn main() -> Result<()> {
         for (saved, _) in SpaceInstance::worker_approvals(space.store())? {
             let lineage = saved.lineage.0;
             let plan = saved.plan_hash.0;
-            if latest.insert(lineage, plan) != Some(plan) {
-                installers
-                    .entry((lineage, plan))
-                    .or_default()
-                    .push(saved.actor == HOST);
+            let version = (lineage, plan, saved.bundle_id);
+            let previous = latest.insert(lineage, version);
+            if previous == Some(version) {
+                continue;
             }
+            // record_install replaces the bundle in place when a source
+            // edit keeps the executable. Only that occurrence changes.
+            if let Some(prior) = previous.filter(|(_, old, _)| *old == plan) {
+                installers.get_mut(&prior).and_then(Vec::pop);
+            }
+            installers
+                .entry(version)
+                .or_default()
+                .push(saved.actor == HOST);
         }
         for item in space
             .lineages(actor)
@@ -246,7 +254,7 @@ fn main() -> Result<()> {
                         .and_then(Vec::pop);
                     let mut entry = json!({"lineage":lineage, "position":position,
                         "plan":hex(&plan.0),"bundle":hex(&bundle), "writerChanges":null});
-                    let version = (p.header.lineage.0, plan.0);
+                    let version = (p.header.lineage.0, plan.0, Some(bundle));
                     if installers.get_mut(&version).and_then(Vec::pop) == Some(true) {
                         entry["admittedBy"] = json!("server");
                     }

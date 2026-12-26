@@ -50,7 +50,7 @@ fn plan() -> ExecutablePlan {
 
 /// Creates a space with a version that an owner saved, and with the one that
 /// the server compiled from the same source later.
-pub fn recompiled(file: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn recompiled(file: &str, edit_bundle: bool) -> Result<(), Box<dyn std::error::Error>> {
     let owner = PrincipalId([1; 32]);
     let new = plan();
     let mut old = new.clone();
@@ -116,6 +116,30 @@ pub fn recompiled(file: &str) -> Result<(), Box<dyn std::error::Error>> {
         .install_recompiled(first, &[2; 32], 12, second)
         .map_err(|e| format!("{e:?}"))?
         .map_err(|declined| declined.reason)?;
+    if edit_bundle {
+        // A source edit that keeps the executable updates the same history entry.
+        let edited = SourceFiles {
+            entry: files.entry.clone(),
+            modules: [(files.entry.clone(), b"export default 1; // edit".to_vec())].into(),
+            lock: files.lock.clone(),
+        };
+        let edit = SaveRequest {
+            client_event_id: &[3; 16],
+            condition: SaveCondition::Revision(second.revision),
+            now_ms: 13,
+            ..request
+        };
+        let saved = space.save(session, edit, || {
+            Ok(CompiledSave {
+                files: &edited,
+                ..compiled(&new, "2", Some((second.bundle_id, &lock)))
+            })
+        });
+        let SaveResult::Saved(..) = saved.map_err(|e| format!("{e:?}"))? else {
+            return Err("The edited bundle was not saved".into());
+        };
+        return Ok(());
+    }
     // The owner repeats the same transition with the same source. Only
     // the first occurrence belongs to the server.
     for (n, plans) in [(3, &old), (4, &new)] {
