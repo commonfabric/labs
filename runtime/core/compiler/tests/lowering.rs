@@ -2347,6 +2347,42 @@ fn fabrichat_links_the_thread_editor_separately_from_the_room() {
     assert_eq!(linked(&req).0, a);
 }
 
+/// A pattern whose handler `sort` has this body.
+fn sorts(body: &str) -> CompileRequest {
+    request(&format!(
+        r#"
+import {{handler,pattern,type Default,type PatternState}} from '@commonfabric/pattern-language';
+const Scale=pattern((s:PatternState<{{by:number}}>)=>({{result:s.by*2}}));
+type State={{ns:Default<number[],[]>;first:Default<number,0>}};
+const sort=handler<void,State>((_,s)=>{{ {body} }});
+export default pattern((s:PatternState<State>)=>({{sort:sort(s),first:s.first}}));
+"#
+    ))
+}
+
+/// Sorts by the result of a value library.
+fn sorted_by(factor: &str) -> String {
+    let scaled = format!("(b-a)*Scale({{by:{factor}}}).result");
+    format!("s.first=s.ns.toSorted((a,b)=>{scaled}).at(0)??0;")
+}
+
+#[test]
+fn several_places_in_a_handler_can_use_one_value_library() {
+    let (one, plan) = linked(&sorts(&sorted_by("3")));
+    let inputs = |plan: &ExecutablePlan| {
+        let mut entries = plan.sub_plans.values();
+        let entry = entries.next().unwrap();
+        assert!(entries.next().is_none());
+        entry.bindings.len()
+    };
+    assert_eq!(inputs(&plan), 1);
+    for (second, bound) in [("3", 1), ("4", 0)] {
+        let (two, plan) = linked(&sorts(&[sorted_by("3"), sorted_by(second)].concat()));
+        assert_eq!(two.updated_lock, one.updated_lock);
+        assert_eq!(inputs(&plan), bound, "{second}");
+    }
+}
+
 #[test]
 fn value_library_carries_caller_influences_into_outputs() {
     let mut req = request(
