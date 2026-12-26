@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_abi::space::Genesis;
-use commonfabric_core_exec::roles::{Role, SpaceRoles, everyone_reads, role};
+use commonfabric_core_exec::roles::{Role, SpaceMembers, SpaceRoles, role};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, KeyOf, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
@@ -169,6 +169,8 @@ pub struct Verified {
     pub(crate) live_edits: bool,
     pub(crate) restore_gap: bool,
     pub(crate) mount_reuse: bool,
+    pub(crate) list_reason: bool,
+    pub(crate) parts: bool,
     /// Bytes the transport appends after the directory encodes a description.
     pub(crate) description_suffix_bytes: usize,
     pub(crate) validity: u64,
@@ -288,6 +290,8 @@ pub(crate) fn direct(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        list_reason: false,
+        parts: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -417,9 +421,15 @@ pub(crate) fn verify_delegated(
         let [link] = links.as_slice() else {
             return Err(invalid);
         };
+        // The delegation has to cover everything the person can do. Whether
+        // the device may delegate further makes no difference to the space.
+        let owns_all = Scope {
+            further: link.scope.further,
+            ..Scope::ALL
+        };
         if link.kind != Kind::Represents
             || link.expires.is_none()
-            || link.scope != Scope::ALL
+            || link.scope != owns_all
             || stated.is_some()
             || reads_for.is_some()
             || g.space_id != link.issuer.digest()
@@ -476,6 +486,8 @@ pub(crate) fn verify_delegated(
         live_edits: false,
         restore_gap: false,
         mount_reuse: false,
+        list_reason: false,
+        parts: false,
         description_suffix_bytes: 0,
         validity: 0,
         interaction: None,
@@ -537,6 +549,11 @@ pub(crate) fn redact_for_viewer(
 }
 
 impl Verified {
+    /// Who may know what made a page show the instance of a subscription.
+    pub(crate) fn choice(&self, subscription: u32) -> crate::protocol::Choice {
+        self.renders.lock().expect("renders").choice(subscription)
+    }
+
     pub(crate) fn signer(&self) -> &MlDsa65Did {
         &self.signer
     }
@@ -847,12 +864,12 @@ impl Verified {
     /// Whether the stated bound admits what the space governs: data written
     /// with no label, which has no class for [`Self::admits_label`] to test
     /// (D38, IDENT-17). Every release from a space makes both tests.
-    pub(crate) fn admits_space(&self, members: &SpaceRoles) -> bool {
+    pub(crate) fn admits_space(&self, members: &impl SpaceMembers) -> bool {
         Self::bound_admits_space(&self.authority.scope, self.access_principal(), members)
     }
 
     /// The same test under the bound of a read delegation.
-    pub(crate) fn admits_read_space(&self, members: &SpaceRoles) -> bool {
+    pub(crate) fn admits_read_space(&self, members: &impl SpaceMembers) -> bool {
         self.read.as_ref().is_some_and(|(_, r)| {
             let person = PrincipalId(r.reads_for_principal.digest());
             Self::bound_admits_space(&r.scope, person, members)
@@ -862,12 +879,12 @@ impl Verified {
     // The space's label is one clause: its readers, and the viewer, who can be
     // a `sender` shown its own outcomes (SHARE-15). It flows to the bound when
     // everyone reads the space, or when the bound names one of those principals.
-    fn bound_admits_space(scope: &Scope, viewer: PrincipalId, members: &SpaceRoles) -> bool {
+    fn bound_admits_space(scope: &Scope, viewer: PrincipalId, members: &impl SpaceMembers) -> bool {
         scope.reads.as_ref().is_none_or(|bound| {
-            everyone_reads(members)
+            members.everyone_reads()
                 || bound.iter().any(|id| {
                     let id = PrincipalId(id.digest());
-                    id == viewer || role(id, members).is_some_and(Role::can_read)
+                    id == viewer || members.role_of(id).is_some_and(Role::can_read)
                 })
         })
     }
@@ -892,7 +909,7 @@ impl Verified {
         members: &SpaceRoles,
         event: &Event<'_>,
     ) -> Result<Option<Provenance>, ReasonClass> {
-        self.live(time).map_err(|_| ReasonClass::Policy)?;
+        self.live(time).map_err(|_| ReasonClass::ENDED)?;
         // RULING-PENDING(IDENT-9) RULING-PENDING(IDENT-15)
         // Gesture evidence binds the instrument that opened this session.
         if let Some(gesture) = &event.evidence {
@@ -907,21 +924,22 @@ impl Verified {
                 return Err(ReasonClass::Evidence);
             }
         } else if event.reviewed {
-            return Err(if self.authority.acts_for {
-                ReasonClass::Policy
-            } else {
-                ReasonClass::Evidence
-            });
+            return Err(ReasonClass::Evidence);
         }
         let access = self.role(space, members).ok_or(ReasonClass::NotFound)?;
-        if access < event.requires.max(Role::Writer)
+        let required = event.requires.max(Role::Writer);
+        let person = role(self.access_principal(), members);
+        if person.is_none_or(|role| role < required) {
+            return Err(ReasonClass::missing_role(person, required));
+        }
+        if access < required
             || !self
                 .authority
                 .scope
                 .verbs
                 .contains(&(event.lineage, event.export.to_owned()))
         {
-            return Err(ReasonClass::Policy);
+            return Err(ReasonClass::SCOPE);
         }
         Ok(self.provenance())
     }

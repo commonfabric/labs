@@ -110,6 +110,13 @@ struct Lower<'a, 'b> {
     public_properties: Vec<flow::PublicProperty>,
     /// Reads that belong to some of the parts of a record or list, but not to all.
     partial_reads: Set<flow::ReadPlace>,
+    /// The inputs that a pattern around this one binds.
+    bound: Set<InputId>,
+    /// Reads that are dynamic only because some paths do not make them.
+    path_reads: Set<flow::ReadPlace>,
+    /// Reads of a row's field that can lead to another row. The label of that
+    /// row is known only at run time.
+    reference_reads: Set<flow::ReadPlace>,
     /// The value of each child input, without the conditions around the child.
     passed: Map<InputId, Trace>,
     /// The list item that is being lowered.
@@ -396,9 +403,10 @@ pub(crate) fn build(
                 lock::LockError::Changes(diff) => {
                     let numbered = req.lock.as_ref().is_some_and(PlanLock::numbers_sites);
                     format!(
-                        "lock differs by {} additions and {} retirements{}",
+                        "lock differs by {} additions, {} retirements and {} renames{}",
                         diff.added.len(),
                         diff.retired.len(),
+                        diff.renamed.len(),
                         if numbered {
                             ". It numbers requests, children or other calls by their order. \
                              Update it once, so that it names them"
@@ -408,8 +416,15 @@ pub(crate) fn build(
                     )
                 }
                 lock::LockError::Ambiguous { section, missing, added } => format!(
-                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>",
-                    edit_names(&missing), edit_names(&added)
+                    "confirm renames or retirements in {section} (missing {}, added {}) with --rename {section}:<old>=<new> or --retire {section}:<name>{}",
+                    edit_names(&missing),
+                    edit_names(&added),
+                    if section == "exports" && missing.iter().all(|name| lock::is_contract(name)) {
+                        ". An `interface:` name stands for the fields that this pattern expects of \
+                         another one. A type has several of them if it contains another such type"
+                    } else {
+                        ""
+                    }
                 ),
                 lock::LockError::Invalid(reason) => reason,
             };
@@ -504,6 +519,9 @@ pub(crate) fn build(
             guest_writes: vec![],
             public_properties: vec![],
             partial_reads: Set::new(),
+            bound: inputs.keys().copied().collect(),
+            path_reads: Set::new(),
+            reference_reads: Set::new(),
             passed: Map::new(),
             item: None,
             private_texts: vec![],

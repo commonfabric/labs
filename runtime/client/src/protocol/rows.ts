@@ -100,6 +100,11 @@ type ProjectedColumn = Omit<Column, "field">;
 type ProjectionEdit =
   | Exclude<RowEdit, { kind: "update" }>
   | {
+    /** Why a list of a page has no rows, or that it has rows again. */
+    kind: "reason";
+    reason?: typeof unavailableReasons[number];
+  }
+  | {
     kind: "update";
     id: string;
     support?: number;
@@ -182,6 +187,12 @@ function readWindows(r: FrameReader) {
     const edits = r.list((): ProjectionEdit => {
       const tag = r.u8();
       if (tag === 3) return { kind: "existence", label: label() };
+      if (tag === 5) {
+        if (!r.bool()) return { kind: "reason" };
+        const reason = unavailableReasons[r.u8()];
+        if (!reason) throw new TypeError("Invalid reason");
+        return { kind: "reason", reason };
+      }
       const id = r.bytes(32).toHex();
       if (tag === 0) return { kind: "remove", id };
       if (tag === 1) return { kind: "place", id, at: r.u32() };
@@ -231,6 +242,7 @@ function readEdits(
   }
   const declarations = new Map(fields.map((f) => [f.id, f]));
   return windows[0].edits.map((edit): RowEdit => {
+    if (edit.kind === "reason") throw new TypeError("Unexpected list reason");
     if (edit.kind !== "update") return edit;
     if (edit.support !== undefined) {
       throw new TypeError("Unexpected support row");

@@ -21,7 +21,7 @@ export const selection = test("keeps selections local to each tab", (t) => {
     tab.sees(app.selected, { count: 0 }),
     reader.sees(app.items, [{ count: 1 }, { count: 0 }]),
     reader.sends(app.bump, ({ read }) => ({ item: read(app.items)[0] }))
-      .refused("policy"),
+      .refused("role"),
     tab.sends(app.remove, ({ read }) => ({ item: read(app.items)[0] })),
     owner.sees(app.selected, undefined),
     tab.sees(app.selected, { count: 0 }),

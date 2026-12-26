@@ -271,6 +271,19 @@ fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
 
+/// The interface whose stored row an input refers to. A wish, a presence value
+/// and an input that allows `null` hold the record itself.
+pub(super) fn referenced_row(f: &Field) -> Option<&Key> {
+    let ty = match &f.ty {
+        Ty::Optional(t) => t.as_ref(),
+        t => t,
+    };
+    match ty {
+        Ty::Row(key, _) if wish(f).is_none() && !attribute_present(f) => Some(key),
+        _ => None,
+    }
+}
+
 // An optional writable input still binds its backing column. Only the
 // column can be absent. Its value is not another writable reference.
 fn writable_input(ty: &Ty) -> Option<&Ty> {
@@ -496,18 +509,8 @@ pub(super) fn inventory(
     // identity. References to them share a single durable type.
     let standalone = state
         .values()
-        .filter(|field| wish(field).is_none() && !attribute_present(field))
-        .filter_map(|field| {
-            let ty = match &field.ty {
-                Ty::Optional(t) => t.as_ref(),
-                t => t,
-            };
-            if let Ty::Row(key, _) = ty {
-                Some(key.clone())
-            } else {
-                None
-            }
-        })
+        .filter_map(referenced_row)
+        .cloned()
         .collect::<Set<_>>();
     let mut taken = Set::new();
     for (_, field) in state.iter().filter(|(name, _)| given.contains(*name)) {
@@ -1137,6 +1140,16 @@ impl Lower<'_, '_> {
             names.push("value".into());
         }
         Ok((self.ty(TypeDef::Row { fields }), names))
+    }
+
+    /// The type of a list that an expression makes. For a list of instances,
+    /// [`Self::scalar`] gives the type of a stored list of members.
+    pub(super) fn made(&mut self, t: &Ty) -> Result<TypeId> {
+        let Ty::Array(item, _) = t else {
+            return self.scalar(t);
+        };
+        let element = self.made(item)?;
+        Ok(self.ty(TypeDef::Array { element }))
     }
 
     pub(super) fn scalar(&mut self, t: &Ty) -> Result<TypeId> {

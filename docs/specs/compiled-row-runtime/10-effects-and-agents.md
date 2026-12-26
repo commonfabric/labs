@@ -397,8 +397,9 @@ leaves from a handler's commit.
   space governs (D38). A stated ceiling then admits what the space governs
   too, the harness reads the request in a session bounded by the requester,
   and what the run writes back needs no label for what the space already
-  governs. A profile whose ceiling does not admit that label fails the
-  request before the first model request. An input reaches the run as a
+  governs. A profile whose ceiling does not admit that label ends the
+  request before the first model request, and the error says which settings
+  prevent it. An input reaches the run as a
   handle ([AGENT-37](26-agent-harness.md)), and the run reads through it as
   the requester does. A tool the request names that the harness does not offer
   fails the run before its first model request. No part of the prompt is a
@@ -409,7 +410,9 @@ leaves from a handler's commit.
   request gives its run no authority to change anything
   ([AGENT-30](26-agent-harness.md)). The
   result the run supplies is checked against the result's type and becomes the
-  response row, and a run that fails or is canceled gives an error. While no
+  response row, and a run that fails or is canceled gives an error. A harness
+  that ends a request without a run records the reason as plain text, which is
+  no JSON and so no result, and the call reads it as its `error`. While no
   harness holds the requester's chain, the request waits and the call reads as
   pending. What a person is shown about a request that waits, and where they
   add a harness, is their home pattern's to decide: it has the notices in the
@@ -429,9 +432,9 @@ leaves from a handler's commit.
   passes it into another run's prompt passes context.
 - **EFFECT-64.** Each request to the harness's sink is announced in its
   requester's home space. In the commit that writes a request's row, the
-  connector writes an event for the `HarnessRequests` instance of the
-  requester's home space ([XSPACE-10](12-across-spaces-and-servers.md)), with
-  the requester as its acting principal. The event adds a _notice_: the
+  connector writes an event for the root instance of the requester's home
+  space ([XSPACE-10](12-across-spaces-and-servers.md)), with the requester as
+  its acting principal. The event adds a _notice_: the
   request's identifier and a reference to the request's row (DATA-16). A
   notice holds no part of the prompt, no input, and no result. A person's home
   space is found from their principal alone (DATA-90), so a harness that
@@ -445,8 +448,23 @@ leaves from a handler's commit.
   identifier, the addresses of its space and its queue, and its status, so
   that the person can find a request that has ended. A third event removes the
   run when the request's row is removed. A notice or a run is a row of the
-  requester's home and is read by nobody else. Where the requester has no home
-  space, no notice is written and the request waits.
+  requester's home and is read by nobody else: its values, and the fact that
+  the event ran, carry the requester's private label, whatever the home's
+  pattern declares. A home can run another version of the server's pattern, or
+  a pattern of its owner's. The server sends the event to the verb
+  `announceAgent` of the installed plan and finds the arguments `queue`,
+  `requestId`, `space` and `status` by name in the lock that the plan was saved
+  with. Where the requester has no home space, or its pattern has no such verb
+  that takes these texts and needs no other argument and no reviewed press, no
+  notice is written. The request waits in its queue, and a verb that the home
+  gets later does not learn of it. An event that the home does not take stays
+  with the request. That happens for example while this build refuses the
+  home's plan, or where the pattern writes the notices to a field that does not
+  declare the requester as its only reader. Such a field admits neither the
+  notice nor the fact that a request was made in another space (PLAN-87). The
+  server sends the event again, with the request's latest status, when the
+  space of the request next delivers effects or is opened. A change of the
+  home alone does not send it.
 
 ### Streaming
 
@@ -777,6 +795,41 @@ to them.
   the hash, the media type, the size, and a time at which it lapses. The
   response is the same in bytes and in what it does whether or not the
   store already held those bytes.
+- **EFFECT-76.** A client may instead give the server the web address of a
+  picture, in the body of a request that is authenticated as an upload is.
+  The server downloads the picture, stores it as an upload of the session's
+  principal, and returns a receipt as for an upload. The receipt's code also
+  covers that the server downloaded the file, so the label of the stored
+  picture says so (LABEL-105).
+  - A person and a session that acts for one may both make the request. The
+    owner ruled on 2026-12-25 that an agent's request for a picture is treated
+    as its request for text. An agent chooses the address itself and could
+    write into it what it has read. As for text, that is checked where the
+    agent runs: a tool of the harness that asks for this download has the
+    destination `open-internet` in its profile entry, so AGENT-56 applies to
+    it as to `web_fetch`. No tool of the harness asks for it yet. **The server
+    makes no such check**, since it does not know what the agent has read. The
+    host lets no pattern supply the address (CLIENT-92).
+  - The server checks the role before it resolves the address, and again before
+    it stores the file.
+  - The request is a GET with no cookie, credential, referrer or body, over
+    HTTP or HTTPS. Its `User-Agent` is the same for every person and server.
+    The server resolves the host itself, refuses the address unless every
+    answer is a public address that is on none of its own networks, and
+    connects to the answer it checked. It does the same for each redirect,
+    and follows at most five.
+  - The server reads no more than one file's size allows, and stops after 30
+    seconds or when the session closes. It makes one such request at a time
+    for a principal, and at most 16 at a time in all. A name lookup that the
+    operating system cannot stop counts until it ends.
+  - The bytes decide whether the reply is a picture, and which media type the
+    file has. PNG, JPEG, GIF and WebP are pictures here. SVG is not, because
+    an SVG document can hold text and script. The type that the reply
+    declares decides nothing.
+  - A refusal says whether the reply was too large or was no picture. It
+    gives one answer for an address that is not public, a host that does not
+    answer, and a reply with an error status. No event, label or log has the
+    address, and the response does not repeat it.
 - **EFFECT-58.** An event's argument of type `BlobRef` that a client
   supplies carries a receipt. Admission verifies the receipt's code, and
   that it names this space and the acting principal and has not lapsed.
@@ -808,7 +861,8 @@ to them.
   for bytes that no row ever held. Removing the last row that holds a
   file therefore removes the file's bytes. A row brought back by an undo
   or a recovery after its bytes were removed holds a reference whose
-  fetch is refused (EFFECT-59).
+  fetch is refused (EFFECT-59). The retention time is not shorter than the
+  history window (STORE-64), so an undo also brings back a file.
 
 ## Failure modes this design rules out
 
@@ -992,6 +1046,15 @@ what they receive. The harness connector runs inside the server (EFFECT-55).
   A page that shows a file of another space gives its bytes to a reader
   with a role in both spaces, and refuses a reader without one in the
   other space.
+  A writer has the server add a picture by its address, and its event stores
+  the file that a second member fetches. The label of the stored picture says
+  that it is from the web, and no part of it is the address. An address on the
+  server's own machine or a private network, one that redirects there, a reply
+  over the size bound, a reply that is not a picture, and a reply with an error
+  status each store nothing, and the server connects to no address that is
+  not public. The server makes no request for a `reader`, or while it already
+  makes one for the same principal. It makes one for a session that acts for a
+  writer.
 
 - **T-EFFECT-18. Home decisions.** An agent acting for the owner with
   permission to propose subscribes and submits proposals. It cannot decide
@@ -1085,6 +1148,10 @@ supplier's integrity counted.
 - **Who pays for a request that demand triggers.** EFFECT-53 makes the
   payer configuration. Which payer is the default, and who may change it,
   are not decided.
+- **What an agent writes into a web address.** What an agent has read should
+  mark what it writes, so that the server can compare an address that the
+  agent writes with the open internet itself. This is one piece of work for
+  text and for pictures (EFFECT-23, EFFECT-76), and neither waits for it.
 - **Read-only access to SQLite for connectors.** A connector may need to
   read a space's data from outside the engine. If it does, it reads a
   snapshot through an interface that enforces labels, and never the store's

@@ -391,7 +391,9 @@ that space's queue.
   relations and fields by identifier, verbs and exported views against the
   promises of
   [Designing verbs so they can change](../../history/plans/verb-evolution.md), and
-  sites by the lock. The comparison's result is the list of changes in
+  sites by the lock. A stored reference to a row still fits if it names rows
+  of the same relation. A change in the fields of those rows is judged where
+  their relation is compared. The comparison's result is the list of changes in
   the table above. A stored plan whose prediction is no longer admissible
   can supply declarations for this comparison only. Its bytes must decode,
   match the stored hash and pass the schema and flow checks. It cannot serve
@@ -448,7 +450,7 @@ that space's queue.
   it changes keeps the value and the label of such a field. A row that it adds
   has the default, with the confidentiality that the installed plan declares
   for the field. An event that would add a row without a value for a required
-  field is refused with `unavailable`. A field that the save removed has the
+  field is refused with `unsupported`. A field that the save removed has the
   default of the earlier plan in every row, unless the label of that default
   depends on the reader. What the instance writes there is dropped, and the
   server's log names the field. A removed field without such a default is
@@ -520,7 +522,9 @@ anything in this section.
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged.
+  reports each outcome. Row states are never merged. A merge has no
+  evidence of a reviewed press, so it refuses a verb that needs one, whether
+  a field or the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations
@@ -769,7 +773,7 @@ and a case that shows it:
   | `p.sends(verb, event)` | A send that commits. `.returns(expected)` states its result, and `.refused(reason)` states a refusal in its place |
   | `p.sees(export, expected)` | An expectation over a view or a query, with `.given(parameters)` for a query |
   | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
-  | `p.lacks(control)` | That the principal is shown no such control |
+  | `p.lacks(control)` | That the principal is shown no such control. The test draws the view of one instance without the patterns that the view applies. If one of these can show a control with this role and a fixed name, the expectation fails and names the pattern. It passes if such a pattern computes the name, or if the view selects the pattern from a value |
   | `wait(duration)` | A wait |
   | `mock(sink, reply)` | The reply to one later request to the named sink: `{ ok }` holds the response as the sink's connector delivers it, and `{ error }` holds the reason of a failure. Replies to one sink are given in the order the test states them. The sink of `agent` is `harness`, and its response is the result as JSON |
   | `p.leaves()` | A leave. A later step of the principal opens a new session |
@@ -1042,6 +1046,13 @@ an outcome, a retry key, and a place in the batch log
   the next revision's page all have that instance. If each person has the
   input, everyone without a row of their own has the instance too, also a
   person who comes later and one whose page was open.
+  A home is set up with a title bound to an input and a collection of
+  instances in one state. The owner reads the title in every case. The page
+  opens while the collection is empty, and is refused to the owner once the
+  collection holds an instance that the owner may not know of (LABEL-85). An
+  instance that only the owner may read is shown with the title, also after a
+  later save and a restart. A session that may read public data alone gets
+  neither of the two (IDENT-17).
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).
@@ -1299,8 +1310,6 @@ Every row is also in
 
 - **The list of rewritten patterns** is the owner's to choose for each
   deployment.
-- **The retention of the batch log** sets how far undo and recovery reach,
-  and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
   Whether a later plan may claim it is not decided.
 - **The file-system mount's layout.** [Surfaces](24-surfaces.md#the-file-system-mount)

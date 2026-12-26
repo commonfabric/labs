@@ -12,12 +12,14 @@ mod installed;
 #[path = "support/socket.rs"]
 mod socket;
 
-use std::fs;
+use std::{fs, path::Path, time::Duration};
 
 use commonfabric_core_ir::plan::{PlanHash, executable_hash};
 use commonfabric_core_server::protocol::*;
 use commonfabric_core_store::binding::Store;
+use futures_util::SinkExt;
 use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
 
 use socket::*;
 
@@ -28,26 +30,31 @@ async fn submit(socket: &mut Socket, space: u8, hash: PlanHash) -> Outcome {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wakes_only_requested_spaces_and_parks_after_the_last_disconnect() {
-    timeout(LIMIT, exercise())
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // The limit is for the service. Creating the spaces syncs many files to
+    // disk and takes as long as the disk needs.
+    let hash = create_spaces(&root);
+    timeout(LIMIT, exercise(&root, hash))
         .await
         .expect("Multi-space service stalled");
 }
 
-async fn exercise() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let public = root.join("public");
-    fs::create_dir(&public).unwrap();
+fn create_spaces(root: &Path) -> PlanHash {
+    fs::create_dir(root.join("public")).unwrap();
     let mut plan = fixture::fixture();
     // A confirmed-only gesture keeps the base relation on the server.
     fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
         commonfabric_core_ir::plan::Prediction::ConfirmedOnly;
-    let hash = executable_hash(&plan).unwrap();
     for n in 1..=10 {
-        installed::root(&root, n, &key(1), &plan);
-        installed::writer(&root, n, 2);
+        installed::root(root, n, &key(1), &plan);
+        installed::writer(root, n, 2);
     }
-    let (addr, stop, task) = installed::serve(&root).await;
+    executable_hash(&plan).unwrap()
+}
+
+async fn exercise(root: &Path, hash: PlanHash) {
+    let (addr, stop, task) = installed::serve(root).await;
     assert_eq!(
         get(addr, &format!("{}/health", installed::prefix(1)))
             .await
@@ -65,7 +72,7 @@ async fn exercise() {
     assert_eq!(first.positions.space, other.positions.space);
     assert_ne!(a.instance, b.instance);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    assert_eq!(open_files(&root).len(), 2);
+    assert_eq!(open_files(root).len(), 2);
     assert_eq!(
         get(addr, &format!("{}/api/bootstrap", installed::prefix(1)))
             .await
@@ -78,7 +85,7 @@ async fn exercise() {
     ));
     let receipt = submit(&mut a, 1, hash).await;
     assert!(matches!(receipt, Outcome::Committed { .. }), "{receipt:?}");
-    fs::write(installed::path(&root, 3), b"damaged").unwrap();
+    fs::write(installed::path(root, 3), b"damaged").unwrap();
     assert_eq!(get(addr, "/health").await.0, 200);
     assert!(matches!(
         submit(&mut b, 2, hash).await,
@@ -88,13 +95,13 @@ async fn exercise() {
     drop(b);
     // The store releases its writer lock after closing every SQLite connection.
     for n in [1, 2] {
-        let path = installed::path(&root, n);
+        let path = installed::path(root, n);
         tokio::task::spawn_blocking(move || installed::wait_for_park(path))
             .await
             .unwrap();
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    assert!(open_files(&root).is_empty());
+    assert!(open_files(root).is_empty());
     let (status, body) = get(addr, "/health").await;
     assert_eq!(status, 200);
     assert_eq!(
@@ -107,7 +114,7 @@ async fn exercise() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     for n in [1, 2] {
-        let store = Store::open(installed::path(&root, n)).unwrap();
+        let store = Store::open(installed::path(root, n)).unwrap();
         assert_eq!(
             store
                 .reader()
@@ -118,6 +125,78 @@ async fn exercise() {
         );
         store.park().unwrap();
     }
+}
+
+/// Subscribes to `instance` of space `n` and returns the server's answer.
+async fn subscribe(socket: &mut Socket, n: u8, instance: [u8; 32], id: u32) -> ServerMessage {
+    let request = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: id,
+        request_id: id,
+        space: key(n).did().digest().to_vec(),
+        instance: instance.to_vec(),
+        view: fixture::VIEW.0,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+        session_values: vec![],
+    });
+    let bytes = request.encode().unwrap();
+    socket.send(Message::Binary(bytes.into())).await.unwrap();
+    receive(socket).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_that_cannot_open_asks_for_its_requests_again() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("public")).unwrap();
+        let plan = fixture::fixture();
+        let hash = executable_hash(&plan).unwrap();
+        let instances = [1, 2, 3].map(|n| installed::root(&root, n, &key(1), &plan));
+        let (addr, stop, task) = installed::serve(&root).await;
+        let (mut socket, _) = connect(addr, 1, hash, 1, false).await;
+
+        // SQLite reports damage for one file and cannot open the other.
+        fs::write(installed::path(&root, 2), b"damaged").unwrap();
+        let file = installed::path(&root, 3);
+        let aside = file.with_extension("aside");
+        fs::rename(&file, &aside).unwrap();
+        fs::create_dir(&file).unwrap();
+
+        for n in [2, 3] {
+            let instance = instances[usize::from(n) - 1];
+            let reply = subscribe(&mut socket, n, instance, n.into()).await;
+            let ServerMessage::Refusal(refusal) = &reply else {
+                panic!("Expected a refusal for space {n}, got {reply:?}")
+            };
+            assert!(matches!(refusal.reason, Refusal::Busy { .. }), "{reply:?}");
+        }
+        let receipt = submit(&mut socket, 1, hash).await;
+        assert!(matches!(receipt, Outcome::Committed { .. }), "{receipt:?}");
+
+        fs::remove_dir(&file).unwrap();
+        fs::rename(&aside, &file).unwrap();
+        loop {
+            match subscribe(&mut socket, 3, instances[2], 4).await {
+                ServerMessage::First(first) => break assert_eq!(first.request_id, 4),
+                ServerMessage::Refusal(RefusalMessage {
+                    reason: Refusal::Busy { retry_after_ms },
+                    ..
+                }) => tokio::time::sleep(Duration::from_millis(retry_after_ms.into())).await,
+                reply => panic!("Expected rows or `busy`, got {reply:?}"),
+            }
+        }
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .expect("A space that cannot open stalled the session");
 }
 
 fn private_library() -> commonfabric_core_ir::plan::ExecutablePlan {

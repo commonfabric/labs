@@ -24,6 +24,8 @@ pub(super) struct Application {
     pub inputs: Fields,
     pub contract: Option<Ty>,
     pub handler_fields: Set<String>,
+    /// The interfaces of the stored rows that the target refers to.
+    pub rows: Set<Key>,
     pub has_view: bool,
 }
 
@@ -359,10 +361,12 @@ pub(super) fn declarations<'a>(
                     .calls
                     .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
                 {
+                    let place = (module.clone(), *start, *end);
                     if matches!(method,Ty::Method(_,name) if name=="map")
-                        && let Some(Ty::Array(item, _)) =
-                            graph.facts.expressions.get(&(module.clone(), *start, *end))
-                        && (matches!(&**item, Ty::View | Ty::Instance(_)) || item.nullable_view())
+                        && let Some(Ty::Array(item, _)) = graph.facts.expressions.get(&place)
+                        && (matches!(&**item, Ty::View)
+                            || item.nullable_view()
+                            || graph.facts.shown.contains(&place))
                     {
                         let list = format!("{path}/list/{list_index}");
                         list_index += 1;
@@ -655,6 +659,7 @@ pub(super) fn declarations<'a>(
                     has_view: false,
                     contract: None,
                     handler_fields: Set::new(),
+                    rows: Set::new(),
                     site,
                     target,
                     inputs,
@@ -911,6 +916,7 @@ pub(super) fn declarations<'a>(
                             inputs,
                             contract,
                             handler_fields: Set::new(),
+                            rows: Set::new(),
                             has_view: false,
                         },
                     );
@@ -1085,6 +1091,21 @@ pub(super) fn storage(
                 .or_default()
                 .inherit(&pattern.rows);
         }
+    }
+    let rows: Map<_, Set<_>> = patterns
+        .iter()
+        .map(|(root, p)| {
+            (
+                root.clone(),
+                p.rows.iter().filter_map(|r| r.key.clone()).collect(),
+            )
+        })
+        .collect();
+    for app in patterns
+        .values_mut()
+        .flat_map(|p| p.applications.values_mut())
+    {
+        app.rows.clone_from(&rows[&app.target]);
     }
     Ok(())
 }

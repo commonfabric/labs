@@ -382,8 +382,10 @@ dependencies = [
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-protocol",
  "commonfabric-core-server",
  "commonfabric-core-store",
+ "commonfabric-core-verify",
  "commonfabric-core-workloads",
  "harness-fabric",
  "harness-kit",
@@ -479,6 +481,20 @@ dependencies = [
  "commonfabric-core-verify",
  "rusqlite",
  "serde_json",
+]
+
+[[package]]
+name = "commonfabric-core-fetch"
+version = "0.0.0"
+dependencies = [
+ "fluent-uri",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -588,6 +604,7 @@ dependencies = [
  "commonfabric-core-client",
  "commonfabric-core-compiler",
  "commonfabric-core-exec",
+ "commonfabric-core-fetch",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
@@ -1073,12 +1090,12 @@ dependencies = [
 name = "harness-browsing"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-fetch",
  "commonfabric-core-kernel",
  "getrandom 0.4.4",
  "harness-kit",
  "harness-loop",
  "harness-records",
- "harness-web",
  "serde",
  "serde_json",
  "time",
@@ -1263,20 +1280,14 @@ dependencies = [
 name = "harness-web"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-fetch",
  "commonfabric-core-kernel",
- "fluent-uri",
  "harness-loop",
  "harness-records",
- "http-body-util",
- "hyper",
- "hyper-util",
- "nix",
  "serde",
  "serde_json",
  "time",
  "tokio",
- "tokio-rustls",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
