@@ -274,6 +274,73 @@ describe("row-auth-browser", () => {
     });
   });
 
+  it("asks about a link that arrives while sign-in opens its session, and overwrites its key", async () => {
+    await withOwner(async (page, route, owner, did) => {
+      // Keeps the bytes that the page decodes from a link.
+      await page.addInitScript(() => {
+        const kept: Uint8Array[] = [];
+        Object.assign(globalThis, { decodedLinks: kept });
+        const from = Uint8Array.from;
+        Uint8Array.from = function (...args: unknown[]) {
+          const bytes = Reflect.apply(from, Uint8Array, args);
+          if (typeof args[0] === "string") kept.push(bytes);
+          return bytes;
+        } as typeof Uint8Array.from;
+      });
+      const seed = crypto.getRandomValues(new Uint8Array(32));
+      const other = new SigningKey(seed.slice()).did;
+      const socket = new URL("/ws", route);
+      socket.protocol = "ws:";
+      let opening = Promise.withResolvers<void>();
+      let release = Promise.withResolvers<void>();
+      await page.routeWebSocket(socket.href, async (ws) => {
+        opening.resolve();
+        await release.promise;
+        ws.connectToServer();
+      });
+      for (const accepted of [false, true]) {
+        opening = Promise.withResolvers();
+        release = Promise.withResolvers();
+        await page.goto(route.href);
+        // The owner is signed in at the end, so the page can open its address.
+        const [first, linked] = accepted ? [seed, owner] : [owner, seed];
+        await page.getByLabel("Identity key file").setInputFiles({
+          name: "identity.key",
+          mimeType: "application/octet-stream",
+          buffer: Buffer.from(first),
+        });
+        await opening.promise;
+        await page.evaluate((key) => {
+          location.hash = "k=" + key;
+        }, encoded(linked));
+        await page.waitForURL(route.href);
+        const question = page.getByText("Sign in with linked key?");
+        expect(await question.count()).toBe(0);
+        release.resolve();
+        await question.waitFor();
+        expect(await page.locator("dialog code").allTextContents())
+          .toEqual(accepted ? [did, other] : [other, did]);
+        await button(page, accepted ? "Sign in" : "Cancel").click();
+        await home(page);
+        await checkDevice(page, did, owner);
+        expect(
+          await page.evaluate(() =>
+            (globalThis as typeof globalThis & { decodedLinks: Uint8Array[] })
+              .decodedLinks.map((bytes) => bytes.every((byte) => byte === 0))
+          ),
+        ).toEqual([true]);
+        if (!accepted) {
+          await page.evaluate(async () => {
+            for (const { name } of await indexedDB.databases()) {
+              indexedDB.deleteDatabase(name!);
+            }
+            localStorage.clear();
+          });
+        }
+      }
+    });
+  });
+
   it("reports malformed links and bad checksums, then opens Home with the owner's phrase", async () => {
     await withOwner(async (page, route, seed, did) => {
       await page.goto(route.origin + "/#k=malformed");

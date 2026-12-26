@@ -52,6 +52,7 @@ import {
   sendRowAction,
   startRowShell,
 } from "../src/row/entry.ts";
+import { consumeDeviceLinkFragment } from "../src/lib/device-link.ts";
 import { hasPendingInvitation } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
@@ -2485,6 +2486,176 @@ describe("Row shell browser", () => {
         }),
       ).rejects.toThrow("authentication");
       expect(established).toBe(0);
+    }
+  });
+
+  for (const answer of ["Cancel", "Sign in"]) {
+    it(`asks about a waiting link after a failed sign-in, and overwrites its key on "${answer}"`, async () => {
+      const controls: SignInControl[] = [];
+      let shown = Promise.withResolvers<void>();
+      class SignInControl extends Control {
+        type = "";
+        files: File[] = [];
+        onchange?: () => void;
+        constructor(readonly tag = "") {
+          super();
+          controls.push(this);
+        }
+        override get isConnected() {
+          return true;
+        }
+        override setAttribute() {}
+        prepend() {}
+        focus() {}
+        closest() {
+          return this;
+        }
+        override showModal() {
+          super.showModal();
+          shown.resolve();
+        }
+      }
+      const decoded: Uint8Array[] = [];
+      const from = Uint8Array.from;
+      const location = new URL("https://shell.invalid/");
+      const restore = installGlobals({
+        location,
+        top: globalThis,
+        navigator: { userActivation: { isActive: true } },
+        history: {
+          replaceState: (_state: unknown, _title: string, url: string) =>
+            location.href = url,
+        },
+        localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+        indexedDB: recordStore(new Map()),
+        MutationObserver: class {
+          observe() {}
+          disconnect() {}
+        },
+        document: {
+          body: new SignInControl(),
+          hasFocus: () => true,
+          createElement: (tag: string) => new SignInControl(tag),
+        },
+      });
+      const dialogs = () => controls.filter((c) => c.open);
+      const press = (label: string) =>
+        controls.findLast((c) => c.tag === "button" && c.textContent === label)!
+          .onclick!({ isTrusted: true });
+      const reports: unknown[] = [];
+      const login = deviceLogin(
+        { kind: "absent" },
+        (error) => reports.push(error),
+      );
+      try {
+        const opening = Promise.withResolvers<void>();
+        const socket = Promise.withResolvers<never>();
+        let opened = 0;
+        const server: Deployment = {
+          base: new URL("https://server.invalid/"),
+          identity: new SigningKey().did,
+          channels: {
+            open() {
+              opened++;
+              opening.resolve();
+              return socket.promise;
+            },
+            refresh: () => Promise.resolve(),
+            close() {},
+          },
+        };
+        const signed = login.authenticate(
+          server,
+          () => Promise.resolve(),
+          () => Promise.resolve(),
+        );
+        await shown.promise;
+        const file = controls.find((c) => c.type === "file")!;
+        file.files = [new File([new Uint8Array(32).fill(1)], "identity.key")];
+        file.onchange!();
+        await opening.promise;
+        expect(dialogs()).toEqual([]);
+
+        shown = Promise.withResolvers();
+        const linked = new Uint8Array(32).fill(2);
+        location.hash = "k=" +
+          linked.toBase64({ alphabet: "base64url", omitPadding: true });
+        // Keeps the bytes that the page decodes from the link.
+        Uint8Array.from = function (...args: unknown[]) {
+          const bytes = Reflect.apply(from, Uint8Array, args);
+          if (typeof args[0] === "string") decoded.push(bytes);
+          return bytes;
+        } as typeof Uint8Array.from;
+        globalThis.dispatchEvent(new Event("hashchange"));
+        Uint8Array.from = from;
+        expect(decoded).toEqual([linked]);
+        expect(location.href).toBe("https://shell.invalid/");
+        expect(dialogs()).toEqual([]);
+
+        const lost = new Error("The server refused");
+        socket.reject(lost);
+        await shown.promise;
+        expect(reports).toEqual([lost]);
+        const [dialog] = dialogs();
+        const text = () => dialog.children.map((c) => c.textContent);
+        expect(text()).toContain("Sign in with linked key?");
+        expect(text()).toContain(
+          "Another sign-in link arrived while you were signing in.",
+        );
+        expect(text()).toContain(new SigningKey(linked).did);
+        expect(decoded).toEqual([linked]);
+        press(answer);
+        if (answer === "Cancel") {
+          expect(decoded).toEqual([new Uint8Array(32)]);
+          expect(text()).toContain("Sign in on this device");
+          press("Cancel");
+          await expect(signed).rejects.toThrow("Sign-in canceled");
+          expect(opened).toBe(1);
+        } else {
+          await expect(signed).rejects.toBe(lost);
+          expect(decoded).toEqual([new Uint8Array(32)]);
+          expect(opened).toBe(2);
+        }
+        expect(dialogs()).toEqual([]);
+        expect(reports).toEqual([lost]);
+      } finally {
+        Uint8Array.from = from;
+        login.dispose();
+        restore();
+      }
+    });
+  }
+
+  it("overwrites the key of a link that arrives in a frame", () => {
+    const seed = new Uint8Array(32).fill(3);
+    const from = Uint8Array.from;
+    for (const framed of [true, false]) {
+      const decoded: Uint8Array[] = [];
+      const location = new URL("https://shell.invalid/space");
+      location.hash = "k=" +
+        seed.toBase64({ alphabet: "base64url", omitPadding: true });
+      const restore = installGlobals({
+        location,
+        top: framed ? {} : globalThis,
+        history: {
+          replaceState: (_state: unknown, _title: string, url: string) =>
+            location.href = url,
+        },
+      });
+      Uint8Array.from = function (...args: unknown[]) {
+        const bytes = Reflect.apply(from, Uint8Array, args);
+        decoded.push(bytes);
+        return bytes;
+      } as typeof Uint8Array.from;
+      try {
+        const link = consumeDeviceLinkFragment();
+        expect(link.kind).toBe(framed ? "absent" : "entropy");
+        expect(decoded).toEqual([framed ? new Uint8Array(32) : seed]);
+        expect(location.href).toBe("https://shell.invalid/space");
+      } finally {
+        Uint8Array.from = from;
+        restore();
+      }
     }
   });
 

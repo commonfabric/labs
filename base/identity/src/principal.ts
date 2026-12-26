@@ -107,6 +107,18 @@ export function didFromPublicKey(publicKey: Uint8Array): DIDPeer {
 }
 
 /**
+ * Computes the identifier of the signing key that `seed` expands to. The
+ * signing key is overwritten before this returns, and `seed` is unchanged.
+ */
+export function didFromSeed(seed: Uint8Array): DIDPeer {
+  const xi = deriveXi(seed);
+  const { secretKey, publicKey } = ml_dsa65.keygen(xi);
+  xi.fill(0);
+  secretKey.fill(0);
+  return didFromPublicKey(publicKey);
+}
+
+/**
  * Returns the thumbprint of `publicKey` (RFC 9679): the SHA-256 digest of its
  * `COSE_Key` with the required members alone. It names a key where a message
  * refers to one without carrying it. A principal's identifier is a different
