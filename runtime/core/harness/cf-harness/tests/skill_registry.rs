@@ -15,6 +15,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use support::*;
 
@@ -495,6 +496,61 @@ fn run_20_acquired_skills_are_removed_with_the_last_session_that_names_them() {
     world.configure(&json!({"retention":{"age_ms":0}}));
     assert!(world.serve().end().success());
     assert!(!content.exists());
+}
+
+#[test]
+fn run_20_acquired_skills_are_removed_while_the_harness_runs() {
+    let registry = Registry::start();
+    let world = World::new(
+        vec![acquire(), says("Finished.")],
+        json!({"providers":[registry.entry(),reader()]}),
+    );
+    world.configure(&json!({"retention":{"age_ms":500}}));
+    let content = store(&world).join("content").join(digest().as_str());
+    let mut serving = world.serve();
+    let session = serving.client.open(None).unwrap().session;
+    turn(&mut serving, &session, 1);
+    assert!(content.join("SKILL.md").is_file());
+
+    // The age counts from here, however long the turn took.
+    let closed = serving
+        .client
+        .raw("close", "session.close", json!({"session":session}));
+    assert!(closed.get("error").is_none(), "{closed}");
+
+    // No event tells a client that the skill is gone.
+    let limit = Instant::now() + LIMIT;
+    while content.exists() {
+        assert!(Instant::now() < limit, "The skill stays.");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(serving.end().success());
+}
+
+#[test]
+fn run_20_a_record_that_cannot_be_read_keeps_the_acquired_skills_and_stops_no_run() {
+    let registry = Registry::start();
+    let world = World::new(
+        vec![acquire(), says("Finished."), says("Finished again.")],
+        json!({"providers":[registry.entry(),reader()]}),
+    );
+    let surface = json!({"surface":"kit","subject":harness_kit::binary::SUBJECT});
+    world.configure(&json!({"command_line":surface}));
+    let content = store(&world).join("content").join(digest().as_str());
+    let first = world.output("run", &["--profile", "main", "Bake."]);
+    assert!(first.status.success(), "{first:?}");
+    // The record of a session that another work root holds.
+    let foreign = store(&world).join("sessions/another-root/session");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("call.json"), "{").unwrap();
+
+    world.configure(&json!({"command_line":surface,"retention":{"age_ms":0}}));
+    let second = world.output("run", &["--profile", "main", "Rest."]);
+
+    assert!(second.status.success(), "{second:?}");
+    let told = String::from_utf8_lossy(&second.stderr);
+    assert!(told.contains("acquired skills were not removed"), "{told}");
+    assert!(content.join("SKILL.md").is_file());
 }
 
 #[test]
