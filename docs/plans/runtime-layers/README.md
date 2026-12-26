@@ -47,8 +47,8 @@ has been measured or run unless a plan says so.
 
 ## The first pull requests
 
-In this order: 6.1, 1.5, 4.6, 11.4, 5.1, 12.1, 6.7. Then 12.2,
-12.3, 2.1, 3.1 and 3.2. None of them waits for a specification: code that
+In this order: 6.1, 1.5, 4.6, 11.4, 5.1, 12.1, 6.7. Then 12.3, 2.1, 3.1 and
+3.2. None of them waits for a specification: code that
 carries out a ruling lands with a marker ([plan
 15](15-specification-and-cleanup.md)).
 
@@ -61,7 +61,7 @@ These give people the most:
 | 4.6 | Bookmarks open in a private space | nothing |
 | 5.1 | Unfolding and filtering work in a list that they may only read | nothing |
 | 12.1 | A trusted button in a sub-pattern works. Today it is refused | nothing |
-| 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1, 12.2 |
+| 12.3 | Parts from other spaces appear, and one that cannot be opened says why | 12.1 |
 | 6.7 | `agent()` works in every space | 6.1 |
 | 9.3a | A long list gets done after the tab was closed | labs#11154, labs#11168 |
 | 3.4 | "Post" publishes a private draft with one press | 2.1, 3.2, 12.1; specs#157, specs#158 |
@@ -110,7 +110,6 @@ only a part of the change needs it.
 | 11.5a | Links and senders without a switch |  |  | Nothing changes on the team's servers, which set both keys |
 | 11.6a | No endorsed plans, no reviewed actions |  | specs#158 | `Supplied::proposals` stays until 7.3 |
 | 11.11 | A restored value keeps its author |  | D |  |
-| 12.2 | The server delivers addresses of parts |  |  | Only sessions with the feature `parts` |
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
@@ -118,9 +117,8 @@ only a part of the change needs it.
 | 16.1, 16.2 | A label lets nobody into a space; servers read group entries |  | G |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
-One after the other, because they edit the same file: `views.rs` and `links.rs`:
-1.5, then 12.2. `event.rs`: 6.1, then 11.3. `state.rs`:
-1.5, then 4.6, then 13.1.
+One after the other, because they edit the same file: `event.rs`: 6.1, then
+11.3. `state.rs`: 1.5, then 4.6, then 13.1.
 
 ### Step 2
 
@@ -160,7 +158,7 @@ One after the other, because they edit the same file: `event.rs`: 5.1, 1.3 and
 | Change | What | Needs | Specification | Until a later change |
 | --- | --- | --- | --- | --- |
 | 3.4 | Declare and use the release | 3.2, 12.1; tests in another space: 2.2 | specs#157, specs#158 | Convert every composer here: after 3.5 an unconverted one stores posts that others cannot read |
-| 12.3 | The page opens parts | 12.1, 12.2 |  | Another server reads "not supported yet" until 12.6 |
+| 12.3 | The page opens parts | 12.1 |  | Another server reads "not supported yet" until 12.6 |
 | 1.4 | A refused write says why | 1.3 |  |  |
 | 1.6 | A withheld list withholds its place | 1.5 | E | Open pages reload (new feature name) |
 | 2.3a | Membership of any space on one server | 2.2 |  |  |
@@ -247,7 +245,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 9.8 | Complete reads | 9.6, 1.6, 5.7, 5.8, [labs#11186](https://github.com/commonfabric/labs/pull/11186) | C |  |
 | 9.9 | Rules that read another server | 9.8, [labs#11112](https://github.com/commonfabric/labs/pull/11112) | C |  |
 | 9.11 | A handler creates a space | 9.2, 10.3 | B |  |
-| 12.6 | Parts on another server | 12.3, 9.6 | C | `connect-src` opens. Check that no route relies on a cookie |
+| 12.6 | Parts on another server | 12.3, 9.6 | C | The page's server passes the messages on, and `connect-src 'self'` stays |
 | 7.6 | Default roots are data | all of plan 7 |  |  |
 | 16.3 to 16.9 | Groups. [Plan 16](16-groups.md) says what each needs. 16.3 can start after 2.3a, and 16.4 after 2.4 and 10.3 | 2.3a, 2.4, 10.3, then 2.5 and 9.6 | G | Until 16.5, somebody who gets in through a group can only read |
 
@@ -321,3 +319,7 @@ The plans rely on these, and nobody has verified them:
    to stay below the limit of an event.
 9. 4.2: `same_visibility` and other comparisons of whole labels fail when one
    side gains an author.
+10. 12.6: how the other server checks an event that is passed on. Its signatures
+    are bound to the session with the page's server (`session_anchor`, CONN-26),
+    and a `micro` frame has a hash with a key that only the page and that server
+    share (`micro_mac_key`).

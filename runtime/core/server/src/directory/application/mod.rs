@@ -868,22 +868,6 @@ impl Live {
         }
     }
 
-    fn projection(
-        &self,
-        peer: &Peer,
-        instance: [u8; 32],
-        installed: &InstancePlan,
-        skip: bool,
-    ) -> Option<Projection> {
-        self.execution().composed(
-            peer,
-            installed,
-            skip,
-            &mut LabelDictionary::new(),
-            &Trail::new(instance),
-        )
-    }
-
     /// Limits the consumer before resolving the handles selected by its view.
     #[allow(clippy::too_many_arguments)]
     fn projection_of(
@@ -1106,6 +1090,8 @@ impl Execution<'_> {
             })
             .transpose()
             .ok()?;
+        // Empty while the request can need every relation.
+        let scanned = std::cell::OnceCell::<std::collections::BTreeSet<RelationId>>::new();
         // Only the independent load oracle and historical replay read a full
         // relation from the snapshot. Live reads share the sequenced root. With
         // an `owner`, only that instance's rows are decoded.
@@ -1149,7 +1135,8 @@ impl Execution<'_> {
             };
             let (root, work) = live
                 .with_space_engine(|engine| {
-                    engine.directory_root(live.core.store(), table, key.relation, &head)
+                    let scans = |r| scanned.get().is_none_or(|s| s.contains(&r));
+                    engine.directory_root(live.core.store(), table, key.relation, scans, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
@@ -1190,7 +1177,7 @@ impl Execution<'_> {
                 })
                 .collect()
         };
-        let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
+        let belongs = |key: RelationKey, row: &commonfabric_core_store::image::Row| {
             let scope = plan.relations[&key.relation].scope;
             let marker = plan
                 .rules
@@ -1205,16 +1192,9 @@ impl Execution<'_> {
                     .get(&RuleId(key.relation.0))
                     .is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
             {
-                if row.owner == instance
+                return row.owner == instance
                     && row.partition == partition
-                    && row.issuer == Some(principal)
-                {
-                    rows.push(ConfirmedRow {
-                        relation: key.relation,
-                        row,
-                    });
-                }
-                return;
+                    && row.issuer == Some(principal);
             }
             let belongs = if marker {
                 use commonfabric_core_store::schema::Value;
@@ -1224,14 +1204,16 @@ impl Execution<'_> {
             } else {
                 owns(key.relation, row.owner)
             };
-            if belongs
+            belongs
                 && row.partition
                     == if scope == Scope::PerSpace {
                         0
                     } else {
                         partition
                     }
-            {
+        };
+        let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
+            if belongs(key, &row) {
                 rows.push(ConfirmedRow {
                     relation: key.relation,
                     row,
@@ -1363,6 +1345,7 @@ impl Execution<'_> {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
+                        || !load.referenced.is_empty()
                         || load.windows.is_empty() && load.search.is_none() && load.seeks.is_empty()
                     {
                         return None;
@@ -1376,6 +1359,9 @@ impl Execution<'_> {
                 }
                 Some(load)
             });
+            if let Some(loaded) = &loaded {
+                let _ = scanned.set(loaded.scanned.clone());
+            }
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
@@ -1858,9 +1844,44 @@ impl Execution<'_> {
             rows.extend(
                 selected
                     .into_iter()
-                    .filter(|row| owns(relation, row.owner) && row.partition == 0)
+                    .filter(|row| belongs(key, row))
                     .map(|row| ConfirmedRow { relation, row }),
             );
+        }
+        if let Some(loaded) = &loaded
+            && !loaded.referenced.is_empty()
+        {
+            let complete = reader
+                .read(|s| {
+                    // A release can introduce a relation that has no table yet.
+                    let stored = s.relations();
+                    loaded.include_references(&mut rows, |relation, id| {
+                        let key = RelationKey {
+                            lineage: plan.header.lineage,
+                            relation,
+                        };
+                        if !stored.contains(&key) {
+                            return Ok(None);
+                        }
+                        let row = match &historical {
+                            Some(render) => render
+                                .state
+                                .rows
+                                .get(&key)
+                                .and_then(|rows| rows.get(id))
+                                .cloned(),
+                            None => s.get(key, id)?,
+                        };
+                        Ok(row.map(Into::into).filter(|row| belongs(key, row)))
+                    })
+                })
+                .ok()?;
+            if !complete {
+                // A long chain is cheaper to scan. Retry the full projection
+                // with every normal admission check.
+                drop(reader);
+                return self.project_with(actor, peer, instance, installed, skip, labels, None);
+            }
         }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))

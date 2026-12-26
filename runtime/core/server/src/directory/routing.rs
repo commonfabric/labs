@@ -18848,11 +18848,11 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             .await?;
             // The handler of the rule reads a list through an index.
             let rule = space.plan.rules.values().next().unwrap();
-            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+            let seeks = commonfabric_core_exec::eval::indexed::handler_reads(
                 &space.plan,
                 &space.plan.handlers[&rule.handler],
             );
-            assert_eq!(seeks.unwrap().len(), 1);
+            assert_eq!(seeks.unwrap().seeks.len(), 1);
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             let start = crate::lifecycle::now();
