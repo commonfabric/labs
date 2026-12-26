@@ -1,7 +1,7 @@
 //! Keeps a failure within the expression of a view that caused it.
 
 use super::*;
-use commonfabric_core_ir::plan::{Changes, MAX_CHANGE_STEPS as MAX_STEPS};
+use commonfabric_core_ir::plan::{Changes, MAX_CHANGE_STEPS as MAX_STEPS, Writes};
 
 impl Machine<'_, '_, '_> {
     /// Makes the failed instruction's result unavailable (VIEW-79), and with
@@ -20,6 +20,8 @@ impl Machine<'_, '_, '_> {
         self.branch_on()?;
         let result = self.result(Value::Reason(reason), false)?;
         let mut checked = false;
+        let root = stack.first_mut().ok_or_else(Failure::invalid_plan)?;
+        let writes = self.writes(root)?;
         while let Some(frame) = stack.last_mut() {
             let failed = frame
                 .next
@@ -29,10 +31,7 @@ impl Machine<'_, '_, '_> {
             if let Some(instruction) = failed {
                 let operation = &instruction.operation;
                 self.spoil_changes(frame, operation, &result)?;
-                let changed = instruction.result.is_none()
-                    && self.ask_plan(frame, |changes, held, locals| {
-                        changes.any(operation, held, locals)
-                    })?;
+                let changed = instruction.result.is_none() && writes.changes(instruction);
                 checked |= instruction.operation.may_throw();
                 if instruction.result.is_some() || (changed && !checked) {
                     return self.publish(frame, Some(result));
@@ -90,34 +89,26 @@ impl Machine<'_, '_, '_> {
     /// Reports whether the function of a view can end at the last instruction
     /// (VIEW-79). Only the plan decides this, so the answer tells nothing.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(super) fn can_end(&mut self, frame: &Frame<'_>, instruction: &Instruction) -> Step<bool> {
+    pub(super) fn can_end(
+        &mut self,
+        root: &mut Frame<'_>,
+        instruction: &Instruction,
+    ) -> Step<bool> {
         if instruction.result.is_some() {
             return Ok(instruction.operation.may_leave_block());
         }
-        self.ask_plan(frame, |changes, held, locals| {
-            changes.may_end_view(instruction, held, locals)
-        })
+        Ok(self.writes(root)?.can_end(instruction))
     }
 
-    /// Asks which of the values and variables before the last instruction can
-    /// hold a collection by their type.
-    fn ask_plan(
-        &mut self,
-        frame: &Frame<'_>,
-        ask: impl FnOnce(&mut Changes<'_>, &[bool], &[bool]) -> bool,
-    ) -> Step<bool> {
-        let block = frame.block;
-        let before = &block.instructions[..frame.next - 1];
-        let values = block.parameters.iter().copied();
-        let values: Vec<_> = values
-            .chain(before.iter().filter_map(|instruction| instruction.result))
-            .collect();
-        let locals = &self.plan.functions[frame.function.0 as usize].locals;
-        let mut changes = Changes::new(&self.plan.functions, &self.plan.types);
-        let (held, locals) = (changes.holding(&values), changes.holding(locals));
-        let answer = ask(&mut changes, &held, &locals);
-        self.charge(changes.steps())?;
-        Ok(answer)
+    /// Finds out once what the statements of a view's function can do.
+    fn writes(&mut self, root: &mut Frame<'_>) -> Step<Rc<Writes>> {
+        if let Some(writes) = &root.writes {
+            return Ok(writes.clone());
+        }
+        let function = &self.plan.functions[root.function.0 as usize];
+        let writes = Writes::of(&self.plan.functions, &self.plan.types, &function.body);
+        self.charge(writes.steps())?;
+        Ok(root.writes.insert(Rc::new(writes)).clone())
     }
 
     /// Reports whether a function asks if this parameter is available

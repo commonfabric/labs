@@ -74,67 +74,6 @@ impl<'p> Changes<'p> {
         self.effect(operation, held, local).changes
     }
 
-    /// Which of these types can hold a collection.
-    pub fn holding(&mut self, types: &[TypeId]) -> Vec<bool> {
-        types.iter().map(|ty| self.holds(*ty)).collect()
-    }
-
-    /// Reports whether an operation could change a variable, or a collection
-    /// that a value of its block or a variable holds. `held` and `locals` mark
-    /// the values and variables that can hold one by their type. What they hold
-    /// in a run can depend on private data, so it must not decide this.
-    pub fn any(&mut self, operation: &Operation, held: &[bool], locals: &[bool]) -> bool {
-        let none = vec![false; held.len()];
-        let mut variables = (0..).zip(locals).filter(|(_, holds)| **holds);
-        !operation.assigned_locals().is_empty()
-            || self.operation(operation, held, None)
-            || variables.any(|(local, _)| self.operation(operation, &none, Some(LocalId(local))))
-    }
-
-    /// Reports whether the function of a view can end at this instruction of its
-    /// own block (VIEW-79), also in a run where it does not.
-    pub fn may_end_view(
-        &mut self,
-        instruction: &Instruction,
-        held: &[bool],
-        locals: &[bool],
-    ) -> bool {
-        instruction.operation.may_leave_block()
-            || self.may_pass_failure(instruction, held, locals)
-            || self.steps > MAX_CHANGE_STEPS
-    }
-
-    /// Reports whether a statement that is part of no expression can fail in
-    /// this instruction. Its failure passes through all that is around it, up to
-    /// an instruction with a result. Nothing makes an assignment fail.
-    fn may_pass_failure(
-        &mut self,
-        instruction: &Instruction,
-        held: &[bool],
-        locals: &[bool],
-    ) -> bool {
-        let operation = &instruction.operation;
-        if instruction.result.is_some() || matches!(operation, Operation::LocalSet { .. }) {
-            return false;
-        }
-        // A jump makes what is around it unavailable.
-        if operation.may_throw()
-            || !operation.may_leave_block() && !self.any(operation, held, locals)
-        {
-            return true;
-        }
-        let mut blocks = Vec::new();
-        operation.push_blocks(&mut blocks);
-        blocks.into_iter().any(|block| {
-            let mut held = self.holding(&block.parameters);
-            block.instructions.iter().any(|instruction| {
-                let passes = self.may_pass_failure(instruction, &held, locals);
-                held.extend(instruction.result.map(|ty| self.holds(ty)));
-                passes
-            })
-        })
-    }
-
     /// Follows the collection through an operation and all code in it.
     pub fn effect(
         &mut self,
