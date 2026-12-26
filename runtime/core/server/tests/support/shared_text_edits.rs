@@ -149,9 +149,16 @@ async fn a_position_of_an_earlier_version_moves_with_the_later_edits() {
 async fn a_position_lasts_only_as_long_as_its_holder() {
     let mut note = Note::with_page(r#"
 import {pattern,handler,UI,anchorsOf,type FieldAnchors,type PatternState,type Default,type Text,type TextRange} from "@commonfabric/pattern-language";
-type State = {body:Default<Text,"abcdef">; notes:Default<{mark:TextRange}[],[]>};
+interface Topic {title:string}
+type State = {body:Default<Text,"abcdef">; topics:Default<Topic[],[]>; notes:Default<{mark:TextRange;topic:Topic}[],[]>; other:Default<{index:number;body:Default<Text,"unrelated">}[],[]>};
+const fill = handler<{times:number},Pick<State,"other">>(({times},s)=>{
+    for(let n=0;n<times;n+=1) s.other.push({index:n});
+});
 const stamp = handler<{keep:number},State>(({keep},s)=>{
-    s.notes.push({mark:s.body.range(1,3)});
+    s.topics.push({title:"test"});
+    const topic = s.topics.at(-1);
+    if(topic===undefined) throw new Error("Missing topic");
+    s.notes.push({mark:s.body.range(1,3),topic});
     if(keep===0) for(const item of s.notes.slice()) s.notes.remove(item);
 });
 const count = handler<{expected:number},Pick<State,"body">>(({expected},s)=>{
@@ -162,7 +169,7 @@ const type = handler<{at:number},State>(({at},s)=>{
     s.body.applyChanges([{from:at,to:at,insert:"x"}]);
 });
 export const Page = pattern((s:PatternState<State>)=>({
-    stamp:stamp(s), type:type(s), count:count(s),
+    stamp:stamp(s), type:type(s), count:count(s), fill:fill(s),
     [UI]:<main><cf-code-editor $value={s.body}/>
       <p>{`${s.notes.length} marks`}</p>
       {s.notes.map(n=><p>{`from ${n.mark.from} to ${n.mark.to}`}</p>)}
@@ -175,7 +182,19 @@ export default Page;
     assert!(paints(&shown, "0 marks"));
     note.number("count", "expected", 0.).await;
     note.number("stamp", "keep", 1.).await;
-    note.number("count", "expected", 2.).await;
+    // Counting the positions needs the holder but none of the other texts.
+    let mut counts = Vec::new();
+    for times in [1., 100.] {
+        note.number("fill", "times", times).await;
+        note.number("count", "expected", 2.).await;
+        note.rows_read().await;
+        note.number("count", "expected", 2.).await;
+        counts.push(note.rows_read().await);
+    }
+    if std::env::var_os("CF_CHECK_LOADS").is_none() {
+        assert!(counts[0] > 0);
+        assert_eq!(counts[0], counts[1]);
+    }
     note.number("type", "at", 0.).await;
     let (_, shown) = note.tab(2).await;
     assert!(paints(&shown, "1 marks") && paints(&shown, "from 2 to 4"));

@@ -1236,20 +1236,22 @@ impl Execution<'_> {
         let mut seeks = BTreeMap::new();
         let mut pending_windows = Vec::new();
         let text_edits = named.as_ref().is_none_or(|n| n.text_edits);
-        // A position can belong to a row that the handler never names. Load
-        // both sides together so a seek cannot return the original offset or
-        // omit the label of the text that moved it.
-        let named = if named.is_some()
+        let position_relations = if named.is_some()
+            && installed.branch.is_none()
+            && historical.is_none()
             && crate::exec_core::collaborative::enabled(plan)
-            && reader
+        {
+            reader
                 .read(|s| {
-                    commonfabric_core_store::sequencer::text::has_anchors(s, plan.header.lineage)
+                    commonfabric_core_store::sequencer::text::position_relations(
+                        s,
+                        plan.header.lineage,
+                        plan.relations.keys().copied(),
+                    )
                 })
                 .ok()?
-        {
-            None
         } else {
-            named
+            Default::default()
         };
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
@@ -1347,6 +1349,7 @@ impl Execution<'_> {
                 if !other_owners.is_empty() {
                     return None;
                 }
+                named.include_positions(&position_relations);
                 let mut load = cursor::loaded(
                     plan,
                     installed.lock.as_deref(),
@@ -1878,7 +1881,21 @@ impl Execution<'_> {
                 .read(|s| {
                     // A release can introduce a relation that has no table yet.
                     let stored = s.relations();
-                    loaded.include_references(&mut rows, |relation, id| {
+                    let positions = |current: &ConfirmedRow| {
+                        if !position_relations.contains(&current.relation) {
+                            return Ok(Vec::new());
+                        }
+                        let key = RelationKey {
+                            lineage: plan.header.lineage,
+                            relation: current.relation,
+                        };
+                        commonfabric_core_store::sequencer::text::position_neighbors(
+                            s,
+                            key,
+                            current.row.id,
+                        )
+                    };
+                    loaded.include_references(&mut rows, positions, |relation, id| {
                         let key = RelationKey {
                             lineage: plan.header.lineage,
                             relation,
