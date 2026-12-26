@@ -51,7 +51,11 @@ reason. Until a server starts that can update the pattern, `/health` returns its
 name and the rule that refused it:
 
 ```json
-{ "status": "ready", "refused_updates": { "Home": "upgrade" } }
+{
+  "status": "ready",
+  "spaces": { "waiting": 0, "damaged": 0 },
+  "refused_updates": { "Home": "upgrade" }
+}
 ```
 
 The start fails if a pattern without an installed version cannot be installed,
@@ -407,8 +411,10 @@ first delivery, updates and resume.
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the
    deployment identity and authority. The liveness endpoint `/health` returns
-   `{"status":"ready"}`. After a refused update of a system pattern it also has
-   `refused_updates`, which maps the pattern's name to the kind of reason.
+   the status `ready` and two counts of the spaces that the server cannot open
+   now: `{"status":"ready","spaces":{"waiting":0,"damaged":0}}`. After a refused
+   update of a system pattern it also has `refused_updates`, which maps the
+   pattern's name to the kind of reason.
 2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
    CRAB `challenge` and sign the module 17 opening statement for that nonce,
    deployment and authority.

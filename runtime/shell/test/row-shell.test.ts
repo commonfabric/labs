@@ -125,6 +125,8 @@ class Control {
     this.parentNode = undefined;
   }
 
+  setAttribute() {}
+
   querySelector() {
     return null;
   }

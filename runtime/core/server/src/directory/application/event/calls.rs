@@ -933,15 +933,37 @@ impl Live {
         Some(named.flat_map(Datum::instances).collect())
     }
 
-    /// Whether the called pattern reads the caller's Home space.
-    pub(in crate::directory) fn call_reads_home(&self, delivery: &Delivery) -> HostResult<bool> {
-        let id = Id::from_bytes(delivery.call.instance);
+    /// Whether the called verb reads the caller's Home space, or `None` if no
+    /// part of the called pattern does.
+    pub(in crate::directory) fn call_reads_home(
+        &self,
+        delivery: &Delivery,
+    ) -> HostResult<Option<bool>> {
+        let call = &delivery.call;
+        let id = Id::from_bytes(call.instance);
         let row = self.reader.borrow_mut().read(|s| s.instance(id))?;
         let program = match row {
             Some(row) => self.program(row.plan)?,
             None => None,
         };
-        Ok(program.is_some_and(|program| reads_home(program.declaration().plan.executable())))
+        let Some(program) = &program else {
+            return Ok(None);
+        };
+        let provider = program.declaration();
+        let plan = provider.plan.executable();
+        if !reads_home(plan) {
+            return Ok(None);
+        }
+        let (interface, verb) = (InterfaceId(call.interface), VerbId(call.verb));
+        let source = delivery.program.as_ref().ok();
+        let receiver = source
+            .and_then(|source| provider.receiver(&source.declaration(), interface, verb))
+            // A verb that does not take the arguments does not run.
+            .filter(|receiver| receiver.fits);
+        let handler = receiver.and_then(|receiver| plan.handlers.get(&receiver.export.handler));
+        Ok(Some(handler.is_some_and(|handler| {
+            super::super::root::handler_reads_home(plan, handler)
+        })))
     }
 
     /// The readers of another space's unlabeled data, or `None` while it has

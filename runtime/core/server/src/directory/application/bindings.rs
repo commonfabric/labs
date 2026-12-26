@@ -1371,7 +1371,10 @@ impl Subscription {
                 .mounted
                 .image(live, request, &eval, &display, labels, project, None)?
                 .inspect_err(|&error| {
-                    *failure = Some((error, error.visible(world, &display, labels)))
+                    *failure = Some((error, error.visible(world, &display, labels)));
+                    if error.cause != commonfabric_core_exec::Refusal::Limit {
+                        self.unread.set(eval.world.withheld.read());
+                    }
                 })
                 .ok()?;
             windows.add_origins(policy.instance, projection.origins);

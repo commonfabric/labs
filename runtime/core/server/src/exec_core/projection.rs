@@ -1143,7 +1143,17 @@ impl Read<'_> {
                         })
                 })
             {
-                return Err(Box::new(roots::WishRefused));
+                // Another wish of the view can be the one that waits. What the
+                // view lacks is known only once every home can be read.
+                let waits = counters
+                    .refused_wish
+                    .iter()
+                    .chain(&demand.wishes)
+                    .filter_map(|id| plan.inputs.get(id)?.wish.as_ref())
+                    .filter_map(|wish| world.wishes.waits(wish, &session))
+                    .map(|home| self.roots.homes.closed.retry_ms(home))
+                    .max();
+                return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(
                 walk,

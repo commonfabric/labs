@@ -1236,7 +1236,11 @@ in the draft too. To keep a value from others, declare its readers with
 A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
-the home of a person without a home reads as `undefined`.
+the home of a person without a home reads as `undefined`. While the server
+cannot open the home, `isSyncing` is true for the wish. An expression that reads
+the wish shows nothing until then, and the rest of the page stays. A page with a
+list that is filtered by the wish shows nothing at all until then. An event
+whose handler reads the wish waits.
 
 A handler can read a `PerSession` list and store what it finds there, as in
 `s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
