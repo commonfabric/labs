@@ -8,7 +8,7 @@ use super::{
 use crate::session::DeliveryOrigin;
 use crate::{
     HostResult,
-    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
+    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, embedded, install},
     http::PlanAssets,
     plans::verified::SpacePlans,
     protocol::{ClientMessage, ServerMessage, with_generation},
@@ -21,6 +21,7 @@ use commonfabric_core_ir::plan::{
     EventTarget, ExecutablePlan, HandlerDef, HandlerId, PlanHash, RefKind, RulePrincipal, TypeDef,
     UnavailableReason, VerbId,
 };
+use commonfabric_core_kernel::Label;
 use commonfabric_core_store::{
     binding::Store,
     instances::{ExternalInstance, Instance},
@@ -712,6 +713,27 @@ struct Destinations {
     peer: Weak<Peer>,
 }
 
+impl Destinations {
+    /// Reads another space of this host. `None` if it is busy or closed.
+    fn with_target<T>(
+        &self,
+        directory: &Shared,
+        space: SpaceId,
+        read: impl FnOnce(&Live) -> T,
+    ) -> Option<T> {
+        // Parallel recipients share this lock. Release the exclusive
+        // destination turn before the next recipient tries to acquire it.
+        let mut reads = self.reads.lock().unwrap();
+        let reserved = reads.reserved.contains_key(&space);
+        let turn = reads.target(directory, space)?;
+        let result = turn.slot.live.as_deref().map(read);
+        if reserved {
+            reads.reserved.insert(space, turn);
+        }
+        result
+    }
+}
+
 impl crate::exec_core::DirectoryLinks for Destinations {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
         Some(self.columns.clone())
@@ -743,16 +765,10 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 return None;
             }
             let directory = self.directory.upgrade()?;
-            // Parallel recipients share this lock. Release the exclusive
-            // destination turn before the next recipient tries to acquire it.
-            let mut reads = self.reads.lock().unwrap();
             if directory.elsewhere(target.space) {
-                return reads.remote.address(&peer, &target);
+                return self.reads.lock().unwrap().remote.address(&peer, &target);
             }
-            let reserved = reads.reserved.contains_key(&target.space);
-            let turn = reads.target(&directory, target.space)?;
-            let result = (|| {
-                let live = turn.slot.live.as_ref()?;
+            return self.with_target(&directory, target.space, |live| {
                 let role = peer.direct_read(live).filter(|r| r.can_read())?;
                 let address = Address::new(
                     peer.authority.clone(),
@@ -767,11 +783,7 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                     }
                     _ => None,
                 }
-            })();
-            if reserved {
-                reads.reserved.insert(target.space, turn);
-            }
-            return result;
+            })?;
         }
         let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
         let resolver = crate::resolve::Resolver {
@@ -799,6 +811,40 @@ impl crate::exec_core::DirectoryLinks for Destinations {
 
     fn outside(&self, url: &str) -> bool {
         super::application::outside_url(url)
+    }
+
+    fn part(&self, target: &ExternalInstance) -> Option<String> {
+        embedded::address(&self.peer.upgrade()?.authority, target)
+    }
+
+    fn watchers(
+        &self,
+        handle: commonfabric_core_ir::identity::Id,
+        target: &ExternalInstance,
+    ) -> Option<Label> {
+        // Nobody can be shown to read the reference while the plan and the
+        // members of the target are not known.
+        let unknown = Some(Label::default());
+        let peer = self.peer.upgrade()?;
+        if !peer.active() || !peer.verified.covers(&target.space) {
+            return None;
+        }
+        let Some(directory) = self.directory.upgrade() else {
+            return unknown;
+        };
+        // A handle from the person's home has no lease on its address. Record
+        // the space also if the read has to be tried again.
+        let mut reads = self.reads.lock().unwrap();
+        let sources = reads.upstream.entry((peer.id, *handle.as_bytes()));
+        sources.or_default().insert(target.space);
+        drop(reads);
+        if directory.elsewhere(target.space) {
+            return unknown;
+        }
+        self.with_target(&directory, target.space, |live| {
+            live.watchers(&peer, target.instance)
+        })
+        .unwrap_or(unknown)
     }
 
     fn project_external(
