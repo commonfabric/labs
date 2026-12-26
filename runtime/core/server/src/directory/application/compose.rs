@@ -3247,6 +3247,8 @@ pub(super) struct Effects {
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
+    /// Only the load oracle needs the dictionary that issued the edits' labels.
+    pub edit_labels: Option<Box<LabelDictionary>>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
     /// A call into another space, which is the event's only change.
