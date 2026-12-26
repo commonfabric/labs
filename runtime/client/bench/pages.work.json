@@ -103,14 +103,14 @@
       "green, 10 visitors": {
         "local": true,
         "bytes": 6343,
-        "rows": 1728,
+        "rows": 469,
         "syncs": 1,
         "transactions": 1
       },
       "Clear vote, 10 visitors": {
         "local": true,
         "bytes": 6260,
-        "rows": 1731,
+        "rows": 472,
         "syncs": 1,
         "transactions": 1
       }

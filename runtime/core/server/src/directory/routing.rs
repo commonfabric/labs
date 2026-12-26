@@ -6168,7 +6168,7 @@ impl Live {
         if changed {
             let before = self.subscribers.len();
             let mut subscribers = std::mem::take(&mut self.subscribers);
-            let mut fanout = super::application::Fanout::default();
+            let mut fanout = super::application::Fanout::new(before);
             let mut pending = Vec::new();
             let mut publish = |subscriber: &mut Subscriber, outcome: Option<Vec<EventOutcome>>| {
                 let Some(peer) = subscriber.peer.upgrade() else {

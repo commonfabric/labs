@@ -2528,14 +2528,14 @@ impl Execution<'_> {
             }
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
             let initial = edits.map(|e| e.borrow().clone());
-            let selected = prepare(false);
+            let mut selected = prepare(false);
             let proposed = edits.zip(initial).map(|(e, start)| e.replace(start));
-            let whole = prepare(true);
+            let mut whole = prepare(true);
             if let Some((edits, proposed)) = edits.zip(proposed) {
                 assert_eq!(*edits.borrow(), proposed, "CF_CHECK_LOADS: session edits");
                 edits.replace(proposed);
             }
-            match (&selected, &whole) {
+            match (&mut selected, &mut whole) {
                 (Ok((changes, requests, effects)), Ok((all, other, extras))) => {
                     assert_eq!(
                         changes, all,
@@ -2545,6 +2545,27 @@ impl Execution<'_> {
                         requests, other,
                         "CF_CHECK_LOADS: handler {handler:?} requests"
                     );
+                    // The two runs intern labels in separate dictionaries. Compare
+                    // the full edit, including both labels and their deadlines,
+                    // in the selected run's dictionary. Only the oracle copy changes.
+                    if let (Some(mut target), Some(source)) =
+                        (effects.edit_labels.take(), extras.edit_labels.take())
+                    {
+                        let mut translate = |label: &mut commonfabric_core_kernel::TimedLabel| {
+                            *label = commonfabric_core_exec::across::translate(
+                                label,
+                                &source,
+                                &mut target,
+                            )
+                            .expect("Label of a text edit");
+                        };
+                        for (_, entry, _) in &mut extras.edits {
+                            translate(&mut entry.label);
+                            if let Change::Set(_, _, value) = &mut entry.change {
+                                translate(&mut value.label);
+                            }
+                        }
+                    }
                     assert!(
                         effects.same_changes(extras),
                         "CF_CHECK_LOADS: handler {handler:?} effects"
@@ -4573,6 +4594,9 @@ impl Execution<'_> {
             effects.destination = Some((instance, plan));
         }
         effects.staged_labels = staged_labels.into_inner();
+        if !effects.edits.is_empty() && super::cursor::check_loads() {
+            effects.edit_labels = Some(Box::new(labels));
+        }
         Ok((overlay, requests, effects))
     }
 }
