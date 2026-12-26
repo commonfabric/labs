@@ -184,6 +184,13 @@ One library of generators serves every test, in `runtime/core/testgen/`:
 | Pattern tests | `cf test` over `patterns/` | Pull requests that touch a pattern or the compiler |
 | Results | The results script on the reference machine | Before each gate |
 
+The private specification repository runs a differential test of the native
+kernel. Its `cfc/formal-rust/labs.rev` selects a Labs commit. The test compares
+generated inputs and shared fixtures with executable Lean definitions on
+the domains listed there. A passing run covers only the selected revision,
+cases and projections. The public correspondence check reads the committed
+snapshot and never needs the private checkout.
+
 ## Failure modes this design rules out
 
 | Failure | Prevented by | Found by | Evidence |
@@ -291,6 +298,6 @@ workload from the milestone in which the workload first exists.
   timing difference the engine does not report. The timing design in
   [Labels and policy](08-labels-and-policy.md#timing) is checked by review
   and by the bound it states, not by this test.
-- **Coverage of the kernel.** Whether the shared vectors are enough, or the
-  kernel also needs a proof against the specification's Lean development,
-  is a question for the owners of the specification.
+- **Coverage of the kernel.** The shared vectors and differential tests
+  leave equivalence for arbitrary inputs open, including agreement between
+  optimized and simple decisions and between native and WebAssembly builds.

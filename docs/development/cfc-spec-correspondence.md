@@ -290,6 +290,13 @@ it. The procedure still applies; what changes is who completes which step.
   naming no `https://github.com/commonfabric/specs/pull/<n>`. A marker
   outside those files is not counted, and the rule does not reach there.
 
+The specification repository separately pins a Labs revision in
+`cfc/formal-rust/labs.rev` for native differential tests. That pin selects the
+kernel under test. It is independent of the `specsCommit` that selects the
+source of this repository's headers. Consult the test's coverage table in
+the private repository for the compared domains and unsupported inputs.
+A passing differential test gives evidence for those cases only.
+
 ## Enforcement sites
 
 Start at `runtime/core/kernel/src/decisions/` for the decision itself.
