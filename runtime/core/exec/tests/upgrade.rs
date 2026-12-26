@@ -1623,6 +1623,104 @@ fn an_undefined_default_is_checked_when_the_release_introduces_it() {
     }
 }
 
+/// A row without a value has nothing that anybody wrote, so a copy of it for a
+/// new index needs no evidence. A value that is there still needs it.
+#[test]
+fn a_copied_row_needs_no_evidence_for_a_value_that_it_does_not_have() {
+    let mut old = plan();
+    old.types[1] = TypeDef::Optional { value: INT };
+    let maybe = FieldType {
+        optional: true,
+        ..field(TypeId(1))
+    };
+    let mut next = old.clone();
+    let mut both = old.clone();
+    stored(&mut both, &[(F, field(INT)), (G, maybe.clone())]);
+    stored(&mut next, &[(F, field(INT)), (G, maybe)]);
+    next.policies.insert(P, policy(&[], authored()));
+    let fields = &mut next.relations.get_mut(&R).unwrap().fields;
+    fields.get_mut(&G).unwrap().floor = Some(P);
+    let next = indexed(&next);
+    let next = verify_plan(&next).unwrap();
+    let lock = lock(&[G_LOCK, POLICY]);
+    for (installed, value) in [(&old, None), (&both, None), (&both, Some(9))] {
+        let current = verify_plan(installed).unwrap();
+        let fixture = Fixture::new();
+        let mut store = fixture.populate(&current, 0);
+        store
+            .write(|w| {
+                let mut r = row(0, 7);
+                r.fields
+                    .extend(value.map(|value| (G.0, Stored::Int(value))));
+                w.upsert(KEY, &r)
+            })
+            .unwrap();
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let input = check(&current, &next, &lock, &lock);
+        if value.is_some() {
+            let error = refused(&mut space, input, SECOND);
+            let target = Target::Field(R, G);
+            assert!(
+                matches!(error, Error::Integrity { target: t, .. } if t == target),
+                "{error:?}"
+            );
+            continue;
+        }
+        finish(&mut space, input, event(1)).unwrap();
+        let row = space.row(R, id(0)).unwrap().unwrap();
+        assert!(!row.fields.contains_key(&G.0));
+        let class = row.field_labels.get(&G.0).copied().unwrap_or_default();
+        assert!(space.label(class).unwrap().integrity().is_empty());
+    }
+}
+
+/// A nested field names a value inside another field. An old row can have that
+/// value already, and nobody attested it.
+#[test]
+fn a_rule_for_a_nested_field_is_checked_against_the_value_in_its_parent() {
+    let mut plan = plan();
+    let maybe = FieldType {
+        optional: true,
+        ..field(INT)
+    };
+    plan.types[1] = TypeDef::Record {
+        fields: [(0, maybe.clone())].into(),
+    };
+    stored(&mut plan, &[(F, field(TypeId(1)))]);
+    let mut next = plan.clone();
+    next.policies.insert(P, policy(&[], authored()));
+    let fields = &mut next.relations.get_mut(&R).unwrap().fields;
+    let nested = FieldDef {
+        ty: maybe,
+        nested_path: Some(NestedPath {
+            root: F,
+            members: vec![NestedMember::RecordField { slot: 0 }],
+        }),
+        floor: Some(P),
+        ..fields[&F].clone()
+    };
+    fields.insert(G, nested);
+    let (current, next) = (verify_plan(&plan).unwrap(), verify_plan(&next).unwrap());
+    let fixture = Fixture::new();
+    let mut store = fixture.populate(&current, 0);
+    store
+        .write(|w| {
+            let mut r = row(0, 7);
+            let value = Stored::Record([(0, Stored::Int(9))].into());
+            r.fields.insert(F.0, value);
+            w.upsert(KEY, &r)
+        })
+        .unwrap();
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let lock = lock(&[G_LOCK, POLICY]);
+    let error = refused(&mut space, check(&current, &next, &lock, &lock), SECOND);
+    let target = Target::Field(R, G);
+    assert!(
+        matches!(error, Error::Integrity { target: t, .. } if t == target),
+        "{error:?}"
+    );
+}
+
 /// LIFE-7: a rule that both plans have adds nothing to a row that is copied for
 /// a new index, and asks for no new evidence. The rule can name the current
 /// principal, although nobody is that in a migration.

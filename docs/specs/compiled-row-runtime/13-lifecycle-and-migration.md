@@ -60,7 +60,7 @@ permanent identifiers, and a reader and a writer agree by identifier
 
 | Change | What it needs | What is rewritten |
 | --- | --- | --- |
-| A new field with a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
+| A new field that is optional or has a default, a new relation, a new index | Nothing | No row. An index is built in background turns. |
 | A renamed field or relation | The lock entry | Nothing |
 | A required field becomes optional, except a `Text` that people edit together | Nothing | Nothing. Each stored value is valid for the optional field too. |
 | A removed field | Nothing | Nothing. The identifier is retired, and the column is dropped by a later maintenance turn. |
@@ -70,6 +70,11 @@ permanent identifiers, and a reader and a writer agree by identifier
 
 - **LIFE-6.** A default supplied for old rows carries the declared label of
   its field and none of the integrity that a write by a principal carries.
+  So a new field with a default and an integrity floor needs what a raised
+  floor needs. One that is optional and has no default gives an old row no
+  value, and needs nothing. The value of a nested field can already be in the
+  field around it, so a floor of its own always needs what a raised floor
+  needs.
 - **LIFE-7.** A _migration function_ is a pure function in the function
   representation, checked by the plan verifier and subject to the same label
   derivation as any computation. It cannot produce a row with a label lower
