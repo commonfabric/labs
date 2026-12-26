@@ -1,33 +1,49 @@
 # Decisions for Berni
 
 Branch: `codex/runtime-features-plan`
-Last updated: 2026-12-25 21:41 (UTC-5)
+Last updated: 2026-12-26 03:45 (UTC-5)
 
 This file tracks open trade-offs, design questions, and PRs that need Berni's call before merging or closing. Pure wins without big trade-offs are merged directly once verified, self-reviewed, green in CI, and cleared through the required complete run.
 
-## Updated guidance from Berni (2026-12-25, 21:39–21:40)
+## Operational status (2026-12-26 03:45 UTC-5)
 
-- **Security issues and branches may be pushed:** We are not launched yet, so describing security issues and pushing branches (including this plan, this decisions file, and security fix branches like `claude/rule-of-the-last-version` and `claude/keep-deleted-fields` once ready) is allowed. Actual keys, credentials, tokens, and personal data stay private.
-- **Execution setup:** Up to 5 concurrent Codex workers running `gpt-6.3-astra` with `model_reasoning_effort=xhigh` (still capping local Rust builds to 1 at a time with 4 jobs and staying above 25 GB free disk).
-- **Runtime layers (`#11111`):** Strictly follow `docs/development/runtime-layers.md` in every change and review.
-- **Performance target:** In-pattern clicks should feel instant (a few frames at most) with minimal server work (incremental updates and indexed SQLite queries rather than rereading/recomputing). Track rows loaded (`deno task bench-pages` / `pages.work.json`) as the primary signal alongside timing.
+- **`#11475` (`3da5b2b063`) is live** on `toolshed` (`54042479fa`, deployed 2026-12-26T08:27:18Z).
+- **`#11382` (`daa781e951`) is also live** on `toolshed` (`54042479fa`), so the December 26 compiler plan-form PRs are unblocked.
+- **Updated guidance from Berni (2026-12-25, 21:39–21:40):**
+  - Security issues and branches may be pushed publicly (not launched yet); keys, credentials, tokens, and personal data stay private.
+  - Up to 5 concurrent Codex workers running `gpt-6.3-astra` with `model_reasoning_effort=xhigh`.
+  - Strictly follow `#11111` (`docs/development/runtime-layers.md`) in every change and review.
+  - Target instant in-pattern clicks (a few frames at most) with minimal server work, tracking rows loaded (`deno task bench-pages` / `pages.work.json`) as the primary signal alongside timing.
 
 ---
 
-## 1. Open questions from `PLAN.md` §8.2
+## 1. PRs ready/tested but waiting on Berni's trade-off decision
+
+| PR | Issue / Trade-off | Recommendation / Options |
+|---|---|---|
+| **#11483** (Q20) | Press is refused if its handler looks up a private value in a nullable column and stores the answer where everybody can read it. Today it is stored and the private value leaks. Non-nullable columns are refused already. Already passed joint complete runs. | **Yes** — merge (closes SIDE-551 high leak; matches non-nullable column behavior). |
+| **#11291** | Green with `main` merged in. Removes `x` and `y` (window coordinates) from `onPointerMove` purely for privacy, because a pattern could infer roughly how long a private name on a button is. | Decide whether removing `x`/`y` from `onPointerMove` is worth the functionality loss. |
+| **#10952** | `main` merged in; looks good in Chrome. One test (`row-assets.test.ts` ~L3110) fails because the refusal banner can lie over a value that the next press confirms, blocking presses until "Dismiss". | Choose: **(1)** tell the person to dismiss first, **(2)** hide the message when a press begins and count it, or **(3)** reserve layout space (shifts the page). |
+| **#11362** | Agreed in review. A row that a page passes to a card on another server and gets back is no longer treated as the page's own row; gain is safety only. *(We will verify whether this works on `main` today — if not, nothing is lost and we can merge after a complete run.)* | Decide if main currently allows this pattern; otherwise merge as pure safety win. |
+| **#11383** | Wished lists of records — green and comments answered. Causes patterns with a wished list of records (e.g. FabriChat's manager) to get a new plan that does not match their stored lock: installed pages keep working and automatic followers update, but until the owner runs `--update-lock`, older-save branches cannot merge, the shell cannot create a room from an unpublished pattern, and `#11237` could not replace the plan. | Choose: **(a)** merge `#11383` and update locks, or **(b)** first teach the compiler to accept the stored lock of such plans (scope unknown). |
+| **#11140** | Currently in complete run `51921168008` (managed by its own session). Two questions: **(1)** slow updates (up to 2.3 s at 16,384 reads, though `#11348` follows directly to fix exponential recomposition), and **(2)** every press on a root showing another instance's value (or having a slot for one) now waits for the server. | Answer both before merge (see `1140-review.md`). |
+
+---
+
+## 2. Open questions from `PLAN.md` §8.2
 
 | # | Question | Recommendation | Blocks |
 |---|---|---|---|
 | 4 | Merge `specs#169` (a direct command can stay with a stored text)? | Yes | `#11150` lands with a `SPEC-PENDING` marker until then |
 | 6 | What does "me or the team" mean in a list's readers? ("me" alone is decided: the current user) | — | Second release of group labels |
-| 16 | `#11373`: private plan text stays in browser storage; a false server learns hashes of kept plans; an older build leaves plans longer. Acceptable? | Read `#11373` browser part first before deciding | `#11373` |
+| 16 | `#11373`: private plan text stays in browser storage; a false server learns hashes of kept plans; an older build leaves plans longer. Acceptable? | Read `#11373` browser part first | `#11373` |
 | 18 | Daily limits of 5,000 paid requests/space for people and 1,000 for chains nobody started — right? | — | `#11513` |
 
-*(Note: Question 14 from `PLAN.md` §8.2 — whether `claude/rule-of-the-last-version` and `claude/keep-deleted-fields` may be pushed — is cleared by Berni's 2026-12-25 21:39 guidance, once `#11226` is merged and their tests/checks pass.)*
+*(Note: Question 14 — pushing `claude/rule-of-the-last-version` and `claude/keep-deleted-fields` — was cleared by Berni on 2026-12-25 21:39 once `#11226` merges and checks pass.)*
 
 ---
 
-## 2. Open questions from `plan-upgrades.md` §3
+## 3. Open questions from `plan-upgrades.md` §3
 
 *(Questions 1, 2, 12, 16, and 17 were already answered on December 25.)*
 
@@ -49,7 +65,7 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 
 ---
 
-## 3. Open questions from `plan-showcase.md` §3
+## 4. Open questions from `plan-showcase.md` §3
 
 | Question | Recommendation | Blocks |
 |---|---|---|
@@ -59,19 +75,18 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 
 ---
 
-## 4. Older open PRs (`< #10898`)
+## 5. Older open PRs (`< #10898`)
 
-*To be populated with one-line summaries and keep/close proposals after refreshing `data/prs.py` following the 6-hour pause. None will be closed without Berni's yes.*
-
----
-
-## 5. New trade-offs encountered during execution
-
-*None yet — execution begins after the 6-hour pause.*
+*Populating from live `prs.tsv` once the refresh completes. None will be closed without Berni's yes.*
 
 ---
 
-## 6. Operational notes for Berni
+## 6. New trade-offs encountered during execution
 
-- Will report when a server carrying `#11475` (`3da5b2b063`) is live on Watershed.
-- Reminder from `PLAN.md` §8.2: some paused Claude tabs still have "Auto-fix" on for at least `#11126`, `#11144`, `#11175`, and `#11407` — we will always fetch before pushing and leave active PRs to their own sessions.
+*None yet.*
+
+---
+
+## 7. Operational reminders
+
+- Paused Claude tabs still have "Auto-fix" on for at least `#11144` and `#11407` — always fetch before pushing and leave active sessions' PRs to them.
