@@ -167,6 +167,34 @@ describe("CFCollapsible", () => {
       expect(press({ key: "a" })).toBe(false);
     });
 
+    it("takes the keys of a text that has its own Tab stop", async () => {
+      const { element, trigger, press } = await mountText();
+      const own = document.createElement("span");
+      own.slot = "trigger";
+      own.tabIndex = 0;
+      trigger.replaceWith(own);
+      part(element, 'slot[name="trigger"]').dispatchEvent(
+        new Event("slotchange"),
+      );
+      expect(press({ key: "Enter" }, own)).toBe(true);
+      expect(element.open).toBe(true);
+      expect(press({ key: " " }, own)).toBe(true);
+      expect(element.open).toBe(false);
+    });
+
+    it("leaves the keys of a native control to the browser", async () => {
+      const { element, trigger } = await mountCollapsible();
+      const key = new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      });
+      trigger.dispatchEvent(key);
+      expect(key.defaultPrevented).toBe(false);
+      expect(element.open).toBe(false);
+    });
+
     it("takes a disabled text out of the Tab order", async () => {
       const { element, trigger, press } = await mountText({ disabled: true });
       expect(trigger.tabIndex).toBe(-1);

@@ -4,8 +4,11 @@ import { classMap } from "lit/directives/class-map.js";
 import { BaseElement } from "../../core/base-element.ts";
 import { collapsibleStyles } from "./styles.ts";
 
+/** What the browser itself presses with the keyboard. */
+const native = "a[href],button,input,select,textarea,summary";
+
 /** What can take the focus by itself. */
-const focusable = "a[href],button,input,select,textarea,summary,[tabindex]";
+const focusable = native + ",[tabindex]";
 
 /** What this element sets on a trigger while it is in the slot. */
 const marks = ["aria-controls", "aria-disabled", "aria-expanded"];
@@ -39,8 +42,8 @@ function hasControl(root: Element | ShadowRoot, roots: Set<Node>): boolean {
  * @attr {boolean} open - Whether the collapsible is open
  * @attr {boolean} disabled - Whether the collapsible is disabled
  *
- * @slot trigger - Clickable trigger element. One that cannot take the focus, such as a text, becomes a Tab stop that
- *   Enter and Space press.
+ * @slot trigger - Clickable trigger element. One that cannot take the focus, such as a text, becomes a Tab stop. Enter
+ *   and Space press it, also if it has a `tabindex` of its own.
  * @slot - Default slot for collapsible content
  *
  * @fires cf-toggle - Fired on open/close with detail: { open }
@@ -242,7 +245,9 @@ export class CFCollapsible extends BaseElement {
     const [target] = event.composedPath();
     if (
       event.defaultPrevented || this.disabled ||
-      !(target instanceof HTMLElement) || !this.#tabStops.has(target) ||
+      !(target instanceof HTMLElement) ||
+      !target.hasAttribute("tabindex") || target.matches(native) ||
+      !this.#triggerElements().includes(target) ||
       !["Enter", " ", "Spacebar"].includes(event.key)
     ) return;
     event.preventDefault();

@@ -47,6 +47,7 @@ for (
   const trigger of [
     '<cf-text slot="trigger">More</cf-text>',
     '<span slot="trigger">More</span>',
+    '<span slot="trigger" tabindex="0">More</span>',
   ]
 ) {
   test(
