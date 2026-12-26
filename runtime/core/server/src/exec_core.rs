@@ -22,6 +22,7 @@ use diagnostics::{Failure, report};
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 pub(crate) mod fixture;
+mod revisions;
 pub(crate) mod roots;
 mod seed;
 pub(crate) use seed::{bound_columns, bound_value, missing_singletons};
@@ -266,7 +267,7 @@ pub struct BrowserBindings {
     indexes: BTreeMap<RelationKey, Vec<Index>>,
     peers: BTreeMap<SessionId, Peer>,
     retry: Option<Arc<RetrySubscriptions>>,
-    revisions: BTreeMap<RelationKey, u64>,
+    revisions: revisions::Revisions,
     /// The batch at which the image was last loaded from the store.
     loaded: u64,
     sites: text::Sites,
@@ -515,7 +516,7 @@ impl BrowserBindings {
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
             retry: None,
-            revisions: BTreeMap::new(),
+            revisions: Default::default(),
             loaded: 0,
             sites: Default::default(),
             columns: Default::default(),
@@ -3166,12 +3167,11 @@ impl Bindings for BrowserBindings {
     ) -> HostResult<()> {
         let store = resources.sequencer.store();
         self.refresh_references(store, resources.labels, resources.worlds, report)?;
+        self.advance_root(image.sequenced(), report.durable.batch, &report.changed);
         self.publication.changed(image.sequenced(), &report.changed);
         self.publication.reconcile_instances(store)?;
         self.publication.position = resources.labels.position();
-        for &(key, _) in &report.changed {
-            self.revisions.insert(key, report.durable.batch);
-        }
+        self.revisions.commit(report.durable.batch, &report.changed);
         self.publish_roots(store, resources.labels, image, Some(&report.changed))?;
         self.publish(image.sequenced());
         Ok(())
@@ -3443,6 +3443,18 @@ pub(crate) fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
 }
 
 impl BrowserBindings {
+    /// Installs the image after a batch, which changed the rows `changed`.
+    fn advance_root(
+        &mut self,
+        root: &image::Root,
+        batch: u64,
+        changed: &[commonfabric_core_store::sequencer::RowKey],
+    ) {
+        if let Some(before) = self.root.replace(root.clone()) {
+            self.revisions.attribute(&before, root, batch, changed);
+        }
+    }
+
     fn release_batch(
         &mut self,
         resources: SpaceResources,
