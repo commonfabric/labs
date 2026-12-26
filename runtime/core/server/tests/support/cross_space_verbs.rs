@@ -436,7 +436,8 @@ pub(super) async fn reply(socket: &mut Socket, event: EventMessage) -> Outcome {
 /// The outcome of an event and the frame that brought it.
 async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outcome) {
     // A call can still hold the other space for a moment. The server says when
-    // to send the event again.
+    // to send the event again. It opens a closed space at least every 30 seconds.
+    let start = std::time::Instant::now();
     loop {
         let frame = invoke(socket, event.clone()).await;
         let reply = frame.replies.first().unwrap_or(&frame.outcomes[0]);
@@ -444,6 +445,10 @@ async fn answer(socket: &mut Socket, event: EventMessage) -> (FrameMessage, Outc
         let Outcome::Busy { retry_after_ms } = outcome else {
             return (frame, outcome);
         };
+        assert!(
+            start.elapsed().as_secs() < 90,
+            "The event waits without an end"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
     }
 }
@@ -461,14 +466,21 @@ pub(super) async fn read_rows(socket: &mut Socket, instance: Space, view: u32) -
 async fn answered(socket: &mut Socket, instance: Space, view: u32) -> ServerMessage {
     loop {
         let reply = read(socket, instance, view, vec![], None).await;
-        let ServerMessage::Refusal(RefusalMessage {
-            reason: Refusal::Busy { retry_after_ms },
-            ..
-        }) = reply
-        else {
+        let Some(wait) = busy_for(&reply) else {
             return reply;
         };
-        tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// How long to wait before a request that the server answered with `busy`.
+fn busy_for(reply: &ServerMessage) -> Option<std::time::Duration> {
+    match reply {
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::Busy { retry_after_ms },
+            ..
+        }) => Some(std::time::Duration::from_millis((*retry_after_ms).into())),
+        _ => None,
     }
 }
 
@@ -1226,8 +1238,8 @@ fn board_that_reads_homes() -> String {
         .replace("by===13", "s.alias===undefined")
 }
 
-/// Installs the Home of person 1.
-async fn install_home(spaces: &Spaces, source: &str) {
+/// Installs the Home of person 1, and returns the identifier of its space.
+async fn install_home(spaces: &Spaces, source: &str) -> [u8; 32] {
     let server = spaces.server.as_ref().unwrap();
     let modules = [("main.tsx", source)];
     install_instance(
@@ -1238,7 +1250,9 @@ async fn install_home(spaces: &Spaces, source: &str) {
         |_| Default::default(),
         true,
     )
-    .await;
+    .await
+    .2
+    .0
 }
 
 #[tokio::test]
@@ -1254,6 +1268,201 @@ async fn a_called_verb_reads_the_home_of_the_caller() {
     let called = reply(&mut spaces.owner, event).await;
     assert_eq!(refused(&called), None, "{called:?}");
     spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// A view that calls a [`board_that_reads_homes`], and the paths from and to
+/// which the database of the caller's Home was moved.
+async fn beside_a_closed_home() -> (Spaces, [std::path::PathBuf; 2]) {
+    let mut spaces = Spaces::with(&board_that_reads_homes(), VIEW).await;
+    let home = install_home(&spaces, HOME).await;
+    let file = spaces.file((home, Default::default()));
+    let aside = file.with_extension("aside");
+    let obstruct = |_: &Spaces| {
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+    };
+    spaces.restart(obstruct).await;
+    (spaces, [file, aside])
+}
+
+#[tokio::test]
+async fn a_called_verb_that_reads_no_home_runs_while_the_home_is_closed() {
+    let (mut spaces, _) = beside_a_closed_home().await;
+    let event = spaces.exported("reset", []);
+    let called = reply(&mut spaces.owner, event).await;
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(100.0).await;
+    spaces.stop().await;
+}
+
+/// The call is delivered as soon as the Home opens again. The person need not
+/// call twice.
+#[tokio::test]
+async fn a_called_verb_waits_for_a_home_that_cannot_open() {
+    let (mut spaces, [file, aside]) = beside_a_closed_home().await;
+    let event = spaces.exported("addOne", []);
+    let called = {
+        let mut called = std::pin::pin!(reply(&mut spaces.owner, event));
+        let wait = std::time::Duration::from_millis(500);
+        let early = tokio::time::timeout(wait, &mut called).await;
+        assert!(early.is_err(), "{early:?}");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+        called.await
+    };
+    assert_eq!(refused(&called), None, "{called:?}");
+    spaces.count(1.0).await;
+    spaces.stop().await;
+}
+
+/// A view that stores references to boards. Only `look` reads a board.
+const KEEPER: &str = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Default,UI}
+    from "@commonfabric/pattern-language";
+type Board = InstanceRef<{n:number}>;
+type Entry = {board:Board;note:string};
+type State = {board?:Board;kept:Default<Entry[],[]>;chosen:Default<number,0>;seen:Default<number,0>};
+const connect = handler<{board:Board},State>(({board},s)=>{s.board=board;});
+const choose = handler<{board:Board},State>(({board},s)=>{s.board=board;s.chosen+=1;});
+const keep = handler<{entry:Entry},State>(({entry},s)=>{s.kept.push({board:entry.board,note:entry.note});});
+const look = handler<void,State>((_,s)=>{s.seen=(s.board?.n??-1)+1;});
+export const View = pattern((s:PatternState<State>)=>{
+    const {board}=s;
+    return {
+    connect:connect(s),choose:choose(s),keep:keep(s),look:look(s),
+    chosen:s.chosen,kept:s.kept.length,seen:s.seen,
+    [UI]:<div>
+        {board!==undefined && <button onClick={()=>choose(s)({board})}>Choose</button>}
+        <button onClick={look(s)}>Look</button>
+    </div>
+    };
+});
+"#;
+
+/// A [`KEEPER`] with a reference to a board whose space the server cannot open,
+/// and the paths from and to which the database of that space was moved.
+async fn beside_a_closed_board() -> (Spaces, [std::path::PathBuf; 2]) {
+    beside_the_closed_board_of(KEEPER).await
+}
+
+async fn beside_the_closed_board_of(keeper: &str) -> (Spaces, [std::path::PathBuf; 2]) {
+    let spaces = Spaces::with(BOARD, keeper).await;
+    close_the_board(spaces).await
+}
+
+async fn close_the_board(mut spaces: Spaces) -> (Spaces, [std::path::PathBuf; 2]) {
+    let file = spaces.file(spaces.board);
+    let aside = file.with_extension("aside");
+    let obstruct = |s: &Spaces| {
+        // The view stores a number of the board where more people can read it.
+        s.open(s.board);
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+    };
+    spaces.restart(obstruct).await;
+    (spaces, [file, aside])
+}
+
+/// Sends an event once. The server makes the later events of a page wait after
+/// it answered one with `busy`.
+pub(super) async fn sent(page: &mut Socket, event: &EventMessage) -> Outcome {
+    let mut frame = invoke(page, event.clone()).await;
+    let reply = frame.replies.pop();
+    reply.unwrap_or_else(|| frame.outcomes.remove(0)).kind
+}
+
+/// SERVER-36. An event can store a reference to an instance in a space that the
+/// server cannot open. One that reads a value from there waits.
+#[tokio::test]
+async fn an_event_stores_a_reference_to_an_instance_in_a_closed_space() {
+    let (mut spaces, [file, aside]) = beside_a_closed_board().await;
+    let (space, instance) = spaces.board;
+    let instance = Id::from_bytes(instance);
+    let handle = *ExternalInstance { space, instance }.handle().as_bytes();
+    let keep = export(&spaces.view_shape, "keep").event.as_ref();
+    let Some(Type::Record(fields)) = keep else {
+        panic!("{keep:?}")
+    };
+    let Type::Record(fields) = &fields[0].ty else {
+        panic!("{fields:?}")
+    };
+    let entry = fields.iter().map(|field| match field.name.as_str() {
+        "board" => (field.id, Argument::Handle(handle)),
+        _ => (field.id, Argument::Text("Note".into())),
+    });
+    let entry = Argument::Record(entry.collect());
+
+    let mut page = spaces.page(2).await;
+    let chosen = spaces.exported("choose", [Argument::Handle(handle)]);
+    let kept = spaces.exported("keep", [entry]);
+    for event in [chosen, kept] {
+        // Sending the event again finds the first outcome.
+        for _ in 0..2 {
+            let answer = reply(&mut page, event.clone()).await;
+            assert_eq!(refused(&answer), None, "{answer:?}");
+        }
+    }
+    let look = spaces.exported("look", []);
+    let answer = sent(&mut page, &look).await;
+    assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    let looked = reply(&mut page, look).await;
+    assert_eq!(refused(&looked), None, "{looked:?}");
+    for (name, count) in [("chosen", 1.0_f64), ("kept", 1.0), ("seen", 1.0)] {
+        let view = export(&spaces.view_shape, name).id;
+        let shown = read_rows(&mut spaces.tab, spaces.view, view).await;
+        assert_value(&shown, Value::Number(count.to_bits()));
+    }
+    spaces.stop().await;
+}
+
+/// SERVER-36. The event of a button that reads a value from a closed space waits
+/// as the call of a verb does.
+#[tokio::test]
+async fn a_button_that_reads_a_closed_space_waits_for_it() {
+    press_beside_a_closed_board(beside_a_closed_board().await).await;
+}
+
+/// A page with a shared text gets its rows, and sends its events, through the
+/// page engine.
+#[tokio::test]
+async fn a_button_beside_a_shared_text_waits_for_a_closed_space_that_it_reads() {
+    let keeper = KEEPER
+        .replace("type Default,UI", "type Default,type Text,UI")
+        .replace("type State = {", r#"type State = {body:Default<Text,"">;"#)
+        .replace("[UI]:<div>", "[UI]:<div><cf-code-editor $value={s.body}/>");
+    press_beside_a_closed_board(beside_the_closed_board_of(&keeper).await).await;
+}
+
+async fn press_beside_a_closed_board(
+    (mut spaces, [file, aside]): (Spaces, [std::path::PathBuf; 2]),
+) {
+    let mut page = spaces.page(1).await;
+    let look = spaces.press("look");
+    let answer = sent(&mut page, &look).await;
+    assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
+
+    // Another change of the same page waits for its turn (SERVER-21) for at most
+    // five seconds, and not until the space reopens.
+    let (space, instance) = spaces.board;
+    let instance = Id::from_bytes(instance);
+    let handle = *ExternalInstance { space, instance }.handle().as_bytes();
+    let choose = spaces.exported("choose", [Argument::Handle(handle)]);
+    let limit = std::time::Duration::from_secs(20);
+    let chosen = tokio::time::timeout(limit, reply(&mut page, choose)).await;
+    let chosen = chosen.expect("An unrelated change waits for the closed space");
+    assert_eq!(refused(&chosen), None, "{chosen:?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    let looked = reply(&mut page, look).await;
+    assert_eq!(refused(&looked), None, "{looked:?}");
+    let view = export(&spaces.view_shape, "seen").id;
+    let shown = read_rows(&mut spaces.tab, spaces.view, view).await;
+    assert_value(&shown, Value::Number(1.0_f64.to_bits()));
     spaces.stop().await;
 }
 
@@ -2616,9 +2825,20 @@ async fn a_waiting_call_runs_when_a_request_opens_the_board() {
     let count = export(&spaces.board_shape, "n").id;
     exchange(&mut refused, subscription(space, instance, count)).await;
     fs::rename(&away, &file).unwrap();
+    // The board stays closed until the server tries to open it again. The call
+    // can then run before this session sees the board.
     let mut watcher = server.connect(1).await;
-    subscribe(&mut watcher, spaces.board, count).await;
-    receive(&mut watcher).await;
+    let shown = loop {
+        let request = subscription(space, instance, count);
+        let reply = exchange(&mut watcher, request).await;
+        match ServerMessage::decode(&reply).unwrap() {
+            ServerMessage::First(first) => break first.rows,
+            reply => tokio::time::sleep(busy_for(&reply).unwrap()).await,
+        }
+    };
+    if !contains_value(&shown, Value::Number(1.0_f64.to_bits())) {
+        receive(&mut watcher).await;
+    }
     spaces.count(1.0).await;
     spaces.stop().await;
 }

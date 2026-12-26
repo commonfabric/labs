@@ -156,7 +156,7 @@ pub fn page(
         params: vec![],
         window: Default::default(),
     };
-    let demand = Demand::new(assets, plan, subscription, &policy, false)?;
+    let demand = Demand::new(assets, plan, subscription, &policy, false, false)?;
     let facts = Facts {
         plan,
         policy: &policy,
@@ -395,14 +395,15 @@ impl Facts<'_> {
             return None;
         }
         let start = match &spec.offset {
-            Some(offset) => self.number(offset)?,
-            None => 0.,
+            Some(offset) => self.number(offset).map(f64::trunc),
+            None => Some(0.),
         };
-        let length = match self.number(&spec.count) {
+        let length = match (start, self.number(&spec.count).map(f64::trunc)) {
             // Both ends count from the same end of the list.
-            Some(end) if (start < 0.) == (end < 0.) => end.trunc() - start.trunc(),
-            // A negative start leaves at most so many rows up to the end.
-            _ if start < 0. => -start.trunc(),
+            (Some(start), Some(end)) if (start < 0.) == (end < 0.) => end - start,
+            (Some(start), Some(end)) if start < 0. => (-start).min(end),
+            (Some(start), _) if start < 0. => -start,
+            (_, Some(end)) if end >= 0. => end,
             _ => return None,
         };
         Some(length.max(0.) as u64)

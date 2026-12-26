@@ -248,6 +248,7 @@ export function firstTransport(
           pending.push(bytes);
         },
         fail: (error) => listener.fail(error),
+        busy: (request, retryAfterMs) => listener.busy?.(request, retryAfterMs),
       });
     },
     send(bytes) {

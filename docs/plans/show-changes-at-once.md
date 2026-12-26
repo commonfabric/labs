@@ -3,7 +3,7 @@
 On most pages a tick, a new row, a removed row or a renamed row shows only when
 the server has answered. Each change waits for one round trip, on a slow
 connection visibly so. This plan shows the change at once. The counts come from
-the compiled plans of all 140 entries in `patterns/`, and the last section says
+the compiled plans of all 186 entries in `patterns/`, and the last section says
 how they were made.
 
 - [x] Step 0: a sign on a control that waits
@@ -82,21 +82,21 @@ board and chat that somebody adds to a space. A root page does too if the
 pattern has one private field per person, one computed link, title or image, or
 one trusted control.
 
-102 of the 140 entries have a page. The table counts the reasons for finished
+143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
 
 | Reason | Pages | Pages with only this reason |
 | --- | ---: | ---: |
-| None | 70 | |
-| A link or image address that the server checks | 18 | 13 |
+| None | 80 | |
+| A link, title or image address that the server checks | 49 | 36 |
 | A field with fewer readers than the space | 7 | 5 |
-| A form that names its reviewed writers | 6 | 3 |
-| Embedded patterns that the server puts together | 4 | 1 |
+| A form that names its reviewed writers | 7 | 3 |
+| Embedded patterns that the server puts together | 10 | 1 |
 | Text that several people edit, or an answer from another service | 4 | 4 |
 
-Everywhere else "not the root of its space" is one more reason, for all 102
+Everywhere else "not the root of its space" is one more reason, for all 143
 pages. So step 1 narrows that reason first, together with the rule for text
-fields, which concerns 30 of the 214 views. Then come the addresses.
+fields, which concerns 52 of the 378 views. Then come the addresses.
 
 There is one exception, only on such a root page (`!directory` in
 `demand.rs`): `prediction_rows` sends a stored row of a list that has an index
@@ -104,26 +104,26 @@ and a fixed length, if every field of the row is already on the page.
 
 ## How many controls each step covers
 
-243 of 442 controls have a handler that the compiler does not predict.
+550 of 1,032 controls have a handler that the compiler does not predict.
 
 | What the handler needs | Controls | Shown at once after |
 | --- | ---: | --- |
 | Only fields of the page | 25 | Step 2, if their part of the page is not a long list |
-| The row of the click, a new row, a removed row | 71 | Step 2 for a short list, step 5 for a long one |
-| One of these two, and the time | 12 | Step 3 |
-| A row that is found by the value of a field | 45 | Step 4 for a short list, otherwise the answer |
-| A whole list in another way, such as `length` or `for` | 39 | Step 4 for a short list, otherwise the answer |
-| Trusted, only for the owner, a file, a random number | 51 | Never. They keep the sign of step 0 |
+| The row of the click, a new row, a removed row | 110 | Step 2 for a short list, step 5 for a long one |
+| One of these two, and the time | 22 | Step 3 |
+| A row that is found by the value of a field | 110 | Step 4 for a short list, otherwise the answer |
+| A whole list in another way, such as `length` or `for` | 166 | Step 4 for a short list, otherwise the answer |
+| Trusted, only for the owner, a file, a random number | 117 | Never. They keep the sign of step 0 |
 
-The other 199 controls have a predicted handler, for example for typed text.
+The other 482 controls have a predicted handler, for example for typed text.
 
-Of all 442 controls, 175 change only views that the browser can compute once it
-has the rows. For 239, at least one of the changed views needs the server,
+Of all 1,032 controls, 188 change only views that the browser can compute once it
+has the rows. For 799, at least one of the changed views needs the server,
 mostly for an address, for a private field, or because it shows a value of
-another space. The other 28 change nothing that a view of their page reads.
+another space. The other 45 change nothing that a view of their page reads.
 
-The plans have 112 lists. 84 of them need nothing but rows. The source gives a
-bound for only 10, and it is 200 or less for 8 of these. So whether a list is
+The plans have 235 lists. 167 of them need nothing but rows. The source gives a
+bound for only 15, and it is 200 or less for 13 of these. So whether a list is
 short depends almost always on its rows, and the server has to count them.
 
 ## The steps
@@ -372,7 +372,8 @@ labels, and never from the hidden value.
 `deno task check-row-patterns --out DIR` keeps the compiled plans of all
 entries, and the example `count_pages` of the crate `commonfabric-core-server`
 reads them. Its first lines have the command. It uses the server's own
-`Demand::new` for the reasons, so they cannot differ from what the server does.
+`Demand::new` for the reasons. The count treats each entry as a root page and does not
+assume the client has negotiated opening embedded instances on its own.
 `exec_core/facts.rs` places the views and the controls, and the compiler's
 `needs.rs` reads what their functions do.
 

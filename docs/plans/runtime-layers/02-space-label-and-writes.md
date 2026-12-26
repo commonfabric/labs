@@ -14,6 +14,10 @@ shown to them. This carries out statements 1 to 4 of the guide.
   its limits (statement 3). If not, leave out change 5.
 - What decides _whether_ or _where_ something is written must be readable by the
   readers of the field (statement 2). If not, its label has to change.
+- Decided by the owner: a value whose readers are declared keeps only these when
+  it leaves the space, and does not get `Space(here)`. So Dan still reads a copy
+  of a private note after leaving the space that it came from
+  ([plan 16](16-groups.md), decision 15).
 - Decided by the owner, for 3b: an answer about membership from another server
   holds for one day.
 
@@ -61,8 +65,10 @@ pub enum Access { Allowed, Refused(Denied), Unknown([u8; 32]) }
   `Space(S)`. `Unknown` names a space to ask about. If everyone may read S,
   every principal, and a request with none, is `Reader` of S. When that role is
   removed, copies elsewhere close too.
-- `cfc::resolve` gives a place without a declaration the label `Space(here)`.
-  Declared readers apply in addition, as now. A declared empty list means
+- `cfc::resolve` gives a place without a declaration the label `Space(here)`. A
+  place that declares its readers gets only these. Whether the reader has a role
+  in the space is checked for the session, beside the label
+  ([plan 16](16-groups.md#who-gets-an-answer)). A declared empty list means
   everyone.
 - **The short form at rest is the declaration.** A stored class says what the
   value adds to the label of its place; `declare` adds the rest at a read. A
@@ -168,12 +174,13 @@ and labs#11075.
 
 **3a. Membership of any space on the same server.** `Live` answers `Unknown`
 from the member table of that space, and a change of members evaluates the views
-that asked. Remove the role leases, which nothing uses: only
-`bind_remote_membership` adds one, and nothing calls it. That is `RoleLease`,
-`RoleCache`, `RoleCheck`, `Fence`, `bind_remote_membership`, and their test in
-`d51_cross_server.rs`. Between servers all stays as today: the list of people,
-and 15 seconds for exports (`LEASE`, `consumer/images.rs`). _Tests:_
-`server/tests/live_multi_space.rs`: joining, leaving. +250 −650. Depends on 2.
+that asked. [Plan 16](16-groups.md) adds groups to the same lookup. Remove the
+role leases, which nothing uses: only `bind_remote_membership` adds one, and
+nothing calls it. That is `RoleLease`, `RoleCache`, `RoleCheck`, `Fence`,
+`bind_remote_membership`, and their test in `d51_cross_server.rs`. Between
+servers all stays as today: the list of people, and 15 seconds for exports
+(`LEASE`, `consumer/images.rs`). _Tests:_ `server/tests/live_multi_space.rs`:
+joining, leaving. +250 −650. Depends on 2.
 
 **3b. Membership on another server** comes with plan 9, change 6, and after 4.
 Add one question and one notice to the viewer's stream
@@ -188,15 +195,19 @@ a server that is away for less and for more than a day (test clock), a restart.
 +400 −150.
 
 **4. Values leave with the clause.** Every caller of `members_label` uses
-`Space(S)`, except toward another server (3b). The `audience` of `Exports` and
-`Foreign` goes. In `event/calls.rs`, `holds` and the comparison for `returned`
-go, and `added` is the one clause until plan 3 supplies the labels of arguments.
-_Tests:_ in `live_multi_space.rs`, with the place as a parameter: Ana copies a
-value of Family to a shared page. Cem joins Family and reads the copy; Dana
-leaves and does not. Copied back, the value is ordinary. The same with Ana's
-agent, and with a Family that everyone may read until that role is removed
-(`Request::public`). _Person:_ the first sentence of this plan. +250 −350.
-Depends on 3a.
+`Space(S)` for a value from a place without a declaration, and adds nothing to
+one whose readers are declared, except toward another server (3b). The
+`audience` of `Exports` and `Foreign` goes. In `event/calls.rs`, `holds` and the
+comparison for `returned` go. `added` is the one clause `Space(S)`, also for an
+argument whose readers are declared, until change 6 of plan 3 uses the labels of
+the arguments. _Tests:_ in `live_multi_space.rs`, with the place as a parameter:
+Ana copies a value of Family to a shared page. Cem joins Family and reads the
+copy; Dana leaves and does not. A page in Dana's Home that shows a note of
+Family which only Dana may read, and stores a copy of it without a call, still
+has the copy after that, and no longer the note. Copied back, the value is
+ordinary. The same with Ana's agent, and with a Family that everyone may read
+until that role is removed (`Request::public`). _Person:_ the first sentence of
+this plan. +250 −350. Depends on 3a.
 
 **5a. The store takes a copy of any size.** `commit_batch`
 (`server/src/directory/application/event.rs`) has no byte bound of its own, but

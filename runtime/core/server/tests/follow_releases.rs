@@ -881,8 +881,7 @@ fn an_owner_removes_state_that_setup_supplied() {
     home.assert_reads("notes", 1.0);
 }
 
-/// `ROOT` with a title per person. A collection of instances is the only
-/// field of the state that a space shares, so the title cannot be in it.
+/// `ROOT` with a title per person, so that its space shares no field.
 fn personal() -> String {
     let (before, rest) = ROOT.split_once("title: Confidential<").unwrap();
     let (_, after) = rest.split_once("]>").unwrap();
@@ -942,6 +941,95 @@ fn an_owner_removes_a_collection_of_instances_that_setup_made() {
     let home = home.restart(&cli);
     home.assert_reads("title", "empty");
     home.assert_reads("notes", 1.0);
+}
+
+/// Sets up a home whose space shares a collection of instances and other
+/// state, which one relation declares.
+fn a_home_starts_with_a_collection_beside(source: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut home = RootSpace::home(root, &cli, &with_pieces(source));
+    home.assert_reads("title", "empty");
+    home.server.call(1, &["call", &home.export("update"), "{}"]);
+    home.assert_reads("title", "Ada");
+    let marked = source
+        .replace(
+            "type State = {",
+            "type State = {mark: Default<string,\"unmarked\">; ",
+        )
+        .replace("title: s.title,", "title: s.title, mark: s.mark,");
+    home.save(&with_pieces(&marked));
+    home.assert_reads("mark", "unmarked");
+    let home = home.restart(&cli);
+    home.assert_reads("title", "Ada");
+    home.assert_reads("mark", "unmarked");
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_public_title() {
+    a_home_starts_with_a_collection_beside(&public());
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_title_with_a_policy() {
+    a_home_starts_with_a_collection_beside(ROOT);
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_its_bound_owner() {
+    a_home_starts_with_a_collection_beside(&owned());
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_list_and_a_title() {
+    a_home_starts_with_a_collection_beside(&listed(&public()));
+}
+
+#[test]
+fn a_home_starts_with_a_collection_beside_a_list_and_personal_state() {
+    a_home_starts_with_a_collection_beside(&listed(&personal()));
+}
+
+/// The refusal comes before setup makes the home, so another root can be set
+/// up afterwards.
+#[test]
+fn setup_names_a_collection_of_instances_that_a_root_cannot_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let server = Server::start(root, &cli);
+    let one = with_pieces(&personal());
+    let several = one
+        .replace(
+            "pieces: Members<Piece>;",
+            "pieces: Members<Piece>; spares: Members<Piece>;",
+        )
+        .replace(
+            "pieces: s.pieces",
+            "spares: s.spares.map(p => ({name: p.name})), pieces: s.pieces",
+        );
+    let scoped = one.replace("Members<Piece>;", "PerUser<Members<Piece>>;");
+    let setup = ["home", "setup", "main.tsx"];
+    for (source, reason) in [
+        (
+            &several,
+            "the same state has another collection of instances",
+        ),
+        (&scoped, "the space does not share it"),
+    ] {
+        fs::write(root.join("main.tsx"), source).unwrap();
+        let output = server.command(1, &setup).output().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let message = reply["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("entry#Profile.pieces: {reason}")),
+            "{reply}"
+        );
+        assert!(!output.status.success());
+    }
+    fs::write(root.join("main.tsx"), one).unwrap();
+    assert_eq!(server.call(1, &setup)["status"], "committed");
 }
 
 #[test]

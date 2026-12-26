@@ -92,7 +92,7 @@ mod native {
             };
             let set: BTreeSet<Finished> = page.finished.clone();
             if set.is_empty() && !page.joined {
-                add(&mut reasons, "RowsAlready");
+                *reasons.entry("RowsAlready".into()).or_default() += 1;
             }
             for reason in &set {
                 add(&mut reasons, reason);
@@ -101,9 +101,9 @@ mod native {
                 add(&mut alone, reason);
             }
             if page.joined {
-                add(&mut reasons, "Joined");
+                *reasons.entry("Joined".into()).or_default() += 1;
                 if set.is_empty() {
-                    add(&mut alone, "Joined");
+                    *alone.entry("Joined".into()).or_default() += 1;
                 }
             }
             for need in page.views.values().flat_map(|view| &view.needs) {
@@ -112,7 +112,7 @@ mod native {
             for list in &page.lists {
                 add(&mut bounds, list.bound);
                 let Some(view) = page.views.get(&list.view) else {
-                    add(&mut lists, "Unmounted");
+                    *lists.entry("Unmounted".into()).or_default() += 1;
                     continue;
                 };
                 add(&mut lists, view.follows_from_rows());
