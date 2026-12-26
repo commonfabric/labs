@@ -275,8 +275,21 @@ enum Covered<T> { All, Only(Vec<T>) }
   does not keep a person's root key in storage after the device has its
   delegation. It asks for the root key, from a passkey, a recovery phrase,
   or a key file, when it issues or revokes a delegation, and at no other
-  time. The browser shell issues a 30-day device delegation locally and
-  presents it with the device's first `open` (CONN-8). A saved delegation
+  time. The browser shell makes the device's key in the browser's key
+  store, which signs with the private key and gives it to no script. It
+  issues a 30-day device delegation locally and presents it with the
+  device's first `open` (CONN-8). The delegation covers every space and
+  verb with the `owner` role, and permits no further delegation. In a
+  browser whose key store has no ML-DSA-65, the page stores the key's seed
+  and the delegation lasts at most 7 days, also where a service issues it
+  (IDENT-27). A seed that a page has stored
+  is replaced by a key in the key store, under the same identifier, as
+  soon as the browser can hold it. The page stores a device with a held key
+  under another storage key than one with a seed, and in the same transaction
+  puts a record with an expired link, which belongs to nobody, in the place of
+  the one with the seed. A build that knows only seeds then asks the person to
+  sign in. Where such a build signs in or out, it replaces or removes that
+  record, and the device with the held key is used no more. A saved delegation
   that names no server is discarded, and one for another server is not used:
   the person signs in again. The root key signs
   the delegation and the personal genesis. Only the device opens a
@@ -523,11 +536,11 @@ to enter on a device, and IDENT-10 alone would let them link none.
   holds receives `closing`
   ([CONN-17](17-connection-and-compatibility.md#ending-a-session)) with
   the reason `authority`, and its events in the queue are refused with
-  class `policy`. This ends what the session sends, and not what the server
-  has accepted from it. Work that a committed event of a person's own device
-  left waiting, such as a run of an agent, belongs to the person. It starts
-  later with the access that the person has then, also if the device was
-  removed in between.
+  class `session` and the case `ended`. This ends what the session sends, and
+  not what the server has accepted from it. Work that a committed event of a
+  person's own device left waiting, such as a run of an agent, belongs to the
+  person. It starts later with the access that the person has then, also if the
+  device was removed in between.
 - **IDENT-21.** A server that does not hold the issuer's home space reads
   its revocations through a mirror under a lease
   ([XSPACE-17](12-across-spaces-and-servers.md)). A revocation takes

@@ -425,7 +425,7 @@ async function withPatterns(
                   expect(JSON.parse(new TextDecoder().decode(result.stdout)))
                     .toMatchObject({
                       status: "rejected",
-                      class: "policy",
+                      class: "role",
                     });
                 },
               };
@@ -939,6 +939,7 @@ for (const restart of [false, true]) {
       `,
             );
             const source = await install(file, "root", "{}", restart);
+            const title = input("title");
             const [a, b, c] =
               (await Promise.all([recipient(), recipient(), recipient()])).map((
                 person,
@@ -947,17 +948,16 @@ for (const restart of [false, true]) {
               file,
               `
         import { handler, myRole, pattern, UI, type Default, type Principal, type PatternState } from "@commonfabric/pattern-language";
-        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, ""> }
-        const created = handler<{root:string;subjects:{role:string;subject:Principal}[]}, List>((event, state) => {
+        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, "">; given: Default<string, ""> }
+        const created = handler<{root:string;subjects:{role:string;subject:Principal}[];texts?:{id:number;value:string}[]}, List>((event, state) => {
           state.address = event.root;
+          state.given = (event.texts ?? []).map((b) => \`\${b.id}=\${b.value}\`).join();
         });
         export default pattern((s: PatternState<List>) => ({
           created: created(s),
           [UI]: <div>
-            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${
-                input("title")
-              },value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
-            <span>{myRole()}</span><strong>{s.address}</strong>
+            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${title},value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
+            <span>{myRole()}</span><strong>{s.address}</strong><em>{s.given}</em>
           </div>
         }));
       `,
@@ -1024,6 +1024,9 @@ for (const restart of [false, true]) {
             const result = page.locator("strong").filter({ hasText: "cf://" });
             await result.waitFor({ timeout: 10000 });
             const room = await result.innerText();
+            await page.getByText(`${title}=Design club`, {
+              exact: true,
+            }).waitFor();
             expect(preflights).toBe(0);
             expect(room).not.toBe(source);
             if (restart) {
@@ -1354,7 +1357,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           "root",
           JSON.stringify({
             root: source,
-            titleInput: inputId("title"),
+            titleInput: inputId("firstTitle"),
             directInput: inputId("direct"),
           }),
         );
@@ -1407,7 +1410,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
           '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="11"><rect width="13" height="11" fill="green"/></svg>';
         try {
           await Deno.writeTextFile(file, picture);
-          await ada.locator("cf-file input").setInputFiles(file);
+          await ada.locator("cf-file input[type=file]").setInputFiles(file);
           await ada.getByRole("button", { name: /Download .*\.svg/ }).waitFor();
         } finally {
           await Deno.remove(file);
@@ -2399,7 +2402,7 @@ describe("row-assets", () => {
 
   for (const mode of ["root", "rootless"] as const) {
     it(`uses the Home profile for FabriChat and Lunch Poll and clears a submitted draft (${mode})`, () =>
-      withPatterns(async ({ page, cli, install, open }) => {
+      withPatterns(async ({ page, cli, install, open, secondDevice }) => {
         const chat = await install(
           chatRoom,
           mode,
@@ -2511,6 +2514,16 @@ describe("row-assets", () => {
         expect(await pending.count()).toBe(0);
         expect(await posted.count()).toBe(1);
         expect(await composer.inputValue()).toBe("Next draft");
+
+        // The open room follows a name that the person changes in Home.
+        const other = await secondDevice(home.instance);
+        await other.getByRole("button", { name: "Profile", exact: true })
+          .click();
+        await input(other, "Profile name").fill("Samira");
+        await settled(other);
+        await other.getByRole("button", { name: "Save name", exact: true })
+          .click();
+        await page.getByText("Samira", { exact: true }).first().waitFor();
       }));
   }
 
@@ -3032,4 +3045,42 @@ it("refuses a reviewed press whose disclosed value changes, until the next press
     },
     false,
     [LETTER],
+  ));
+
+const ORDER = "runtime/shell/test/order-press.fixture.tsx";
+
+it("refuses a reviewed press if a value that it sends has changed", () =>
+  withPatterns(
+    async ({ page, install, open, writer, secondDevice }) => {
+      const hold = await holdGestures(page);
+      const address = await install(ORDER, "root");
+      await writer(address);
+      await open(address);
+      await page.getByRole("button", { name: "Add", exact: true }).click();
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await send.waitFor();
+      await settled(page);
+      const other = await secondDevice(address);
+      const more = other.getByRole("button", { name: "More", exact: true });
+      await more.waitFor();
+      await settled(other);
+      const sent = page.getByLabel("Sent", { exact: true });
+      const alert = page.getByRole("alert");
+
+      // The button discloses only the name, which stays the same.
+      await hold(() => send.click(), async () => {
+        await more.click();
+        await settled(other);
+        await page.getByText("2 Tea", { exact: true }).waitFor();
+      });
+      await alert.waitFor();
+      expect(await sent.innerText()).toBe("");
+
+      await send.click();
+      await settled(page);
+      expect(await sent.innerText()).toBe("2 Tea");
+      expect(await alert.count()).toBe(0);
+    },
+    false,
+    [ORDER],
   ));

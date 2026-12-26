@@ -330,7 +330,8 @@ CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
 CREATE TABLE dep_edges (
   consumer_space BLOB NOT NULL,
   source_space   BLOB NOT NULL,
-  edge_kind      INTEGER NOT NULL, -- 1 = RuleTrigger, 2 = DerivedExport
+  edge_kind      INTEGER NOT NULL, -- 0 = DerivedExport, 1 = RuleTrigger,
+                                   -- 2 = WatchingRule
   export_key     BLOB NOT NULL,
   PRIMARY KEY (consumer_space, source_space, edge_kind, export_key)
 ) WITHOUT ROWID;
@@ -355,8 +356,11 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   also writes the source and the lineage of each follow of the space, which
   an operator's command reads to wake the spaces that follow a publication
   ([FOLLOW-54](25-releases-and-following.md#learning-of-a-release)).
-- **SERVER-32.** A park and a wake are each all or nothing. A wake that
-  fails leaves the space parked, and a retry sees no partial state.
+- **SERVER-32.** A park and a wake are each all or nothing, and a retry sees
+  no partial state. A wake that fails because of the space itself, such as a
+  database file that cannot be opened, fences the space (SERVER-64). Where
+  something else holds the files for a moment, the space stays parked and the
+  request gets `busy`.
 - **SERVER-33.** `open_mark` is set before a space is opened and cleared
   after its park completes. At start, every space whose mark is set is
   opened, recovered, and has its `next_due` computed again, so a crash
@@ -391,14 +395,55 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   branch at $p + 1$ with a sibling still at $p$) so a diamond consumer
   evaluates only on exact causally matched cuts.
 - **SERVER-62.** `dep_edges` records each cross-space dependency by kind:
-  `RuleTrigger` for a space with a rule watching the source (and
-  transitively `rule_backed` `DerivedExport` hops upstream of a parked
-  `RuleTrigger` consumer, such as $C \to B \to R$), and `DerivedExport` for
-  a derived view, wish, or stored foreign handle with no downstream rule
-  consumer. When `source_space` commits, the host wakes parked spaces that
-  match `(source_space, RuleTrigger)` (so in $C \to B \to R$ a commit in
-  $C$ wakes $B$ to refresh its export and wake $R$ if triggered) and wakes
-  zero parked spaces that hold only non-rule-backed `DerivedExport` edges.
+  `RuleTrigger` for a space with a rule that reads its own mounted copy of an
+  export of the source (and transitively `rule_backed` `DerivedExport` hops
+  upstream of a parked `RuleTrigger` consumer, such as $C \to B \to R$),
+  `WatchingRule` for a space with a rule whose trigger query reads the source
+  itself, and `DerivedExport` for a derived view, wish, or stored foreign handle
+  with no downstream rule consumer. When `source_space` commits, the host wakes
+  parked spaces that match `(source_space, RuleTrigger)` (so in $C \to B \to R$
+  a commit in $C$ wakes $B$ to refresh its export and wake $R$ if triggered) and
+  wakes zero parked spaces that hold only non-rule-backed `DerivedExport` edges.
+  For a `WatchingRule` edge the commit stores a cause of the rules and does
+  not wait for them. The rules of a watching space then run outside every
+  wave, once for all the causes from one source that wait: for the last one,
+  as VIEW-95 says. They need only the turn of their own space, and that of the
+  source for the time of a read. If the source is in use then, or if an
+  `agent` call needs exactly the rows of its cause, they are evaluated once
+  more with the source's turn. While the host waits for one of the turns that
+  an evaluation needs, or for a worker, it holds none of the others for it, so
+  a writer in one space does not wait for the work of another. Only if the
+  spaces are never free together, the host takes their turns one after the
+  other in the order of their identifiers. One evaluation at a time waits for
+  the turn of a space, so its next writer waits for at most one, however many
+  spaces watch or are watched. These evaluations have workers of their own,
+  half as many as the host has for its pages. If an evaluation fails, for
+  example because the watching space cannot be opened, the host logs it and
+  evaluates the rules again after a delay, which grows to 30 seconds. The other
+  work of the watching space goes on meanwhile. If somebody changes the watching
+  space while its rules wait for a cause, and the rules have to read that
+  source again because of it, that person's act takes the place of the cause.
+  The `WatchingRule` edges of a rule are the spaces that the server read when
+  it evaluated the trigger query last, including the spaces that an instance
+  in between reads. They stay when no page is open, and after the server
+  restarts. A rule has no edges before its first evaluation. If a source space
+  commits between the read and the edge, the host records that commit as a
+  cause of the rule. If a source space is in use during the evaluation, the
+  host records its last commit as a cause for the person whose act is
+  evaluated. In the first of these cases, the rule waits while the source is
+  sealed for a move, as for any change of that space (VIEW-95). The host
+  stores the number of VIEW-70 with each cause, so it survives a restart. An
+  evaluation that could not read every source adds edges and removes none. If
+  the server stops without closing a space, or an error closes it, the last
+  commit of the space can lack its causes. The host then evaluates the rules
+  that read the space and have no cause for that commit. No session caused
+  that evaluation and its chain counts anew (VIEW-70), also if the commit was
+  part of a longer chain. A stop can therefore lengthen a chain past its limit
+  once for each time the server stops at that point. It sends only events that
+  run as the creator of an instance, and the answer to a request that it made
+  starts no `agent` call. An edge to the Home that a wish reads is not
+  recorded yet. A space that returns from another server has no edges for its
+  rules until something in it changes.
   When `source_space` is on another server, the directory maintains a
   server-level `RuleWatch` registration without keeping the parked consumer
   space open in memory
@@ -425,7 +470,7 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | A handler exhausts its fuel, traps, is refused, or makes a change that the writer running it does not support | The event gets its outcome, and the other events of its batch run. The host is not involved. |
 | The core panics during a space's turn | The panic is caught at the entry point. The space's memory is discarded and the space is reopened from its database, which holds the last commit because a batch writes in one transaction. The batch's events are run again one at a time. An event that panics again gets a `fault` outcome and is recorded as poisoned. |
 | The core panics during a read | The read gets a uniform `fault` result. The space is not reopened. |
-| A space's turn, its recovery, or its maintenance fails with an error, such as a full disk | The space is fenced: its files are closed and it serves nothing. The server reopens it from its files after a delay (SERVER-64), and its clients are told to repeat their requests (SERVER-65). |
+| A space cannot be opened, or its turn, its recovery, or its maintenance fails with an error, such as a full disk | The space is fenced: its files are closed and it serves nothing. The server reopens it from its files after a delay (SERVER-64), and its clients are told to repeat their requests (SERVER-65). |
 | SQLite reports corruption | The space is fenced until an operator repairs its files and restarts the server. The server's log names it as damaged. The server repairs nothing by itself. |
 | A space exceeds its memory budget | The core drops relations and parks views. If that is not enough, new loads get `busy`. A relation that would not fit in the budget by itself is never loaded, and an operator that needs a pass over it is refused as `budget` ([STORE-84](06-store-and-commit.md#the-memory-image)). |
 | An entry into the core runs past the bound its fuel implies | The watchdog records a defect with the request identifier. |
@@ -433,7 +478,26 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
 | The compiler panics in the in-process mode | The panic is caught on the compile worker, with the same result. A stack overflow or an abort there ends the server process, which is why the mode is not the default (SERVER-50). |
 | The host meets an error it does not name | It is reported, with its request identifier, and the request fails. It is not caught and ignored. |
 
-- **SERVER-36.** A fault in one space changes nothing for another space.
+- **SERVER-36.** A fault in one space changes nothing for another space. A
+  session that asks for a fenced space keeps its connection and its other
+  spaces. If a space fails while a connection has a subscription there, that
+  connection closes, and the client connects again and gets its other spaces
+  back (SERVER-65). A page that shows a value of a fenced space shows the rest
+  of itself, and that value reads as syncing until the space reopens. A client
+  sends an event again later if its handler reads such a value: it gets `busy`
+  with the delay of SERVER-65. So does an event whose argument gives the
+  address of an instance there that the event's own space has not stored yet,
+  because the server cannot check that the instance exists. The other events
+  run, in the order of SERVER-21, also one that stores a reference which its
+  space already has to an instance in the fenced space. The same holds for
+  what a pattern wishes for from a fenced home (LANG-114). A subscription to a
+  view that can show nothing without that home gets `busy` too, with the time
+  until the server tries the home again, and the client subscribes again
+  later. An event that already has an outcome gets it at once. An event of a
+  `once` call waits for a home that it reads, also while the server parks its
+  space or restarts (VIEW-95). A call from another space whose verb reads the
+  home of the person who made it waits, and continues when that home has
+  reopened. All of this is for a home on the same server.
 - **SERVER-64.** A fenced space reopens only through the recovery checks that
   a start of the server runs. If they fail, the space stays fenced. The first
   attempt comes 250 milliseconds after the failure. Each further failure
@@ -443,18 +507,23 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   reopening. It names the space by its redacted identifier, and attempts that
   fail with the same cause add no lines. Reopening a space resumes the queued
   rules that its fence kept from running, with the session of the person whose
-  commit queued them while that session lasts. It starts no rule that another
-  wave already holds, such as one that waits for its budget.
+  commit queued them while that session lasts. It starts no rule that already
+  runs or waits for its budget. It also refreshes each open page in another
+  space that waits for one of its values, including a page that reads the value
+  through a third space.
 - **SERVER-65.** The server cannot tell whether a fenced space holds an event,
   because the turn that failed may have committed it. It answers `busy` with a
   delay to every event, saved pattern, subscription, review, and query, and
   `unavailable` to a resolution. A `busy` signed request does not use its
-  sequence number. HTTP requests get status 503 with `Retry-After`. After the
-  space reopens, a repeated event that had committed gets its stored outcome
-  (CALL-9), and one that had not runs. An `unsubscribe` has no answer. Fencing
-  a space ends its subscriptions, and closes each connection that held one, so
-  that the client connects and subscribes again. The space's membership is in the closed
-  files, so any signed-in session that names the space gets the same answer.
+  sequence number. HTTP requests get status 503 with `Retry-After`. The delay of
+  a `busy` lasts until the next attempt of SERVER-64. A damaged space has none.
+  Its delay is half of the time since the damage was found, but at least 30
+  seconds and at most five minutes. After the space reopens, a repeated event
+  that had committed gets its stored outcome (CALL-9), and one that had not
+  runs. An `unsubscribe` has no answer. Fencing a space ends its subscriptions,
+  and closes each connection that held one, so that the client connects and
+  subscribes again. The space's membership is in the closed files, so any
+  signed-in session that names the space gets the same answer.
 - **SERVER-37.** A `fault` result names no cause to a caller, because the
   cause may depend on data the caller cannot read
   ([LABEL-33](08-labels-and-policy.md#observations)). The cause goes to the
@@ -483,7 +552,9 @@ relies on are taken outside the code they measure:
 - **SERVER-40.** Counts, phases, fuel, and timings are available to an
   authenticated operator. They are never sent to a session and never visible
   to pattern code
-  ([LABEL-34](08-labels-and-policy.md#observations)).
+  ([LABEL-34](08-labels-and-policy.md#observations)). `GET /health` tells
+  anyone how many fenced spaces wait for another attempt to open them
+  (SERVER-64), and how many are damaged. It names no space and no cause.
 - **SERVER-41.** A log line or a metric holds identifiers and counts. It
   holds no field value of any row.
 
@@ -774,16 +845,28 @@ relies on are taken outside the code they measure:
   row values; switching `background_catchup` to `budgeted` refreshes a
   shared parked hub during idle capacity without exceeding `T-SERVER-2`
   fairness bounds and returns the hub's memory to zero on re-park.
-- **T-SERVER-19. A failed turn.** An event is sent while its space cannot
-  write its journal. It gets `busy`, and when the cause has passed the same
-  event commits once. Another event fails after its commit. It gets `busy`,
-  and when the space has reopened the same event gets the outcome of the
-  first commit, with no second batch. While a space is fenced, each kind of
-  request is told to try again. A space whose recovery checks keep failing
-  stays fenced, and one that SQLite reports as damaged is not tried again. A
-  rule whose source failed after its commit fires once when the source has
-  reopened, and a rule that waits for its budget keeps its principal when an
-  unrelated space reopens.
+- **T-SERVER-19. A failed turn.** An event is sent while its space cannot write
+  its journal. It gets `busy`, and when the cause has passed the same event
+  commits once. Another event fails after its commit. It gets `busy`, and when
+  the space has reopened the same event gets the outcome of the first commit,
+  with no second batch. While a space is fenced, each kind of request is told to
+  try again. A space whose recovery checks keep failing stays fenced, and one
+  that SQLite reports as damaged is not tried again and asks its clients to wait
+  longer and longer, up to five minutes. A rule whose source failed after its
+  commit fires once when the source has reopened, and a rule that waits for its
+  budget keeps its principal when an unrelated space reopens. A session asks for
+  a space whose database file cannot be opened. It is told to try again, and
+  keeps its other spaces. Twenty sessions that ask for it cause one attempt for
+  each delay. A page that lists a value of that space with others shows the
+  others, and shows that value when the space has reopened. An event that stores
+  a reference to an instance there commits meanwhile, and one that reads a value
+  there gets `busy`. A page offers to make something where the person's home has
+  none. While the home cannot be opened, the page offers nothing, the event that
+  would make it gets `busy`, and an event that does not read the home commits.
+  After the home has reopened, the same event finds what the home has and makes
+  nothing. An event of a `once` call that reads the home is sent then, with
+  nobody connected in between. A call from another space whose verb reads the
+  caller's home gets its outcome then too, without being sent again.
 
 ## Interfaces to other modules
 

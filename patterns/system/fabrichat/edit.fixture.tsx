@@ -17,9 +17,9 @@ import {
   submit,
 } from "./rows.tsx";
 
-const open = handler<{ index: number; draft: string }, Chat>(
-  ({ index, draft }, s) => {
-    s.draft = draft;
+const open = handler<{ index: number; text: string }, Chat>(
+  ({ index, text }, s) => {
+    s.revision = text;
     s.editing = s.messages.at(index);
   },
 );
@@ -39,6 +39,6 @@ export const Edits = pattern((s: PatternState<Chat>) => ({
   retitleThread: retitleThread(s),
   complete: complete(s),
   editing: s.editing?.stamp,
-  draft: s.draft,
+  revision: s.revision,
   rows: s.messages.map((m) => ({ edited: m.edited })),
 }));

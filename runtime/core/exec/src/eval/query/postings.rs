@@ -213,6 +213,7 @@ impl Evaluator<'_> {
             row_bytes: 0,
             unavailable: vec![],
             positions: Default::default(),
+            writes: Default::default(),
             display: None,
         };
         let (params, _) = read.parameters(id, query, arguments)?;

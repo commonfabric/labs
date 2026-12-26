@@ -87,9 +87,11 @@ a developer machine the suites build as `bin/cf` and Cargo run by hand do, and
 share what they compile.
 
 A change reaches each of these as it reaches the Deno counterpart. A Deno test
-or a pattern test is reached by its own file, with the two exceptions below, and a Rust test by the files it is
-written in: those of the module it is in, or of the nearest module around it
-that has files of its own. `modulesOf()` in `base/ci/src/cargo/modules.ts` finds
+or a pattern test is reached by its own file, with the two exceptions below. A
+Rust test is reached by the files it is written in, and most integration tests
+by more, as the next paragraph says. The files a test is written in are those of
+the module it is in, or of the nearest module around it that has files of its
+own. `modulesOf()` in `base/ci/src/cargo/modules.ts` finds
 those from the target's root by the rules rustc follows, for the forms the
 runtime's crates use: inline modules, `path` attributes, and files
 `include!("…")` pastes in. It throws at topology load for any other form, naming
@@ -100,7 +102,25 @@ file holding tests none of its target's recorded tests is written in, such as a
 new test module, makes the target's cheapest recorded test mandatory where
 nothing else of it is, so that the target runs and its tests nothing has
 recorded with it. A change to another file of a Rust target, such as one holding
-no tests, makes none of its tests mandatory. `cargo fmt`, like `deno fmt` and
+no tests, makes none of its tests mandatory by this rule.
+
+A crate's integration tests, the targets in its `tests/`, are written in none of
+the files they test, so `integrationReach()` in `tasks/test-topology/cargo.ts`
+declares what reaches them. A change to a file of the crate makes all its
+integration tests mandatory, and so does a change to a file of the target that
+lies outside the crate. A Markdown file, an example, a benchmark and the root
+file of another integration test do not. The crates in `SLOW_CRATES`, whose
+integration tests would take a lane more than a minute, are left out: their
+tests are chosen by score, and `deno task test-gap` lists those that a pull
+request does not run. A crate that depends on the changed one is not reached,
+with the exception that `TESTED_FROM` names. The tests of the plan generator,
+`runtime/core/testgen`, test the verifier and the reference interpreter, so a
+change to `runtime/core/verify` or `runtime/core/reference`, or to the
+declaration of the operations that the generator reads, makes them mandatory
+too. No declaration covers a crate's unit tests, so the first rule alone
+decides which of them are mandatory.
+
+`cargo fmt`, like `deno fmt` and
 `deno lint`, is reached by no path. The two clippy checks over the whole
 workspace are reached by its Rust files, manifests, lockfile and toolchain, so a
 pull request that changes any of them runs both. The third,
@@ -111,7 +131,8 @@ the crates it builds and those they depend on by path, and the size budget and
 the ABI's two builds by the lockfile and the toolchain too. Two tests of the
 pattern language start the compiler: `compare.test.ts` compares what it refuses
 with a record, and `table-parity.test.ts` compares its table with the
-declarations. A change to the compiler's crates, or to another file that
+declarations, and the verifier's component names with those that the browser
+has. A change to the compiler's crates, or to another file that
 `native.ts` names for the test, reaches them as well. Beyond what a change
 reaches, each is chosen by its history, like any other test. A package's own
 unit suite leaves out the files `native.ts` claims, so a member whose tests all
@@ -607,9 +628,9 @@ deno task test-gap [--dry-run] [--base <ref>] [--seconds <n>]
 A pull request's lanes run the units the change edits, whatever the
 topology maps the change onto, and `DISCRETIONARY_SECONDS` of tests chosen by
 score. A test that imports a changed module, or a Rust test program built from a
-changed crate, is in none of those unless its score chose it, so the first run
-to try it can be the one on the default branch. This command runs such tests on
-a workstation, before the pull request exists. `--dry-run` prints what it would
+changed crate, is in none of those unless a declaration of the topology or its
+score chose it, so the first run to try it can be the one on the default branch.
+This command runs such tests on a workstation, before the pull request exists. `--dry-run` prints what it would
 run and runs nothing.
 
 It works in three steps.

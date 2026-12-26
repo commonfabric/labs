@@ -14,18 +14,28 @@ import {
   attachSession,
   sessionAnchor,
 } from "../../client/src/trusted/interaction.ts";
+import { decodeDelegation, DeviceKey } from "../../client/src/identity/mod.ts";
 
-/** Returns the persisted byte fields after checking their representation. */
+/** Where a page stores a device with a seed, and one with a held key. */
+export const deviceKeys = ["cf.row.device.v1", "cf.row.device.v2"] as const;
+
+/**
+ * Returns the persisted fields after checking that they hold no seed, and that
+ * an older build finds an expired link in their place.
+ */
 export async function savedDevice(storage: object) {
-  const data = await binaryRecords(storage).read("cf.row.device.v1");
+  const [older, data] = await binaryRecords(storage).readAll(deviceKeys);
   if (
-    !isPlainObject(data) || !recordBytes(data.deviceSeed) ||
+    !isPlainObject(older) || older.held !== true ||
+    !Array.isArray(older.chain) || !recordBytes(older.chain[0]) ||
+    decodeDelegation(older.chain[0]).expires !== 1n || !isPlainObject(data) ||
+    "deviceSeed" in data ||
     typeof data.principal !== "string" || !Array.isArray(data.chain) ||
     data.chain.length !== 1 || !recordBytes(data.chain[0])
   ) throw new Error("Invalid device");
   return {
     principal: data.principal,
-    deviceSeed: data.deviceSeed,
+    deviceKey: DeviceKey.restore(data.deviceKey).record,
     chain: [data.chain[0]],
   };
 }

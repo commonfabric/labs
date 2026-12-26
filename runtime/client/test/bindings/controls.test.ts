@@ -3,7 +3,7 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { rowPath } from "../../src/address/mod.ts";
-import { avatarSource, linkPath } from "../../src/bindings/controls.ts";
+import { linkPath } from "../../src/bindings/controls.ts";
 import { componentBindings } from "../../src/bindings/mod.ts";
 import { didFromDigest } from "@commonfabric/identity/peer";
 import { makeWriter } from "../../src/render/sinks.ts";
@@ -91,25 +91,6 @@ describe("controls", () => {
         )
           .write({ name: "invalid" }),
       ).toBe(false);
-    }
-  });
-
-  it("accepts HTTPS and local images and refuses active or ambiguous sources", () => {
-    expect(avatarSource("/faces/one.png")).toBe("/faces/one.png");
-    expect(avatarSource(origin + "/face")).toBe(origin + "/face");
-    for (
-      const src of [
-        "",
-        "data:image/svg+xml,<svg/>",
-        "javascript:bad",
-        "https://user@shop.example/image",
-        "https:///shop.example",
-        "//other.example",
-        "/\\bad",
-        "/bad\ninput",
-      ]
-    ) {
-      expect(avatarSource(src)).toBeUndefined();
     }
   });
 

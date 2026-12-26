@@ -241,8 +241,8 @@ fn fill(
     let directory = site.index.id >= DIRECTORY_BASE;
     let (mut numbered, mut rows) = (Vec::new(), 4096);
     loop {
-        // Identifiers are in no order, so between the numbers of a long list
-        // nearly each of them can change a page of its own.
+        // Identifiers can be scattered throughout the index, so nearly
+        // every new number can change a page of its own.
         match store.write(|w| w.number_text_rows(relation, &numbered, directory, rows)) {
             Err(Error::WalBudgetExceeded) if rows > 1 => rows /= 2,
             last => match last? {
@@ -1991,12 +1991,12 @@ pub(crate) mod tests {
         store
     }
 
-    /// Everything that an index stores for its rows, apart from how FTS5
-    /// divides its postings.
+    /// The row numbers, sequence, membership, parts and statistics of the index.
     fn entries(path: &std::path::Path) -> Vec<Vec<String>> {
         let db = rusqlite::Connection::open(path).unwrap();
         [
             "SELECT n||' '||hex(id) FROM search_rows ORDER BY n",
+            "SELECT CAST(seq AS TEXT) FROM sqlite_sequence WHERE name='search_rows'",
             "SELECT idx||' '||n||' '||part||' '||existence||' '||hex(position)
              FROM search_members ORDER BY idx,n",
             "SELECT part||' '||idx||' '||hex(vals) FROM search_parts ORDER BY part",
@@ -2033,8 +2033,7 @@ pub(crate) mod tests {
             (site, rows)
         };
 
-        // The numbers and the entries of a row were written together, row by
-        // row in the order of the identifiers.
+        // The reference walk numbers and indexes each row in identifier order.
         let path = dir.path().join("expected");
         let mut expected = unindexed(&path, &plan, 300);
         let (site, rows) = begin(&mut expected);
@@ -2170,7 +2169,7 @@ pub(crate) mod tests {
                 .unwrap();
         assert!((1..=4).contains(&(store.wal_budget_rollbacks() - before)));
         assert!(!sites.sites[&plan.header.lineage][&QUERY].scan_only);
-        assert_eq!(entries(&path)[1].len(), 12);
+        assert_eq!(entries(&path)[2].len(), 12);
         assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
     }
 

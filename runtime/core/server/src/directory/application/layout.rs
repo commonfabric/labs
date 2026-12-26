@@ -5,7 +5,7 @@
 
 use crate::{
     plans::verified::{Declared, SpacePlans},
-    protocol::ReasonClass,
+    protocol::{ReasonClass, Unsupported},
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{client::ConfirmedRow, upgrade::missing_defaults};
@@ -203,7 +203,7 @@ impl Layout {
                     ),
                 );
             }
-            return Err(ReasonClass::Unavailable);
+            return Err(ReasonClass::Unsupported(Unsupported::Tables));
         }
         Ok(table)
     }
@@ -221,8 +221,8 @@ fn field_name(lock: Option<&[u8]>, relation: RelationId, field: FieldId) -> Stri
     name().unwrap_or_else(|| format!("field {} of relation {}", field.0, relation.0))
 }
 
-/// Gives rows of the store the fields that `plan` declares. A field that the
-/// table no longer has takes its default. Without one, a view shows the rest
+/// Gives rows of the store exactly the fields that `plan` declares. A field that
+/// the table no longer has takes its default. Without one, a view shows the rest
 /// of the row, and a handler that reads the row whole is refused.
 pub(super) fn fit_earlier_plan(
     plan: &ExecutablePlan,
@@ -234,6 +234,12 @@ pub(super) fn fit_earlier_plan(
     for ConfirmedRow { relation, row } in rows {
         let relation = *relation;
         let def = &plan.relations[&relation];
+        // A row on a branch comes from the log. It can have fields that neither
+        // `plan` nor the table has any more.
+        let known = |id: &u32| def.fields.contains_key(&FieldId(*id));
+        row.fields.retain(|id, _| known(id));
+        row.field_labels.retain(|id, _| known(id));
+        row.reference_labels.retain(|id, _| known(id));
         let table = tables.entry(relation).or_insert_with(|| {
             let key = RelationKey {
                 lineage: plan.header.lineage,
@@ -244,10 +250,6 @@ pub(super) fn fit_earlier_plan(
         let Some(table) = table else {
             continue;
         };
-        let known = |id: &u32| def.fields.contains_key(&FieldId(*id));
-        row.fields.retain(|id, _| known(id));
-        row.field_labels.retain(|id, _| known(id));
-        row.reference_labels.retain(|id, _| known(id));
         let has = |id| table.contains(&id) || row.field_labels.contains_key(&id);
         let missing = missing_defaults(plan, relation, has)
             .map_err(|_| Error::Format("Invalid default of an earlier plan"))?;
@@ -307,6 +309,26 @@ mod tests {
     }
 
     #[test]
+    fn a_historical_row_loses_a_retired_field_and_its_labels_even_when_the_table_matches() {
+        let plan = fixture();
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_plan(&plan).unwrap();
+        let classes = LabelStore::open(&store).unwrap();
+        let mut row = commonfabric_core_store::image::Row::default();
+        row.fields.insert(KEY.0, Value::Int(7));
+        row.field_labels.insert(KEY.0, 1);
+        let expected = row.clone();
+        row.fields.insert(OTHER.0, Value::Ref([3; 32]));
+        row.field_labels.insert(OTHER.0, 2);
+        row.reference_labels.insert(OTHER.0, Default::default());
+        let mut rows = [ConfirmedRow { relation: REL, row }];
+        store
+            .read(|s| fit_earlier_plan(&plan, s, &classes, &mut rows))
+            .unwrap();
+        assert_eq!(rows[0].row, expected);
+    }
+
+    #[test]
     fn a_value_for_a_removed_field_is_dropped_by_name() {
         let earlier = with_field();
         let layout = layout(&fixture(), &earlier);
@@ -349,7 +371,8 @@ mod tests {
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
         for _ in 0..2 {
             let refused = layout.fit(def, &mut row, class, |_| None, &reported);
-            assert_eq!(refused.unwrap_err(), ReasonClass::Unavailable);
+            let expected = ReasonClass::Unsupported(Unsupported::Tables);
+            assert_eq!(refused.unwrap_err(), expected);
         }
         // The log names the field once, however often a client tries.
         let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);

@@ -3,7 +3,12 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { PendingEventsStore } from "../src/host/pending-events.ts";
-import { parseDid, SigningKey, welcomeStatement } from "../src/identity/mod.ts";
+import {
+  DeviceKey,
+  parseDid,
+  SigningKey,
+  welcomeStatement,
+} from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import {
   RowClientHost,
@@ -945,6 +950,49 @@ describe("D52 session-bound interactions", () => {
     transport.close();
   });
 
+  it("asks for a later attempt, on the same connection, while a space cannot be opened", async () => {
+    const peer = sharedSocket();
+    const { transport, sent, event, closed } = peer;
+    const delays: unknown[] = [];
+    const failures: Error[] = [];
+    transport.listen({
+      connected() {},
+      receive() {},
+      fail: (error) => failures.push(error),
+      busy: (request, retryAfterMs) =>
+        delays.push([request.clientEventId, retryAfterMs]),
+    });
+    const lookup = () => {
+      const request = decodeResolution(sent.at(-1)!);
+      if (request.kind !== "resolve") throw new Error("Missing lookup");
+      return request.requestId;
+    };
+    const first = decodeClientMessage(event);
+    if (first.kind !== "event") throw new Error("Missing event");
+    const second = { ...first, clientEventId: bytes(32, 2).toHex() };
+    transport.send(event);
+    transport.send(encodeMessage(second));
+    peer.deliver(encodeResolution({
+      kind: "resolved",
+      seq: 1n,
+      requestId: lookup(),
+      result: { kind: "unavailable", retryAfterMs: 250 },
+    }));
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(delays).toEqual([
+      [first.clientEventId, 250],
+      [second.clientEventId, 250],
+    ]);
+    expect([closed(), failures, sent.length]).toEqual([false, [], 1]);
+
+    transport.send(event);
+    expect(sent).toHaveLength(2);
+    resolved(peer, lookup());
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(decodeSigned(sent[2]).kind).toBe("event");
+    transport.close();
+  });
+
   it("closes the invitation handshake with its represented socket", async () => {
     const peer = sharedSocket(true);
     const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
@@ -1351,6 +1399,37 @@ describe("D52 session-bound interactions", () => {
     expect(verify(review, binding, publicKey, space)).toBe(true);
   });
 
+  it("CLIENT-112 sends the arguments that a device key signed after the caller reuses their buffer", async () => {
+    const { key, publicKey, binding, space, target } = fixture();
+    const device = (await DeviceKey.generate())!;
+    const reused = bytes(5, 1);
+    const signing = signInvocation(
+      {
+        kind: "event",
+        instance: target.instance.toHex(),
+        handler: 1,
+        arguments: reused,
+        sessionValues: bytes(0),
+        createdAtMs: 50,
+        clientEventId: bytes(32, 4).toHex(),
+        space: parseDid(key.did)!.toHex(),
+        planHash: space.planHash.toHex(),
+        dependencies: [],
+      },
+      publicKey,
+      binding,
+      device,
+      3n,
+      0,
+    );
+    reused.fill(2);
+
+    const event = decodeSigned(await signing);
+    if (event.kind !== "event") throw new Error("Missing event");
+    expect(event.arguments).toEqual(bytes(5, 1));
+    expect(verify(event, binding, device.publicKey, space)).toBe(true);
+  });
+
   it("CLIENT-112 re-signs the logical event on reconnect with its dependencies intact", () => {
     const { key, publicKey, binding, space, target } = fixture();
     const request = {
@@ -1753,10 +1832,11 @@ describe("D52 session-bound interactions", () => {
     expect(verify(event, binding, publicKey, space)).toBe(true);
     const delivery = {
       expected: review,
-      renderedAtMs: 10n,
-      validityMs: binding.welcome.renderValidityMs,
+      renderedAtMs: 5n,
+      validUntilMs: 10n + binding.welcome.renderValidityMs,
       actsFor: false,
     };
+    expect(checkDelivery(delivery, review, 4n, current)).toBe("invalid");
     expect(checkDelivery(delivery, review, 110n, current)).toBe("valid");
     expect(checkDelivery(delivery, review, 111n, current)).toBe("stale-render");
     expect(checkDelivery(delivery, { ...review, renderSeq: 6n }, 110n, current))

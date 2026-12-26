@@ -30,6 +30,9 @@ JSON object into the `providers` list of a
 [harness profile](../../runtime/core/harness/cf-harness/README.md#a-fabric-provider).
 The home is private to you, so the provider opens there only when the profile's
 `ceiling` names you, and the gateway's `service` label has to admit that ceiling.
+`cf-harness config person` sets both, and `cf-harness config init --fabric FILE`
+does so in new files. What the agent reads of your data then goes to the
+gateway's model provider, unless its label excludes the provider.
 The object names the agent's key and link by path. Keep the personal key out
 of the agent's environment. Run the command again to renew the link; the
 provider entry stays valid while the port and the deployment are the same.
@@ -59,6 +62,9 @@ owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
+A home can have one collection of instances (`Members`) in each state that its
+space shares. Setup refuses an entry with a second one in the same state, or
+with one per person or session, and names the field before it makes the space.
 `cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
 source bundled with the CLI.
 
@@ -399,7 +405,11 @@ cf read "$app/count"
   server offering `lock-edits`. Apply the decisions once before starting
   `--watch`. The server still checks upgrade compatibility.
   A decision about a request in `relations` also applies to its site,
-  handlers, view, export and policy.
+  handlers, view, export and policy. A decision about an `interface:` name in
+  `exports`, which stands for the type of an `InstanceRef` or another contract,
+  also applies to the contract's verbs and policies. An update that changes only
+  one of these names needs no decision about it. They count apart from the other
+  names in `exports`, because neither can continue the other.
 
   For example, if `principal` replaces `profile` with a different meaning,
   preview and commit the retirement with the same flags. Substitute the
@@ -677,7 +687,11 @@ can be sent back unchanged. The Rust client returns such text as
     With `"labeled":true`, each `update` edit also has its `row_label` and
     `field_labels`, and `view_labels` lists the labels of whole views. Labels
     and names cannot be combined. `"compact":true` leaves out the hex
-    `projection`, `identifiers` and `labels`.
+    `projection`, `identifiers` and `labels`. Every window has the `plan_hash`
+    of the plan that numbers its fields.
+    A follow beyond the 48th uses a further session on the same connection. A
+    later request cannot use the row IDs that such a follow receives. Use the
+    row's full address.
   - `resolve` and `describe` take an `address`. `read_row` reads the row at an
     `address` that this connection has received. `lineage` and `initial_release`
     take a `space` and a `lineage`: the first returns the installed plan and
@@ -713,7 +727,8 @@ can be sent back unchanged. The Rust client returns such text as
     a write, `journaled` says whether the server may have received it. When it is
     `true`, look up the `event` with `outcome` before you retry. When it is
     `false`, nothing was sent. `journal` is `used`, `unknown` or `pending` when
-    the journal refused the event ID.
+    the journal refused the event ID. `connected` says whether the session
+    still has its connection, which means that only this request failed.
   - A `question` has a `kind`, a `challenge` and `terms`. Answer it with
     `{"id":ID,"op":"answer","challenge":"CHALLENGE","confirmed":true}`, using the
     ID of the request. Any other answer declines, and so does closing stdin.
@@ -727,8 +742,11 @@ can be sent back unchanged. The Rust client returns such text as
     outstanding event IDs with `outcome` before retrying a write.
   - `cf session --recover` replaces a lost connection instead. It requires a
     pinned deployment. It starts without a connection and writes a line with ID 0
-    and the status `ready`. `connect` opens a new connection. Each connection
-    reads the key and delegation files again.
+    and the status `ready`. `connect` opens a new connection, and every follow
+    is interrupted and continues there. With `"keep":true`, it uses the connection
+    that the session has, and opens one only if there is none. Use it to learn
+    whom the session acts as. Each connection reads the key and delegation files
+    again.
     After a loss, the session makes one attempt to connect if there is a follow
     to reopen or a request to run again. If that fails, or nothing needs the
     connection, it waits for the next request or `connect`. It does not retry on
@@ -736,7 +754,13 @@ can be sent back unchanged. The Rust client returns such text as
     A read that was cut off runs once more, and so does a write that was not
     journaled. `call_reviewed`, `read_row` and `replay` do not. A follow sends the status
     `interrupted`, then a new first window when the connection is back. The same
-    happens when the host reads so slowly that a follow misses changes.
+    happens when the host reads so slowly that a follow misses changes, when the
+    server is `busy`, and when `cf` cannot decode a window. The `error` of the
+    `interrupted` line has `connected`, as a failed line does.
+    When a pattern is updated, a follow of its view continues with a new first
+    window, whose `plan_hash` is the new plan's. A line with `"failed":true` ends
+    the follow. Its `error` says why, for example that the server refuses the view
+    or no longer has it.
   - `cf session --relay-review` adds `call_reviewed`, for an action that needs a
     person's decision, such as granting access to a space. It takes the fields of
     `call` and a `surface`, `native` or `terminal`. The session writes a
@@ -941,6 +965,25 @@ confirmation prevents submission.
 - `name SPACE NAME ENTITY` assigns a name to a row address or hex ID.
   `unname SPACE NAME` removes it. `names SPACE` lists names.
 
+## Verify signed records
+
+These commands read standard input and need no key, server or connection. They
+print a reply with the status `verified`, or a refusal of class `invalid`. They
+do not decide whether to accept what was signed.
+
+- `cf verify description AUTHORITY DEPLOYMENT` reads the JSON that a server
+  returns at `/.well-known/cf-server`, up to 1 MiB. It checks that the
+  deployment with that DID signed it for that host and port. The reply holds the
+  `description` without its signature.
+- `cf verify releases` reads a stream of JSON listings. A listing has a `space`,
+  a `lineage`, a `publisher`, the hex statement in `release`, and any earlier
+  statements in `history`, oldest first.
+  Each statement must follow the one before it, and `publisher` must have signed
+  the last. The delegations of every statement must hold now. The reply has a
+  `listings` entry for each, with its `statements`. Each statement has its
+  `delegations`, whose `scope` has the form that `--grant-scope` takes. If one
+  listing does not verify, the command returns none.
+
 ## Delegation
 
 `delegation issue HOME DID --out FILE [--expires MS] [--acts-for]
@@ -1048,3 +1091,4 @@ succeeds.
 | 14 | Fresh gesture required |
 | 15 | Incomplete: `wake-followers` left a follower that is not `current` |
 | 20–29 | Classified refusal, in order from 20 through 29, `invalid`, `not-found`, `expired`, `dependency`, `handler`, `policy`, `guard`, `evidence`, `budget`, `unavailable` |
+| 30–32 | Classified refusal, in order from 30 through 32, `role`, `session`, `unsupported`. The `detail` states the needed role, `ended` or `scope`, or what the server cannot do yet |

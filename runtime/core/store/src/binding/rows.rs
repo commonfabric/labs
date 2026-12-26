@@ -271,8 +271,8 @@ impl Snapshot<'_> {
 
     /// Reads a bounded batch of the rows with these entry numbers, in the order of
     /// the numbers, with the last number that it looked at. Returns `None` if no
-    /// number is left. An index appends entries in this order, while the
-    /// identifiers of its rows are in no order of their own.
+    /// number is left. An index appends entries in this order, which can
+    /// differ from identifier order.
     pub fn text_backfill(
         &self,
         relation: RelationKey,
@@ -283,12 +283,14 @@ impl Snapshot<'_> {
         // The numbers of all relations are one sequence. A long list reads those
         // between its first and its last one and passes over the others. The few
         // numbers of a short list can lie far apart, so it looks up its own.
+        // Vector indexes share this sequence and can use shorter keys. Count
+        // every number toward the bound, but only look up possible row IDs.
         let sql = if numbers.few {
-            "SELECT n, relation, id FROM search_rows
+            "SELECT n, CASE WHEN length(id) = 32 THEN id END FROM search_rows
              WHERE relation = ?1 AND +n > ?2 AND +n <= ?3 ORDER BY +n LIMIT ?4"
         } else {
-            "SELECT n, relation, id FROM search_rows
-             WHERE n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
+            "SELECT n, CASE WHEN relation = ?1 AND length(id) = 32 THEN id END
+             FROM search_rows WHERE n > ?2 AND n <= ?3 ORDER BY n LIMIT ?4"
         };
         let numbers = self.db.query(
             sql,
@@ -298,13 +300,7 @@ impl Snapshot<'_> {
                 numbers.last,
                 Self::NUMBERS
             ],
-            |raw| {
-                Ok((
-                    raw.get::<_, i64>(0)?,
-                    raw.get::<_, u32>(1)?,
-                    raw.get::<_, [u8; 32]>(2)?,
-                ))
-            },
+            |raw| Ok((raw.get::<_, i64>(0)?, raw.get::<_, Option<[u8; 32]>>(1)?)),
         )?;
         let Some(&(mut through, ..)) = numbers.last() else {
             return Ok(None);
@@ -315,10 +311,8 @@ impl Snapshot<'_> {
         );
         let mut rows = Vec::new();
         let mut bytes = 0;
-        for (number, numbered, id) in numbers {
-            if numbered != relation.relation.0 {
-                continue;
-            }
+        for (number, id) in numbers {
+            let Some(id) = id else { continue };
             self.db.scan(&sql, [id], |raw| {
                 let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
                 bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
@@ -2196,15 +2190,16 @@ mod tests {
         db.batch(&schema.create_table(&table))?;
         db.batch("CREATE TABLE search_rows (n INTEGER PRIMARY KEY, relation INTEGER, id BLOB)")?;
         for id in 1..=12u8 {
-            // The numbers run against the identifiers, and another relation has
-            // every second one.
+            // Another relation interleaves its numbers. Vector indexes
+            // contribute short keys under both relation numbers.
             let number = 100 - 2 * i64::from(id);
-            for (number, relation) in [(number, 1), (number + 1, 2)] {
-                db.execute(
-                    "INSERT INTO search_rows VALUES (?,?,?)",
-                    params![number, relation, [id; 32]],
-                )?;
-            }
+            let key = [id; 32];
+            let other = if id <= 5 { &key[..8] } else { &key[..] };
+            let relation = if id == 5 { 1 } else { 2 };
+            db.execute(
+                "INSERT INTO search_rows VALUES (?,1,?), (?,?,?)",
+                params![number, key, number + 1, relation, other],
+            )?;
             db.execute(
                 &format!(
                     "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
@@ -2228,7 +2223,7 @@ mod tests {
         assert_eq!((range.after, range.last, range.few), (75, 98, true));
         // A long list looks at the numbers from 76 to 98, a short one at its own.
         // Neither reads a row that follows the bound.
-        for (few, looked) in [(false, 23), (true, 12)] {
+        for (few, looked) in [(false, 23), (true, 13)] {
             let batch = |after| {
                 let numbers = TextNumbers {
                     after,

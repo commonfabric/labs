@@ -11,12 +11,17 @@ import {
   sessionSocket,
   socketWelcome,
 } from "../host/transport.ts";
+import { SigningQueue } from "../host/signing-queue.ts";
 import {
   saveOutcomeQuery,
   signInvocation,
   signSave,
 } from "../trusted/interaction.ts";
-import { didFromDigest, type SigningKey } from "../identity/mod.ts";
+import {
+  didFromDigest,
+  type SessionKey,
+  type SigningKey,
+} from "../identity/mod.ts";
 import {
   type Bytes,
   type Column,
@@ -100,7 +105,8 @@ export class RowUnavailable extends Error {
  * or the space is moving or waking. The same request can succeed later.
  */
 export class DirectoryBusy extends Error {
-  constructor() {
+  /** `retryAfterMs` is the delay that the server named, if it named one. */
+  constructor(readonly retryAfterMs?: number) {
     super("Directory busy");
   }
 }
@@ -108,7 +114,7 @@ export class DirectoryBusy extends Error {
 /** Returns the error for a view that the server refused or cannot serve yet. */
 function refusedView(refusal: RefusalMessage) {
   return refusal.reason === "busy"
-    ? new DirectoryBusy()
+    ? new DirectoryBusy(refusal.retryAfterMs)
     : unavailable("View unavailable", refusal);
 }
 
@@ -262,7 +268,7 @@ async function bootstrap(base: string, token: string, planHash?: string) {
 /** One request namespace and ordered transcript for an authenticated session. */
 interface Transcript {
   devicePrincipal?: string;
-  sequence: bigint;
+  readonly signing: SigningQueue;
   readonly pendingEvents: Set<string>;
   readonly messages: Delivery[];
   readonly rooms: Set<(message: PresenceMessage) => void>;
@@ -280,10 +286,11 @@ type Uncertain =
 /** A space on a deployment session, with its own verified signing coordinates. */
 export class RowDriver {
   readonly #connection: Connection;
+  #preparing = 0;
   readonly #welcome?: Welcome;
   readonly #space: string;
   readonly #root?: Root;
-  readonly #key: SigningKey;
+  readonly #key: SessionKey;
   #reserved?: { instance: string; planHash: string };
   #spaceKey?: Bytes;
   #lookup?: Promise<void>;
@@ -293,7 +300,7 @@ export class RowDriver {
   private constructor(
     connection: Connection,
     space: string,
-    key: SigningKey,
+    key: SessionKey,
     welcome?: Welcome,
     root?: Root,
     transcript?: Transcript,
@@ -309,7 +316,7 @@ export class RowDriver {
     }
     this.#root = root;
     this.#transcript = transcript ?? {
-      sequence: 0n,
+      signing: new SigningQueue(),
       pendingEvents: new Set(),
       messages: [],
       rooms: new Set(),
@@ -557,7 +564,9 @@ export class RowDriver {
   async spaceInstance() {
     if (this.#reserved) return this.#reserved.instance;
     const target = await this.resolve(this.#reservedAddress());
-    if (target.kind === "unavailable") throw new DirectoryBusy();
+    if (target.kind === "unavailable") {
+      throw new DirectoryBusy(target.retryAfterMs);
+    }
     if (
       target.kind !== "found" || target.space !== this.#space ||
       target.target.kind !== "instance"
@@ -764,7 +773,7 @@ export class RowDriver {
 
   /** Releases a subscription without waiting for an acknowledgment. */
   unsubscribe(subId: number) {
-    this.#send({ kind: "unsubscribe", subId });
+    this.#post({ kind: "unsubscribe", subId });
   }
 
   /** Builds a retryable invocation with a fixed creation time and event ID. */
@@ -798,7 +807,7 @@ export class RowDriver {
 
   /** Sends a room operation or requests a fresh text baseline. */
   editor(request: EditorRequest) {
-    this.#send(request);
+    this.#post(request);
   }
 
   /** Builds a retryable versioned edit with ordinary event identity. */
@@ -809,6 +818,11 @@ export class RowDriver {
   /** Invokes a fresh gesture using the executable that supplied its binding. */
   call(handler: number, args: Bytes, options: CallOptions = {}) {
     return this.invoke(this.event(handler, args, undefined, options));
+  }
+
+  /** Whether an event or a save waits here for the space's key or a plan. */
+  get holdsWrites(): boolean {
+    return this.#preparing > 0;
   }
 
   /** Returns the full receipt or admission response for this event. */
@@ -892,16 +906,13 @@ export class RowDriver {
     }
   }
 
-  /** Looks up a main invocation on any session of its principal. */
+  /**
+   * Looks up a main invocation on any session of its principal, and waits
+   * while its space cannot answer.
+   */
   async queryOutcome(event: Uncertain) {
-    // The lookup envelope has no branch scope. The same ID can exist on main.
-    if (event.branch !== undefined) {
-      throw new Error(
-        "Retry the original branch event to retrieve its receipt",
-      );
-    }
     while (true) {
-      const answer = await this.#askOutcome(event);
+      const answer = await this.askOutcome(event);
       if (answer.kind !== "busy") return answer;
       await this.#pause(answer.retryAfterMs);
     }
@@ -929,7 +940,17 @@ export class RowDriver {
     }
   }
 
-  async #askOutcome(event: Uncertain) {
+  /**
+   * Looks up a main invocation once. The answer is `busy`, with the time to ask
+   * again, while its space cannot answer.
+   */
+  async askOutcome(event: Uncertain) {
+    // The lookup envelope has no branch scope. The same ID can exist on main.
+    if (event.branch !== undefined) {
+      throw new Error(
+        "Retry the original branch event to retrieve its receipt",
+      );
+    }
     const requestId = this.#nextRequest();
     const query = event.kind === "save"
       ? saveOutcomeQuery(requestId, event.space, event.clientEventId)
@@ -1032,7 +1053,13 @@ export class RowDriver {
 
   /** Closes the shared socket and all its sessions. */
   close() {
-    return this.#connection.close();
+    // The queue holds only the call that closes the socket. A shared
+    // connection waits for the queue, and must not wait for its own end.
+    const connection = this.#connection;
+    const queue = this.#signing;
+    if (!queue) return connection.close();
+    queue.run(() => void connection.close());
+    return connection.closed;
   }
 
   /** Reads complete windows in server order, advancing by the last row ID. */
@@ -1076,8 +1103,9 @@ export class RowDriver {
 
   /** Requires an acknowledged space operation before changing local state. */
   async #admin(handler: number, args: Bytes, evidence?: Bytes) {
-    // During pagehide a preview must send its discard before the shared
-    // transport closes. History has already resolved the reserved instance.
+    // During pagehide a preview's discard has to be under way before the
+    // shared transport is told to close, which then waits for its signature.
+    // History has already resolved the reserved instance.
     const instance = this.#reserved?.instance ?? await this.spaceInstance();
     const outcome = await this.call(handler, args, {
       instance,
@@ -1120,12 +1148,14 @@ export class RowDriver {
       { kind: "resolve", requestId, address, coordinates: true },
       (m) => m.kind === "resolved" && m.requestId === requestId ? m : undefined,
     );
+    const { result } = reply;
     if (!reply.spaceKey) {
-      throw new RowUnavailable("Space signing coordinates unavailable");
+      throw result.kind === "unavailable"
+        ? new DirectoryBusy(result.retryAfterMs)
+        : new RowUnavailable("Space signing coordinates unavailable");
     }
     this.bindSpaceKey(reply.spaceKey);
     this.#reservedPlan = reply.reservedPlan;
-    const { result } = reply;
     if (
       !instance && result.kind === "found" && result.space === this.#space &&
       result.target.kind === "instance"
@@ -1142,45 +1172,62 @@ export class RowDriver {
     return this.#connection.engine?.nextRequest() ?? this.#transcript.request;
   }
 
-  #send(request: Request, reviewedSpace = false) {
+  /** The order of signed messages, which every view of an engine shares. */
+  get #signing() {
+    const { engine } = this.#connection;
+    return engine ? engine.signing : this.#transcript.signing;
+  }
+
+  /**
+   * Sends a request in the session's order.
+   *
+   * @returns A promise only where the request waits for a signature.
+   */
+  #send(request: Request, reviewedSpace = false): void | Promise<void> {
     if (this.#transcript.failure) throw this.#transcript.failure;
     const binding = this.#connection.interaction(this.session);
+    const queue = this.#signing;
+    const send = (bytes: Bytes) => this.#connection.send(bytes, this.#welcome);
     if (request.kind === "event" || request.kind === "save" && !request.check) {
-      if (!binding || !this.#spaceKey || request.space !== this.#space) {
+      const spaceKey = this.#spaceKey;
+      if (!binding || !queue || !spaceKey || request.space !== this.#space) {
         throw new Error("Missing signing session or space key");
       }
       if (request.kind === "save") {
-        this.#connection.send(
-          signSave(
+        return queue.next(
+          (sequence) =>
+            signSave(request, spaceKey, binding, this.#key, sequence),
+          send,
+        );
+      }
+      const requestId = this.#nextRequest();
+      return queue.next(
+        (sequence) =>
+          signInvocation(
             request,
-            this.#spaceKey,
+            spaceKey,
             binding,
             this.#key,
-            this.#connection.engine?.nextSequence() ??
-              ++this.#transcript.sequence,
+            sequence,
+            requestId,
+            reviewedSpace,
+            !!this.#connection.engine,
           ),
-          this.#welcome,
-        );
-        return;
-      }
-      const bytes = signInvocation(
-        request,
-        this.#spaceKey,
-        binding,
-        this.#key,
-        this.#connection.engine?.nextSequence() ?? ++this.#transcript.sequence,
-        this.#nextRequest(),
-        reviewedSpace,
-        !!this.#connection.engine,
+        send,
       );
-      this.#connection.send(bytes, this.#welcome);
-      return;
     }
     if (reviewedSpace) throw new Error("Missing signed space session");
-    this.#connection.send(
-      encodeRequest({ ...request, session: this.session }),
-      this.#welcome,
-    );
+    const bytes = encodeRequest({ ...request, session: this.session });
+    return queue ? queue.run(() => send(bytes)) : send(bytes);
+  }
+
+  /**
+   * Sends a request that nothing waits for. Where the session ends before the
+   * request goes out, the transcript reports the end.
+   */
+  #post(request: Request) {
+    const sent = this.#send(request);
+    if (sent) sent.catch(() => {});
   }
 
   /** Matches window and resume deltas by both subscription and request. */
@@ -1238,25 +1285,33 @@ export class RowDriver {
     opening = false,
   ): Promise<T> {
     if (request.kind === "event" || request.kind === "save" && !request.check) {
-      const redeem = request.kind === "event" &&
-        request.handler === spaceVerbs.redeem && !request.planHash;
-      if (!this.#spaceKey || redeem && !this.#reservedPlan) {
-        this.#lookup ??= this.#coordinates(
-          redeem && request.kind === "event" ? request.instance : undefined,
-        ).finally(() => this.#lookup = undefined);
-        await this.#lookup;
-      }
-      if (request.kind === "event" && !request.planHash) {
-        const planHash = redeem
-          ? this.#reservedPlan
-          : request.instance === this.#reserved?.instance
-          ? this.#reserved.planHash
-          : (await this.describe(request.instance, request)).planHash;
-        request = { ...request, planHash };
+      this.#preparing++;
+      try {
+        const redeem = request.kind === "event" &&
+          request.handler === spaceVerbs.redeem && !request.planHash;
+        if (!this.#spaceKey || redeem && !this.#reservedPlan) {
+          this.#lookup ??= this.#coordinates(
+            redeem && request.kind === "event" ? request.instance : undefined,
+          ).finally(() => this.#lookup = undefined);
+          await this.#lookup;
+        }
+        if (request.kind === "event" && !request.planHash) {
+          const planHash = redeem
+            ? this.#reservedPlan
+            : request.instance === this.#reserved?.instance
+            ? this.#reserved.planHash
+            : (await this.describe(request.instance, request)).planHash;
+          request = { ...request, planHash };
+        }
+      } finally {
+        this.#preparing--;
       }
     }
     let index = opening ? 0 : this.#transcript.messages.length;
-    if (!opening) this.#send(request, reviewedSpace);
+    if (!opening) {
+      const sent = this.#send(request, reviewedSpace);
+      if (sent) await sent;
+    }
     while (true) {
       const message = await this.receive(index++);
       if (
@@ -1266,7 +1321,9 @@ export class RowDriver {
         message.subId === 0
       ) {
         if (opening) this.#connection.engine?.abandonFirst();
-        if (message.reason === "busy") throw new DirectoryBusy();
+        if (message.reason === "busy") {
+          throw new DirectoryBusy(message.retryAfterMs);
+        }
         throw unavailable("Request refused", message);
       }
       if (
@@ -1289,7 +1346,7 @@ export class RowDriver {
   static directory(
     socket: WebSocket,
     space: string,
-    key: SigningKey,
+    key: SessionKey,
     engine?: EngineSession,
     devicePrincipal?: string,
     authority?: string,

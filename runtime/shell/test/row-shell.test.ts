@@ -1,4 +1,7 @@
-import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
+import {
+  deviceKeys,
+  savedDevice,
+} from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 
@@ -14,6 +17,7 @@ import {
   RowUnavailable,
 } from "@commonfabric/lib-shell/row";
 import { interaction, type SignedDescription } from "@commonfabric/client";
+import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   coseToBeSigned,
@@ -35,6 +39,7 @@ import { bindSigningSocket } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
   descriptionStatement,
+  DeviceKey,
   parseDid,
   SigningKey,
   verifyChain,
@@ -47,6 +52,7 @@ import {
   sendRowAction,
   startRowShell,
 } from "../src/row/entry.ts";
+import { hasPendingInvitation } from "../src/row/join-link.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -63,10 +69,12 @@ import {
 import {
   describeRunnable,
   empty,
-  loadingNotice,
+  type LoadingNotice,
   registrationStatus,
+  whileLoading,
 } from "../src/row/panels.ts";
 import { previewExport } from "../src/row/pattern-history.ts";
+import { appearanceControl } from "../src/row/theme.ts";
 import { proposalEvent } from "../src/row/proposals.ts";
 import { deviceLogin, openEnrolledConnection } from "../src/row/sign-in.ts";
 import { installGlobals } from "./browser-globals.ts";
@@ -117,9 +125,20 @@ class Control {
     this.parentNode = undefined;
   }
 
+  setAttribute() {}
+
   querySelector() {
     return null;
   }
+
+  get isConnected() {
+    return this.parentNode !== undefined;
+  }
+}
+
+/** Finds a button of the join page by its label. */
+function joinButton(body: Control, label: string) {
+  return body.children.find((control) => control.textContent === label)!;
 }
 
 /** Installs a top-level shell document and a single replaceable history entry. */
@@ -263,7 +282,7 @@ async function endedPage(
     BigInt(Date.now() + 30 * 86_400_000),
     () => Promise.resolve(),
   );
-  const device = await savedDevice(storage);
+  const stored = await binaryRecords(storage).readAll(deviceKeys);
   const url = "https://shell.invalid/" + new SigningKey().did;
   const page = browser(url);
   const description = {
@@ -320,7 +339,7 @@ async function endedPage(
           page.body.children.find((c) => c.className === "row-interruption") ||
         null,
     },
-    indexedDB: recordStore(new Map([["cf.row.device.v1", device]])),
+    indexedDB: recordStore(new Map(deviceKeys.map((k, i) => [k, stored[i]]))),
     localStorage: storage,
     fetch: () => {
       discoveries++;
@@ -394,13 +413,13 @@ async function linked(now = () => BigInt(Date.now())) {
     get prompts() {
       return prompts;
     },
-    seed: (await savedDevice(storage)).deviceSeed.toHex(),
+    key: DeviceKey.restore((await savedDevice(storage)).deviceKey),
   };
 }
 
 /** A directory lease with a fixed reserved instance and observable signed requests. */
 function directory(identity: Awaited<ReturnType<typeof linked>>) {
-  const key = new SigningKey(Uint8Array.fromHex(identity.seed));
+  const { key } = identity;
   const owner = new SigningKey();
   const digest = parseDid(owner.did)!;
   const instance = new Uint8Array(32).fill(3);
@@ -839,7 +858,56 @@ describe("empty()", () => {
   });
 });
 
-describe("loadingNotice()", () => {
+describe("appearanceControl()", () => {
+  it("applies and saves a choice, and follows the device again on System", () => {
+    const saved = new Map([["cf-theme-preference", "dark"]]);
+    const told: string[] = [];
+    let blocked = false;
+    const store = (write: () => void) => {
+      if (blocked) throw new Error("Storage is blocked");
+      write();
+    };
+    const root = { dataset: { theme: "dark" } as { theme?: string } };
+    const restore = installGlobals({
+      localStorage: {
+        setItem: (key: string, value: string) =>
+          store(() => saved.set(key, value)),
+        removeItem: (key: string) => store(() => saved.delete(key)),
+      },
+      document: {
+        documentElement: root,
+        createElement: () => {
+          const children: unknown[] = [];
+          return { children, append: (node: unknown) => children.push(node) };
+        },
+        dispatchEvent: (event: CustomEvent) => told.push(event.detail),
+      },
+    });
+    try {
+      const select = appearanceControl().children[0] as HTMLSelectElement;
+      const choose = (value: string) => {
+        select.value = value;
+        select.onchange!(new Event("change"));
+      };
+      expect(select.value).toBe("dark");
+      choose("light");
+      expect(root.dataset.theme).toBe("light");
+      expect([...saved.values()]).toEqual(["light"]);
+      choose("auto");
+      expect(root.dataset).toEqual({});
+      expect([...saved]).toEqual([]);
+      // Without storage a choice still applies to this page.
+      blocked = true;
+      choose("dark");
+      expect(root.dataset.theme).toBe("dark");
+      expect(told).toEqual(["light", "auto", "dark"]);
+    } finally {
+      restore();
+    }
+  });
+});
+
+describe("LoadingNotice", () => {
   /** An empty page whose status lines the test can read. */
   function emptyPage() {
     const lines = new Set<{ textContent: string; role?: string }>();
@@ -886,35 +954,46 @@ describe("loadingNotice()", () => {
     };
   }
 
-  it("says that a page is loading until its first content", () => {
+  /** Opens a page, runs `during` while it opens, and then ends opening it. */
+  const opening = (
+    app: HTMLElement,
+    during: (notice: LoadingNotice) => void,
+  ) =>
+    whileLoading(async (notice) => {
+      notice.show(app);
+      await during(notice);
+    });
+
+  it("says that a page is loading until its first content", async () => {
     using time = new FakeTime();
     using page = emptyPage();
-    using _notice = loadingNotice(page.app);
-    time.tick(499);
-    expect(page.status()).toEqual(["status: "]);
-    time.tick(1);
-    expect(page.status()).toEqual(["status: Loading…"]);
-    page.draw();
-    expect(page.status()).toEqual([]);
+    await opening(page.app, () => {
+      time.tick(499);
+      expect(page.status()).toEqual(["status: "]);
+      time.tick(1);
+      expect(page.status()).toEqual(["status: Loading…"]);
+      page.draw();
+      expect(page.status()).toEqual([]);
+    });
   });
 
-  it("says nothing on a page that shows its content at once", () => {
+  it("says nothing on a page that shows its content at once", async () => {
     using time = new FakeTime();
     using page = emptyPage();
-    using _notice = loadingNotice(page.app);
-    page.draw();
-    time.tick(1000);
-    expect(page.status()).toEqual([]);
+    await opening(page.app, () => {
+      page.draw();
+      time.tick(1000);
+      expect(page.status()).toEqual([]);
+    });
   });
 
-  it("stays while the mounted pattern has drawn nothing", () => {
+  it("stays while the mounted pattern has drawn nothing", async () => {
     using time = new FakeTime();
     using page = emptyPage();
-    {
-      using notice = loadingNotice(page.app);
+    await opening(page.app, (notice) => {
       page.addTheme();
       notice.keepUntil(new Promise(() => {}));
-    }
+    });
     time.tick(500);
     expect(page.status()).toEqual(["status: Loading…"]);
     page.draw();
@@ -924,30 +1003,30 @@ describe("loadingNotice()", () => {
   it("goes away when a pattern settles without content or closes", async () => {
     using _time = new FakeTime();
     using page = emptyPage();
-    for (const settled of [Promise.resolve(), Promise.reject(new Error())]) {
-      {
-        using notice = loadingNotice(page.app);
-        notice.keepUntil(settled);
-      }
+    for (const fails of [false, true]) {
+      const settled = Promise.withResolvers<void>();
+      await opening(page.app, (notice) => notice.keepUntil(settled.promise));
       expect(page.status()).toHaveLength(1);
-      await settled.catch(() => {});
+      if (fails) settled.reject(new Error());
+      else settled.resolve();
+      await settled.promise.catch(() => {});
       await Promise.resolve();
       expect(page.status()).toEqual([]);
     }
   });
 
-  it("goes away when opening the page ends without content", () => {
+  it("goes away when opening the page ends without content or fails", async () => {
     using time = new FakeTime();
     using page = emptyPage();
-    {
-      using _shown = loadingNotice(page.app);
+    await opening(page.app, () => {
       time.tick(500);
       expect(page.status()).toHaveLength(1);
-    }
+    });
     expect(page.status()).toEqual([]);
-    {
-      using _early = loadingNotice(page.app);
-    }
+    const failed = opening(page.app, () => {
+      throw new Error("No connection");
+    });
+    await expect(failed).rejects.toThrow("No connection");
     time.tick(1000);
     expect(page.status()).toEqual([]);
   });
@@ -959,6 +1038,31 @@ describe("registrationStatus()", () => {
     const status = registrationStatus(recording.promise);
     recording.reject(new Error("Enrollment refused"));
     expect(await status).toEqual({
+      ready: false,
+      notice: "Device registration failed. Reload to try again.",
+    });
+  });
+
+  it("does not ask for a reload when the connection ended, and skips Home", async () => {
+    const connection = (readyState: number) => ({
+      socket: { readyState } as WebSocket,
+    });
+    // The page can have its next connection before the registration fails.
+    for (const next of [WebSocket.CLOSED, WebSocket.OPEN]) {
+      const recording = Promise.withResolvers<boolean>();
+      let current = connection(WebSocket.OPEN);
+      const status = registrationStatus(recording.promise, () => current);
+      Object.assign(current.socket, { readyState: WebSocket.CLOSED });
+      current = connection(next);
+      recording.reject(new Error("Connection closed"));
+      expect(await status).toEqual({ ready: false });
+    }
+  });
+
+  it("asks for a reload when the registration fails on an open connection", async () => {
+    const socket = { readyState: WebSocket.OPEN } as WebSocket;
+    const recording = Promise.reject(new Error("Enrollment refused"));
+    expect(await registrationStatus(recording, () => ({ socket }))).toEqual({
       ready: false,
       notice: "Device registration failed. Reload to try again.",
     });
@@ -1445,7 +1549,6 @@ describe("Row shell browser", () => {
       kind: "delegation",
       statement: identity.records[1],
     });
-    expect(reply.statement.toHex().includes(identity.seed)).toBe(false);
     expect(reply.statement.toHex().includes("43".repeat(32))).toBe(false);
     const link = decodeDelegation(reply.statement);
     expect(link.issuer).toBe(identity.device.principal);
@@ -1690,7 +1793,7 @@ describe("Row shell browser", () => {
     expect(page.entries).toEqual(["https://shell.invalid/join"]);
     expect(page.location.href).toBe(page.entries[0]);
     await boot;
-    const join = page.body.children[3];
+    const join = joinButton(page.body, "Join");
     await join.onclick!({ isTrusted: false });
     expect(wire).toEqual([]);
     expect(page.requests).toEqual([]);
@@ -1705,13 +1808,10 @@ describe("Row shell browser", () => {
     expect(page.requests).toEqual([]);
   });
 
-  it("previews explicitly and clears the secret even if redemption fails (T-SHARE-5)", async () => {
+  it("previews explicitly and clears the secret after a join (T-SHARE-5)", async () => {
     using page = browser(link + "#" + fragment);
     const { client, wire, buffers, terms } = invitations();
-    const join = consumeRowJoin({
-      ...client,
-      join: () => Promise.reject(new Error(fragment)),
-    })!;
+    const join = consumeRowJoin(client)!;
     expect(page.location.hash).toBe("");
     expect(await join.preview()).toEqual(terms);
     expect(wire).toEqual([{
@@ -1719,10 +1819,89 @@ describe("Row shell browser", () => {
       address,
       arguments: { invitationId, secret },
     }]);
-    await expect(join.join()).rejects.toThrow("Invitation unavailable");
+    await join.join();
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
     await expect(join.join()).rejects.toThrow("Invitation unavailable");
     expect(page.logs).toEqual([]);
+  });
+
+  it("keeps the invitation when a preview or a join fails (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { client, wire } = invitations();
+    let connected = false;
+    const lost = () => Promise.reject(new Error(fragment));
+    await bootRowShell({
+      preview: (request) => connected ? client.preview(request) : lost(),
+      join: (request) => connected ? client.join(request) : lost(),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const [preview, join, cancel] = ["Preview invitation", "Join", "Cancel"]
+      .map((label) => joinButton(page.body, label)!);
+    const problem = () =>
+      page.body.children.some(({ textContent }) =>
+        textContent.startsWith("Invitation unavailable. ")
+      );
+
+    for (const button of [preview!, join!]) {
+      await button.onclick!({ isTrusted: true });
+      expect(problem()).toBe(true);
+      expect([preview, join, cancel].map((b) => b!.disabled)).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      expect(hasPendingInvitation()).toBe(true);
+    }
+    connected = true;
+    await join!.onclick!({ isTrusted: true });
+
+    expect(wire).toEqual([{
+      address,
+      arguments: { invitationId, secret },
+    }]);
+    expect(problem()).toBe(false);
+    expect(page.session.size).toBe(0);
+    expect(hasPendingInvitation()).toBe(false);
+    expect(page.logs).toEqual([]);
+  });
+
+  it("ends the invitation when a join fails after its expiry (SHARE-27)", async () => {
+    using page = browser(link + "#" + fragment);
+    const { terms } = invitations();
+    await bootRowShell({
+      preview: () => Promise.resolve({ ...terms, expires: 500n }),
+      join: () => Promise.reject(new Error("Refused")),
+    }, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    const join = joinButton(page.body, "Join")!;
+    await joinButton(page.body, "Preview invitation")!
+      .onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(1);
+    await join.onclick!({ isTrusted: true });
+    expect(page.session.size).toBe(0);
+    expect(joinButton(page.body, "Join")).toBeUndefined();
+    expect(page.body.children.map((node) => node.textContent)).toContain(
+      "Invitation ended. Ask for a new one.",
+    );
+  });
+
+  it("opens the invitation again when the browser brings the join page back", async () => {
+    // The pages of earlier cases still listen, and do so only once.
+    globalThis.dispatchEvent(new Event("pagehide"));
+    using page = browser(link + "#" + fragment);
+    globalThis.dispatchEvent(new Event("pageshow"));
+    let reloads = 0;
+    Object.assign(page.location, { reload: () => reloads++ });
+    await bootRowShell(invitations().client, () => {
+      throw new Error("Unexpected runtime startup");
+    });
+    expect(reloads).toBe(0);
+    globalThis.dispatchEvent(new Event("pagehide"));
+    globalThis.dispatchEvent(new Event("pageshow"));
+    expect(reloads).toBe(1);
+    expect(page.session.size).toBe(1);
   });
 
   it("refuses path, query, duplicate and short secrets without starting a session", () => {
