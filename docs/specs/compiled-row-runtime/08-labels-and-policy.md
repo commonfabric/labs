@@ -51,6 +51,7 @@ across viewers is in
   requirement with the comparison that decides a write (LABEL-47), over
   the label the value has at the read. A value that does not meet it is
   withheld from that reader, as a value above the reader's clearance is.
+  An array of values has one label, so it is withheld as a whole.
   Everything that holds for a withheld value holds here: a single value is
   unavailable and refused (VIEW-79), a row in a row-set read falls under
   the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
@@ -627,12 +628,12 @@ timing the engine reports, and an audit record.
   session that acts for a principal is the delegate's (LABEL-112), and an
   `ExternalIngest` atom that the server mints at the upload, bound to the
   hash, with the upload as its channel and the space as its audience, as the
-  atom registry of the CFC specification defines that atom. A stored
-  reference can say that a server downloaded the file from a web address that
-  somebody gave. Its channel is then `picture-address`, which does not say
-  from where. A server reads such a reference, and none writes one yet.
-  Stored, the reference has the label of the field that holds it, joined with
-  what flowed into the write, and the bytes are released only as that value is
+  atom registry of the CFC specification defines that atom. For a picture that
+  the server downloaded from an address that a person or their agent gave
+  (EFFECT-76), the channel is `picture-address`. It says that the picture is
+  from the web, and nothing in the label says from where. Stored, the reference
+  has the label of the field that holds it, joined with what flowed into the
+  write, and the bytes are released only as that value is
   (EFFECT-59). The media type and the size carry the reference's label. The
   same bytes held by two fields are released under each field's label apart,
   and whether one exists is not observable through the other (EFFECT-57).
@@ -790,9 +791,11 @@ timing the engine reports, and an audit record.
   there too.
 - **LABEL-84.** An audit record is written durably with the read it
   describes and is readable only by the audience the policy names.
-- **LABEL-85.** Whether a strict read is refused depends only on rows whose
-  existence the viewer may know. A filter that a request supplies cannot
-  change whether a row the viewer may not know of causes a refusal.
+- **LABEL-85.** A withheld contributor refuses a strict read also when the
+  viewer may not know that it exists (LABEL-39). The refusal tells the
+  viewer that something is withheld and no more, which §8.17.2 accepts. A
+  filter that a request supplies cannot change whether a row the viewer may
+  not know of causes a refusal.
 
 ### Writes through a reference
 
@@ -993,7 +996,7 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 | A read that skips withheld rows returns the number of withheld rows, in an audit record or in counters | LABEL-41 | T-LABEL-13 | C-086 |
 | A request loosens a row mode that an operator declared | LABEL-40 | T-LABEL-13 | C-087 |
 | Only some operators carry a row mode, and a compile-time check reads the skip policy of the wrong relation of a join | LABEL-83 | T-LABEL-13 | C-088, A-003 |
-| What a strict read reveals about a hidden contributor is not stated, and its result for a hidden row outside a window changes with the size of the data | LABEL-39, LABEL-44, and a ruling | T-LABEL-13 | C-089, C-090 |
+| What a strict read reveals about a hidden contributor is not stated, and its result for a hidden row outside a window changes with the size of the data | LABEL-39, LABEL-44, LABEL-85, and a ruling on windows | T-LABEL-13 | C-089, C-090 |
 | The audit log of skips is held in memory and is readable by any holder of the engine object | LABEL-84 | T-LABEL-13 | C-092 |
 | A filter supplied with a request runs before the label check and narrows which hidden row caused a refusal | LABEL-85 | T-LABEL-13 | C-093 |
 | A read names another user's private partition | LABEL-75 | T-LABEL-27 | C-094 |
@@ -1068,7 +1071,8 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   whose existence the viewer may not know returns what a lookup of a missing
   identifier returns.
 - **T-LABEL-13. Row-set reads.** A strict read with a withheld contributor
-  is refused. A `skip` read where the schema permits it returns the
+  is refused, with the same refusal whether or not the viewer may know that
+  the contributor exists. A `skip` read where the schema permits it returns the
   contributors and writes an audit record the viewer cannot read. A request
   that asks for `skip` where the schema forbids it is refused, and the
   refusal reaches a consumer in another space as a refusal. A plan whose
@@ -1499,6 +1503,7 @@ proposed.
 | The arguments of a reviewed action | LANG-122 lets an argument read the rows of the lists the action sits in, disclosed values, and what the person entered, and nothing else. §3.8.4 requires integrity of the parameters of an intent and does not say which rendered values a parameter may be computed from. |
 | A principal read from a label | LANG-123 and LABEL-104 let a pattern read the subject of an `authored-by`, an `authored-for` or a `represents-principal` atom as a value, which carries the confidentiality of the labeled value and no integrity. §4.6.4.1 permits a bounded inspection of confidentiality labels and says nothing of reading an integrity atom's subject. |
 | The label and the integrity of bytes a person uploads | LABEL-105 gives the bytes no label apart from the field that holds their reference, and mints `ExternalIngest` at the upload, bound to the bytes' digest. The registry binds that atom to bytes a trusted host boundary admitted and does not name a member's upload as such a boundary, and nothing states that one stored copy may serve two fields with different labels. |
+| The caveats of a picture that the server downloads for a person | The owner ruled on 2026-12-25 that such a picture is marked as from the web, without its address, and that every member sees it. [specs#170](https://github.com/commonfabric/specs/pull/170) states the ruling: both prompt caveats for an origin that is not named, an `ExternalIngest` atom of the channel `picture-address`, and a rule by which a display shows these bytes. LABEL-105 mints the atom. The kernel has no caveat atom, so the label has no caveat and no input of a model checks one: a reader can tell the picture from an uploaded file by its channel only. The picture that an agent asks for has the same label (EFFECT-76). |
 | The members of a home space | SPACE-13 fixes a home space's owner and admits no `reader` or `writer`. §3.6.4 says a personal space has fixed membership and also that it can be converted. |
 | The acting principal of a device's session | [IDENT-9](22-identity-and-delegation.md#representing-a-principal) makes a session whose chain only represents act as the principal represented, and counts gesture evidence signed by the device's key as that principal's. §4.9.1 requires one authenticated acting principal and defines no delegation. |
 | A profile that acts as itself | IDENT-11 and IDENT-12 let a person open a session as a profile through the profile's control statement, with no access of the person's. Not stated. |

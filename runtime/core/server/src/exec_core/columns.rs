@@ -268,6 +268,31 @@ impl Viewer<'_, '_> {
         self.access.map(|(_, id, _)| id)
     }
 
+    /// Reads rows of relations that the shared image does not hold. The result
+    /// has no entry for a row that does not exist.
+    pub fn stored(
+        &self,
+        rows: &[(RelationKey, [u8; 32])],
+    ) -> HostResult<BTreeMap<(RelationKey, [u8; 32]), image::Row>> {
+        if rows.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let read = |snapshot: &binding::Snapshot<'_>| {
+            let mut found = BTreeMap::new();
+            for &(relation, id) in rows {
+                if let Some(row) = snapshot.get(relation, &id)? {
+                    found.insert((relation, id), image::Row::from(row));
+                }
+            }
+            Ok::<_, binding::Error>(found)
+        };
+        let (_, _, source) = self.access.ok_or("Missing row reader")?;
+        Ok(match source {
+            Source::Store(store) => store.read_accounted(read)?,
+            Source::Overlay(view) => read(view.durable_snapshot())?,
+        })
+    }
+
     /// A viewer without a host reads only stored rows.
     pub fn user_defaults(
         &self,

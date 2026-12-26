@@ -916,7 +916,23 @@ impl Store {
         if wal_bytes_read >= wal_high_water_bytes(page_size, BACKPRESSURE_PAGES) {
             checkpointer.truncate()?;
         }
-        Self::initialize(db, page_size, validate)
+        let head = Self::initialize(db, page_size, validate)?;
+        // An existing catalog can need more frames than a metadata batch.
+        // Keep parked readers on their snapshots while SQLite builds the index.
+        if !plan_headers_ready(db)? {
+            match bounded_transaction(db, page_size, COMMIT_PAGES, |db| {
+                db.batch(crate::schema::PLAN_HEADER_INDEX)
+            }) {
+                Ok(()) => {}
+                // The catalog only grows. Read headers from the table rather
+                // than repeat a failed bulk build each time the space opens.
+                Err(Error::WalBudgetExceeded) => transaction(db, page_size, |db| {
+                    db.batch("INSERT INTO meta (k, v) VALUES ('plans_header_too_large', X'01')")
+                })?,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(head)
     }
 
     fn initialize(
@@ -961,6 +977,7 @@ impl Store {
                 .query("SELECT 1 FROM plans LIMIT 1", [], |_| Ok(()))?
                 .is_empty()
             {
+                db.batch(crate::schema::PLAN_HEADER_INDEX)?;
                 db.execute(
                     "INSERT OR IGNORE INTO meta (k, v) VALUES ('projection_indexes', X'01')",
                     [],
@@ -2045,13 +2062,23 @@ fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
 /// Whether a writer can use the store without a migration. A read lease can be
 /// promoted to a writer, so it has the same condition.
 fn writable_metadata(db: &Database) -> Result<bool> {
-    let indexes = db.query(
-        "SELECT 1 FROM sqlite_schema
-         WHERE type='index' AND name IN ('waiting_batch', 'plans_header')",
+    let indexed = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE name='waiting_batch' AND type='index'",
         [],
         |_| Ok(()),
     )?;
-    Ok(indexes.len() == 2 && current_metadata(db)?)
+    Ok(!indexed.is_empty() && current_metadata(db)? && plan_headers_ready(db)?)
+}
+
+/// Whether the store has built its header index or recorded that it cannot fit.
+fn plan_headers_ready(db: &Database) -> Result<bool> {
+    let ready = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='plans_header'
+         UNION ALL SELECT 1 FROM meta WHERE k='plans_header_too_large'",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(!ready.is_empty())
 }
 
 /// Legacy sparse heads can write a verified position during validation.
