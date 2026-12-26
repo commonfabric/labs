@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -1794,14 +1794,14 @@ pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     let tree = root.join("data");
     // An earlier removal can have failed.
     if moved.try_exists()? {
-        fs::remove_dir_all(&moved)?;
+        remove_tree(&moved)?;
         File::open(&tree)?.sync_all()?;
     }
     if path.try_exists()? {
         fs::rename(&path, &moved)?;
         File::open(path.parent().unwrap())?.sync_all()?;
         File::open(&tree)?.sync_all()?;
-        fs::remove_dir_all(&moved)?;
+        remove_tree(&moved)?;
         File::open(&tree)?.sync_all()?;
     }
     Ok(())
@@ -1821,11 +1821,26 @@ fn remove_moved(root: &Path) -> HostResult<()> {
     for entry in fs::read_dir(&tree)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(MOVED) {
-            fs::remove_dir_all(entry.path())?;
+            remove_tree(&entry.path())?;
             File::open(&tree)?.sync_all()?;
         }
     }
     Ok(())
+}
+
+/// Removes a directory that has moved away, with its files. An open that found
+/// the directory before the move can make its file after the removal has listed
+/// the others, and the directory is then not empty. Another pass removes such a
+/// file. No later open finds the directory, so few files can come.
+fn remove_tree(path: &Path) -> io::Result<()> {
+    const PASSES: usize = 8;
+    for _ in 1..PASSES {
+        match fs::remove_dir_all(path) {
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            result => return result,
+        }
+    }
+    fs::remove_dir_all(path)
 }
 
 /// Rewinds the rows in `id`'s files under `root`, the server's root or one
@@ -3574,6 +3589,32 @@ fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
     })?;
     assert!(!data.exists());
     assert!(!moved_data(dir.path(), id).exists());
+    Ok(())
+}
+
+/// The removal must also remove files that arrive after it has listed the others.
+#[test]
+fn a_directory_goes_although_a_few_files_arrive_during_its_removal() -> HostResult<()> {
+    const FILES: usize = 4_000;
+    let dir = tempfile::tempdir()?;
+    let moved = dir.path().join("moved");
+    fs::create_dir(&moved)?;
+    for n in 0..FILES {
+        File::create(moved.join(n.to_string()))?;
+    }
+    std::thread::scope(|scope| {
+        let removal = scope.spawn(|| remove_tree(&moved));
+        // The removal reads the names in batches of more than a thousand. With
+        // fewer files left, it has read the last batch and misses new names.
+        while !removal.is_finished()
+            && fs::read_dir(&moved).is_ok_and(|files| files.count() > FILES / 4)
+        {}
+        for n in 0..5 {
+            let _ = File::create(moved.join(format!("late-{n}")));
+        }
+        removal.join().unwrap()
+    })?;
+    assert!(!moved.exists());
     Ok(())
 }
 
