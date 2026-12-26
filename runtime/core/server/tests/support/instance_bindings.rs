@@ -2364,6 +2364,65 @@ export const Page = pattern((s:PatternState<State>)=>({ note:note(s), [UI]: <p>{
     server.stop().await;
 }
 
+/// A list asks for each row whether the wish has a value. A branch does not read the
+/// root, so the wish has none there.
+#[tokio::test]
+async fn a_list_shows_whether_a_wish_has_a_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, wishing) = wishing(&server, CARD).await;
+    let source = r#"
+import {handler,isReady,isUnavailable,pattern,type Default,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+type State = {name?:Wish<string,"space","title">, rows:Default<{text:string}[],[]>};
+const add = handler<{},Pick<State,"rows">>((_,s)=>{ s.rows.push({text:"row"}); });
+export const Page = pattern((s:PatternState<State>)=>({
+    add: add(s),
+    [UI]: <main>
+        <ul>{s.rows.map(row=><li>{isUnavailable(s.name) ? "no name" : s.name}</li>)}</ul>
+        <ol>{s.rows.filter(row=>isReady(s.name)).map(row=><li>{row.text}</li>)}</ol>
+        <ol>{s.rows.filter(row=>!isReady(s.name)).map(row=><li>{`${row.text} without`}</li>)}</ol>
+    </main>
+}));
+"#;
+    let page = pattern(&mut owner, wishing.space, source, 20).await;
+    let app = instance(&mut owner, wishing.space, &page, 21, &[]).await;
+    invoke_unit(&mut owner, app, "add", 22).await;
+    let branch = fork_now(&mut owner, wishing.space, 23).await;
+    let view = page.views.active["entry#Page.[UI]"];
+    for (branch, seen, unseen) in [
+        (
+            None,
+            ["shared", "row"].as_slice(),
+            ["no name", "row without"].as_slice(),
+        ),
+        (
+            Some(branch),
+            &["no name", "row without"],
+            &["shared", "row"],
+        ),
+    ] {
+        let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+        let request = request.encode_scoped(branch).unwrap();
+        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let ServerMessage::First(first) = open_view(&mut tab, request).await else {
+            panic!("the page on {branch:?}")
+        };
+        for word in seen {
+            assert!(
+                contains_value(&first.rows, text(word)),
+                "{word} on {branch:?}"
+            );
+        }
+        for word in unseen {
+            assert!(
+                !contains_value(&first.rows, text(word)),
+                "{word} on {branch:?}"
+            );
+        }
+    }
+    server.stop().await;
+}
+
 /// Presses the button of an open page. The browser queue writes the row, and
 /// the directory writes the one of a call from outside.
 async fn press_note(server: &Server, app: Space, lock: &PlanLock, nonce: u8) {
