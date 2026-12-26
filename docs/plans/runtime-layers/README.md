@@ -203,7 +203,7 @@ One after the other, because they edit the same file: `event.rs`: 5.3, 5.4a,
 | 13.8 | The compiler says what it can see | 13.2, 1.5, 1.6 |  | Read the notes of all patterns before it lands |
 | 7.2 | The harness asks | 7.1, 3.4, 2.2, 13.1 | specs#158 | Delegations that name `propose` need `ask` and `withdraw` |
 | 8.7 | One gate in the harness | [labs#11075](https://github.com/commonfabric/labs/pull/11075), 6.5 | specs#166 | Its last test changes with 2.5, with 8.9 and again with 6.6 |
-| 11.8 | Revisions have a label | 11.7, 2.1, 3.1, 8.1, 8.2 | D | A shared space refuses a narrower save with `label` until 11.9 |
+| 11.8 | Revisions have a label | 11.7, 2.1, 3.1, 8.1, 8.2 | D | A save that would close a pattern for somebody who can open it is refused with `label` until 11.9 |
 | 14.4 | A private map draws no background | 14.3 | specs#172 | No pattern in the repository uses `cf-map` |
 
 One after the other, because they edit the same file: `event.rs`: 5.6, 10.3,
@@ -246,7 +246,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 8.8 | Standing instructions | 8.6, 8.7, 7.2 | specs#169 |  |
 | 8.10 | `agent()` checks that the words ask for the act | 8.6, 8.7, 8.9, 7.2 | F | Measure how often it asks without need |
 | 3.9 | No lookup of a host name in WebKit | 3.7 |  | Try to get around it from a guest before it lands |
-| 11.10 | Adding people, publishing, following | 11.9, 10.2 | D, B | An invitation that would show a narrower revision is refused unless the control names it. [Plan 11](11-settings-and-source.md#proposal-no-check-at-an-invitation) proposes to drop this |
+| 11.10 | Publishing and following, and a release beside an invitation | 11.9, 10.2 | D, B |  |
 | 10.4 | The sidebar shows Home | 10.3, 9.2, 12.1, 12.3 | B | Deploy it when no Home records an unfinished join or leave |
 | 15.6 | The repeated check becomes a test | 1.5, measurement |  | Afterwards the server no longer catches a mistake in choosing rows |
 | 4.4, 4.5 | One read; close the old way | 4.2, 4.3 | specs#50 | No refusal and no leak depends on them |
@@ -303,7 +303,6 @@ it follows. Nobody has decided these. The plans assume the first answer.
 | How long a server may act for a person who signed in there | 30 days after they last opened a page. Then rules that read another server stop until they sign in | No end at the server that holds their Home, until they end it there. A rule then also reaches a space that is new to it | 9 |
 | The order of an own write and a call to another space | The own write commits first. A refusal over there does not take it back | They wait for each other | 9 |
 | Something is computed from a certified text of a stored row | The result is not certified, because the existence of the row has no certificate | Existence adds readers only, and the result stays certified if all its values are | 4 |
-| Somebody is invited to a space with a pattern whose source they may not read | The ruling of 2026-12-22: the invitation is refused unless the same press releases the source | Proposed: they get in, and see "Not shown to you" in the place of that pattern. Ask before 11.8 | 11 |
 | Deleting a row that has a field for a trusted action (`TrustedActionWrite`) | It needs the press that the field declares, as today, and the compiler says so (13.2) | Deleting is an ordinary write | 13 |
 | The browser session of an agent (`runtime/agent-browsing/`) has rules of its own for labels and consent, from a design that the owner accepted on 2026-12-21, before the guide | They stay until 8.7 and 8.8 have landed | They go with 8.7, and the kernel and standing instructions decide | 8 |
 | A link shows in a private page which of many it is | Following it may tell the site | The page asks first | 14 |
