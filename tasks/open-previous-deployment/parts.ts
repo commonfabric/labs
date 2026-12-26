@@ -410,7 +410,7 @@ export class Requests extends Part {
       origin,
       "service.json",
     );
-    // A release that finds services by name reads this and not `sinks`.
+    // The server uses `services` to send requests by name.
     config.services = {
       http: {
         kind: "http",

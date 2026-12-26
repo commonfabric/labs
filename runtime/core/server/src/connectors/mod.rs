@@ -3,6 +3,7 @@
 // Reserved internal destinations for the Home handoff, never exported verbs.
 pub(crate) const NOTICE: u32 = u32::MAX - 1;
 pub(crate) const CANCEL_NOTICE: u32 = u32::MAX - 2;
+pub(crate) mod answers;
 mod harness;
 pub use harness::{AgentPayload, Harness, agent_bytes};
 pub(crate) use harness::{RequestWrite, ends_request, requests};
@@ -141,6 +142,7 @@ pub struct Service<'a> {
 /// come from the space's own store.
 #[derive(Default)]
 pub struct Registry {
+    pub(crate) answers: answers::Answers,
     harnesses: BTreeMap<SinkId, Harness>,
     specs: BTreeMap<SinkId, SinkSpec>,
     connectors: BTreeMap<SinkId, Mutex<Box<dyn Connector + Send>>>,

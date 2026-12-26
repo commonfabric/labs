@@ -1,0 +1,1 @@
+{"date": "2026-12-26", "from": {"k": "unit", "s": "core", "n": "runtime/core/server/src/lib.rs::directory::follow::stage::a_release_offers_no_new_plan_that_sets_an_unlisted_attribute"}, "to": {"k": "unit", "s": "core", "n": "runtime/core/server/src/lib.rs::directory::follow::stage::a_release_reports_why_a_new_plan_cannot_be_installed"}}

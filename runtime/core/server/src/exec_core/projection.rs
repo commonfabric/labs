@@ -91,7 +91,7 @@ pub(super) struct Read<'a> {
     pub labels: &'a LabelStore,
     pub policy: &'a BrowserPolicy,
     pub identity: &'a SpaceIdentity,
-    pub revisions: &'a BTreeMap<RelationKey, u64>,
+    pub revisions: &'a revisions::Revisions,
     pub store: &'a Store,
 }
 
@@ -412,6 +412,7 @@ impl Read<'_> {
             relations: _,
             targets: _,
             deferred: _,
+            optional: _,
             children: _,
             captures: _,
             slots: _,
@@ -587,7 +588,8 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
-        let mut projection = worlds.project(
+        let mut projection = worlds.project_without(
+            &demand.optional,
             verified,
             self.host.viewer(
                 self.actor,
@@ -759,7 +761,7 @@ impl Read<'_> {
                     &self.host.effects,
                     self.host.installations[&self.policy.instance]
                         .creator
-                        .map(|creator| (self.roots.roles.clone(), creator)),
+                        .map(|creator| (self.roots.space, self.roots.roles.clone(), creator)),
                 ))
             });
             if let Some(requests) = &requests {

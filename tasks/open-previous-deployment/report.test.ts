@@ -68,6 +68,37 @@ describe("report", () => {
       });
     });
 
+    it("expects a waiting sink only across a successful change to services", () => {
+      const old = outcome(
+        undefined,
+        'This release does not read the field "services" of the configuration.',
+      );
+      const line =
+        "Stored requests wait for a service that this server no longer has";
+      const { log } = outcome(
+        undefined,
+        'The field "sinks" of the configuration only identifies stored answers.',
+        line,
+      );
+      const items = new Map([
+        ["a request without an answer gets one", {
+          value: "false",
+          expected: "false",
+        }],
+        ["answered requests are not sent again", {
+          value: "[0,0,0]",
+          expected: "[0,0,0]",
+        }],
+      ]);
+      const warning = "The server logs what the previous one does not: " + line;
+      expect(compare(old, { items, log })).toEqual(nothing);
+      expect(compare(outcome(), { items, log }).failures).toContain(warning);
+      items.get("answered requests are not sent again")!.value = "[1,1,1]";
+      const result = compare(old, { items, log });
+      expect(result.failures).toHaveLength(2);
+      expect(result.failures).toContain(warning);
+    });
+
     it("fails once for each new kind of log line", () => {
       const before = outcome(undefined, "Parked space#0123456789ab after 3 s");
       const after = outcome(

@@ -25,6 +25,12 @@ pub trait Host {
         labels: &LabelDictionary,
     ) -> Result<DerivedRequestKey, &'static str>;
 
+    /// Identifies a second place to look for a stored answer. An absent
+    /// request always uses the key of the current service.
+    fn previous_sink(&self, _rule: RuleId) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Reports a request that has no stored response in `world`. An error is
     /// the text that the pattern reads instead of a pending state.
     fn absent(

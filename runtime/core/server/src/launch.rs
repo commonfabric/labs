@@ -71,7 +71,7 @@ struct Config {
     #[serde(default)]
     services: BTreeMap<String, services::Service>,
 
-    /// Ignored. `services` takes its place.
+    /// Identifies stored answers. Only `services` configures connectors.
     sinks: Option<serde_json::Value>,
     #[serde(default)]
     release_by_gesture: bool,
@@ -291,9 +291,13 @@ pub async fn serve(
         skip_for_integrity: config.skip_for_integrity,
     };
     if config.sinks.is_some() {
-        eprintln!("The field \"sinks\" of the configuration has no effect. Use \"services\".");
+        eprintln!(
+            "The field \"sinks\" of the configuration only identifies stored answers. Use \"services\"."
+        );
     }
-    let services = Arc::new(services::registry(config.services, base, &public)?);
+    let mut services = services::registry(config.services, base, &public)?;
+    services.answers = crate::connectors::answers::Answers::open(&data, config.sinks)?;
+    let services = Arc::new(services);
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
     let signer = auth.deployment.key.clone();

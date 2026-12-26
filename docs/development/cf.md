@@ -155,6 +155,13 @@ answers and refusals: pages and rules send their `GET` requests and model calls
 again, and the model calls cost money again. What a handler sent is not sent
 again.
 
+For a deployment with `sinks`, start the server once with that field in
+`server.json` before removing it. The server records the identifiers of the
+sites and their destinations in `answer-sites.msgpack` in the data directory.
+Keep that file with the deployment. It lets a page read its stored answers
+and errors even while the operator configures `services`. Only `services`
+can send a new request.
+
 If a pattern uses `generateObject`, list under `models` only models that accept
 an answer schema (`response_format` with `json_schema`). The call sends one and
 fails without it. `generateText` sends none. A model writes at most 16,384
