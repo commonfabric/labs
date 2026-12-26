@@ -124,7 +124,9 @@ membership command cannot provision an outbox grant.
 }
 ```
 
-A binding holds for one plan, so a saved change needs a binding of its own.
+A binding holds for one plan, so a saved change needs a binding of its own. For
+the same reason, the server never compiles an installed pattern again by itself
+in a space that has a binding.
 The exception is a replacement map, as `cf deprecate --replacement-map` signs
 it, that pairs the request with one of the replacement. The binding then also
 holds for that request of the replacement and of its later releases. In a later
@@ -881,6 +883,11 @@ For independent approval, set `require_plan_endorsement` to `true` in
 `creation.json` and restart the server. List each approved plan's lowercase
 hex hash in `endorsed_plans` or approve individual bindings below. A server
 with this flag set and neither kind of approval refuses the action.
+
+A server with `require_plan_endorsement` or `reviewed_actions` never compiles an
+installed pattern again by itself, because the new plan has another hash. A plan
+that this server refuses stays unavailable until an owner saves the pattern
+again. The settings then have to list the new plan's hash.
 
 To endorse a single binding, add a `reviewed_actions` entry with
 `"kind": "template"`. Set `verb` to the handler ID and name the exact plan

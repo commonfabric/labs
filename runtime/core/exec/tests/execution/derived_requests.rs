@@ -4,6 +4,7 @@ use commonfabric_core_exec::{
     issues::{self, Event, Failure, Sent},
     outbox::{DerivedRequestKey, derived::request_digest, native::Request},
     requests::{Asked, Host},
+    space_instance::outdated,
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
@@ -474,6 +475,9 @@ fn an_input_for_a_response_has_its_default_and_changes_no_other_read() {
         .collect::<Vec<_>>();
     let plan = decode_executable(&bytes).unwrap();
     let verified = verify_plan(&plan).unwrap();
+    let now = compile_pattern(include_str!("../fixtures/response-input/main.tsx"));
+    let now = decode_executable(&now.plan_bytes).unwrap();
+    assert!(outdated(&plan) && !outdated(&now));
     let lock = include_str!("../fixtures/response-input/root.lock");
     let lock = commonfabric_core_compiler::PlanLock::parse(lock).unwrap();
     let page = plan.views[&ViewId(lock.views.active["entry#default.[UI]"])].query;

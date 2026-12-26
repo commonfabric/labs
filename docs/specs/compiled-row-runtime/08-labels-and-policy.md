@@ -704,7 +704,10 @@ timing the engine reports, and an audit record.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
-  observations.
+  observations. For each collection the viewer reads, the states agree
+  on whether anything is withheld. A strict refusal or a collection's
+  declared `skip` can reveal that fact (REPLICA-10). Which rows, how many
+  and what they contain remain hidden.
 
 ### Projections
 
@@ -795,8 +798,9 @@ timing the engine reports, and an audit record.
 - **LABEL-85.** A withheld contributor refuses a strict read also when the
   viewer may not know that it exists (LABEL-39). The refusal tells the
   viewer that something is withheld and no more, which §8.17.2 accepts. A
-  filter that a request supplies cannot change whether a row the viewer may
-  not know of causes a refusal.
+  collection that declares `skip` can still be listed. A filter that a
+  request supplies cannot change whether a row the viewer may not know of
+  causes a refusal.
 
 ### Writes through a reference
 

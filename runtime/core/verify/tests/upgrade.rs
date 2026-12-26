@@ -636,6 +636,26 @@ fn old_rows_require_a_default_or_absence_and_never_gain_writer_evidence() {
             }
         }]
     );
+    // The same if only certain writers may give it a value: no old row has one.
+    b.policies.insert(P, policy(&["a"], evidence("a")));
+    let slot = b.relations.get_mut(&R).unwrap().fields.get_mut(&G).unwrap();
+    slot.floor = Some(P);
+    slot.ty.requires_integrity = Some(P);
+    let TypeDef::Row { fields } = &mut b.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.get_mut(&G).unwrap().requires_integrity = Some(P);
+    let absent = compare(&a, &b, &base, &next).unwrap();
+    assert_eq!(
+        absent.changes,
+        [SchemaChange {
+            target,
+            change: Change::AddedField {
+                default: None,
+                floor: Some(P)
+            }
+        }]
+    );
     stored(&mut b, &[(F, field(INT)), (G, field(BOOL))]);
     b.constants.push(Constant::Value {
         ty: BOOL,
@@ -657,6 +677,61 @@ fn old_rows_require_a_default_or_absence_and_never_gain_writer_evidence() {
     assert_eq!(
         report.changes[1].row_work(),
         RowWork::RequiresIntegrityVerification
+    );
+}
+
+/// A migration gives the old rows a value, and each value has to meet the floor.
+#[test]
+fn a_floor_on_a_new_field_that_a_migration_fills_needs_verification() {
+    let a = plan();
+    let mut b = plan();
+    stored(&mut b, &[(F, field(INT)), (G, field(BOOL))]);
+    b.policies.insert(P, policy(&[], evidence("writer")));
+    b.relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap()
+        .floor = Some(P);
+    let current = verify_plan(&a).unwrap();
+    let candidate = verify_plan(&b).unwrap();
+    let base = lock(&[]);
+    let next = lock(&[
+        (3, LockScope::Fields(R), Some("g")),
+        (4, LockScope::Policy, Some("floor")),
+    ]);
+    let mut module = plan();
+    constant(&mut module, vec![INT], BOOL, FunctionKind::Pure, param(0));
+    let source = FieldUse {
+        relation: R,
+        field: F,
+    };
+    let mut input = UpgradeCheckInput::new(
+        &current,
+        &candidate,
+        LockUpgradeInput {
+            current: &base,
+            candidate: &next,
+        },
+    );
+    let target = FieldUse {
+        relation: R,
+        field: G,
+    };
+    input.migrations.insert(
+        target,
+        MigrationFunction {
+            module: &module,
+            function: FunctionId(0),
+            inputs: vec![source],
+        },
+    );
+    let target = Target::Field(R, G);
+    let changes = [Change::RaisedIntegrityFloor, Change::Transform];
+    assert_eq!(
+        verify_upgrade(&input).unwrap().changes,
+        changes.map(|change| SchemaChange { target, change })
     );
 }
 

@@ -1640,6 +1640,10 @@ impl Subscription {
             .into_iter()
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
+        if let Some(read) = projection.publication {
+            drop(admission);
+            read.finish(projection.classes);
+        }
         let mut expiry = projection.provider_expiry;
         expiry.include(windows.expiry);
         expiry.include(ProviderExpiry::shown(plan, request.view, policy.time));

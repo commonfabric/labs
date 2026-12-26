@@ -177,7 +177,9 @@ impl Classes {
     /// Reads apply the rule (LABEL-72), even when it names the current
     /// principal and the migration has none. A default that the installed
     /// plan already gives the row is copied without evidence (LIFE-6).
-    /// A new default, a computed row or a changed rule requires a fresh check.
+    /// A new default, a computed row or a changed rule requires a fresh check,
+    /// but not in a field that has neither a value nor a label in this row. A
+    /// nested field is always checked, because its value is in another field.
     pub fn apply(
         &mut self,
         current: &ExecutablePlan,
@@ -246,6 +248,11 @@ impl Classes {
                 },
             );
             class = self.restrict(class, base)?;
+            // A row that has no value in the field claims nothing. The value of
+            // a nested field is in another field.
+            let claims = slot.nested_path.is_some()
+                || row.fields.contains_key(&field.0)
+                || row.field_labels.contains_key(&field.0);
             let before = installed.and_then(|r| r.fields.get(&field));
             // An `undefined` default has a label but no stored value. Both
             // plans can project it for the same row.
@@ -262,7 +269,9 @@ impl Classes {
             ] {
                 let Some(id) = id else { continue };
                 if default || !kept(before, id) {
-                    self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
+                    if claims {
+                        self.verify(plan, id, Target::Field(relation, field), row.id, class)?;
+                    }
                     let bound = self.intern(declaration(plan, Some(id))?)?;
                     class = self.restrict(class, bound)?;
                 }

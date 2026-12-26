@@ -642,9 +642,12 @@ impl UpgradePlan {
                 }
                 // A default or transformed value gets the destination label
                 // on first use. A floor alone supplies no writer evidence.
-                if [slot.floor, slot.ty.requires_integrity]
-                    .into_iter()
-                    .any(|id| !requires(None, policy(new, id)))
+                // A row that has no value in the field claims nothing. The
+                // value of a nested field can be there already.
+                if (mapped || slot.default.is_some() || slot.nested_path.is_some())
+                    && [slot.floor, slot.ty.requires_integrity]
+                        .into_iter()
+                        .any(|id| !requires(None, policy(new, id)))
                 {
                     self.push(target, Change::RaisedIntegrityFloor);
                 }

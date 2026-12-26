@@ -473,7 +473,8 @@ impl<'a> Checker<'a, '_> {
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()
         {
             let ty = self.expr(&st.expression, expected.as_ref())?;
-            results.push(self.given(&st.expression, ty, expected.as_ref()));
+            let ty = self.given(&st.expression, ty, expected.as_ref());
+            results.push((ty, st.expression.span()));
             true
         } else {
             self.block(&body.statements, expected.as_ref(), &mut results)?
@@ -493,18 +494,44 @@ impl<'a> Checker<'a, '_> {
                      cannot be `undefined`. Return a value on every path.",
                 ));
             }
-            results.push(T::Undefined)
+            results.push((T::Undefined, body.span))
+        }
+        if results.len() > 1 {
+            self.facts
+                .several_ends
+                .insert((self.file.clone(), body.span.start));
         }
         let result = if let Some(t) = expected {
-            for x in results {
+            for (x, _) in results {
                 self.require(&x, &t, body.span)?
             }
             t
         } else {
+            let opens = results.iter().any(|(_, at)| {
+                let key = (self.file.clone(), at.start, at.end);
+                self.facts.handler_returns.get(&key) == Some(&true)
+            });
+            // A `return` of a call without a result gives nothing, as an end
+            // without a `return` does.
+            if results
+                .iter()
+                .any(|(ty, _)| !matches!(ty, T::Undefined | T::Void))
+            {
+                for (ty, _) in &mut results {
+                    if *ty == T::Void {
+                        *ty = T::Undefined;
+                    }
+                }
+            }
             let mut it = results.into_iter();
-            let mut t = it.next().unwrap_or(T::Void).wide();
-            for x in it {
-                t = self.join(t, x.wide(), body.span)?
+            let mut t = it.next().map_or(T::Void, |(first, _)| first).wide();
+            for (x, at) in it {
+                t = match self.join(t, x.wide(), at) {
+                    Err(e) if opens && e.rule == "Unresolved type" => {
+                        return Err(self.error(at, calls::OPENS_ONE_TYPE));
+                    }
+                    joined => joined?,
+                }
             }
             t
         };
@@ -541,7 +568,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         stmts: &'a [Statement<'a>],
         expected: Option<&Ty>,
-        results: &mut Vec<Ty>,
+        results: &mut Vec<(Ty, Span)>,
     ) -> Result<bool> {
         let mut ends = false;
         for st in stmts {
@@ -638,7 +665,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         sw: &'a SwitchStatement<'a>,
         expected: Option<&Ty>,
-        results: &mut Vec<Ty>,
+        results: &mut Vec<(Ty, Span)>,
     ) -> Result<bool> {
         let ty = self.expr(&sw.discriminant, None)?;
         let mut left = alternatives(&ty);
@@ -734,7 +761,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         st: &'a Statement<'a>,
         expected: Option<&Ty>,
-        results: &mut Vec<Ty>,
+        results: &mut Vec<(Ty, Span)>,
     ) -> Result<bool> {
         use Statement::*;
         self.step(|c| {
@@ -763,16 +790,17 @@ impl<'a> Checker<'a, '_> {
                 ExpressionStatement(e) => c.effects(&e.expression)?,
                 BlockStatement(b) => return c.block(&b.body, expected, results),
                 ReturnStatement(r) => {
-                    let t = if let Some(e) = &r.argument {
+                    let (t, at) = if let Some(e) = &r.argument {
                         let ty = c.expr(e, expected)?;
-                        c.given(e, ty, expected)
+                        let ty = c.given(e, ty, expected);
+                        (ty, e.get_inner_expression().span())
                     } else {
-                        T::Undefined
+                        (T::Undefined, r.span)
                     };
                     if let Some(w) = expected {
                         c.require(&t, w, r.span)?
                     }
-                    results.push(t);
+                    results.push((t, at));
                     return Ok(true);
                 }
                 ThrowStatement(t) => {

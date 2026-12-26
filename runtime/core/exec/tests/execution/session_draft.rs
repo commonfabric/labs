@@ -242,7 +242,7 @@ fn a_session_edit_hides_a_child_that_the_last_delivery_holds() {
         instance: Id::from_bytes([4; 32]),
         plan: hash,
         view: *child.views.keys().next().unwrap(),
-        changes: views::diff(&Default::default(), &page),
+        changes: views::diff(&Default::default(), &page).into(),
     }]);
     let mut core = BrowserCore::default();
     let changes = views::diff(&Default::default(), &delivered);

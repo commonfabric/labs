@@ -137,6 +137,12 @@ export default pattern((s: PatternState<State>) => {
 }
 
 #[tokio::test]
+async fn a_readable_text_property_allows_the_count_to_change_before_the_reply() {
+    let source = COUNTER.replace("<span>", r#"<input value={`Count ${s.count}`} /><span>"#);
+    check_counter(&source, true).await;
+}
+
+#[tokio::test]
 async fn a_counter_predicts_clicks_alongside_a_sorted_list() {
     let source = COUNTER
         .replace(
