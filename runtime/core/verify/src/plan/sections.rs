@@ -1030,7 +1030,7 @@ impl Schema<'_> {
                 return Err(QueryOrder);
             };
             require(
-                row_lookup(self.plan, query).is_some_and(|expr| {
+                declared_lookup(self.plan, query).is_some_and(|expr| {
                     expr.relation == read.relation && expr.accepts(relation, keys)
                 }),
                 QueryOrder,

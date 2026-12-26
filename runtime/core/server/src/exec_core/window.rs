@@ -635,8 +635,8 @@ impl DeliveryKind {
         }
         // An entry template can bind several independent lists to the
         // viewer's controls. Keep session and provider state on its usual
-        // route, and require an index window for every collection it reads.
-        // An index window cannot resolve what a part looks up.
+        // route, and require a window or an equality range for every list
+        // it reads. An index cannot resolve what a part looks up.
         let single = plan.relations.len() == 1;
         if part_lookups.is_empty()
             && (single
@@ -661,10 +661,10 @@ impl DeliveryKind {
             && named.window_relations().next().is_some()
             && (single || !inputs.provider && named.independent_windows())
         {
-            // A configured root gets the public singleton rows used for
-            // prediction from its queue. Directory instances keep their
-            // windowed projection under the same delivery contract.
-            if !single && inputs.predicts {
+            // The queue restores each viewer's fields and labels on a
+            // configured root and supplies singleton rows for prediction.
+            // Directory instances restore those fields after selection.
+            if !plan.interface.field_scopes.is_empty() || !single && inputs.predicts {
                 return Self::Directory;
             }
             return Self::Indexed;

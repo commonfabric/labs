@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     client::ConfirmedRow,
-    eval::indexed::{Bound, SortedWindow, sorted_window_for},
+    eval::indexed::{Bound, SortedWindow, plain_type, sorted_window_for},
     issues::markers,
 };
 use commonfabric_core_ir::plan::*;
@@ -76,13 +76,14 @@ impl Named {
         self.windows.keys().copied()
     }
 
-    /// Each collection needs its own bounded order. A second use of a
-    /// collection removes its window in `view`. Scalar bindings are loaded
-    /// separately, before the viewer's equality keys are resolved.
+    /// Each collection needs its own bounded order or a complete equality
+    /// range. A second use removes its window in `view`. The reader binds
+    /// scalars before resolving the viewer's equality keys.
     pub(crate) fn independent_windows(&self) -> bool {
         self.relations.iter().all(|r| {
             self.windows.get(r).is_some_and(|window| {
-                window.sorted && window.rows.is_some() && window.first.is_none()
+                window.first.is_none()
+                    && (window.sorted && window.rows.is_some() || filter_range(window))
             })
         })
     }
@@ -505,8 +506,8 @@ fn inspect(
     Some((views, relations))
 }
 
-/// A final JSX projection with no additional sources, inputs or
-/// filtering has the same row dependencies as a unary map. Ask the core
+/// A final JSX projection with no additional sources or filtering has the same
+/// row dependencies as a unary map, if it captures only scalars. Ask the core
 /// to prove the lookup on that shape once at installation. The evaluator
 /// always receives the original verified plan. The function that supplies
 /// shared values may read nothing stored: it would find only the loaded rows.
@@ -535,10 +536,21 @@ pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
         while let Some(Operator::Map { from, .. }) = source {
             source = before(from);
         }
-        if !sources.is_empty()
-            || !fixed.is_empty()
-            || !matches!(source, Some(Operator::Window { .. }))
-        {
+        // A captured list needs all of its rows.
+        let scalar = |argument: &QueryArgument| match argument {
+            QueryArgument::Constant { .. } => true,
+            QueryArgument::Parameter { id } => query
+                .parameters
+                .iter()
+                .any(|p| p.id == *id && plain_type(plan, p.ty)),
+            _ => false,
+        };
+        let selects = match source {
+            Some(Operator::Window { .. }) => fixed.is_empty(),
+            Some(Operator::Project { filter: true, .. }) => fixed.iter().all(scalar),
+            _ => false,
+        };
+        if !sources.is_empty() || !selects {
             continue;
         }
         let lookup = shape.get_or_insert_with(|| plan.clone());
@@ -639,11 +651,13 @@ pub(super) fn browser_view(
         let arguments = if id == root { caller } else { &[] };
         if let Some(mut window) = sorted_window_for(plan, view.query, arguments)
             .or_else(|| projected.get(&view.query).cloned())
-            // A matching index owned by another query does not turn a scan
-            // into a paged read. Keep its full evaluator work and limits.
+            // Only forms omitted for verifier compatibility may infer an
+            // unbounded read. A different query can own the same index.
             && (window.rows.is_some()
                 || window.first.is_some()
-                || plan.interface.index_reads.contains_key(&view.query))
+                || plan.interface.index_reads.contains_key(&view.query)
+                || commonfabric_core_verify::row_lookup(plan, view.query)
+                    .and_then(|read| read.declares_read(plan, view.query)) == Some(false))
             && shared_order(plan, &window)
             && !plan.relations[&window.relation].allow_skip
         {
@@ -1257,6 +1271,12 @@ impl Pages {
     }
 }
 
+/// A plain filter needs every match in input order. The evaluator restores
+/// that order after the reader has fetched the entire equal range.
+fn filter_range(window: &SortedWindow) -> bool {
+    !window.sorted && window.rows.is_none() && !window.tests.is_empty()
+}
+
 /// Configured collections span authors. Only the public class can use a
 /// single unscoped index page without merging label observations.
 pub(crate) fn configured_window(
@@ -1267,11 +1287,12 @@ pub(crate) fn configured_window(
     prefix: &[Option<Value>],
 ) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
     use commonfabric_core_store::binding::Window;
-    let Some(limit) = window.rows else {
-        return Ok(None);
+    let limit = match window.rows {
+        Some(limit) if window.sorted => limit,
+        None if filter_range(window) => u32::MAX,
+        _ => return Ok(None),
     };
     if window.first.is_some()
-        || !window.sorted
         || snapshot.live_classes(key, window.index, time)? != [0]
         || snapshot
             .next_expiry(key, i64::MIN)?
@@ -1294,14 +1315,14 @@ pub(crate) fn configured_window(
     // NaN ties with every rank under the evaluator's subtraction comparator.
     let mut unordered = prefix.to_vec();
     unordered.push(Some(Value::Number(Number::new(f64::NAN).bits())));
-    if !page(&unordered, 1)?.is_empty() {
+    if window.sorted && !page(&unordered, 1)?.is_empty() {
         return Ok(None);
     }
     let mut rows = page(prefix, limit.max(2))?;
     if rows.is_empty() && !prefix.is_empty() {
         // A nonmatching row makes the evaluator observe the predicate's
         // input label even when the result has no members.
-        rows = page(&[], 1)?;
+        rows = SortedWindow::nonmatch(prefix, |key| page(key, 1))?;
     }
     Ok(rows
         .iter()
@@ -1318,32 +1339,41 @@ pub(crate) fn prefix(
     rows: &[super::ConfirmedRow],
     viewer: &Viewer<'_>,
 ) -> Option<Vec<Option<Value>>> {
-    let value = match &window.equality {
-        None => return Some(vec![]),
-        Some((_, Bound::Value(v))) => v,
-        Some((_, Bound::Input(input))) => {
-            let addr = policy.inputs.get(input)?;
-            // Browser controls replace session defaults after candidate selection.
-            if plan.relations.get(&addr.relation)?.scope == Scope::PerSession
-                || plan.interface.field_scopes.get(addr) == Some(&Scope::PerSession)
-            {
-                return None;
-            }
-            let row = &rows.iter().find(|r| r.relation == addr.relation)?.row;
-            if row.expiry.is_some_and(|end| end < policy.time as i64)
-                || !viewer.allows(row.labels.existence)
-                || !viewer.allows(
-                    *row.field_labels
-                        .get(&addr.field.0)
-                        .unwrap_or(&row.labels.derived),
-                )
-            {
-                return None;
-            }
-            row.fields.get(&addr.field.0)?
+    let bound = |(_, bound): &(FieldId, Bound)| {
+        let input = match bound {
+            Bound::Value(value) => return Some(Some(value.clone())),
+            Bound::Absent => return Some(None),
+            Bound::Input(input) => input,
+        };
+        let addr = policy.inputs.get(input)?;
+        // Browser controls replace session defaults after candidate selection.
+        if plan.relations.get(&addr.relation)?.scope == Scope::PerSession
+            || plan.interface.field_scopes.get(addr) == Some(&Scope::PerSession)
+        {
+            return None;
         }
+        let row = &rows.iter().find(|r| r.relation == addr.relation)?.row;
+        if row.expiry.is_some_and(|end| end < policy.time as i64)
+            || !viewer.allows(row.labels.existence)
+            || !viewer.allows(
+                *row.field_labels
+                    .get(&addr.field.0)
+                    .unwrap_or(&row.labels.derived),
+            )
+        {
+            return None;
+        }
+        row.fields.get(&addr.field.0).cloned().map(Some)
     };
-    Some(vec![Some(value.clone())])
+    // The store orders both zeros together. A NaN key can find rows even
+    // though equality never succeeds, so it cannot prove that the evaluator
+    // reaches the next test or compares a sort key.
+    let prefix = window.tests.iter().map(bound).collect::<Option<Vec<_>>>()?;
+    let nan = prefix
+        .iter()
+        .flatten()
+        .any(|value| matches!(value, Value::Number(bits) if f64::from_bits(*bits).is_nan()));
+    (!nan).then_some(prefix)
 }
 
 struct Scanned {

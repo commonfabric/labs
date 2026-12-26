@@ -1,0 +1,1 @@
+One index answers a view's filter that joins several equality tests, boolean fields or tests for an absent field.

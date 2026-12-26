@@ -455,7 +455,9 @@ fn window() -> SortedWindow {
         relation: REL,
         index: Index::Declared(1),
         rows: Some(1),
-        equality: None,
+        tests: vec![],
+        unconditional: 0,
+        conditional: false,
         sorted: true,
     }
 }
@@ -789,7 +791,8 @@ fn reader_page(
 ) -> Option<Vec<Row>> {
     let window = SortedWindow {
         rows: Some(count),
-        equality: Some((KEY, Bound::Value(Value::number(1.)))),
+        tests: vec![(KEY, Bound::Value(Value::number(1.)))],
+        unconditional: 1,
         ..window()
     };
     reader
@@ -1074,6 +1077,110 @@ fn compile(source: &str) -> (ExecutablePlan, PlanLock) {
     let (plan, _) =
         commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes).unwrap();
     (plan, compiled.updated_lock)
+}
+
+/// The two fields together select one row per hundred, including both
+/// representations of zero. A write moves one more row into that range.
+#[test]
+fn a_compound_filter_decodes_only_its_matches() {
+    let (plan, lock) = compile(
+        r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Item = {room:number,open:boolean};
+export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>}>)=>({
+    positive:s.items.filter(r=>r.room===0&&r.open),
+    negative:s.items.filter(r=>r.room===-0&&r.open),
+    nan:s.items.filter(r=>r.room===NaN&&r.open),
+}));"#,
+    );
+    let relation = RelationId(lock.relations.active["entry#Feed.items"]);
+    let fields = &lock.fields[&relation.0].active;
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    };
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan).unwrap();
+    let mut classes = LabelStore::open(&store).unwrap();
+    classes
+        .write(&mut store, |tx| tx.intern_class(Label::default()))
+        .unwrap();
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], classes.position());
+    let viewer = Viewer {
+        store: &classes,
+        clearance: &clearance,
+        has_read_grant: false,
+        grant: None,
+        admits: &|_| true,
+        delegated: &|_| false,
+    };
+    let indexes = store.indexes(key).unwrap();
+    let owner = [1; 32];
+    let row = |n: u64, opened| {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&n.to_be_bytes());
+        let mut row = empty(id, owner, 0, &indexes);
+        row.occurrence = Some(n.to_be_bytes().to_vec());
+        let room = if !n.is_multiple_of(10) {
+            1.
+        } else if n.is_multiple_of(200) {
+            -0.
+        } else {
+            0.
+        };
+        row.fields.insert(fields["room"], Value::number(room));
+        row.fields.insert(fields["open"], Value::Bool(opened));
+        row
+    };
+    let mut start = 0;
+    for size in [100u64, 10_000] {
+        for first in (start..size).step_by(256) {
+            store
+                .write(|w| {
+                    for n in first..size.min(first + 256) {
+                        w.upsert(key, &row(n, n % 100 < 10))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        start = size;
+        for opened in [false, true] {
+            store.write(|w| w.upsert(key, &row(10, opened))).unwrap();
+            let (all, scan) = store.read_counted(|s| s.scan_relation(key)).unwrap();
+            let matches = all.iter().filter(|r| {
+                matches!(r.fields[&fields["room"]], Value::Number(bits) if f64::from_bits(bits) == 0.)
+                    && r.fields[&fields["open"]] == Value::Bool(true)
+            }).map(|r| r.id).collect::<BTreeSet<_>>();
+            assert_eq!(scan.rows_decoded, size);
+            assert_eq!(matches.len() as u64, size / 100 + u64::from(opened));
+            for name in ["positive", "negative", "nan"] {
+                let root = ViewId(lock.views.active[&format!("entry#Feed.{name}")]);
+                let named = view(&plan, root, &[], None, &projected_windows(&plan)).unwrap();
+                let window = &named.windows[&relation];
+                let prefix = prefix(&plan, window, &Default::default(), &[], &viewer);
+                if name == "nan" {
+                    assert!(prefix.is_none());
+                    continue;
+                }
+                let prefix = prefix.unwrap();
+                let (rows, seek) = store
+                    .read_counted(|s| window_rows(s, &viewer, key, window, 0, &owner, &prefix))
+                    .unwrap();
+                let rows = rows
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(rows, matches);
+                assert_eq!(seek.rows_decoded, matches.len() as u64);
+                eprintln!(
+                    "{size} {name} opened={opened} decoded {} -> {}",
+                    scan.rows_decoded, seek.rows_decoded
+                );
+            }
+        }
+    }
 }
 
 #[test]

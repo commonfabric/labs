@@ -3234,7 +3234,9 @@ impl<'a> Lower<'a, '_> {
                 .nodes
                 .iter()
                 .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
-                && commonfabric_core_verify::row_lookup(&self.plan, query).is_none()
+                && commonfabric_core_verify::row_lookup(&self.plan, query)
+                    .and_then(|read| read.declares_read(&self.plan, query))
+                    .is_none()
             {
                 self.notice(
                     file,

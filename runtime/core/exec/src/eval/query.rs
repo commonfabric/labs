@@ -765,6 +765,7 @@ impl Read<'_, '_> {
     fn window_prefix(&mut self, id: QueryId, params: &Params<'_>) -> Option<Vec<Id>> {
         use super::indexed::WindowRead;
         use commonfabric_core_store::schema::Index;
+        use commonfabric_core_verify::Operand;
 
         let e = self.evaluator;
         let mount = e.mounted?;
@@ -822,7 +823,7 @@ impl Read<'_, '_> {
             .as_ref()
             .map(|s| s.0)
             .into_iter()
-            .chain(read.equality.as_ref().map(|eq| eq.field))
+            .chain(read.filter.tests.iter().map(|test| test.field))
         {
             if def.fields[&field].ty.requires_integrity.is_some()
                 || e.world.field_labels.get(&(relation, field))? != &public
@@ -867,15 +868,31 @@ impl Read<'_, '_> {
             }
         }
         let mut prefix = Vec::new();
-        if let Some(eq) = read.equality {
-            let value = argument(&eq.argument)?;
-            if eq.member.is_some()
+        for test in &read.filter.tests {
+            let (bound, member) = match &test.value {
+                Operand::Argument { argument, member } => (argument, member),
+                Operand::NegatedZero => {
+                    prefix.push(Some(commonfabric_core_store::schema::Value::number(0.)));
+                    continue;
+                }
+                Operand::Flag(value) => {
+                    let value = commonfabric_core_store::schema::Value::Bool(*value);
+                    prefix.push(Some(value));
+                    continue;
+                }
+                Operand::Absent => {
+                    prefix.push(None);
+                    continue;
+                }
+            };
+            let value = argument(bound)?;
+            if member.is_some()
                 || !matches!(*value.value, Value::Number(n) if f64::from_bits(n.bits()).is_finite() && f64::from_bits(n.bits()) != 0.)
             {
                 return None;
             }
             prefix.push(Some(
-                crate::client::encode_field(plan, def.fields[&eq.field].ty.ty, &value).ok()?,
+                crate::client::encode_field(plan, def.fields[&test.field].ty.ty, &value).ok()?,
             ));
         }
         let index = Index::Declared(declared.index.0);
@@ -902,9 +919,12 @@ impl Read<'_, '_> {
         seek.now = now;
         seek.prefix = &prefix;
         let mut rows = seek.public_ids(mount)?;
-        if rows.is_empty() && !prefix.is_empty() {
-            // A miss still evaluates the predicate and observes the bound.
-            seek.prefix = &[];
+        // A miss still observes every bound reached by a partial match.
+        for length in (0..prefix.len()).rev() {
+            if !rows.is_empty() {
+                break;
+            }
+            seek.prefix = &prefix[..length];
             seek.count = 1;
             rows = seek.public_ids(mount)?;
         }

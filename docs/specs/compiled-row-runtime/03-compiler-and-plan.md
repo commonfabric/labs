@@ -518,11 +518,21 @@ an `Apply`.
   Otherwise it declares both: the class of the longer key holds the
   labels of fields the shorter one does not compare, and a reader of the
   shorter key would be refused, or would miss, a row it may find
-  (LABEL-37). The plan's interface lists each index
-  with the expression that asked for it, and the results script reports
-  the bytes it adds for each row (STORE-33). A filter that compares no
+  (LABEL-37). The plan's interface lists the reads that deployed verifiers
+  accept in `index_reads`. For compound filters, optional fields, boolean
+  tests and projections of a filter without a window, the server finds an
+  ordered index in the relation by its key. These reads do not appear in
+  the CLI listing. The results script reports the bytes an index adds for
+  each row (STORE-33). A filter that compares no
   field for equality, and an order over a computed value, declare no index
   here. They are the cases of VIEW-17 and VIEW-19.
+
+  A filter compares a field for equality when it tests a boolean field or its
+  negation, and when it compares an optional field with `undefined`, because
+  the rows without a value have a range of their own (CORE-91). Tests joined
+  with `&&`, and filters that follow each other, give one key with up to four
+  distinct fields. A condition that reads no row leaves the key unchanged.
+  The core runs the whole filter on the rows of the range.
 - **PLAN-29.** A derived value that reads the viewer is a query with the
   viewer as a bound parameter and is marked `viewer_dependent`. The part of
   it that does not read the viewer is a separate query, so the core can
