@@ -13,7 +13,7 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_kernel::{Atom, FactoredLabel, Label, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{Fuel, search as reference, text::Text};
 use commonfabric_core_store::{
-    binding::{self, Reader, Row, RowLabels, Snapshot, Store, Writer},
+    binding::{self, Reader, Row, RowLabels, Snapshot, Store, TextNumbers, Writer},
     log::EventOutcome,
     schema::{RelationKey, Value},
     search::{
@@ -853,6 +853,85 @@ fn file_backed_backfill_stays_within_the_wal_budget() {
     assert!(segments(&db) < 32);
     assert_eq!(store.wal_budget_rollbacks(), 0);
     assert_eq!(ranked(&store, "last", false, 0, 1).hits.len(), 1);
+}
+
+/// The search tables are made with the first index. Before that, a build that
+/// asked for the numbers would have to stop, because an empty answer would mean
+/// that the list has no rows.
+#[test]
+fn a_store_without_search_tables_does_not_answer_that_no_row_has_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("space"));
+    let numbers = |few| TextNumbers {
+        after: 0,
+        last: 10,
+        few,
+    };
+    assert!(store.read(|s| s.text_numbering(NOTES)).is_err());
+    for few in [false, true] {
+        let rows = store.read(|s| s.text_backfill(NOTES, numbers(few)));
+        assert!(rows.is_err());
+    }
+    create(&mut store, FIRST);
+    assert_eq!(store.read(|s| s.text_numbering(NOTES)).unwrap(), None);
+    for few in [false, true] {
+        let rows = store.read(|s| s.text_backfill(NOTES, numbers(few)));
+        assert!(rows.unwrap().is_none());
+    }
+}
+
+#[test]
+fn rows_get_their_numbers_in_steps_and_keep_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("space"));
+    create(&mut store, FIRST);
+    let id = |n: u8| -> [u8; 32] { std::array::from_fn(|at| if at == 31 { n } else { 0 }) };
+    store
+        .write(|w| {
+            for n in 1..=5 {
+                let mut row = Note::new(n, "title", "body").row();
+                // Rows 2 and 4 belong to a person or a session.
+                row.partition = u32::from(n % 2 == 0);
+                w.upsert(NOTES, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let numbers = |store: &Store| -> Vec<Option<u64>> {
+        let mut reader = store.reader().unwrap();
+        reader
+            .read(|s| {
+                (1..=5)
+                    .map(|n| s.text_number(NOTES.relation.0, &id(n)))
+                    .collect()
+            })
+            .unwrap()
+    };
+    // A step ends after two rows of the list, also if one of them gets no
+    // number. So the rows of others cannot make a step long.
+    let mut after = vec![];
+    let mut ends = vec![];
+    while let Some(last) = store
+        .write(|w| w.number_text_rows(NOTES, &after, true, 2))
+        .unwrap()
+    {
+        ends.push(last.clone());
+        after = last;
+    }
+    assert_eq!(ends, [id(2), id(4), id(5)]);
+    let shared = numbers(&store);
+    assert_eq!(
+        shared.iter().map(Option::is_some).collect::<Vec<_>>(),
+        [true, false, true, false, true]
+    );
+    assert!(shared[0] < shared[2] && shared[2] < shared[4]);
+    // All rows at once: those with a number keep it.
+    store
+        .write(|w| w.number_text_rows(NOTES, &[], false, 10))
+        .unwrap();
+    let all = numbers(&store);
+    assert!(all.iter().all(Option::is_some));
+    assert_eq!([all[0], all[2], all[4]], [shared[0], shared[2], shared[4]]);
 }
 
 #[test]
@@ -1772,7 +1851,19 @@ fn ranked(store: &Store, query: &str, any: bool, offset: usize, limit: usize) ->
 
 #[test]
 fn t_search_18_only_the_window_reads_text() {
-    check_text_reads(100_000);
+    // SQLite shares its page eviction list across connections. Another test
+    // can evict the pages between the warmup and the measured lookup.
+    const CHILD: &str = "CF_TEXT_READS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        check_text_reads(100_000);
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[test]

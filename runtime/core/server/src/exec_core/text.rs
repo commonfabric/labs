@@ -238,13 +238,26 @@ fn fill(
     site: &Site,
     definition: &[u8],
 ) -> binding::Result<()> {
-    let mut cursor = Vec::new();
-    let mut reader = store.reader()?;
+    let directory = site.index.id >= DIRECTORY_BASE;
+    let (mut numbered, mut rows) = (Vec::new(), 4096);
     loop {
-        let rows = reader.read(|s| s.text_backfill(relation, &cursor))?;
-        let Some(last) = rows.last() else { break };
-        cursor = last.id.to_vec();
-        bounded_write(store, &rows, &|w, row| change(w, site, None, Some(row)))?;
+        // Identifiers can be scattered throughout the index, so nearly
+        // every new number can change a page of its own.
+        match store.write(|w| w.number_text_rows(relation, &numbered, directory, rows)) {
+            Err(Error::WalBudgetExceeded) if rows > 1 => rows /= 2,
+            last => match last? {
+                Some(last) => numbered = last,
+                None => break,
+            },
+        }
+    }
+    let mut reader = store.reader()?;
+    let mut batches = Batches::default();
+    if let Some(mut numbers) = reader.read(|s| s.text_numbering(relation))? {
+        while let Some((last, rows)) = reader.read(|s| s.text_backfill(relation, numbers))? {
+            numbers.after = last;
+            batches.write(store, &rows, |w, row| change(w, site, None, Some(row)))?;
+        }
     }
     store.write(|w| w.publish_text_site(site.index, definition))
 }
@@ -388,20 +401,54 @@ fn prepare(store: &mut Store, site: &Site, definition: &[u8]) -> binding::Result
     }
 }
 
-/// Splits only a batch whose rollback the WAL guard confirmed. Variable
-/// term lengths mean that even a few rows can span hundreds of pages.
-fn bounded_write<T>(
-    store: &mut Store,
-    rows: &[T],
-    apply: &impl Fn(&Writer, &T) -> binding::Result<()>,
-) -> binding::Result<()> {
-    match store.write(|w| rows.iter().try_for_each(|row| apply(w, row))) {
-        Err(Error::WalBudgetExceeded) if rows.len() > 1 => {
-            let (a, b) = rows.split_at(rows.len() / 2);
-            bounded_write(store, a, apply)?;
-            bounded_write(store, b, apply)
+/// The number of rows that one transaction of a build can take. A row costs
+/// more pages the larger the index is, and variable term lengths mean that even
+/// a few rows can span hundreds of pages. A batch that the WAL guard stopped has
+/// done its work for nothing, so the next ones keep the size that fitted.
+struct Batches {
+    rows: usize,
+    /// The batches that were written since the size last changed.
+    written: u32,
+}
+
+impl Default for Batches {
+    fn default() -> Self {
+        Self {
+            rows: 1024,
+            written: 0,
         }
-        result => result,
+    }
+}
+
+impl Batches {
+    /// Rows with less text can follow, so twice the size gets a trial after
+    /// this many batches.
+    const TRIAL: u32 = 16;
+
+    fn write<T>(
+        &mut self,
+        store: &mut Store,
+        mut rows: &[T],
+        apply: impl Fn(&Writer, &T) -> binding::Result<()>,
+    ) -> binding::Result<()> {
+        while !rows.is_empty() {
+            let (now, later) = rows.split_at(rows.len().min(self.rows));
+            match store.write(|w| now.iter().try_for_each(|row| apply(w, row))) {
+                Err(Error::WalBudgetExceeded) if now.len() > 1 => {
+                    self.rows = now.len() / 2;
+                    self.written = 0;
+                    continue;
+                }
+                result => result?,
+            }
+            rows = later;
+            self.written += 1;
+            if self.written == Self::TRIAL {
+                self.rows = (self.rows * 2).min(1024);
+                self.written = 0;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1917,6 +1964,213 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// A store whose rows arrived in another order than that of their
+    /// identifiers. Every fifth row belongs to a person.
+    fn unindexed(path: &std::path::Path, plan: &ExecutablePlan, rows: u32) -> Store {
+        let mut store = Store::open(path).unwrap();
+        let relation = key(plan, REL);
+        store.install_plan(plan).unwrap();
+        let indexes = store.indexes(relation).unwrap();
+        store
+            .write(|w| {
+                for n in 0..rows {
+                    let mut id = [0; 32];
+                    id[..4].copy_from_slice(&n.wrapping_mul(0x9E37_79B1).to_be_bytes());
+                    let person = u32::from(n % 5 == 0);
+                    let mut row = empty(id, [(n % 3) as u8; 32], person, &indexes);
+                    let value = format!("alpha w{} n{n}", n % 7);
+                    row.fields
+                        .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+                    w.upsert(relation, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        store
+    }
+
+    /// The row numbers, sequence, membership, parts and statistics of the index.
+    fn entries(path: &std::path::Path) -> Vec<Vec<String>> {
+        let db = rusqlite::Connection::open(path).unwrap();
+        [
+            "SELECT n||' '||hex(id) FROM search_rows ORDER BY n",
+            "SELECT CAST(seq AS TEXT) FROM sqlite_sequence WHERE name='search_rows'",
+            "SELECT idx||' '||n||' '||part||' '||existence||' '||hex(position)
+             FROM search_members ORDER BY idx,n",
+            "SELECT part||' '||idx||' '||hex(vals) FROM search_parts ORDER BY part",
+            "SELECT part||' '||term||' '||df FROM search_term_stats ORDER BY part,term",
+            "SELECT part||' '||field||' '||n_rows||' '||n_tokens FROM search_stats ORDER BY part,field",
+        ]
+        .map(|sql| {
+            let mut select = db.prepare(sql).unwrap();
+            let rows = select.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        })
+        .into()
+    }
+
+    #[test]
+    fn a_build_gives_the_entries_of_a_walk_by_identifier() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let ensure = |store: &mut Store| {
+            ExecSpaceCore::ensure_directory_text(store, &plan, hash, &mut Checked::default())
+                .unwrap()
+        };
+        let definition = Layout::Directory.definition(plan.header.lineage, hash, QUERY);
+        let begin = |store: &mut Store| {
+            let ordinal = store
+                .write(|w| w.directory_text_ordinal(&definition))
+                .unwrap();
+            let site = Site::new(&plan, &plan.queries[&QUERY], ordinal).unwrap();
+            assert!(prepare(store, &site, &definition).unwrap());
+            let mut rows = store.read(|s| s.scan_relation(relation)).unwrap();
+            rows.sort_by_key(|row| row.id);
+            (site, rows)
+        };
+
+        // The reference walk numbers and indexes each row in identifier order.
+        let path = dir.path().join("expected");
+        let mut expected = unindexed(&path, &plan, 300);
+        let (site, rows) = begin(&mut expected);
+        expected
+            .write(|w| {
+                rows.iter()
+                    .try_for_each(|row| change(w, &site, None, Some(row)))?;
+                w.publish_text_site(site.index, &definition)
+            })
+            .unwrap();
+        let expected = entries(&path);
+        assert_eq!(expected[0].len(), 240);
+
+        // A server that stops leaves some of the numbers, or some entries.
+        for (numbers, added) in [(0, 0), (100, 0), (300, 100)] {
+            let path = dir.path().join(format!("{numbers}-{added}"));
+            let mut store = unindexed(&path, &plan, 300);
+            if numbers != 0 {
+                let (site, rows) = begin(&mut store);
+                store
+                    .write(|w| {
+                        w.number_text_rows(relation, &[], true, numbers)?;
+                        rows[..added]
+                            .iter()
+                            .try_for_each(|row| change(w, &site, None, Some(row)))
+                    })
+                    .unwrap();
+                drop(store);
+                store = Store::open(&path).unwrap();
+            }
+            ensure(&mut store);
+            assert!(
+                entries(&path) == expected,
+                "{numbers} numbers, {added} entries"
+            );
+        }
+    }
+
+    /// Patterns number their relations on their own, so two lists can share a
+    /// relation number, and with it the order of the identifiers.
+    #[test]
+    fn rows_are_numbered_between_the_numbers_of_a_long_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let mut store = unindexed(&path, &plan, 4096);
+        // This makes the tables of the text indexes.
+        let definition = Layout::Directory.definition(plan.header.lineage, hash, QUERY);
+        store
+            .write(|w| {
+                let ordinal = w.directory_text_ordinal(&definition)?;
+                let site = Site::new(&plan, &plan.queries[&QUERY], ordinal).unwrap();
+                w.prepare_text_site(site.index, &definition)
+            })
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO search_rows(relation, id)
+             WITH RECURSIVE other(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM other LIMIT 100000)
+             SELECT ?, randomblob(32) FROM other",
+            [REL.0],
+        )
+        .unwrap();
+        let before = store.wal_budget_rollbacks();
+        let sites =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
+        assert!(store.wal_budget_rollbacks() > before);
+        let site = &sites.sites[&plan.header.lineage][&QUERY];
+        let members: u32 = db
+            .query_row(
+                "SELECT count(*) FROM search_members WHERE idx = ?",
+                [site.index.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(members, (0..4096).filter(|n| n % 5 != 0).count() as u32);
+    }
+
+    #[test]
+    fn a_build_keeps_the_batch_size_that_fits_one_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let mut store = unindexed(&dir.path().join("db"), &plan, 0);
+        let relation = key(&plan, REL);
+        let indexes = store.indexes(relation).unwrap();
+        let rows: Vec<Row> = (0..1024_u32)
+            .map(|n| {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&n.to_be_bytes());
+                let mut row = empty(id, [0; 32], 0, &indexes);
+                let value = format!("{n:04}{}", "x".repeat(16 * 1024));
+                row.fields
+                    .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+                row
+            })
+            .collect();
+        let before = store.wal_budget_rollbacks();
+        Batches::default()
+            .write(&mut store, &rows, |w, row| w.upsert(relation, row))
+            .unwrap();
+        let undone = store.wal_budget_rollbacks() - before;
+        // Each row takes four pages or more, so at most 64 fit. Halving finds
+        // the size once, and not again for each half of the rows.
+        assert!((4..=6).contains(&undone), "{undone} were undone");
+        let stored = store.read(|s| s.scan_relation(relation)).unwrap();
+        assert_eq!(stored.len(), 1024);
+    }
+
+    /// The text of a row and not the number of rows reaches the bound here.
+    #[test]
+    fn a_few_long_texts_are_indexed_in_smaller_transactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let relation = key(&plan, REL);
+        let mut store = unindexed(&path, &plan, 0);
+        let indexes = store.indexes(relation).unwrap();
+        for n in 0..12_u8 {
+            // Each word is new to the index.
+            let words = (0..30_000).map(|word| format!("w{n:02}{word:05}"));
+            let value = words.collect::<Vec<_>>().join(" ");
+            let mut row = empty([n; 32], [0; 32], 0, &indexes);
+            row.fields
+                .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+            store.write(|w| w.upsert(relation, &row)).unwrap();
+        }
+        let before = store.wal_budget_rollbacks();
+        let hash = executable_hash(&plan).unwrap();
+        let sites =
+            ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash, &mut Checked::default())
+                .unwrap();
+        assert!((1..=4).contains(&(store.wal_budget_rollbacks() - before)));
+        assert!(!sites.sites[&plan.header.lineage][&QUERY].scan_only);
+        assert_eq!(entries(&path)[2].len(), 12);
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
     }
 
     #[test]

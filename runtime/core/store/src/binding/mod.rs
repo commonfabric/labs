@@ -85,7 +85,7 @@ pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
     release_blob, retain_blob,
 };
-pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, Window};
+pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, TextNumbers, Window};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 pub use source_event::SourceInstall;
 
@@ -2993,6 +2993,42 @@ impl Writer<'_> {
             self.begin_text_rebuild(index)?;
         }
         Ok(!ready)
+    }
+
+    /// Assigns missing numbers in identifier order to at most `rows` rows
+    /// after `after`. Returns the last identifier examined, even if that row
+    /// already had a number or `space` excluded its user or session partition.
+    pub fn number_text_rows(
+        &self,
+        relation: RelationKey,
+        after: &[u8],
+        space: bool,
+        rows: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let own = if space { "AND part = 0" } else { "" };
+        self.write_op(|db| {
+            let sql = format!(
+                "SELECT max(id) FROM (SELECT id FROM {table} WHERE id > ? ORDER BY id LIMIT ?)"
+            );
+            let last = db.query(&sql, params![after, rows], |r| {
+                r.get::<_, Option<Vec<u8>>>(0)
+            })?;
+            let Some(last) = last.into_iter().flatten().next() else {
+                return Ok(None);
+            };
+            db.execute(
+                &format!(
+                    "INSERT INTO search_rows(relation,id)
+                     SELECT ?1, id FROM {table} AS t WHERE id > ?2 AND id <= ?3 {own}
+                       AND NOT EXISTS (
+                         SELECT 1 FROM search_rows WHERE relation = ?1 AND id = t.id)
+                     ORDER BY id"
+                ),
+                params![relation.relation.0, after, last],
+            )?;
+            Ok(Some(last))
+        })
     }
 
     pub fn publish_text_site(&self, index: crate::search::Index, definition: &[u8]) -> Result<()> {

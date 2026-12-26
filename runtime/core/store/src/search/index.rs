@@ -596,15 +596,22 @@ impl Index {
                 "Text search row has a mismatched identity or field count",
             ));
         }
-        let number = if old.is_some() {
-            db.prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
-                .query_row(params![key.relation, key.id], |row| row.get(0))?
-        } else {
-            db.prepare_cached("INSERT OR IGNORE INTO search_rows(relation, id) VALUES (?, ?)")?
+        if old.is_none() {
+            // A rebuild can have numbered the row already. Even an ignored
+            // insert advances SQLite's sequence on each restart.
+            let insert = if state == State::Building {
+                "INSERT INTO search_rows(relation, id)
+                 SELECT ?1, ?2 WHERE NOT EXISTS (
+                     SELECT 1 FROM search_rows WHERE relation = ?1 AND id = ?2)"
+            } else {
+                "INSERT OR IGNORE INTO search_rows(relation, id) VALUES (?, ?)"
+            };
+            db.prepare_cached(insert)?
                 .execute(params![key.relation, key.id])?;
-            db.prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
-                .query_row(params![key.relation, key.id], |row| row.get(0))?
-        };
+        }
+        let number = db
+            .prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
+            .query_row(params![key.relation, key.id], |row| row.get(0))?;
         if let (Some(old), Some(new)) = (old, new)
             && old.contribution == new.contribution
             && old.existence == new.existence
