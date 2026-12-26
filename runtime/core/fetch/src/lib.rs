@@ -1,6 +1,7 @@
-//! Anonymous, bounded GETs of public addresses. A request carries no cookie,
-//! credential, referrer or body. The host connects only to an address it has
-//! checked, at the address asked for and at every redirect (§5.6.1).
+//! Anonymous, bounded GETs. A request carries no cookie, credential, referrer
+//! or body. The host connects only to a public address it has checked, at the
+//! address asked for and at every redirect (§5.6.1). The exception is a service
+//! on this machine that an operator's settings name ([`Reach::Loopback`]).
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
@@ -93,6 +94,45 @@ pub async fn get(network: &dyn Network, url: &str, rules: &Rules) -> Result<Body
         }
     }
     Err(Error::Redirect)
+}
+
+/// Where an address from an operator's settings may lead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// HTTPS to a host whose every address is on the open internet.
+    Internet,
+    /// HTTP to `127.0.0.1`, for a service on this machine.
+    Loopback,
+}
+
+impl Reach {
+    /// Whether `url` has the scheme and, on this machine, the host that a
+    /// request of this reach may use. The request checks the address again.
+    pub fn admits(self, url: &str) -> bool {
+        match self {
+            Self::Internet => url.starts_with("https://"),
+            Self::Loopback => {
+                url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/")
+            }
+        }
+    }
+}
+
+/// Reads an address that an operator's settings name. It follows no redirect,
+/// and returns the status, with the body where the status is 200. `agent` must
+/// be equal for every person. The caller bounds the time by dropping the
+/// future.
+pub async fn read(
+    url: &str,
+    agent: &'static str,
+    accept: &'static str,
+    max: usize,
+    reach: Reach,
+) -> Result<(u16, Vec<u8>), Error> {
+    if !reach.admits(url) {
+        return Err(Error::Blocked);
+    }
+    http::read(&Internet, url, agent, accept, max, reach).await
 }
 
 /// The bytes of a picture and the media type of their format.
