@@ -116,6 +116,16 @@ impl<'a> LockSnapshot<'a> {
         Ok(())
     }
 
+    /// The active name of a table, a view or an export. Each begins with the
+    /// path of the pattern that declares it. The name of a handler does not,
+    /// because several patterns can bind one.
+    pub fn declaration(&self, id: u32) -> Option<&'a str> {
+        match self.entries.get(&id) {
+            Some(&(LockScope::Relation | LockScope::View | LockScope::Export, name)) => name,
+            _ => None,
+        }
+    }
+
     fn name(&self, scope: LockScope, id: u32) -> Result<&str, UpgradeRejection> {
         match self.entries.get(&id) {
             Some((found, Some(name))) if *found == scope => Ok(name),
@@ -188,7 +198,15 @@ impl<'a> LockSnapshot<'a> {
             }
         }
         for id in plan.interface.outputs.keys() {
-            self.name(LockScope::View, id.0)?;
+            // The `[UI]` that a page gets through an interface has the number
+            // of that interface.
+            let provided = plan.interface.provides.keys().any(|known| known.0 == id.0);
+            let scope = if provided {
+                LockScope::Export
+            } else {
+                LockScope::View
+            };
+            self.name(scope, id.0)?;
         }
         for id in plan.policies.keys() {
             self.name(LockScope::Policy, id.0)?;
@@ -347,6 +365,9 @@ pub struct UpgradeCheckInput<'a> {
     pub migrations: BTreeMap<FieldUse, MigrationFunction<'a>>,
     pub consumers: &'a [ConsumerContract<'a>],
     pub upgraded_consumers: BTreeSet<LineageId>,
+    /// Another pattern creates the instances and supplies some of their
+    /// inputs. A list among those stays in use when this pattern drops it.
+    pub created: bool,
 
     /// The function representation is part of the executable format (PLAN-13).
     pub max_supported_fn_version: u32,
@@ -367,6 +388,7 @@ impl<'a> UpgradeCheckInput<'a> {
             migrations: BTreeMap::new(),
             consumers: &[],
             upgraded_consumers: BTreeSet::new(),
+            created: false,
             max_supported_fn_version: 1,
         }
     }
@@ -473,6 +495,8 @@ pub enum UpgradeRejection {
     LoosenedConfidentiality(Target),
     LoosenedIntegrity(Target),
     ConsumerContractBroken(LineageId),
+    /// Only a creation supplies this input, and existing instances lack it.
+    MissingInput(InputId),
 }
 
 /// Compares verified schemas by permanent identity before any row is read.
@@ -490,6 +514,7 @@ pub fn verify_upgrade(input: &UpgradeCheckInput<'_>) -> Result<UpgradePlan, Upgr
             };
             let mut update = UpgradeCheckInput::new(input.current, plan, locks);
             update.consumers = input.consumers;
+            update.created = input.created;
             update.max_supported_fn_version = input.max_supported_fn_version;
             compare_plans(&update, Some(plan)).is_ok().then_some(plan)
         }
@@ -519,6 +544,14 @@ fn compare_plans(
             return Err(ConsumerContractBroken(contract.consumer));
         }
     }
+    if input.created
+        && let Some(&id) = new
+            .inputs
+            .keys()
+            .find(|id| needs_input(new, id) && !old.inputs.contains_key(id))
+    {
+        return Err(MissingInput(id));
+    }
     let before: BTreeSet<_> = locks.current.sites.values().copied().collect();
     let after: BTreeSet<_> = locks.candidate.sites.values().copied().collect();
     let mut report = UpgradePlan {
@@ -540,6 +573,9 @@ fn compare_plans(
     }
     for (&id, relation) in &old.relations {
         if !new.relations.contains_key(&id) {
+            if input.created && locks.candidate.name(LockScope::Relation, id.0).is_ok() {
+                continue;
+            }
             locks.candidate.retired(id.0)?;
             report.push(Target::Relation(id), Change::RetiredForMaintenance);
             if !fixed_response(old, id) {
@@ -555,6 +591,22 @@ fn compare_plans(
         report.relation(input, recompiled, locks, &stored, id, moved)?;
     }
     Ok(report)
+}
+
+/// Whether an instance runs only with a value that its creation supplied.
+fn needs_input(plan: &VerifiedPlan<'_>, id: &InputId) -> bool {
+    let def = &plan.inputs[id];
+    if def.default.is_some() || def.wish.is_some() {
+        return false;
+    }
+    match &plan.types[def.ty.0 as usize] {
+        TypeDef::Optional { .. } => false,
+        // The engine derives these from the instance's own rows.
+        TypeDef::Reference {
+            kind: RefKind::Writable { .. } | RefKind::FieldRef { .. } | RefKind::Members { .. },
+        } => false,
+        _ => true,
+    }
 }
 
 impl UpgradePlan {

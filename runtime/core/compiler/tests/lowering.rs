@@ -10962,6 +10962,127 @@ const Board"#)
     }
 }
 
+/// A page that creates a card and shares a list with it. A verb of each looks a
+/// line up, by the field `page` or `card`. The card shows the list as `view`
+/// selects it, and the page shows the five lines with the highest rank.
+fn shared_lines(page: &str, card: &str, view: &str) -> CompileRequest {
+    request(&format!(
+        r#"import {{handler,pattern,type Default,type InstanceRef,type JSX,type PatternState,type Verb,UI}} from "@commonfabric/pattern-language";
+        interface Bare {{}}
+        interface Line {{key:string; text:string; rank:number}}
+        type CardInput = {{lines:Line[]}};
+        const bump = handler<string,CardInput>((name,s)=>{{
+            for (const line of s.lines.filter(l=>l.{card}===name)) line.rank += 1;
+        }});
+        interface CardShown {{bump:Verb<string>; lines:Line[]; [UI]:JSX.Element}}
+        export const Card = pattern<CardInput,CardShown>((s:PatternState<CardInput>)=>({{
+            bump:bump(s), lines:s.lines{view}, [UI]:<p>card</p>,
+        }}));
+        type Page = {{lines:Line[]; cards:Default<{{piece:InstanceRef<Bare>}}[],[]>}};
+        const make = handler<string,Page>((name,s)=>{{
+            if (s.lines.some(l=>l.{page}===name)) return;
+            const piece:InstanceRef<Bare> = Card({{lines:s.lines}});
+            s.cards.push({{piece}});
+        }});
+        export default pattern((s:PatternState<Page>)=>({{
+            make:make(s), last:s.lines.toSorted((a,b)=>b.rank-a.rank).slice(0,5),
+        }}));"#
+    ))
+}
+
+/// The indexes of the list that the page and the card share, first the page's.
+/// The verifier has checked that each read names an index with its key.
+fn shared_indexes(
+    req: &CompileRequest,
+) -> [commonfabric_core_ir::plan::PlanTable<
+    commonfabric_core_ir::plan::SearchIndexId,
+    commonfabric_core_ir::plan::IndexDef,
+>; 2] {
+    let (app, page) = linked(req);
+    let [card] = app.links.as_slice() else {
+        panic!("one card")
+    };
+    let card = decode_hashed_executable(&card.plan_bytes).unwrap().0;
+    let mut lines = page
+        .relations
+        .iter()
+        .filter_map(|(id, list)| Some([list, card.relations.get(id)?]));
+    let [page, card] = lines.next().unwrap();
+    assert!(lines.next().is_none());
+    [page.indexes.clone(), card.indexes.clone()]
+}
+
+#[test]
+fn t_plan_25_patterns_that_share_a_list_declare_the_same_indexes() {
+    let latest = ".filter(l=>l.text===\"a\").toSorted((a,b)=>a.rank-b.rank).slice(0,5)";
+    let [alone, _] = shared_indexes(&shared_lines("key", "key", ""));
+    assert_eq!(alone.len(), 1);
+    // The lookup of the card compares another field than the one of the page,
+    // or the same. Each lookup is the first one of its pattern.
+    for (card, view) in [("text", ""), ("text", latest), ("key", latest)] {
+        let [page, card] = shared_indexes(&shared_lines("key", card, view));
+        assert_eq!(page, card);
+        // The page's own index keeps its number, and a read that both have
+        // needs one index.
+        for (number, index) in &alone {
+            assert_eq!(page.get(number), Some(index));
+        }
+        assert!(page.len() > alone.len());
+        for index in page.values() {
+            assert_eq!(page.values().filter(|other| *other == index).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_pattern_names_a_shared_index_by_its_new_number_in_nested_blocks() {
+    use commonfabric_core_ir::plan::IndexDef;
+    let mut req = shared_lines("key", "text", "");
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source.replace(
+        "for (const line of s.lines.filter(l=>l.text===name)) line.rank += 1;",
+        r#"if (name !== "") {
+            for (const part of [name, "b"]) {
+                switch (part) {
+                    case "a": {
+                        const found = s.lines.find(l=>l.text===part);
+                        if (found) found.rank = 2;
+                        break;
+                    }
+                    default: for (const line of s.lines.filter(l=>l.text===part)) line.rank += 1;
+                }
+            }
+        }"#,
+    );
+    let (app, _) = linked(&req);
+    let card = decode_hashed_executable(&app.links[0].plan_bytes)
+        .unwrap()
+        .0;
+    let mut seeks = vec![];
+    for function in &card.functions {
+        function.body.operations(&mut |operation| {
+            if let Operation::RowSeek {
+                relation, index, ..
+            } = operation
+            {
+                seeks.push((*relation, *index));
+            }
+        });
+    }
+    assert_eq!(seeks.len(), 2);
+    for (relation, index) in seeks {
+        let list = &card.relations[&relation];
+        let IndexDef::Ordered { keys } = &list.indexes[&index] else {
+            panic!()
+        };
+        let TypeDef::Row { fields } = &card.types[list.row_type.0 as usize] else {
+            panic!()
+        };
+        assert_eq!((keys.len(), fields.len()), (3, 3));
+        assert_ne!(index.0, 0, "the page's index has this number");
+    }
+}
+
 #[test]
 fn t_plan_25_equality_indexes() {
     let (compiled, plan) = accepted(&request(

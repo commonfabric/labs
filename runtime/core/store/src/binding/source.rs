@@ -336,6 +336,33 @@ impl Store {
         source_lock(&self.db, hash)
     }
 
+    /// The path that a plan's declaration has in the lock of its bundle, such
+    /// as `entry#Note`. It is absent for a plan stored without its source.
+    pub fn declaration_path(&self, hash: PlanHash) -> Result<Option<String>> {
+        let Some((manifest, module, export)) = self
+            .db
+            .query(
+                "SELECT bundle_hash,entry_path,export_name FROM plans
+                 WHERE hash=? AND has_files=1 AND bundle_hash IS NOT NULL
+                 AND entry_path IS NOT NULL AND export_name IS NOT NULL",
+                [hash.0],
+                |row| {
+                    Ok((
+                        row.get::<_, Hash>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let entry = SourceManifest::decode(&blob(&self.db, &manifest)?)?.entry;
+        let module = if module == entry { "entry" } else { &module };
+        Ok(Some(format!("{module}#{export}")))
+    }
+
     /// Reads source on demand. The caller checks plan delivery permission
     /// before looking up the hash (LABEL-96).
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {

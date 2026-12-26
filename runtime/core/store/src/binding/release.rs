@@ -610,55 +610,69 @@ fn remove(db: &Database, catalog: &Catalog, name: &str, schema: &Schema, id: Id)
     Ok(())
 }
 
-/// What differs between the table that a space holds and the one a plan needs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LayoutChange {
-    /// A field was added or removed, or got another type or place in its value.
-    Fields,
-    /// Only the indexes changed, or the columns that serve them.
-    Indexes,
-}
-
 impl Store {
-    /// Detects changes such as promoting a packed column for a new query.
-    pub fn changed_release_layouts(&self, candidate: &ExecutablePlan) -> Result<Vec<RelationId>> {
-        let changes = self.layout_changes(candidate)?;
-        Ok(changes.into_iter().map(|(relation, _)| relation).collect())
-    }
-
-    /// The relations of a plan whose stored tables have another layout. A
+    /// Detects changes such as promoting a packed column for a new query. A
     /// relation without a table does not count.
-    pub fn layout_changes(
-        &self,
-        candidate: &ExecutablePlan,
-    ) -> Result<Vec<(RelationId, LayoutChange)>> {
+    pub fn changed_release_layouts(&self, candidate: &ExecutablePlan) -> Result<Vec<RelationId>> {
         let mut changed = Vec::new();
         for (relation, mut schema) in Schema::derive(candidate).map_err(Error::Format)? {
-            let key = RelationKey {
-                lineage: candidate.header.lineage,
-                relation,
-            };
-            if let Some(prior) = self.catalog.schemas.get(&key) {
+            if let Some(prior) = self.table(candidate, relation) {
                 schema.generation = prior.generation;
                 schema.layout = prior.layout;
                 if &schema != prior {
-                    let same = schema.fields.len() == prior.fields.len()
-                        && prior.fields.iter().all(|(id, field)| {
-                            let next = schema.fields.get(id);
-                            next.is_some_and(|next| {
-                                next.same_type(field) && next.path == field.path
-                            })
-                        });
-                    let change = if same {
-                        LayoutChange::Indexes
-                    } else {
-                        LayoutChange::Fields
-                    };
-                    changed.push((relation, change));
+                    changed.push(relation);
                 }
             }
         }
         Ok(changed)
+    }
+
+    fn table(&self, plan: &ExecutablePlan, relation: RelationId) -> Option<&Schema> {
+        self.catalog.schemas.get(&RelationKey {
+            lineage: plan.header.lineage,
+            relation,
+        })
+    }
+
+    /// The relations of a plan whose stored tables cannot take each row of an
+    /// instance that runs it. Such a table lacks a field of the plan, or has
+    /// another type for one.
+    pub fn unfit_tables(&self, plan: &ExecutablePlan) -> Result<Vec<RelationId>> {
+        let mut unfit = Vec::new();
+        for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
+            if let Some(table) = self.table(plan, relation) {
+                let held = schema.fields.iter().all(|(id, field)| {
+                    let stored = table.fields.get(id);
+                    stored.is_some_and(|s| s.path == field.path && s.keeps_values(field))
+                });
+                if !held {
+                    unfit.push(relation);
+                }
+            }
+        }
+        Ok(unfit)
+    }
+
+    /// Reports whether a save can give the stored tables the layout of a plan
+    /// without a migration. The comparison with the plan that an instance runs
+    /// does not show this, because the tables can follow another plan.
+    pub fn layout_fits(&self, plan: &ExecutablePlan) -> Result<bool> {
+        for (relation, schema) in Schema::derive(plan).map_err(Error::Format)? {
+            let Some(previous) = self.table(plan, relation) else {
+                continue;
+            };
+            let key = RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            };
+            if (check_retained_fields(previous, &schema, true).is_err()
+                || columns::lacks_default(plan, relation, previous, &schema))
+                && !self.read(|s| s.relation_is_empty(key))?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Reclaims a bounded page of a retired or abandoned generation. Run

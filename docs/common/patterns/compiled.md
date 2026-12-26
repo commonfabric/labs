@@ -287,26 +287,47 @@ from a control on the page, or by calling the verb. When `once` or the response
 to a web request runs the handler, the event is refused with `unsupported`, and
 none of its changes are saved.
 
-The first instance of a pattern gives the space the tables for all its later
-instances. If you then add, change or remove a field in the created pattern, an
-event that creates an instance is refused with `unsupported`. The instances that
-exist keep their version of the pattern and go on working. A row that one of
-them adds has the default of each field that its version lacks. What a person
-enters there for a field that you removed is not kept. Two things can fail in
-them. They cannot add a row if a field that their version lacks has no default,
-or one whose readers depend on the person. A value that they show from a field
-that you removed is not available if that field had no such default. Creation is
-also refused when its view starts to need another index, for example for the
-first five rows of a list in another order. The server's log names the pattern
-or the list whose fields or indexes changed. Creation works again when you save
-the earlier version. A new list is no problem, because it gets a table of its
-own.
+When you save a new version of a pattern, the instances that it has created take
+the new version of their own pattern in the same step. A new field gets its
+default in all of them. The save is refused when existing instances cannot take
+the new version, for example because a field has another type, because a new field
+has no default, or because a policy admits more readers. The message names the
+created pattern, what is wrong and what you can do. No migration reaches a
+created pattern. You have these ways:
 
-If you remove the created pattern from the source, its instances stay too. The
-pages that refer to them still show them. If the server cannot load the version
-of an instance that a page draws, only the place of that instance is unavailable,
-and the rest of the page stays. If the page reads an exported value of such an
-instance, ask `isUnavailable` first.
+- To store a field with another type, keep the old field and add one with
+  another name.
+- Give a new field or a new input a default.
+- Undo the change.
+- Give the pattern another name. When the compiler then asks whether the new
+  pattern continues the old one, retire the old names. The existing instances
+  keep their last version and their data, and the new pattern begins without
+  instances. The same happens to the instances of a pattern that you remove from
+  the source.
+
+Several patterns can have lists whose rows are of one `interface`. If you retire
+the names of one of these patterns, existing instances of the others can keep
+their last version too, with their rows. The answer to the save then says so.
+
+An instance that keeps an earlier version goes on working, and the pages that
+refer to it still show it. If the server cannot load that version, only the place
+of the instance is unavailable, and the rest of the page stays. If the page reads
+an exported value of such an instance, ask `isUnavailable` first.
+
+If you passed such an instance a list and later add a field there, a row that
+the instance adds has the default of that field. It cannot add a row if the
+field has no default, or one whose readers depend on the person. A save that
+takes away or changes a field which the instance needs in that list is refused.
+
+A created pattern without instances can change in any way.
+
+A space that follows the releases of a pattern does not yet move created
+instances when it installs a release. They keep their version until someone saves
+the pattern in that space. If a release added a field to the created pattern or
+changed the type of one, an event that creates an instance is refused there with
+`unsupported`.
+[What the owner can do](../../development/cf.md#when-a-release-changes-a-created-pattern)
+depends on the change.
 
 ```tsx
 // Shown as a compiled pattern.
@@ -375,11 +396,11 @@ declare it as a list of the same `interface`. The creating pattern can have only
 one list of that `interface`.
 
 You can add a field to that `interface` later if the field is optional or has a
-default, unless the `interface` refers to itself. An instance that exists does
-not see the new field. For each other field, the version of the pattern that the
-instance runs decides. While the instance shares the list, a save is refused if
-it removes a field that this version has or changes the field's type or scope,
-and also if the scope of the list changes.
+default, unless the `interface` refers to itself. An instance that the save moves
+to the new version sees the field. An instance that stays on an earlier version
+does not. While such an instance shares the list, a save is refused if it removes
+a field that the earlier version has or changes the field's type or scope, and
+also if the scope of the list changes.
 
 A view can also pass a collection to a child, as in
 `<Reviews reviews={s.reviews} />`. Both then declare a list of the same
@@ -2661,7 +2682,7 @@ cf read "$app/count"
 Keep `root.lock` with the entry. The save also writes `root.lock.revisions`,
 which lets the next save from this directory refuse to overwrite someone
 else's. Leave that file out of version control. An upgrade changes every instance of that
-lineage in the space, except the instances that a handler created. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
+lineage in the space. Preview it with `cf check "$space" main.tsx --lock root.lock --update-lock`.
 Use the sections and names in the diagnostic. Pass `--rename SECTION:OLD=NEW`
 to preserve an ID or `--retire SECTION:NAME` to reserve it permanently.
 Repeat the same flags with `cf save` after reviewing the changes. Only a

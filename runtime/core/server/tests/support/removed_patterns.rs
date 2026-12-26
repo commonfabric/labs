@@ -131,15 +131,29 @@ impl Board {
         self.call(self.app, "add", ("name", name)).await;
     }
 
-    /// The instances that a handler created. The running server keeps the file
-    /// locked, so this opens it without the right to write.
-    fn created(&self) -> Vec<Space> {
+    /// The running server keeps the file locked, so this opens it without the
+    /// right to write.
+    fn database(&self) -> rusqlite::Connection {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
         let path = database(self.dir.path(), self.app.0);
-        let db = rusqlite::Connection::open_with_flags(path, flags).unwrap();
+        rusqlite::Connection::open_with_flags(path, flags).unwrap()
+    }
+
+    /// The instances that a handler created.
+    fn created(&self) -> Vec<Space> {
+        let db = self.database();
         let mut rows = db.prepare("SELECT id FROM linked_instances").unwrap();
         let rows = rows.query_map([], |row| Ok((self.app.0, row.get(0)?)));
         rows.unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
+    /// How many versions the instances that a handler created run.
+    fn versions(&self) -> usize {
+        let query = "SELECT count(DISTINCT plan) FROM instances
+                     WHERE id IN (SELECT id FROM linked_instances)";
+        self.database()
+            .query_row(query, [], |row| row.get(0))
+            .unwrap()
     }
 
     /// Adds a card with the name "one", and "hello" as a note on it.
@@ -248,8 +262,14 @@ fn edits(lock: &PlanLock, from: &str, to: &str, keep: bool) -> Vec<LockEdit> {
 }
 
 /// Uses an application after a save that changed the pattern of its card, and
-/// after another one that brings the pattern back.
-async fn keeps_its_card(source: String, decide: impl Fn(&PlanLock, &str, &str) -> Vec<LockEdit>) {
+/// after another one that brings the pattern back. The card takes the new
+/// version of its pattern if the source still has it. `versions` counts those
+/// that the created instances run after another card.
+async fn keeps_its_card(
+    source: String,
+    versions: usize,
+    decide: impl Fn(&PlanLock, &str, &str) -> Vec<LockEdit>,
+) {
     let mut board = Board::new().await;
     let card = board.card().await;
     let first = board.lock.clone();
@@ -257,11 +277,11 @@ async fn keeps_its_card(source: String, decide: impl Fn(&PlanLock, &str, &str) -
     let names = decide(&first, "entry#Card", "entry#Note");
     board.save(&source, names).await;
     board.shows_the_card().await;
-    // The card runs on with the version that it has.
     board.call(card, "note", ("text", "later")).await;
     let title = first.views.active["entry#Card.title"];
     assert_eq!(board.view(card, title, &["one"]).await, [1]);
     board.add("two").await;
+    assert_eq!(board.versions(), versions);
     let mut board = board.restart().await;
     board.shows_the_card().await;
     let lock = board.lock.clone();
@@ -279,22 +299,29 @@ async fn keeps_its_card(source: String, decide: impl Fn(&PlanLock, &str, &str) -
 
 #[tokio::test]
 async fn an_application_keeps_a_card_whose_pattern_was_removed() {
-    keeps_its_card(without_card(), |_, _, _| vec![]).await;
+    // The card and the slips that it creates.
+    keeps_its_card(without_card(), 2, |_, _, _| vec![]).await;
 }
 
 #[tokio::test]
 async fn an_application_keeps_a_card_whose_part_was_removed() {
-    keeps_its_card(without_badge(), |_, _, _| vec![]).await;
+    // The slips, and one version for both cards.
+    keeps_its_card(without_badge(), 2, |_, _, _| vec![]).await;
 }
 
 #[tokio::test]
 async fn an_application_keeps_a_card_whose_pattern_was_replaced() {
-    keeps_its_card(with_note(), |lock, from, to| edits(lock, from, to, false)).await;
+    // The slips, and a version for each card.
+    keeps_its_card(with_note(), 3, |lock, from, to| {
+        edits(lock, from, to, false)
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn an_application_keeps_a_card_whose_pattern_was_renamed() {
-    keeps_its_card(with_note(), |lock, from, to| edits(lock, from, to, true)).await;
+    // The slips, and one version for both cards.
+    keeps_its_card(with_note(), 2, |lock, from, to| edits(lock, from, to, true)).await;
 }
 
 /// The view that a client opens as the page of an instance.

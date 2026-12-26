@@ -575,12 +575,13 @@ fn save(
                 lock: &lock,
                 previous_lock: None,
                 recompiled: None,
+                created: Default::default(),
                 consumers: &[],
                 diagnostics: vec![],
             })
         })
         .map_err(|e| format!("save: {e:?}"))?;
-    if !matches!(result, SaveResult::Saved(_)) {
+    if !matches!(result, SaveResult::Saved { .. }) {
         return Err(format!("save: {result:?}"));
     }
     Ok(())

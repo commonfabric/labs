@@ -16,7 +16,7 @@ use crate::{
 };
 
 mod upgrade;
-pub use upgrade::RetainedBinding;
+pub use upgrade::{Leaves, Moving, RetainedBinding, Successor};
 mod handles;
 pub use handles::*;
 mod interface;
@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS retired_instances(
     PRIMARY KEY(removed_batch,id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS retired_by_id ON retired_instances(id,removed_batch);
+CREATE TABLE IF NOT EXISTS moved_instances(
+    moved_batch INTEGER, id BLOB, plan BLOB NOT NULL, PRIMARY KEY(moved_batch,id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS moved_by_id ON moved_instances(id,moved_batch);
 CREATE TABLE IF NOT EXISTS captured_verbs(
     handle BLOB PRIMARY KEY, child BLOB NOT NULL, payload BLOB NOT NULL, published INTEGER NOT NULL
 ) WITHOUT ROWID;
@@ -286,6 +290,7 @@ impl Store {
                 'root_events','space_root','instances',
                 'instances_lineage','linked_instances',
                 'instances_owner','bindings','captured_verbs','retired_instances','retired_by_id',
+                'moved_instances','moved_by_id',
                 'captured_children','owner_state','overrides',
                 'override_marks','interface_rows','interface_versions','interface_inputs',
                 'interface_keys','interface_asc','interface_desc',
@@ -295,7 +300,7 @@ impl Store {
              AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pattern_references','upgrade_instances'))",
             [],
             |r| r.get::<_, usize>(0),
-        )? == [29]
+        )? == [31]
         {
             return Ok(());
         }
@@ -475,8 +480,8 @@ impl Writer<'_> {
         })
     }
 
-    /// Linked declarations share their origin lineage but keep their exact
-    /// verified executable when the lineage root is saved again.
+    /// Records that another pattern of the lineage created the instance. It runs
+    /// its own plan, and a save moves it to that plan's successor (LIFE-15).
     pub fn create_linked(
         &self,
         instance: Instance,
@@ -1188,7 +1193,8 @@ mod tests {
         .unwrap();
         db.execute("INSERT INTO bindings VALUES(zeroblob(32),1,?)", [bytes])
             .unwrap();
-        let fits = || store.read(|s| s.retained_bindings_fit(lineage, |_| Ok(true)));
+        let fits =
+            || store.read(|s| s.retained_bindings_fit(lineage, &Default::default(), |_| Ok(true)));
         assert!(!fits().unwrap());
         db.execute("DROP TABLE bindings", []).unwrap();
         assert!(matches!(fits(), Err(Error::Sqlite(_))));

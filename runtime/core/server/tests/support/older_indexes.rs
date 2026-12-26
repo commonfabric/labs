@@ -78,7 +78,13 @@ const SAME: (&str, &str) = (
 /// shows and finds its own lines, and the ones it adds, as before the save.
 async fn check(lookup: &str, filter: &str) {
     let mut older = Older::new(&page(SAME.0, SAME.1)).await;
-    older.save(page(lookup, filter)).await;
+    let mut next = page(lookup, filter);
+    if filter.is_empty() {
+        // The table has each index that a pattern of the source needs, so the
+        // new card must not need one either.
+        next = next.replace(SAME.0, lookup).replace(SAME.1, "");
+    }
+    older.save(next).await;
     for (nonce, notes) in [
         (70, &["first note"][..]),
         (80, &["first note", "second note"]),
@@ -311,7 +317,7 @@ impl Tab {
     async fn open(older: &Older, view: &str) -> Self {
         let url = format!("ws://{}/ws", older.server.addr);
         let mut socket = socket::authenticate_url(url, 1).await;
-        let view = older.lock.views.active[&format!("entry#Card.{view}")];
+        let view = older.view(view);
         let request = subscription(older.card.0, older.card.1, view);
         let ServerMessage::First(first) = open_view(&mut socket, request).await else {
             panic!("The view is refused")
@@ -341,7 +347,7 @@ impl Tab {
 /// Two rows of a view of the card, after the one that `cursor` names.
 async fn window(older: &Older, view: &str, cursor: Vec<u8>) -> FirstMessage {
     let mut tab = older.server.connect(1).await;
-    let view = older.lock.views.active[&format!("entry#Card.{view}")];
+    let view = older.view(view);
     let request = subscription(older.card.0, older.card.1, view);
     let ClientMessage::Subscribe(mut request) = ClientMessage::decode(&request).unwrap() else {
         unreachable!()

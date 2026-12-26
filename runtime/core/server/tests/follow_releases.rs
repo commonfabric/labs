@@ -94,6 +94,23 @@ const append = handler<{text:string},State>(({text},s) => {s.notes.push({text});
 export const Profile = pattern((s: PatternState<State>) => ({append: append(s), notes: s.notes.length}));
 "#;
 
+/// A page that keeps the cards it makes, and shows their number.
+const CARDS: &str = r#"
+import {handler, pattern, type Default, type InstanceRef, type JSX, type PatternState, UI} from '@commonfabric/pattern-language';
+interface Bare {text: string}
+interface Shown {text: string; [UI]: JSX.Element}
+type CardInput = {title: Default<string,"a card">; rank: Default<number,1>};
+export const Card = pattern<CardInput,Shown>((s: PatternState<CardInput>) => ({text: s.title, [UI]: <p>{s.rank}</p>}));
+type State = {cards: Default<{piece: InstanceRef<Bare>}[],[]>};
+const make = handler<{},State>((_,s) => {
+    const piece: InstanceRef<Bare> = Card({});
+    s.cards.push({piece});
+});
+export const Profile = pattern((s: PatternState<State>) => ({
+    make: make(s), count: s.cards.length, [UI]: <main>{s.cards.length}</main>
+}));
+"#;
+
 struct Retained {
     instance: [u8; 32],
     hash: PlanHash,
@@ -246,6 +263,10 @@ async fn assert_closed(s: &Server<'_>, old: &Retained) {
 // The random addresses in the envelope can contain the same letters as
 // the title. Check every value the scalar projection actually returned.
 fn assert_title(read: serde_json::Value, expected: &str) {
+    assert_value(&read, &expected.into());
+}
+
+fn assert_value(read: &serde_json::Value, expected: &serde_json::Value) {
     let fields: Vec<_> = read["edits"]
         .as_array()
         .unwrap()
@@ -603,19 +624,32 @@ impl<'a> RootSpace<'a> {
     fn save(&mut self, source: &str) -> serde_json::Value {
         fs::write(self.root.join("main.tsx"), source).unwrap();
         let revision = self.revision.to_string();
-        let reply = self.server.call(
-            1,
-            &[
-                "save",
-                &self.server.address(&self.path),
-                "main.tsx",
-                "--update-lock",
-                "--lock",
-                "profile.lock",
-                "--revision",
-                &revision,
-            ],
-        );
+        let address = self.server.address(&self.path);
+        let mut args: Vec<String> = ["save", &address, "main.tsx", "--update-lock", "--lock"]
+            .into_iter()
+            .chain(["profile.lock", "--revision", &revision])
+            .map(Into::into)
+            .collect();
+        // Nothing continues a name that the source has lost.
+        let reply = loop {
+            let given: Vec<_> = args.iter().map(String::as_str).collect();
+            let output = self.server.command(1, &given).output().unwrap();
+            let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if output.status.success() {
+                break reply;
+            }
+            let asked = reply["diagnostics"][0]["message"].as_str().unwrap();
+            let Some((_, rest)) = asked.split_once("confirm renames or retirements in ") else {
+                panic!("{reply}")
+            };
+            let (section, rest) = rest.split_once(" (missing ").unwrap();
+            let (missing, _) = rest.split_once(", added ").unwrap();
+            let missing: Vec<String> = serde_json::from_str(missing).unwrap();
+            assert!(!missing.is_empty(), "{reply}");
+            for name in missing {
+                args.extend(["--retire".into(), format!("{section}:{name}")]);
+            }
+        };
         self.revision += 1;
         assert_eq!(reply["revision"], self.revision, "{reply}");
         fs::write(
@@ -2054,4 +2088,107 @@ export const Child = pattern((s:PatternState<State>) => ({
             .contains(third["plan_hash"].as_str().unwrap()),
         "{merged}"
     );
+}
+
+/// Checks the number on a page of [`CARDS`], and reads each card at its own
+/// address: a list that a root page exports cannot be read with fields of its
+/// cards.
+fn assert_cards(space: &RootSpace, expected: usize) {
+    let count = space.server.call(1, &["read", &space.export("count")]);
+    assert_value(&count, &serde_json::json!(expected as f64));
+    let page = count["address"].as_str().unwrap();
+    let page = page.strip_suffix("/count").unwrap();
+    let home = space.server.address(&space.path);
+    let listed = space.server.call(1, &["instances", &home]);
+    let cards: Vec<_> = listed["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edit| edit["op"] == "place" && edit["address"] != page)
+        .map(|edit| format!("{}/text", edit["address"].as_str().unwrap()))
+        .collect();
+    assert_eq!(cards.len(), expected, "{listed}");
+    for card in cards {
+        assert_title(space.server.call(1, &["read", &card]), "a card");
+    }
+}
+
+fn make(space: &RootSpace) {
+    space.server.call(1, &["call", &space.export("make"), "{}"]);
+}
+
+/// A release moves the page and not the cards that it made (LIFE-15).
+#[test]
+fn a_card_that_a_page_made_stays_a_card_after_a_release() {
+    let release = CARDS.replace("<main>", "<main>Cards: ");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let mut space = RootSpace::bound(root, &cli, CARDS, "{}");
+    // With six cards, one is likely to have a lower ID than the page.
+    for _ in 0..6 {
+        make(&space);
+    }
+    assert_cards(&space, 6);
+    space.follow_release(&release);
+    assert_cards(&space, 6);
+    make(&space);
+    let space = space.restart(&cli);
+    assert_cards(&space, 7);
+}
+
+/// A page can make no other card after a release that adds a field to them or
+/// changes the type of one. The owner then stops following and saves the released
+/// source, the one from before the release, or the released one with another name
+/// for the card's pattern.
+#[test]
+fn an_owner_makes_cards_again_after_a_release_changed_them() {
+    let added = CARDS.replace(
+        "type CardInput = {",
+        "type CardInput = {tone: Default<string,\"calm\">; ",
+    );
+    let retyped = CARDS.replace("rank: Default<number,1>", "rank: Default<string,\"low\">");
+    let renamed = retyped
+        .replace("const Card =", "const Ticket =")
+        .replace("= Card({})", "= Ticket({})");
+    assert_ne!(renamed, retyped);
+    for (release, own) in [
+        (&added, None),
+        (&retyped, Some(CARDS)),
+        (&retyped, Some(&*renamed)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cli = setup(root);
+        let mut space = RootSpace::bound(root, &cli, CARDS, "{}");
+        // With several cards, one is likely to have a lower ID than the page.
+        for _ in 0..3 {
+            make(&space);
+        }
+        assert_cards(&space, 3);
+
+        space.follow_release(release);
+        let press = ["call", &space.export("make"), "{}"];
+        let refused = space.server.command(1, &press).output().unwrap();
+        let refused: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(refused["class"], "unsupported", "{refused}");
+        assert_cards(&space, 3);
+
+        // The space holds the released source and its lock.
+        let home = space.server.address(&space.path);
+        let page = space.server.call(1, &["resolve", &format!("{home}/~root")]);
+        let plan = page["target"]["plan_hash"].as_str().unwrap();
+        let released = space.server.call(1, &["source", &home, plan]);
+        assert_eq!(released["revision"], space.revision);
+        let lock = released["lock"].as_str().unwrap();
+        fs::write(root.join("profile.lock"), lock).unwrap();
+        let released = released["modules"]["main.tsx"].as_str().unwrap();
+        assert_eq!(released, release);
+
+        space.save(own.unwrap_or(released));
+        make(&space);
+        assert_cards(&space, 4);
+        let space = space.restart(&cli);
+        assert_cards(&space, 4);
+    }
 }

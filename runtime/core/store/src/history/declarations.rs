@@ -100,8 +100,9 @@ impl Declarations {
     }
 
     /// Returns the plan that says by which columns the table orders an index.
-    /// That is the installed plan. Another version can give the index's number
-    /// to other columns, and then the entry of a row would get their label.
+    /// That is the installed version. Another version can give the index's
+    /// number to other columns, and then the entry of a row would get their
+    /// label.
     pub fn ordering(
         &self,
         store: &Store,
@@ -116,8 +117,36 @@ impl Declarations {
     }
 
     fn installed(&self, store: &Store, relation: RelationKey) -> Result<Option<usize>> {
-        let plan = store.active_plan(relation.lineage)?;
-        Ok(plan.and_then(|plan| self.declaring(plan, relation)))
+        let Some(root) = store.active_plan(relation.lineage)? else {
+            return Ok(None);
+        };
+        // A pattern that the installed one creates can have lists of its own.
+        // Its instances can keep such a table from following it (LIFE-15).
+        let mut found = self.declaring(root, relation);
+        let mut plans = vec![root];
+        let mut next = 0;
+        while found.is_none()
+            && let Some(&hash) = plans.get(next)
+        {
+            next += 1;
+            let Some(plan) = self.retained.plans.iter().find(|plan| plan.hash == hash) else {
+                continue;
+            };
+            for &link in &plan.links {
+                if plans.contains(&link) {
+                    continue;
+                }
+                plans.push(link);
+                if let Some(place) = self.declaring(link, relation) {
+                    let def = &self.plan(place).relations[&relation.relation];
+                    if store.read(|s| Ok(s.follows(relation, def)))? {
+                        found = Some(place);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(found)
     }
 
     pub fn plan(&self, place: usize) -> &PlanDeclarations {

@@ -2,8 +2,10 @@
 //! changed the fields of a list. All instances keep that list in one table,
 //! and the table has the fields of the installed plan.
 
+use super::created_upgrades::missing_names;
 use super::instance_bindings::{instance, pattern, until};
 use super::*;
+use commonfabric_core_abi::administration::LockEdit;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_store::{
@@ -60,13 +62,17 @@ fn page_with(field: &str, value: &str, own: &str, first: &str) -> String {
         .replace("MARK", "rank = 1 + line.rank")
 }
 
-/// A card that a page made, and the page that a save changes under it.
+/// A card that a page made, and the page that a save changes under it. A save
+/// moves the instances of the patterns in its source. This card keeps its plan
+/// because each save makes its cards from a pattern with another name.
 pub(super) struct Older {
     dir: tempfile::TempDir,
     pub server: Server,
     pub owner: Socket,
     pub target: Space,
     pub lock: PlanLock,
+    /// The lock that names the views and the lists of the card.
+    pub made: PlanLock,
     revision: u64,
     pub page: Space,
     pub card: Space,
@@ -95,6 +101,7 @@ impl Older {
             server,
             owner,
             target,
+            made: lock.clone(),
             lock,
             revision: 1,
             page: app,
@@ -112,26 +119,44 @@ impl Older {
     }
 
     async fn try_save(&mut self, source: String) -> SaveResult {
-        let (saved, _) = save_message(
-            &mut self.owner,
-            SourceMessage::SavePattern {
+        let source = source
+            .replace("export const Card =", "export const NewCard =")
+            .replace("= Card({", "= NewCard({");
+        let mut edits = vec![];
+        loop {
+            let message = SourceMessage::SavePattern {
                 request_id: 5,
                 space: self.target.0.to_vec(),
                 expected_plan_hash: None,
                 lock_mode: LockMode::Update,
                 bundle: SourceBundle {
                     entry: "main.tsx".into(),
-                    modules: [("main.tsx".into(), source)].into(),
+                    modules: [("main.tsx".into(), source.clone())].into(),
                     lock: Some(self.lock.to_json().unwrap().into_bytes()),
                 },
-            },
-            options(
-                30 + self.revision as u8,
-                Condition::ExpectedRevision(self.revision),
-            ),
-        )
-        .await;
-        saved
+            };
+            let options = Options {
+                edits: edits.clone(),
+                ..options(
+                    30 + self.revision as u8,
+                    Condition::ExpectedRevision(self.revision),
+                )
+            };
+            let (saved, _) = save_message(&mut self.owner, message, options).await;
+            let Some((section, names)) = missing_names(&saved) else {
+                return saved;
+            };
+            edits.extend(names.into_iter().map(|name| LockEdit {
+                section: section.clone(),
+                rename_to: None,
+                name,
+            }));
+        }
+    }
+
+    /// A view of the card.
+    pub fn view(&self, name: &str) -> u32 {
+        self.made.views.active[&format!("entry#Card.{name}")]
     }
 
     /// Fails if the space was closed, because the call then has no outcome.
@@ -144,7 +169,7 @@ impl Older {
     }
 
     pub async fn shows_on(&mut self, branch: Option<u64>, view: &str, value: Value) {
-        let view = self.lock.views.active[&format!("entry#Card.{view}")];
+        let view = self.view(view);
         let rows = super::rows(&mut self.owner, self.card, view, branch).await;
         let shown = contains_value(&rows, value.clone());
         assert!(shown, "no {value:?} in {}", String::from_utf8_lossy(&rows));
@@ -220,7 +245,7 @@ pub(super) fn text(value: &str) -> Value {
 async fn an_older_instance_writes_rows_that_have_a_field_from_a_later_save() {
     let mut older = Older::new(&page("", "")).await;
     let mut tab = older.server.connect(1).await;
-    let view = older.lock.views.active["entry#Card.lines"];
+    let view = older.view("lines");
     subscribe(&mut tab, older.card, view).await;
     let red = page(r#"; color:Default<string,"red">"#, "");
     older.save(red).await;
@@ -266,8 +291,7 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
     .enumerate()
     {
         lines += field;
-        let own = r#"; mood:Default<string,"calm">"#;
-        older.save(page_with(&lines, "", own, "s.lines")).await;
+        older.save(page_with(&lines, "", "", "s.lines")).await;
         older.shows("lines", text("first")).await;
         older.call("change", 70 + n as u8).await;
         older.call("add", 80 + n as u8).await;
@@ -292,9 +316,6 @@ async fn an_older_instance_writes_rows_as_a_save_converts_them() {
             );
         }
     }
-    // A save does not change the table that only the card uses.
-    let (own, fields) = stopped.stored("entry#Card/PerSpace");
-    assert!(!own[0].fields.contains_key(&fields["mood"]));
 }
 
 /// The card shows such a field in each line, and in the line that it refers to.
@@ -393,7 +414,9 @@ async fn a_list_that_an_older_instance_shares_can_get_a_field() {
         };
         if later.is_empty() {
             let reason = &diagnostics[0].message;
-            assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+            for part in ["`Card`", "the list `lines`"] {
+                assert!(reason.contains(part), "{reason}");
+            }
         }
         older.server.stop().await;
     }
@@ -414,7 +437,7 @@ const keep"#;
     older.save(saved.replace(mark, hides)).await;
     invoke_unit(&mut older.owner, older.page, "put", 70).await;
 
-    let view = older.lock.views.active["entry#Card.lines"];
+    let view = older.view("lines");
     let reader = older.server.connect(2).await;
     let (space, card) = (older.card.0.to_vec(), older.card.1.to_vec());
     let (mut reader, first) = socket::subscription(reader, space, card, false, view).await;
@@ -490,7 +513,7 @@ async fn an_older_instance_changes_its_own_line_after_a_save_changed_the_index()
 #[tokio::test]
 async fn an_older_instance_keeps_a_later_private_field_from_its_readers() {
     async fn lines(older: &Older) -> FirstMessage {
-        let view = older.lock.views.active["entry#Card.lines"];
+        let view = older.view("lines");
         let mut reader = older.server.connect(2).await;
         match read(&mut reader, older.card, view, vec![], None).await {
             ServerMessage::First(first) => first,
@@ -577,7 +600,9 @@ async fn a_field_that_an_older_instance_requires_can_become_optional() {
         panic!("the card would get lines without a value")
     };
     let reason = &diagnostics[0].message;
-    assert!(reason.starts_with("ConsumerContractBroken"), "{reason}");
+    for part in ["`Card`", "the list `lines`"] {
+        assert!(reason.contains(part), "{reason}");
+    }
     older.call("change", 70).await;
     older.shows("turns", Value::number(1.)).await;
     older.server.stop().await;

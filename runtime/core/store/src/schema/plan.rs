@@ -216,10 +216,6 @@ impl Field {
         self.path.is_none() && !self.shape.optional
     }
 
-    pub(crate) fn same_type(&self, other: &Self) -> bool {
-        self.shape == other.shape && self.collaborative == other.collaborative
-    }
-
     /// Whether each stored value of `earlier`, and its absence, is one of this
     /// field too. An optional field stores a value as a required one does.
     pub(crate) fn keeps_values(&self, earlier: &Self) -> bool {

@@ -523,6 +523,17 @@ an `Apply`.
   the bytes it adds for each row (STORE-33). A filter that compares no
   field for equality, and an order over a computed value, declare no index
   here. They are the cases of VIEW-17 and VIEW-19.
+
+  Patterns of one source that share a list keep its rows in one table, so
+  each of their plans declares the indexes that any of them needs on that
+  list, under the same numbers. Whoever writes a row then gives it a class
+  in each index (STORE-73), also in those that only another pattern reads.
+  A key that is a prefix of a key in another of these plans stays an index of
+  its own, so that a read of one pattern never depends on the reads of another.
+  The store names an index by its number, so a new number builds the index
+  again. An index gets one only where its own stands for something else in
+  another of these plans, and then the entry's index keeps the number unless
+  the other one is the index of a search, which the lock numbers.
 - **PLAN-29.** A derived value that reads the viewer is a query with the
   viewer as a bound parameter and is marked `viewer_dependent`. The part of
   it that does not read the viewer is a separate query, so the core can
@@ -1281,7 +1292,10 @@ the language and counts which ones compile to a plan that runs.
   further fields of the longer key carry the labels of the shorter one's,
   and two where a further field has a label of its own. A
   source whose filter compares no field for equality declares none and
-  carries the notice of VIEW-11.
+  carries the notice of VIEW-11. Two patterns of a source that read a shared
+  list by different keys declare the same indexes, each plan reads the one
+  with its own key, and the entry's keep their numbers. A row that an
+  instance of either pattern writes is found through the indexes of both.
 
 ## Interfaces to other modules
 

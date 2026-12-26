@@ -35,6 +35,7 @@ mod query;
 mod records;
 mod removal;
 mod schema;
+mod shared_indexes;
 mod sites;
 mod temporal;
 mod text;
@@ -756,6 +757,15 @@ pub(crate) fn build(
         let controls = (l.private_texts, l.undisclosed);
         lowered.push((root, l.plan, l.pending, flows, l.notices, controls));
     }
+    // The plan of a parent holds its child's hash. Settle the indexes of every
+    // plan before the first one is hashed.
+    let mut plans: Vec<_> = lowered
+        .iter_mut()
+        .map(|(root, plan, ..)| (&*root, plan))
+        .collect();
+    plans.sort_by_key(|(root, _)| **root != selected);
+    let mut plans: Vec<_> = plans.into_iter().map(|(_, plan)| plan).collect();
+    shared_indexes::share(&mut plans, &selected, graph.budget)?;
 
     let mut links = vec![];
     let mut installed = Map::<String, InstalledPlan>::new();

@@ -1690,9 +1690,10 @@ export const Page = pattern((s:PatternState<State>)=>({add:add(s), items:s.items
     server.stop().await;
 }
 
-/// A child that a handler creates with the list of its parent keeps the plan it was
-/// created with. An update cannot give each person a value of a field that this plan
-/// reads as shared.
+/// A child that a handler creates with the list of its parent takes the new version of
+/// its pattern together with the parent. A child whose pattern has left the source keeps
+/// its plan. An update cannot give each person a value of a field that this plan reads as
+/// shared.
 #[tokio::test]
 async fn an_update_cannot_make_a_field_of_a_lent_list_personal() {
     let dir = tempfile::tempdir().unwrap();
@@ -1716,19 +1717,44 @@ export const Page = pattern((s:PatternState<State>)=>({
 }));
 "#;
     let personal = source.replace("{text:string}", "{text:PerUser<Default<string,\"none\">>}");
-    for (nonce, lent) in [(1, true), (11, false)] {
+    let renamed = personal
+        .replace("export const Note =", "export const Memo =")
+        .replace("= Note({", "= Memo({");
+    for (nonce, next, lent) in [
+        (1, &renamed, true),
+        (11, &renamed, false),
+        (21, &personal, true),
+    ] {
         let page = pattern(&mut owner, target, source, nonce).await;
         let app = instance(&mut owner, target, &page, nonce + 1, &[]).await;
         invoke_unit(&mut owner, app, "add", nonce + 2).await;
         if lent {
             invoke_unit(&mut owner, app, "lend", nonce + 3).await;
         }
-        let updated = upgrade(&mut owner, target, &personal, &page, nonce + 4, 1).await;
+        let mut edits = vec![];
+        let updated = loop {
+            let options = Options {
+                edits: edits.clone(),
+                ..options(nonce + 4, Condition::ExpectedRevision(1))
+            };
+            let (saved, _) = save_next(&mut owner, target, next, &page, options).await;
+            let Some((section, names)) = super::created_upgrades::missing_names(&saved) else {
+                break saved;
+            };
+            edits.extend(names.into_iter().map(|name| LockEdit {
+                section: section.clone(),
+                rename_to: None,
+                name,
+            }));
+        };
         match updated {
-            SaveResult::Rejected { diagnostics } if lent => {
-                assert!(diagnostics[0].message.starts_with("ConsumerContractBroken"));
+            SaveResult::Rejected { diagnostics } if lent && next == &renamed => {
+                let told = &diagnostics[0].message;
+                for part in ["`Note`", "the list `entries`"] {
+                    assert!(told.contains(part), "{told}");
+                }
             }
-            SaveResult::Accepted { .. } if !lent => {}
+            SaveResult::Accepted { .. } if !lent || next == &personal => {}
             _ => panic!("{lent}: {updated:?}"),
         }
     }

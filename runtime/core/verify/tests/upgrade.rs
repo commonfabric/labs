@@ -233,6 +233,76 @@ fn both_locks_must_cover_their_plans_and_preserve_retirements() {
     assert!(LockSnapshot::new(LINEAGE, [BASE[0], BASE[0]], BTreeMap::new()).is_err());
 }
 
+/// Another pattern creates the instances (LIFE-15). They need a value for each
+/// input that is new, and a list that they got from the other pattern stays.
+#[test]
+fn created_instances_need_every_new_input_and_keep_the_lists_they_got() {
+    let old = plan();
+    let base = lock(&[]);
+    let check = |new: &ExecutablePlan, created: bool| {
+        let current = verify_plan(&old).unwrap();
+        let candidate = verify_plan(new).unwrap();
+        let locks = LockUpgradeInput {
+            current: &base,
+            candidate: &base,
+        };
+        let mut input = UpgradeCheckInput::new(&current, &candidate, locks);
+        input.created = created;
+        verify_upgrade(&input).map(|report| report.changes)
+    };
+
+    let id = InputId(9);
+    let with = |ty: TypeDef, default: bool| {
+        let mut new = old.clone();
+        let mut input = InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        };
+        if ty != TypeDef::Int {
+            input.ty = TypeId(new.types.len() as u32);
+            new.types.push(ty);
+        }
+        if default {
+            input.default = Some(ConstantId(new.constants.len() as u32));
+            let value = Literal::Int { value: 0 };
+            new.constants.push(Constant::Value { ty: INT, value });
+        }
+        new.inputs.insert(id, input);
+        new
+    };
+    let needed = with(TypeDef::Int, false);
+    assert_eq!(check(&needed, true), Err(MissingInput(id)));
+    assert_eq!(check(&needed, false), Ok(vec![]));
+    let optional = TypeDef::Optional { value: INT };
+    for new in [with(TypeDef::Int, true), with(optional, false)] {
+        assert_eq!(check(&new, true), Ok(vec![]));
+    }
+
+    // The source still declares the list, for the pattern that creates them.
+    let mut new = old.clone();
+    new.relations.clear();
+    assert_eq!(check(&new, true), Ok(vec![]));
+    assert_eq!(check(&new, false), Err(InvalidLock));
+}
+
+/// The path of a pattern begins the names of its tables, views and exports.
+#[test]
+fn a_lock_names_the_declarations_of_a_pattern() {
+    let lock = lock(&[
+        (5, LockScope::Export, Some("entry#Page.make")),
+        (6, LockScope::View, Some("entry#Page.titles")),
+        (7, LockScope::Handler, Some("entry#make")),
+        (8, LockScope::View, None),
+    ]);
+    let names = [1, 2, 5, 6, 7, 8, 9].map(|id| lock.declaration(id));
+    let [make, titles] = ["entry#Page.make", "entry#Page.titles"].map(Some);
+    assert_eq!(names, [Some("r"), None, make, titles, None, None, None]);
+}
+
 #[test]
 fn relation_and_field_renames_new_relations_and_background_indexes_leave_rows_alone() {
     let a = plan();

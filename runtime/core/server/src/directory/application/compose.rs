@@ -3220,7 +3220,7 @@ impl Live {
 
 use commonfabric_core_exec::runtime::{Change, Staged};
 use commonfabric_core_store::{
-    binding::{self, LayoutChange, Writer},
+    binding::{self, Writer},
     events::PrincipalId,
     instances::{Instance, InstanceSource, Labeled},
     space::AdminChange,
@@ -3583,36 +3583,32 @@ impl Child {
         Ok(())
     }
 
-    /// Whether the space can hold the new instance. A save changes only the
-    /// tables of the pattern itself. Those of a pattern that it creates keep
-    /// the layout that the first instance brought.
+    /// Whether the space can hold the new instance. A save gives the tables of a
+    /// created pattern the fields of the new version (LIFE-15). They keep an
+    /// earlier type if instances that cannot take that version use them.
     pub(super) fn fits(
         &self,
         store: &Store,
         reported: &mut std::collections::BTreeSet<PlanHash>,
     ) -> binding::Result<bool> {
-        let changes = store.layout_changes(&self.plan)?;
-        if changes.is_empty() {
+        let unfit = store.unfit_tables(&self.plan)?;
+        if unfit.is_empty() {
             return Ok(true);
         }
         if reported.insert(self.instance.plan) {
             // An author names the modules and the lists.
             const PATH: usize = 200;
-            let changes = changes.into_iter().map(|(relation, change)| {
+            let lists = unfit.into_iter().map(|relation| {
                 let path = self.paths.get(&relation).map_or("", String::as_str);
                 let path = path.chars().take(PATH).collect::<String>();
-                let what = match change {
-                    LayoutChange::Fields => "fields",
-                    LayoutChange::Indexes => "indexes",
-                };
-                format!("the {what} of {path} (relation {})", relation.0)
+                format!("{path} (relation {})", relation.0)
             });
             crate::auth::log_error(
                 "Refused a new instance",
                 format!(
-                    "The space holds tables of an earlier version of its pattern, and this one \
-                     changed {}",
-                    changes.collect::<Vec<_>>().join(", ")
+                    "The space holds tables of another version of its pattern, with other fields \
+                     in {}",
+                    lists.collect::<Vec<_>>().join(", ")
                 ),
             );
         }
@@ -3774,11 +3770,13 @@ export const Note = pattern((s: PatternState<State>) => ({{
     // Only the first rows of a sorted list need an index.
     let top = format!("{sorted}.slice(0, 5)");
     let wider = format!("{ranked}; done: Default<boolean, false>");
-    for (rows, view, what) in [
-        (ranked, "s.lines", None),
-        (wider.as_str(), "s.lines", Some("fields")),
-        (ranked, sorted, None),
-        (ranked, top.as_str(), Some("indexes")),
+    for (rows, view, fits) in [
+        (ranked, "s.lines", true),
+        (wider.as_str(), "s.lines", false),
+        // The table has a field that this version lacks.
+        ("text: string", "s.lines", true),
+        (ranked, sorted, true),
+        (ranked, top.as_str(), true),
     ] {
         let (plan, lock) = compile(rows, view, Some(lock.clone()));
         let hash = commonfabric_core_ir::plan::executable_hash(&plan)?;
@@ -3803,16 +3801,13 @@ export const Note = pattern((s: PatternState<State>) => ({{
         };
         let mut reported = Default::default();
         crate::auth::LOGGED.with_borrow_mut(Vec::clear);
-        let fits = child.fits(&store, &mut reported)?;
-        assert_eq!(fits, what.is_none(), "{rows} {view}");
+        assert_eq!(child.fits(&store, &mut reported)?, fits, "{rows} {view}");
         // A second press adds no line.
-        assert_eq!(child.fits(&store, &mut reported)?, what.is_none());
+        assert_eq!(child.fits(&store, &mut reported)?, fits);
         let lines = crate::auth::LOGGED.with_borrow_mut(std::mem::take);
-        assert_eq!(lines.len(), usize::from(what.is_some()), "{lines:?}");
-        if let Some(what) = what {
-            let change = format!("changed the {what} of entry#Note.lines (relation ");
-            assert!(lines[0].contains(&change), "{lines:?}");
-        }
+        assert_eq!(lines.len(), usize::from(!fits), "{lines:?}");
+        let named = "other fields in entry#Note.lines (relation ";
+        assert!(lines.iter().all(|line| line.contains(named)), "{lines:?}");
     }
     Ok(())
 }

@@ -162,6 +162,9 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 if let Some(prior) = before {
                     let mut row = prior.clone();
                     later.supply(&mut row);
+                    if !snapshot.accepts_row(relation, &row)? {
+                        return Err(Error::LayoutChanged(location));
+                    }
                     policy.prepare(
                         store,
                         relation,

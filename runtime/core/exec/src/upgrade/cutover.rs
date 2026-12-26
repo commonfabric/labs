@@ -703,7 +703,7 @@ impl<'s> UpgradeSpace<'s> {
             coarse_time_ms: now,
             write_plane: Some(Box::new(move |writer, _| {
                 let hash = writer.retain_executable(candidate)?;
-                writer.advance_instances(candidate, hash)?;
+                writer.advance_instances(candidate, hash, &[])?;
                 writer.install_root_candidate(anchor)?;
                 writer.handle_state(head(lineage), owner, &pointer, |_, _| Ok(pointer.clone()))
             })),

@@ -566,6 +566,32 @@ which principal reads it.
   did not reach and to learn how the others ended. The wake itself grants
   no upgrade authority. Each space uses its own follow.
 
+### When a release changes a created pattern
+
+A handler can create instances of another pattern in the same source, for
+example the cards of a board. A release installs the new board. It does not move
+the cards that the board has already created. If the release added a field to the
+card's pattern or changed the type of one, the board can create no other card in
+that space. The event is refused with `unsupported`. Existing cards keep their
+version and their data.
+
+An owner repairs this with a save. A followed lineage refuses a save, so stop
+following first with `unfollow`. `cf source` prints the lock, the revision and
+the released modules if the release offers its source and the follow has
+`--keep-source`. Save one of these with that lock, `--update-lock` and
+`--revision`:
+
+- The released source as it is, if the existing cards can take it, for example
+  because the new field has a default. The save moves them.
+- The modules from before the release, if the cards cannot take it, for example
+  because a field has another type. `cf source` serves only the present bundle,
+  so take them from the publisher or from version control.
+- The released source with another name for the card's pattern. Retire the old
+  names with `--retire`. Existing cards keep their version, and the board creates
+  new ones from the renamed pattern.
+
+The space takes no later release until an owner follows again.
+
 ## Share through the pattern index
 
 The pattern index lists patterns people share anonymously, under a

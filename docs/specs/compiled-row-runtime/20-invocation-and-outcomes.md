@@ -265,7 +265,7 @@ enum Shown<T> { Value(T), Withheld }
   | `file` | Store a file that belongs to another space |
   | `linked` | Change a field or a collection that belongs to another instance, or link an input to a field in the user or the session scope (DATA-23) |
   | `instance` | Create an instance from a rule or a response, or more than one in an event |
-  | `tables` | Create an instance of a pattern whose tables the space holds in an earlier layout, or write a row that does not fit its table (STORE-23) |
+  | `tables` | Create an instance whose plan has a field that the space's table lacks or stores with another type (LIFE-15), or write a row that does not fit its table (STORE-23) |
   | `service` | Send a request to a service that the server does not offer |
   | `agent-queue` | Send this event to the queue of agent requests |
   | `proposal` | Send this event to the pattern for proposals |
