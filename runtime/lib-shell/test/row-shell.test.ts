@@ -1,5 +1,8 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
-import type { PendingEvents } from "../../client/src/host/pending-events.ts";
+import {
+  type PendingEvents,
+  PendingEventsStore,
+} from "../../client/src/host/pending-events.ts";
 import { changedReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
@@ -1071,6 +1074,56 @@ describe("Compiled-row shell", () => {
       clientEventId: "e2",
       reason: { class: "dependency" },
     });
+    original.close();
+  });
+
+  it("answers a call whose action goes with an earlier one after a reconnection", async () => {
+    const { original, peer, events } = run(disk());
+    peer.report = () => {};
+    peer.send = () => true;
+    peer.queryOutcome = ({ clientEventId }) =>
+      Promise.resolve({
+        kind: "found",
+        outcome: {
+          kind: "refused",
+          clientEventId,
+          generation: 1n,
+          reason: { class: "handler", detail: "No" },
+        },
+      });
+    await original.boot();
+    const first = original.invoke(events[0], "Edit");
+    const later = original.invoke(events[1], "Edit");
+    await original.reconnected();
+    expect((await first).kind).toBe("refused");
+    expect(original.pending).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(await Promise.race([later, undefined])).toEqual({
+      kind: "rejected",
+      clientEventId: "e2",
+      reason: { class: "dependency" },
+    });
+    original.close();
+  });
+
+  it("reports the saved actions before there is a connection", async () => {
+    const storage = disk();
+    const { original, peer, events, server } = run(storage);
+    const saved = new PendingEventsStore(
+      server.identity,
+      "actor",
+      "tab",
+      storage,
+    );
+    saved.track(events[0], "Edit");
+    await saved.persist();
+
+    peer.connect = () => new Promise(() => {});
+    const seen: number[] = [];
+    original.watch(() => seen.push(original.waiting.length));
+    original.boot();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(seen).toEqual([1]);
     original.close();
   });
 

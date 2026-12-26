@@ -10,6 +10,9 @@ export const SAY_SO_MS = 10_000;
 /** How long the page uses one answer about a space. */
 const KNOWN_MS = 2_000;
 
+/** How long the notice waits for the name of a space. */
+const NAME_MS = 1_000;
+
 /** The space that changes wait for, as a person knows it. */
 export interface Obstacle {
   /** Its identifier. Two spaces can have the same name. */
@@ -30,8 +33,11 @@ interface Spaces {
   /** Whether the server cannot open it now. */
   closed(did: string): Promise<boolean>;
 
-  /** Its name in the person's list of spaces. */
-  name(did: string): Promise<string>;
+  /** Its name in the person's list of spaces, if it has one there. */
+  name(did: string): Promise<string | undefined>;
+
+  /** What to call it without that list, which a busy Home answers late. */
+  shortName(did: string): string;
 }
 
 /**
@@ -47,11 +53,26 @@ export async function findObstacle(
   if (closed || space === home) {
     return { space: home, name: "Your Home", closed };
   }
+  const [isClosed, name] = await Promise.all([
+    spaces.closed(space),
+    soon(spaces.name(space)),
+  ]);
   return {
     space,
-    closed: await spaces.closed(space),
-    name: "“" + await spaces.name(space) + "”",
+    closed: isClosed,
+    name: "“" + (name || spaces.shortName(space)) + "”",
   };
+}
+
+/** Returns what `answer` gives within `NAME_MS`, or nothing. */
+async function soon<T>(answer: Promise<T>): Promise<T | undefined> {
+  const late = Promise.withResolvers<undefined>();
+  const timer = setTimeout(late.resolve, NAME_MS);
+  try {
+    return await Promise.race([answer, late.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** The changes that wait for one space. */

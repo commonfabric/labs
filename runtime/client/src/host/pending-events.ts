@@ -630,18 +630,26 @@ export class PendingEventsStore {
   #loading?: Promise<void>;
   #saved = false;
 
-  /** Constructs an instance scoped to one deployment, principal and tab. */
+  readonly #dropped?: (clientEventId: string) => void;
+
+  /**
+   * Constructs an instance scoped to one deployment, principal and tab. It
+   * calls `dropped` for each action that goes because an earlier one, on which
+   * it depends, did not commit.
+   */
   constructor(
     deployment: string,
     principal: string,
     tab: string,
     storage?: EventStorage,
+    dropped?: (clientEventId: string) => void,
   ) {
     if (!deployment || !principal || !tab) {
       throw new TypeError("Missing event scope");
     }
     this.#key = "cf.pending." + JSON.stringify([deployment, principal, tab]);
     this.#storage = storage;
+    this.#dropped = dropped;
   }
 
   /** Returns the exact ordered list for a storage failure prompt. */
@@ -805,7 +813,13 @@ export class PendingEventsStore {
   async settle(outcome: EventOutcome, now = Date.now()) {
     const id = outcome.clientEventId;
     const known = this.#queue.spaceFor(id) !== undefined;
+    const before = this.actions;
     this.#queue.settle([outcome], now);
+    for (const { clientEventId } of before) {
+      if (clientEventId === id) continue;
+      if (this.#queue.spaceFor(clientEventId) !== undefined) continue;
+      this.#dropped?.(clientEventId);
+    }
     if (!known) return;
     if (outcome.kind !== "busy" && (this.#restored.delete(id) || this.#saved)) {
       await this.#saveQueue();
