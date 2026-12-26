@@ -689,22 +689,28 @@ async function browserRuntime(
       );
   }
 
-  const spaceNames = new Map<string, string>();
+  let spaceNames: Promise<Map<string, string>> | undefined;
 
-  /** Names a space as the list of spaces does, or by its last characters. */
-  async function spaceName(did: string) {
-    if (!spaceNames.size) {
-      try {
-        const personal = await directoryFor(connect, principal);
-        for (const space of await personal.spaces()) {
-          spaceNames.set(space.did, space.name.trim());
-        }
-      } catch {
-        // The list is a help only. The change waits also without a name.
+  /** Reads the names in the person's list of spaces. */
+  async function readSpaceNames() {
+    const names = new Map<string, string>();
+    try {
+      const personal = await directoryFor(connect, principal);
+      for (const space of await personal.spaces()) {
+        names.set(space.did, space.name.trim());
       }
+    } catch {
+      // The list is a help only. The change waits also without a name.
     }
+    // The next question reads the list again.
+    if (!names.size) spaceNames = undefined;
+    return names;
+  }
+
+  /** Names a space by the title of its page, or by its last characters. */
+  function shortSpaceName(did: string) {
     const here = current && localSpace(current.address) === did;
-    return spaceNames.get(did) || here && title || "Space · " + did.slice(-6);
+    return here && title || "Space · " + did.slice(-6);
   }
 
   const isConnected = () => primary?.socket.readyState === WebSocket.OPEN;
@@ -718,7 +724,11 @@ async function browserRuntime(
         didFromDigest(Uint8Array.fromHex(space)),
         principal,
         {
-          name: spaceName,
+          async name(did) {
+            spaceNames ??= readSpaceNames();
+            return (await spaceNames).get(did);
+          },
+          shortName: shortSpaceName,
           async closed(did) {
             const address = `cf://${location.host}/${did}/~space`;
             try {

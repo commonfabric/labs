@@ -308,12 +308,31 @@ describe("findObstacle()", () => {
     findObstacle(space, "home", {
       closed: (did) => Promise.resolve(closed.includes(did)),
       name: (did) => Promise.resolve("The " + did),
+      shortName: (did) => "Space " + did,
     });
 
   it("names a closed Home before the space of the change", async () => {
     expect(await find("shop", ["home", "shop"])).toEqual(home);
     expect(await find("home", ["home"])).toEqual(home);
     expect(await find("home", [])).toEqual({ ...home, closed: false });
+  });
+
+  it("does not wait long for the list of names", async () => {
+    using time = new FakeTime();
+    let found: Obstacle | undefined;
+    findObstacle("shop", "home", {
+      closed: () => Promise.resolve(false),
+      name: () => new Promise(() => {}),
+      shortName: (did) => "Space " + did,
+    }).then((obstacle) => found = obstacle);
+    await time.runMicrotasks();
+    await time.tickAsync(1_000);
+    await time.runMicrotasks();
+    expect(found).toEqual({
+      space: "shop",
+      name: "“Space shop”",
+      closed: false,
+    });
   });
 
   it("names the space of the change while Home is open", async () => {

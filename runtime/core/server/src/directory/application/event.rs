@@ -1889,11 +1889,12 @@ impl Live {
             })
         };
         if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
-            let closed = sources
-                .iter()
-                .filter_map(|&space| directory.as_ref()?.fenced_for_ms(space));
+            // The event needs all of its sources, so the longest delay counts.
+            let soon = peer.limits.retry_after_ms;
+            let closed = |&space| directory.as_ref()?.fenced_for_ms(space);
+            let delays = sources.iter().map(|space| closed(space).unwrap_or(soon));
             Outcome::Busy {
-                retry_after_ms: closed.max().unwrap_or(peer.limits.retry_after_ms),
+                retry_after_ms: delays.max().unwrap_or(soon),
             }
         } else {
             rejected(class)

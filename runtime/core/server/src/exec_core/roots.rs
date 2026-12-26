@@ -7,7 +7,10 @@ use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
 use super::composition::SpaceAccess;
 use crate::lifecycle::chain::Verified;
-use std::sync::{Mutex, RwLock};
+use std::{
+    sync::{Mutex, RwLock},
+    time::Instant,
+};
 
 enum Home {
     Unregistered,
@@ -15,22 +18,35 @@ enum Home {
     Published(HeadReader),
 }
 
+/// When the server tries a closed space again, and when it found the space
+/// damaged. A damaged space stays closed until a restart.
+type Closed = (Option<Instant>, Option<Instant>);
+
 /// The spaces of this server that cannot be opened now.
 #[derive(Clone, Default)]
-pub(crate) struct ClosedSpaces(Arc<RwLock<BTreeSet<[u8; 32]>>>);
+pub(crate) struct ClosedSpaces(Arc<RwLock<BTreeMap<[u8; 32], Closed>>>);
 
 impl ClosedSpaces {
-    pub fn set(&self, id: [u8; 32], closed: bool) {
+    /// Notes that a space is closed, and until when, or that it is open.
+    pub fn set(&self, id: [u8; 32], closed: Option<Closed>) {
         let mut spaces = self.0.write().expect("closed spaces");
-        if closed {
-            spaces.insert(id);
-        } else {
-            spaces.remove(&id);
-        }
+        match closed {
+            Some(times) => spaces.insert(id, times),
+            None => spaces.remove(&id),
+        };
     }
 
     fn contains(&self, id: [u8; 32]) -> bool {
-        self.0.read().expect("closed spaces").contains(&id)
+        self.0.read().expect("closed spaces").contains_key(&id)
+    }
+
+    /// How long a client waits before it repeats a request that needs `id`. A
+    /// space that has reopened in the meantime needs no wait.
+    pub fn retry_ms(&self, id: [u8; 32]) -> u32 {
+        let spaces = self.0.read().expect("closed spaces");
+        let now = || (Some(Instant::now()), None);
+        let (reopen_at, damaged_at) = spaces.get(&id).copied().unwrap_or_else(now);
+        crate::directory::retry_ms(reopen_at, damaged_at)
     }
 }
 
@@ -326,8 +342,9 @@ fn optional_home(plan: &ExecutablePlan, def: &InputDef) -> bool {
 /// A wish has no value, and what needs it shows nothing.
 #[derive(Debug)]
 pub(super) struct WishRefused {
-    /// Whether it has to wait for a space that cannot be opened now.
-    pub waits: bool,
+    /// How many milliseconds to wait before another attempt, if a space that
+    /// the wish needs cannot be opened now.
+    pub waits: Option<u32>,
 }
 
 impl std::fmt::Display for WishRefused {

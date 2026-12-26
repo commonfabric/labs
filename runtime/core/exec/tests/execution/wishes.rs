@@ -249,7 +249,7 @@ fn t_data_24_space_wish_tracks_root_and_binding_and_distinguishes_empty() {
     // Only a wish from that space waits for it.
     let waits = |wish: &ExecutablePlan| {
         let wish = wish.inputs[&ID].wish.as_ref().unwrap();
-        data.wishes.waits(wish, &viewer)
+        data.wishes.waits(wish, &viewer).is_some()
     };
     assert!(waits(&plan));
     assert!(!waits(&reader(WishSource::Home, INT)));

@@ -250,6 +250,10 @@ export class RowSession {
       principal,
       tab,
       storage,
+      (clientEventId) => {
+        const reason = { class: "dependency" } as const;
+        this.#notify({ kind: "rejected", clientEventId, reason });
+      },
     );
   }
 
@@ -336,6 +340,8 @@ export class RowSession {
         if (!(error instanceof StorageUnavailable)) throw error;
         // Private browsing can prevent even a read. Retain new actions in memory.
       }
+      // The saved actions wait from now on, also while there is no connection.
+      this.#changed();
       await this.#peer.connect(this.#principal);
       await this.#peer.subscribeFresh();
       await this.#resume();
@@ -459,17 +465,8 @@ export class RowSession {
 
   /** Removes a settled invocation from memory and durable storage. */
   settle(outcome: EventOutcome) {
-    const before = this.#receipts.size ? this.pending : [];
     const saved = this.#store.settle(outcome);
     this.#notify(outcome);
-    // With an action that did not commit go the later ones that depend on it.
-    const left = new Set(this.pending.map((action) => action.clientEventId));
-    for (const { clientEventId } of before) {
-      if (clientEventId === outcome.clientEventId) continue;
-      if (left.has(clientEventId)) continue;
-      const reason = { class: "dependency" } as const;
-      this.#notify({ kind: "rejected", clientEventId, reason });
-    }
     this.flush();
     this.#changed();
     return saved;

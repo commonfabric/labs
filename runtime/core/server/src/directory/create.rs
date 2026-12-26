@@ -399,7 +399,7 @@ const GATE_RETRY_MS: u32 = 1000;
 /// The delay for the clients of a fenced space ([`Faults::client_delay`]).
 ///
 /// [`Faults::client_delay`]: super::fence::Faults::client_delay
-fn retry_ms(reopen_at: Option<Instant>, damaged_at: Option<Instant>) -> u32 {
+pub(crate) fn retry_ms(reopen_at: Option<Instant>, damaged_at: Option<Instant>) -> u32 {
     let wait = super::fence::Faults::client_delay(reopen_at, damaged_at, Instant::now());
     (wait.as_millis() as u32).max(MIN_FENCED_RETRY_MS)
 }
@@ -496,10 +496,11 @@ impl Registry {
 
     fn set_fenced(&mut self, id: SpaceId, fenced: bool) {
         if let Some(resident) = self.slots.get_mut(&id)
-            && resident.fenced != fenced
+            && (resident.fenced || fenced)
         {
             resident.fenced = fenced;
-            self.closed.set(id, fenced);
+            let times = (resident.reopen_at, resident.damaged_at);
+            self.closed.set(id, fenced.then_some(times));
         }
     }
 }
