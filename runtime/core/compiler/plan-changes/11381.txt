@@ -1,0 +1,1 @@
+A view cannot pass a list that it makes to an input that requires an author.

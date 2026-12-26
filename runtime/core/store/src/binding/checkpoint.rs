@@ -95,7 +95,10 @@ fn pool() -> Result<Sender<Job>> {
                     let waiting = job.waiting.lock().expect("checkpoint waiters").take();
                     let _ = job.reply.send(job.connection);
                     for ended in waiting.into_iter().flatten() {
-                        ended(copied);
+                        // The connection is back with the store. A failing
+                        // callback must leave the worker and other waiters alive.
+                        let notify = std::panic::AssertUnwindSafe(|| ended(copied));
+                        let _ = std::panic::catch_unwind(notify);
                     }
                 }
             })?;
@@ -115,6 +118,25 @@ pub(super) struct Checkpointer {
     failed: Cell<bool>,
     #[cfg(feature = "test-support")]
     hold: Arc<Hold>,
+}
+
+#[cfg(feature = "test-support")]
+impl super::Store {
+    /// Counts callbacks still waiting for the passive checkpoint.
+    pub fn log_waiters_for_test(&self) -> Result<usize> {
+        let state = self.checkpointer()?.state.borrow();
+        let State::Running(_, waiting) = &*state else {
+            return Ok(0);
+        };
+        let Some(waiting) = waiting.upgrade() else {
+            return Ok(0);
+        };
+        Ok(waiting
+            .lock()
+            .expect("checkpoint waiters")
+            .as_ref()
+            .map_or(0, Vec::len))
+    }
 }
 
 impl Checkpointer {
@@ -357,6 +379,21 @@ mod tests {
             assert!(matches!(refused, Err(Error::CheckpointClosed)));
             assert!(checkpointer.backfill().is_err());
         }
+    }
+
+    #[test]
+    fn a_panicking_callback_leaves_the_other_waiters_and_worker_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("space")).unwrap();
+        let checkpointer = store.checkpointer().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let waiting: Vec<Ended> = vec![
+            Box::new(|_| panic!("failed checkpoint callback")),
+            Box::new(move |_| sender.send(()).unwrap()),
+        ];
+        assert!(checkpointer.start_passive(waiting).is_empty());
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        checkpointer.backfill().unwrap();
     }
 
     /// A large event waits for this call, so it must come in every case.

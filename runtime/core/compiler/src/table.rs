@@ -1087,7 +1087,6 @@ pub fn language() -> Table {
                 ("author", "?CfcBinding"),
                 ("$author", "?CfcBinding"),
                 ("authorName", "?string"),
-                ("avatar", "?string"),
                 ("badgePlacement", r#"?"start" | "end""#),
                 ("data-badge-placement", r#"?"start" | "end""#),
                 ("data-authorship-surface", "?string"),
@@ -1109,11 +1108,6 @@ pub fn language() -> Table {
             "cf-empty-state",
             "CFEmptyState",
             vec![("message", "?string | CellLike<string>")],
-        ),
-        (
-            "cf-link-preview",
-            "CFLinkPreview",
-            vec![("url", "?CellLike<string> | string")],
         ),
         (
             "cf-message-input",

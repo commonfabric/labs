@@ -89,7 +89,7 @@ pub(super) struct Read<'a> {
     pub labels: &'a LabelStore,
     pub policy: &'a BrowserPolicy,
     pub identity: &'a SpaceIdentity,
-    pub revisions: &'a BTreeMap<RelationKey, u64>,
+    pub revisions: &'a revisions::Revisions,
     pub store: &'a Store,
 }
 
@@ -217,12 +217,11 @@ impl Read<'_> {
     }
 
     fn check_existence(&self) -> HostResult<()> {
-        if !crate::describe::visible(
-            self.store,
-            self.actor.principal,
-            self.labels,
-            Id::from_bytes(self.policy.instance),
-        ) {
+        let instance = Id::from_bytes(self.policy.instance);
+        if !self
+            .roots
+            .sees(self.actor, self.store, self.labels, instance)
+        {
             return Err("Instance unavailable".into());
         }
         Ok(())
@@ -384,6 +383,7 @@ impl Read<'_> {
             // each stored pattern reference comes from, the parts that failed,
             // and the values that the tab holds for each drawn instance.
             project_children,
+            opens_parts,
             missing_requests,
             applied,
             member_interfaces,
@@ -410,6 +410,7 @@ impl Read<'_> {
             relations: _,
             targets: _,
             deferred: _,
+            optional: _,
             children: _,
             captures: _,
             slots: _,
@@ -443,6 +444,7 @@ impl Read<'_> {
         } = self;
         let elsewhere = *join_responses
             || *project_children
+            || *opens_parts
             || !missing_requests.is_empty()
             || !applied.is_empty()
             || !member_interfaces.is_empty()
@@ -540,6 +542,7 @@ impl Read<'_> {
                 .selection
                 .directory
                 .is_some(),
+            (self.roots.sessions.get(&self.actor.id)).is_some_and(|s| s.parts),
         )?;
         cold.controls.clone_from(&demand.controls);
         cold.deferred.clone_from(&demand.deferred);
@@ -581,7 +584,8 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
-        let mut projection = worlds.project(
+        let mut projection = worlds.project_without(
+            &demand.optional,
             verified,
             self.host.viewer(
                 self.actor,
@@ -603,9 +607,9 @@ impl Read<'_> {
                 self.policy,
                 self.labels,
                 columns::Source::Store(self.store),
-                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                &|id| self.roots.sees(self.actor, self.store, self.labels, id),
                 Some(demand),
-                0,
+                &Trail::new(self.policy.instance),
             )?;
         }
         if mode != ProjectionMode::Historical && !demand.deferred.is_empty() {
@@ -697,12 +701,13 @@ impl Read<'_> {
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
         self.host.bind_local_roles(
             plan,
+            self.roots.access(self.actor),
             self.policy,
             self.session,
             projection,
             self.labels,
             columns::Source::Store(self.store),
-            |id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+            |id| self.roots.sees(self.actor, self.store, self.labels, id),
         )?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
@@ -779,6 +784,7 @@ impl Read<'_> {
                 &|id| Ok(self.store.read(|s| s.external_instance(id))?),
                 &|wish| has_editor || demand.wishes.contains(&wish),
                 Some((&mut demand.targets_read, &mut demand.expiry)),
+                &Trail::new(self.policy.instance),
             )?;
             if !externals.is_empty() || demand.targets_read.len() > before_handles {
                 demand.cache.park();
@@ -883,12 +889,8 @@ impl Read<'_> {
                     Ok(provider) => provider,
                     Err(_) => return Ok(Err(Refusal::Refused)),
                 };
-                let mut scoped;
-                if !provider.deferred.is_empty() {
-                    scoped = evaluator.world.clone();
-                    scoped.deferred.extend_from_slice(&provider.deferred);
-                    evaluator.world = &scoped;
-                }
+                let scoped = provider.scope(evaluator.world);
+                evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
                 // The template walk returns only evaluator refusals. Carry a
@@ -1146,7 +1148,17 @@ impl Read<'_> {
                         })
                 })
             {
-                return Err(Box::new(roots::WishRefused));
+                // Another wish of the view can be the one that waits. What the
+                // view lacks is known only once every home can be read.
+                let waits = counters
+                    .refused_wish
+                    .iter()
+                    .chain(&demand.wishes)
+                    .filter_map(|id| plan.inputs.get(id)?.wish.as_ref())
+                    .filter_map(|wish| world.wishes.waits(wish, &session))
+                    .map(|home| self.roots.homes.closed.retry_ms(home))
+                    .max();
+                return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(
                 walk,
@@ -1197,7 +1209,8 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            let mounts = if demand.project_children {
+            let mut parts = Default::default();
+            let mounts = if demand.project_children || demand.opens_parts {
                 // A mounted reader shares one authorized snapshot per projection.
                 // The parent browser policy receives only its own inputs.
                 let complete = std::cell::OnceCell::new();
@@ -1227,6 +1240,7 @@ impl Read<'_> {
                     &display,
                     self.host.publication.role_revision,
                 );
+                let draws = demand.project_children;
                 let mut children = mounts::Windows {
                     owners: Some(owners),
                     previous,
@@ -1236,7 +1250,7 @@ impl Read<'_> {
                     applied: &mut applied,
                     places: Default::default(),
                 };
-                mounts::collect(
+                parts = mounts::collect(
                     &mut children,
                     &evaluator,
                     request,
@@ -1246,12 +1260,13 @@ impl Read<'_> {
                     &mounts::Roster::new(&with_members),
                 )
                 .ok_or("Child projection unavailable")?;
-                Some(children.places)
+                draws.then_some(children.places)
             } else {
                 views::check(evaluator, request, display, &result, dictionary)
                     .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
                 None
             };
+            views::release_parts(&mut result, &parts);
             self.release_links(
                 plan,
                 &mut result,
@@ -1553,6 +1568,7 @@ impl ExecSpaceCore {
             subscription.clone(),
             &policy,
             installation.selection.directory.is_some(),
+            (host.roots.sessions.get(&actor.id)).is_some_and(|s| s.parts),
         )?;
         // These inputs have no historical representation in the row log. Whether
         // an instance input is set does not decide this, because a reconnecting
@@ -1561,6 +1577,7 @@ impl ExecSpaceCore {
             || provider::declares_instances(plan)
             || plan.reads_membership()
             || demand.project_children
+            || demand.opens_parts
             || demand.join_responses
             || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
@@ -1686,7 +1703,7 @@ impl ExecSpaceCore {
             policy: &policy,
         };
         let first = checked(with_release_reader(reader.clone(), || {
-            release.first_views(&baseline, &support, &classes, false, views)
+            release.first_views(&baseline, &support, &classes, None, views)
         }))?;
         let mut prior = Recipient::new(peer.session.clone());
         checked(prior.admit(&first))?;
