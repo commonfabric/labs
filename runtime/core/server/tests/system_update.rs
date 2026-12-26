@@ -4,13 +4,22 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, env, fs, path::Path, process::Command};
+#[allow(dead_code)]
+#[path = "support/release_cli.rs"]
+mod release_cli;
+
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, CompiledPlan, LinkedPlan, LockMode, PlanLock,
     compile_in_process,
 };
-use commonfabric_core_identity::SigningKey;
+use commonfabric_core_identity::{SigningKey, releases::SignedStatement};
 use commonfabric_core_ir::{
     bundle::content_hash,
     plan::{PlanHash, decode_executable},
@@ -18,7 +27,10 @@ use commonfabric_core_ir::{
 use commonfabric_core_server::directory::system::{
     HOME_ROOT, PROPOSALS, Pattern, publish_at, published,
 };
+use commonfabric_core_store::{binding::Store, schema::RelationKey};
 use commonfabric_core_verify::{PlanRejection, PlanSchema, REFUSED, UNDECLARED};
+use release_cli::{Server, database, did, setup};
+use serde_json::{Value, json};
 
 /// The patterns that a start publishes, with their directories in
 /// `patterns/system/`.
@@ -187,6 +199,36 @@ fn an_update_from_a_plan_that_the_server_refuses_is_not_passed_over() {
     assert!(result.starts_with("refused: [unavailable] "), "{result}");
 }
 
+/// A release rewrites the stored rows of a list whose rows have a new field.
+/// Nearly every list in Home names the current principal as its reader.
+#[test]
+fn a_home_in_use_takes_an_update_that_rewrites_its_private_rows() {
+    let mut modules = HOME_ROOT.request.modules.clone();
+    for (file, from, to) in [
+        ("model.ts", "  queue: Default<string, \"\">;\n}", "}"),
+        (
+            "model.ts",
+            "status: label, space, queue }",
+            "status: label, space }",
+        ),
+        ("model.ts", "    run.queue = queue;\n", ""),
+        (
+            "main.tsx",
+            "agentRuns: state.runs.map((r) => ({\n      queue: r.queue,",
+            "agentRuns: state.runs.map((r) => ({\n      queue: \"\",",
+        ),
+    ] {
+        let source = modules.get_mut(file).unwrap();
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        *source = source.replace(from, to);
+    }
+    let earlier = version(&HOME_ROOT, modules);
+    let (result, rows) = follow(&earlier, &HOME_ROOT);
+    assert_eq!(result, "updated");
+    let runs = earlier.compiled.updated_lock.relations.active["entry#Home.runs"];
+    assert!(rows.contains_key(&runs), "{rows:?}");
+}
+
 /// The task sets both variables. It reads the line that this prints for each
 /// pattern.
 #[test]
@@ -199,7 +241,16 @@ fn the_versions_of_the_base_commit_are_updated() {
     for (dir, pattern) in patterns() {
         let source = Path::new(&system).join(dir);
         let result = if source.exists() {
-            update(&earlier_version(&compiler, &source, pattern), pattern)
+            let earlier = earlier_version(&compiler, &source, pattern);
+            match update(&earlier, pattern) {
+                // A deployment also has instances of the pattern, with rows.
+                saved if saved == "updated" => {
+                    let (result, rows) = follow(&earlier, pattern);
+                    println!("{dir}: {} relations had rows", rows.len());
+                    result
+                }
+                result => result,
+            }
         } else {
             "unchecked: The base commit has no such directory".into()
         };
@@ -239,4 +290,117 @@ fn update(earlier: &Pattern, pattern: &Pattern) -> String {
         None if earlier.hash() == pattern.hash() => "unchanged".into(),
         None => "updated".into(),
     }
+}
+
+/// Uses an instance of the earlier version in a space that then follows the
+/// releases of this server. Returns what came of the update, and how many rows
+/// each relation had before it.
+fn follow(earlier: &Pattern, pattern: &Pattern) -> (String, BTreeMap<u32, usize>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let key = SigningKey::from_seed(&[9; 32]);
+    let refused = publish_at(&root.join("spaces"), &key, &[earlier]).unwrap();
+    assert_eq!(refused, BTreeMap::new());
+    // The start publishes the versions of this server.
+    let s = Server::start(root, &cli);
+    let catalog = format!("cf://{}/{}", &s.origin[5..], did(9));
+    let lineage = hex::encode(pattern.plan.header.lineage.0);
+    let space = s.call(1, &["create"])["address"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let follow = |s: &Server, space: &str, catalog: &str, mode: &str| {
+        let source = ["--source", catalog, "--publisher", &did(9)];
+        let settings = ["--mode", mode, "--hold-ms", "0", "--keep-source"];
+        s.call(
+            1,
+            &[&["follow", space, &lineage][..], &source, &settings].concat(),
+        );
+    };
+    follow(&s, &space, &catalog, "review");
+    s.call(1, &["apply", &space, &lineage, "1"]);
+    let owner = earlier.compiled.updated_lock.principal_input("owner");
+    let bindings = owner.map_or(json!({}), |_| json!({"owner": did(1)}));
+    let bindings = bindings.to_string();
+    let instantiate = ["instantiate", &space, &lineage, "--bindings", &bindings];
+    let app = s.call(1, &instantiate)["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let installed = s.call(1, &["describe", &app]);
+    assert_eq!(installed["plan_hash"], hex::encode(earlier.hash().0));
+    for export in installed["exports"].as_array().unwrap() {
+        let Some(arguments) = arguments(&export["event"]) else {
+            continue;
+        };
+        let verb = format!("{app}/{}", export["name"].as_str().unwrap());
+        // A verb can refuse arguments that name nothing.
+        s.command(1, &["call", &verb, &arguments.to_string()])
+            .stderr(Stdio::null())
+            .output()
+            .unwrap();
+    }
+    drop(s);
+
+    let store = Store::open(database(root, &space)).unwrap();
+    let mut rows = BTreeMap::new();
+    for &relation in earlier.plan.relations.keys() {
+        let key = RelationKey {
+            lineage: earlier.plan.header.lineage,
+            relation,
+        };
+        let stored = store.read(|s| s.scan_relation(key)).unwrap().len();
+        if stored > 0 {
+            rows.insert(relation.0, stored);
+        }
+    }
+    store.park().unwrap();
+
+    let s = Server::start(root, &cli);
+    let [space, catalog, app] = [&space, &catalog, &app].map(|at| s.address(at));
+    follow(&s, &space, &catalog, "auto");
+    s.command(1, &["wake-followers", &catalog, &lineage])
+        .stderr(Stdio::null())
+        .output()
+        .unwrap();
+    // The lock of the earlier version gives the release other numbers than a
+    // new deployment has.
+    let heads = s.call(9, &["publications", &catalog]);
+    let mut heads = heads["edits"].as_array().unwrap().iter();
+    let head = heads.find(|edit| edit["fields"]["1"] == lineage).unwrap();
+    if s.call(1, &["describe", &app])["plan_hash"] == head["fields"]["5"] {
+        return ("updated".into(), rows);
+    }
+    drop(s);
+    let store = Store::open(database(root, &space)).unwrap();
+    let follow = store.list_follows().unwrap().pop().unwrap();
+    let catalog = Store::open(database(root, &catalog)).unwrap();
+    let releases = catalog.list_release_statements(pattern.plan.header.lineage.0);
+    let last = releases.unwrap().pop().unwrap();
+    let last = SignedStatement::decode_stored(&last.bytes).unwrap();
+    let digest = last.digest().unwrap();
+    let refusal = store.release_refusal(follow.follow_id, digest, 0).unwrap();
+    let reason = refusal.map_or("The space did not update".into(), |r| r.reason);
+    (format!("refused: [follow] {reason}"), rows)
+}
+
+/// Arguments for a verb whose event has only plain values.
+fn arguments(event: &Value) -> Option<Value> {
+    if event == "unit" {
+        return Some(json!({}));
+    }
+    let fields = event["record"].as_array()?.iter().map(|field| {
+        let value = match field["type"].as_str()? {
+            "string" => json!("used"),
+            "number" | "int" => json!(1),
+            "bool" => json!(true),
+            "principal" => json!(did(1)),
+            _ => return None,
+        };
+        Some((field["name"].as_str()?.to_owned(), value))
+    });
+    fields
+        .collect::<Option<serde_json::Map<_, _>>>()
+        .map(Value::Object)
 }

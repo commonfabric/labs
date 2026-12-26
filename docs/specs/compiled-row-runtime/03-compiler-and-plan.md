@@ -654,8 +654,11 @@ The instructions, by group:
   could change it makes it unavailable by a failure too (VIEW-79). A
   property can leave an arm of a condition for a copy of the arm that holds
   only what it needs, unless both would change a collection from before the
-  condition. Nothing changes its place in a page, a list row or an arm of a
-  condition if a statement there can end the function.
+  condition. A statement that can end the function of a page or a list row
+  runs before all of this, because each value shows that it did not end the
+  function. With it moves what it needs, and what used one of its collections
+  before a change that it can see. If it cannot run first, or if it
+  stands in an arm of a condition, nothing changes its place there.
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues
@@ -1020,6 +1023,7 @@ and allows the build to proceed.
 | Changing capture | A closure captures a variable assigned after the closure is created | Error |
 | Untraceable identity | A sub-pattern with state is applied to elements that cannot be traced to stored rows | Error |
 | Forbidden skip | A read asks to skip withheld rows over a relation that does not allow it | Error |
+| Requirement that cannot hold | A view gives an array that it makes to an input that requires a claim about one value, such as an author (LANG-91) | Error |
 | Refused flow | A sink site's value, destination, or whether it runs carries a declared label that the kernel does not let flow to the site's declared destination, on every path to the site | Error |
 | Blank control | A text control's `value` is a private field that the control never shows (CLIENT-62) | Error |
 | Flow refused on a path | Some reaching paths are refused and others allowed or undecided, or a later observation causes a refusal at completion | Notice |

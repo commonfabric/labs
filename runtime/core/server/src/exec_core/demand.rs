@@ -13,6 +13,8 @@ pub(super) struct Demand {
     pub mounted: BTreeSet<ViewId>,
     // Only a selected arm in the renderer's checked walk needs these collections.
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
+    /// The relations of `deferred` that nothing else on the page needs whole.
+    pub optional: BTreeSet<RelationId>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
     /// Whether the page shows instances and opens them itself (CLIENT-41).
@@ -736,6 +738,7 @@ impl Demand {
             slots,
             mounted,
             deferred: BTreeMap::new(),
+            optional: BTreeSet::new(),
             targets,
             projected_editors,
             display_views,
@@ -983,6 +986,9 @@ fn type_targets(
     Some(instances)
 }
 
+/// Maximum number of relation and row lookups in one support walk.
+pub(super) const SUPPORT_LOOKUPS: usize = 1024;
+
 impl Demand {
     /// Follow only references reachable from the local handler image.
     /// Merely declaring a reference does not subscribe to every target.
@@ -1004,7 +1010,7 @@ impl Demand {
         }
         let mut seen = rows.iter().map(|row| row.row.id).collect::<BTreeSet<_>>();
         let mut result = Vec::new();
-        let mut remaining = 1024usize;
+        let mut remaining = SUPPORT_LOOKUPS;
         while let Some(id) = pending.pop_first() {
             if !seen.insert(id) {
                 continue;
@@ -1131,22 +1137,24 @@ pub(crate) fn input_views(plan: &ExecutablePlan, root: ViewId) -> Option<BTreeSe
     (reads_rows || collections && reads_members()).then_some(views)
 }
 
+/// Adds every row and instance identifier in `value`.
 pub(super) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
+    collect_up_to(value, ids, usize::MAX);
+}
+
+/// Stops as soon as the pending identifiers exceed the lookup budget.
+pub(super) fn collect_up_to(value: &Stored, ids: &mut BTreeSet<[u8; 32]>, limit: usize) -> bool {
     match value {
         Stored::Ref(id) => {
             ids.insert(*id);
+            ids.len() <= limit
         }
-        Stored::Array(items) => {
-            for item in items.iter().flatten() {
-                collect(item, ids)
-            }
-        }
-        Stored::Record(fields) => {
-            for item in fields.values() {
-                collect(item, ids)
-            }
-        }
-        Stored::Union(_, Some(item)) => collect(item, ids),
-        _ => {}
+        Stored::Array(items) => items
+            .iter()
+            .flatten()
+            .all(|item| collect_up_to(item, ids, limit)),
+        Stored::Record(fields) => fields.values().all(|item| collect_up_to(item, ids, limit)),
+        Stored::Union(_, Some(item)) => collect_up_to(item, ids, limit),
+        _ => true,
     }
 }

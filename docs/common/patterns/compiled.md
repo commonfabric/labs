@@ -390,7 +390,13 @@ in the other.
 
 A child can also take an object that the view writes, as in
 `<Pair both={{ title: s.title, price: "x" }} />`. Declare its type as a `type`.
-An input whose type is an `interface` refers to a stored row.
+An input whose type is an `interface`, as in `item: Item`, refers to a stored
+row if a page that uses the child has rows of that `interface`, in a list or as
+an input of its own. Pass one of these rows then. Without such a page, the input
+takes an object too. This holds for the whole program, so one page cannot pass a
+row to a child and another page an object. The compiler refuses that. If nothing
+in the program gives the child this input, the child stores a row of its own
+there. For `Part.bind(…)`, the inputs that the contract names count as given.
 
 A handler's state in a child holds stored fields of the page. To give such a
 handler another value, leave the field out of the type of its state and send the
@@ -2220,6 +2226,22 @@ the compiled language has no rule that releases the copy to everyone on
 a signed click. A [module policy](../../../runtime/core/compiler/README.md#module-exchange-declarations)
 can satisfy its own clause. It cannot remove the bakers' clause.
 Making the draft public and hiding it in the view leaves it unprotected.
+
+A pattern in a view can require integrity too. If its input has the type
+`RequiresIntegrity<string, Reviewed>` and gets a text without the claim, nothing
+is shown at its position. A list of texts counts as one value, so
+`RequiresIntegrity<string, Reviewed>[]` requires the claim of the whole list, as
+`RequiresIntegrity<string[], Reviewed>` does. A stored list can have the claim.
+A list that the view makes does not have it, even if each text in it does. Where
+the input requires an author, the compiler refuses such a list. Show one pattern
+for each text instead: `{texts.map((text) => <Quote text={text} />)}`. Each one
+then decides about its own text. A text that the view computes, such as
+`text.trim()`, has no author, so nothing is shown for it.
+
+For a list of stored rows, require the claim on a field of the `interface`, as
+in `interface Item { text: RequiresIntegrity<string, Reviewed> }`. If a text in
+one row does not have the claim, a view that shows these texts is refused as a
+whole, also with `listWithSkip`.
 
 The compiler [checks handler flows](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking)
 by default. If the compiler can establish that a write fails on every path

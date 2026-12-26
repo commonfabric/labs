@@ -1690,6 +1690,8 @@ impl Schema<'_> {
                     !tag.index_key().eq_ignore_ascii_case(b"cf-iframe"),
                     InvalidTemplate,
                 )?;
+                // No client draws this element. Stored plans can hold it.
+                self.list_attribute(tag.index_key() != b"cf-link-preview");
                 if tag.index_key() == b"cf-file" {
                     // Progress and object locations belong exclusively to the browser host.
                     for (name, attribute) in attributes {
@@ -2978,12 +2980,6 @@ fn constant_sink(tag: &Text, name: &Text, value: &Literal, native: bool) -> bool
     if !attribute_sink(tag, name, &sink, native) {
         return false;
     }
-    if !native
-        && (name.index_key().eq_ignore_ascii_case(b"url")
-            || name.index_key().eq_ignore_ascii_case(b"avatar"))
-    {
-        return literal_text(value).is_some_and(|s| safe_preview_url(&s));
-    }
     match sink {
         SinkClass::Style => literal_text(value).is_some_and(|s| crate::safe_style(&s)),
         SinkClass::Url => literal_text(value).is_some_and(|s| safe_url(&s)),
@@ -3186,6 +3182,10 @@ fn listed_attribute(tag: &Text, name: &Text, sink: Option<&SinkClass>, native: b
     if key == b"src" {
         return sink == Some(&SinkClass::BlobSource);
     }
+    // The address of a face, which nothing draws.
+    if tag.index_key() == b"cf-cfc-authorship" && key == b"avatar" {
+        return false;
+    }
     if common_attribute(&key) || matches!(sink, Some(SinkClass::ComponentProperty { .. })) {
         return true;
     }
@@ -3270,15 +3270,6 @@ fn destination(name: &Text) -> Option<SinkClass> {
 
 /// Checks the URL grammar shared by static templates and display holes.
 pub fn safe_url(text: &str) -> bool {
-    checked_url(text, false)
-}
-
-/// A preview can fetch its destination without a gesture.
-pub fn safe_preview_url(text: &str) -> bool {
-    checked_url(text, true)
-}
-
-fn checked_url(text: &str, preview: bool) -> bool {
     if text
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
@@ -3291,7 +3282,7 @@ fn checked_url(text: &str, preview: bool) -> bool {
             .iter()
             .any(|prefix| text.starts_with(prefix))
     {
-        return !preview;
+        return true;
     }
     let Some(rest) = text
         .strip_prefix("https://")
@@ -3300,9 +3291,6 @@ fn checked_url(text: &str, preview: bool) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if preview {
-        return text.starts_with("https://") && public_authority(authority);
-    }
     let host = if let Some((host, port)) = authority.split_once(':') {
         if port.parse::<u16>().is_err() {
             return false;
@@ -3315,69 +3303,4 @@ fn checked_url(text: &str, preview: bool) -> bool {
         !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     }) && (host.parse::<std::net::Ipv4Addr>().is_ok()
         || host.ends_with(|c: char| c.is_ascii_alphabetic()))
-}
-
-/// Checks the written authority. A fetcher must also check resolved addresses
-/// and each redirect before connecting.
-fn public_authority(authority: &str) -> bool {
-    let port =
-        |s: &str| s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u16>().is_ok_and(|n| n != 0);
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some((address, suffix)) = rest.split_once(']') else {
-            return false;
-        };
-        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(port) {
-            return false;
-        }
-        let Ok(ip) = address.parse::<std::net::Ipv6Addr>() else {
-            return false;
-        };
-        let [a, b, ..] = ip.segments();
-        // Global unicast, excluding special-purpose, documentation and transition prefixes.
-        return (0x2000..=0x3fff).contains(&a)
-            && !matches!(
-                (a, b),
-                (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
-            );
-    }
-    let host = match authority.split_once(':') {
-        Some((host, p)) if port(p) => host,
-        Some(_) => return false,
-        None => authority,
-    };
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        return !(ip.is_private()
-            || ip.is_loopback()
-            || ip.is_link_local()
-            || ip.is_documentation()
-            || matches!(
-                ip.octets(),
-                [0 | 224.., ..]
-                    | [100, 64..=127, ..]
-                    | [192, 0, 0, _]
-                    | [192, 88, 99, _]
-                    | [198, 18 | 19, ..]
-            ));
-    }
-    // A DNS suffix beginning with a letter excludes alternate numeric IPv4 forms.
-    let Some((_, suffix)) = host.rsplit_once('.') else {
-        return false;
-    };
-    const PRIVATE_SUFFIXES: &[&str] = &[
-        ".local",
-        ".localhost",
-        ".internal",
-        ".lan",
-        ".home",
-        ".arpa",
-    ];
-    !PRIVATE_SUFFIXES.iter().any(|s| host.ends_with(s))
-        && suffix.starts_with(|c: char| c.is_ascii_alphabetic())
-        && host.len() <= 253
-        && host.split('.').all(|part| {
-            (1..=63).contains(&part.len())
-                && !part.starts_with('-')
-                && !part.ends_with('-')
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }

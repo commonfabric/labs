@@ -1156,7 +1156,16 @@ the server and in the browser.
   file that was stored, each with its receipt. The progress of an upload
   is the control's own display and is no state of the pattern. A file
   whose upload is refused is left out, the control shows why, and no
-  event is sent where none was stored. An element that shows a file
+  event is sent where none was stored.
+  The control also has a field for the web address of a picture, which the
+  server downloads and stores (EFFECT-76). The pattern then receives the
+  same event as for one picked file, with a name that says only the type of
+  the picture. The host draws the field and sends the address to the server
+  itself. A pattern cannot fill the field, read it or submit it: no attribute
+  or property names it, and an element around the control receives no event
+  that tells what the person types or pastes. The server requests what the
+  field holds, so a pattern that could write there could send row data to
+  any host. An element that shows a file
   takes a `BlobRef` (LANG-124). The host fetches the bytes (EFFECT-59)
   and gives the element an object location that lasts as long as the
   element. It puts in the page no location that names the bytes or
@@ -1167,7 +1176,8 @@ the server and in the browser.
   as soon as the view is drawn, so an address there could carry row data
   to its host with no act of the person. A space takes no new plan whose
   `src` holds text, and the renderer never writes one. A picture elsewhere
-  is shown as an outside link, or stored first.
+  is shown as an outside link, or stored first by the person who adds its
+  address to a file control.
 - **CLIENT-62.** Each value is checked against the sink class of its hole and
   the viewer's clearance on the server, once, before any byte of the response
   is produced. A value that fails is replaced by the refusal in every
@@ -1822,9 +1832,12 @@ presence.
   and the compilation of WebAssembly. It admits no other inline script, no
   event-handler attribute, no script from another origin or from a `data:` or
   `blob:` location, and no JavaScript made from a string. Workers, frames, and
-  connections come from the server's own origin. Images and media come from
-  any location, because a pattern may show them, and a file a person uploads is
-  shown from a `blob:` location. The policy admits no plugin, no `base`
+  connections come from the server's own origin. So do images and media, which
+  may also come from a `data:` or `blob:` location: a file a person uploads is
+  shown from a `blob:` location. A browser requests an image as soon as a page
+  names it, so an address on another server could carry data out of the page
+  with no act of the person. The one other source of images is the site that
+  serves the background of `cf-map`. The policy admits no plugin, no `base`
   element that changes the page's address, and no form target. It names no
   exception for a development server. A host that serves the shell's build from
   its own origin sets its own policy. The policy does not protect the page
@@ -2211,14 +2224,14 @@ run in a native application in place of a browser.
   its page embeds and by one in the server's holder document.
 - **T-CLIENT-37. The shell's page policy.** In each supported browser, markup
   added to the shell's page holds an inline script, an event-handler
-  attribute, a script from another origin, and one from a `data:` location,
-  and the page adds an inline script, a script from a `blob:` location, and a
-  `base` element while it runs. None of the scripts runs, no request reaches
-  the other origin, and the page's base address does not change. The same
-  markup runs on the same page sent with no policy. Under the policy, a person
-  signs in, a pattern with a guest frame is drawn and commits, and Members,
-  History, Inspector, an update of the build, and the embedded form of the
-  page work with no violation reported.
+  attribute, a script from another origin, one from a `data:` location, and an
+  image and a video from another origin, and the page adds an inline script, a
+  script from a `blob:` location, and a `base` element while it runs. None of
+  the scripts runs, no request reaches the other origin, and the page's base
+  address does not change. The same markup runs on the same page sent with no
+  policy. Under the policy, a person signs in, a pattern with a guest frame is
+  drawn and commits, and Members, History, Inspector, an update of the build,
+  and the embedded form of the page work with no violation reported.
 - **T-CLIENT-38. A long burst.** A page produces 45 events at once against a
   server that answers one at a time. The server never holds more than 16 of
   them unread, also after it answers some with `busy` and after the
@@ -2335,7 +2348,14 @@ run in a native application in place of a browser.
   and a stored picture that holds a script, shown as an image and
   offered as a download, run no script in the shell's origin. A picture
   in an optional field is shown in the same way. A new plan that gives any
-  element a text `src` is refused.
+  element a text `src` is refused. A profile whose `avatar` is an address on
+  another server is drawn as its initial, with no request to that server. A
+  person adds a picture by its address: the pattern receives one event with one
+  entry, a second member sees the stored picture, and neither browser requests
+  the address. With a private address the control shows a reason and sends no
+  event. A plan that names a part of the address field is refused, and an
+  element around the control receives no event that tells what the person types
+  there.
 - **T-CLIENT-27. The space control.** A view proposes a `grant` of
   `writer` to one principal while its own elements name another. The
   shell's surface shows the principal and the role proposed, and the
