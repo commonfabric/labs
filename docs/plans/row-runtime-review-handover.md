@@ -76,20 +76,36 @@ adds the list of findings and what the review read.
 | Homes made in the browser update by themselves | Without asking, or whatever is simpler |
 | Hide "Shared pieces" and "Attach a piece" in FabriChat | No. Keep them and make them work |
 | Somebody who left a space can still read a copy that they had saved in their own Home | "Yes, keeps it" (a later answer, which settles the earlier "no"). The space itself gives them no answer. #11527 may go on |
-| commonfabric/specs#157 and #164 | "approve 164, merge 157 and 164". They are based on a stack of about 16 others, so separate pull requests with only the two rules go to specs `main`. #11460 follows in labs, not #10846 |
+| commonfabric/specs#157 and #164 | "approve 164, merge 157 and 164". They are based on a stack of about 16 others, so commonfabric/specs#178 and #179 brought only the two rules to specs `main`. Both are merged; #157 and #164 stay open with their proofs. #11460 follows in labs, not #10846 |
 | The rest of that stack (the Rust translation, about #141 to #155) | Stays open. Work goes on as if it will be merged. The owner wants to take time for it |
-| The 14 showcase patterns | "none of those are private, so we could add them". #11528 adds them to `patterns/showcase/` and to `deno task bench-pages` |
+| The 14 showcase patterns | "none of those are private, so we could add them". #11528 (merged, e5af0e768d) added them to `patterns/showcase/` and to `deno task bench-pages` |
 | Text about faults that are not repaired | "we're not launched yet, so no worries about unrepaired faults. but let's keep the plan there": `PLAN.md` stays on the owner's machine |
 | An agent comments on commonfabric/specs#64 and #50 | Yes. Both comments are posted |
 
 ## Questions that wait for the owner
 
-None from the review itself. `PLAN.md`, section 8.2, has the open ones.
+Both are about #11140, and it does not merge before they are answered:
 
-The owner also has to type the line for #11140 in the session "Removing an
-instance can lock its whole space": "Yes, run the complete server tests, Clippy
-and the previous-deployment check for #11140 on GitHub yourself, on the final
-version once #11176 and #11200 have merged."
+- May it merge although pages with very many links between instances update
+  slowly? A root with 100 linked instances takes 111 ms for one update, and
+  195 ms beside 3,000 unrelated instances. The densest case that was measured
+  takes 2.3 s. #11348 is the planned repair.
+- With #11140, the server computes roots that list instances of another space
+  and roots with an empty place for a card. A press there then shows its result
+  only after the server's answer. Both kinds work on `main` today.
+
+`PLAN.md`, section 8.2, has the other open questions.
+
+## What the showcase patterns leave open
+
+- `line-4-is-bruno/main.test.tsx` uses about 99.5% of the compiler's work
+  budget. A small addition to that page, or a compiler change that charges more,
+  can make it fail with "work budget exhausted".
+- `deno task bench-pages` opens Cuttings, Do You Know Anyone, Oat Milk Court,
+  One Paragraph and Snowed at Christmas as freshly installed, with little or no
+  data. Fill them before you read their times as those of a page in use.
+- The slowest presses are about 200 ms in Line 4 Is Bruno and 125 ms in Two
+  Sleeves. The owner's target is that a press feels instant.
 
 ## What the owner decided
 
