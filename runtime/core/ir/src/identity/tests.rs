@@ -198,16 +198,58 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
     let mut distinct_ids = std::collections::BTreeSet::new();
     for ((name, cause), fixture) in cases.into_iter().zip(expected) {
         assert_eq!(fixture["name"], name);
-        let mut message = Vec::new();
+        let mut message = DOMAIN.to_vec();
         encode(&cause, |bytes| message.extend_from_slice(bytes));
         assert_eq!(fixture["messageHex"], hex(&message), "{name} cause");
         let id = mint(&space, &cause);
         assert_eq!(fixture["id"], id.to_string(), "{name} digest");
         assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));
-        assert!(space.verifies(&cause, &id));
-        assert!(!SpaceIdentity::new(&[0xff; 32]).verifies(&cause, &id));
+        assert_ne!(mint(&SpaceIdentity::new(&[0xff; 32]), &cause), id);
         assert!(distinct_ids.insert(id), "{name} overlaps a different cause");
     }
+}
+
+// DATA-17, DATA-20. The time that starts the identifier is also hashed.
+#[test]
+fn matches_independent_vectors_of_what_an_event_creates() {
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../vectors/identity/event.json")).unwrap();
+    let space = SpaceIdentity::new(&std::array::from_fn(|i| i as u8));
+    let created = |ingress, ordinal| Cause::Created {
+        ingress,
+        site: SiteId([0xa0; 32]),
+        ordinal,
+    };
+    let occurrence = Cause::Occurrence {
+        collection: Id([0x11; 32]),
+        ingress: 12,
+        ordinal: 1,
+    };
+    let causes = [
+        created(12, 1),
+        created(12, 2),
+        created(13, 1),
+        created(12, 1),
+        created(12, 1),
+        occurrence,
+    ];
+    let expected = fixtures["cases"].as_array().unwrap();
+    assert_eq!(causes.len(), expected.len());
+    let mut ids = std::collections::BTreeSet::new();
+    for (cause, fixture) in causes.iter().zip(expected) {
+        let seconds = fixture["seconds"].as_i64().unwrap();
+        let time = seconds.clamp(0, (1 << 40) - 1).to_be_bytes();
+        let mut message = [EVENT_DOMAIN, &time[3..]].concat();
+        encode(cause, |bytes| message.extend_from_slice(bytes));
+        assert_eq!(fixture["messageHex"], hex(&message), "{}", fixture["name"]);
+        let id = mint_in_event(&space, seconds, cause);
+        assert_eq!(fixture["id"], id.to_string(), "{}", fixture["name"]);
+        assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));
+        assert_ne!(id, mint(&space, cause));
+        assert!(ids.insert(id));
+    }
+    let id = |seconds, ordinal| mint_in_event(&space, seconds, &created(12, ordinal));
+    assert!((0..64).all(|n| id(1_790_000_000, n) < id(1_790_000_001, 64 - n)));
 }
 
 #[test]
@@ -333,4 +375,53 @@ fn the_bytes_of_a_key_begin_with_those_of_no_other_key() {
         key_bytes(&IdentityKey::Number(0.)),
         key_bytes(&IdentityKey::Number(-0.))
     );
+}
+
+/// Another value would give every person a new, empty Home.
+#[test]
+fn a_home_is_found_by_the_principal_alone() {
+    assert_eq!(
+        hex(&home_space("did:key:alice")),
+        "4e353d1b98e1bec7797ea4b9d0201390b6f5712bacbb5bd7e44689b32e5dbd3d"
+    );
+}
+
+#[test]
+fn a_repeated_input_of_a_union_differs_by_union_branch_and_input() {
+    let space = SpaceIdentity::new(&[7; 32]);
+    let row = Id([0x11; 32]);
+    let id = union_duplicate(&space, 1, row, 1);
+    assert_eq!(id, union_duplicate(&space, 1, row, 1));
+    for other in [
+        row,
+        union_duplicate(&space, 2, row, 1),
+        union_duplicate(&space, 1, row, 2),
+        union_duplicate(&space, 1, Id([0x22; 32]), 1),
+        union_duplicate(&SpaceIdentity::new(&[8; 32]), 1, row, 1),
+    ] {
+        assert_ne!(id, other);
+    }
+}
+
+#[test]
+fn an_upload_code_holds_for_one_record_in_one_space() {
+    let space = SpaceIdentity::new(&[7; 32]);
+    let code = space.upload_code(b"record").finalize().into_bytes();
+    let accepts = |space: &SpaceIdentity, record: &[u8]| {
+        space.upload_code(record).verify_slice(&code).is_ok()
+    };
+    assert!(accepts(&space, b"record"));
+    assert!(!accepts(&space, b"other"));
+    assert!(!accepts(&SpaceIdentity::new(&[8; 32]), b"record"));
+}
+
+#[test]
+fn a_decimal_zero_has_one_encoding() {
+    let zero = |scale| {
+        key_bytes(&IdentityKey::Decimal {
+            coefficient: 0,
+            scale,
+        })
+    };
+    assert_eq!(zero(0), zero(4));
 }

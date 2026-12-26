@@ -750,7 +750,9 @@ then evaluated as something else.
   Compare numbers by value with not-a-number last and the two
   zeros equal, strings by code point, integers and decimals by value, and
   false before true. Rows that are equal in every order key are ordered by
-  their identifier's bytes, which is deterministic and carries no meaning.
+  their identifier's bytes, which is deterministic. For two rows whose
+  identifiers begin with different times (DATA-17) this is the order of
+  those times. For any other two rows it carries no meaning.
   An explicit comparator instead preserves input order on ties. An
   optimization that uses an index must reproduce that order, including
   ties due to a comparator returning NaN. An optional field that is

@@ -203,7 +203,9 @@ which the host reads independently of the template root.
 ## Row identities
 
 The [identity codec and test vectors](vectors/identity/README.md) describe the
-`cfrow1:` format and its one HMAC-SHA-256 minting entry point. The plan hash
+`cfrow1:` format and its two HMAC-SHA-256 minting entry points. `mint_in_event`
+is for what a handler creates while it runs, and `mint` is for every identity
+that the runtime computes again later from the same cause. The plan hash
 identifies executable plan content. A minted row identity identifies a cause
 within one space.
 

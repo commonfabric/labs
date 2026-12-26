@@ -1,17 +1,26 @@
-# Version 1 compiled-row identities
+# Compiled-row identities
 
 DATA-17 through DATA-22 define the cause categories and the boundary for space
-secrets. The HMAC-SHA-256 recipe uses a 32-byte space secret and its full
-32-byte result. The text form is `cfrow1:` followed by exactly 64 lowercase
-hexadecimal digits. Parsing recognizes the form only. A caller still has to
-resolve the identity under the viewer's authority to obtain a reference.
+secrets. The HMAC-SHA-256 recipe uses a 32-byte space secret. The text form of
+every identity is `cfrow1:` followed by exactly 64 lowercase hexadecimal digits.
+Parsing recognizes the form only. A caller still has to resolve the identity
+under the viewer's authority to obtain a reference.
 
-The HMAC message starts with the ASCII bytes `cf-row-identity/v1` and one NUL.
+The HMAC message starts with the ASCII bytes `cf-row-identity/v1` and one NUL,
+and the identity is its full 32-byte result.
+
+A row, instance, captured verb handle, or occurrence that a handler creates uses
+version 2. Its message starts with `cf-row-identity/v2` and one NUL. Then comes
+the time of the event in whole seconds, as an unsigned 40-bit big-endian
+integer, and then the cause. A time before 1970 counts as zero, and a time past
+the largest 40-bit integer as that integer. The identity is those five bytes of
+time, followed by the first 27 bytes of the HMAC result.
+
 Each cause starts with a discriminant byte.
 
 | Byte | Cause                   | Fields in order                       |
 | ---- | ----------------------- | ------------------------------------- |
-| 0    | Created row or instance | Ingress, site, ordinal at that site   |
+| 0    | Row, instance or handle | Ingress, site, ordinal at that site   |
 | 1    | State row               | Owner identity, site, partition       |
 | 2    | Occurrence              | Collection identity, ingress, ordinal |
 | 3    | Derived element         | Site, derivation                      |
@@ -46,8 +55,9 @@ Applications use the Created cause with their own permanent site. Per-row and
 nested state use the State cause with the opaque identity of the owner. Tuple
 keys may nest. Each level has its own count.
 
-The vector file records one synthetic key, exact input messages and expected
-identifiers calculated independently using Python's HMAC implementation. Rust
-checks those bytes and digests in the native and WebAssembly builds. Runtime
-provisioning of space secrets, durable ingress assignment, and allocation
-ordinals are separate from this codec.
+The vector files record one synthetic key, exact input messages and expected
+identifiers calculated independently using Python's HMAC implementation.
+`v1.json` covers version 1 and `event.json` covers version 2. Rust checks those
+bytes and digests in the native and WebAssembly builds. Runtime provisioning of
+space secrets, durable ingress assignment, and allocation ordinals are separate
+from this codec.

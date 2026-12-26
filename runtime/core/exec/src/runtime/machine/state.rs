@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use commonfabric_core_ir::{
-    identity::{Cause, Id, mint},
+    identity::{Cause, Id, mint, mint_in_event},
     plan::*,
 };
 use commonfabric_core_kernel::{
@@ -1697,19 +1697,25 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    fn next_id(&mut self, site: SiteId) -> Step<(Id, u64)> {
+    fn allocation(&mut self, site: SiteId) -> Step<(Cause<'static>, u64)> {
         let counter = self.ordinals.entry(site).or_default();
         let ordinal = *counter;
         *counter = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
-        let id = mint(
-            self.environment.identity,
-            &Cause::Created {
-                ingress: self.ingress,
-                site,
-                ordinal,
-            },
-        );
-        Ok((id, ordinal))
+        let cause = Cause::Created {
+            ingress: self.ingress,
+            site,
+            ordinal,
+        };
+        Ok((cause, ordinal))
+    }
+
+    /// The public time of the event in whole seconds (SERVER-16).
+    fn event_time(&self) -> Step<i64> {
+        let context = &self.environment.world.context;
+        match context.get(&ContextValue::Time).map(|time| &*time.value) {
+            Some(Value::Time(seconds)) => Ok(*seconds),
+            _ => Err(Failure::policy_unavailable()),
+        }
     }
 
     // The space key and ingress seed one counter stream across all handlers
@@ -1717,7 +1723,8 @@ impl Machine<'_, '_, '_> {
     const RANDOM_SITE: SiteId = SiteId(*b"commonfabric/event-randomness/v1");
 
     pub(super) fn random(&mut self) -> Step<Value> {
-        let (draw, _) = self.next_id(Self::RANDOM_SITE)?;
+        let (cause, _) = self.allocation(Self::RANDOM_SITE)?;
+        let draw = mint(self.environment.identity, &cause);
         let bits = u64::from_be_bytes(draw.as_bytes()[..8].try_into().unwrap()) >> 11;
         Ok(Value::Number(Number::new(
             bits as f64 / (1u64 << 53) as f64,
@@ -1728,7 +1735,8 @@ impl Machine<'_, '_, '_> {
         if site == Self::RANDOM_SITE {
             return Err(Failure::invalid_plan());
         }
-        let (id, ordinal) = self.next_id(site)?;
+        let (cause, ordinal) = self.allocation(site)?;
+        let id = mint_in_event(self.environment.identity, self.event_time()?, &cause);
         let created = Creation {
             site,
             ordinal,
@@ -1741,8 +1749,9 @@ impl Machine<'_, '_, '_> {
     pub(super) fn occurrence(&mut self, collection: Id) -> Step<Datum> {
         let ordinal = self.occurrence_ordinal;
         self.occurrence_ordinal = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
-        let id = mint(
+        let id = mint_in_event(
             self.environment.identity,
+            self.event_time()?,
             &Cause::Occurrence {
                 collection,
                 ingress: self.ingress,

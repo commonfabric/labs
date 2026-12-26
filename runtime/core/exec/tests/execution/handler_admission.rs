@@ -7,7 +7,7 @@ use commonfabric_core_compiler::{
     Diagnostic, PlanLock, Severity,
     flow::{Decision, Verdict},
 };
-use commonfabric_core_exec::runtime::RunFault;
+use commonfabric_core_exec::runtime::{self, RunFault, Staged};
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_verify::{InstalledPlan, PlanRejection};
 
@@ -105,8 +105,9 @@ const run = handler<void, State>((_, s) => { BODY });"#;
         self.check(OPEN_ONE, true, one);
     }
 
+    /// Runs the event twice, which must give the same, and returns its changes.
     #[track_caller]
-    fn check(&self, input: Observation, private: bool, expected: Expected) {
+    fn check(&self, input: Observation, private: bool, expected: Expected) -> Vec<Staged> {
         let verified = self.installed.verified();
         let plan = verified.executable();
         let (&handler, def) = plan.handlers.iter().next().unwrap();
@@ -224,6 +225,7 @@ const run = handler<void, State>((_, s) => { BODY });"#;
                 );
             }
         }
+        run.changes
     }
 }
 
@@ -876,4 +878,27 @@ const run = handler<void, State>((_, s) => {{ {body} }});"
         let pick = format!("function pick(s: State): number {{ {body} return 1; }}");
         check_jump_of(handler("s.visible = pick(s);", &pick), &body, false);
     }
+}
+
+#[test]
+fn an_event_draws_different_random_numbers_and_the_same_ones_again() {
+    let handler = Handler::new(
+        "
+type State = { gate: boolean; visible: number; target: number };
+const run = handler<void, State>((_, s, ctx) => { s.visible = ctx.random(); s.target = ctx.random(); });",
+    );
+    let changes = handler.check(CLOSED, false, PublicWrites(2));
+    let draws = changes.iter().map(|staged| match &staged.change {
+        runtime::Change::Set(_, _, value) => match *value.value {
+            Value::Number(number) => f64::from_bits(number.bits()),
+            _ => panic!("{value:?}"),
+        },
+        change => panic!("{change:?}"),
+    });
+    let draws: Vec<f64> = draws.collect();
+    assert!(
+        draws.iter().all(|draw| (0. ..1.).contains(draw)),
+        "{draws:?}"
+    );
+    assert_ne!(draws[0], draws[1]);
 }
