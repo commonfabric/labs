@@ -317,8 +317,11 @@ impl Delivered {
 
 /// The event that a call becomes in the called space.
 pub(in crate::directory::application) struct Received<'a> {
-    /// The session that made the call, if its grant limits the call.
-    pub session: Option<&'a Peer>,
+    /// The session that made the call, if its grant limits the call. Any other call
+    /// has a session of this server, with the access that its person has now. An
+    /// instance that the call creates stores the identifier of the session, so the
+    /// session stays the same when the event is prepared again.
+    pub session: &'a Peer,
     pub key: &'a [u8],
     pub session_key: &'a str,
     pub argument: &'a Datum,
@@ -1361,6 +1364,17 @@ impl Live {
             )?;
             self.core = resume(store)?;
         }
+        let own;
+        let caller = match session {
+            Some(session) => session,
+            None => {
+                let Ok(peer) = Peer::detached(actor) else {
+                    return Ok((self, Delivered::refused(ReasonClass::Unavailable)));
+                };
+                own = peer;
+                &*own
+            }
+        };
         self = self.with_ingress()?;
         let time = self.application.sequencing.event_time(self.core.store())?;
         let entry = match self
@@ -1391,7 +1405,7 @@ impl Live {
         execution.request = request;
         let prepared = execution.run(
             Input::Call(&Received {
-                session,
+                session: caller,
                 key: &delivery.key,
                 session_key: &call.session_key,
                 argument: &argument,
