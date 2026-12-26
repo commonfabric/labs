@@ -21,6 +21,8 @@ mod gesture;
 mod missed_changes;
 #[path = "gesture_delivery/new_rows.rs"]
 mod new_rows;
+#[path = "gesture_delivery/private_conditions.rs"]
+mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
 #[path = "gesture_delivery/tab_lists.rs"]
@@ -1516,6 +1518,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     let [_, source] = draft_pages();
     let mut app = Harness::install(compile(&source), &[1]).await;
     app.fire(0, edit("Bread")).await;
+    assert!(has_text(&app.resumed_values(0).unwrap(), "Bread"));
     let save = app.submit(0, click("Save draft"));
     app.lose_reply(&save).await;
     assert_eq!(app.view(0).one("span").text, "");
@@ -1523,7 +1526,7 @@ async fn a_saved_draft_stays_away_after_the_reply_to_the_save_was_lost() {
     assert!(matches!(saved.outcome, Some(Outcome::Committed { .. })));
     assert_eq!(app.view(0).one("p").text, "Bread");
     let kept = app.resumed_values(0).unwrap();
-    assert!(!kept.windows(5).any(|text| text == b"Bread"), "{kept:?}");
+    assert!(!has_text(&kept, "Bread"), "{kept:?}");
     app.shutdown().await;
 }
 

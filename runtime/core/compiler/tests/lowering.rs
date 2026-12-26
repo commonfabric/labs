@@ -2650,6 +2650,72 @@ fn identity_probes_preserve_additional_predicates() {
 }
 
 #[test]
+fn a_reference_that_a_test_found_present_is_looked_up_by_itself() {
+    let src = r#"
+        import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+        interface Item {name:string}
+        interface State {items:Item[]; chosen?:Item; present:boolean}
+        const check=handler<{reset:boolean; other?:Item},State>(({reset,other},s)=>{
+            const chosen=s.chosen;
+            s.present=CALL;
+            if(reset) s.chosen=undefined;
+        });
+        export const List=pattern((s:PatternState<State>)=>({check:check(s),present:s.present}));
+    "#;
+    for (call, point) in [
+        ("chosen!==undefined && s.items.includes(chosen)", true),
+        ("chosen===undefined || !s.items.includes(chosen)", true),
+        (
+            "chosen!==undefined && s.items.some(item=>item===chosen)",
+            true,
+        ),
+        (
+            "chosen!==undefined && s.items.find(item=>item===chosen)!==undefined",
+            true,
+        ),
+        (
+            "chosen!==undefined && s.items.findLast(item=>item===chosen)!==undefined",
+            true,
+        ),
+        ("other!==undefined && s.items.includes(other)", true),
+        // The value can be absent, so no row has to be looked up.
+        ("s.items.some(item=>item===chosen)", false),
+        ("s.items.some(item=>item===other)", false),
+        // A field of the state is no local value.
+        ("s.chosen!==undefined && s.items.includes(s.chosen)", false),
+    ] {
+        let (_, plan) = accepted(&request(&src.replace("CALL", call)));
+        // A test and its value lie in blocks of their own.
+        let code = format!("{:?}", plan.functions);
+        assert_eq!(code.contains("RowResolve"), point, "{call}");
+        assert_eq!(code.contains("RowScan"), !point, "{call}");
+    }
+}
+
+/// A handler cannot read a wished list, also not to look for a row that it was sent.
+#[test]
+fn an_optional_reference_is_not_looked_up_in_a_wished_list() {
+    let src = r#"
+        import {handler, pattern, type PatternState, type Wish} from '@commonfabric/pattern-language';
+        interface Item {name:string}
+        interface State {wished:Wish<Item[],"space","items">; present:boolean}
+        const check=handler<{other?:Item},State>(({other},s)=>{
+            s.present=other!==undefined && CALL;
+        });
+        export const List=pattern((s:PatternState<State>)=>({check:check(s),present:s.present}));
+    "#;
+    for call in [
+        "s.wished.includes(other)",
+        "s.wished.some(item=>item===other)",
+        "s.wished.find(item=>item===other)!==undefined",
+        "s.wished.findLast(item=>item===other)!==undefined",
+    ] {
+        let message = "handle refusal before reading a wished collection";
+        refused_with(&request(&src.replace("CALL", call)), message, call);
+    }
+}
+
+#[test]
 fn a_guarded_selection_cannot_narrow_a_second_use_of_the_collection() {
     use commonfabric_core_ir::plan::Operator;
     let src = r#"
@@ -13213,6 +13279,9 @@ mod nested;
 
 #[path = "lowering/dates.rs"]
 mod dates;
+
+#[path = "lowering/public_first.rs"]
+mod public_first;
 
 #[path = "lowering/search.rs"]
 mod search;

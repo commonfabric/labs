@@ -608,8 +608,8 @@ instance of the sub-pattern's template per item.
   place. The rest of the page is drawn, and the place shows a short text. The
   text is the same whether the instance is missing, refused or failed, and the
   surrounding pattern cannot read it. The server also draws no instance inside
-  itself, at any depth, and at most 12 levels of instances and sub-patterns.
-  The place where such a chain ends shows the same text.
+  itself, at any depth, and no chain of instances and sub-patterns past the
+  limit of XSPACE-59. The place where such a chain ends shows the same text.
 
 ### Pending events
 
@@ -712,31 +712,37 @@ to typed text (CLIENT-65) or behind another gesture, and has no event yet. The
 control pulses, or fades under the reduced motion preference, and gets
 `aria-busy`. A form's gesture marks the button or the field that submitted it.
 The control gets no mark if the core's reply to the gesture contained a change
-of the page, if the control supplies a pending display value, if its template
-sets `aria-busy`, or if the component already shows the change, as a text field
-and a set of tabs do. The mark ends with a reply of the core that changes the
-page, the outcome of the event, the end of a gesture that made no event, a
-refusal by the page or the core, or the end of the view. A busy reply and a lost
-connection keep the mark of an event, because it is still open. A reviewed
-control gets it only from its own event, after a separate confirmation if it
-needs one. The mark says that a gesture has no answer yet and nothing about its
-result, so CLIENT-51 holds.
+of the page, if the page shows the gesture's pending display value, if its
+template sets `aria-busy`, or if the component already shows the change, as a
+text field and a set of tabs do. The mark ends with a reply of the core that
+changes the page, the start of the pending display, the outcome of the event,
+the end of a gesture that made no event, a refusal by the page or the core, or
+the end of the view. A busy reply and a lost connection keep the mark of an
+event, because it is still open. A reviewed control gets it only from its own
+event, after a separate confirmation if it needs one. The mark says that a
+gesture has no answer yet and nothing about its result, so CLIENT-51 holds.
 
 ### Pending display values
 
-An ordinary template can supply [pending display values](../../common/patterns/compiled.md#show-a-pending-action)
-for a submission that needs the server. The host selects only the strings
-already supplied by the template and its checked holes. The scope is the
-mounted pattern, excluding nested pattern slots. A preview can replace
-ordinary text and the declared pressed states. It cannot affect a trusted
-surface, event arguments, editor contents, or the state used to run a
-subsequent handler. After any required confirmation the host may show the
-preview as soon as it posts the gesture to the worker. If the worker returns
-no event, the host removes the preview. A second gesture conflicts with a
-pending preview only once it has an event ID.
-A busy reply keeps the submission pending. Settlement, unmount, or session
-interruption removes the preview. Ordinary handler prediction and dependency
-tracking still follow CLIENT-42 through CLIENT-51.
+An ordinary template can supply [pending display
+values](../../common/patterns/compiled.md#show-a-pending-action) for a
+submission that needs the server. The host selects only the strings already
+supplied by the template and its checked holes. The scope is the mounted
+pattern, excluding nested pattern slots. A preview can replace ordinary text
+and the declared pressed states. It cannot affect a trusted surface, event
+arguments, editor contents, or the state used to run a subsequent handler.
+After any required confirmation the host may show the preview as soon as it
+posts the gesture to the worker. The preview has the values that the view shows
+at that moment, after the effects of the person's earlier gestures that the
+core has applied. A gesture that was confirmed separately keeps the values of
+the moment of the gesture, and gets no preview if they have changed since. A
+gesture whose preview has not started has the ordinary sign, also while it
+waits for the core's first frame (CLIENT-59). The sign does not come back if
+the preview is removed before the outcome of the event. If the worker returns no event, the host
+removes the preview. A second gesture conflicts with a pending preview only
+once it has an event ID. A busy reply keeps the submission pending. Settlement,
+unmount, or session interruption removes the preview. Ordinary handler
+prediction and dependency tracking still follow CLIENT-42 through CLIENT-51.
 
 ### A shared editor
 
@@ -887,7 +893,11 @@ server's durable store (DATA-24).
   draft after a send, belongs to the client. The server does not store it.
   The client makes it final when the event commits and undoes it when the
   event is refused, so a refused send returns the draft. If the person has
-  changed the same field since, the later change stays. A client can lack
+  changed the same field since, the later change stays. A component that keeps
+  its draft itself, such as `cf-message-input`, follows the same rule and shows
+  a returned draft beside the later text. It gets the draft back also when the
+  client refuses the press before it makes an event. A draft whose component
+  has left the page by then is lost. A client can lack
   stored rows that the handler reads, and its own run could then write
   another value or none. The committed outcome therefore comes with the
   values that the server's run wrote to session-scope fields, and the client
@@ -980,6 +990,12 @@ require.
   gesture is refused with the message that the page changed. Another
   gesture is handled if the core still has its row and its control, as
   after any update that arrives just before a press.
+
+  Gestures on the applied list enter the core in the order in which the
+  person made them. A separate confirmation opens when the turn of its
+  gesture comes. Later gestures, such as text typed after it, wait until the
+  person answers or cancels it, or the connection breaks. Until then a field
+  shows the typed text.
 
   A `subscribe` says whether the client needs this change list. It asks
   only for the first view of a worker that has rendered nothing yet, and
@@ -1216,6 +1232,25 @@ collaboration were compared against the real-time targets:
   that the person did after it commits. A repeated activation ends without a
   message if that answer commits or refuses the first one, and the control is
   then gone or discloses something else. After any other answer it is refused.
+  A direct activation gives evidence only of what the person could see, so the
+  browser tests the page when a pointer or a key goes down, and at a click
+  without either, as a screen reader sends it. The drawn text of the pressed
+  control and each disclosed value has to be legible (at least 8 pixels high,
+  and at least 40% of its color not lost to transparency or to what lies over
+  it), neither mirrored nor upside down, and not cut off. All of this is judged
+  as `transform` draws it, so a turned or scaled page is no obstacle. The pulse of a control that waits for the server does
+  not count as a loss of color. The control has to be in the window. If it is
+  only scrolled away, the page scrolls to it and asks for another press. A
+  disclosed value outside of the control may be scrolled away. A change of a
+  disclosed value while the pointer or the key is down cancels the press. If a
+  value from the core replaces what the person entered into a disclosed field,
+  that is a change too. A value that waits (CLIENT-11) is a change once the
+  field shows it. Other text and other rows may change at any time. The message
+  says which of these happened. A control or a value that has just appeared or
+  changed needs no wait before a press. Text in the color of its background is
+  not recognized. If the pattern's label of a control leaves out a disclosed
+  value that the control shows, the renderer adds the value to the accessible
+  description.
   The evidence is signed
   in zero extra round trips with the session's signing key
   (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
@@ -1574,9 +1609,11 @@ collaboration were compared against the real-time targets:
   `me` shows a role that does not admit the act. A guest frame holds no
   such control and opens no such surface. The shell then sends the
   control's event to the verb it is bound to: for `create` a reference
-  to the new root and the subjects that were granted, for `grant` and
-  `revoke` the subject and the role, and for the others an event with
-  no argument. That event is a step of a run (SHARE-18) and is sent
+  to the new root and the subjects that were granted, and, if the verb's
+  event has an optional `texts` list of `id` and `value`, each text
+  that the run gave an input of the new root. For `grant` and `revoke` it
+  sends the subject and the role, and for the others an event with no
+  argument. That event is a step of a run (SHARE-18) and is sent
   once. Where the act ends the person's role in the space that holds the
   pattern's instance, the step comes before the act, and in every other
   case after it. The event's arguments are arguments a client supplied
@@ -2169,8 +2206,12 @@ run in a native application in place of a browser.
   zero pre-flight messages. A scripted activation supplies no proof.
   Changing the disclosed title while the pointer or Space key is down
   cancels the press without signing or clearing the draft. A new press
-  succeeds. A press right after typing, before the server has answered,
-  commits the text that stood on the page at the press, and a letter typed
+  succeeds at once. A press on a control that is covered, transparent, cut off
+  or out of view, or that confirms such a value, signs nothing and names the
+  value, by pointer, by key and by a click without either. This holds too for a
+  key that submits the text of a field. A press right after typing, before the
+  server has answered, commits the text that stood on the page at the press, and
+  a letter typed
   after it stays in its field. Until then the page shows nothing of what the
   press does. This holds for a field whose edits the page predicts and for
   one whose edits it does not. A second press before the first one's answer is

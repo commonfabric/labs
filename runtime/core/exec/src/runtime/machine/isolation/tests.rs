@@ -185,7 +185,7 @@ fn effect(operation: Operation) -> Instruction {
 
 /// Reports whether an operation can change the list in `LIST`.
 fn changes(plan: &ExecutablePlan, operation: &Operation) -> bool {
-    Changes::new(plan).operation(operation, &[true, false, false], None)
+    Changes::new(&plan.functions, &plan.types).operation(operation, &[true, false, false], None)
 }
 
 #[test]
@@ -434,8 +434,80 @@ fn a_value_that_can_hold_the_collection_is_followed() {
     };
     let operation = Block { arm: Box::new(arm) };
     for (index, held) in [(3, true), (4, false)] {
-        let changed = Changes::new(&plan).operation(&operation, &[], Some(LocalId(index)));
+        let changed = Changes::new(&plan.functions, &plan.types).operation(
+            &operation,
+            &[],
+            Some(LocalId(index)),
+        );
         assert_eq!(changed, held);
+    }
+}
+
+/// The result of a block, a loop or a call holds the collection only if the code
+/// in it gives that. Another list of the same type is changed freely.
+#[test]
+fn the_result_of_a_block_is_followed_from_what_it_gives() {
+    use Operation::*;
+    let Types { mut plan, list, .. } = types();
+    let yields = |id| block(vec![], Exit::Yield { value: Some(id) });
+    let both = || vec![LIST, OTHER, NUMBER];
+    let arm = |id| {
+        Box::new(Arm {
+            arguments: both(),
+            body: yields(id),
+        })
+    };
+    let leaves = |id| {
+        let target = Branch {
+            depth: 0,
+            kind: BranchKind::Leave,
+            arguments: vec![id],
+        };
+        block(vec![], Exit::Branch { target })
+    };
+    let mut calls = |id| {
+        let mut function = plan.functions[0].clone();
+        function.body = block(vec![], Exit::Return { value: Some(id) });
+        plan.functions.push(function);
+        FunctionId(plan.functions.len() as u32 - 1)
+    };
+    let functions = [LIST, OTHER].map(&mut calls);
+    let condition = NUMBER;
+    for (id, function, held) in [(LIST, functions[0], true), (OTHER, functions[1], false)] {
+        for made in [
+            Block { arm: arm(id) },
+            If {
+                condition,
+                yes: arm(OTHER),
+                no: arm(id),
+            },
+            Switch {
+                value: NUMBER,
+                arms: [(0, *arm(OTHER)), (1, *arm(id))].into(),
+                default: None,
+            },
+            Loop {
+                initial: both(),
+                body: Box::new(leaves(id)),
+            },
+            Call {
+                function,
+                arguments: both(),
+            },
+        ] {
+            let name = format!("{made:?}");
+            let made = Instruction {
+                result: Some(list),
+                operation: made,
+            };
+            let pop = effect(ArrayPop { array: ValueId(3) });
+            let arm = Arm {
+                arguments: both(),
+                body: block(vec![made, pop], DONE),
+            };
+            let changed = changes(&plan, &Block { arm: Box::new(arm) });
+            assert_eq!(changed, held, "{name}");
+        }
     }
 }
 

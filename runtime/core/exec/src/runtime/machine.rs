@@ -28,7 +28,7 @@ use positions::Searched;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use projection::Projection;
 
-const MAX_CALLS: usize = 16;
+use commonfabric_core_ir::plan::MAX_CALLS;
 const MAX_FRAMES: usize = 64;
 
 // A step propagates faults through many instruction arms. Keep the
