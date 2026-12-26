@@ -342,9 +342,9 @@ d446443222 opens it with 300. More were not tried.
 | 4 | Below 1 KB |
 | 5 | Unknown |
 
-The limit of the module is 655,360 compressed bytes, of which 631,992 are used
-since [#11450](https://github.com/commonfabric/labs/pull/11450). About 23 KB are
-left for all open changes together, and steps 1, 2 and 4 need about 4 KB. The
+The temporary limit of the module is 1,048,576 compressed bytes
+(`runtime/core/wasm-size-ceiling.txt`), giving ample headroom for steps 1, 2
+and 4 before a later pass shrinks the module back down. The
 page's script may have 750,000 bytes before compression, and has about 740,000.
 
 ## Decisions
