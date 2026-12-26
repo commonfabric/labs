@@ -6606,12 +6606,25 @@ mod editors;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    try_compile_pattern(source).unwrap_or_else(|refused| panic!("{refused}"))
+}
+
+/// Compiles a pattern, or says why the compiler refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_compile_pattern(
+    source: &str,
+) -> Result<Box<commonfabric_core_compiler::CompiledPlan>, String> {
     use commonfabric_core_compiler::{
         CompileRequest, CompileResponse, LockMode, compile_in_process,
     };
+    let mut modules = BTreeMap::from([("main.tsx".into(), source.into())]);
+    if source.contains("./guest.js") {
+        modules.insert("guest.js".into(), "// Guest SDK".into());
+        modules.insert("index.html".into(), "<main></main>".into());
+    }
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
+        modules,
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -6622,9 +6635,9 @@ fn compile_pattern(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan
         ..
     } = response
     else {
-        panic!("{response:?}")
+        return Err(format!("{response:?}"));
     };
-    compiled
+    Ok(compiled)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6634,6 +6647,10 @@ mod derived_requests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/handler_admission.rs"]
 mod handler_admission;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/public_first.rs"]
+mod public_first;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/session_draft.rs"]

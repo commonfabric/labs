@@ -51,7 +51,11 @@ reason. Until a server starts that can update the pattern, `/health` returns its
 name and the rule that refused it:
 
 ```json
-{ "status": "ready", "refused_updates": { "Home": "upgrade" } }
+{
+  "status": "ready",
+  "spaces": { "waiting": 0, "damaged": 0 },
+  "refused_updates": { "Home": "upgrade" }
+}
 ```
 
 The start fails if a pattern without an installed version cannot be installed,
@@ -278,8 +282,11 @@ engine worker, excluding waits for the turn and the lookup queue), the
 the space's projection reader while the request was served, and under `writer`
 the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
 `transactions` it counted on the space's writer connection and auxiliary
-projection readers. A line holds no content of the space. The setting has no
-field in the configuration file and is read once at startup.
+projection readers. `projections` is how often the server collected the rows of
+an instance of the space with `project_with()`. It includes the instances that a
+page refers to. It does not grow with the pages that other people have open. A
+line holds no content of the space. The setting has no field in the
+configuration file and is read once at startup.
 
 Each space decodes and verifies a plan before it first runs it, and keeps the
 verified plan in memory by its hash. Two spaces that run the same plan hold a
@@ -297,10 +304,13 @@ Each recipient still passes its own authority and release checks.
 A viewer's projection can retain up to 256 decoded storage rows with an
 estimated size of up to 1 MiB. These rows count toward the projection's existing
 limits. Each read still selects live IDs and checks visibility and references
-before building a fresh page. An edit to an inspected relation invalidates the
-projection. For a scoped ID lookup, the expiry index can prove that no row has
-expired on the same snapshot. Otherwise SQLite filters expired rows before
-applying the limit.
+before building a fresh page. An edit to a relation that is only read in this
+way invalidates the projection. If the projection has loaded the whole relation,
+the server reads the changed rows and replaces them in it. It loads the relation
+again after some changes, for example if a row that the viewer could read was
+removed, or if more rows changed than the projection holds. For a scoped ID
+lookup, the expiry index can prove that no row has expired on the same snapshot.
+Otherwise SQLite filters expired rows before applying the limit.
 
 Each release to a subscriber records the last second of the periods that its
 page or export read. A period is a date, a time bucket, a freshness interval, or
@@ -325,14 +335,17 @@ no timer for that page.
 Set `CF_CHECK_LOADS` to any value to compare narrowed reads, handler inputs and
 the rows loaded for a rule with a full load of the instance. The server panics
 if the two evaluations disagree on rows, labels, positions, dependencies,
-bounds, or the events of the rule. It also evaluates each rule that a commit
-skips because nothing that its query reads has changed, and panics if that rule
-has an event to send. It also computes each open page that a commit leaves out
-because nothing that the page shows has changed, and panics if the page differs
-from what the browser has. The comparison deliberately scans relations and
-disables page reuse. Leave it unset when measuring indexed read costs. It does
-not apply to projections over already resident inputs. The server reads the
-setting once at startup. It has no field in the configuration file.
+bounds, or the events of the rule. It compares no events if a space that the
+narrowed evaluation asked for could not be read in one of the two, for example
+because it was in use. The events can then differ without an error. It also
+evaluates each rule that a commit skips because nothing that its query reads has
+changed, and panics if that rule has an event to send. It also computes each
+open page that a commit leaves out because nothing that the page shows has
+changed, and panics if the page differs from what the browser has. The
+comparison deliberately scans relations and disables page reuse. Leave it unset
+when measuring indexed read costs. It does not apply to projections over already
+resident inputs. The server reads the setting once at startup. It has no field
+in the configuration file.
 
 Within one paint of a page, the server computes a call of a pure function once
 and uses the result for each later call with the same arguments and labels. Set
@@ -406,8 +419,10 @@ first delivery, updates and resume.
 
 1. Fetch the signed description at `/.well-known/cf-server`. Check the
    deployment identity and authority. The liveness endpoint `/health` returns
-   `{"status":"ready"}`. After a refused update of a system pattern it also has
-   `refused_updates`, which maps the pattern's name to the kind of reason.
+   the status `ready` and two counts of the spaces that the server cannot open
+   now: `{"status":"ready","spaces":{"waiting":0,"damaged":0}}`. After a refused
+   update of a system pattern it also has `refused_updates`, which maps the
+   pattern's name to the kind of reason.
 2. Upgrade `/ws` with the `cf-row-v1` WebSocket subprotocol. Read the binary
    CRAB `challenge` and sign the module 17 opening statement for that nonce,
    deployment and authority.

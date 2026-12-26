@@ -939,6 +939,7 @@ for (const restart of [false, true]) {
       `,
             );
             const source = await install(file, "root", "{}", restart);
+            const title = input("title");
             const [a, b, c] =
               (await Promise.all([recipient(), recipient(), recipient()])).map((
                 person,
@@ -947,17 +948,16 @@ for (const restart of [false, true]) {
               file,
               `
         import { handler, myRole, pattern, UI, type Default, type Principal, type PatternState } from "@commonfabric/pattern-language";
-        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, ""> }
-        const created = handler<{root:string;subjects:{role:string;subject:Principal}[]}, List>((event, state) => {
+        interface List { a: Principal; b: Principal; c: Principal; address: Default<string, "">; given: Default<string, ""> }
+        const created = handler<{root:string;subjects:{role:string;subject:Principal}[];texts?:{id:number;value:string}[]}, List>((event, state) => {
           state.address = event.root;
+          state.given = (event.texts ?? []).map((b) => \`\${b.id}=\${b.value}\`).join();
         });
         export default pattern((s: PatternState<List>) => ({
           created: created(s),
           [UI]: <div>
-            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${
-                input("title")
-              },value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
-            <span>{myRole()}</span><strong>{s.address}</strong>
+            <cf-space-act act="create" root="${source}" verb="created" bindings={[{id:${title},value:"Design club"}]} subjects={[{role:"writer",subject:s.a},{role:"reader",subject:s.b},{role:"writer",subject:s.c}]}/>
+            <span>{myRole()}</span><strong>{s.address}</strong><em>{s.given}</em>
           </div>
         }));
       `,
@@ -1024,6 +1024,9 @@ for (const restart of [false, true]) {
             const result = page.locator("strong").filter({ hasText: "cf://" });
             await result.waitFor({ timeout: 10000 });
             const room = await result.innerText();
+            await page.getByText(`${title}=Design club`, {
+              exact: true,
+            }).waitFor();
             expect(preflights).toBe(0);
             expect(room).not.toBe(source);
             if (restart) {
@@ -2399,7 +2402,7 @@ describe("row-assets", () => {
 
   for (const mode of ["root", "rootless"] as const) {
     it(`uses the Home profile for FabriChat and Lunch Poll and clears a submitted draft (${mode})`, () =>
-      withPatterns(async ({ page, cli, install, open }) => {
+      withPatterns(async ({ page, cli, install, open, secondDevice }) => {
         const chat = await install(
           chatRoom,
           mode,
@@ -2511,6 +2514,16 @@ describe("row-assets", () => {
         expect(await pending.count()).toBe(0);
         expect(await posted.count()).toBe(1);
         expect(await composer.inputValue()).toBe("Next draft");
+
+        // The open room follows a name that the person changes in Home.
+        const other = await secondDevice(home.instance);
+        await other.getByRole("button", { name: "Profile", exact: true })
+          .click();
+        await input(other, "Profile name").fill("Samira");
+        await settled(other);
+        await other.getByRole("button", { name: "Save name", exact: true })
+          .click();
+        await page.getByText("Samira", { exact: true }).first().waitFor();
       }));
   }
 

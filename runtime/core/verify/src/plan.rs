@@ -630,6 +630,12 @@ impl InstalledPlan {
         Ok(Self { plan, hash, checks })
     }
 
+    /// Whether this host endorsed an operation of the plan. Another host that
+    /// installs the same plan may not.
+    pub fn endorses_operations(&self) -> bool {
+        !self.checks.get().endorsed.is_empty()
+    }
+
     /// Applies trusted host measurements for this exact executable. Each measurement
     /// covers one slot, its body, defining module and export. The host supplies these
     /// independently of the compiler and of the declarations in the plan.
