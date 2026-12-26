@@ -132,6 +132,7 @@ fn a_stored_text_in_a_text_field_follows_from_the_row() {
 #[test]
 fn a_value_of_another_instance_does_not_follow_from_the_row_that_names_it() {
     let page = page_of("{s.items.map((item) => <p>{item.counter?.value ?? 0}</p>)}");
+    assert_eq!(page.finished, [Finished::Instances].into());
     let list = &page.views[&page.lists[0].view];
     assert_eq!(list.needs, [Need::Instances].into());
     assert!(!list.follows_from_rows());

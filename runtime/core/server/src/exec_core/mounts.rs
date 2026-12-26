@@ -26,6 +26,18 @@ use std::{
     rc::Rc,
 };
 
+/// The view of `part` that a page of `host` draws at `place`, if it draws one.
+pub(super) fn drawn_view(
+    host: &VerifiedPlan,
+    place: SubPlanUseId,
+    part: &VerifiedPlan,
+) -> Option<ViewId> {
+    if host.interface.ref_outputs.contains_key(&place) {
+        return Some(host.slot_output(place, part)?.0);
+    }
+    web_view(part).or(part.interface.delegate_mount)
+}
+
 /// Checked static leaves from one pass over a viewer's projection. The
 /// packed inputs carry resolved labels, including nested deadlines, across
 /// changes of the projection's label dictionary.
@@ -648,16 +660,8 @@ fn mount(
                 return Some(());
             }
             nested = &mut part.parts;
-            let view = if host.interface.ref_outputs.contains_key(sub_plan) {
-                let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
-                    return Some(());
-                };
-                view
-            } else {
-                let Some(view) = web_view(&child).or(child.interface.delegate_mount) else {
-                    return Some(());
-                };
-                view
+            let Some(view) = drawn_view(host, *sub_plan, &child) else {
+                return Some(());
             };
             (
                 hash,
@@ -1274,6 +1278,7 @@ impl Source for Windows<'_, '_> {
                 source,
                 &visible,
                 Some(self.demand),
+                None,
                 &trail.restart(*id.as_bytes()),
             )
             .ok()?;
@@ -1358,6 +1363,7 @@ impl Source for Windows<'_, '_> {
         let mut handles = Handles::new();
         let selected = |id: &InputId| open.contains(id);
         wished_handles(&eval, &supplied, labels, selected, &mut handles).ok()?;
+        let neighbors = provider::Neighbors::new(read, self.worlds, self.demand, false);
         provider::project_handles(
             part,
             world,
@@ -1370,7 +1376,7 @@ impl Source for Windows<'_, '_> {
                 .get(&read.actor.id)
                 .map(Arc::as_ref),
             &|id| Ok(read.store.read(|s| s.external_instance(id))?),
-            Some((&mut self.demand.targets_read, &mut self.demand.expiry)),
+            Some(neighbors),
             trail,
         )
         .ok()?;

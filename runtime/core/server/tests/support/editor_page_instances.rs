@@ -1,7 +1,7 @@
 //! What a page with a text editor shows for an instance that a handler sets.
 
 use super::{
-    instance_bindings::{address, instance, pattern, protect},
+    instance_bindings::{address, instance, pattern, protect, space_for_root, text},
     part_lookups::{Tab, call, paints},
     *,
 };
@@ -26,6 +26,19 @@ export const Page = pattern((s:PatternState<State>)=>({
         <cf-code-editor $value={s.body}/>
         {s.card === undefined ? <i>no card</i> : <h1>{s.card}</h1>}<p>{s.step}</p>
     </main>
+}));
+export default Page;
+"#;
+
+/// A page that reads its cards in the place of `BODY`.
+const READER: &str = r#"
+import {handler,pattern,UI,type Default,type InstanceRef,type PatternState,type Text} from "@commonfabric/pattern-language";
+type Card = InstanceRef<{title:string}>;
+type State = {card?:Card; rows:Default<{card:Card}[],[]>; step:Default<string,"new">; body:Default<Text,"">};
+const take = handler<{card:Card},State>(({card},s)=>{ s.card = card; s.rows.push({card}); s.step = "taken"; });
+export const Page = pattern((s:PatternState<State>)=>({
+    take:take(s),
+    [UI]:<main><cf-code-editor $value={s.body}/><p>{s.step}</p>BODY</main>
 }));
 export default Page;
 "#;
@@ -133,6 +146,37 @@ async fn an_open_page_with_a_text_editor_shows_the_instance_that_a_handler_sets(
             .await;
     }
     desk.server.stop().await;
+}
+
+/// Checks that a page shows the title of an instance that it did not have when it
+/// was made, in a tab that was open before and in a new one.
+async fn reads_later(body: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let space = space_for_root(&mut owner).await;
+    let source = pattern(&mut owner, space, CARD, 2).await;
+    let card = instance(&mut owner, space, &source, 3, &[("title", text("Ann"))]).await;
+    let page = pattern(&mut owner, space, &READER.replace("BODY", body), 5).await;
+    let app = instance(&mut owner, space, &page, 6, &[]).await;
+    let (mut early, first) = Tab::open(&server, "new", app, &page).await;
+    assert!(paints(&first, "new") && !paints(&first, "Ann"));
+    let named = vec![("card", Argument::Handle(card.1))];
+    call(&mut owner, app, "take", 7, named).await;
+    early.follow("open", vec!["taken", "Ann"]).await;
+    let (_tab, first) = Tab::open(&server, "taken", app, &page).await;
+    assert!(paints(&first, "taken") && paints(&first, "Ann"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_page_with_a_text_editor_reads_an_instance_that_a_field_names_later() {
+    reads_later("<b>{s.card?.title}</b>").await;
+}
+
+#[tokio::test]
+async fn a_page_with_a_text_editor_reads_an_instance_that_a_row_names_later() {
+    reads_later("{s.rows.map((r)=><b>{r.card.title}</b>)}").await;
 }
 
 // One card has an existence that only the first person may know of, and the other

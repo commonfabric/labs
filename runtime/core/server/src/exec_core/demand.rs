@@ -44,6 +44,12 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
+    /// Whether the page or one of its parts shows a value of another instance, which
+    /// can read further ones for it.
+    pub shows_exports: bool,
+    /// The same, for a page that itself reads the instances which its rows
+    /// name. A page with a place for an instance that it cannot draw does not.
+    pub reads_members: bool,
     /// The last second for which the time inputs and the rows of the last
     /// projection are current.
     pub expiry: ProviderExpiry,
@@ -118,7 +124,21 @@ pub(super) fn checked_destinations(plan: &ExecutablePlan) -> bool {
 /// any instance. It also counts these items and a pattern that a value chooses,
 /// whose plans the browser does get.
 fn shows_members(plan: &ExecutablePlan) -> bool {
-    let installed = |view| {
+    member_places(plan).any(|items| !items)
+}
+
+/// Returns whether `plan` shows the items of a `Members` input.
+fn shows_items(plan: &ExecutablePlan) -> bool {
+    member_places(plan).any(|items| items)
+}
+
+/// Returns for each template that shows an instance whether that is an item of a
+/// `Members` input.
+fn member_places(plan: &ExecutablePlan) -> impl Iterator<Item = bool> {
+    let templates = plan.templates.values();
+    let templates = templates.filter(|t| client::projected::member_holes(t).next().is_some());
+    templates.map(|template| {
+        let view = template.view;
         let inputs = dependencies(plan, [ViewInput::View { view }]);
         inputs.iter().any(|input| {
             let ViewInput::Members { collection, .. } = input else {
@@ -126,12 +146,6 @@ fn shows_members(plan: &ExecutablePlan) -> bool {
             };
             matches!(collection, CollectionSource::Binding { .. })
         })
-    };
-    plan.templates.values().any(|template| {
-        client::projected::sites(&template.root)
-            .into_iter()
-            .any(|site| matches!(site, TemplateNode::MemberView { .. }))
-            && !installed(template.view)
     })
 }
 
@@ -182,6 +196,9 @@ pub enum Finished {
     ReviewedWriter,
     /// The page opens instances or the server composes its embedded patterns.
     Parts,
+    /// The page or an embedded pattern shows a value of another instance, which
+    /// the server reads.
+    Instances,
     /// The instance was not created as the root of its space.
     NotRoot,
     /// A field has a scope of its own within a shared row, or a value that each
@@ -199,11 +216,13 @@ pub enum Finished {
 pub(super) fn finished(
     plan: &ExecutablePlan,
     project_children: bool,
+    reads_members: bool,
     directory: bool,
 ) -> impl Iterator<Item = Finished> {
     let applies = move |reason: &Finished| match reason {
         Finished::ReviewedWriter => !plan.interface.reviewed_writers.is_empty(),
         Finished::Parts => project_children,
+        Finished::Instances => reads_members,
         Finished::NotRoot => directory,
         Finished::Private => columns::private(plan),
         Finished::Destination => checked_destinations(plan),
@@ -212,6 +231,7 @@ pub(super) fn finished(
     let reasons = [
         Finished::ReviewedWriter,
         Finished::Parts,
+        Finished::Instances,
         Finished::NotRoot,
         Finished::Private,
         Finished::Destination,
@@ -423,6 +443,8 @@ impl Demand {
             .installed
             .verified();
         let mut children_plans = BTreeSet::new();
+        // The places in the page's own templates that draw a part.
+        let mut places = BTreeSet::new();
         // The patterns that a value in a row chooses.
         let mut chosen = BTreeSet::new();
         let mut captures = BTreeSet::new();
@@ -519,6 +541,7 @@ impl Demand {
                     | TemplateNode::Component { children, .. } => nodes.extend(children),
                     TemplateNode::Application { sub_plan, bindings } => {
                         let sub = &plan.sub_plans[sub_plan];
+                        places.insert(*sub_plan);
                         if plan.interface.ref_sites.contains_key(sub_plan) {
                             children_plans.extend(plan.sub_plans.values().filter_map(|s| {
                                 match s.target {
@@ -643,9 +666,9 @@ impl Demand {
                     .then_some(hash)
             }))?
         };
-        // Only the server can resolve a wish that the page leaves to a part, or
-        // has the plan of an instance that a reference names. Only the browser
-        // has the fields that a part keeps.
+        // Only the server has the values and the plans of the instances that
+        // references name, and can resolve a wish that the page leaves to a part.
+        // Only the browser has the fields that a part keeps.
         let parts = || children_plans.iter().chain(&providers);
         let keeps_field = |hash: &PlanHash| {
             let asset = &assets.entries[hash];
@@ -664,6 +687,14 @@ impl Demand {
         let page = assets.entries.get(&subscription.plan).map(|a| &a.parts);
         let looks_up_in_parts =
             page.is_some_and(|page| !page.lookups.is_empty()) || parts().any(looks_up);
+        let part = |hash: &PlanHash| assets.entries[hash].installed.verified().executable();
+        // A pattern that only a handler makes is no part of the page.
+        let drawn = drawn_parts(assets, &verified, places)?;
+        // The browser draws the items of a `Members` input, and it does not do that
+        // on a page whose children the server draws. A page that opens its instances
+        // itself opens these items too.
+        let shows_items = !opens_parts
+            && (shows_items(plan) || drawn.keys().any(|(hash, _)| shows_items(part(hash))));
         let keeps_field = page.is_some_and(|page| page.keep_field) || parts().any(keeps_field);
         let shows = |plan: &ExecutablePlan| {
             let mut templates = plan.templates.values();
@@ -675,8 +706,12 @@ impl Demand {
         };
         let shows_members =
             shows(plan) || parts().any(|hash| shows(&assets.entries[hash].installed.verified()));
+        let shows_in_parts = drawn
+            .iter()
+            .any(|((hash, _), views)| part(hash).shows_member_exports(views.iter().copied()));
+        let reads_in_parts = shows_in_parts && !shows_items && !keeps_field;
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
-            || (looks_up_in_parts || shows_members) && !keeps_field
+            || (looks_up_in_parts || shows_members || reads_in_parts) && !keeps_field
             || parts().any(|hash| {
                 let child = assets.entries[hash].installed.verified();
                 needs_mounted_window(&child) || !child.interface.opened_handlers.is_empty()
@@ -689,10 +724,24 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
+        let shows_in_page = plan.shows_member_exports(mounted.iter().copied());
+        // The browser draws a page whose instances the server cannot draw because
+        // a part keeps a field. The values of other instances are missing there.
+        // A page that opens its instances itself needs no drawing for them.
+        let reads_exports =
+            shows_in_page && !shows_items && (opens_parts || !shows_members || project_children);
+        let reads_members = reads_exports || reads_in_parts;
+        let shows_exports =
+            shows_in_page || shows_in_parts || shows_declared_instance(plan, &mounted, policy);
         let opens_parts = opens_parts && shows_members;
-        let projected_only = finished(plan, opens_parts || project_children, directory)
-            .next()
-            .is_some();
+        let projected_only = finished(
+            plan,
+            opens_parts || project_children,
+            reads_members,
+            directory,
+        )
+        .next()
+        .is_some();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
@@ -779,6 +828,8 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            shows_exports,
+            reads_members,
             expiry: Default::default(),
             leaves: Default::default(),
             read: None,
@@ -795,6 +846,93 @@ impl Demand {
         demand.holds = holds::Holds::new(&verified, policy, &demand);
         Ok(demand)
     }
+}
+
+/// Whether a page shows a field of an instance that one of its inputs declares.
+/// Such a field is an input of the page too, and it has no stored column.
+fn shows_declared_instance(
+    plan: &ExecutablePlan,
+    mounted: &BTreeSet<ViewId>,
+    policy: &BrowserPolicy,
+) -> bool {
+    provider::declares_instances(plan)
+        && dependencies(plan, mounted.iter().map(|&view| ViewInput::View { view }))
+            .iter()
+            .any(|dependency| match dependency {
+                ViewInput::Binding { input } | ViewInput::BindingRelation { input, .. } => {
+                    plan.inputs[input].wish.is_none() && !policy.inputs.contains_key(input)
+                }
+                _ => false,
+            })
+}
+
+/// The parts that a page draws at `places` and the parts that those draw. Each has
+/// the view that is drawn of it and all the views that this one can show.
+fn drawn_parts(
+    assets: &PlanAssets,
+    page: &commonfabric_core_exec::VerifiedPlan,
+    places: BTreeSet<SubPlanUseId>,
+) -> HostResult<BTreeMap<(PlanHash, ViewId), BTreeSet<ViewId>>> {
+    let mut drawn = BTreeMap::new();
+    let mut pending = Vec::new();
+    for place in places {
+        pending.extend(drawn_at(assets, page, place)?);
+    }
+    while let Some((hash, root)) = pending.pop() {
+        if drawn.contains_key(&(hash, root)) {
+            continue;
+        }
+        let part = assets.entries[&hash].installed.verified();
+        let plan = part.executable();
+        let views = cursor::mounted(plan, root, false).map(|(mut views, _)| {
+            views.insert(root);
+            views
+        });
+        let views = views.unwrap_or_else(|| plan.views.keys().copied().collect());
+        for node in sites(plan, &views) {
+            if let TemplateNode::Application { sub_plan, .. } = node {
+                pending.extend(drawn_at(assets, &part, *sub_plan)?);
+            }
+        }
+        drawn.insert((hash, root), views);
+    }
+    Ok(drawn)
+}
+
+/// The patterns that a page can draw at one place, each with its view there.
+fn drawn_at(
+    assets: &PlanAssets,
+    plan: &commonfabric_core_exec::VerifiedPlan,
+    place: SubPlanUseId,
+) -> HostResult<Vec<(PlanHash, ViewId)>> {
+    let mut drawn = Vec::new();
+    // A value in a row chooses among all the patterns of such a place.
+    let chosen = plan.interface.ref_sites.contains_key(&place);
+    for (&id, sub) in &plan.sub_plans {
+        let hash = match sub.target {
+            _ if !chosen && id != place => None,
+            SubPlanTarget::Plan { hash } => Some(hash),
+            SubPlanTarget::Reference { interface } => assets.provider(interface),
+        };
+        let Some(hash) = hash else {
+            continue;
+        };
+        let part = assets.entries.get(&hash).ok_or("Missing child plan")?;
+        let part = part.installed.verified();
+        drawn.extend(mounts::drawn_view(plan, place, &part).map(|view| (hash, view)));
+    }
+    Ok(drawn)
+}
+
+/// The places in the templates of `views` that apply a part or draw an instance.
+fn sites<'a>(
+    plan: &'a ExecutablePlan,
+    views: &'a BTreeSet<ViewId>,
+) -> impl Iterator<Item = &'a TemplateNode> {
+    let templates = plan.templates.values();
+    templates
+        .filter(|template| views.contains(&template.view))
+        .flat_map(|template| client::projected::sites(&template.root))
 }
 
 // Row references can be nested in a compound value. Their targets must arrive

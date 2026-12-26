@@ -551,7 +551,7 @@ impl commonfabric_core_exec::eval::member::SourcePlan for QueryPlan {
 }
 
 impl Program {
-    pub(super) fn query_plan(
+    pub(crate) fn query_plan(
         &self,
         identity: Option<&Arc<SpaceIdentity>>,
     ) -> std::rc::Rc<dyn commonfabric_core_exec::eval::member::SourcePlan> {
@@ -4478,6 +4478,9 @@ enum Check {
     Home {
         verb: &'static str,
     },
+    /// Opens a root and a page with a text editor while the space of the title
+    /// that they show is in use.
+    Queued,
     /// Two people see an instance that shows each of them the name in their own
     /// profile, and the space of one profile moves away.
     Profiles,
@@ -4601,6 +4604,18 @@ async fn a_home_in_use_defers_the_page_and_its_events() -> HostResult<()> {
 async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<()> {
     let page = include_str!("../../../tests/fixtures/home-title.tsx");
     foreign_windows(page, Check::Home { verb: "sign" }).await
+}
+
+/// CLIENT-25. The browser asks for such a page again. A refusal would be final.
+#[tokio::test]
+async fn a_root_and_a_page_with_an_editor_wait_for_a_space_in_use() -> HostResult<()> {
+    let marked = r#"
+import {pattern, handler, type PatternState, type Default, type PerUser} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Before">;mine:PerUser<Default<string,"nothing">>};
+const mark=handler<{text:string},State>(({text},s)=>{s.mine=text;});
+export const Note=pattern((s:PatternState<State>)=>({mark:mark(s),title:s.name+" "+s.mine}));
+"#;
+    foreign_windows(marked, Check::Queued).await
 }
 
 #[tokio::test]
@@ -4816,6 +4831,152 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
         Ok(parse_lenient(app["instance"].as_str().unwrap(), None)?)
     }
 
+    /// Waits for a change of an open page that `shows` accepts.
+    async fn follow(tab: &mut socket::Socket, shows: impl Fn(&[u8]) -> bool) {
+        let shown = async {
+            loop {
+                let ServerMessage::Frame(frame) = socket::receive(tab).await else {
+                    panic!("the page ended")
+                };
+                if frame.deltas.iter().any(|d| shows(&d.delta)) {
+                    return;
+                }
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, shown)
+            .await
+            .expect("the page did not follow");
+    }
+
+    /// Opens pages that the queue delivers while the space of `note` is in use.
+    async fn open_queued(
+        client: &mut Client,
+        shared: &crate::directory::create::Shared,
+        endpoint: &str,
+        note: &Address,
+    ) -> HostResult<()> {
+        const SHOWING: &str = r#"
+import {pattern, handler, UI, type Default, type InstanceRef, type PatternState, type Text, type Wish} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type State={card?:Card;body:Default<Text,"">};
+const show=handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page=pattern((s:PatternState<State>)=>({
+    show:show(s),
+    [UI]:<main>EXTRA<p>{s.card===undefined?"none":s.card.title}</p></main>
+}));
+"#;
+        const EDITOR: &str = "<cf-code-editor $value={s.body}/>";
+        let wishing = SHOWING
+            .replace(
+                "type State={",
+                r#"type State={name:Wish<string,"space","title">;"#,
+            )
+            .replace("EXTRA", &format!("{EDITOR}<i>{{s.name}}</i>"));
+        // The first page is the root of the person's home. The space of the last
+        // page has no root, so nothing answers its wish, whichever space is in use.
+        // A page that tests the title opens at once and shows it later.
+        let testing = |extra: &str| {
+            SHOWING
+                .replace("EXTRA", extra)
+                .replace("import {", "import {isUnavailable, ")
+                .replace(
+                    ":s.card.title}",
+                    r#":isUnavailable(s.card.title)?"gone":s.card.title}"#,
+                )
+        };
+        let shows = |bytes: &[u8], title: &str| {
+            let title: Vec<_> = title.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            bytes.windows(title.len()).any(|bytes| bytes == title)
+        };
+        let mut current = "Before nothing".to_string();
+        for (n, root, wishes, tests, source) in [
+            (20, true, false, false, SHOWING.replace("EXTRA", "")),
+            (30, false, false, false, SHOWING.replace("EXTRA", EDITOR)),
+            (40, false, true, false, wishing),
+            (50, false, false, true, testing(EDITOR)),
+        ] {
+            let (create, saved) = save_source(client, root, n, &source).await?;
+            let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":root});
+            let made = client
+                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(made["status"], "committed", "{made}");
+            let page = parse_lenient(made["instance"].as_str().unwrap(), None)?;
+            let show = parse_lenient(&format!("{page}/show"), None)?;
+            let args = json!({"card":note.to_string()});
+            let shown = client
+                .call(&show, args, [n + 3; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(shown["status"], "committed", "{shown}");
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let subscribe = SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 1,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }
+            .encode_read(&ReadOptions::default())
+            .unwrap();
+            let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let held = shared.turn(space(note)?).await?;
+            let reply = exchange(&mut tab, subscribe.clone()).await;
+            if tests {
+                assert!(
+                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, "gone")),
+                    "page {n}: {reply:?}"
+                );
+                drop(held);
+                follow(&mut tab, |delta| shows(delta, &current)).await;
+            } else {
+                let ServerMessage::Refusal(refusal) = &reply else {
+                    panic!("page {n}: {reply:?}")
+                };
+                assert_eq!((refusal.sub_id, refusal.request_id), (1, 41));
+                if wishes {
+                    assert_eq!(refusal.reason, Refusal::Refused);
+                    continue;
+                }
+                assert!(
+                    matches!(refusal.reason, Refusal::Busy { .. }),
+                    "page {n}: {reply:?}"
+                );
+                drop(held);
+
+                // The same request succeeds on the same connection.
+                let reply = exchange(&mut tab, subscribe).await;
+                assert!(
+                    matches!(&reply, ServerMessage::First(first) if shows(&first.rows, &current)),
+                    "page {n}: {reply:?}"
+                );
+            }
+
+            // From then on, the page follows what its reader stores there.
+            let mark = parse_lenient(&format!("{note}/mark"), None)?;
+            let args = json!({"text":format!("mark{n}")});
+            let marked = client
+                .call(&mark, args, [n + 4; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(marked["status"], "committed", "{marked}");
+            current = format!("Before mark{n}");
+            follow(&mut tab, |delta| shows(delta, &current)).await;
+        }
+        Ok(())
+    }
+
     let root = tempfile::tempdir()?;
     let gate =
         matches!(check, Check::Diamond | Check::Profiles).then(|| Arc::new(Served::default()));
@@ -4861,6 +5022,12 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
     let mut client = connect(1, "journal").await?;
     let intersecting = matches!(check, Check::Intersecting);
     let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
+    if matches!(check, Check::Queued) {
+        Box::pin(open_queued(&mut client, &shared, &endpoint, &note)).await?;
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if let Check::Home { verb } = check {
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {

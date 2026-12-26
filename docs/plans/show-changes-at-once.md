@@ -75,16 +75,18 @@ The server first decides which views it must compute (`Demand::new` in
 `runtime/core/server/src/exec_core/demand.rs`). The count below measures that
 decision before choosing input holds. An instance added to a space begins
 with finished views for the whole page. So does a root with a field private
-to one person, a computed link, title or image, or a reviewed control.
-`exec_core/holds.rs` then tests which individual views can use rows.
+to one person, a computed link, title or image, a reviewed control, or a value
+of another instance. `exec_core/holds.rs` then tests which individual views can
+use rows.
 
 143 of the 186 entries have a page. The table counts the reasons for finished
 views on a page that is the root of its space:
 
 | Reason | Pages | Pages with only this reason |
 | --- | ---: | ---: |
-| None | 80 | |
-| A link, title or image address that the server checks | 49 | 36 |
+| None | 78 | |
+| A link, title or image address that the server checks | 49 | 22 |
+| A value of another instance, which the server reads | 27 | 2 |
 | A field with fewer readers than the space | 7 | 5 |
 | A form that names its reviewed writers | 7 | 3 |
 | Embedded patterns that the server puts together | 10 | 1 |

@@ -987,6 +987,17 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
 /// time has no position for that, so its page loads its rows at each change.
 #[test]
 fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    counts_loads(false)
+}
+
+/// The same holds for a page with a place for another instance, as long as none
+/// is there.
+#[test]
+fn a_page_with_an_empty_place_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
+    counts_loads(true)
+}
+
+fn counts_loads(place: bool) -> HostResult<()> {
     #[derive(Clone, Copy, Debug)]
     enum Change {
         None,
@@ -1046,6 +1057,10 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
         panic!("Missing delivery")
     };
     drop(sequencer);
+    let peer = core.bindings.peers.get_mut(&actor.id).unwrap();
+    let demand = peer.demand.get_mut(&1).unwrap();
+    demand.shows_exports = place;
+    demand.reads_members = place;
 
     let mut revision = 0;
     // The change, the seconds since the start, and what they cost and show. The
