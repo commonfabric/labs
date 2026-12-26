@@ -355,6 +355,9 @@ fn a_property_moves_with_the_lists_that_only_it_uses() {
     // property needs too.
     let item = r#"const word = kind(t.text); const names = [String(t.rank)]; const more = add(names); if (more === "9") throw new Error("a"); return <div><i>{word}</i><cf-copy-button text={names.join("")} /></div>;"#;
     assert_eq!(seen_by_others(item, "a"), [false, true]);
+    // Something shows the collection after a later change of it.
+    let item = r#"const word = kind(t.text); const seen = new Set<string>(); if (seen.size > 3) throw new Error("many"); seen.add(word); return <div><i>{word}</i><i>{String(seen.size)}</i><cf-copy-button text={size(t.rank)} /></div>;"#;
+    assert_eq!(seen_by_others(item, "a"), [false, false, true]);
     // Two properties share a list that is complete before both.
     let item = format!(
         r#"const shown = ["c", String(t.rank)].filter((n) => n !== "9"); return <div>{word}<cf-copy-button text={{shown.join("")}} /><p>{{String(shown.length)}}</p><Board roster={{shown}} /></div>;"#

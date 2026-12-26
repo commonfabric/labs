@@ -144,7 +144,7 @@ impl Lower<'_, '_> {
     /// So all columns that use a collection need whatever used it up to its last
     /// possible change, or they keep their places. An instruction that can end the
     /// function comes before what follows it anyway, so only its own changes and
-    /// earlier ones count for it.
+    /// earlier ones count for it, and the columns that stay do not keep it.
     fn movable(
         &mut self,
         f: &Frame,
@@ -247,7 +247,7 @@ impl Lower<'_, '_> {
                         || used.iter().any(|at| part.contains(at))
                 })
                 .collect();
-            if users.iter().any(|(field, _, part)| {
+            let misses = |(field, _, part): &(Part, Option<ValueId>, Set<usize>)| {
                 let end = match field {
                     Part::Column(_) => usize::MAX,
                     Part::End(at) => *at,
@@ -257,9 +257,12 @@ impl Lower<'_, '_> {
                     let mut needed = used.iter().take_while(|at| *at <= last);
                     needed.any(|at| !part.contains(at) && !first.contains(at))
                 })
-            }) {
-                for (field, ..) in users {
-                    columns.remove(field);
+            };
+            if users.iter().any(|user| misses(user)) {
+                for user in users {
+                    if matches!(user.0, Part::Column(_)) || misses(user) {
+                        columns.remove(&user.0);
+                    }
                 }
             }
         }
