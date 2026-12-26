@@ -114,7 +114,7 @@ only a part of the change needs it.
 | 13.1 | A stored value has the readers of its place |  | A | Rows stored before keep their labels |
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
-| 4.7 | One's own words can be edited |  |  |  |
+| 4.7 | One's own words can be edited |  |  | After 13.1, because both edit `state.rs` |
 | 14.5 | A link to a page on another server can be pressed |  |  |  |
 | 15.8 | Remove the second engine for rules |  |  | Check first that only one test uses it |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
@@ -123,7 +123,7 @@ only a part of the change needs it.
 
 One after the other, because they edit the same file: `views.rs` and `links.rs`:
 1.5, then 12.2. `event.rs`: 6.1, then 11.3. `state.rs`:
-1.5, then 4.6, then 13.1, then 4.7.
+1.5, then 4.6, then 13.1.
 
 ### Step 2
 
