@@ -2,16 +2,16 @@
 # merge, for the commits in .github/checks-on-github/entries.json. Each commit
 # is merged with the main of the moment. This file is on a branch of its own
 # and is not for main.
-name: Checks on GitHub
+name: Complete run of 11140 (not a release)
 
 on:
   push:
-    branches: [claude/checks-on-github]
+    branches: [claude/complete-run-11140]
     paths: [.github/checks-on-github/entries.json]
 
 # A push with a longer list waits for the run before it.
 concurrency:
-  group: checks-on-github
+  group: complete-run-11140
   cancel-in-progress: false
 
 permissions:
