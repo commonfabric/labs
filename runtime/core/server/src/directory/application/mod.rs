@@ -2,6 +2,8 @@
 //! checked projections and durable receipts cross the socket boundary.
 
 mod compose;
+#[cfg(feature = "measure")]
+pub use compose::COMPOSITIONS;
 pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked, Ended};
 pub(crate) use compose::{
