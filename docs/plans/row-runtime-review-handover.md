@@ -54,6 +54,11 @@ adds the list of findings and what the review read.
   pinned WebKit.
 - #11175 is at 3264965a55. Read `watchers` in `mounts.rs`: it now asks
   `roots.sees`, and the earlier review covered 428cacede3.
+- #11140 is at 194ac2e235, with #11200 merged in. It is a draft and nobody has
+  reviewed this version. Read `exec_core/provider.rs` (`provider_frame`,
+  `compose_inputs`, `Neighbors::project`, `exports`). Its session estimates that
+  one update can take about 0.9 s at the shared limit of 16,384 indirect reads.
+  Measure that before the merge, and compare it with an ordinary page.
 - The page counts of a store test also vary on `main`, because all SQLite
   connections of a process share one page memory. Nobody repairs that yet.
 
