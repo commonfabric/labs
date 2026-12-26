@@ -10,6 +10,7 @@ type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cf
 interface State {
   note: SCOPE<Private<Default<string, "">>>;
   names: PerSpace<Default<string[], []>>;
+  title: PerSpace<Default<string, "Ada">>;
   items: PerSpace<Default<Item[], []>>;
   notes: PerUser<Private<Default<Note[], []>>>;
 }
@@ -81,6 +82,8 @@ async fn an_element_for_public_data_stands_beside_a_condition_on_a_private_value
         format!(r#"const word = s.note === "" ? "none" : s.note;@@<b>{{word}}</b>{COPY}"#),
         // Each row shows it.
         r#"const word = s.note === "" ? "none" : s.note;@@{s.items.map((item) => <p><b>{word}</b><cf-copy-button text={item.name} /></p>)}"#.into(),
+        // The property computes nothing, but its condition does.
+        format!(r#"{note}{{s.title !== "" && <cf-copy-button text={{s.title}} />}}"#),
         // One function computes both values for all rows.
         r#"{s.items.map((item) => <p><b>{shown(s.note)}</b><cf-copy-button text={last(s.names)} /></p>)}"#.into(),
         // A public condition shows both.
@@ -113,14 +116,19 @@ async fn an_element_for_public_data_stands_beside_a_condition_on_a_private_value
 /// Each row has a private field and the button for its public one.
 #[tokio::test]
 async fn a_row_shows_its_private_field_beside_an_element_for_public_data() {
-    let body = r#"{s.items.map((item) => <div>{item.hint !== "" && <i>{item.hint}</i>}<cf-copy-button text={item.name} /></div>)}"#;
-    let plan = compile_modules(modules("PerUser", "CurrentPrincipal", body));
-    let mut app = Harness::install(plan, &[1]).await;
-    app.fire(0, click("Add")).await;
-    assert_eq!(app.view(0).one("i").text, "secret");
-    assert!(app.receives(1, "Ada").await);
-    assert!(app.refusal(2).await.is_some());
-    app.shutdown().await;
+    let button = "<cf-copy-button text={item.name} />";
+    for button in [button, &format!(r#"{{item.name !== "" && {button}}}"#)] {
+        let body = format!(
+            r#"{{s.items.map((item) => <div>{{item.hint !== "" && <i>{{item.hint}}</i>}}{button}</div>)}}"#
+        );
+        let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
+        let mut app = Harness::install(plan, &[1]).await;
+        app.fire(0, click("Add")).await;
+        assert_eq!(app.view(0).one("i").text, "secret");
+        assert!(app.receives(1, "Ada").await, "{body}");
+        assert!(app.refusal(2).await.is_some(), "{body}");
+        app.shutdown().await;
+    }
 }
 
 /// The order does not help where the private value decides whether the element

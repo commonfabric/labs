@@ -447,7 +447,12 @@ impl Lower<'_, '_> {
         compact_block(functions, &mut f.block, (0..=inputs + count).map(ValueId))?;
         // The last column can be a record that private values are packed in.
         let received = inputs..inputs + columns.len() as u32;
-        let early = first::parameters_of(&mut f.block, public)?;
+        // If the row can end, its values keep their order here also.
+        let early = if first::can_end(&f.block) {
+            Set::new()
+        } else {
+            first::parameters_of(&mut f.block, public)?
+        };
         let early = received
             .zip(0..)
             .filter(|(slot, _)| early.contains(&ValueId(*slot)));

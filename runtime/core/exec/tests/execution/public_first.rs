@@ -18,13 +18,16 @@ fn try_view_of(item: &str, text: &str) -> Result<Tasks, String> {
 fn try_view_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
     let source = format!(
         r#"
-import {{ type Confidential, type CurrentPrincipal, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
+import {{ type Confidential, type CurrentPrincipal, guest, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [{{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }}]>;
 const kind = (text: string): string => {{ for (const one of [...text]) if (one === "a") return "a"; return "b"; }};
 const add = (names: string[]): string => {{ names.push("a"); return String(names.length); }};
 const check = (text: string): void => {{ if (text === "a") throw new Error("a"); }};
 const size = (rank: number): string => {{ if (rank > 2) return "large"; return "small"; }};
 const strict = (text: string): string => {{ if (text === "z") throw new Error("z"); return "s" + text; }};
+const uniq = (names: string[]): string => {{ const all = new Set<string>(names); all.add("x"); if (all.size < 3) throw new Error("few"); return String(all.size); }};
+interface Contract {{ inputs: {{ roster: string[] }}; verbs: {{}} }}
+const Board = guest<Contract>({{ document: "./index.html", script: "./guest.js" }});
 interface Task {{ text: Private<string>; rank: number; parent?: Task }}
 interface State {{ tasks: Task[] }}
 {functions}export const Work = pattern((s: PatternState<State>) => ({{ [UI]: <main>{{s.tasks.map((t) => {{ {item} }})}}</main> }}));
@@ -41,13 +44,14 @@ interface State {{ tasks: Task[] }}
 fn columns(tasks: &mut Tasks) -> Vec<(String, bool)> {
     let public = tasks.labels.public();
     let row = tasks.view().unwrap().rows.remove(0).record;
-    let shown = |datum: &Datum| {
-        let value = match &*datum.value {
+    fn text(datum: &Datum) -> String {
+        match &*datum.value {
             Value::Text(text) => String::from_utf16(&text.to_utf16()).unwrap(),
+            Value::Array(items) => items.iter().map(|item| text(item) + ";").collect(),
             value => format!("{value:?}"),
-        };
-        (value, datum.label == public)
-    };
+        }
+    }
+    let shown = |datum: &Datum| (text(datum), datum.label == public);
     match &*row.value {
         Value::Record(fields) => fields.values().map(shown).collect(),
         _ => vec![shown(&row)],
@@ -197,6 +201,98 @@ fn a_property_keeps_its_place_beside_a_function_that_changes_a_list() {
     }
 }
 
+/// A function fills a list, or fails and could have changed it. Whoever reads
+/// the list gets the value that the order of the source gives.
+#[test]
+fn a_list_shows_no_other_value_because_a_property_moves() {
+    let word = "<i>{kind(t.text)}</i>";
+    let failed = "Reason(Error)";
+    let under = |list: &str, elements: &str| {
+        format!(
+            r#"return <div>{{t.rank > 0 && ["x"].map((n) => {{ const l = {list}; return <div>{elements}{word}</div>; }})}}</div>;"#
+        )
+    };
+    for (item, expected) in [
+        (
+            under("[n]", "<b>{add(l)}</b><Board roster={l} />"),
+            vec!["Bool(true)", "2", "x;a;", "a"],
+        ),
+        (
+            under("[n]", "<Board roster={l} /><b>{add(l)}</b>"),
+            vec!["Bool(true)", "x;a;", "2", "a"],
+        ),
+        (
+            under(
+                "s.tasks.map((x) => String(x.rank) + n)",
+                "<b>{add(l)}</b><Board roster={l} />",
+            ),
+            vec!["Bool(true)", "3", "3x;4x;a;", "a"],
+        ),
+        (
+            format!(
+                r#"const l = [String(t.rank)]; return <div><b>{{l.join("")}}</b>{word}<cf-copy-button text={{uniq(l)}} /></div>;"#
+            ),
+            vec!["3", "a", failed],
+        ),
+    ] {
+        let found = columns(&mut view_of(&item, "a"));
+        let values: Vec<_> = found.iter().map(|(value, _)| value).collect();
+        assert_eq!(values, expected, "{item}");
+    }
+}
+
+/// The ordinary ways to compute a public value from a list. Each moves, also
+/// where it can fail.
+#[test]
+fn a_property_moves_with_the_lists_that_only_it_uses() {
+    let word = "<i>{kind(t.text)}</i>";
+    let names = r#"const names = ["c", String(t.rank)].map((n) => n + "y");"#;
+    for property in [
+        r#"cf-copy-button text={names.map((n) => n + "x").join("")}"#,
+        r#"cf-copy-button text={names.filter((n) => n !== "").toSorted().join("")}"#,
+        "cf-copy-button text={String(new Set(names).size)}",
+        "cf-copy-button text={strict(names[0] ?? \"\")}",
+        r#"cf-copy-button text={[...names, "x"].join("")}"#,
+        "Board roster={names}",
+        "Board roster={names.filter((n) => strict(n) !== n)}",
+    ] {
+        for elements in [
+            format!("{word}<{property} />"),
+            // Others read the same list.
+            format!(
+                "<b>{{String(names.length)}}</b>{word}{{t.rank > 0 && <p>{word}<{property} /></p>}}"
+            ),
+        ] {
+            let item = format!("{names} return <div>{elements}</div>;");
+            let seen = seen_by_others(&item, "a");
+            assert_eq!(seen.last(), Some(&true), "{item}");
+        }
+    }
+    // A view takes the list for changed if a changed copy of it fails.
+    let item = format!(
+        r#"{names} return <div><b>{{String(names.length)}}</b>{word}<cf-copy-button text={{String(new Set(names).add("b").size)}} /></div>;"#
+    );
+    assert_eq!(seen_by_others(&item, "a"), [true, false, false]);
+    // Two properties share a list that is complete before both.
+    let item = format!(
+        r#"const shown = ["c", String(t.rank)].filter((n) => n !== "9"); return <div>{word}<cf-copy-button text={{shown.join("")}} /><p>{{String(shown.length)}}</p><Board roster={{shown}} /></div>;"#
+    );
+    assert_eq!(seen_by_others(&item, "a"), [false, true, false, true]);
+}
+
+/// One function computes what all rows show from outside the list. A row that a
+/// statement can end keeps the order there too.
+#[test]
+fn a_value_for_all_rows_is_computed_before_a_private_one() {
+    let outside = r#"const word = kind(s.tasks.map((x) => x.text).join("")); const total = size([1, 2, 3].length);"#;
+    for (statement, seen) in [("", [false, true]), ("check(t.text);", [false, false])] {
+        let item = format!(
+            "{outside} {statement} return <div><i>{{word}}</i><cf-copy-button text={{total}} /></div>;"
+        );
+        assert_eq!(seen_by_others(&item, "z"), seen, "{item}");
+    }
+}
+
 /// Every method that changes a value, from the compiler's own list. In a view
 /// and in a function that the view calls, what reads the value keeps its place.
 /// A method that is new in the list needs an example here.
@@ -329,6 +425,8 @@ fn nested_conditions_cost_about_the_same_with_the_property() {
 /// Writes the body of a function that draws a task, at random.
 struct Items {
     state: u64,
+    /// The lists that an element can use where it stands.
+    lists: Vec<&'static str>,
 }
 
 const PUBLIC: &[&str] = &[
@@ -344,6 +442,19 @@ const PUBLIC: &[&str] = &[
     r#"String(new Set(names).add("b").size)"#,
     r#"counts.get("a") ?? """#,
     "String(names.toSorted((a, b) => strict(a).length - b.length).length)",
+];
+/// Elements that use the list `LIST`. The first ones change it, or can fail where
+/// a view takes it for changed.
+const OF_A_LIST: &[&str] = &[
+    "<b>{add(LIST)}</b>",
+    "<b>{uniq(LIST)}</b>",
+    "<COPY text={uniq(LIST)} />",
+    "<BOARD roster={LIST} />",
+    "<BOARD roster={LIST} />",
+    r#"<b>{LIST.join("")}</b>"#,
+    r#"<COPY text={LIST.join("")} />"#,
+    "<COPY text={strict(LIST[0] ?? \"\")} />",
+    "<BOARD roster={LIST.filter((one) => strict(one) !== one)} />",
 ];
 /// These change a collection that others read.
 const CHANGES: &[&str] = &[
@@ -406,20 +517,26 @@ impl Items {
     /// Elements, in which `<COPY` stands for one that takes public data only.
     fn elements(&mut self, depth: usize) -> String {
         let count = 1 + self.below(3);
-        let elements = (0..count).map(|_| match self.below(if depth == 0 { 6 } else { 9 }) {
+        let elements = (0..count).map(|_| match self.below(if depth == 0 { 7 } else { 11 }) {
             0 | 1 => format!("<i>{{{}}}</i>", self.one(PRIVATE)),
             // What changes a collection keeps everything in its place.
             2 if self.below(8) == 0 => format!("<b>{{{}}}</b>", self.one(CHANGES)),
             2 if self.below(8) == 0 => {
                 let statement = self.one(NESTED);
-                let elements = self.elements(depth.saturating_sub(1));
-                format!(
-                    r#"{{["x", "y"].map((n) => {{ {statement} return <div>{elements}</div>; }})}}"#
-                )
+                self.each(statement, depth)
             }
             2 | 3 => format!("<b>{{{}}}</b>", self.one(PUBLIC)),
             4 | 5 => format!("<COPY text={{{}}} />", self.one(PUBLIC)),
-            6 | 7 => {
+            6 => {
+                let list = self.below(self.lists.len());
+                self.one(OF_A_LIST).replace("LIST", self.lists[list])
+            }
+            7 => {
+                let condition = self.one(CONDITIONS);
+                let elements = self.each("", depth);
+                format!("{{{condition} && <div>{elements}</div>}}")
+            }
+            8 | 9 => {
                 let condition = self.one(CONDITIONS);
                 format!("{{{condition} && <div>{}</div>}}", self.elements(depth - 1))
             }
@@ -432,9 +549,20 @@ impl Items {
         elements.collect()
     }
 
+    /// Elements for each of two constants, with a list of their own.
+    fn each(&mut self, statement: &str, depth: usize) -> String {
+        let list = ["[n]", "names.map((name) => name + n)"][self.below(2)];
+        self.lists.push("own");
+        let elements = self.elements(depth.saturating_sub(1));
+        self.lists.pop();
+        format!(
+            r#"{{["x", "y"].map((n) => {{ const own = {list}; {statement} return <div>{elements}</div>; }})}}"#
+        )
+    }
+
     fn item(&mut self) -> String {
         format!(
-            "const names: string[] = [String(t.rank)]; const seen = new Set<string>(names); const counts = new Map<string, string>([[\"a\", \"b\"]]); const word = kind(t.text); const rank = size(t.rank); {} return <div>{}</div>;",
+            "const names: string[] = [String(t.rank)]; const all = s.tasks.map((x) => String(x.rank)); const seen = new Set<string>(names); const counts = new Map<string, string>([[\"a\", \"b\"]]); const word = kind(t.text); const rank = size(t.rank); {} return <div>{}</div>;",
             self.one(STATEMENTS),
             self.elements(2)
         )
@@ -448,12 +576,25 @@ type Columns = Option<Vec<(String, bool)>>;
 /// takes any data, so everything keeps its place. Gives nothing if the compiler
 /// refuses the button, and no columns for a view that fails.
 fn with_and_without_order(item: &str, text: &str) -> Option<[Columns; 2]> {
-    let ordered = try_view_of(&item.replace("COPY text", "cf-copy-button text"), text).ok()?;
-    let plain = view_of(&item.replace("COPY text", "p title"), text);
+    let first = item.replace("COPY text", "cf-copy-button text");
+    let ordered = try_view_of(&first.replace("BOARD", "Board"), text).ok()?;
+    let mut plain = item.replace("COPY text", "p title");
+    // Only a guest takes a list. The parent row can be private, so the compiler
+    // keeps this one in its place.
+    while let Some((before, after)) = plain.split_once("<BOARD roster={") {
+        let (list, after) = after.split_once("} />").unwrap();
+        plain = format!("{before}<Board roster={{t.parent ? {list} : {list}}} />{after}");
+    }
+    let plain = view_of(&plain, text);
     Some([ordered, plain].map(|mut tasks| {
         tasks.view().ok()?;
         Some(columns(&mut tasks))
     }))
+}
+
+/// Whether a column has a list. No generated view shows an empty one.
+fn is_list((value, _): &(String, bool)) -> bool {
+    value.ends_with(';')
 }
 
 /// Whether the order changed no value and took none from another person.
@@ -461,7 +602,10 @@ fn same_or_more(ordered: &Columns, plain: &Columns) -> bool {
     match (ordered, plain) {
         (Some(ordered), Some(plain)) => {
             let kept = |(ordered, plain): (&(String, bool), &(String, bool))| {
-                ordered.0 == plain.0 && (ordered.1 || !plain.1)
+                // A view computes no list under a condition that is false. It can
+                // hand over one from before the condition, which nobody sees.
+                let unseen = plain.0.is_empty() && is_list(ordered);
+                (unseen || ordered.0 == plain.0) && (ordered.1 || !plain.1)
             };
             ordered.len() == plain.len() && ordered.iter().zip(plain).all(kept)
         }
@@ -507,11 +651,15 @@ fn a_property_keeps_its_place_beside_statements_under_a_condition() {
 /// without it, and what they get tells them no more about the private text.
 #[test]
 fn the_order_of_a_generated_view_shows_in_no_value() {
-    let mut items = Items { state: 20_261_225 };
+    let mut items = Items {
+        state: 20_261_225,
+        lists: vec!["names", "all"],
+    };
     let (mut ran, mut gained) = (0, 0);
     let mut wrong = Vec::new();
     for _ in 0..400 {
         let item = items.item();
+        let ends = ["throw", "check("].iter().any(|end| item.contains(end));
         let [Some(first), Some(second)] = ["a", "z"].map(|text| {
             let [ordered, plain] = with_and_without_order(&item, text)?;
             if !same_or_more(&ordered, &plain) {
@@ -521,7 +669,9 @@ fn the_order_of_a_generated_view_shows_in_no_value() {
                 let public = columns
                     .into_iter()
                     .flatten()
-                    .map(|(value, public)| public.then_some(value));
+                    // A list from before a statement that ends the view is public
+                    // in any order.
+                    .map(|column| (!(ends && is_list(&column)) && column.1).then_some(column.0));
                 public.collect::<Vec<_>>()
             }))
         }) else {
