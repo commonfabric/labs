@@ -154,16 +154,21 @@ no second way to write.
   its retry key, as [Store and commit](06-store-and-commit.md#events)
   specifies, before the event is queued.
 - **SERVER-21.** Events of one session run in the order the session sent
-  them. Events of different sessions run in the order they were admitted.
+  them. Events of different sessions run in the order they were admitted,
+  except that they pass an event that waits outside its turn (STORE-94,
+  XSPACE-66).
   An event whose turn comes while another space that it reads is in use,
   changes during the read, or cannot be read at the moment, is answered
-  `busy`. The session's later events in the event's own space are then
-  answered `busy` too, until the session sends the event again, and for at
-  most five seconds after its latest `busy`. Merges and events on a branch
-  do not take turns in this order.
+  `busy`. So is an event that finds the queue full (SERVER-23) or too many
+  waiting outside their turn (XSPACE-66). The session's later events in the
+  event's own space are then answered `busy` too, until the session sends the
+  event again, and for at most five seconds after its latest `busy`. Those that
+  it sent before the event keep their place. Merges and events on a branch do
+  not take turns in this order.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
-  SERVER-2, admitting or deferring an `event` that carries a `sealed_burst`
-  as an atomic two-event pair (CLIENT-115, CALL-2).
+  SERVER-2 or the first large event behind small ones (STORE-94), admitting or
+  deferring an `event` that carries a `sealed_burst` as an atomic two-event pair
+  (CLIENT-115, CALL-2).
 - **SERVER-23.** When a space's queue is full, the server answers a new
   event with a `busy` outcome that says when to retry. It never drops an
   event without an outcome. A later event of the same session that depends

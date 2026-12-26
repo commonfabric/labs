@@ -748,6 +748,27 @@ A _position_ is a point in a space's order of commits.
   a commit that started before the store knew of the error can keep it. Other
   errors of a copy, such as a full disk, lose nothing and refuse nothing: the log
   keeps its pages, and commits go on until it is full (STORE-52).
+- **STORE-94.** A transaction starts while the log has less than 24,576 pages.
+  A transaction that finds at least that many pages waits in its turn for
+  the copy. At 12,288 pages or more, a queued event larger than 32 KiB, such
+  as a batch of an import, waits outside the space's turn for a copy of the
+  log, so that the events of other sessions go on. Later events of
+  its own session wait behind it and keep their order, within the bounds that
+  [XSPACE-66](12-across-spaces-and-servers.md) sets for events that wait. The
+  event waits until a copy has left almost nothing, and for three copies at
+  most: one that was already running, one of the rest, and one of what others
+  wrote meanwhile. Then it copies what is left in its turn. If a read keeps it
+  from emptying the log for as long as a commit waits for reads, the event starts
+  with the log as it is, subject to the 24,576-page limit. While a copy
+  runs, the space's maintenance waits too if
+  the log is full, because merges of the text index would take the room from the
+  small events, or if few reserved admissions are left, because a reservation
+  waits for the copy. The queue counts the bytes of the arguments, paired
+  data, session values, evidence, dependency identifiers, client event
+  identifier and signature, plus 512 bytes. The log never has more than
+  36,864 pages, because the largest commit of STORE-83 adds 12,288. This holds
+  for the events in a space's queue. Rules, merges and events on a branch have
+  room up to the 24,576-page limit.
 - **STORE-53.** Every connection sets a busy timeout. A read transaction
   lasts for one request, so no reader holds the log back indefinitely.
 - **STORE-54.** The binding counts rows read, rows written, pages read,
@@ -941,6 +962,7 @@ Every table that only grows has a rule that shortens it.
 | A commit called durable syncs without flushing the drive's cache, and two stores are compared with different sync calls | STORE-50, STORE-51, TGT-10 | T-STORE-7 | C-108, A-014, A-067 |
 | The write-ahead log is never checkpointed and grows to hundreds of megabytes, and no busy timeout is set | STORE-52, STORE-53 | T-STORE-8 | C-109 |
 | One space imports, the disk gets a thousand page writes at once, and a commit in another space waits behind them | STORE-92 | T-STORE-32 | |
+| A person saves into a space while a batch of an import waits there for the log to be copied, and waits as long as the batch | STORE-94 | T-STORE-34 | |
 | The disk loses a page of the database file, a later copy hears of it, and the log is discarded because the copy after that one succeeds | STORE-93 | T-STORE-33 | |
 | One row write touches five tables and stores the row's bytes several times, in a history table, in each index, and in a postings table | STORE-7, STORE-26, STORE-33 | T-STORE-2 | C-110, A-026 |
 | History, postings, and log tables grow without bound | STORE-64 to STORE-68 | T-STORE-15 | C-111 |
@@ -1172,6 +1194,13 @@ after the database is closed and reopened.
   succeeds. After one more copy the database file alone holds all rows. A copy in
   the background that ends with an error of the disk refuses the next write, and
   one that finds the disk full does not.
+- **T-STORE-34. A copy of the log beside saves.** While the log is full and its
+  copy is held, a small transaction commits. One session sends a large event
+  and a small one, and another session sends a small one. The other session's
+  event commits, and maintenance waits. A copy that was already running does
+  not count as one that left almost nothing. A large event that follows one its
+  session has to repeat is answered `busy` at once. After the copy has gone on,
+  the first session's events commit in their order, and the log has room again.
 
 ## Interfaces to other modules
 

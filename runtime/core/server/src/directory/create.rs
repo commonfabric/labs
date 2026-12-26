@@ -3426,7 +3426,7 @@ async fn a_trim_waits_for_a_quiet_space_but_not_for_ever() -> HostResult<()> {
 #[tokio::test]
 async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult<()> {
     use commonfabric_core_store::{
-        binding::WAL_PAGE_BOUND,
+        binding::COMMIT_PAGES,
         events::reserved_bound,
         search::{Document, Index, RowKey},
     };
@@ -3450,8 +3450,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                 let (mut store, resume) = live.core.pause_rows()?;
                 let index = Index { id: 1, fields: 1 };
                 store.write(|w| w.create_text_index(index))?;
-                for position in 0_u64.. {
-                    assert!(position < WAL_PAGE_BOUND, "WAL did not reach high water");
+                for position in 0_u64..64 {
                     let key = RowKey {
                         relation: 1,
                         id: position.to_be_bytes().to_vec(),
@@ -3465,14 +3464,16 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                         fields: &["message".into()],
                         tested: &[],
                     };
-                    match store.write(|w| w.change_text_index(index, None, Some(&row))) {
-                        Err(StoreError::CheckpointBusy) => break,
-                        result => result?,
-                    }
+                    store.write(|w| w.change_text_index(index, None, Some(&row)))?;
                 }
                 assert!(store.text_maintenance_pending());
-                // Merge steps have the larger WAL limits of bulk commits.
-                store.fill_wal_for_test()?;
+                store.fill_wal_for_test(2 * COMMIT_PAGES as u32)?;
+                // The merge itself has to find the full log, and not a copy.
+                let (done, copied) = mpsc::channel();
+                store.copy_log(move |_| {
+                    let _ = done.send(());
+                })?;
+                copied.recv_timeout(Duration::from_secs(30))?;
                 live.core = resume(store)?;
                 Ok(live)
             })

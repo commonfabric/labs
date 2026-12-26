@@ -101,36 +101,17 @@ const FORMAT: &[u8] = b"6";
 /// including sector padding. At 4 KiB per page the ceiling is 48 MiB.
 pub const COMMIT_PAGES: i32 = 12_288;
 
-/// The longest WAL that this store writes: the largest commit starting just
-/// below high water.
-const WRITTEN_PAGES: u64 = 2 * COMMIT_PAGES as u64;
+/// A transaction that finds this many pages in the WAL waits until they are
+/// copied. The host starts no large commit above half of it (`log_is_full`), so
+/// that the other half has room for small commits while the WAL is copied.
+const HIGH_WATER_PAGES: u32 = 2 * COMMIT_PAGES as u32;
 
-/// The longest WAL that recovery accepts. It is longer than `WRITTEN_PAGES`, so
-/// that a store also opens after a server with a higher high water.
-pub const WAL_PAGE_BOUND: u64 = 3 * COMMIT_PAGES as u64;
+/// Recovery must accept the largest commit starting just below high water.
+pub const WAL_PAGE_BOUND: u64 = HIGH_WATER_PAGES as u64 + COMMIT_PAGES as u64;
 
-/// The WAL sizes, in pages, that decide when a write transaction checkpoints.
-#[derive(Clone, Copy)]
-struct WalLimits {
-    /// A transaction that leaves this many frames asks for a passive checkpoint.
-    checkpoint: u32,
-    /// A transaction that finds this many pages waits for the WAL to drain.
-    high_water: u32,
-}
-
-impl WalLimits {
-    const ORDINARY: Self = Self {
-        checkpoint: CHECKPOINT_PAGES,
-        high_water: BACKPRESSURE_PAGES,
-    };
-    /// A single bulk event can cross the ordinary checkpoint threshold many
-    /// times. These limits leave room for a full commit while the
-    /// checkpointer drains the preceding frames on its own connection.
-    const BULK: Self = Self {
-        checkpoint: COMMIT_PAGES as u32 * 2 / 3,
-        high_water: COMMIT_PAGES as u32,
-    };
-}
+/// A bulk transaction asks for a passive checkpoint when it leaves this many
+/// frames. One event of an import can pass `CHECKPOINT_PAGES` many times.
+const BULK_CHECKPOINT_PAGES: u32 = COMMIT_PAGES as u32 * 2 / 3;
 
 /// Errors from the store's schema, codec, or SQLite binding.
 #[derive(Debug)]
@@ -1313,9 +1294,7 @@ impl Store {
     ) -> Result<T> {
         pass.remaining -= 1;
         let next = u64::from(self.text_merges.next).to_le_bytes();
-        // A step at the ordinary limits would wait for the WAL of a
-        // preceding bulk commit to drain.
-        let result = self.transact_limited(frames, WalLimits::BULK, |db, catalog| {
+        let result = self.transact_limited(frames, BULK_CHECKPOINT_PAGES, |db, catalog| {
             if pass.save_rotation {
                 db.execute(
                     "INSERT OR REPLACE INTO meta(k,v) VALUES ('text_maintenance_next',?)",
@@ -1836,26 +1815,58 @@ impl Store {
         Ok(())
     }
 
-    fn wal_at_high_water(&self) -> Result<bool> {
+    fn wal_needs_drain(&self) -> Result<bool> {
         Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size, BACKPRESSURE_PAGES))
     }
 
-    fn reset_wal(&self) -> Result<()> {
+    /// Whether a large commit should wait until the log is copied into the
+    /// database file. Smaller commits still have room in the log.
+    pub fn log_is_full(&self) -> Result<bool> {
+        let full = wal_high_water_bytes(self.page_size, COMMIT_PAGES as u32);
+        Ok(self.checkpointer.is_some() && self.wal_bytes()? >= full)
+    }
+
+    /// Whether the log is being copied on another connection.
+    pub fn is_copying_log(&self) -> bool {
+        self.checkpointer
+            .as_ref()
+            .is_some_and(Checkpointer::is_running)
+    }
+
+    /// Copies the log into the database file on another connection, while
+    /// reads and commits go on. When that has ended, calls `copied` with whether
+    /// almost nothing is left to copy. If a copy is already running, waits for
+    /// that one, which can leave out the last commits, and says `false`.
+    /// `copied` is dropped if the copy panics.
+    pub fn copy_log(&self, copied: impl FnOnce(bool) + Send + 'static) -> Result<()> {
+        self.checkpointer()?.passive_then(copied);
+        Ok(())
+    }
+
+    /// Copies the rest of the log and empties it. Reads wait meanwhile.
+    pub fn reset_wal(&self) -> Result<()> {
         let _pause = self.readers.pause()?;
         self.checkpointer()?.truncate()
     }
 
-    /// Commits bulk transactions until the next one would drain the WAL.
+    /// Keeps passive copies of the log from starting until the result drops.
     #[cfg(feature = "test-support")]
-    pub fn fill_wal_for_test(&mut self) -> Result<()> {
+    pub fn hold_log_copies_for_test(&self) -> Result<checkpoint::HeldCheckpoints> {
+        Ok(self.checkpointer()?.hold())
+    }
+
+    /// Commits bulk transactions until the WAL has at least `pages`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fill_wal_for_test(&mut self, pages: u32) -> Result<()> {
         let bytes = self.page_size * COMMIT_PAGES as u64 * 3 / 4;
+        let full = wal_high_water_bytes(self.page_size, pages);
         // A snapshot keeps the WAL from restarting between the transactions.
         // SQLite writes no page whose content stays the same.
         self.reader()?.read(|snapshot| {
             snapshot
                 .db
                 .query("SELECT count(*) FROM meta", [], |_| Ok(()))?;
-            for _ in 0..2 {
+            while self.wal_bytes()? < full {
                 self.transact_bounded(COMMIT_PAGES, |db, _| {
                     db.execute(
                         "INSERT OR REPLACE INTO meta VALUES ('test/wal', randomblob(?))",
@@ -1864,10 +1875,7 @@ impl Store {
                 })?;
             }
             Ok(())
-        })?;
-        let full = wal_high_water_bytes(self.page_size, WalLimits::BULK.high_water);
-        assert!(self.wal_bytes()? >= full);
-        Ok(())
+        })
     }
 
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
@@ -1879,23 +1887,25 @@ impl Store {
         frames: i32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
-        let limits = if frames == COMMIT_PAGES {
-            WalLimits::BULK
+        let checkpoint = if frames == COMMIT_PAGES {
+            BULK_CHECKPOINT_PAGES
         } else {
-            WalLimits::ORDINARY
+            CHECKPOINT_PAGES
         };
-        self.transact_limited(frames, limits, f)
+        self.transact_limited(frames, checkpoint, f)
     }
 
+    /// Asks for a passive checkpoint if the transaction leaves `checkpoint`
+    /// frames or more.
     fn transact_limited<T>(
         &mut self,
         frames: i32,
-        limits: WalLimits,
+        checkpoint: u32,
         f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         self.ensure_writable_connection()?;
         self.check_copies()?;
-        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, limits.high_water) {
+        if self.wal_bytes()? >= wal_high_water_bytes(self.page_size, HIGH_WATER_PAGES) {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
@@ -1907,9 +1917,9 @@ impl Store {
         if matches!(result, Err(Error::WalBudgetExceeded)) {
             self.wal_budget_rollbacks += 1;
         }
-        if probe::take_wal_frames() >= limits.checkpoint {
+        if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
-                .as_mut()
+                .as_ref()
                 .expect("writer connection")
                 .passive();
         }
@@ -2052,7 +2062,7 @@ fn page_size(db: &Database) -> Result<u64> {
 }
 
 fn wal_bound_bytes(page_size: u64) -> u64 {
-    WAL_HEADER + WRITTEN_PAGES * (page_size + WAL_FRAME_HEADER)
+    WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
 }
 
 fn wal_high_water_bytes(page_size: u64, pages: u32) -> u64 {
@@ -3879,17 +3889,6 @@ mod tests {
         store.park().unwrap();
     }
 
-    fn cross_high_water(store: &mut Store) {
-        for position in 1..=WAL_PAGE_BOUND {
-            assert!(!store.wal_at_high_water().unwrap());
-            write_position(store, position).unwrap();
-            if store.wal_at_high_water().unwrap() {
-                return;
-            }
-        }
-        panic!("WAL did not cross high water with readers holding snapshots");
-    }
-
     #[test]
     fn t_store_8_drains_readers_that_overlap_the_high_water_crossing() {
         let dir = tempfile::tempdir().unwrap();
@@ -3917,7 +3916,7 @@ mod tests {
             for _ in 0..2 {
                 ready.recv_timeout(Duration::from_secs(5)).unwrap();
             }
-            cross_high_water(&mut store);
+            store.fill_wal_for_test(HIGH_WATER_PAGES).unwrap();
             let before = store.wal_bytes().unwrap();
             write_position(&mut store, 9000).unwrap();
             assert!(store.wal_bytes().unwrap() < before);
@@ -3936,7 +3935,7 @@ mod tests {
         let mut stuck = store.reader().unwrap();
         stuck
             .read(|snapshot| {
-                cross_high_water(&mut store);
+                store.fill_wal_for_test(HIGH_WATER_PAGES)?;
                 let start = Instant::now();
                 let result = write_position(&mut store, 9000);
                 assert!(matches!(result, Err(Error::CheckpointBusy)), "{result:?}");

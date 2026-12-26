@@ -1772,7 +1772,19 @@ fn ranked(store: &Store, query: &str, any: bool, offset: usize, limit: usize) ->
 
 #[test]
 fn t_search_18_only_the_window_reads_text() {
-    check_text_reads(100_000);
+    // SQLite shares its page eviction list across connections. Another test
+    // can evict the pages between the warmup and the measured lookup.
+    const CHILD: &str = "CF_TEXT_READS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        check_text_reads(100_000);
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[test]
@@ -2554,7 +2566,8 @@ fn t_store_8_a_text_merge_drains_a_full_log() {
     for id in 0..16 {
         seed(&mut store, FIRST, &[Note::new(id, "", "message")]);
     }
-    store.fill_wal_for_test().unwrap();
+    let pages = 2 * commonfabric_core_store::binding::COMMIT_PAGES as u32;
+    store.fill_wal_for_test(pages).unwrap();
     let full = store.wal_bytes().unwrap();
     assert!(store.text_maintenance_pending());
     store.maintain_text_indexes().unwrap();
