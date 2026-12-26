@@ -450,9 +450,9 @@ A new instance starts with public data only:
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
-- An input that names the readers of the new instance, as `UserRole<"owner">`
-  uses it, can name nobody. Nobody then reads what the role protects, also not
-  the person who made the instance.
+- The list for `UserRole<"owner">` can be empty. If the role is the only way
+  to read a value, nobody can read it, even the person who made the instance.
+  Another alternative in the same `AnyOf` can still grant access.
 - A web address that a person typed opens as an outside link only from a field
   that their event wrote, or from a row that it added with `push`. An address in
   an argument or a first row does not open.
@@ -1562,10 +1562,10 @@ binding for `participants: Principal[]`. Restrict who can edit that field.
 A list inside an unrelated row cannot supply this binding. To manage access to
 a whole room, use a separate space and change its membership.
 
-A list with nobody in it means that nobody reads the value yet. The rest of the
-instance works as usual. A person who may write the field can also write it
-then, although they cannot read it afterward. Whoever comes into the list later
-reads what was written before.
+If the role is the only way to read a field, an empty list means nobody can
+read it yet. The rest of the instance works as usual. A person with permission
+to write the field can still write it. People who join later can read earlier
+values unless those values have restrictions of their own.
 
 A person who loses the role can no longer read a field that names the role
 alone. That does not hold for every value. A value can keep the people whom a
