@@ -58,9 +58,25 @@ pub struct OutputRow {
     pub id: Id,
     pub record: Datum,
     pub order: Rc<QueryOrder>,
+    /// What decided that the row is there, where that is known to be less than
+    /// the label of the record has.
+    pub existence: Option<TimedLabel>,
 }
 
 impl OutputRow {
+    /// The label of what decided that the row is there.
+    pub fn existence(&self) -> &TimedLabel {
+        self.existence.as_ref().unwrap_or(&self.record.label)
+    }
+
+    /// Makes the row depend on something else.
+    fn depend(&mut self, labels: &mut LabelDictionary, on: &TimedLabel) -> Result<(), Refusal> {
+        for label in std::iter::once(&mut self.record.label).chain(&mut self.existence) {
+            *label = cfc::join(labels, on, label)?;
+        }
+        Ok(())
+    }
+
     /// Looks up a projected column.
     pub fn field(&self, field: FieldId) -> Result<&Datum, Refusal> {
         self.fields()?.get(&field.0).ok_or(Refusal::Missing)
@@ -121,6 +137,7 @@ impl QueryOutput {
                     .query_cursor()
                     .filter(|cursor| member && seen.insert(cursor.id));
                 OutputRow {
+                    existence: None,
                     id: mint(
                         identity,
                         &Cause::Occurrence {
@@ -242,7 +259,7 @@ pub(super) fn evaluate(
             let fields = crate::map_vec(fields.keys(), |id| (id.0, failed.clone()));
             row.record = Datum::new(Value::Record(crate::table(fields)), failed.label.clone());
         }
-        row.record.label = cfc::join(read.labels, &read.shared, &row.record.label)?;
+        row.depend(read.labels, &read.shared)?;
     }
     read.counts.rows_returned += rows.len() as u64;
     Ok(QueryOutput {
@@ -326,6 +343,8 @@ struct Read<'a, 'b> {
     nodes: Vec<[TimedLabel; 2]>,
     /// Labels everything that the current query has read for those nodes.
     seen: TimedLabel,
+    /// Labels what a row depended on before the current query.
+    before: TimedLabel,
     fuel: Fuel,
     budget: u64,
     queries: Vec<QueryId>,
@@ -339,6 +358,8 @@ struct Read<'a, 'b> {
     /// The lists that the functions of this evaluation search for a row.
     positions: Positions,
     writes: KnownWrites,
+    /// What decided that the last function gave its values.
+    reached: Option<TimedLabel>,
 }
 
 /// The state of a read before a shortcut that may be abandoned.
@@ -374,7 +395,8 @@ impl<'a, 'b> Read<'a, 'b> {
             observation: label.clone(),
             shared: label.clone(),
             nodes: Vec::new(),
-            seen: label,
+            seen: label.clone(),
+            before: label,
             fuel: Fuel::new(budget),
             budget,
             queries: Vec::new(),
@@ -387,6 +409,7 @@ impl<'a, 'b> Read<'a, 'b> {
             unavailable: Vec::new(),
             positions: Default::default(),
             writes: Default::default(),
+            reached: None,
         }
     }
 }
@@ -528,9 +551,11 @@ impl Read<'_, '_> {
         let parent = std::mem::take(&mut self.unavailable);
         let nodes = std::mem::take(&mut self.nodes);
         let seen = std::mem::replace(&mut self.seen, self.observation.clone());
+        let before = std::mem::replace(&mut self.before, self.shared.clone());
         let result = self.graph(id, arguments);
         self.observation = cfc::join(self.labels, &self.seen, &self.observation)?;
         self.seen = seen;
+        self.before = before;
         self.nodes = nodes;
         self.unavailable = parent;
         self.queries.pop();
@@ -1256,8 +1281,13 @@ impl Read<'_, '_> {
             } else {
                 Vec::new()
             };
-            // A nested query can have read rows on their own.
-            if !by_row && usage.uses != 0 {
+            // A nested query can have read rows on their own. An applied function
+            // has decided about that already.
+            let applied = matches!(
+                node.operator,
+                Operator::Apply { .. } | Operator::ApplyWithArguments { .. }
+            );
+            if !by_row && !applied && usage.uses != 0 {
                 self.share();
             }
             // Apply a provider-approved omission only at the requested edge.
@@ -1471,6 +1501,7 @@ impl Read<'_, '_> {
                         self.push_row(
                             &mut output,
                             OutputRow {
+                                existence: None,
                                 id,
                                 record,
                                 order: if compare.is_some() {
@@ -1491,6 +1522,7 @@ impl Read<'_, '_> {
                             < 0.
                         {
                             output[i].record = row.record.clone();
+                            output[i].existence = None;
                         }
                     }
                 }
@@ -1522,9 +1554,8 @@ impl Read<'_, '_> {
                 Ok(crate::map_vec(
                     sorted.into_iter().enumerate(),
                     |(i, source)| OutputRow {
-                        id: input[source].id,
-                        record: input[source].record.clone(),
                         order: ordinal(i),
+                        ..input[source].clone()
                     },
                 ))
             }
@@ -1553,6 +1584,7 @@ impl Read<'_, '_> {
                     self.push_row(
                         &mut rows,
                         OutputRow {
+                            existence: None,
                             id: *id,
                             record: row.clone(),
                             order: ordinal(i),
@@ -1731,6 +1763,7 @@ impl Read<'_, '_> {
                         self.push_row(
                             &mut output,
                             OutputRow {
+                                existence: None,
                                 id: if seen.insert(row.id) {
                                     row.id
                                 } else {
@@ -1750,6 +1783,7 @@ impl Read<'_, '_> {
                 Ok(output)
             }
             Operator::Apply { sources, function } => {
+                let before = self.shared.clone();
                 let (args, inputs) = self.query_arrays(*function, sources, graph)?;
                 let (result, _) = self.call_observed(*function, args, &[], inputs)?;
                 let mut site = self.evaluator.plan().header.lineage.0;
@@ -1757,7 +1791,7 @@ impl Read<'_, '_> {
                 for (index, byte) in id.0.to_le_bytes().into_iter().chain(ordinal).enumerate() {
                     site[index] ^= byte;
                 }
-                self.applied_rows(result, SiteId(site), false)
+                self.applied_rows(*function, result, before, SiteId(site), false)
             }
             Operator::ApplyWithArguments {
                 sources,
@@ -1765,10 +1799,11 @@ impl Read<'_, '_> {
                 function,
                 site,
             } => {
+                let before = self.shared.clone();
                 let (mut args, inputs) = self.query_arrays(*function, sources, graph)?;
                 let guarded = self.append_arguments(&mut args, arguments, params)?;
                 let (result, _) = self.call_observed(*function, args, &guarded, inputs)?;
-                self.applied_rows(result, *site, true)
+                self.applied_rows(*function, result, before, *site, true)
             }
             Operator::IndexedSearch {
                 sources,
@@ -1831,6 +1866,7 @@ impl Read<'_, '_> {
         #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
+        let mut before = self.shared.clone();
         let (args, mut checked, inputs) = match operator {
             Operator::Project {
                 function,
@@ -1843,6 +1879,7 @@ impl Read<'_, '_> {
                 let mut guarded = self.append_arguments(&mut args, fixed, params)?;
                 if !input.is_empty() && !shared.is_empty() {
                     self.append_shared(&mut args, shared, &mut guarded, &mut inputs)?;
+                    before = self.shared.clone();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 let inputs = if input.len() > 1
@@ -1870,25 +1907,37 @@ impl Read<'_, '_> {
             ..inputs
         };
         let first = matches!(operator, Operator::Project { first: true, .. });
+        // Such a function decides what a row shows, and not that it is there.
+        let shows = matches!(
+            operator,
+            Operator::Project {
+                filter: false,
+                first: false,
+                ..
+            }
+        );
         for row in input {
             let start = output.len();
             let shared = self.shared.clone();
             // The row is here because of what its label covers, even if the
             // function does not read it.
             self.depend(&row.record.label)?;
-            // A value that does not come from the row says in it that the row is here.
-            let mut own = args.clone();
-            for value in &mut own {
-                value.label = cfc::observe(self.labels, &value.label, &self.shared)?;
-            }
-            self.transform_row(operator, row, (&own, &checked, &inputs), &mut output)?;
+            self.transform_row(operator, row, (&args, &checked, &inputs), &mut output)?;
             // Only the row changes after the first call. Checking a large
             // array again would cost its length for every row.
             if checked.len() != args.len() {
                 checked = (0..args.len()).collect();
             }
-            for row in &mut output[start..] {
-                row.record.label = cfc::join(self.labels, &self.shared, &row.record.label)?;
+            for shown in &mut output[start..] {
+                shown.depend(self.labels, &self.shared)?;
+                // Without a value there is no row to show (VIEW-79).
+                if shows && !shown.record.failed() {
+                    let mut existence = cfc::join(self.labels, &before, row.existence())?;
+                    if let Some(reached) = &self.reached {
+                        existence = cfc::join(self.labels, &existence, reached)?;
+                    }
+                    shown.existence = Some(existence);
+                }
             }
             if !first {
                 self.shared = shared;
@@ -1943,6 +1992,7 @@ impl Read<'_, '_> {
                         self.push_row(
                             output,
                             OutputRow {
+                                existence: None,
                                 id,
                                 record: item.clone(),
                                 order: ascending(row.order.clone(), ordinal(index)),
@@ -1958,6 +2008,7 @@ impl Read<'_, '_> {
         self.push_row(
             output,
             OutputRow {
+                existence: None,
                 id: row.id,
                 order: row.order.clone(),
                 record,
@@ -2005,32 +2056,50 @@ impl Read<'_, '_> {
     }
 
     /// Preserves the two positional identity schemes for untraced apply output.
+    /// `before` is what this node depended on before it called the function.
     fn applied_rows(
         &mut self,
+        function: FunctionId,
         result: Datum,
+        before: TimedLabel,
         site: SiteId,
         distinct: bool,
     ) -> Result<Rows, Refusal> {
         let items = self.array_items(&result)?;
-        Ok(crate::map_vec(
-            items.iter().enumerate(),
-            |(index, record)| {
-                let key = commonfabric_core_ir::identity::IdentityKey::Integer(index as i64);
-                let from = if distinct {
-                    Derivation::Distinct(key)
-                } else {
-                    Derivation::SubKey {
-                        input: Id::from_bytes([0; 32]),
-                        key,
-                    }
-                };
-                OutputRow {
-                    id: mint(self.evaluator.identity, &Cause::Derived { site, from }),
-                    record: record.clone(),
-                    order: ordinal(index),
+        let mut rows = crate::map_vec(items.iter().enumerate(), |(index, record)| {
+            let key = commonfabric_core_ir::identity::IdentityKey::Integer(index as i64);
+            let from = if distinct {
+                Derivation::Distinct(key)
+            } else {
+                Derivation::SubKey {
+                    input: Id::from_bytes([0; 32]),
+                    key,
                 }
-            },
-        ))
+            };
+            OutputRow {
+                existence: None,
+                id: mint(self.evaluator.identity, &Cause::Derived { site, from }),
+                record: record.clone(),
+                order: ordinal(index),
+            }
+        });
+        // Such a function decides what its rows show, and not that they are
+        // there. A page is the one row of such a function.
+        let body = &self.evaluator.plan().functions[function.0 as usize].body;
+        if body.returns_new_array() && !rows.iter().any(|row| row.record.failed()) {
+            let existence = match &self.reached {
+                Some(reached) => cfc::join(self.labels, &before, reached)?,
+                None => before,
+            };
+            for row in &mut rows {
+                row.depend(self.labels, &self.shared)?;
+                row.existence = Some(existence.clone());
+            }
+            self.shared = existence;
+        } else {
+            self.share();
+        }
+        Ok(rows)
     }
 
     /// Passes large relation inputs as ordered keys. The parameter's array
@@ -2118,19 +2187,26 @@ impl Read<'_, '_> {
             handed: Some(handed.clone()),
             ..inputs.clone()
         };
-        // Each value has the label of what it was computed from.
-        self.for_row(|read| read.call_observed(*function, args.clone(), checked, calculation))?;
+        // Each value has the label of what it was computed from. The label of a
+        // row says that it is there.
+        self.for_row(|read| {
+            read.shared = read.before.clone();
+            read.call_observed(*function, args.clone(), checked, calculation)
+        })?;
         let (values, reached) = handed.0.take();
-        if let Some(label) = reached {
+        if let Some(label) = &reached {
             // Without these values there are no rows.
-            self.depend(&label)?;
+            self.depend(label)?;
         }
         for argument in shared {
             let QueryArgument::Shared { field, .. } = argument else {
                 return Err(Refusal::InvalidInput);
             };
             let value = values.get(*field as usize).ok_or(Refusal::InvalidInput)?;
-            let (value, rows) = value.clone();
+            let (mut value, rows) = value.clone();
+            if let Some(label) = &reached {
+                value.label = cfc::observe(self.labels, &value.label, label)?;
+            }
             inputs.scans.extend(rows.map(|rows| (args.len(), rows)));
             // The verifier fixed the type that this function returns.
             checked.push(args.len());
@@ -2201,6 +2277,7 @@ impl Read<'_, '_> {
             self.push_row(
                 &mut rows,
                 OutputRow {
+                    existence: None,
                     id,
                     record: Datum::new(Value::Record(fields), label.clone()),
                     order: Rc::new(QueryOrder::Scan {
@@ -2349,6 +2426,7 @@ impl Read<'_, '_> {
             self.row_fields(key, row)?
         };
         Ok(OutputRow {
+            existence: None,
             id: key.id,
             record: Datum::new(value, self.shared.clone()),
             order: Rc::new(QueryOrder::Scan {
@@ -2436,6 +2514,7 @@ impl Read<'_, '_> {
 
     fn no_match(&self, id: Id) -> OutputRow {
         OutputRow {
+            existence: None,
             id,
             record: Datum::new(Value::Undefined, self.shared.clone()),
             order: Rc::new(QueryOrder::Identity(id)),
@@ -2792,6 +2871,7 @@ impl Read<'_, '_> {
         if let Some((limit, value)) = run.bound {
             self.bound(limit, value);
         }
+        self.reached = run.reached;
         let value = run.result.map_err(|fault| cfc::query_fault(fault.fault))?;
         Ok((value, shared))
     }
@@ -2935,9 +3015,8 @@ impl Read<'_, '_> {
                 WindowKey::Ordered(order) => order,
             };
             sorted.push(OutputRow {
-                id: row.id,
-                record: row.record.clone(),
                 order,
+                ..row.clone()
             });
         }
         if sort.is_some() {
@@ -3144,6 +3223,7 @@ impl Read<'_, '_> {
             keys.push(right.order.clone());
         }
         Ok(OutputRow {
+            existence: None,
             id,
             order: tuple(keys, Direction::Ascending),
             record: Datum::new(Value::Record(fields), self.observation.clone()),
@@ -3591,12 +3671,18 @@ impl Evaluator<'_> {
         let params = self.window_parameters(query, window, caller, labels, false)?;
         counters.unavailable = None;
         let mut read = Read::new(self, output.existence.clone(), labels, fuel, counters);
+        read.shared = read.labels.public();
         let rows = read.window(&output.rows, window, &params, None);
         read.label_failure()?;
         let mut rows = rows?;
         // Which rows are inside the window depends on all of them.
+        let mut existence = read.shared.clone();
+        for row in &output.rows {
+            existence = cfc::join(read.labels, &existence, row.existence())?;
+        }
         for row in &mut rows {
             row.record.label = cfc::join(read.labels, &read.observation, &row.record.label)?;
+            row.existence = Some(existence.clone());
         }
         Ok(QueryOutput {
             rows,
@@ -3653,6 +3739,7 @@ mod tests {
             });
             let b = Value::Number(Number::new(number));
             OutputRow {
+                existence: None,
                 id,
                 order: Rc::new(QueryOrder::Identity(id)),
                 record: Datum::new(
@@ -3729,6 +3816,7 @@ mod tests {
     fn unmatched_point_reads_sort_last_in_both_directions() {
         let id = format!("cfrow1:{:064x}", 1).parse().unwrap();
         let row = OutputRow {
+            existence: None,
             id,
             order: Rc::new(QueryOrder::Identity(id)),
             record: Datum::new(Value::Undefined, LabelDictionary::new().public()),

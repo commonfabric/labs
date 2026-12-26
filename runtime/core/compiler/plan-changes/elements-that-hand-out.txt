@@ -1,0 +1,1 @@
+A guest, a copy button and a map get a condition and a template of their own, so that a page can leave out only them. A guest and a map are refused where private data decides whether they are there, the conditions around them are computed first, and a statement under a condition that shows no value of its own runs.

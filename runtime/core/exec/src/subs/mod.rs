@@ -727,31 +727,56 @@ fn evaluate(
                 )
                 .map(Ok)
         },
-        &mut |template, id, target, datum| {
-            let mut frame = frame.borrow_mut();
-            if let Some(shown) = target.display(
-                template,
-                id,
-                datum,
-                evaluator,
-                &request.display,
-                frame.labels,
-            )? {
-                let hole = &plan.templates[&template].holes[&id];
-                if let SinkClass::Trusted { policy } = hole.sink
-                    && let Value::Text(text) = &*datum.value
-                {
-                    return Ok(Some(Datum::new(
-                        Value::Trusted(policy, text.clone()),
-                        datum.label.clone(),
-                    )));
+        render::Show {
+            hole: &mut |template, id, target, datum| {
+                let mut frame = frame.borrow_mut();
+                if let Some(shown) = target.display(
+                    template,
+                    id,
+                    datum,
+                    evaluator,
+                    &request.display,
+                    frame.labels,
+                )? {
+                    let hole = &plan.templates[&template].holes[&id];
+                    if let SinkClass::Trusted { policy } = hole.sink
+                        && let Value::Text(text) = &*datum.value
+                    {
+                        return Ok(Some(Datum::new(
+                            Value::Trusted(policy, text.clone()),
+                            datum.label.clone(),
+                        )));
+                    }
+                    Ok(Some(shown))
+                } else if frame.releasing {
+                    Err(Refusal::Refused)
+                } else {
+                    Ok(None)
                 }
-                Ok(Some(shown))
-            } else if frame.releasing {
-                Err(Refusal::Refused)
-            } else {
-                Ok(None)
-            }
+            },
+            place: &mut |around| {
+                let mut frame = frame.borrow_mut();
+                let labels = &mut *frame.labels;
+                let public = labels.public();
+                around
+                    .iter()
+                    .all(|label| labels.can_write_ids(label, &public) == Ok(true))
+            },
+            fits: &mut |template, id, target, datum| {
+                let labels = &mut *frame.borrow_mut().labels;
+                let admits = |datum: &Datum, labels: &mut LabelDictionary| {
+                    let display = &request.display;
+                    let shown = target.display(template, id, datum, evaluator, display, labels)?;
+                    Ok(shown.is_some())
+                };
+                if admits(datum, labels)? {
+                    return Ok(true);
+                }
+                // A failed value has nothing to check but its label.
+                let label = datum.joined_label(labels).map_err(|_| Refusal::Refused)?;
+                let failed = Value::Reason(UnavailableReason::Error);
+                admits(&Datum::new(failed, label), labels)
+            },
         },
     )?;
     Ok((rows, scene))

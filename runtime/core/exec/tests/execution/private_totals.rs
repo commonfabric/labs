@@ -107,9 +107,10 @@ const COPY: &str = "<cf-copy-button text={names(s.open)} />";
 #[test]
 fn a_total_over_private_rows_leaves_the_other_values_of_a_page_public() {
     for (body, columns) in [
-        (format!("{TOTAL}{COPY}"), 1),
-        (format!("{COPY}{TOTAL}"), 1),
-        (format!("<p>{{s.tasks.length}}</p>{COPY}"), 1),
+        // The button has a column that brings it, and one for its text.
+        (format!("{TOTAL}{COPY}"), 2),
+        (format!("{COPY}{TOTAL}"), 2),
+        (format!("<p>{{s.tasks.length}}</p>{COPY}"), 2),
         // A text can show private data, so it stays in its place, and what
         // comes after a loop over private rows is private (LABEL-30).
         (format!("<p>{{s.open.length}}</p>{TOTAL}"), 1),
@@ -117,7 +118,7 @@ fn a_total_over_private_rows_leaves_the_other_values_of_a_page_public() {
         // A value that uses both kinds of rows is private.
         (
             format!("<p>{{s.tasks.length + s.open.length}}</p>{COPY}"),
-            1,
+            2,
         ),
         ("<p>{s.tasks.length + s.open.length}</p>".into(), 0),
     ] {
@@ -152,15 +153,41 @@ fn nothing_public_shows_how_many_private_rows_there_are_or_their_order() {
         // The private rows decide which public ones are here, or their order.
         "{s.open.filter((o) => s.tasks.some((t) => t.count === o.count)).map((o) => <b>{o.what}</b>)}",
         "{s.tasks.length > 1 && <b>{names(s.open)}</b>}",
-        // The value does not come from the row, but shows that the row is here.
-        "{s.open.filter((o) => s.tasks.length > 1).map((o) => <p><b>{names(s.open)}</b></p>)}",
-        "{s.tasks.map((t) => <b>{names(s.open)}</b>)}",
         "<b>{s.open.find((o) => s.tasks.some((t) => t.count === o.count))?.what}</b>",
     ] {
         for counts in [&[1][..], &[2, 1], &[5, 6, 7]] {
             let shown = seen(body, counts);
             assert!(shown.iter().all(Vec::is_empty), "{body}: {shown:?}");
         }
+    }
+}
+
+/// Such a value does not tell that the row is here. The label of the row does.
+#[test]
+fn a_public_value_of_the_page_stays_public_in_a_private_row() {
+    for (body, columns) in [
+        ("{s.tasks.map((t) => <b>{names(s.open)}</b>)}", 1),
+        (
+            "{s.open.filter((o) => s.tasks.length > 1).map((o) => <b>{names(s.open)}</b>)}",
+            1,
+        ),
+        // The row has these from its own private fields.
+        ("{s.tasks.map((t) => <b>{t.what}</b>)}", 0),
+        ("{s.tasks.map((t) => <b>{names(s.open) + t.what}</b>)}", 0),
+    ] {
+        let mut page = filled(page(body), &[1, 2]);
+        let public = page.labels.public();
+        let output = page.view().unwrap_or_else(|_| panic!("{body}"));
+        let shown = public_columns(&output, &public);
+        assert_eq!(
+            shown.iter().map(Vec::len).collect::<Vec<_>>(),
+            [columns; 2],
+            "{body}"
+        );
+        assert!(
+            output.rows.iter().all(|row| *row.existence() != public),
+            "{body}"
+        );
     }
 }
 
@@ -185,10 +212,6 @@ fn a_computed_list_shows_only_what_does_not_depend_on_private_rows() {
         ("some(s.tasks)", 0),
         ("sorted(s.open, s.tasks)", 0),
         ("s.open.filter((o) => s.tasks.length > 1)", 0),
-        (
-            "s.open.filter((o) => s.tasks.length > 1).map((o) => ({ v: names(s.open) }))",
-            0,
-        ),
         ("[...s.tasks, ...s.open].map((o) => ({ v: 1 }))", 0),
     ] {
         for counts in [&[1][..], &[2, 1], &[1, 2, 3]] {
@@ -208,7 +231,7 @@ fn a_public_total_that_a_property_uses_does_not_depend_on_a_private_one() {
         )
     };
     let few = seen(&body("size(o.count) + all"), &[1]);
-    assert_eq!(few.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(few.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2]);
     for counts in [&[][..], &[2, 1], &[1, 2, 3]] {
         assert_eq!(seen(&body("size(o.count) + all"), counts), few);
     }
@@ -246,7 +269,7 @@ fn a_page_as_a_whole_depends_on_the_private_rows_it_reads() {
     let public = few.labels.public();
     let (output, counts) = few.view_within(1_000_000);
     let output = output.unwrap_or_else(|_| panic!("{body}"));
-    assert_eq!(public_columns(&output, &public).concat().len(), 1);
+    assert_eq!(public_columns(&output, &public).concat().len(), 2);
     assert_ne!(output.existence, public);
 
     let mut many = filled(page(&body), &[1, 2, 3, 4]);
@@ -275,7 +298,7 @@ fn a_page_that_can_be_empty_shows_nothing_beside_a_private_total() {
     let mut page = filled(page(&body), &[1]);
     let public = page.labels.public();
     let output = page.view().unwrap_or_else(|_| panic!("{body}"));
-    assert_eq!(public_columns(&output, &public).concat().len(), 1);
+    assert_eq!(public_columns(&output, &public).concat().len(), 2);
 
     let functions = page.plan.functions.iter_mut();
     let of_page = |function: &&mut Function| {

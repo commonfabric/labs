@@ -100,6 +100,7 @@ where
                 .iter()
                 .zip(values)
                 .map(|(row, record)| OutputRow {
+                    existence: None,
                     id: row.id,
                     record,
                     order: row.order.clone(),

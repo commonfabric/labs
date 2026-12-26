@@ -461,6 +461,7 @@ impl<'a> Provider<'a> {
                 Datum::new(Value::Record(fields), label.clone()),
             );
             rows.push(OutputRow {
+                existence: None,
                 id,
                 record: Datum::new(Value::Reference(Reference::Handle(instance)), label),
                 order: Rc::new(QueryOrder::Ordinal(rows.len() as u64)),
@@ -1698,6 +1699,7 @@ mod tests {
             public.clone(),
         );
         let rows = [8, 3].map(|n| OutputRow {
+            existence: None,
             id: Id::from_bytes([n; 32]),
             order: Rc::new(QueryOrder::Ordinal(n.into())),
             record: Datum::new(

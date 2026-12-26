@@ -2507,9 +2507,12 @@ impl<'a> Lower<'a, '_> {
             let mut projection = Projection::new(view);
             projection.item = true;
             f.branch.extend(pipe.trace.iter().cloned());
+            self.around.push(pipe.trace.clone());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
+            self.around.pop();
             self.install_template(Some(&f), template, root, &mut projection)?;
             public = self.public_columns(&mut projection);
+            self.record_late(&f, &mut projection, &public)?;
             self.record_public(&f.file, &mut projection)?;
             self.item = outer;
             let fields = projection

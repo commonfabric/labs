@@ -13,6 +13,11 @@ pub enum Cause {
         template: TemplateId,
         hole: HoleId,
     },
+    /// An element hands out that it is there, and a label of what decided that
+    /// does not admit everyone.
+    PlaceCheck {
+        template: TemplateId,
+    },
     Clearance,
     Policy,
     Integrity,

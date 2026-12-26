@@ -786,6 +786,7 @@ impl render::Snapshot for Library<'_> {
                         ),
                     };
                     OutputRow {
+                        existence: None,
                         id,
                         record: item.clone(),
                         order: Rc::new(QueryOrder::Ordinal(ordinal)),

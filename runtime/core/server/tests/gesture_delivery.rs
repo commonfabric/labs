@@ -4764,6 +4764,7 @@ fn t_space_13_ten_rooms_and_copy_to_an_outside_field() {
             &verified, &world, &session, &identity, &bindings, &authority,
         );
         rooms.push(commonfabric_core_exec::eval::OutputRow {
+            existence: None,
             id,
             record: if n == 1 {
                 Datum::new(Value::Reference(Reference::Handle(id)), viewer.clone())

@@ -523,7 +523,7 @@ pub(crate) fn execute(
                 vm.evaluate(function, inputs, evaluator.depth)?
             };
         let mut snapshot = vm.freeze(value, 0)?;
-        if let Some(label) = vm.reached.take() {
+        if let Some(label) = vm.reached.clone() {
             snapshot = vm.reached(snapshot, &label)?;
         }
         vm.commit()?;
@@ -584,6 +584,7 @@ pub(crate) fn execute(
         fuel_used: budget.saturating_add(vm.input.used) - vm.fuel.remaining(),
         fuel_label,
         bound: reached,
+        reached: vm.reached,
     };
     Ok((run, shared))
 }

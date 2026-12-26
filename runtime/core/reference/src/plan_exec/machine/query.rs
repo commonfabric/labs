@@ -212,7 +212,7 @@ impl<'p> Machine<'p, '_, '_> {
                     )?
                 } else if needed {
                     self.charge(1)?;
-                    let lists = (&nodes[..], &depends[..]);
+                    let lists = (&nodes[..], &depends[..], &before);
                     self.query_node(node, &query.nodes, lists, &parameters, calls, &mut whole)?
                 } else {
                     Vec::new()
@@ -325,7 +325,7 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         node: &QueryNode,
         definitions: &[QueryNode],
-        (nodes, depends): (&[Vec<QueryRow>], &[[TimedLabel; 2]]),
+        (nodes, depends, before): (&[Vec<QueryRow>], &[[TimedLabel; 2]], &TimedLabel),
         parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
         whole: &mut TimedLabel,
@@ -424,19 +424,20 @@ impl<'p> Machine<'p, '_, '_> {
                 let mut calculated = self.labels.public();
                 for row in rows(from)? {
                     let mut project = |machine: &mut Self| {
-                        machine.depend(row)?;
                         machine.charge((args.len() + shared.len()) as u64 + 1)?;
                         let mut bound = args.clone();
                         // Recalculate the shared values for each row, so that
                         // comparison tests check the evaluator that reuses them.
                         if let Some(QueryArgument::Shared { function, .. }) = shared.first() {
                             machine.hands_over = true;
-                            let branch = machine.branch.clone();
+                            let current = (machine.branch.clone(), machine.operands.clone());
+                            (machine.branch, machine.operands) = (Some(before.clone()), None);
                             let values = machine.query_function(*function, args.clone(), calls)?;
                             // Each value has the label of what it was computed
-                            // from, so only the whole result depends on this.
+                            // from, and not of the row, whose own label says that
+                            // it is there. Only the whole result depends on this.
                             machine.observe_whole(&mut calculated)?;
-                            machine.branch = branch;
+                            (machine.branch, machine.operands) = current;
                             let Value::Record(fields) = &*values.value else {
                                 return Err(RunFault::InvalidPlan.into());
                             };
@@ -448,6 +449,7 @@ impl<'p> Machine<'p, '_, '_> {
                                 bound.push(value.clone());
                             }
                         }
+                        machine.depend(row)?;
                         bound.push(row.record.clone());
                         let result = machine.query_function(*function, bound, calls)?;
                         let record = if *filter {

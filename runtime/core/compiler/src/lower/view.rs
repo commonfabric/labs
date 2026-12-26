@@ -5,9 +5,11 @@ use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use commonfabric_core_oplib::{Fuel, numeric::to_decimal};
+use commonfabric_core_verify::{component_hands_out, component_stands_alone};
 mod application;
 mod first;
 mod guest;
+mod late;
 mod list;
 mod presence;
 mod selection;
@@ -54,6 +56,8 @@ struct ControlEvents<'a> {
     pending: Vec<(Text, &'a Expression<'a>)>,
     disclosed: Option<Vec<ValueId>>,
     paired: bool,
+    /// The elements in the control, and itself, that hand out that they are there.
+    placed: Vec<(String, String, Span)>,
     /// The opening tag of the control.
     tag: Span,
 }
@@ -77,6 +81,12 @@ struct Projection {
     public: Vec<(FieldId, String, Error)>,
     /// The columns of all properties that a private value makes the server refuse.
     public_only: Set<u32>,
+    /// The conditions around elements that hand out that they are there, with the
+    /// names and places of these elements.
+    placed: Vec<(FieldId, String, Error)>,
+    /// The Boolean column that brings a template of its own to an element in
+    /// here, and the value for which it does.
+    gate: Option<(FieldId, u32)>,
 }
 
 // Each spelling of item.title may emit another RowResolve and RowGet.
@@ -109,6 +119,8 @@ impl Projection {
             deferred: Map::new(),
             public: vec![],
             public_only: Set::new(),
+            placed: vec![],
+            gate: None,
         }
     }
 
@@ -795,9 +807,33 @@ impl<'a> Lower<'a, '_> {
     fn record_public(&mut self, file: &str, p: &mut Projection) -> Result<()> {
         for (field, name, at) in std::mem::take(&mut p.public) {
             let value = self.carried(file, &p.values[field.0 as usize].1.trace)?;
-            self.public_properties
-                .push(flow::PublicProperty { name, at, value });
+            self.public_properties.push(flow::PublicProperty {
+                name,
+                at,
+                value,
+                place: false,
+            });
         }
+        Ok(())
+    }
+
+    /// Records an element that hands out that it is there, with the reads that
+    /// decide it.
+    fn record_place(&mut self, file: &str, name: &str, span: Span) -> Result<()> {
+        self.placed.push((file.into(), name.into(), span));
+        let size = self.around.iter().map(|reads| reads.len()).sum();
+        self.graph.budget.charge(file, size)?;
+        let around: Trace = self.around.iter().flatten().cloned().collect();
+        if around.is_empty() {
+            return Ok(());
+        }
+        let value = self.carried(file, &around)?;
+        self.public_properties.push(flow::PublicProperty {
+            name: name.into(),
+            at: self.graph.error(file, span, "D18", ""),
+            value,
+            place: true,
+        });
         Ok(())
     }
 
@@ -1239,13 +1275,65 @@ impl<'a> Lower<'a, '_> {
         Ok(region)
     }
 
+    /// Puts an element that hands out what it gets, or copies it, into a template
+    /// of its own, so that a page can leave it out and keep what is around it.
+    fn alone(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        x: &'a JSXElement<'a>,
+    ) -> Result<TemplateNode> {
+        let ty = self.ty(TypeDef::Bool);
+        p.nodes += 1;
+        let (field, shown) = match p.gate {
+            Some(gate) => gate,
+            None => {
+                let always = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
+                let field = p.column(always);
+                p.public_only.insert(field.0);
+                *p.gate.insert((field, 1))
+            }
+        };
+        let selector = HoleId(p.holes.len() as u32);
+        let sink = SinkClass::Text;
+        p.holes.insert(selector, Hole { field, ty, sink });
+        let mut own = Projection::new(p.view);
+        own.item = p.item;
+        own.gate = p.gate;
+        own.values = std::mem::take(&mut p.values);
+        let root = self.element(f, &mut own, x)?;
+        let id = self.extra_template(f)?;
+        self.install_template(Some(f), id, root, &mut own)?;
+        for input in own.affected.into_keys() {
+            p.affected.entry(input).or_default().insert(selector);
+        }
+        p.values = own.values;
+        p.deferred.extend(own.deferred);
+        p.public.extend(own.public);
+        p.public_only.extend(own.public_only);
+        p.placed.extend(own.placed);
+        let empty = self.extra_template(f)?;
+        let nothing = TemplateNode::Fragment { children: vec![] };
+        self.install_template(None, empty, nothing, &mut Projection::new(p.view))?;
+        Ok(TemplateNode::Region {
+            selector,
+            arms: [(shown, id), (1 - shown, empty)].into(),
+            default: None,
+        })
+    }
+
     // Unrolling a tuple expands the same source branch several times.
     // Each copy binds different columns. Keep the declared ID for the
     // first copy and give later copies plan-local IDs outside the lock.
     fn arm_template(&mut self, f: &Frame, id: TemplateId) -> Result<TemplateId> {
-        if !self.plan.templates.contains_key(&id) {
-            return Ok(id);
+        if self.plan.templates.contains_key(&id) {
+            return self.extra_template(f);
         }
+        Ok(id)
+    }
+
+    /// An ID for a template that the lock does not name.
+    fn extra_template(&mut self, f: &Frame) -> Result<TemplateId> {
         let extra = match &mut self.extra_arms {
             Some(extra) => extra,
             slot @ None => slot.insert(ExtraArms {
@@ -1359,17 +1447,21 @@ impl<'a> Lower<'a, '_> {
             _ => self.truthy(f, condition)?,
         };
         p.nodes += 1;
+        let placed = self.placed.len();
         let selector = p.hole(condition.clone(), SinkClass::Text);
         for (index, id) in ids.iter_mut().enumerate() {
             *id = self.arm_template(f, *id)?;
             let mut arm = Projection::new(p.view);
             arm.item = p.item;
+            arm.gate = Some((p.holes[&selector].field, index as u32));
             let start = p.values.len();
             arm.values = std::mem::take(&mut p.values);
             let mut inner = self.branch_frame(f, (1 - index) as u32)?;
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 1)?;
+            self.around.push(condition.trace.clone());
             let root = build(self, &mut inner, &mut arm, index, &value)?;
+            self.around.pop();
             f.merge_bindings(&inner, self.graph.budget)?;
             self.install_template(Some(&inner), *id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
@@ -1381,6 +1473,7 @@ impl<'a> Lower<'a, '_> {
             p.deferred.extend(arm.deferred);
             p.public.extend(arm.public);
             p.public_only.extend(arm.public_only);
+            p.placed.extend(arm.placed);
             // Both arms share the delivered row. Keep a protected scalar
             // out of the inactive arm even when reading it emits no code.
             let mut computed = p.values[start..]
@@ -1388,6 +1481,17 @@ impl<'a> Lower<'a, '_> {
                 .filter(|(_, v)| v.id.0 as usize >= f.types.len() || self.guarded_scalar(f, v))
                 .collect::<Vec<_>>();
             if computed.is_empty() {
+                // Nothing shows a value of this arm, but a statement in it runs.
+                if self.acts(&mut inner)? {
+                    let other = self.branch_frame(f, index as u32)?;
+                    let mut arms = [inner, other].map(|arm| Box::new(arm.into_arm()));
+                    if index == 0 {
+                        arms.reverse();
+                    }
+                    let [yes, no] = arms;
+                    let condition = condition.id;
+                    f.effect(Operation::If { condition, yes, no });
+                }
                 continue;
             }
             let mut empty = vec![];
@@ -1444,6 +1548,14 @@ impl<'a> Lower<'a, '_> {
                     v.trace.extend(condition.trace.clone());
                 }
             }
+        }
+        // An element that hands out that it is there needs this answer without
+        // the label of what else the page computes.
+        let field = p.holes[&selector].field;
+        for (file, name, span) in &self.placed[placed..] {
+            let at = self.graph.error(file, *span, "D18", "");
+            p.placed.push((field, name.clone(), at));
+            p.public_only.insert(field.0);
         }
         Ok(TemplateNode::Region {
             selector,
@@ -1610,13 +1722,20 @@ impl<'a> Lower<'a, '_> {
                 "A shape belongs to a drawing. Put it inside an `svg`.",
             ));
         }
-        if let Some((declaration, contract)) = self
+        let guest = self
             .graph
             .facts
             .guests
             .get(&(f.file.clone(), open.span.start))
-            .cloned()
-        {
+            .cloned();
+        let alone = guest.is_some()
+            || matches!(&open.name, JSXElementName::Identifier(id)
+                if id.name.starts_with("cf-")
+                    && component_stands_alone(&id.name));
+        if alone && (p.gate.is_none() || p.nodes > 0) {
+            return self.alone(f, p, x);
+        }
+        if let Some((declaration, contract)) = guest {
             return self.guest(
                 f,
                 p,
@@ -1657,8 +1776,10 @@ impl<'a> Lower<'a, '_> {
             // holes and children across its arms, evaluating event arguments only
             // in the arm that binds them.
             let start = p.values.len();
+            let placed = self.placed.len();
             let mut shared = Projection::new(p.view);
             shared.item = p.item;
+            shared.gate = p.gate;
             shared.values = std::mem::take(&mut p.values);
             let node = self.element_body(f, &mut shared, x, id.name.as_str(), &mut choices)?;
             // A branch forwards outer values as parameters with the same IDs
@@ -1677,8 +1798,16 @@ impl<'a> Lower<'a, '_> {
                 }
             }
             p.values = std::mem::take(&mut shared.values);
+            p.gate = shared.gate;
             p.deferred.append(&mut shared.deferred);
             p.public.append(&mut shared.public);
+            p.public_only.append(&mut shared.public_only);
+            p.placed.append(&mut shared.placed);
+            // Another handler makes the element and what is in it anew.
+            choices.placed = self.placed[placed..].to_vec();
+            let place = |(file, _, span): &(String, _, Span)| (file.clone(), span.start);
+            choices.placed.sort_by_key(place);
+            choices.placed.dedup_by_key(|placed| place(placed));
             self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, &mut choices)?
         } else {
             self.element_body(f, p, x, id.name.as_str(), &mut choices)?
@@ -1777,6 +1906,9 @@ impl<'a> Lower<'a, '_> {
             choices.pending[index].1 = original;
             return Ok(region);
         }
+        for (file, name, span) in &choices.placed {
+            self.record_place(file, name, *span)?;
+        }
         p.holes.clone_from(&shared.holes);
         p.nodes = shared.nodes;
         p.affected.clone_from(&shared.affected);
@@ -1866,6 +1998,9 @@ impl<'a> Lower<'a, '_> {
         choices.tag = open.span;
         let mut principal = None;
         let component = tag.starts_with("cf-");
+        if component && component_hands_out(tag) {
+            self.record_place(&f.file, tag, open.name.span())?;
+        }
         let vector = crate::types::jsx::drawing(tag);
         let mut attributes = Map::new();
         let mut events = Map::new();
@@ -2045,7 +2180,8 @@ impl<'a> Lower<'a, '_> {
                         && let Some((ty, value)) = scalar(e)
                     {
                         // A literal is part of the template, so the conditions
-                        // around the element add no label to it.
+                        // around the element add no label to it. `record_place` asks
+                        // for theirs.
                         let ty = self.ty(ty);
                         Attribute::Constant {
                             value: self.constant(ty, value),
@@ -2849,6 +2985,7 @@ impl<'a> Lower<'a, '_> {
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
                 public = self.public_columns(&mut projection);
+                self.record_late(&f, &mut projection, &public)?;
                 self.record_public(&f.file, &mut projection)?;
                 (
                     projection

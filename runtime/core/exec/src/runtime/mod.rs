@@ -179,6 +179,9 @@ pub struct Run {
     /// The bound a fuel or resource fault reached, where the run knows it.
     /// It is delivered under the fault's label.
     pub bound: Option<(Limit, u64)>,
+    /// What decided that the function of a view gave its values, although a
+    /// statement could have ended it (VIEW-79).
+    pub reached: Option<TimedLabel>,
 }
 
 /// A fault and the label governing its delivery.

@@ -12,6 +12,7 @@ import {
   compiledGuestHost,
   type SubmitGuest,
 } from "../../src/guest/compiled.ts";
+import type { InstanceRef } from "../../src/render/change.ts";
 import type { GuestNode } from "../../src/render/ir.ts";
 import { browserFrameScheduler } from "../../src/host/scheduler.ts";
 
@@ -39,7 +40,7 @@ const session = {
 /** Pages to the second duplicate, checking that only its current handle dispatches. */
 export async function bumpSecond(
   node: GuestNode,
-  instance: number,
+  instance: InstanceRef,
   index: number,
   values: ReadonlyMap<number, unknown>,
   submit: SubmitGuest,

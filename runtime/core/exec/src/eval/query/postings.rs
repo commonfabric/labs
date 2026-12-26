@@ -595,6 +595,7 @@ impl Read<'_, '_> {
                 // Length only consumes the typed hit array. Its references
                 // need no payload lookup or span reconstruction.
                 OutputRow {
+                    existence: None,
                     id,
                     order: ordinal(i),
                     record: Datum::new(

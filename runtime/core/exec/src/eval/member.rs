@@ -854,6 +854,7 @@ mod tests {
             }
             let output = QueryOutput {
                 rows: vec![OutputRow {
+                    existence: None,
                     id: Id::from_bytes([1; 32]),
                     record: Datum::new(Value::Record(fields), public.clone()),
                     order: Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
@@ -912,6 +913,7 @@ mod tests {
                 person = Datum::new(Value::Union { tag, payload }, evidence.clone());
             }
             OutputRow {
+                existence: None,
                 id: Id::from_bytes([n; 32]),
                 record: Datum::new(Value::Record([(7, person)].into()), chosen.clone()),
                 order: Rc::new(crate::runtime::QueryOrder::Ordinal(n.into())),
@@ -1171,6 +1173,7 @@ mod tests {
         let rows = [&alice, &carol].map(|own| {
             let fields = [(0, text(&public)), (1, text(own)), (2, text(&bob))];
             OutputRow {
+                existence: None,
                 id: Id::from_bytes([1; 32]),
                 record: Datum::new(Value::Record(fields.into()), public.clone()),
                 order: Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
@@ -1241,6 +1244,7 @@ mod tests {
             labels.intern(label).unwrap()
         });
         let row = |label: &TimedLabel, field: Datum| OutputRow {
+            existence: None,
             id: Id::from_bytes([1; 32]),
             record: Datum::new(Value::Record([(0, field)].into()), label.clone()),
             order: Rc::new(crate::runtime::QueryOrder::Ordinal(0)),
@@ -1795,6 +1799,7 @@ export const Reader=pattern((s: PatternState<{store:Store}>)=>({first:s.store.al
             })
             .unwrap();
         let row = |label: &TimedLabel| OutputRow {
+            existence: None,
             id: Id::from_bytes([1; 32]),
             record: Datum::new(Value::Text("a".into()), label.clone()),
             order: std::rc::Rc::new(crate::runtime::QueryOrder::Ordinal(0)),

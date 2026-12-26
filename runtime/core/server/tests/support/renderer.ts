@@ -4,8 +4,11 @@ import { browserCoreCodec, encodeMessage } from "../../../abi/browser-codec.ts";
 import { componentBindings } from "../../../../client/src/bindings/mod.ts";
 import type { SubmitResult } from "../../../../client/src/host/core-codec.ts";
 import {
+  type InstanceRef,
   Renderer,
   type RenderEvent,
+  type TemplateDef,
+  type TemplateNode,
 } from "../../../../client/src/render/mod.ts";
 import { compileTemplate } from "../../../../client/src/render/template.ts";
 import { bumpSecond } from "../../../../client/test/guest/compiled.ts";
@@ -13,7 +16,8 @@ import { testDom } from "../../../../client/test/dom.ts";
 
 const { document, root } = testDom();
 let guest: ReturnType<typeof compileTemplate>["guests"][number] | undefined;
-let instance: number | undefined;
+const definitions = new Map<number, TemplateDef>();
+let instance: { instance: InstanceRef; region: number } | undefined;
 const values = new Map<number, unknown>();
 const receipt = Promise.withResolvers<{ kind: "committed" | "fault" }>();
 let outcome: ReturnType<typeof bumpSecond> | undefined;
@@ -53,23 +57,40 @@ function elements(parent: typeof root): (typeof root)[] {
   return parent.elements().flatMap((child) => [child, ...elements(child)]);
 }
 
+/** The regions of a template in document order. */
+function regions(
+  node: TemplateNode,
+): Extract<TemplateNode, { kind: "Region" }>[] {
+  if (node.kind === "Region") return [node];
+  return "children" in node ? node.children.flatMap(regions) : [];
+}
+
 /** Sends a snapshot for assertions and the optional CRAB event for the socket. */
 function paint(batch: SubmitResult) {
   for (const { key, definition, constants } of batch.templates ?? []) {
     renderer.registerTemplate(key, definition, constants);
-    if (
-      definition.root.kind === "Element" &&
-      definition.root.children.some((child) => child.kind === "Guest")
-    ) {
+    definitions.set(key.templateId, definition);
+    if (definition.root.kind === "Guest") {
       guest = compileTemplate(document, definition, constants).guests[0];
     }
   }
   if (guest) {
     for (const change of batch.changes) {
       if (change.kind === "Mount" && change.parent.kind === "root") {
-        instance = change.instance;
+        // A guest has a template and a region of its own in the page.
+        const page = definitions.get(change.templateKey.templateId)!;
+        const region = regions(page.root).findIndex(({ arms }) =>
+          [...arms.values()].some((id) =>
+            definitions.get(id)?.root.kind === "Guest"
+          )
+        );
+        if (region >= 0) instance = { instance: change.instance, region };
       }
-      if (change.kind === "SetHole" && change.instance === instance) {
+      if (
+        change.kind === "SetHole" && typeof change.instance === "object" &&
+        change.instance.instance === instance?.instance &&
+        change.instance.region === instance.region
+      ) {
         values.set(change.hole, change.value);
       }
     }
