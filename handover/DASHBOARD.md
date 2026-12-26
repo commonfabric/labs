@@ -1,12 +1,16 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 08:55 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `ee344685b8` (**8 PRs merged today!**) · **Live on Watershed (`toolshed`):** `3ec8b9affa` (includes `#11400`, `#11402`, `#11511`, `#11534`, `#11538`!)
+> **Last updated:** 2026-12-26 09:53 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `3837154aeb` (**11 PRs merged today!**) · **Live on Watershed (`toolshed`):** `3ec8b9affa`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (8 PRs):** `#11483`, `#11434`, `#11535`, `#11400`, `#11402`, `#11511`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke).
-> - **In complete run `51956685566` right now (6 PRs):** **`#11398`**, **`#11490`**, **`#11351`**, **`#11509`** (100-page latency -68%, RSS -56%), **`#11512`**, **`#11540`** (`show-changes-at-once` Step 1 — Counter `+ Increment` 25 ms / `- Decrement` 32 ms local!).
-> - **W9 — Done (queued for next complete run):** **`#11541`** (`codex/perf-cut-row-reads`, `98cdee3a50`) — **CI 23/23 green, Cubic green!** Reuses validated dictionary/image inputs within a publication & stable writer epoch, slashing **`lunch-poll` 10-visitor vote from 1,729 -> 469 rows (-72.9%)** and **clear from 1,732 -> 472 rows (-72.7%)**, plus fixed the `CF_CHECK_LOADS=1` text-edit label oracle! Also mapped exact SQL causes of the 322-row load floor, 51-row PerSession floor, and 22-row press floor.
-> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W10** (`#11237` LIFE-99 recompile + `#11226` stricter labels), **W11** (`#11460` specs#178/#179 kernel + FabriChat Shared pieces §6.1), **W12** (`#11294` conflict fix + `#11519` multi-field index filter), **W13** (`codex/perf-consolidate-metadata` — slashing the 87 schema checks / 36 blob reads / 51-row PerSession floor across all 27 pages!).
+> - **Merged today (11 PRs):**
+>   - Security & upgrades: **`#11483`** (`7189613415`, SIDE-551), **`#11434`** (`359b99f234`, Homes w/ private rows), **`#11535`** (`99936dd98e`, branch-page privacy), **`#11511`** (`96ae0f0c00`, SIDE-538 verifier, WASM -357 B), **`#11398`** (`cc30b63b58`, SIDE-332 fixed-text keys).
+>   - Speed & row-load wins: **`#11400`** & **`#11402`** (faster cold space wake), **`#11534`** (`9fbc731ddf`, SIDE-532: **2,001 -> 1 row** cold-open!), **`#11538`** (`3ec8b9affa`, `typed-field-check`: **20,004 -> 10,004 rows/keystroke**!), **`#11490`** (`4e710bed33`, 10k-row save 111 -> 104.5 ms), **`#11509`** (`3837154aeb`, **100-page update latency -68% [294 -> 94 ms] & RSS -56% [336 -> 149 MiB]**!).
+> - **Ready / queued for next merge & complete run:**
+>   - **`#11351`** (already passed complete run `51949857526`; just merged `main` after `#11490` squash, waiting on final CI to merge!).
+>   - **`#11541`** (`98cdee3a50`, **CI 23/23 + Cubic green** — cuts **`lunch-poll` 10-visitor vote 1,729 -> 469 rows [-72.9%]**!) + **`#11512`** (`94cff39412`, CI + Cubic green).
+>   - *Isolated by complete runs for targeted fixes:* `#11187` (failed `previous deployment` on answered requests + 1 service test), `#11540` (failed `work_of_a_press` + 5 `instance_bindings` tests).
+> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W10** (`#11237` un-drafted + `#11226`), **W11** (opened **`#11542`** FabriChat Shared pieces + `#11460`), **W12** (`#11294` conflict fix + `#11519` multi-field index), **W13** (`codex/perf-consolidate-metadata` — 87 load-time schema checks & 51-row PerSession floor). Disk: 43 GB free.
 
 ---
 
@@ -398,6 +402,8 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 ### 2.3 Recent Improvements Landed on `main` (Dec 25–26)
 
+- **`#11509` (`3837154aeb`):** Copy a loaded list into a page only when the page reads it — **100-page update latency -68% (294.1 → 94.2 ms)** and **RSS -56% (336.2 → 148.6 MiB)** at 10,000 rows!
+- **`#11490` (`4e710bed33`, SIDE-528) & `#11398` (`cc30b63b58`, SIDE-332):** New main page loads its lists cleanly (10k-row save 111.0 → 104.5 ms); fixed-text keys cleaned up.
 - **`#11538` (`3ec8b9affa`):** Check typed session fields without loading page lists (**20,004 → 10,004 rows/keystroke** at 10,000 messages).
 - **`#11534` (`9fbc731ddf`, SIDE-532):** Load selected rows alongside sorted windows (**2,001 → 1 row** cold-open shared-image hydration; 2,001 → 21 with 20 visible rows).
 - **`#11400` (`63f0e82768`) & `#11402` (`662a5ac6ec`):** Faster cold space wake (skip reading old save sources and avoid decoding every stored plan via plan-lineage index).
@@ -427,7 +433,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Wake spaces without decoding old sources / every stored plan | **Merged (`63f0e82768`, `662a5ac6ec`)** | **`#11400`, `#11402`** | Cold spaces open much faster without scanning historical save sources or unrelated plans |
 | Multi-condition filter via single index | **In Progress (W12, unblocked by `#11534`!)** | `#11519` | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
 | Local clicks for short lists & text fields (`show-changes-at-once`) | **PRs Ready (W6)** | `#11512` (CI+Cubic green) + **`#11540`** (Step 1, Cubic green) | **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`**; unlocks Step 2 for Habit Tracker, Topics, Two Sleeves |
-| Don't load every card on card-list press + per-user page compute + list sharing | **All 4 CI Green (W8 & W7)** | `#11294` (`b63f17ca31`), `#11490` (`4aca11078c`), `#11351` (`7159f98237`), `#11509` (`39f6be28a9`) | **`#11294` slashes 100-card `hit` 2,456 -> 31 `rows_read` (-98.7%)**; **`#11509` cuts 100-page latency 68% (294 -> 94 ms) & RSS 56% (336 -> 149 MiB)**; `#11351` skips unrelated pages |
+| Don't load every card on card-list press + per-user page compute + list sharing | **`#11490` & `#11509` Merged; `#11351` CI refresh; `#11294` W12** | **`#11490`** (`4e710bed33`), **`#11509`** (`3837154aeb`), `#11351`, `#11294` | **`#11509` cuts 100-page latency 68% (294 -> 94 ms) & RSS 56% (336 -> 149 MiB)**; `#11351` skips unrelated pages; `#11294` cuts 100-card `hit` **2,456 -> 31 `rows_read` (-98.7%)** |
 | Compose each linked instance once per read (SIDE-553) | **Next (Wave 2)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
 | Skip old text edits on page load / press (`keep-view-results`) | **Next (Wave 2)** | `claude/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
 | Faster index rebuilds, append position, saves during imports | **Next (Wave 2)** | `#10976`, `#11448`, `#11266`, `keep-append-position`, `one-change-entry` | 10× faster text-index rebuild, 3× faster list appends after edits, unblocked saves during imports |
@@ -512,7 +518,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
-| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **In Progress (W11)** | `codex/fabrichat-shared-pieces` (one stored list, add/remove verbs, Home picker, empty-room browser test) | Users can actually attach, share, view, and remove pieces in FabriChat instead of empty/mock-only cards |
+| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **PR Open (W11)** | **`#11542`** (`codex/fabrichat-shared-pieces`) | Users can actually attach, share, view, and remove pieces in FabriChat instead of empty/mock-only cards |
 | `CF_CHECK_LOADS=1` comparison fixes + hanging `gesture_delivery` test diagnosis | **Planned** | `PLAN.md` §6 Faults | Makes load-check verification trustworthy on `main` and ensures no server rate-limit hang hits users |
 | Remaining ~25 showcase gaps (`plan-showcase.md` §2) | **Planned** | Various | Every real-world showcase pattern works cleanly end-to-end |
 | Review findings sweep (54 high, 312 medium, 353 low) | **High alongside speed; Med/Low after** | `tmp/row-review/REPORT.md` | Systematically burns down remaining runtime edge cases after speed goals are hit |
