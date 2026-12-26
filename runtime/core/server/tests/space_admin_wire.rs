@@ -6650,6 +6650,8 @@ mod older_fields;
 mod older_indexes;
 #[path = "support/page_limits.rs"]
 mod page_limits;
+#[path = "support/pages_of_others.rs"]
+mod pages_of_others;
 #[path = "support/part_lookups.rs"]
 mod part_lookups;
 #[path = "support/part_requirements.rs"]
@@ -6658,6 +6660,8 @@ mod part_requirements;
 mod plan_loads;
 #[path = "support/prediction_rows.rs"]
 mod prediction_rows;
+#[path = "support/recompiled_plans.rs"]
+mod recompiled_plans;
 #[path = "support/refused_plans.rs"]
 mod refused_plans;
 #[path = "support/removed_instances.rs"]

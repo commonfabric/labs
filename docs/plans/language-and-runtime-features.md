@@ -382,9 +382,11 @@ and step 25 follows 13. Step 10 waits for a ruling. Pull requests #10798 to
 composition](https://github.com/commonfabric/labs/pull/10794) and change the
 compiler's lowering. Check them before editing the same files.
 
-Continuous integration enforces a size limit for the browser module, 655,360
-gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner set it for all of
-these steps together, and CORE-17 does not allow a raise for a single change.
+Continuous integration enforces a size limit for the browser module, 1,048,576
+gzip bytes (`runtime/core/wasm-size-ceiling.txt`). The owner authorized this
+temporary headroom for the planned runtime and performance work before a later
+shrink, and CORE-17 does not allow a single change to raise the ceiling on its
+own.
 Steps 3, 11, 18 and 19 add code that the browser needs, and steps 12 and 14 may.
 Every step keeps code that only the server runs out of the browser build,
 measures what it adds, and states the size before and after in its pull

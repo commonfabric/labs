@@ -401,7 +401,8 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   more shows the view of `~root` (ADDR-9, READ-2), which designates
   nothing where the space has no root. Where the instance it opens is
   unavailable (LIFE-98), the shell says so and that its data has not changed,
-  and offers no other root. The shell draws no profile, no
+  and offers no other root. It keeps asking at growing intervals, and opens
+  the page once the instance runs. The shell draws no profile, no
   chooser, and no list of what a home offers. Each of those is a view
   of a pattern, shown where a pattern's view places it.
 
