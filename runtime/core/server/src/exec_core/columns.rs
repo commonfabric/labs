@@ -202,6 +202,25 @@ pub(super) fn private(plan: &ExecutablePlan) -> bool {
         })
 }
 
+/// Whether the server may have to withhold a stored field of a page that would get
+/// the rows of `relations` (LABEL-92). A stored row cannot be sent without one of its
+/// values. The reason here is evidence that the field requires and its initial value
+/// lacks. The rows of a list always have it, because a write or a save without it is
+/// refused. Session rows stay local, as for [`private`].
+pub(super) fn may_withhold<'a>(
+    plan: &ExecutablePlan,
+    relations: impl IntoIterator<Item = &'a RelationId>,
+) -> bool {
+    relations
+        .into_iter()
+        .map(|id| &plan.relations[id])
+        .filter(|relation| relation.scope != Scope::PerSession)
+        .flat_map(|relation| relation.fields.values())
+        .any(|field| {
+            field.ty.requires_integrity.is_some() && !super::seed::empty_selection(plan, field)
+        })
+}
+
 /// Cached provider arguments can carry session state from any depth.
 pub(super) fn session_local(plan: &ExecutablePlan) -> bool {
     !plan.interface.field_scopes.is_empty()

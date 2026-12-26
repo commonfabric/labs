@@ -113,6 +113,30 @@ pub(super) async fn instance(
     (target.0, id.as_slice().try_into().unwrap())
 }
 
+/// Makes the root of a space that `save_first` created with one. The queue of
+/// the space draws the pages of its root, also if they show instances.
+pub(super) async fn root_instance(
+    owner: &mut Socket,
+    target: Space,
+    lock: &PlanLock,
+    n: u8,
+) -> Space {
+    let lineage = hex::decode(&lock.lineage).unwrap();
+    let args = [
+        (1, Value::Bytes(lineage)),
+        (2, Value::Record(Default::default())),
+        (3, Value::Bool(true)),
+    ];
+    let args = arguments(&args.into()).unwrap();
+    let mut request = event(target, 2, SpaceVerbId::Instantiate, args, None);
+    request.client_event_id = vec![n; 32];
+    let reply = invoke_when_free(owner, request).await;
+    let Value::Bytes(id) = result(&reply) else {
+        panic!("{reply:?}")
+    };
+    (target.0, id.as_slice().try_into().unwrap())
+}
+
 /// Sends an event again for as long as another turn holds a provider's space.
 /// The server says when.
 async fn invoke_when_free(owner: &mut Socket, request: EventMessage) -> FrameMessage {
