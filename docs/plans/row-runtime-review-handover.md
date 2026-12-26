@@ -1,6 +1,6 @@
 # Handover: review of the row runtime
 
-State of 25 December 2026, 16:00 (UTC-5). This file is for whoever continues the
+State of 25 December 2026, 21:15 (UTC-5). The tables below are from 16:00. This file is for whoever continues the
 review. It lives only on the branch `claude/final-sweep` and is not meant for
 `main`. Check every state below against GitHub before you act on it.
 
@@ -107,11 +107,6 @@ version once #11176 and #11200 have merged."
 
 ## Rules for merging
 
-- **#11200 first.** Until it is on `main`, merge nothing that changes the server.
-  The coordinating session ("Row-runtime transition research plan") merges it. Its
-  head fab8142e23 needed only the result of its browser files.
-- #11168 was to follow #11200, or to merge alone at 16:30 if #11200 was not in.
-  Nobody has that reminder any more.
 - A change to the server, the evaluator or the plan needs a complete run and
   Clippy for the changed crates, on a head that contains 2e8148cf4d (#11424).
   Look up the run on GitHub. Do not rely on a message about it.
@@ -136,7 +131,6 @@ version once #11176 and #11200 have merged."
 
 | Pull request | Head | What is missing |
 | --- | --- | --- |
-| #11210 | fd78d000cc | Its browser run passed (51841481963, reported by the coordinating session). One look first: #11508 changed `row-client-host.ts`, `pending.ts` and `renderer.ts` after its base. If both change the same function, take `main` in and run `row-assets` and `reviewed-press` again. If not, merge. |
 | #11518 | 820bcfc666 | Out of draft, green CI with the client tests, comments answered. Repairs SIDE-547. |
 | #11499 | read at def105446d | Its own session merges it. The head is now 6ba97156d7, which was not read. |
 
@@ -218,11 +212,7 @@ version once #11176 and #11200 have merged."
 
 The list of findings has the other 52 entries of high severity, with their owners.
 
-## Next steps, in order
+## Next steps
 
-1. Look at the checks of `main` with #11508, and at #11200.
-2. Merge #11210 after the look described above, then #11518 when it is ready.
-3. After #11200: #11168, #11163, #11483, then the chain for SIDE-443.
-4. Read the browser part of #11373 and answer its author.
-5. Continue with the table "After #11200". After each merge, delete the build
-   folders of the worktree it was built in, once nothing runs from them.
+Follow `PLAN.md`, section 5 (see "Start here"). Then go on with the list of
+findings, high severity first.
