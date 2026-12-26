@@ -146,20 +146,33 @@ that is kept, caught up, and evicted.
   at the same positions. A test compares the two for every view of the
   conformance workloads (T-REPLICA-4).
 - **REPLICA-10.** The server grants an input hold only where local
-  evaluation gives the reader exactly the server's result. It refuses one,
-  and the client takes an output hold, where any of these holds:
-  - a row or a field of the input set is withheld from the reader, so a
-    strict read would be refused and a `skip` read would owe an audit
-    record (LABEL-40, VIEW-10);
+  evaluation gives the reader exactly the server's result. The server sends
+  an output hold instead when any of the following applies:
+  - the reader lacks authority to read the complete input set on its own.
+    A strict read requires that authority. For a `skip` read the collection
+    must declare it and policy must permit it (LABEL-40);
+  - either the reader or the display may not read a row or field, including
+    an absent field. The check covers the whole collection before any filter,
+    parameter or window;
   - the view reads another space, a wish, a search index, or a value the
     server computes from rows outside the input set;
-  - the input set is over the bounds of REPLICA-17.
+  - the readable rows of the input set exceed the bounds of REPLICA-17.
 
-  When a commit makes the first of these true for a granted input hold, the
-  server changes the hold to an output hold in the frame of that commit.
-  The frame tells the client no more than a refusal of the strict read
-  would (LABEL-33). This requirement is proposed and is a row of
-  [Rulings needed](#rulings-needed).
+  When a commit breaks a condition, its frame withdraws the held inputs
+  and supplies the finished view. The switch itself refuses nothing. A
+  strict read still has its usual refusal (LABEL-33). Where the collection
+  declares `skip`, the switch can reveal that a row is withheld. The frame is
+  the same for one withheld row and for many. Another withheld row on its
+  own causes no frame. The server records the skips even if the visible
+  result is unchanged (LABEL-84). The owner ruled on the switch on
+  December 25, 2026. [The proposed specification](https://github.com/commonfabric/specs/pull/143)
+  covers this observation in §8.17.8.
+
+  A connected browser can use the same choice without a persistent replica.
+  It evaluates a view when the server omits that window from the projection.
+  Once a window arrives, the server keeps sending it for that subscription.
+  A reconnect supplies positions alone, so the server sends a fresh baseline
+  when those positions cannot identify which windows the browser holds.
 - **REPLICA-11.** The changes to an input hold are found by a seek in the
   change index over the key ranges of the input set, and are checked for
   delivery to the reader's viewer class when released (VIEW-49). The server
@@ -718,9 +731,9 @@ process.
   generated sequence of windows, orders, and commits equals the server's
   for the same reader at the same positions. A commit that adds a row
   withheld from the reader changes the hold to an output hold in the same
-  frame, and the bytes sent to the reader equal those of a world in which
-  the strict read was refused. A view that reads another space is not
-  granted one.
+  frame. Changing only the hidden value leaves the delivered bytes unchanged.
+  A list that omits a hidden row has the same visible order as one without
+  that row. A view that reads another space stays an output hold.
 - **T-REPLICA-5. Below the floor.** A client stays away until the store
   trims past its positions. It receives a `first` for each hold, rows that
   were removed in between are gone from every table, and no error is
@@ -842,7 +855,7 @@ Each is built as proposed, behind a setting that is off by default
 | Item | Why it needs a ruling |
 | --- | --- |
 | A copy at rest on the viewer's device | REPLICA-38 keeps a delivered row on the device of the session that received it, and REPLICA-39 lets a policy forbid that. The specification has to say whether a delivery permits such a copy, for how long after access ends an unreachable copy may be shown, and how a policy states that rows are not kept |
-| A view evaluated by its reader's client | REPLICA-10 sends a reader the input rows of a view and lets the client compute the result, only where no input row is withheld from the reader. The specification has to say whether the change from local evaluation to evaluation on the server, when a withheld row arrives, reveals more than the refusal of a strict read does |
+| A view evaluated by its reader's client | REPLICA-10 sends a reader the input rows of a view and lets the client compute the result, only where no input row is withheld from the reader. The specification needs to record the owner’s decision that the server can switch to an output hold when a withheld row arrives |
 
 ## Open questions
 

@@ -664,7 +664,7 @@ impl DeliveryKind {
             // A configured root gets the public singleton rows used for
             // prediction from its queue. Directory instances keep their
             // windowed projection under the same delivery contract.
-            if !single && inputs.predicts {
+            if !single && !inputs.predicted.is_empty() {
                 return Self::Directory;
             }
             return Self::Indexed;

@@ -760,6 +760,11 @@ the only source of confirmed state.
     for the server (CLIENT-50). This does not cover support rows and the rows
     that the page's inputs are bound to. The client cannot decode the page
     without them, so the page is refused if the person may not read one.
+  - A connected page can hold the complete rows of a short list
+    ([REPLICA-10](30-client-replica.md#holds)). If one row or field
+    becomes unreadable, that same frame removes the rows and supplies the
+    finished window. The page keeps using that window for the rest of the
+    subscription.
   - A view stage whose inputs the client holds is computed again by the
     recomputing evaluator.
   - A view stage the server evaluates, such as a count over rows the client
