@@ -13280,6 +13280,9 @@ mod nested;
 #[path = "lowering/dates.rs"]
 mod dates;
 
+#[path = "lowering/public_first.rs"]
+mod public_first;
+
 #[path = "lowering/search.rs"]
 mod search;
 
