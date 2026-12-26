@@ -46,7 +46,7 @@ struct Split {
 }
 
 /// The blocks inside an operation, at any depth.
-fn nested(op: &Operation) -> Vec<&Block> {
+pub(super) fn nested(op: &Operation) -> Vec<&Block> {
     let mut found = vec![];
     op.push_blocks(&mut found);
     let mut next = 0;

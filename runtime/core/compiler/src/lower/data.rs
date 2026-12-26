@@ -434,6 +434,24 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Whether a value of type `ty` can lead to a row or an instance.
+    pub(super) fn holds_reference(&self, ty: TypeId) -> bool {
+        let (mut seen, mut next) = (Set::new(), vec![ty]);
+        while let Some(ty) = next.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            match &self.plan.types[ty.0 as usize] {
+                TypeDef::Reference { .. } => return true,
+                TypeDef::Optional { value: ty } | TypeDef::Array { element: ty } => next.push(*ty),
+                TypeDef::Record { fields } => next.extend(fields.values().map(|field| field.ty)),
+                TypeDef::Union { cases } => next.extend(cases.values()),
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Records the reads that reach a child's input.
     pub(super) fn pass(&mut self, f: &Frame, input: InputId, value: &Value) -> Result<()> {
         if !self.referenced(value.ty) {
@@ -764,6 +782,9 @@ impl<'a> Lower<'a, '_> {
                 let def = self.plan.relations[&relation].fields[&field].clone();
                 let mut trace = row.trace;
                 let read = self.influence(f, name, span, def.floor, def.write_ceiling.is_some());
+                if self.holds_reference(def.ty.ty) {
+                    self.reference_reads.insert(read.place());
+                }
                 if let Some(item) = self.item.as_mut().filter(|_| item) {
                     item.reads.insert(read.clone());
                 }
@@ -2053,7 +2074,7 @@ impl<'a> Lower<'a, '_> {
                 arm.block.exit = Exit::Yield { value: None };
             }
             f.merge_bindings(&arm, self.graph.budget)?;
-            some_reads(&mut trace, &arm.branch);
+            some_reads(&mut trace, &arm.branch, &mut self.path_reads);
             arms.insert(tag, arm.into_arm());
         }
         // The type of a narrowed value excludes the variants without a case.
@@ -2123,7 +2144,7 @@ impl<'a> Lower<'a, '_> {
             } else {
                 continue;
             };
-            some_reads(&mut after, &arm.branch);
+            some_reads(&mut after, &arm.branch, &mut self.path_reads);
             let no = self.forwarding_arm(&tests, None, Exit::Yield { value: None })?;
             tests.effect(Operation::If {
                 condition: matched.id,
@@ -2131,9 +2152,9 @@ impl<'a> Lower<'a, '_> {
                 no,
             });
         }
-        some_reads(&mut after, &tests.branch);
+        some_reads(&mut after, &tests.branch, &mut self.path_reads);
         let mut block = if let Some(mut block) = around {
-            some_reads(&mut block.branch, &tests.branch);
+            some_reads(&mut block.branch, &tests.branch, &mut self.path_reads);
             block.merge_bindings(&tests, self.graph.budget)?;
             block.effect(Operation::Block {
                 arm: Box::new(tests.into_arm()),
@@ -2145,7 +2166,7 @@ impl<'a> Lower<'a, '_> {
         if let Some(at) = default {
             let statements = &groups[at][groups[at].len() - 1].consequent;
             let arm = self.case_arm(&block, end, statements)?;
-            some_reads(&mut after, &arm.branch);
+            some_reads(&mut after, &arm.branch, &mut self.path_reads);
             self.merge_case(&mut cases, &block, &arm)?;
             block.effect(Operation::Block {
                 arm: Box::new(arm.into_arm()),
@@ -2208,9 +2229,9 @@ impl<'a> Lower<'a, '_> {
         let equal = self.equal(&mut later, value.clone(), test)?;
         f.merge_bindings(&later, self.graph.budget)?;
         later.branch.extend(equal.trace.iter().cloned());
-        some_reads(&mut f.branch, &later.branch);
+        some_reads(&mut f.branch, &later.branch, &mut self.path_reads);
         let mut trace = earlier.trace.clone();
-        some_reads(&mut trace, &equal.trace);
+        some_reads(&mut trace, &equal.trace, &mut self.path_reads);
         let yes = Exit::Yield {
             value: Some(earlier.id),
         };
@@ -2239,8 +2260,12 @@ impl<'a> Lower<'a, '_> {
 }
 
 /// Adds the reads of `branch`, which were made on some of the paths to a place.
-fn some_reads(reads: &mut Trace, branch: &Trace) {
+/// Notes in `paths` those whose label is known otherwise.
+pub(super) fn some_reads(reads: &mut Trace, branch: &Trace, paths: &mut Set<flow::ReadPlace>) {
     for mut read in branch.difference(reads).cloned().collect::<Vec<_>>() {
+        if !read.dynamic {
+            paths.insert(read.place());
+        }
         Rc::make_mut(&mut read).dynamic = true;
         reads.insert(read);
     }

@@ -1,0 +1,1 @@
+A property that takes public data only is computed before the other expressions of its page or list row.

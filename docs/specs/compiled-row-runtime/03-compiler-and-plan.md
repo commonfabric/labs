@@ -645,7 +645,10 @@ The instructions, by group:
   label. The representation has no field that says so, and the rule of the
   reference interpreter, that the branch label never shrinks (D12), is the
   only rule for the reference interpreter, the executor, and the static
-  flow check (LABEL-31).
+  flow check (LABEL-31). In a view, the compiler therefore computes a
+  property that takes public data only before the other expressions of its
+  page or list row, where each value it reads, also in the conditions
+  around it, is public by its declaration.
 - **PLAN-41.** A handler's reads see the state its predecessors in the batch
   left, with its own writes applied. Its writes, the identifiers it mints,
   the order keys it takes, the events it sends, and the effects it enqueues

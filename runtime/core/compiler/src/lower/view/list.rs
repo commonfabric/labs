@@ -2473,6 +2473,7 @@ impl<'a> Lower<'a, '_> {
         }
         let callback = f.block.instructions.len();
         let start = f.callback_start();
+        let mut public = Set::new();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -2494,6 +2495,7 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
             self.install_template(Some(&f), template, root, &mut projection)?;
+            public = self.public_columns(&mut projection);
             self.record_public(&f.file, &mut projection)?;
             self.item = outer;
             let fields = projection
@@ -2529,6 +2531,7 @@ impl<'a> Lower<'a, '_> {
         let item_slot = ValueId(row.id.0 + captures.len() as u32);
         let (live, callback) =
             compact_callback(&self.plan.functions, &mut f.block, item_slot, callback)?;
+        self.compute_first(&mut f, callback, &public)?;
         let (sources, mut arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &guards, captures)?;
         if !wrote_capture
