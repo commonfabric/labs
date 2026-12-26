@@ -850,8 +850,21 @@ pub(crate) struct Generic<'a> {
 struct Instantiation<'a> {
     arguments: Vec<Ty>,
     signature: Ty,
-    /// The types in the body. Empty while this use is selected.
-    body: Facts<'a>,
+    /// Empty while this use is selected.
+    body: BodyFacts<'a>,
+}
+
+/// The facts about the body of a generic function that can depend on its type
+/// arguments.
+#[derive(Default)]
+struct BodyFacts<'a> {
+    expressions: Map<(String, u32, u32), Ty>,
+    bindings: Map<(String, u32), Ty>,
+    calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    dates: Map<(String, u32, u32), DateUse<'a>>,
+    shown: Set<(String, u32, u32)>,
+    issue_attributes: Map<(String, u32), Attributes>,
+    writes: Set<(String, u32)>,
 }
 
 /// The work of moving one fact.
@@ -883,49 +896,82 @@ impl<'a> Facts<'a> {
     }
 
     /// Removes the facts about a part of a file that can depend on a type
-    /// argument, and returns them.
-    fn take(&mut self, file: &str, span: Span) -> Self {
+    /// argument, and returns them. The pattern names every field, so that a new
+    /// one has to go to one of the two groups.
+    fn take(&mut self, file: &str, span: Span) -> BodyFacts<'a> {
+        let Self {
+            expressions,
+            bindings,
+            calls,
+            dates,
+            shown,
+            issue_attributes,
+            writes,
+            // These are about patterns, handlers and views, which no generic
+            // function gives, or are the same for every type argument.
+            presentations: _,
+            declarations: _,
+            guests: _,
+            conditions: _,
+            event_values: _,
+            public_boundary: _,
+            regions: _,
+            applications: _,
+            slots: _,
+            bound_contracts: _,
+            instance_args: _,
+            instance_sites: _,
+            listing_permissions: _,
+            record_policies: _,
+            decorated_records: _,
+            sender_handlers: _,
+            handler_returns: _,
+            owner_handlers: _,
+            group_maps: _,
+            instance_writes: _,
+            generic: _,
+        } = self;
         let names = (file.to_owned(), span.start)..(file.to_owned(), span.end);
         let sites = (file.to_owned(), span.start, 0)..(file.to_owned(), span.end, 0);
-        Self {
-            expressions: self
-                .expressions
-                .extract_if(sites.clone(), |_, _| true)
-                .collect(),
-            bindings: self
-                .bindings
+        BodyFacts {
+            expressions: expressions.extract_if(sites.clone(), |_, _| true).collect(),
+            bindings: bindings.extract_if(names.clone(), |_, _| true).collect(),
+            calls: calls.extract_if(sites.clone(), |_, _| true).collect(),
+            dates: dates.extract_if(sites.clone(), |_, _| true).collect(),
+            shown: shown.extract_if(sites, |_| true).collect(),
+            issue_attributes: issue_attributes
                 .extract_if(names.clone(), |_, _| true)
                 .collect(),
-            calls: self.calls.extract_if(sites.clone(), |_, _| true).collect(),
-            dates: self.dates.extract_if(sites.clone(), |_, _| true).collect(),
-            shown: self.shown.extract_if(sites, |_| true).collect(),
-            issue_attributes: self
-                .issue_attributes
-                .extract_if(names.clone(), |_, _| true)
-                .collect(),
-            writes: self.writes.extract_if(names, |_| true).collect(),
-            ..Self::default()
+            writes: writes.extract_if(names, |_| true).collect(),
         }
     }
 
     /// Adds facts that `take` removed. Returns the work.
-    fn put(&mut self, body: Self) -> usize {
-        let work = FACT_WORK
-            * (body.expressions.len()
-                + body.bindings.len()
-                + body.calls.len()
-                + body.dates.len()
-                + body.shown.len()
-                + body.issue_attributes.len()
-                + body.writes.len());
-        self.expressions.extend(body.expressions);
-        self.bindings.extend(body.bindings);
-        self.calls.extend(body.calls);
-        self.dates.extend(body.dates);
-        self.shown.extend(body.shown);
-        self.issue_attributes.extend(body.issue_attributes);
-        self.writes.extend(body.writes);
-        work
+    fn put(&mut self, body: BodyFacts<'a>) -> usize {
+        let BodyFacts {
+            expressions,
+            bindings,
+            calls,
+            dates,
+            shown,
+            issue_attributes,
+            writes,
+        } = body;
+        let count = expressions.len()
+            + bindings.len()
+            + calls.len()
+            + dates.len()
+            + shown.len()
+            + issue_attributes.len()
+            + writes.len();
+        self.expressions.extend(expressions);
+        self.bindings.extend(bindings);
+        self.calls.extend(calls);
+        self.dates.extend(dates);
+        self.shown.extend(shown);
+        self.issue_attributes.extend(issue_attributes);
+        self.writes.extend(writes);
+        FACT_WORK * count
     }
 
     /// Adds a use of a generic function whose body was just checked. `selected`
@@ -934,11 +980,11 @@ impl<'a> Facts<'a> {
         &mut self,
         key: &Key,
         span: Span,
-        selected: Self,
+        selected: BodyFacts<'a>,
         arguments: Vec<Ty>,
         signature: Ty,
     ) -> usize {
-        let mut body = Self::default();
+        let mut body = BodyFacts::default();
         let mut work = 0;
         if self.generic.contains_key(key) {
             body = self.take(&key.0, span);
