@@ -460,13 +460,15 @@ function failStorage(page: Page) {
 
 /**
  * Dismisses each question of the browser on the page, and records it. `close`
- * tries to close the page and returns once the browser has asked.
+ * tries to close the page and returns once the browser has asked. `reload`
+ * loads the page again, also where the browser asks.
  */
 function browserQuestions(page: Page) {
   const asked: string[] = [];
+  let leaving = false;
   page.on("dialog", (dialog) => {
     asked.push(dialog.type());
-    dialog.dismiss().catch(() => {});
+    (leaving ? dialog.accept() : dialog.dismiss()).catch(() => {});
   });
   return {
     asked,
@@ -474,6 +476,10 @@ function browserQuestions(page: Page) {
       const question = page.waitForEvent("dialog");
       await page.close({ runBeforeUnload: true });
       await question;
+    },
+    async reload() {
+      leaving = true;
+      await page.reload();
     },
   };
 }
@@ -1536,7 +1542,8 @@ describe("directory instances", { ignore: unavailable }, () => {
           expect(questions.asked).toEqual(["beforeunload"]);
           const [id] = events;
           expect(events).toEqual(received ? [id] : [id, id]);
-          await page.reload();
+          // The page can still wait for the outcome of the action.
+          await questions.reload();
           await item.waitFor();
           expect(await item.count()).toBe(1);
         },
