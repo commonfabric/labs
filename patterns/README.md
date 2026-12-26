@@ -71,3 +71,27 @@ originals remains open.
   spaces and offers. Its
   [client contract](../base/pattern-language/home-protocols/README.md) describes
   admission and delivery requirements.
+
+## Sharing a piece in FabriChat
+
+A writer can open **Share a piece** in the sidebar, name a new shared note and
+press Enter. To use an existing piece, save its reference in your Home. The
+piece must export a text `title` and a `toggle` verb that takes no argument.
+With `home` set to your Home root address, pass the piece's
+[instance address](../docs/development/cf.md) to
+`cf call "$home/savePiece" '{"item":"cf://localhost/did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL/~root"}'`.
+Under **Pieces for sharing** in Home, choose the piece you want to offer or
+forget a saved reference. Home selects the first saved piece by default. The
+owner's private notes and tasks stay separate.
+
+Open the room and press **Share** beside the chosen title. The room lists it
+under **Shared pieces** and **Attach a piece**. Choose it in the composer and
+send with or without a message. **Toggle pin** calls the piece as the member who
+presses it. Sharing a reference grants no access to its space. Each member needs
+permission to read the title and run the verb there. For a note created in the
+room, the shared card records the number of completed pins and unpins after the
+note saves each change.
+
+Removing a piece from the room clears its reference from the shared list and
+pending selections. Earlier messages show **Piece removed**. The provider and
+each member's saved references in Home remain intact.

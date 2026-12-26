@@ -83,6 +83,7 @@ export const pieces = test("creates notes and tasks in the open space", (t) => {
     owner.presses(button("Office", home)),
     owner.sees(control("p", "", home).all.textContent, [
       "No pieces yet.",
+      "No pieces saved for sharing.",
       "Press Enter to add a local label. Creating a space requires the host.",
     ]),
     owner.presses(button("New note", home)),
@@ -106,6 +107,7 @@ export const pieces = test("creates notes and tasks in the open space", (t) => {
     owner.sees(control("cf-card", "", home).count, 0),
     owner.sees(control("p", "", home).all.textContent, [
       "No pieces yet.",
+      "No pieces saved for sharing.",
       "Press Enter to add a local label. Creating a space requires the host.",
     ]),
   ];

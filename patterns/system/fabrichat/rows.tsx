@@ -8,6 +8,7 @@ import {
   type Default,
   handler,
   type InstanceRef,
+  isUnavailable,
   type Members,
   pattern,
   type PatternState,
@@ -24,7 +25,7 @@ import {
 
 import type { Entry } from "../fabrifile/main.tsx";
 import { isSingleEmoji } from "./logic.ts";
-import type { Attachment } from "./pieces.tsx";
+import type { Attachment, RoomNote } from "./pieces.tsx";
 import {
   displayName,
   type ProfileView,
@@ -44,6 +45,7 @@ type Posted<T> = AuthoredByCurrentUser<
 /** One piece in the shared attachment picker. */
 export interface Card {
   item?: InstanceRef<Attachment>;
+  note?: InstanceRef<RoomNote>;
   pinChanges: number;
   room: string;
   title: string;
@@ -124,7 +126,15 @@ interface Invitation {
 
 /** Room membership, invitations and the shared timeline. */
 export interface Conversation extends Chat {
+  /** The binding of installed rooms, empty on creation. */
   attachments: Members<Attachment>;
+
+  /** The live piece the viewer chose in Home. */
+  library?: Wish<
+    InstanceRef<Attachment>,
+    "home",
+    "shareablePiece"
+  >;
   invitations: Default<Invitation[], []>;
   departed: PerUser<Default<boolean, false>>;
   deleted: Default<boolean, false>;
@@ -242,13 +252,30 @@ export interface Change {
   detail: { value: string };
 }
 
-/** Shows the room catalog content below the independently mounted provider. */
+/** Reads a shared title with the viewer’s access to its provider. */
+export function pieceTitle(card: Card): string {
+  const item = card.item;
+  return item === undefined || isUnavailable(item.title)
+    ? card.title
+    : item.title;
+}
+
+/** Mounts local notes and shows the accessible title of remote pieces. */
 export const Preview = pattern((s: PatternState<{ card: Card }>) => {
   const c = s.card;
   return {
     [UI]: (
       <div style="padding:10px;box-shadow:0 2px 6px #dbe1ed;margin-top:6px;background-color:#ffffff;border-radius:9px;border-color:#dce4ef;border-width:1px;border-style:solid">
-        <strong>{s.card.title}</strong>
+        {c.kind !== "reference" && c.item !== undefined && (
+          <span>{c.item}</span>
+        )}
+        {c.note !== undefined && (
+          <span>
+            {c.note}
+            <small>Pin changes · {c.pinChanges}</small>
+          </span>
+        )}
+        <strong>{pieceTitle(c)}</strong>
         {c.kind === "note" && <cf-markdown content={c.value} />}
         {c.kind === "poll" && <p>{c.value}</p>}
         {c.kind === "file" && <p>📎 {c.value}</p>}
@@ -451,7 +478,7 @@ export const submit: (state: Submission) => Verb<Write> = handler<
     }
     const root = inThread ? s.thread : undefined;
     const quote = inThread ? undefined : s.quote;
-    const card = inThread ? undefined : s.picked;
+    const card = inThread ? undefined : selection(s.picked);
     const upload = inThread ? undefined : s.uploads.at(0);
     if (text.trim() === "" && card === undefined && upload === undefined) {
       throw new Error("Empty message.");
@@ -614,3 +641,37 @@ export const retitleThread: (s: ThreadTitleState) => Verb<Change> = handler<
   if (name === "") throw new Error("Enter a thread title.");
   root.threadTitle = name;
 });
+
+/** Closes the selected message action without changing the draft. */
+export function cancelAction(
+  s: PatternState<Pick<Chat, "quote" | "editing" | "revision" | "pending">>,
+) {
+  s.quote = undefined;
+  s.editing = undefined;
+  s.revision = undefined;
+  s.pending = undefined;
+}
+
+/** A piece another member withdrew stops being a pending attachment. */
+export function selection(card: Card | undefined): Card | undefined {
+  return card?.kind === "removed" ? undefined : card;
+}
+
+/** Opens a thread in the current room or closes the selected one. */
+export function focusThread(
+  s: PatternState<Pick<Chat, "current" | "messages" | "thread">>,
+  target: Message,
+  close: boolean,
+) {
+  if (close) {
+    s.thread = undefined;
+    return;
+  }
+  if (
+    !s.messages.includes(target) || target.root !== undefined ||
+    target.room !== s.current
+  ) {
+    throw new Error("Invalid root.");
+  }
+  s.thread = target;
+}
