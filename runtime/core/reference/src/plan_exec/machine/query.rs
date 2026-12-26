@@ -176,10 +176,24 @@ impl<'p> Machine<'p, '_, '_> {
                 }
             }
         }
-        // The branch holds what every later row depends on.
-        let mut whole = self.operation_label()?;
+        // The branch holds what every later row of the node depends on.
+        let before = self.operation_label()?;
+        let mut whole = before.clone();
+        let mut seen = before.clone();
+        let mut depends = Vec::with_capacity(end + 1);
         let run = || -> Step<()> {
             for (i, (node, needed)) in query.nodes.iter().zip(needed).enumerate() {
+                let mut shared = before.clone();
+                whole = before.clone();
+                for edge in feeds(&node.operator) {
+                    let [all, each] = depends
+                        .get(edge.node.0 as usize)
+                        .ok_or(RunFault::InvalidPlan)?;
+                    whole = self.labels.join_ids(&whole, all)?;
+                    shared = self.labels.join_ids(&shared, each)?;
+                }
+                self.branch = Some(shared);
+                self.operands = None;
                 let by_row = fused[i].is_none() && (!needed || by_row(&node.operator));
                 if !by_row {
                     self.share(&mut whole)?;
@@ -198,7 +212,8 @@ impl<'p> Machine<'p, '_, '_> {
                     )?
                 } else if needed {
                     self.charge(1)?;
-                    self.query_node(node, &query.nodes, &nodes, &parameters, calls, &mut whole)?
+                    let lists = (&nodes[..], &depends[..]);
+                    self.query_node(node, &query.nodes, lists, &parameters, calls, &mut whole)?
                 } else {
                     Vec::new()
                 };
@@ -211,27 +226,30 @@ impl<'p> Machine<'p, '_, '_> {
                     return Err(RunFault::ResourceLimit.into());
                 }
                 nodes.push(rows);
+                seen = self.labels.join_ids(&seen, &whole)?;
+                depends.push([whole.clone(), self.operation_label()?]);
             }
             Ok(())
         };
         let result = run();
         if result.is_err() {
             // A fault ends the query, so it depends on everything read so far.
-            self.share(&mut whole)?;
+            seen = self.labels.join_ids(&seen, &whole)?;
+            self.share(&mut seen)?;
         }
         result?;
 
         let mut rows = nodes.pop().ok_or(RunFault::InvalidPlan)?;
         let shared = self.operation_label()?;
-        self.share(&mut whole)?;
-        self.use_read_label(&whole)?;
+        self.share(&mut seen)?;
+        self.use_read_label(&seen)?;
         for row in &mut rows {
             row.record.label = self.labels.join_ids(&shared, &row.record.label)?;
             if let Operator::Window { spec, .. } = &output.operator {
                 row.record.query_cursor = Some(self.capture_window_cursor(row, spec)?);
             }
         }
-        Ok((rows.into_iter().map(|row| row.record).collect(), whole))
+        Ok((rows.into_iter().map(|row| row.record).collect(), seen))
     }
 
     /// Adds everything observed so far to the label of the whole result.
@@ -307,7 +325,7 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         node: &QueryNode,
         definitions: &[QueryNode],
-        nodes: &[Vec<QueryRow>],
+        (nodes, depends): (&[Vec<QueryRow>], &[[TimedLabel; 2]]),
         parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
         whole: &mut TimedLabel,
@@ -397,14 +415,15 @@ impl<'p> Machine<'p, '_, '_> {
                 filter,
                 first,
             } => {
-                let mut args = self.query_arrays(sources, nodes, whole)?;
+                let mut args = self.query_arrays(sources, nodes, depends)?;
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 for argument in fixed {
                     args.push(self.query_argument(argument, parameters, calls)?);
                 }
                 let mut output = Vec::new();
+                let mut calculated = self.labels.public();
                 for row in rows(from)? {
-                    let project = |machine: &mut Self| {
+                    let mut project = |machine: &mut Self| {
                         machine.depend(row)?;
                         machine.charge((args.len() + shared.len()) as u64 + 1)?;
                         let mut bound = args.clone();
@@ -412,7 +431,12 @@ impl<'p> Machine<'p, '_, '_> {
                         // comparison tests check the evaluator that reuses them.
                         if let Some(QueryArgument::Shared { function, .. }) = shared.first() {
                             machine.hands_over = true;
+                            let branch = machine.branch.clone();
                             let values = machine.query_function(*function, args.clone(), calls)?;
+                            // Each value has the label of what it was computed
+                            // from, so only the whole result depends on this.
+                            machine.observe_whole(&mut calculated)?;
+                            machine.branch = branch;
                             let Value::Record(fields) = &*values.value else {
                                 return Err(RunFault::InvalidPlan.into());
                             };
@@ -441,8 +465,9 @@ impl<'p> Machine<'p, '_, '_> {
                     let record = if *first {
                         project(self)?
                     } else {
-                        self.for_row(whole, project)?
+                        self.for_row(whole, &mut project)?
                     };
+                    *whole = self.labels.join_ids(whole, &calculated)?;
                     let Some(record) = record else {
                         continue;
                     };
@@ -765,7 +790,7 @@ impl<'p> Machine<'p, '_, '_> {
                     .iter()
                     .map(|row| (row.id, Rc::clone(&row.order)))
                     .collect::<Vec<_>>();
-                let mut args = self.query_arrays(std::slice::from_ref(from), nodes, whole)?;
+                let mut args = self.query_arrays(std::slice::from_ref(from), nodes, depends)?;
                 args.push(target);
                 let result = self.query_function(*function, args, calls)?;
                 self.ranked_search_rows(&result, &origins, direction)
@@ -776,14 +801,14 @@ impl<'p> Machine<'p, '_, '_> {
                 function,
                 site,
             } => {
-                let mut args = self.query_arrays(sources, nodes, whole)?;
+                let mut args = self.query_arrays(sources, nodes, depends)?;
                 for argument in arguments {
                     args.push(self.query_argument(argument, parameters, calls)?);
                 }
                 self.apply_rows(*function, args, *site, calls)
             }
             Operator::Apply { sources, function } => {
-                let args = self.query_arrays(sources, nodes, whole)?;
+                let args = self.query_arrays(sources, nodes, depends)?;
                 self.apply_rows(*function, args, SiteId([0; 32]), calls)
             }
             Operator::Input { .. }
@@ -847,12 +872,12 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// The rows of each source as one array. Reading the array reads the whole
-    /// list, so it has the label of everything observed so far.
+    /// list, so it has the label of everything that the list depends on.
     fn query_arrays(
         &mut self,
         sources: &[QueryEdge],
         nodes: &[Vec<QueryRow>],
-        whole: &TimedLabel,
+        depends: &[[TimedLabel; 2]],
     ) -> Step<Vec<Datum>> {
         self.reserve_query_values(sources.len(), 64)?;
         sources
@@ -861,13 +886,16 @@ impl<'p> Machine<'p, '_, '_> {
                 let rows = nodes
                     .get(edge.node.0 as usize)
                     .ok_or(RunFault::InvalidPlan)?;
+                let [all, _] = depends
+                    .get(edge.node.0 as usize)
+                    .ok_or(RunFault::InvalidPlan)?;
                 if rows.len() > MAX_ELEMENTS {
                     return Err(RunFault::ResourceLimit.into());
                 }
                 self.reserve_query_values(rows.len(), 64)?;
                 Ok(Datum::new(
                     Value::Array(rows.iter().map(|row| row.record.clone()).collect()),
-                    whole.clone(),
+                    all.clone(),
                 ))
             })
             .collect()
@@ -1832,6 +1860,17 @@ impl OrderPosition<'_> {
             Self::Row(row) => row.id,
             Self::Cursor(cursor) => cursor.id,
         }
+    }
+}
+
+/// Returns the edges whose labels an operator starts with. A list that only a
+/// function reads has a label of its own, and the list that a function gives has
+/// the label of what decided it.
+fn feeds(operator: &Operator) -> Vec<&QueryEdge> {
+    match operator {
+        Operator::Project { from, .. } => vec![from],
+        Operator::Apply { .. } | Operator::ApplyWithArguments { .. } => Vec::new(),
+        operator => inputs(operator),
     }
 }
 

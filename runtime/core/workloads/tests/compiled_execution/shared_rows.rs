@@ -160,7 +160,9 @@ impl List {
             .unwrap()
     }
 
-    /// Compares each row's value and label with the reference interpreter's.
+    /// Compares each row's value and label with the reference interpreter's. The
+    /// label of a whole row is wider here: it has everything that the function of
+    /// the row read (LABEL-118).
     pub(super) fn assert_matches_reference(&mut self) {
         let expected = self.reference().result.unwrap();
         let reference::Value::Array(expected) = &*expected.value else {
@@ -169,7 +171,11 @@ impl List {
         let rows = self.rows();
         assert_eq!(rows.len(), expected.len());
         for (row, expected) in rows.iter().zip(expected) {
-            assert_eq!(&reference_value(row), expected);
+            let mut row = reference_value(row);
+            let wide = self.app.labels.join_ids(&row.label, &expected.label);
+            assert_eq!(wide.unwrap(), row.label);
+            row.label = expected.label.clone();
+            assert_eq!(&row, expected);
         }
     }
 
@@ -410,7 +416,15 @@ fn shared_values_and_their_labels_match_a_calculation_per_row() {
                 continue;
             }
             assert_eq!(rows.collect::<Vec<_>>(), case.shown);
-            assert!(output.rows.iter().all(|row| row.record.label == private));
+            // A row whose condition takes the other arm does not use the value.
+            for row in &output.rows {
+                let label = if shown(&row.record) == "-1" {
+                    &public
+                } else {
+                    &private
+                };
+                assert_eq!(row.record.label, *label, "{}", case.name);
+            }
         }
     }
 }
