@@ -37,6 +37,9 @@ pub(super) struct Demand {
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub waiting: crate::directory::application::Waiting,
     pub position: commonfabric_core_kernel::MemoPosition,
+    /// The labels of the policies in the last projection. They change with the
+    /// people of a role, and that changes no position.
+    pub policies: PlanTable<PolicyId, u32>,
     pub viewer_role: Option<Role>,
     pub role_revision: u64,
     pub links: links::LinkWindow,
@@ -770,6 +773,7 @@ impl Demand {
             controls: Default::default(),
             waiting: Default::default(),
             position: policy.position,
+            policies: policy.bindings.clone(),
             viewer_role: policy.viewer_role,
             role_revision: 0,
             links: Default::default(),

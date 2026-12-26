@@ -1636,6 +1636,38 @@ export default pattern((s:PatternState<State>)=>({
     }
 }
 
+// Only an event that can write the list of a role ends its batch. A message that
+// holds its author does not.
+#[test]
+fn an_event_that_can_change_a_role_ends_its_batch() {
+    use crate::directory::application::inputs::may_change_a_role;
+    let compiled = compile(
+        r#"
+import {handler,pattern,UI,type Confidential,type Default,type PatternState,type Principal,type UserRole} from "@commonfabric/pattern-language";
+type State={bakers:Principal[];title:Default<string,"">;
+ notes:Default<{author:Principal;text:Confidential<string,readonly [UserRole<"bakers">]>}[],[]>};
+const join=handler<void,State>((_,s,{issuer})=>{s.bakers=[...s.bakers,issuer];});
+const rename=handler<void,State>((_,s)=>{s.title="New";});
+const say=handler<void,State>((_,s,{issuer})=>{s.notes.push({author:issuer,text:"Hello"});});
+export const Page=pattern((s:PatternState<State>)=>({join:join(s),rename:rename(s),say:say(s),
+ [UI]:<div>{s.title}{s.notes.map(note=><p>{note.text}</p>)}</div>}));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let relation = lock.relations.active["entry#Page/PerSpace"];
+    let place = FieldUse {
+        relation: RelationId(relation),
+        field: FieldId(lock.fields[&relation].active["bakers"]),
+    };
+    for (name, expected) in [("join", true), ("rename", false), ("say", false)] {
+        let handler = HandlerId(lock.handlers.active[&format!("entry#{name}")]);
+        let ends = may_change_a_role(&plan, handler, |field| field == place);
+        assert_eq!(ends, expected, "{name}");
+        assert!(!may_change_a_role(&plan, handler, |_| false), "{name}");
+    }
+}
+
 /// Compiles a module that needs no import of another module.
 pub(super) fn compile(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
     use commonfabric_core_compiler::{

@@ -450,9 +450,9 @@ A new instance starts with public data only:
   one of its columns has a policy, a scope, a reference, a file or collaborative
   text. Leave the collection out, and add the rows through a verb of the new
   instance in a later event.
-- An input that names the readers of the new instance, as `UserRole<"owner">`
-  uses it, must name at least one person. Otherwise the event is refused with
-  `invalid`.
+- The list for `UserRole<"owner">` can be empty. If the role is the only way
+  to read a value, nobody can read it, even the person who made the instance.
+  Another alternative in the same `AnyOf` can still grant access.
 - A web address that a person typed opens as an outside link only from a field
   that their event wrote, or from a row that it added with `push`. An address in
   an argument or a first row does not open.
@@ -1557,13 +1557,44 @@ For an audience supplied as a principal or roster input named `participants`,
 use `Confidential<string, readonly [UserRole<"participants">]>`.
 Each listed principal can satisfy that clause. Everyone must be able to read who
 is listed, but it does not matter who chose the names. Use `AnyOf` for
-alternatives across several inputs. In a composed instance a committed change to
-the bound `participants: Principal[]` field changes the audience on the next
-snapshot. Restrict who can edit that field. A list inside an unrelated row
-cannot supply this binding. To manage access to a whole room, use a separate
-space and change its membership.
+alternatives across several inputs. To change the audience, update the input
+binding for `participants: Principal[]`. Restrict who can edit that field.
+A list inside an unrelated row cannot supply this binding. To manage access to
+a whole room, use a separate space and change its membership.
+
+If the role is the only way to read a field, an empty list means nobody can
+read it yet. The rest of the instance works as usual. A person with permission
+to write the field can still write it. People who join later can read earlier
+values unless those values have restrictions of their own.
+
+A person who loses the role can no longer read a field that names the role
+alone. That does not hold for every value. A value can keep the people whom a
+role had when the value was written. That happens to an event argument that
+declares readers itself, to what a handler copies or computes from a protected
+field, and to a row that a new instance gets if one clause names both the role
+and `CurrentPrincipal`. Such a value does not open to somebody who comes into the
+list later. If its field also names `CurrentPrincipal` in the same clause, as in
+"the person who writes it or a baker", **somebody who has left the list still
+reads it**. This is a known fault, SIDE-323.
+
+To end somebody's access, store the value in a field whose readers are the role
+alone, `Confidential<string, readonly [UserRole<"participants">]>`, or use a
+separate space and take the person out of it. Neither takes back what they have
+already received. An event argument that only the people of a role may read is
+refused if its sender is not one of them.
+
+An instance that names a role needs a value for that input when it is made. Pass
+an empty list, also if the input has a default.
+
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
+
+When a handler changes the stored `participants` list, open pages gain or
+lose the protected values. The event runs with the people on the list before
+the change. The new list applies to the next event. If the stored list becomes
+private, nobody has the role (SIDE-271). When an instance borrows a collection
+from another instance of the same pattern, each role contains the people who
+have it in both instances.
 
 When a pattern has one editing tier, editors hold `writer` or `owner` and
 read-only viewers hold `reader`. Use `handler<Event, State>` even when only one

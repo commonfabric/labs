@@ -398,6 +398,7 @@ impl Read<'_> {
             expiry,
             // `unchanged` or its caller compares these.
             position: _,
+            policies: _,
             viewer_role: _,
             role_revision: _,
             withdrawn: _,
@@ -670,10 +671,11 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         let historical = mode == ProjectionMode::Historical;
         demand.read = None;
-        if demand.position != self.policy.position {
+        if demand.position != self.policy.position || demand.policies != self.policy.bindings {
             demand.cache.park();
             demand.links = Default::default();
             demand.position = self.policy.position;
+            demand.policies.clone_from(&self.policy.bindings);
         }
         let plan = verified.executable();
         let expiry = demand.period_end(plan, self.policy.time);
@@ -1583,6 +1585,9 @@ impl ExecSpaceCore {
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !plan.interface.field_scopes.is_empty()
             || !current.controls.is_empty()
+            // The old rows would be read with the people of today, so nothing
+            // would tell the page to drop what its reader may not read any more.
+            || crate::directory::application::inputs::uses_roles(plan)
         {
             return Err("Subscription requires a fresh baseline".into());
         }

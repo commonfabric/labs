@@ -921,7 +921,7 @@ impl Live {
         let mut certificates = Vec::new();
         // Directory instances can receive an event before any subscription.
         if branch.is_none() {
-            let labels = LabelStore::open(self.core.store())?;
+            let mut labels = LabelStore::open(self.core.store())?;
             for label in crate::exec_core::certification_labels(&installed.plan, actor)
                 .chain(crate::exec_core::principal_labels(actor))
                 .chain(
@@ -933,7 +933,12 @@ impl Live {
                     certificates.push(label);
                 }
             }
-            certificates.extend(self.missing_audiences(actor, instance, &installed, &labels)?);
+            certificates.extend(self.missing_audiences(
+                actor,
+                instance,
+                &installed,
+                &mut labels,
+            )?);
         }
         let home = installed.plan.reads_home();
         let bound = peer.verified.write_bound();
@@ -1682,6 +1687,13 @@ impl Live {
                 outcome
             }
         };
+        // The event can have changed the people of a role.
+        if changed
+            && super::inputs::uses_roles(&installed.plan)
+            && let Some(present) = self.instance_plan(peer, instance, branch)
+        {
+            self = self.prepare_actor(actor, instance, &present, settings)?;
+        }
         if staged_issues && frames.is_empty() {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
@@ -6037,9 +6049,11 @@ impl super::Worker {
         }
         // A role can name other people here than it did on the branch.
         if !installed.plan.policies.is_empty() {
-            let bindings = store.read(|s| s.bindings(id))?;
             let mut labels = LabelStore::open(store).map_err(|_| unlabeled())?;
-            let missing = super::unregistered_audiences(&installed.plan, &bindings, actor, &labels)
+            let roles =
+                store.read(|s| super::stored_roles(s, &self.plans, &installed, id, &mut labels))?;
+            let roles = super::inputs::people(roles);
+            let missing = super::unregistered_audiences(&installed.plan, &roles, actor, &labels)
                 .map_err(|_| unlabeled())?;
             if !missing.is_empty() {
                 labels

@@ -747,9 +747,9 @@ ada.sends(main.open,{{text:"Late"}}){steps}"#
     }
 }
 
-// A server refuses the same creation.
+// A server makes the same instance. Nobody reads its text yet.
 #[test]
-fn a_creation_that_names_no_reader_is_refused() {
+fn a_creation_can_name_a_list_without_readers() {
     let main = r#"import {handler, pattern, UI, type Confidential, type Default, type InstanceRef, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
 type Letter = { readers: Principal[]; text: Confidential<string, readonly [UserRole<"readers">]> };
 type Card = { title: string };
@@ -766,10 +766,10 @@ export const letters = test("letters", t => {
   const ada = t.owner("Ada");
   const app = App({});
   return [
-    ada.sends(app.write, { alone: true }).refused("invalid"),
-    ada.sees(app.titles, []),
-    ada.sends(app.write, { alone: false }),
+    ada.sends(app.write, { alone: true }),
     ada.sees(app.titles, ["Letter"]),
+    ada.sends(app.write, { alone: false }),
+    ada.sees(app.titles, ["Letter", "Letter"]),
   ];
 });"#;
     let report = list_test(main, tests);

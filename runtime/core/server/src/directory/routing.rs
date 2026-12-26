@@ -6167,6 +6167,17 @@ impl Live {
                 }
             }
         }
+        match &publication {
+            Publication::Application(instance, destination, ..) if changed => {
+                let instances: Vec<_> = [*instance].into_iter().chain(*destination).collect();
+                self.prepare_subscribers(Some(&instances), branch)?;
+            }
+            Publication::Rebind(instance) if changed => {
+                self.prepare_subscribers(Some(&[*instance]), None)?;
+            }
+            Publication::Merge if changed => self.prepare_subscribers(None, None)?,
+            _ => {}
+        }
         if changed {
             let before = self.subscribers.len();
             let mut subscribers = std::mem::take(&mut self.subscribers);

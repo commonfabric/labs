@@ -30,18 +30,20 @@ pub(super) fn definition(number: u32) -> Definition {
 pub(super) type Rows = BTreeMap<[u8; 32], Element>;
 
 pub(super) fn load(store: &Store, number: u32) -> Result<Rows> {
+    store.read(|s| load_in(s, number))
+}
+
+pub(super) fn load_in(s: &Snapshot<'_>, number: u32) -> Result<Rows> {
     let def = definition(number);
-    store.read(|s| {
-        let mut rows = Rows::new();
-        if s.kept_ready(&def)? {
-            for (id, _) in s.kept_contents(&def)? {
-                if let Some(row) = s.kept_get(&def, Id::from_bytes(id))? {
-                    rows.insert(id, row);
-                }
+    let mut rows = Rows::new();
+    if s.kept_ready(&def)? {
+        for (id, _) in s.kept_contents(&def)? {
+            if let Some(row) = s.kept_get(&def, Id::from_bytes(id))? {
+                rows.insert(id, row);
             }
         }
-        Ok(rows)
-    })
+    }
+    Ok(rows)
 }
 
 pub(super) fn row(id: [u8; 32], position: u64, value: Value) -> Element {

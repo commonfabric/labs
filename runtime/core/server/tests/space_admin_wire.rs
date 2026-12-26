@@ -6638,12 +6638,16 @@ mod cross_space_verbs;
 
 #[path = "support/absent_instances.rs"]
 mod absent_instances;
+#[path = "support/edited_roles.rs"]
+mod edited_roles;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
 #[path = "support/given_records.rs"]
 mod given_records;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+#[path = "support/named_readers.rs"]
+mod named_readers;
 #[path = "support/older_fields.rs"]
 mod older_fields;
 #[path = "support/older_indexes.rs"]
@@ -6668,6 +6672,8 @@ mod refused_plans;
 mod removed_instances;
 #[path = "support/removed_patterns.rs"]
 mod removed_patterns;
+#[path = "support/roles.rs"]
+mod roles;
 #[path = "support/root_upgrades.rs"]
 mod root_upgrades;
 #[path = "support/saved_types.rs"]

@@ -237,7 +237,7 @@ impl PathReader<'_> {
             return Ok(None);
         };
         let class = edge.map_or(0, |(_, class, _)| class);
-        let label = self.delegate_label(store, hash, plan, input, &bindings, class)?;
+        let label = self.delegate_label(store, (id, hash), plan, input, &bindings, class)?;
         Ok(label.map(|(label, follows)| {
             let next = edge.filter(|(.., known)| *known && follows);
             (label, next.map(|(instance, ..)| instance), follows)
@@ -247,7 +247,7 @@ impl PathReader<'_> {
     fn delegate_label(
         &self,
         store: &Store,
-        hash: PlanHash,
+        (id, hash): (Identifier, PlanHash),
         plan: &ExecutablePlan,
         input: InputId,
         bindings: &BTreeMap<InputId, Binding>,
@@ -257,9 +257,10 @@ impl PathReader<'_> {
             directory::application::{input_columns, inputs},
             exec_core::install::installed_lock,
         };
-        // Only a plan with policies needs its lock, which tells the column.
-        let policies = if plan.policies.is_empty() {
-            vec![]
+        // Use the same lock for the protected column and the lists that name its
+        // readers. A save and a release can have different locks for one plan.
+        let (policies, lock) = if plan.policies.is_empty() {
+            (vec![], None)
         } else {
             let Some(lock) = installed_lock(store, hash)? else {
                 return Ok(None);
@@ -269,12 +270,13 @@ impl PathReader<'_> {
             let Some(policies) = inputs::policies(plan, column) else {
                 return Ok(None);
             };
-            policies
+            (policies, Some(lock))
         };
         if class == 0 && policies.is_empty() {
             return Ok(Some((Label::default(), true)));
         }
         let mut labels = LabelStore::open(store)?;
+        let executable = plan;
         let roles = store.read(|s| {
             let plan = |hash| {
                 let bytes = s.plan_bytes(hash)?;
@@ -283,9 +285,13 @@ impl PathReader<'_> {
                     None => declared(hash, &bytes),
                 }))
             };
-            inputs::policy_roles(s, &mut labels, &policies, bindings, plan)
+            let id = Id::from_bytes(id);
+            let lenders = inputs::lenders(executable, bindings);
+            let present =
+                inputs::Present::stored(s, executable, lock.as_ref(), id, bindings, &lenders)?;
+            inputs::policy_roles(s, &mut labels, &policies, bindings, &present, plan)
         })?;
-        Ok(roles.and_then(|roles| self.input_label(&policies, &roles, class, &labels)))
+        Ok(self.input_label(&policies, &inputs::people(roles), class, &labels))
     }
 }
 
