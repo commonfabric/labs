@@ -261,9 +261,14 @@ Checks run in four places:
   that flowed into the field, by the specification's transition rules, in
   the kernel. It is never set from the acting principal alone.
 - **LABEL-72.** One function computes the label of a read from the
-  components of the row header, and every path that reads a row uses it: a
-  lookup by reference, a scan, a window, a binding, a mirror, and a rule. A
-  declared label that is tightened applies to rows already stored.
+  components of the row header and the declarations of the installed plan,
+  and every path that reads a row uses it: a lookup by reference, a scan, a
+  window, a search, a binding, an export, a branch, a mirror, a rule, and a
+  read from another space. So a declared label that is tightened applies to
+  rows already stored, and the update that tightens it writes nothing into
+  them. In a declaration, the current principal is whoever reads. A rule
+  that names it therefore closes a row only if a value of the row brought a
+  label.
 - **LABEL-73.** Every path that writes passes the same admission: a
   handler's write, a statement, a rule's write, a migration, an undo, and a
   merge.
@@ -704,7 +709,10 @@ timing the engine reports, and an audit record.
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
-  observations.
+  observations. For each collection the viewer reads, the states agree
+  on whether anything is withheld. A strict refusal or a collection's
+  declared `skip` can reveal that fact (REPLICA-10). Which rows, how many
+  and what they contain remain hidden.
 
 ### Projections
 
@@ -802,8 +810,9 @@ timing the engine reports, and an audit record.
 - **LABEL-85.** A withheld contributor refuses a strict read also when the
   viewer may not know that it exists (LABEL-39). The refusal tells the
   viewer that something is withheld and no more, which §8.17.2 accepts. A
-  filter that a request supplies cannot change whether a row the viewer may
-  not know of causes a refusal.
+  collection that declares `skip` can still be listed. A filter that a
+  request supplies cannot change whether a row the viewer may not know of
+  causes a refusal.
 
 ### Writes through a reference
 
@@ -1135,9 +1144,10 @@ D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
   well. A caller at a lower class sees the same result whether or not a
   claim at a higher class was consumed.
 - **T-LABEL-24. Every path.** One row is read by reference, by a scan, in a
-  window, through a binding, and by a rule, and each gives the same
-  decision for the same viewer. After its declared label is tightened, each
-  gives the tightened decision. One write is attempted as a handler's
+  window, in a search, through a binding, on a branch, by a rule, and from
+  another space, and each gives the same decision for the same viewer. After
+  its declared label is tightened, each gives the tightened decision, and
+  the row's stored labels are the same as before. One write is attempted as a handler's
   write, a statement, a rule's write, and a migration, and each passes the
   same admission.
 - **T-LABEL-25. Sequences.** In paired worlds that differ only in

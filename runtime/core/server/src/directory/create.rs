@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -1799,14 +1799,14 @@ pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     let tree = root.join("data");
     // An earlier removal can have failed.
     if moved.try_exists()? {
-        fs::remove_dir_all(&moved)?;
+        remove_tree(&moved)?;
         File::open(&tree)?.sync_all()?;
     }
     if path.try_exists()? {
         fs::rename(&path, &moved)?;
         File::open(path.parent().unwrap())?.sync_all()?;
         File::open(&tree)?.sync_all()?;
-        fs::remove_dir_all(&moved)?;
+        remove_tree(&moved)?;
         File::open(&tree)?.sync_all()?;
     }
     Ok(())
@@ -1826,12 +1826,35 @@ fn remove_moved(root: &Path) -> HostResult<()> {
     for entry in fs::read_dir(&tree)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(MOVED) {
-            fs::remove_dir_all(entry.path())?;
+            remove_tree(&entry.path())?;
             File::open(&tree)?.sync_all()?;
         }
     }
     Ok(())
 }
+
+/// Removes a directory that has moved away, with its files. An open that found
+/// the directory before the move can make its file after the removal has listed
+/// the others, and the directory is then not empty. Another pass removes such a
+/// file. No later open finds the directory, so few files can come.
+fn remove_tree(path: &Path) -> io::Result<()> {
+    remove_in_passes(|| fs::remove_dir_all(path))
+}
+
+/// Calls `remove` again while it finds the directory not empty at its end. The
+/// last pass returns that error.
+fn remove_in_passes(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for _ in 1..REMOVAL_PASSES {
+        match remove() {
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            result => return result,
+        }
+    }
+    remove()
+}
+
+/// How often the removal of a directory runs at most.
+const REMOVAL_PASSES: usize = 8;
 
 /// Rewinds the rows in `id`'s files under `root`, the server's root or one
 /// of the space's own, to their state as of `target_ms`
@@ -3426,7 +3449,7 @@ async fn a_trim_waits_for_a_quiet_space_but_not_for_ever() -> HostResult<()> {
 #[tokio::test]
 async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult<()> {
     use commonfabric_core_store::{
-        binding::WAL_PAGE_BOUND,
+        binding::COMMIT_PAGES,
         events::reserved_bound,
         search::{Document, Index, RowKey},
     };
@@ -3450,8 +3473,7 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                 let (mut store, resume) = live.core.pause_rows()?;
                 let index = Index { id: 1, fields: 1 };
                 store.write(|w| w.create_text_index(index))?;
-                for position in 0_u64.. {
-                    assert!(position < WAL_PAGE_BOUND, "WAL did not reach high water");
+                for position in 0_u64..64 {
                     let key = RowKey {
                         relation: 1,
                         id: position.to_be_bytes().to_vec(),
@@ -3465,14 +3487,16 @@ async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult
                         fields: &["message".into()],
                         tested: &[],
                     };
-                    match store.write(|w| w.change_text_index(index, None, Some(&row))) {
-                        Err(StoreError::CheckpointBusy) => break,
-                        result => result?,
-                    }
+                    store.write(|w| w.change_text_index(index, None, Some(&row)))?;
                 }
                 assert!(store.text_maintenance_pending());
-                // Merge steps have the larger WAL limits of bulk commits.
-                store.fill_wal_for_test()?;
+                store.fill_wal_for_test(2 * COMMIT_PAGES as u32)?;
+                // The merge itself has to find the full log, and not a copy.
+                let (done, copied) = mpsc::channel();
+                store.copy_log(move |_| {
+                    let _ = done.send(());
+                })?;
+                copied.recv_timeout(Duration::from_secs(30))?;
                 live.core = resume(store)?;
                 Ok(live)
             })
@@ -3579,6 +3603,57 @@ fn the_files_of_a_space_go_while_others_open_its_database() -> HostResult<()> {
     })?;
     assert!(!data.exists());
     assert!(!moved_data(dir.path(), id).exists());
+    Ok(())
+}
+
+/// Every early pass here removes the files that it has listed, and another file
+/// arrives before it removes the directory.
+#[test]
+fn a_directory_goes_although_files_arrive_during_its_removal() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let remove = |late_files: usize| -> HostResult<(io::Result<()>, usize, bool)> {
+        let moved = dir.path().join("moved");
+        fs::create_dir_all(&moved)?;
+        File::create(moved.join("space.sqlite"))?;
+        let mut passes = 0;
+        let removed = remove_in_passes(|| {
+            passes += 1;
+            if passes > late_files {
+                return fs::remove_dir_all(&moved);
+            }
+            for file in fs::read_dir(&moved)? {
+                fs::remove_file(file?.path())?;
+            }
+            File::create(moved.join("space.sqlite-shm"))?;
+            fs::remove_dir(&moved)
+        });
+        Ok((removed, passes, moved.exists()))
+    };
+    let (removed, passes, left) = remove(2)?;
+    removed?;
+    assert_eq!((passes, left), (3, false));
+
+    // Files that never stop arriving end the removal with an error.
+    let (removed, passes, left) = remove(usize::MAX)?;
+    assert_eq!(
+        removed.unwrap_err().kind(),
+        io::ErrorKind::DirectoryNotEmpty
+    );
+    assert_eq!((passes, left), (REMOVAL_PASSES, true));
+    Ok(())
+}
+
+/// Another pass would not help against any other error.
+#[test]
+fn a_removal_stops_at_an_error_that_no_late_file_causes() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let mut passes = 0;
+    let removed = remove_in_passes(|| {
+        passes += 1;
+        fs::remove_dir_all(dir.path().join("missing"))
+    });
+    assert_eq!(removed.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(passes, 1);
     Ok(())
 }
 

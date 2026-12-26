@@ -2,6 +2,8 @@
 //! checked projections and durable receipts cross the socket boundary.
 
 mod compose;
+#[cfg(feature = "measure")]
+pub use compose::COMPOSITIONS;
 pub use compose::Child;
 pub(in crate::directory) use compose::{Attempt, Blocked, Ended};
 pub(crate) use compose::{
@@ -19,6 +21,7 @@ mod event;
 pub(super) use event::calls::{Answer, Delivered, Delivery};
 pub(crate) mod exports;
 mod member;
+pub(crate) mod owner_readers;
 pub(super) use member::Members;
 mod root;
 pub(super) use root::event_reads_home;
@@ -456,12 +459,19 @@ impl Worker {
         &mut self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<Option<super::restore::Passive>> {
-        core.maintain_text_indexes()?;
+        // While the log is copied, merges would fill the room in it that small
+        // commits have, and a reservation would wait for the copy in this turn.
+        let store = core.store();
+        if store.is_copying_log() && (self.low_ingress() || store.log_is_full()?) {
+            return Err(commonfabric_core_store::binding::Error::CheckpointBusy.into());
+        }
+        // A merge can start a copy, so the reservation goes first.
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::IngressReplenished);
         }
+        core.maintain_text_indexes()?;
         if let Some(journal) = &mut self.journal
             && journal.needs_maintenance()
         {
@@ -1226,22 +1236,85 @@ impl Execution<'_> {
                 });
             }
         };
+        // The plan that another instance runs, for the rules that it declares.
+        let declared = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>, hash| {
+            let bytes = snapshot.plan_bytes(hash)?;
+            let plans = &self.application.plans;
+            commonfabric_core_store::binding::Result::Ok(
+                bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)),
+            )
+        };
+        // The readers that the owner of a relation declares and the plan that this
+        // projection evaluates does not.
+        let owner_readers = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+                             owner: &commonfabric_core_store::instances::Instance,
+                             relation| {
+            let readers = owner_readers::OwnerReaders::resolve(
+                (snapshot, self.core),
+                &self.application.plans,
+                owner,
+                relation,
+                (installed.hash, plan),
+                &did(&actor.0),
+                &store,
+            )?;
+            commonfabric_core_store::binding::Result::Ok(
+                Some(readers).filter(|readers| !readers.is_empty()),
+            )
+        };
         let mut dependencies = Dependencies {
             read: Default::default(),
             application: self.application,
         };
         let mut borrowed = std::collections::BTreeSet::new();
+        let mut restricted = BTreeMap::new();
         let mut member_branch = None;
         let mut branch_keys = None;
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
         let mut pending_windows = Vec::new();
+        let text_edits = named.as_ref().is_none_or(|n| n.text_edits);
+        let position_relations = if named.is_some()
+            && installed.branch.is_none()
+            && historical.is_none()
+            && crate::exec_core::collaborative::enabled(plan)
+        {
+            reader
+                .read(|s| {
+                    commonfabric_core_store::sequencer::text::position_relations(
+                        s,
+                        plan.header.lineage,
+                        plan.relations.keys().copied(),
+                    )
+                })
+                .ok()?
+        } else {
+            Default::default()
+        };
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
         let mut loaded = None;
 
         let (bindings, positions) = if let Some((view, image)) = &installed.branch {
+            // A branch keeps the version that it was made with. Its rows are
+            // also under the labels of the version that the instance runs now
+            // (LIFE-100).
+            restricted = reader
+                .read(|snapshot| {
+                    let mut restricted = BTreeMap::new();
+                    if let Some(owner) = snapshot.instance(Id::from_bytes(instance))? {
+                        for (&relation, def) in &plan.relations {
+                            if def.scope != Scope::PerSession
+                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                            {
+                                restricted.insert(relation, readers);
+                            }
+                        }
+                    }
+                    Ok(restricted)
+                })
+                .ok()?;
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
             let mut base = reader
@@ -1333,6 +1406,7 @@ impl Execution<'_> {
                 if !other_owners.is_empty() {
                     return None;
                 }
+                named.include_positions(&position_relations);
                 let mut load = cursor::loaded(
                     plan,
                     installed.lock.as_deref(),
@@ -1420,6 +1494,11 @@ impl Execution<'_> {
                         if let Some(id) = collection {
                             dependencies.insert(id);
                             borrowed.insert(relation);
+                            if let Some(owner) = snapshot.instance(Id::from_bytes(id))?
+                                && let Some(readers) = owner_readers(snapshot, &owner, relation)?
+                            {
+                                restricted.insert(relation, readers);
+                            }
                         }
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
@@ -1640,11 +1719,7 @@ impl Execution<'_> {
                 }
                 let reference = reader
                     .read(|snapshot| {
-                        let plan = |hash| {
-                            let bytes = snapshot.plan_bytes(hash)?;
-                            let plans = &self.application.plans;
-                            Ok(bytes.and_then(|b| plans.declared_in_snapshot(hash, &b)))
-                        };
+                        let plan = |hash| declared(snapshot, hash);
                         inputs::reference(snapshot, &mut store, binding, plan, |id| {
                             live.core.live_instance(id)
                         })
@@ -1864,7 +1939,21 @@ impl Execution<'_> {
                 .read(|s| {
                     // A release can introduce a relation that has no table yet.
                     let stored = s.relations();
-                    loaded.include_references(&mut rows, |relation, id| {
+                    let positions = |current: &ConfirmedRow| {
+                        if !position_relations.contains(&current.relation) {
+                            return Ok(Vec::new());
+                        }
+                        let key = RelationKey {
+                            lineage: plan.header.lineage,
+                            relation: current.relation,
+                        };
+                        commonfabric_core_store::sequencer::text::position_neighbors(
+                            s,
+                            key,
+                            current.row.id,
+                        )
+                    };
+                    loaded.include_references(&mut rows, positions, |relation, id| {
                         let key = RelationKey {
                             lineage: plan.header.lineage,
                             relation,
@@ -1893,7 +1982,7 @@ impl Execution<'_> {
             }
         }
         reader
-            .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
+            .read(|s| layout::fit_earlier_plan(plan, s, &mut rows))
             .ok()?;
         if configured || installed.branch.is_some() {
             crate::exec_core::columns::defaults(plan, &mut rows).ok()?;
@@ -1925,7 +2014,10 @@ impl Execution<'_> {
             }
         }
         let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
-            bindings::local_rows(plan, &policy, &rows, |_| true)
+            // The choice of rows for prediction knows only the labels of `plan`.
+            bindings::local_rows(plan, &policy, &rows, |entry| {
+                !restricted.contains_key(&entry.relation)
+            })
         } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
             // Pin candidates before materialization consumes the page. The
             // checked page then says which of them the viewer gets.
@@ -2092,6 +2184,7 @@ impl Execution<'_> {
         let mut preview_rows = None;
         if let Some(capture) = &self.capture
             && references.is_empty()
+            && restricted.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -2127,6 +2220,7 @@ impl Execution<'_> {
             && self.application.directory.strong_count() > 0
             && delegated.is_none()
             && references.is_empty()
+            && restricted.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -2159,6 +2253,9 @@ impl Execution<'_> {
         } else {
             let mut world = client::materialize(&policy, plan, rows, labels, &classes).ok()?;
             inputs::apply_references(plan, &references, &did(&actor.0), &mut world, labels)?;
+            for (&relation, readers) in &restricted {
+                readers.restrict(relation, &mut world, labels)?;
+            }
             world.issue_instance = Some(Id::from_bytes(instance));
             for (relation, id) in grouped_labels {
                 let value = labels
@@ -2183,24 +2280,39 @@ impl Execution<'_> {
             }
             inputs::attach(plan, &policy, &mut world)?;
             if installed.branch.is_none() {
-                use commonfabric_core_store::sequencer::text;
-                for ((row, column), history) in &mut world.text {
-                    let field = text::Field {
-                        relation: RelationKey {
-                            lineage: plan.header.lineage,
-                            relation: row.relation,
-                        },
-                        row: *row.id.as_bytes(),
-                        field: column.0,
-                    };
-                    history.floor = reader.read(|s| text::floor(s, field)).ok()?;
-                    history.edits = reader
-                        .read(|s| text::since(s, field, history.floor))
-                        .ok()?
-                        .ok()?
-                        .into_iter()
-                        .map(|e| e.edit)
-                        .collect();
+                use crate::exec_core::collaborative;
+                let mut timed = None;
+                let fields: Vec<_> = world.text.keys().cloned().collect();
+                for key in fields {
+                    let field = collaborative::field(plan, &key);
+                    if external_fields.contains(&FieldUse {
+                        relation: key.0.relation,
+                        field: key.1,
+                    }) || borrowed.contains(&key.0.relation)
+                    {
+                        continue;
+                    }
+                    if historical.is_some() {
+                        // A signed page holds its own offsets. Current positions
+                        // can refer to rows outside its historical image.
+                        let state = reader
+                            .read(|s| {
+                                commonfabric_core_exec::runtime::collaborative::durable::load(
+                                    s, field, text_edits,
+                                )
+                            })
+                            .ok()?;
+                        world.text.insert(key, state);
+                    } else {
+                        reader
+                            .read(|s| {
+                                collaborative::restore_field(
+                                    &mut world, plan, &store, s, field, labels, &mut timed,
+                                    text_edits,
+                                )
+                            })
+                            .ok()?;
+                    }
                 }
             }
             crate::exec_core::composition::Frame::prepare(plan, &mut world, labels).ok()?;
@@ -2342,6 +2454,9 @@ impl Execution<'_> {
                 }
                 for reference in references.values() {
                     admitted(&reference.label(&did(&actor.0))?)?;
+                }
+                for label in restricted.values().flat_map(|readers| readers.labels()) {
+                    admitted(&label.clone().try_into().ok()?)?;
                 }
                 let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
                 policy.access.facts.push(fact.clone());

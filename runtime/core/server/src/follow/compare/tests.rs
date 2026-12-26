@@ -231,3 +231,6 @@ async fn a_release_names_the_compiler_of_a_server_that_gives_its_plan() {
     host.wait_for_compiler(automatic, plan, &version).await;
     host.stop().await;
 }
+
+#[path = "tests/privacy.rs"]
+mod privacy;

@@ -95,6 +95,18 @@ impl DirectoryInputs {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn invalidate_inputs(&mut self) {
+        self.references = None;
+    }
+
+    /// Whether a singleton can be reconstructed from stored values and
+    /// plan defaults alone. A supplied or linked input needs the server.
+    pub(super) fn unbound_fields(&self) -> bool {
+        self.bindings.as_ref().is_some_and(BTreeMap::is_empty)
+            && self.references.as_ref().is_some_and(|refs| refs.is_empty())
+    }
+
     /// A borrowed collection belongs to the supplying instance.
     pub(super) fn collection_instance(&self, relation: RelationId) -> [u8; 32] {
         self.borrowed
