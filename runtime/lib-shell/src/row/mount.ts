@@ -4,12 +4,14 @@
  */
 
 import {
+  changedReview,
   componentBindings,
   decodeClientMessage,
   DeploymentUnavailable,
   type EndSession,
   fileSession,
   FrameReader,
+  isUnseenReview,
   openWorkerCore,
   type Reason,
   type RendererOptions,
@@ -64,6 +66,14 @@ export type {
   PersonState,
 } from "../../../client/src/bindings/people.ts";
 
+/** Shortens a value to what fits into a message. */
+function excerpt(value: string) {
+  const letters = [...value.trim().replace(/\s+/g, " ")];
+  return letters.length > 60
+    ? letters.slice(0, 59).join("") + "…"
+    : letters.join("");
+}
+
 /** Says who may do what a role is needed for. */
 const holders = {
   sender: "Only members of this space can do this.",
@@ -78,8 +88,22 @@ const sessions = {
   scope: "The access that this session was given does not cover this action.",
 };
 
-/** Only public handler text carries displayable detail. */
+/**
+ * Says why an action was refused. From the server, only the public text of a
+ * handler and the name of a limit are shown. A value that a person could not
+ * see comes from their own page, which already holds it.
+ */
 export function refusalMessage(reason: Reason): string {
+  if (reason === changedReview) {
+    return "The page changed while you pressed. Look again and press once more.";
+  }
+  if (isUnseenReview(reason)) {
+    const value = excerpt(reason.value ?? "");
+    const part = value ? `“${value}”` : "a part of this control";
+    return reason.unseen === "covered"
+      ? `Nothing happened, because ${part} is hidden or hard to read. Your press would confirm it.`
+      : `Nothing happened, because ${part} was out of view. Look at it and press once more.`;
+  }
   switch (reason.class) {
     case "handler":
       return reason.detail || "The pattern refused this action.";

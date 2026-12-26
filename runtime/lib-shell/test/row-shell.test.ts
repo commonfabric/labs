@@ -1,6 +1,6 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../client/src/host/pending-events.ts";
-import { changedReview } from "@commonfabric/client";
+import { changedReview, type UnseenReview } from "@commonfabric/client";
 import { holderLocation, refusalMessage } from "../src/row/mount.ts";
 import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
@@ -362,9 +362,26 @@ function first(generation: bigint, subId = 1): FirstMessage {
   };
 }
 
+const unseen = (unseen: UnseenReview["unseen"], value?: string) =>
+  ({ class: "evidence", unseen, value }) satisfies UnseenReview;
+
 describe("Compiled-row shell", () => {
   it("explains a changed page and keeps server guard details private", () => {
     expect(refusalMessage(changedReview)).toBe(
+      "The page changed while you pressed. Look again and press once more.",
+    );
+    expect(refusalMessage(unseen("covered"))).toBe(
+      "Nothing happened, because a part of this control is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("covered", " 20 euros\n to Ana "))).toBe(
+      "Nothing happened, because “20 euros to Ana” is hidden or hard to read. Your press would confirm it.",
+    );
+    expect(refusalMessage(unseen("away", "a".repeat(80)))).toBe(
+      `Nothing happened, because “${
+        "a".repeat(59)
+      }…” was out of view. Look at it and press once more.`,
+    );
+    expect(refusalMessage({ class: "evidence" })).toBe(
       "The page changed before this action arrived. Check the page and try again.",
     );
     expect(refusalMessage({ class: "guard", detail: "private" })).toBe(
