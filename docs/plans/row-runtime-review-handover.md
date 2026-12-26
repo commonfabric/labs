@@ -28,9 +28,9 @@ They are in the worktree `row-runtime-review-strategy-413f72`, under
 - `rows/*.jsonl` and `checks.json`: the list of findings. `python3
   build_ledger.py` checks and counts them. `checks.json` wins over the rows, so
   change both.
-- Counts: 659 open, 421 fixed, 83 partial, 68 moot, 29 wrong, 14 by design, 4
-  unclear, 2 declined. By severity: 54 high, 312 medium, 353 low.
-- The next free numbers are SIDE-553 and SHOW-69.
+- Counts: 660 open, 421 fixed, 83 partial, 68 moot, 29 wrong, 14 by design, 4
+  unclear, 2 declined. By severity: 55 high, 312 medium, 353 low.
+- The next free numbers are SIDE-554 and SHOW-69.
 
 Keep the list and the report out of public places. A few findings are to stay out
 of public text until they are repaired; the rows say which.
