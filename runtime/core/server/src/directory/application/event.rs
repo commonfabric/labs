@@ -145,6 +145,20 @@ impl super::Worker {
     }
 }
 
+/// Whether a batch changed only rows that belong to the person who acted. A row
+/// of a relation that the plan does not know can belong to anybody.
+fn changes_one_person(report: &BatchReport, plan: &ExecutablePlan) -> bool {
+    !report.wal_retried
+        && report.removed.is_empty()
+        && report.outbox.is_empty()
+        && report.rule_firings.is_empty()
+        && report.changed.iter().all(|(key, _)| {
+            let relation = plan.relations.get(&key.relation);
+            key.lineage == plan.header.lineage
+                && relation.is_some_and(|relation| relation.scope == Scope::PerUser)
+        })
+}
+
 impl Live {
     fn local_setter_rows(
         &self,
@@ -1095,6 +1109,7 @@ impl Live {
         let mut changed = false;
         let mut origin = DeliveryOrigin::Other;
         let mut session_changed = false;
+        let mut personal = false;
         let mut returned = None;
         let mut left = None;
         let mut frames = BTreeMap::new();
@@ -1581,6 +1596,10 @@ impl Live {
                         };
                         self.application.pending |= !report.outbox.is_empty();
                         changed = !report.changed.is_empty();
+                        personal = resume_rows.is_some()
+                            && destination.is_none_or(|id| id == instance)
+                            && !consumes_claim
+                            && changes_one_person(&report, &installed.plan);
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
                         if applied {
@@ -1667,6 +1686,7 @@ impl Live {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
+            personal &= !issued;
             if issued {
                 origin = DeliveryOrigin::Other;
             }
@@ -1683,7 +1703,13 @@ impl Live {
             self.open_reply(peer, &mut outcome);
         }
         let publication = if changed {
-            Some(Publication::Application(instance, destination, origin))
+            let person = personal.then_some(actor);
+            Some(Publication::Application(
+                instance,
+                destination,
+                origin,
+                person,
+            ))
         } else if session_changed {
             Some(Publication::Session(instance, origin))
         } else {
@@ -1724,6 +1750,7 @@ impl Live {
                         instance,
                         None,
                         DeliveryOrigin::Other,
+                        None,
                     )),
                 ));
             }
@@ -2636,8 +2663,19 @@ impl Execution<'_> {
             };
             argument.and_then(|argument| {
                 let ty = definition.argument_row_type;
-                let targets = client::event_relations(plan, ty, argument)?;
-                super::cursor::handler(plan, handler, targets)
+                let mut rows = std::collections::BTreeSet::new();
+                client::visit_event_rows(plan, ty, argument, |row| {
+                    rows.insert(*row.id.as_bytes());
+                })?;
+                // A control can belong to a row that its argument omits.
+                // Its ID alone gives no relation to load for may_name_owner.
+                if let Input::Verb(_, message, ..) = input
+                    && let Some(owner) = message.owning_row.as_deref()
+                    && !rows.contains(owner)
+                {
+                    return None;
+                }
+                super::cursor::handler(plan, handler, rows)
             })
         };
         let mut projection = match direct {
@@ -4950,7 +4988,7 @@ impl Live {
                     frames,
                     true,
                     None,
-                    Publication::Application(target.instance, None, DeliveryOrigin::Other),
+                    Publication::Application(target.instance, None, DeliveryOrigin::Other, None),
                 )?;
             }
         }
@@ -6151,7 +6189,17 @@ impl Live {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }
-        let projection = self.projection(peer, instance, installed, false)?;
+        // The mounted views and their input bindings identify the session
+        // fields. A refresh neither selects a list row nor reads its values.
+        let projection = self.execution().project_with(
+            peer.session.principal,
+            Some(peer),
+            instance,
+            installed,
+            false,
+            &mut commonfabric_core_kernel::LabelDictionary::new(),
+            Some(super::cursor::Named::rows(Default::default())),
+        )?;
         let plan = &installed.plan;
         let controllers = self
             .subscribers

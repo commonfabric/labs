@@ -4527,7 +4527,6 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.
 
 #[test]
 fn rows_share_a_variable_that_no_row_changes() {
-    use commonfabric_core_ir::plan::{Operation, Operator, QueryArgument};
     let source = r#"
 import {pattern,UI,type PatternState} from "@commonfabric/pattern-language";
 interface Item { n:number }
@@ -4536,7 +4535,7 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
     VARIABLE
     return <li>{x.n>1 ? total : 0}</li>;
 })}</ul>}));"#;
-    for (variable, passed) in [
+    for (variable, shared) in [
         ("let total=s.parts.filter(p=>p.n>1).length;", true),
         (
             "let own=x.n; let total=s.parts.filter(p=>p.n>own).length;",
@@ -4545,17 +4544,7 @@ export const App=pattern((s:PatternState<Input>)=>({[UI]:<ul>{s.xs.map(x=>{
         ("let total=s.parts.filter(p=>p.n>x.n).length;", false),
     ] {
         let (_, plan) = accepted(&request(&source.replace("VARIABLE", variable)));
-        let nodes = plan.queries.values().flat_map(|query| &query.nodes);
-        let shared = nodes.filter_map(|node| match &node.operator {
-            Operator::Project { arguments, .. } => QueryArgument::shared_function(arguments),
-            _ => None,
-        });
-        // The shared function returns the variable to every row.
-        let returned = shared.map(|id| &plan.functions[id.0 as usize].body.instructions);
-        let returned = returned
-            .flatten()
-            .any(|ins| matches!(ins.operation, Operation::LocalGet { .. }));
-        assert_eq!(returned, passed, "{variable}");
+        assert_eq!(shared_parameters(&plan).is_some(), shared, "{variable}");
     }
 }
 

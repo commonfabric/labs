@@ -13,6 +13,8 @@ pub(super) struct Demand {
     pub mounted: BTreeSet<ViewId>,
     // Only a selected arm in the renderer's checked walk needs these collections.
     pub deferred: BTreeMap<ViewId, BTreeSet<RelationId>>,
+    /// The relations of `deferred` that nothing else on the page needs whole.
+    pub optional: BTreeSet<RelationId>,
     pub children: BTreeSet<PlanHash>,
     pub project_children: bool,
     /// Whether the page shows instances and opens them itself (CLIENT-41).
@@ -168,6 +170,53 @@ pub(crate) fn passes_collection<'a>(
         }
     }
     passes
+}
+
+/// Why the server computes every view of a page, so that the browser gets
+/// finished views and not the rows that they read.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Finished {
+    /// A reviewed control needs confirmed view labels and provenance for its
+    /// disclosure set, even on a locally editable root.
+    ReviewedWriter,
+    /// The page opens instances or the server composes its embedded patterns.
+    Parts,
+    /// The instance was not created as the root of its space.
+    NotRoot,
+    /// A field has a scope of its own within a shared row, or a value that each
+    /// person has declares its readers.
+    Private,
+    /// The page has a link, a title or an image, and the kernel checks where
+    /// its address leads.
+    Destination,
+    /// The page requires or provides text that several people edit.
+    TextContract,
+}
+
+/// Lists the reasons that apply to a page of `plan`. Each is examined only when
+/// the caller asks for it.
+pub(super) fn finished(
+    plan: &ExecutablePlan,
+    project_children: bool,
+    directory: bool,
+) -> impl Iterator<Item = Finished> {
+    let applies = move |reason: &Finished| match reason {
+        Finished::ReviewedWriter => !plan.interface.reviewed_writers.is_empty(),
+        Finished::Parts => project_children,
+        Finished::NotRoot => directory,
+        Finished::Private => columns::private(plan),
+        Finished::Destination => checked_destinations(plan),
+        Finished::TextContract => !plan.interface.text_contracts.is_empty(),
+    };
+    let reasons = [
+        Finished::ReviewedWriter,
+        Finished::Parts,
+        Finished::NotRoot,
+        Finished::Private,
+        Finished::Destination,
+        Finished::TextContract,
+    ];
+    reasons.into_iter().filter(applies)
 }
 
 /// The directory resolves membership, checked destinations and the endpoints of
@@ -637,16 +686,10 @@ impl Demand {
                         .map(|hash| assets.entries[hash].installed.verified().executable()),
                 ),
             );
-        // A reviewed control needs confirmed view labels and provenance
-        // for its disclosure set, even on a locally editable root.
         let opens_parts = opens_parts && shows_members;
-        let projected_only = !plan.interface.reviewed_writers.is_empty()
-            || opens_parts
-            || project_children
-            || directory
-            || columns::private(plan)
-            || checked_destinations(plan)
-            || !plan.interface.text_contracts.is_empty();
+        let projected_only = finished(plan, opens_parts || project_children, directory)
+            .next()
+            .is_some();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
@@ -697,6 +740,7 @@ impl Demand {
             slots,
             mounted,
             deferred: BTreeMap::new(),
+            optional: BTreeSet::new(),
             targets,
             projected_editors,
             display_views,
@@ -855,6 +899,9 @@ fn type_targets(
     Some(instances)
 }
 
+/// Maximum number of relation and row lookups in one support walk.
+pub(super) const SUPPORT_LOOKUPS: usize = 1024;
+
 impl Demand {
     /// Follow only references reachable from the local handler image.
     /// Merely declaring a reference does not subscribe to every target.
@@ -876,7 +923,7 @@ impl Demand {
         }
         let mut seen = rows.iter().map(|row| row.row.id).collect::<BTreeSet<_>>();
         let mut result = Vec::new();
-        let mut remaining = 1024usize;
+        let mut remaining = SUPPORT_LOOKUPS;
         while let Some(id) = pending.pop_first() {
             if !seen.insert(id) {
                 continue;
@@ -1003,22 +1050,24 @@ pub(crate) fn input_views(plan: &ExecutablePlan, root: ViewId) -> Option<BTreeSe
     (reads_rows || collections && reads_members()).then_some(views)
 }
 
+/// Adds every row and instance identifier in `value`.
 pub(super) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
+    collect_up_to(value, ids, usize::MAX);
+}
+
+/// Stops as soon as the pending identifiers exceed the lookup budget.
+pub(super) fn collect_up_to(value: &Stored, ids: &mut BTreeSet<[u8; 32]>, limit: usize) -> bool {
     match value {
         Stored::Ref(id) => {
             ids.insert(*id);
+            ids.len() <= limit
         }
-        Stored::Array(items) => {
-            for item in items.iter().flatten() {
-                collect(item, ids)
-            }
-        }
-        Stored::Record(fields) => {
-            for item in fields.values() {
-                collect(item, ids)
-            }
-        }
-        Stored::Union(_, Some(item)) => collect(item, ids),
-        _ => {}
+        Stored::Array(items) => items
+            .iter()
+            .flatten()
+            .all(|item| collect_up_to(item, ids, limit)),
+        Stored::Record(fields) => fields.values().all(|item| collect_up_to(item, ids, limit)),
+        Stored::Union(_, Some(item)) => collect_up_to(item, ids, limit),
+        _ => true,
     }
 }
