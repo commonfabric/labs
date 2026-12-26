@@ -145,6 +145,9 @@ pub(super) struct Worker {
     pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
+    /// While a page is computed, what was read for the instances on it that
+    /// failed. A change there can repair them.
+    failed_reads: RefCell<Option<std::collections::BTreeSet<super::SpaceId>>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     /// The providers that a space behind them blocked for the current reads.
     pub blocked: RefCell<BTreeMap<super::SpaceId, Blocked>>,
@@ -191,6 +194,33 @@ struct Sequencing {
     misfits: std::collections::BTreeSet<PlanHash>,
 }
 
+/// The instances that a projection has read so far. If it fails, they count for
+/// the page that shows it as failed.
+struct Dependencies<'a> {
+    read: std::collections::BTreeSet<super::SpaceId>,
+    application: &'a Worker,
+}
+
+impl std::ops::Deref for Dependencies<'_> {
+    type Target = std::collections::BTreeSet<super::SpaceId>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.read
+    }
+}
+
+impl std::ops::DerefMut for Dependencies<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.read
+    }
+}
+
+impl Drop for Dependencies<'_> {
+    fn drop(&mut self) {
+        self.application.failed(std::mem::take(&mut self.read));
+    }
+}
+
 impl Sequencing {
     /// The position an earlier commit left, if the store is as it left it.
     fn position(&self, store: &Store, relation: RelationKey, owner: [u8; 32]) -> Option<u64> {
@@ -211,6 +241,13 @@ impl Sequencing {
 }
 
 impl Worker {
+    /// Records what a failed projection has read.
+    fn failed(&self, read: std::collections::BTreeSet<super::SpaceId>) {
+        if let Some(failed) = &mut *self.failed_reads.borrow_mut() {
+            failed.extend(read);
+        }
+    }
+
     pub(super) fn clear_page(&mut self) {
         self.plans.forget_roots();
         self.pages.get_mut().page.lock().expect("index page").take();
@@ -496,6 +533,7 @@ impl Worker {
             catalog_edges: Default::default(),
             watching: Default::default(),
             remote_dependencies: Default::default(),
+            failed_reads: Default::default(),
             busy_sources: Default::default(),
             blocked: Default::default(),
             held: Default::default(),
@@ -602,7 +640,7 @@ impl ProviderExpiry {
 }
 
 enum Capture {
-    Window,
+    Window(Option<subscription::Publication>),
     Provider,
     Preview,
 }
@@ -640,6 +678,7 @@ struct Projection {
     home_inputs: BTreeMap<InputId, commonfabric_core_exec::Datum>,
     labels: LabelDictionary,
     classes: LabelStore,
+    publication: Option<subscription::PublicationRead>,
     positions: Positions,
     dependencies: std::collections::BTreeSet<[u8; 32]>,
     omissions: BTreeMap<(QueryId, commonfabric_core_exec::RowKey), (PlanHash, ViewId)>,
@@ -830,22 +869,6 @@ impl Live {
         }
     }
 
-    fn projection(
-        &self,
-        peer: &Peer,
-        instance: [u8; 32],
-        installed: &InstancePlan,
-        skip: bool,
-    ) -> Option<Projection> {
-        self.execution().composed(
-            peer,
-            installed,
-            skip,
-            &mut LabelDictionary::new(),
-            &Trail::new(instance),
-        )
-    }
-
     /// Limits the consumer before resolving the handles selected by its view.
     #[allow(clippy::too_many_arguments)]
     fn projection_of(
@@ -991,10 +1014,13 @@ impl Execution<'_> {
         let principal = actor.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
-        let (store, head) = reader
-            .read(|s| Ok((LabelStore::load(s), s.image_positions()?)))
-            .ok()?;
-        let mut store = store.ok()?;
+        let publication = match &self.capture {
+            Some(Capture::Window(publication)) => publication.as_ref(),
+            _ => None,
+        };
+        let (mut store, head, mut publication) = reader
+            .read(|s| Ok(subscription::PublicationRead::load(s, publication)))
+            .ok()??;
         let mut rows = vec![];
         // One time decides which rows have expired, at the load and after it.
         let time = reader.snapshot_time().unwrap_or_else(|| now() / 1000);
@@ -1068,6 +1094,8 @@ impl Execution<'_> {
             })
             .transpose()
             .ok()?;
+        // Empty while the request can need every relation.
+        let scanned = std::cell::OnceCell::<std::collections::BTreeSet<RelationId>>::new();
         // Only the independent load oracle and historical replay read a full
         // relation from the snapshot. Live reads share the sequenced root. With
         // an `owner`, only that instance's rows are decoded.
@@ -1111,7 +1139,8 @@ impl Execution<'_> {
             };
             let (root, work) = live
                 .with_space_engine(|engine| {
-                    engine.directory_root(live.core.store(), table, key.relation, &head)
+                    let scans = |r| scanned.get().is_none_or(|s| s.contains(&r));
+                    engine.directory_root(live.core.store(), table, key.relation, scans, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
@@ -1152,7 +1181,7 @@ impl Execution<'_> {
                 })
                 .collect()
         };
-        let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
+        let belongs = |key: RelationKey, row: &commonfabric_core_store::image::Row| {
             let scope = plan.relations[&key.relation].scope;
             let marker = plan
                 .rules
@@ -1167,16 +1196,9 @@ impl Execution<'_> {
                     .get(&RuleId(key.relation.0))
                     .is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
             {
-                if row.owner == instance
+                return row.owner == instance
                     && row.partition == partition
-                    && row.issuer == Some(principal)
-                {
-                    rows.push(ConfirmedRow {
-                        relation: key.relation,
-                        row,
-                    });
-                }
-                return;
+                    && row.issuer == Some(principal);
             }
             let belongs = if marker {
                 use commonfabric_core_store::schema::Value;
@@ -1186,21 +1208,26 @@ impl Execution<'_> {
             } else {
                 owns(key.relation, row.owner)
             };
-            if belongs
+            belongs
                 && row.partition
                     == if scope == Scope::PerSpace {
                         0
                     } else {
                         partition
                     }
-            {
+        };
+        let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
+            if belongs(key, &row) {
                 rows.push(ConfirmedRow {
                     relation: key.relation,
                     row,
                 });
             }
         };
-        let mut dependencies = std::collections::BTreeSet::new();
+        let mut dependencies = Dependencies {
+            read: Default::default(),
+            application: self.application,
+        };
         let mut borrowed = std::collections::BTreeSet::new();
         let mut member_branch = None;
         let mut branch_keys = None;
@@ -1322,6 +1349,7 @@ impl Execution<'_> {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
                     if configured
+                        || !load.referenced.is_empty()
                         || load.windows.is_empty() && load.search.is_none() && load.seeks.is_empty()
                     {
                         return None;
@@ -1335,6 +1363,9 @@ impl Execution<'_> {
                 }
                 Some(load)
             });
+            if let Some(loaded) = &loaded {
+                let _ = scanned.set(loaded.scanned.clone());
+            }
             let bindings = reader
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
@@ -1593,6 +1624,10 @@ impl Execution<'_> {
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
+                dependencies.insert(edge.instance);
+                // Resolving a reference can intern joins and bind row deadlines.
+                // Keep that dictionary private to this projection.
+                publication = None;
                 let live = self.live?;
                 let peer = peer?;
                 if installed.branch.is_some()
@@ -1616,7 +1651,6 @@ impl Execution<'_> {
                 if !reference.readable(&did(&actor.0), admits, policy.time) {
                     return None;
                 }
-                dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
                 inputs::readable(binding, &store, admits)?;
@@ -1817,9 +1851,44 @@ impl Execution<'_> {
             rows.extend(
                 selected
                     .into_iter()
-                    .filter(|row| owns(relation, row.owner) && row.partition == 0)
+                    .filter(|row| belongs(key, row))
                     .map(|row| ConfirmedRow { relation, row }),
             );
+        }
+        if let Some(loaded) = &loaded
+            && !loaded.referenced.is_empty()
+        {
+            let complete = reader
+                .read(|s| {
+                    // A release can introduce a relation that has no table yet.
+                    let stored = s.relations();
+                    loaded.include_references(&mut rows, |relation, id| {
+                        let key = RelationKey {
+                            lineage: plan.header.lineage,
+                            relation,
+                        };
+                        if !stored.contains(&key) {
+                            return Ok(None);
+                        }
+                        let row = match &historical {
+                            Some(render) => render
+                                .state
+                                .rows
+                                .get(&key)
+                                .and_then(|rows| rows.get(id))
+                                .cloned(),
+                            None => s.get(key, id)?,
+                        };
+                        Ok(row.map(Into::into).filter(|row| belongs(key, row)))
+                    })
+                })
+                .ok()?;
+            if !complete {
+                // A long chain is cheaper to scan. Retry the full projection
+                // with every normal admission check.
+                drop(reader);
+                return self.project_with(actor, peer, instance, installed, skip, labels, None);
+            }
         }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))
@@ -1889,7 +1958,7 @@ impl Execution<'_> {
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
         // A window adds the periods of the views that its template can show.
-        let mut provider_expiry = if matches!(self.capture, Some(Capture::Window)) {
+        let mut provider_expiry = if matches!(self.capture, Some(Capture::Window(_))) {
             ProviderExpiry::default()
         } else {
             ProviderExpiry::plan(plan, policy.time)
@@ -2030,7 +2099,7 @@ impl Execution<'_> {
             && plan.inputs.values().all(|d| d.wish.is_none())
         {
             match capture {
-                Capture::Window => {}
+                Capture::Window(_) => {}
                 Capture::Provider => provider_rows = Some(rows.clone()),
                 Capture::Preview => {
                     let directory = self.application.directory.upgrade()?;
@@ -2050,7 +2119,7 @@ impl Execution<'_> {
         };
         // A self-contained page can be decoded and updated entirely on
         // the engine worker. Composed sources need the host's live turns.
-        let direct = matches!(self.capture, Some(Capture::Window))
+        let direct = matches!(self.capture, Some(Capture::Window(_)))
             && installed.branch.is_none()
             && historical.is_none()
             && self.application.directory.strong_count() > 0
@@ -2306,9 +2375,10 @@ impl Execution<'_> {
             world,
             labels: std::mem::take(labels),
             classes: store,
+            publication,
             session,
             home_inputs,
-            dependencies,
+            dependencies: std::mem::take(&mut dependencies.read),
             omissions: Default::default(),
             positions,
         })

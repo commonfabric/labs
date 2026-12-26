@@ -17,8 +17,8 @@ const MAX_INPUT_BYTES: usize = 512 * 1024;
 #[derive(Clone, Default)]
 pub(super) struct Holds {
     views: BTreeMap<ViewId, BTreeSet<RelationId>>,
-    // Last complete list sent to this recipient, by generation and batch.
-    lists: BTreeMap<RelationId, (u64, u64)>,
+    // Last complete list sent to this recipient, by generation, batch and owner.
+    lists: BTreeMap<RelationId, (u64, u64, [u8; 32])>,
 }
 
 impl Holds {
@@ -64,14 +64,10 @@ impl Holds {
         {
             return Self::default();
         }
-        // A page without a predicted control or checked text gains nothing from
-        // losing its resumable windows.
-        if demand.text_properties.is_empty() {
-            let mut browser = cursor::BrowserInputs::default();
-            cursor::inspect(plan, demand.subscription.view, false, &mut browser);
-            if !browser.predicts {
-                return Self::default();
-            }
+        let mut browser = cursor::BrowserInputs::default();
+        cursor::inspect(plan, demand.subscription.view, false, &mut browser);
+        if demand.text_properties.is_empty() && browser.predicted.is_empty() {
+            return Self::default();
         }
         let controllers = views::controllers(
             plan,
@@ -87,9 +83,11 @@ impl Holds {
         }
         let mut holds = BTreeMap::new();
         for &id in &demand.remote {
-            // An ordinary root already holds its editable fields. Keep its
-            // resumable list windows unless checked text prevents prediction.
-            if !demand.projected_only && !demand.text_properties.contains_key(&id) {
+            // A prediction updates holes in its own template. Keep independent
+            // lists as windows so their edits need no second read of the list.
+            // An ordinary root already holds its editable fields.
+            let predicts = demand.projected_only && browser.predicted.contains(&id);
+            if !predicts && !demand.text_properties.contains_key(&id) {
                 continue;
             }
             if let Some(inputs) = inputs(plan, policy, demand, id) {
@@ -159,11 +157,15 @@ impl Holds {
             // The recipient already has every stored field of an unchanged
             // list. Check those rows against the current labels and size limits.
             // A singleton needs its original absence labels before binding.
-            let revision = (
-                read.root.positions().generation,
-                read.revision(plan, relation),
-            );
+            let revision = directory.filter(|_| !singleton).map(|d| {
+                (
+                    read.root.positions().generation,
+                    read.revision(plan, relation),
+                    d.instance,
+                )
+            });
             let mut rows = if let Some((recipient, sub)) = previous
+                && let Some(revision) = revision
                 && self.lists.get(&relation) == Some(&revision)
             {
                 recipient
@@ -176,7 +178,10 @@ impl Holds {
             } else {
                 continue;
             };
-            if !singleton {
+            if let Some(revision) = revision {
+                if !rows.iter().all(|r| reader.visible(plan, relation, &r.row)) {
+                    continue;
+                }
                 lists.insert(relation, revision);
             }
             if singleton && let Some(directory) = directory {

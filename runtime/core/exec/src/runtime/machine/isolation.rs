@@ -1,16 +1,17 @@
 //! Keeps a failure within the expression of a view that caused it.
 
 use super::*;
-use commonfabric_core_ir::plan::{Changes, MAX_CHANGE_STEPS as MAX_STEPS};
+use commonfabric_core_ir::plan::{Changes, MAX_CHANGE_STEPS as MAX_STEPS, Writes};
 
 impl Machine<'_, '_, '_> {
     /// Makes the failed instruction's result unavailable (VIEW-79), and with
     /// it every collection and variable that the instruction could have
     /// changed. The failure passes to the enclosing instruction where this one
     /// could have left its block, since what follows may then not run, and
-    /// where it has nothing to make unavailable, as a call of a function that
-    /// only checks its arguments does, or has a `throw` of its own. Such a
-    /// failure ends at a result.
+    /// where it changes no collection from before it, as a call of a function
+    /// that only checks its arguments does, or has a `throw` of its own. Such a
+    /// failure ends at a result. Only the plan says what an instruction changes,
+    /// also if the collection is not there in this run.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn isolate(&mut self, stack: &mut Vec<Frame<'_>>, failure: Failure) -> Step<()> {
         let Some(reason) = failure.reason() else {
@@ -20,6 +21,7 @@ impl Machine<'_, '_, '_> {
         self.branch_on()?;
         let result = self.result(Value::Reason(reason), false)?;
         let mut checked = false;
+        let view = stack.first().ok_or_else(Failure::invalid_plan)?.function;
         while let Some(frame) = stack.last_mut() {
             let failed = frame
                 .next
@@ -27,9 +29,12 @@ impl Machine<'_, '_, '_> {
                 .and_then(|at| frame.block.instructions.get(at))
                 .filter(|instruction| !instruction.operation.may_leave_block());
             if let Some(instruction) = failed {
-                let changed = self.spoil_changes(frame, &instruction.operation, &result)?;
+                let operation = &instruction.operation;
+                self.spoil_changes(frame, operation, &result)?;
                 checked |= instruction.operation.may_throw();
-                if instruction.result.is_some() || (changed && !checked) {
+                if instruction.result.is_some()
+                    || !checked && self.writes(view)?.changes(instruction)
+                {
                     return self.publish(frame, Some(result));
                 }
                 checked = true;
@@ -42,13 +47,13 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Makes each collection and variable unavailable that the instruction
-    /// could have changed. Reports whether there was one.
+    /// could have changed.
     fn spoil_changes(
         &mut self,
         frame: &Frame<'_>,
         operation: &Operation,
         reason: &Slot,
-    ) -> Step<bool> {
+    ) -> Step<()> {
         let mut changes = Changes::new(&self.plan.functions, &self.plan.types);
         let mut held = vec![false; frame.slots.len()];
         let mut found = Vec::new();
@@ -79,7 +84,29 @@ impl Machine<'_, '_, '_> {
         for slot in &found {
             self.spoil(slot, &reason.datum)?;
         }
-        Ok(!found.is_empty() || !assigned.is_empty())
+        Ok(())
+    }
+
+    /// Reports whether the function of a view can end at the last instruction
+    /// (VIEW-79). Only the plan decides this, so the answer tells nothing.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn can_end(&mut self, view: FunctionId, instruction: &Instruction) -> Step<bool> {
+        if instruction.result.is_some() {
+            return Ok(instruction.operation.may_leave_block());
+        }
+        Ok(self.writes(view)?.can_end(instruction))
+    }
+
+    /// Finds out what the statements of a view's function can do.
+    fn writes(&mut self, view: FunctionId) -> Step<Rc<Writes>> {
+        if let Some(writes) = self.writes.borrow().get(&view) {
+            return Ok(writes.clone());
+        }
+        let body = &self.plan.functions[view.0 as usize].body;
+        let writes = Rc::new(Writes::of(&self.plan.functions, &self.plan.types, body));
+        self.charge(writes.steps())?;
+        self.writes.borrow_mut().insert(view, writes.clone());
+        Ok(writes)
     }
 
     /// Reports whether a function asks if this parameter is available

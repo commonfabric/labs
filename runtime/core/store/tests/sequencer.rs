@@ -1632,7 +1632,9 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
     // The bytes match their hash, and this build does not know their form.
     let mut bytes = encode_executable(&original)?;
     bytes.push(0);
-    let both = [(hash, lineage), (PlanHash(content_hash(&bytes)), lineage)];
+    let undecodable = PlanHash(content_hash(&bytes));
+    let mut both = [(hash, lineage), (undecodable, lineage)];
+    both.sort();
     let other = LineageId([9; 32]);
     for names_its_lineage in [true, false] {
         if !names_its_lineage {
@@ -1644,6 +1646,11 @@ fn an_intact_plan_that_no_longer_decodes_keeps_its_lineage() -> Result<()> {
         )?;
         let store = Store::open(&path)?;
         assert_eq!(store.retained_lineages()?, both);
+        for plans in [[hash, undecodable], [undecodable, hash]] {
+            assert_eq!(store.first_decodable(&plans)?, Some(hash));
+        }
+        let none = store.first_decodable(&[undecodable])?;
+        assert_eq!(none, Some(undecodable));
         let declared = store.retained_declarations()?;
         assert!(!declared.complete(lineage));
         assert_eq!(declared.complete(other), names_its_lineage);
@@ -1714,7 +1721,7 @@ fn installation_and_replay_refuse_conflicting_retained_bytes() -> Result<()> {
     ));
     drop(destination);
     let mut destination = Store::open(&path)?;
-    assert!(destination.retained_lineages().is_err());
+    assert!(destination.retained_plans().is_err());
     assert_eq!(destination.read(|s| s.plan_bytes(hash))?, Some(conflict));
     assert!(rows(&destination)[&RELATION].is_empty());
     assert!(

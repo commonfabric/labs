@@ -79,7 +79,12 @@ impl Lower<'_, '_> {
             columns: mut first,
             early,
             changes,
-        } = self.movable(arm, &parts, &values, may_move)?;
+            ..
+        } = if self.ends(arm)?.is_empty() {
+            self.movable(arm, &parts, &values, may_move, &[])?
+        } else {
+            Movable::default()
+        };
         // The arm keeps what the first part does not need, and what that needs.
         let mut kept: Set<_> = (0..parts.uses.len())
             .filter(|index| !early.contains(index))
@@ -114,36 +119,97 @@ impl Lower<'_, '_> {
         Ok(Some((front, first)))
     }
 
-    /// Which of the `columns` can be computed before the rest of a block. `values` has every value that leaves the
-    /// block, with its column.
+    /// The instructions that can end the function (VIEW-79).
+    fn ends(&mut self, f: &Frame) -> Result<Vec<usize>> {
+        let instructions = &f.block.instructions;
+        let list = |ends: &dyn Fn(&Instruction) -> bool| {
+            let all = instructions.iter().enumerate();
+            all.filter(|(_, ins)| ends(ins)).map(|(at, _)| at).collect()
+        };
+        if instructions.iter().all(|ins| ins.result.is_some()) {
+            return Ok(list(&|ins| ins.operation.may_leave_block()));
+        }
+        let writes = Writes::of(&self.plan.functions, &self.plan.types, &f.block);
+        self.graph.budget.charge(&f.file, writes.steps() as usize)?;
+        Ok(list(&|ins| writes.can_end(ins)))
+    }
+
+    /// Which of the `columns` can be computed before the rest of a block. `values`
+    /// has every value that leaves the block, with its column.
     ///
-    /// Nothing moves if an instruction can end the function (VIEW-79): one without
-    /// a result, or one that leaves the block, which no view has today. Else only
-    /// a collection can show the order. It shows a change, and a failure of what
-    /// could have changed it. So all columns that use a collection need whatever
-    /// used it up to its last possible change, or they keep their places.
+    /// Nobody gets what stands after an instruction that can end the function, and
+    /// what stands before it can show that it did not. So nothing moves unless
+    /// these instructions, the `ends`, move too. Else only a collection can show
+    /// the order. It shows a change, and a failure of what could have changed it.
+    /// So the `ends` take what used their collections before a possible change with
+    /// them. All columns that use a collection need whatever used it up to its last
+    /// possible change, or they keep their places. A column that stays behind in an
+    /// arm could otherwise lose a change that moves out of it.
     fn movable(
         &mut self,
         f: &Frame,
         parts: &Parts,
         values: &[(u32, ValueId)],
         mut columns: Set<u32>,
+        ends: &[usize],
     ) -> Result<Movable> {
         let block = &f.block;
-        if can_end(block) {
-            return Ok(Default::default());
-        }
         let needs: Vec<_> = values
             .iter()
-            .map(|(field, id)| (*field, *id, parts.needed([*id])))
+            .map(|&(field, id)| (field, id, parts.needed([id])))
             .collect();
         let size = needs.iter().map(|(.., part)| part.len()).sum();
         self.graph.budget.charge(&f.file, size)?;
-        columns.retain(|column| {
-            needs.iter().any(|(field, _, part)| {
-                field == column && !part.iter().any(|&index| depends_on_place(block, index))
-            })
-        });
+        let Some((collections, from_before)) = self.collections(f, parts, &needs)? else {
+            return Ok(Movable::default());
+        };
+        let first = before_ends(parts, &collections, ends);
+        let placed = |part: &Set<usize>| part.iter().any(|&at| depends_on_place(block, at));
+        if placed(&first) {
+            return Ok(Movable::default());
+        }
+        for (field, _, part) in &needs {
+            if placed(part) {
+                columns.remove(field);
+            }
+        }
+        for collection in &collections {
+            let needed = collection.before_change(usize::MAX);
+            let users = needs.iter().filter(|(field, _, part)| {
+                collection.columns.contains(field)
+                    || collection.used.iter().any(|at| part.contains(at))
+            });
+            let users: Vec<_> = users.collect();
+            let moves = |part: &Set<usize>, at| part.contains(at) || first.contains(at);
+            if !users
+                .iter()
+                .all(|(.., part)| needed.iter().all(|at| moves(part, at)))
+            {
+                users.iter().for_each(|(field, ..)| {
+                    columns.remove(field);
+                });
+            }
+        }
+        let early = needs.iter().filter(|(field, ..)| columns.contains(field));
+        Ok(Movable {
+            early: early.flat_map(|(.., part)| part).copied().collect(),
+            columns,
+            ends: first,
+            changes: from_before,
+        })
+    }
+
+    /// The collections of a block that can change in it, and the instructions that
+    /// can change one from before the block. Nothing if there is too much code to
+    /// follow them. A view does not follow a failure further either, and then takes
+    /// every collection for changed.
+    fn collections(
+        &mut self,
+        f: &Frame,
+        parts: &Parts,
+        needs: &[(u32, ValueId, Set<usize>)],
+    ) -> Result<Option<(Vec<Collection>, Vec<usize>)>> {
+        let block = &f.block;
         let (functions, types) = (&self.plan.functions, &self.plan.types);
         let mut changes: Vec<_> = block
             .instructions
@@ -157,11 +223,8 @@ impl Lower<'_, '_> {
         // together. A result that holds one from before it is found there.
         let parameters = block.parameters.len();
         let results = (parameters..kinds.len()).map(|id| (id..id + 1, false));
-        let mut from_before = vec![];
+        let (mut collections, mut from_before) = (vec![], vec![]);
         for (from, before) in std::iter::once((0..parameters, true)).chain(results) {
-            if columns.is_empty() {
-                break;
-            }
             let mut holds = Changes::new(functions, types);
             let of_kind = kinds[..from.end].iter().enumerate();
             let mut held: Vec<_> = of_kind
@@ -180,7 +243,7 @@ impl Lower<'_, '_> {
             self.graph
                 .budget
                 .charge(&f.file, parts.uses.len() - start)?;
-            let (mut used, mut changed) = (vec![], 0);
+            let (mut used, mut changed) = (vec![], vec![]);
             for at in start..parts.uses.len() {
                 let ins = &block.instructions[at];
                 let mut uses = parts.uses[at].iter().any(|id| held[id.0 as usize]);
@@ -197,70 +260,53 @@ impl Lower<'_, '_> {
                     used.push(at);
                 }
                 if effect.changes {
-                    changed = used.len();
-                    if before {
-                        from_before.push(at);
-                    }
+                    changed.push(at);
                 }
                 held.extend(
                     ins.result
                         .map(|ty| effect.gives && holds.passes(&ins.operation, ty)),
                 );
             }
-            let (needed, _) = used.split_at(changed);
-            let users: Vec<_> = needs
-                .iter()
-                .filter(|(_, id, part)| {
-                    held[id.0 as usize] || used.iter().any(|at| part.contains(at))
-                })
-                .collect();
-            if users
-                .iter()
-                .any(|(_, _, part)| needed.iter().any(|at| !part.contains(at)))
-            {
-                for (field, ..) in users {
-                    columns.remove(field);
-                }
+            if before {
+                from_before.clone_from(&changed);
+            }
+            if !changed.is_empty() {
+                let shown = needs.iter().filter(|(_, id, _)| held[id.0 as usize]);
+                collections.push(Collection {
+                    columns: shown.map(|(field, ..)| *field).collect(),
+                    used,
+                    changed,
+                });
             }
         }
+        let mut followed = true;
         for changes in &changes {
             let steps = changes.steps();
             self.graph.budget.charge(&f.file, steps as usize)?;
-            // A view does not follow a failure further either, and then takes
-            // every collection for changed.
-            if steps > MAX_CHANGE_STEPS {
-                columns.clear();
-            }
+            followed &= steps <= MAX_CHANGE_STEPS;
         }
-        let early = needs
-            .into_iter()
-            .filter(|(field, ..)| columns.contains(field))
-            .flat_map(|(_, _, part)| part)
-            .collect();
-        Ok(Movable {
-            columns,
-            early,
-            changes: from_before,
-        })
+        Ok(followed.then_some((collections, from_before)))
     }
 
-    /// Moves the instructions that `columns` of the returned record need to the
-    /// front. A column moves with everything it depends on, or it stays. The
-    /// instructions keep their order otherwise.
+    /// Moves the instructions that can end the function to the front, since every
+    /// value gets the label of what came before them. After them come those that
+    /// `columns` of the returned record need. Each moves with everything it
+    /// depends on, or it stays. The instructions keep their order otherwise.
     pub(super) fn compute_first(&mut self, f: &mut Frame, columns: &Set<u32>) -> Result<()> {
         self.graph
             .budget
             .charge(&f.file, f.block.instructions.len())?;
-        if columns.is_empty() {
+        let ends = self.ends(f)?;
+        if columns.is_empty() && ends.is_empty() {
             return Ok(());
         }
         let parts = Parts::of(&mut f.block)?;
         let row = parts.row(&f.block).iter();
         let values: Vec<_> = row.map(|entry| (entry.field, entry.value)).collect();
-        let early = self.movable(f, &parts, &values, columns.clone())?.early;
+        let first = self.movable(f, &parts, &values, columns.clone(), &ends)?;
         let block = &mut f.block;
         let mut order: Vec<_> = (0..block.instructions.len()).collect();
-        order.sort_by_key(|index| !early.contains(index));
+        order.sort_by_key(|index| (!first.ends.contains(index), !first.early.contains(index)));
         let ids = arrange(block, order)?;
         if let Exit::Return { value: Some(value) } = &mut block.exit {
             *value = ids[value];
@@ -269,23 +315,63 @@ impl Lower<'_, '_> {
     }
 }
 
+/// A collection that a block can change.
+struct Collection {
+    /// The columns that show the collection itself.
+    columns: Vec<u32>,
+    /// The instructions that use it, in their order.
+    used: Vec<usize>,
+    /// Those that can change it.
+    changed: Vec<usize>,
+}
+
+impl Collection {
+    /// What uses the collection up to its last possible change, of those that do
+    /// not come after `at`.
+    fn before_change(&self, at: usize) -> &[usize] {
+        let last = self.changed.iter().rfind(|change| **change <= at);
+        let count = last.map_or(0, |last| self.used.partition_point(|used| used <= last));
+        &self.used[..count]
+    }
+}
+
+/// The instructions that can end the function, with all that has to run before
+/// them: what they need, and what used the same collection before a change.
+fn before_ends(parts: &Parts, collections: &[Collection], ends: &[usize]) -> Set<usize> {
+    let mut used_by: Map<usize, Vec<usize>> = Map::new();
+    for (index, collection) in collections.iter().enumerate() {
+        for &at in &collection.used {
+            used_by.entry(at).or_default().push(index);
+        }
+    }
+    let mut taken = vec![0; collections.len()];
+    let mut found = Set::new();
+    let mut next = ends.to_vec();
+    while let Some(at) = next.pop() {
+        if !found.insert(at) {
+            continue;
+        }
+        let makers = parts.uses[at].iter();
+        next.extend(makers.filter_map(|id| parts.makers[id.0 as usize]));
+        for &index in used_by.get(&at).into_iter().flatten() {
+            let before = collections[index].before_change(at);
+            next.extend(before.iter().skip(taken[index]));
+            taken[index] = taken[index].max(before.len());
+        }
+    }
+    found
+}
+
 /// What can be computed before the rest of a block.
 #[derive(Default)]
 struct Movable {
     columns: Set<u32>,
     /// The instructions that the columns need.
     early: Set<usize>,
+    /// The instructions that can end the function, and what runs before them.
+    ends: Set<usize>,
     /// All instructions that could change a collection from before the block.
     changes: Vec<usize>,
-}
-
-/// Whether an instruction can end the function. Nobody gets what stands after it
-/// then, and what stands before it can show that it did not.
-pub(super) fn can_end(block: &Block) -> bool {
-    block.instructions.iter().any(|ins| {
-        let sets = matches!(ins.operation, Operation::LocalSet { .. });
-        ins.operation.may_leave_block() || ins.result.is_none() && !sets
-    })
 }
 
 /// The parameters that these columns of the returned row need.

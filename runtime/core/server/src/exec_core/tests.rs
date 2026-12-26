@@ -871,6 +871,117 @@ fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
     Ok(())
 }
 
+/// An event can load a whole list into the shared image. An open page then
+/// keeps its own rows, and a page that does not read the whole list takes none.
+#[test]
+fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let installed = store.read(|s| s.instance(Id::from_bytes(instance)))?;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        installed.unwrap().plan,
+    ));
+    let source = fixture();
+    let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+    let relation = key(&plan, REL);
+    let indexes = store.indexes(relation)?;
+    for (id, owner) in [(1, instance), (2, instance), (3, [3; 32])] {
+        let mut row = empty([id; 32], owner, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(id.into()));
+        store.write(|w| w.upsert(relation, &row))?;
+    }
+    let mut worlds = Worlds::default();
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let now = policy_time(&sequencer)?;
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let reply = core.subscribe(read, actor, request)?;
+    assert!(matches!(reply, ViewReply::Delivery(_)));
+    let demand = &core.bindings.peers[&actor.id].demand[&1];
+    assert_eq!(demand.optional, [REL].into());
+    let optional = demand.optional.clone();
+
+    // Change a row before the list enters the shared image. The page must
+    // pick up its replacement even when it keeps the rest of its copy.
+    drop(sequencer);
+    let mut row = empty([1; 32], instance, 0, &indexes);
+    row.version = 2;
+    row.fields.insert(KEY.0, Stored::Int(42));
+    store.write(|w| w.upsert(relation, &row))?;
+    worlds.mark_changed([(relation, row.id)].into_iter());
+    worlds.settle();
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let store = sequencer.store();
+    let image = core.image.as_mut().unwrap();
+    assert!(image.sequenced().relation(relation).is_none());
+    let dependencies = &core.bindings.publication.dependencies;
+    world::promote(dependencies, image, store, &plan, [REL].into())?;
+    core.bindings.root = Some(image.sequenced().clone());
+
+    let mut revision = 0;
+    let mut refresh = |worlds: &mut Worlds| -> HostResult<_> {
+        // A page is computed again only for a later revision of what it reads.
+        revision += 1;
+        core.bindings.revisions.insert(relation, revision);
+        world::LOADS.set(0);
+        store.take_work();
+        core.bindings.refresh(
+            actor.id,
+            &sequencer,
+            &mut labels,
+            now,
+            None,
+            vec![],
+            &[(relation, [1; 32])],
+            worlds,
+            &mut vec![],
+        )?;
+        let counts = (world::LOADS.get(), store.take_work().rows_decoded);
+        Ok((worlds.copies(), counts))
+    };
+    let (kept, counts) = refresh(&mut worlds)?;
+    // Another thread starts without rows and copies the loaded ones.
+    let (fresh, copied) = refresh(&mut Worlds::default())?;
+    assert_eq!(kept, fresh);
+    if !cursor::check_loads() {
+        assert_eq!((counts, copied), ((0, 0), (1, 0)));
+    }
+
+    let policy = core.bindings.policy(instance, &plan, &labels, actor, now)?;
+    let mut other = Worlds::default();
+    let mut rows = |optional: &BTreeSet<_>| -> HostResult<_> {
+        let projection = other.project_without(
+            optional,
+            &plan,
+            core.bindings
+                .viewer(actor, instance, columns::Source::Store(store)),
+            &policy,
+            &labels,
+            core.bindings.root.as_ref().unwrap(),
+            None,
+        )?;
+        Ok((
+            projection.loaded.contains(&REL),
+            projection.world.rows.len(),
+        ))
+    };
+    let without = rows(&optional)?;
+    let with = rows(&BTreeSet::new())?;
+    assert_eq!((without.0, with.0), (false, true));
+    assert_eq!(with.1 - without.1, 2);
+    // A page that shares the copy keeps the rows that an event needed.
+    assert_eq!(rows(&optional)?, with);
+    Ok(())
+}
+
 /// A page loads its rows only after a change to something that it shows or to
 /// its reader, or when one of its rows expires. A row whose label ends at some
 /// time has no position for that, so its page loads its rows at each change.
