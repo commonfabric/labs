@@ -1520,6 +1520,249 @@ fn split_and_merge_by_row_identity_then_retire_the_source_relation() {
     }
 }
 
+fn indexed(plan: &ExecutablePlan) -> ExecutablePlan {
+    let mut plan = plan.clone();
+    let keys = [
+        (OrderColumn::Field { field: F }, Direction::Descending),
+        (OrderColumn::RowIdentity, Direction::Ascending),
+    ]
+    .map(|(column, direction)| OrderKey { column, direction });
+    let index = IndexDef::Ordered { keys: keys.into() };
+    let relation = plan.relations.get_mut(&R).unwrap();
+    relation.indexes.insert(SearchIndexId(10), index);
+    plan
+}
+
+/// A new default needs the evidence of its field even when `undefined`
+/// has no bytes in the row. An installed default keeps its empty evidence.
+#[test]
+fn an_undefined_default_is_checked_when_the_release_introduces_it() {
+    let mut plan = plan();
+    plan.types[1] = TypeDef::Optional { value: INT };
+    stored(&mut plan, &[(F, field(INT)), (G, field(TypeId(1)))]);
+    let mut claim = policy(&[], IntegrityExpr::None);
+    claim.represented_principal = Some(PolicyAtom {
+        kind: atom_kind::REPRESENTS_PRINCIPAL,
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("")
+    });
+    plan.policies.insert(P, claim);
+    let slot = plan
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap();
+    slot.floor = Some(P);
+    let mut next = indexed(&plan);
+    next.constants.push(Constant::Value {
+        ty: TypeId(1),
+        value: Literal::None,
+    });
+    let slot = next
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .fields
+        .get_mut(&G)
+        .unwrap();
+    slot.default = Some(ConstantId(0));
+    let next = verify_plan(&next).unwrap();
+    let lock = lock(&[G_LOCK, POLICY]);
+    for installed in [false, true] {
+        if installed {
+            plan.constants = next.constants.clone();
+            let slot = plan
+                .relations
+                .get_mut(&R)
+                .unwrap()
+                .fields
+                .get_mut(&G)
+                .unwrap();
+            slot.default = Some(ConstantId(0));
+        }
+        let current = verify_plan(&plan).unwrap();
+        let fixture = Fixture::new();
+        let mut store = fixture.populate(&current, 0);
+        store
+            .write(|w| {
+                let mut r = row(0, 7);
+                r.field_labels.insert(G.0, 0);
+                w.upsert(KEY, &r)
+            })
+            .unwrap();
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let input = check(&current, &next, &lock, &lock);
+        if installed {
+            finish(&mut space, input, event(1)).unwrap();
+            let row = space.row(R, id(0)).unwrap().unwrap();
+            assert!(!row.fields.contains_key(&G.0));
+            assert!(
+                space
+                    .label(row.field_labels[&G.0])
+                    .unwrap()
+                    .integrity()
+                    .is_empty()
+            );
+        } else {
+            let error = refused(&mut space, input, SECOND);
+            assert!(
+                matches!(
+                    error,
+                    Error::Integrity {
+                        target: Target::Field(R, G),
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+/// LIFE-7: a rule that both plans have adds nothing to a row that is copied for
+/// a new index, and asks for no new evidence. The rule can name the current
+/// principal, although nobody is that in a migration.
+#[test]
+fn a_copied_row_keeps_its_labels_under_an_unchanged_rule() {
+    const Q: PolicyId = PolicyId(5);
+    let l = lock(&[POLICY, (5, LockScope::Policy, Some("own"))]);
+    let current = |kind| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Context {
+            value: ContextValue::Principal,
+        }],
+        ..atom("")
+    };
+    let mut claim = policy(&[], IntegrityExpr::None);
+    claim.represented_principal = Some(current(atom_kind::REPRESENTS_PRINCIPAL));
+    let mut claimed = labeled(FIELD, claim);
+    claimed.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 7 },
+    });
+    let slot = claimed.relations.get_mut(&R).unwrap().fields.get_mut(&F);
+    slot.unwrap().default = Some(ConstantId(0));
+    let mut own = policy(&[], IntegrityExpr::None);
+    own.confidentiality.clauses.insert(PolicyClause {
+        alternatives: [current(atom_kind::USER)].into(),
+    });
+    let mut private = claimed.clone();
+    private.policies.insert(Q, own);
+    private
+        .relations
+        .get_mut(&R)
+        .unwrap()
+        .policies
+        .declared_floor = Some(Q);
+    let mut stricter = private.clone();
+    let rule = &mut stricter.policies.get_mut(&Q).unwrap().confidentiality;
+    rule.clauses.insert(PolicyClause {
+        alternatives: [atom("Ada")].into(),
+    });
+    let next = [indexed(&claimed), indexed(&private)];
+    let [claimed, private, stricter, next_claimed, next_private] =
+        [&claimed, &private, &stricter, &next[0], &next[1]].map(|plan| verify_plan(plan).unwrap());
+
+    let populate = |fixture: &Fixture, plan: &VerifiedPlan<'_>| {
+        let mut store = fixture.populate(plan, 3);
+        let mut labels = LabelStore::open(&store).unwrap();
+        for (n, name) in [(0, "Ada"), (1, "Bo"), (2, "Cy")] {
+            let mut integrity = vec![IntegrityAtom::RepresentsPrincipal {
+                subject: name.into(),
+            }];
+            // The last row lacks the evidence, and must not gain it.
+            if n == 2 {
+                integrity.clear();
+            }
+            let label = Label {
+                confidentiality: vec![vec![Atom::User(name.into())]],
+                integrity,
+            };
+            let class = labels
+                .write(&mut store, |tx| tx.intern_class(label))
+                .unwrap();
+            store
+                .write(|w| {
+                    let mut row = w.get(KEY, &id(n))?.unwrap();
+                    row.labels.existence = class;
+                    row.labels.derived = class;
+                    row.field_labels.insert(F.0, class);
+                    w.upsert(KEY, &row)
+                })
+                .unwrap();
+        }
+        store
+    };
+    let rows = |space: &UpgradeSpace<'_>| {
+        [0, 1, 2].map(|n| {
+            let row = space.row(R, id(n)).unwrap().unwrap();
+            (row.fields, row.labels, row.field_labels)
+        })
+    };
+
+    let fixture = Fixture::new();
+    let mut store = populate(&fixture, &private);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let before = rows(&space);
+    // If this release is accepted one day, that change must raise `COMPARISON`.
+    // Spaces that recorded the refusal do not try the release again otherwise.
+    let refusal = refused(&mut space, check(&private, &stricter, &l, &l), SECOND);
+    assert!(
+        matches!(refusal, Error::UnsupportedPolicy(Q)),
+        "{refusal:?}"
+    );
+    finish(&mut space, check(&private, &next_private, &l, &l), event(1)).unwrap();
+    assert_eq!(rows(&space), before);
+    drop(space);
+    drop(store);
+    // The next fixture has the same directory.
+    drop(fixture);
+
+    // The first row has a label and no value, as where a wish supplied it, so
+    // the plan gives it the default.
+    let fixture = Fixture::new();
+    let mut store = populate(&fixture, &claimed);
+    store
+        .write(|w| {
+            let mut row = w.get(KEY, &id(0))?.unwrap();
+            row.fields.remove(&F.0);
+            w.upsert(KEY, &row)
+        })
+        .unwrap();
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let before = rows(&space);
+
+    // The evidence is for the value that was stored, not for a computed one.
+    let mut negate = plan();
+    constant(&mut negate, vec![INT], INT, FunctionKind::Pure, param(0));
+    negate.functions[0].body.instructions[0].operation = Operation::IntNegate { value: ValueId(0) };
+    let mut input = check(&claimed, &next_claimed, &l, &l);
+    let field = FieldUse {
+        relation: R,
+        field: F,
+    };
+    input.migrations.insert(field, mapping(&negate, &[(R, F)]));
+    let refusal = refused(&mut space, input, SECOND);
+    assert!(
+        matches!(refusal, Error::Integrity { target: FIELD, .. }),
+        "{refusal:?}"
+    );
+
+    // The copy stores the default, which does not take over any evidence.
+    let next = check(&claimed, &next_claimed, &l, &l);
+    finish(&mut space, next, event(1)).unwrap();
+    assert_eq!(rows(&space), before);
+    let row = space.row(R, id(0)).unwrap().unwrap();
+    assert_eq!(row.fields[&F.0], Stored::Int(7));
+    let [row, field] = [row.labels.derived, row.field_labels[&F.0]]
+        .map(|class| space.label(class).unwrap().integrity().len());
+    assert_eq!((row, field), (1, 0));
+}
+
 /// LIFE-7: whoever may know of a row that a migration made may also know of
 /// each row that it came from. Stored rows do not hold the rules of their
 /// relation, so the migration adds them.

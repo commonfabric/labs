@@ -1,3 +1,11 @@
+---
+status: historical
+created: 2026-08-31
+archived: 2026-12-23
+reason: "Superseded design for the TypeScript harness; the Rust skills provider searches and acquires skills with other rules."
+superseded-by: docs/specs/compiled-row-runtime/27-tool-providers.md
+---
+
 # Acquiring skills from the open internet
 
 A plan for discovering skills in a public registry and loading one into an
@@ -7,7 +15,7 @@ under its influence stays legible.
 
 The registry this is designed against is `https://www.skills.sh/`. What that
 registry actually exposes was surveyed on 2026-08-28 and recorded in
-[`../history/packages/cf-harness/skills-sh-surface-2026-08-28.md`](../history/packages/cf-harness/skills-sh-surface-2026-08-28.md).
+[`../packages/cf-harness/skills-sh-surface-2026-08-28.md`](../packages/cf-harness/skills-sh-surface-2026-08-28.md).
 The survey changed this design rather than confirming it; the changes are
 called out where they bite.
 
@@ -80,7 +88,7 @@ something is for, and never what it says.*
 Stage 1 registers this metadata-only tool on the configured parent surface, as
 CT-2106 requires; a run with no public skill registry does not offer it.
 
-**Client boundary.** Give the [skills provider](../../runtime/core/harness/skills/)
+**Client boundary.** Give the [skills provider](../../../runtime/core/harness/skills/)
 a typed registry client. Keep egress substitutable for tests and cap hits
 so the caller can narrow the search.
 
@@ -119,7 +127,7 @@ below is what eventually does.
 
 ## Part 2 — Handle-load: the text never reaches the chooser
 
-The proposed handle contract for the [skills provider](../../runtime/core/harness/skills/)
+The proposed handle contract for the [skills provider](../../../runtime/core/harness/skills/)
 has the following requirements.
 
 - `delegate_task` takes `skillHandle`, a token naming a cell whose value is
@@ -329,7 +337,7 @@ The pattern index ranks on a weighted sum over event counts whose types are
 `thumbs_down`. Every one of those events is emitted by the harness about its
 own run, and `record_feedback` has never been called — so the thumbs weights
 are inert, as
-[the seed-and-quality report](../history/packages/cf-harness/pattern-index-seed-and-quality-2026-08-28.md)
+[the seed-and-quality report](../packages/cf-harness/pattern-index-seed-and-quality-2026-08-28.md)
 records. Our score is therefore "an agent started it and nothing threw"
 wearing the clothes of a quality judgement. It is the same mistake as
 skills.sh's, minus the adversary — and a neighbouring system making it *with*
@@ -399,7 +407,7 @@ there.
   skill's script answers to. The child holding the skill runs as `quote`, so
   under an enforce mode its `run_skill_script` calls are refused. A child whose
   skill an accepted review covers keeps the delegating run's binding instead
-  ([reviewed skills](reviewed-skills.md)), so its calls are refused or admitted
+  ([reviewed skills](../../plans/reviewed-skills.md)), so its calls are refused or admitted
   as that run's would be, and still need the operator's allowance.
 - It does not retire the trusted operator `--skills-root` path.
 - It does not build CT-2068's declassification predicate, and nothing here

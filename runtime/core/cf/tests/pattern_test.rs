@@ -935,7 +935,7 @@ export default pattern((s:PatternState<State>)=>({
     {s.entries.length === 0 && <cf-empty-state message="Nothing here" />}
     <button className={s.entries.length === 0 ? "empty" : "full"}
       style={{backgroundColor:s.entries.length === 0 ? "gray" : "blue", opacity:0.5}}>Status</button>
-    {s.entries.map(x=><cf-link-preview url={`https://example.org/${x.title}`} />)}
+    {s.entries.map(x=><cf-badge>{x.title}</cf-badge>)}
   </section>
 }));"#;
 
@@ -947,7 +947,7 @@ export const checks=test("rendered controls", t=>{
   const board=Board({});
   return [
     ada.sees(control("cf-empty-state","").message,"Nothing here"),
-    ada.sees(control("cf-link-preview","").count,0),
+    ada.sees(control("cf-badge","").count,0),
     ada.sees(field("New item")["aria-label"],"New item"),
     ada.sees(button("Status").className,"empty"),
     ada.sees(button("Status").style.backgroundColor,"gray"),
@@ -962,13 +962,11 @@ export const checks=test("rendered controls", t=>{
     ada.sees(button("Status").className,"full"),
     ada.sees(button("Status").style,"background-color:blue;opacity:0.5;"),
     ada.sees(button("Status").style.backgroundColor,"blue"),
-    ada.sees(control("cf-link-preview","").url,"https://example.org/Tea"),
+    ada.sees(control("cf-badge","").textContent,"Tea"),
     other.presses(field("New item")),
     ada.presses(field("Another")),
-    ada.sees(control("cf-link-preview","").count,3),
-    ada.sees(control("cf-link-preview","").all.url,[
-      "https://example.org/Tea","https://example.org/Milk","https://example.org/Jam"
-    ]),
+    ada.sees(control("cf-badge","").count,3),
+    ada.sees(control("cf-badge","").all.textContent,["Tea","Milk","Jam"]),
   ];
 });"#;
 
@@ -1065,7 +1063,7 @@ export const parts=test("parts",t=>{{const ada=t.owner("Ada");const app=App({{}}
 fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
     for (step, detail) in [
         (
-            r#"ada.sees(control("cf-link-preview","").url,"x")"#,
+            r#"ada.sees(control("cf-badge","").textContent,"x")"#,
             "ambiguous control",
         ),
         (
@@ -1081,7 +1079,7 @@ fn rejects_inaccessible_ambiguous_or_missing_properties_and_consumed_drafts() {
             "received \"full\"",
         ),
         (
-            r#"ada.lacks(control("cf-link-preview",""))"#,
+            r#"ada.lacks(control("cf-badge",""))"#,
             "unexpected or ambiguous control",
         ),
         (r#"ada.presses(field("New item"))"#, "missing field message"),

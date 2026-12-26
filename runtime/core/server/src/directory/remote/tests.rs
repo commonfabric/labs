@@ -544,7 +544,7 @@ impl Host {
         let shared = &self.directory.shared;
         let turn = shared.turn(self.home).await?;
         let reply = shared
-            .upload(turn, &client.peer, "image/png".into(), bytes)?
+            .upload(turn, &client.peer, "image/png".into(), bytes, false)?
             .unwrap()
             .unwrap();
         let receipt = hex::decode(reply["receipt"].as_str().unwrap()).unwrap();

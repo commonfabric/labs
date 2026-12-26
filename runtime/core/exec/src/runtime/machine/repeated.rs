@@ -171,6 +171,9 @@ struct Outcome {
     /// nothing. A public label in place of none would drop the claims about a
     /// single value from what it is joined with.
     observed: Option<TimedLabel>,
+    /// What decided that a view's function gives its values. Each of them takes
+    /// this label.
+    reached: Option<TimedLabel>,
     fuel: u64,
     allocated: usize,
 }
@@ -300,6 +303,7 @@ impl Machine<'_, '_, '_> {
             branch: self.branch.clone(),
             operands: self.operands.clone(),
             observed,
+            reached: self.reached.clone(),
             fuel: fuel - self.fuel.remaining(),
             allocated: self.allocated - allocated,
         };
@@ -315,6 +319,7 @@ impl Machine<'_, '_, '_> {
         }
         self.branch.clone_from(&outcome.branch);
         self.operands.clone_from(&outcome.operands);
+        self.reached.clone_from(&outcome.reached);
         self.collections.extend(cells);
         Ok(())
     }
@@ -333,6 +338,7 @@ impl Machine<'_, '_, '_> {
         let (fuel, allocated) = (self.fuel.remaining(), self.allocated);
         let (branch, operands) = (self.branch.clone(), self.operands.clone());
         let (work, shared) = (self.fuel_label.clone(), self.shared.clone());
+        let reached = self.reached.clone();
         let varies = self.varies.replace(false);
         let checking = store.totals.checking.replace(true);
         let computed = self.outcome(function, args, calls);
@@ -367,6 +373,7 @@ impl Machine<'_, '_, '_> {
         self.allocated = allocated;
         self.varies.set(varies);
         (self.branch, self.operands, self.fuel_label) = (branch, operands, work);
+        self.reached = reached;
         Ok(())
     }
 }

@@ -15,7 +15,15 @@ fn try_view_of(item: &str, text: &str) -> Result<Tasks, String> {
 }
 
 /// The same, with more functions in the module.
-fn try_view_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
+pub(super) fn try_view_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
+    let mut tasks = try_tasks_with(functions, item, text)?;
+    tasks.hide(4);
+    Ok(tasks)
+}
+
+/// The same with a second task in the view. Which tasks there are is public
+/// here, so that a value over all of them can be.
+pub(super) fn try_tasks_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
     let source = format!(
         r#"
 import {{ type Confidential, type CurrentPrincipal, guest, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
@@ -39,12 +47,11 @@ interface State {{ tasks: Task[] }}
     let mut tasks = Tasks::with_plan(*try_compile_pattern(&source)?);
     tasks.insert(3, private(), text, Some(4));
     tasks.insert(4, private(), "parent", None);
-    tasks.hide(4);
     Ok(tasks)
 }
 
 /// Each column of the task, and whether everyone may read it.
-fn columns(tasks: &mut Tasks) -> Vec<(String, bool)> {
+pub(super) fn columns(tasks: &mut Tasks) -> Vec<(String, bool)> {
     let public = tasks.labels.public();
     let row = tasks.view().unwrap().rows.remove(0).record;
     fn text(datum: &Datum) -> String {
@@ -170,6 +177,36 @@ fn a_property_costs_the_same_wherever_it_stands() {
         .map(|parts| cost(&format!("return <div>{}</div>;", parts.concat())));
     assert_eq!(after, before);
 
+    let statements = ["const word = kind(t.text);", "check(String(t.rank));"];
+    let [after, before] = [[0, 1], [1, 0]].map(|order| {
+        let statements = order.map(|at| statements[at]).concat();
+        cost(&format!(
+            "{statements} return <div><i>{{word}}</i>{copy}</div>;"
+        ))
+    });
+    assert_eq!(after, before);
+
+    // What a statement can do is found out once for all rows, so one more row
+    // costs the same with much other code in it.
+    let functions = "const many = (n: number, all: string[]): string => { if (n === 1) return all[0] ?? size(n); if (n === 2) return all[1] ?? size(n); if (n === 3) return all[2] ?? size(n); return \"\"; };";
+    let fuel = |item: &str, last: u16| {
+        let mut tasks = try_view_with(functions, item, "some text").unwrap();
+        for row in 5..=last {
+            tasks.insert(row, private(), "some text", None);
+        }
+        let (output, fuel) = tasks.measured_view();
+        assert_eq!(output.unwrap().rows.len(), usize::from(last) - 2);
+        fuel
+    };
+    let [short, long] = ["size(t.rank)", r#"many(t.rank, ["a"])"#].map(|rest| {
+        let [with, without] = ["check(t.text);", ""].map(|statement| {
+            let item = format!("{statement} return <i>{{{rest}}}</i>;");
+            fuel(&item, 40) - fuel(&item, 20)
+        });
+        with - without
+    });
+    assert_eq!(short, long);
+
     // Nothing under the condition is private, so it is not split.
     let [with, without] = ["cf-copy-button text", "p title"].map(|property| {
         cost(&format!(
@@ -230,6 +267,21 @@ fn a_list_shows_no_other_value_because_a_property_moves() {
             ),
             vec!["Bool(true)", "3", "3x;4x;a;", "a"],
         ),
+        // The change would move out of the condition, and what shows the list not.
+        (
+            under(
+                "[n]; const more = add(l)",
+                r#"<cf-copy-button text={more} /><b>{l.join("")}</b>"#,
+            ),
+            vec!["Bool(true)", "2", "xa", "a"],
+        ),
+        (
+            under(
+                "[n]",
+                r#"<b>{l.join("")}</b><cf-copy-button text={add(l) + "x"} />"#,
+            ),
+            vec!["Bool(true)", "x", "2x", "a"],
+        ),
         (
             format!(
                 r#"const l = [String(t.rank)]; return <div><b>{{l.join("")}}</b>{word}<cf-copy-button text={{uniq(l)}} /></div>;"#
@@ -259,6 +311,26 @@ fn a_list_shows_no_other_value_because_a_property_moves() {
         (
             r#"const names: string[] = [String(t.rank)]; return <div>{names.length > 0 && <div>{t.rank > 0 && <div><b>{names.join("")}</b><cf-copy-button text={String(t.rank)} /><b>{uniq(names)}</b></div>}<i>{t.text}</i></div>}</div>;"#.into(),
             vec!["Bool(true)", "Bool(true)", "3", "3", FAILED, "a"],
+        ),
+        // The statement changes the list and can end the row.
+        (
+            r#"const names = [String(t.rank)]; const before = names.join(""); const word = kind(t.text); if (t.rank > 0) { add(names); if (names.length > 5) throw new Error("a"); } return <div><cf-copy-button text={before} /><i>{word}</i></div>;"#.into(),
+            vec!["3", "a"],
+        ),
+        // The statement needs a variable that a private value decides.
+        (
+            r#"const before = String(t.rank); let word = kind(t.text); if (word === "9") throw new Error("a"); return <div><cf-copy-button text={before} /><i>{word}</i></div>;"#.into(),
+            vec!["3", "a"],
+        ),
+        // A list has two names, and the check reads it after a change.
+        (
+            r#"const l = ["x"]; let m = l; const word = kind(t.text); add(m); if (l.length > 2) throw new Error("m"); return <div><i>{word}</i><i>{m.join("")}</i></div>;"#.into(),
+            vec!["a", "xa"],
+        ),
+        // Private code changes what the statement reads, and moves with it.
+        (
+            format!(r#"const names = [String(t.rank)]; const more = add(names); const seen = new Set<string>(); seen.add(kind(t.text)); if (seen.size > 5 && more === "9") throw new Error("a"); return <div><cf-copy-button text={{names.join("")}} />{word}</div>;"#),
+            vec!["3a", "a"],
         ),
         // Nothing shows the second use, which can fail.
         (
@@ -304,6 +376,19 @@ fn a_property_moves_with_the_lists_that_only_it_uses() {
             assert_eq!(seen.last(), Some(&true), "{item}");
         }
     }
+    // A statement that can end the row runs first with a change that the
+    // property needs too.
+    let item = r#"const word = kind(t.text); const names = [String(t.rank)]; const more = add(names); if (more === "9") throw new Error("a"); return <div><i>{word}</i><cf-copy-button text={names.join("")} /></div>;"#;
+    assert_eq!(seen_by_others(item, "a"), [false, true]);
+    // The check reads a variable, which nothing assigns again.
+    let item = r#"const word = kind(t.text); let rank = t.rank; if (rank > 9) throw new Error("many"); return <div><i>{word}</i><cf-copy-button text={size(rank)} /></div>;"#;
+    assert_eq!(seen_by_others(item, "a"), [false, true]);
+    // Something changes the collection before the check reads it.
+    let item = r#"const word = kind(t.text); const seen = new Set<string>(); seen.add("a"); if (seen.size > 3) throw new Error("many"); return <div><i>{word}</i><cf-copy-button text={size(t.rank)} /></div>;"#;
+    assert_eq!(seen_by_others(item, "a"), [false, true]);
+    // Something shows the collection after a later change of it.
+    let item = r#"const word = kind(t.text); const seen = new Set<string>(); if (seen.size > 3) throw new Error("many"); seen.add(word); return <div><i>{word}</i><i>{String(seen.size)}</i><cf-copy-button text={size(t.rank)} /></div>;"#;
+    assert_eq!(seen_by_others(item, "a"), [false, false, true]);
     // Two properties share a list that is complete before both.
     let item = format!(
         r#"const shown = ["c", String(t.rank)].filter((n) => n !== "9"); return <div>{word}<cf-copy-button text={{shown.join("")}} /><p>{{String(shown.length)}}</p><Board roster={{shown}} /></div>;"#

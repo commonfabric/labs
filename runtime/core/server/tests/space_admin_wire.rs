@@ -6640,6 +6640,8 @@ mod cross_space_verbs;
 mod absent_instances;
 #[path = "support/editor_page_instances.rs"]
 mod editor_page_instances;
+#[path = "support/given_records.rs"]
+mod given_records;
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
 #[path = "support/older_fields.rs"]
@@ -6666,6 +6668,8 @@ mod removed_patterns;
 mod root_upgrades;
 #[path = "support/saved_types.rs"]
 mod saved_types;
+#[path = "support/typed_fields.rs"]
+mod typed_fields;
 #[path = "support/undone_rows.rs"]
 mod undone_rows;
 #[path = "support/wished_instances.rs"]
@@ -7618,3 +7622,6 @@ export const Requests = pattern((s: PatternState<State>) => {{
     }
     server.stop().await;
 }
+
+#[path = "support/referenced_rows.rs"]
+mod referenced_rows;

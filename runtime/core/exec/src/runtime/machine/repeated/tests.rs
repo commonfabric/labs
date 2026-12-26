@@ -89,6 +89,17 @@ fn runs(
     calls: &[Call],
     labels: &mut LabelDictionary,
 ) -> (Vec<Run>, CallCounts) {
+    compared(plan, calls, labels, true);
+    compared(plan, calls, labels, false)
+}
+
+/// Makes the calls with and without a store, as a view or not.
+fn compared(
+    plan: &VerifiedPlan<'_>,
+    calls: &[Call],
+    labels: &mut LabelDictionary,
+    view: bool,
+) -> (Vec<Run>, CallCounts) {
     let session = Session::authenticated(
         "reader".into(),
         labels.public(),
@@ -103,7 +114,10 @@ fn runs(
     );
     let (world, identity) = (World::default(), SpaceIdentity::new(&[7; 32]));
     let (bindings, authority) = Default::default();
-    let plain = Evaluator::new(plan, &world, &session, &identity, &bindings, &authority);
+    let mut plain = Evaluator::new(plan, &world, &session, &identity, &bindings, &authority);
+    if view {
+        plain = plain.as_view();
+    }
     let function = whole(plan.executable());
     let mut run = |evaluator: &Evaluator<'_>| {
         let positions = Positions::default();
@@ -123,14 +137,10 @@ fn runs(
         }
         runs
     };
-    let mut both = |plain: Evaluator<'_>| {
-        let store = RepeatedCalls::default();
-        let runs = run(&plain.with_repeated_calls(&store));
-        assert_eq!(runs, run(&plain));
-        (runs, store.counts())
-    };
-    both(plain.as_view());
-    both(plain)
+    let store = RepeatedCalls::default();
+    let runs = run(&plain.with_repeated_calls(&store));
+    assert_eq!(runs, run(&plain));
+    (runs, store.counts())
 }
 
 /// Calls `whole` once with a public text.
@@ -323,6 +333,43 @@ fn a_failed_call_fails_again() {
     assert!(runs.iter().all(|run| run.result.is_err()));
     // The second run of `whole` repeats the call of `words`.
     assert_eq!((counts.computed, counts.repeated), (1, 1));
+}
+
+/// The values of a view's function show that it did not end before. If a private
+/// value decided that, they are private too, also in a repeated call (VIEW-79).
+#[test]
+fn a_repeated_row_keeps_the_label_of_what_could_have_ended_it() {
+    let plan = compiled(
+        r#"const whole = (text: string): { kept: string; word: string } => {
+            const kept = "k";
+            const word = words(text, 20).join("");
+            if (text === "a") return { kept, word };
+            return { kept, word: "none" };
+        };"#,
+    );
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let private = readers(&[Atom::User("reader".into())]);
+    // The function returns early for the first text. For the second one it asks
+    // what its statements can do, and is then computed each time.
+    let reused = ["a", "b"].map(|text| {
+        let mut call = public_call(text, &labels);
+        call.text.label = labels.intern(private.clone()).unwrap();
+        let twice = [call.clone(), call];
+        let (runs, _) = compared(&verified, &twice[..1], &mut labels, true);
+        let (again, counts) = compared(&verified, &twice, &mut labels, true);
+        for run in runs.iter().chain(&again) {
+            let Value::Record(fields) = &*run.result.as_ref().unwrap().value else {
+                panic!("{run:?}")
+            };
+            assert_eq!(fields.len(), 2);
+            assert!(fields.values().all(|field| field.label != labels.public()));
+        }
+        assert_eq!(counts.repeated, 1, "{text} {counts:?}");
+        counts.repeated_fuel
+    });
+    // The second row repeats the whole function, or only the call of `words`.
+    assert!(reused[0] > reused[1], "{reused:?}");
 }
 
 #[test]
