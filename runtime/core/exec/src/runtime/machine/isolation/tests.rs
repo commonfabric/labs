@@ -141,7 +141,7 @@ type Shown = { kept: string; list: string[]; word: string };
         ("note(text);", [false, false, false]),
     ] {
         let whole = format!(
-            r#"{functions}const whole = (text: string): Shown => {{ const kept = "k"; const list = ["a"]; let word = "w"; {statements} return {{ kept, list, word }}; }};"#
+            r#"{functions}const whole = (text: string): Shown => {{ const kept = "k"; const list = ["a"]; let word = ""; word = "w"; {statements} return {{ kept, list, word }}; }};"#
         );
         let rows = whole.replace("): Shown =>", "): Shown[] =>").replace(
             "return { kept, list, word }",
