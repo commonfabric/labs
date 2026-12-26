@@ -75,9 +75,82 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 
 ---
 
-## 5. Older open PRs (`< #10898`)
+## 5. Older open PRs (`< #10898`) — 63 PRs for Berni to decide
 
-*Populating from live `prs.tsv` once the refresh completes. None will be closed without Berni's yes.*
+None will be closed without Berni's explicit yes. Grouped into **Keep / review** vs **Propose close (superseded / pre-compiled-row runtime prototypes)**.
+
+### Keep or review before closing (11 PRs)
+
+| PR | State | Title | Proposal |
+|---|---|---|---|
+| **#10846** | O | CFC: remove a clause only when every alternative is released | **Keep open** (proof work; `#11460` lands the runtime rule). |
+| **#10814** | O | CFC: make the remaining five kernel decisions extractable by Aeneas | **Keep open** (CFC kernel Aeneas extraction/proof work). |
+| **#10777** | D | CFC: track Rust chapter declarations and refresh eleven decision citations | **Keep / check** (CFC kernel spec tracking). |
+| **#10767** | D | CFC stage 2 — Extract the integrity join and track Rust chapter functions | **Keep / check** (CFC kernel extraction). |
+| **#10764** | D | Document how native kernel samples are checked against Lean | **Keep / check** (CFC kernel Lean verification docs). |
+| **#10808** | O | Record tracker acceptance and archive the composition plan | **Check & merge or close** (docs archiving composition plan). |
+| **#10804** | O | Skip unused declarations when lowering independent exports and list sorts | **Check** (compiled-row compiler/exec optimization; may still be relevant or superseded). |
+| **#10794** | O | Plan live collection and query composition through instance references | **Check** (compiled-row plan doc; check if superseded by main). |
+| **#10793** | O | Reuse unchanged row updates when a native client reconnects | **Check** (compiled-row server reconnect optimization; conflicts with main). |
+| **#10646** | O | Prototype reactive native presentations with a shared Rust client | **Check** (native client prototype; conflicts with main). |
+| **#10570** | O | docs(specs): Specify the agent harness in Rust, with its plan, targets | **Check** (check if superseded by `docs/specs/agent-harness/` on main). |
+
+### Propose close — superseded prototypes / legacy runner / M0 benchmarks (52 PRs)
+
+| PR | State | Title | Proposed reason to close |
+|---|---|---|---|
+| #3861 | O | feat(memory): scope core engine tables per space (migration, not flag) | Legacy TS memory engine (pre-compiled-row). |
+| #4514 | O | feat(runner): Reactive Interpreter v2 — compile-the-ROG rewrite | Legacy TS runner (pre-compiled-row). |
+| #4677 | O | feat(runtime): add explicit unavailable data flow | Legacy TS runtime (pre-compiled-row). |
+| #4687 | O | feat(pattern-construction): add first-class serializable factories | Legacy TS pattern construction. |
+| #5463 | O | docs(common): document what bounds a derivation's read | Legacy derivation docs. |
+| #6084 | O | test(runner): cover the four lines whose coverage moved with the run | Legacy TS runner test. |
+| #6239 | O | The startup banner names what is unusual, not everything resolved | Legacy server startup banner. |
+| #7736 | O | docs(history): server execution ON against OFF on the topics benchmark | Legacy server-execution benchmark doc. |
+| #8793 | O | docs(server-execution): a served run reads as the space's owner | Legacy server-execution doc. |
+| #8995 | O | fix(runner): a schema declaration never carries TransformedBy | Legacy TS runner fix. |
+| #9056 | O | perf(html): the reconciler resolves a rendered cell's target in place | Legacy HTML cell reconciler. |
+| #9192 | D | perf(patterns): fold a FabriChat row's derivations into one per reader | Legacy FabriChat pattern perf. |
+| #9633 | O | docs(perf): what served Topic reads and creates cost by board size | Legacy served-Topics perf doc. |
+| #9726 | O | perf(runner): resolve a program without constructing a Runtime | Legacy TS runner perf (CI failing). |
+| #9788 | O | docs(specs): compiled pattern language design | Early design doc superseded by `docs/specs/compiled-row-runtime/`. |
+| #9907 | O | docs(plans): a plan for bounding what one slow action costs its server | Legacy server plan. |
+| #9942 | O | prototype(pattern-compiler): front end, plan emitter, and minimal exec | Early prototype superseded by `runtime/core/compiler`. |
+| #9992 | D | Compiled pattern language: executor on the runtime's storage | Early prototype superseded by `runtime/core/`. |
+| #10008 | O | Leave a view client's space root to the server, send to Home without… | Legacy view-client prototype. |
+| #10016 | O | Compiled pattern prototype: crate emits main's corpus, Topics | Early prototype superseded by `runtime/core/`. |
+| #10036 | O | refactor(topics): fit source of Topics to compiled pattern subset | Superseded by compiled `patterns/apps/topics`. |
+| #10047 | O | fix(perf-investigation): heap tools read a heap of > 2^24 nodes | Legacy Deno heap tool fix (check if still needed). |
+| #10050 | O | fix(patterns): remove function-typed data, any, structural cell paths | Legacy patterns cleanup. |
+| #10140 | O | feat(runner): compiled piece in runner behind compiledPatterns | Legacy bridge in TS runner. |
+| #10148 | D | docs(currency-index): record the state of the work for a handover | Point-in-time handover note. |
+| #10183 | O | feat(runner): scopes, write integrity, list documents and runtime | Legacy TS runner changes. |
+| #10262 | O | fix(runner): change to space document reaches only per-user instance | Legacy TS runner fix. |
+| #10316 | O | docs(plans): starting only the piece beneath a root that refuses it | Legacy TS runner plan. |
+| #10337 | O | docs(plans): leave a started piece's space-key computations unrun | Legacy TS runner plan. |
+| #10349 | O | docs(runner): measure nine cold render walk optimizations | Legacy TS runner perf doc. |
+| #10397 | O | feat(agent-runner): carry a caller's label on a local job's request | Legacy TS agent-runner (conflicts; replaced by Rust harness). |
+| #10434 | D | perf(memory): label-table compression groups repeats | Legacy TS memory perf (CI failing). |
+| #10435 | D | perf(runner): keep consumed-label tries in a bounded table | Legacy TS runner perf. |
+| #10452 | D | fix(runner): release a committed transaction from cells and frames | Legacy TS runner fix. |
+| #10453 | D | perf(runner): build space root and supplied surface from module | Legacy TS runner perf. |
+| #10454 | D | cf-harness: call_verb carries the run's label to handler's writes | Early cf-harness draft (CI failing; check if superseded on main). |
+| #10457 | O | fix(runner): hold every write of a position a schema claims | Legacy TS runner fix (CI failing). |
+| #10472 | O | feat(compiled-runtime): unified compiled relational runtime, WASM Plan | Early umbrella PR superseded by main. |
+| #10481 | O | docs(specs): compiled row runtime as module specifications | Superseded by `docs/specs/compiled-row-runtime/` on main (conflicts). |
+| #10487 | O | chore(core): establish the native and WebAssembly M0 gates | M0 milestone gate prototype. |
+| #10489 | O | feat(memory): add a reference storage qualification probe | M0 milestone storage probe. |
+| #10491 | O | feat(integration): exercise ACL scenarios through delayed cold file | M0 milestone ACL probe. |
+| #10492 | O | feat(bench): exercise graph walks and CFC preparation at fixed history | M0 milestone bench probe. |
+| #10493 | O | Measure Lunch Poll casts and recasts in three browsers (M0.2) | M0.2 browser benchmark prototype. |
+| #10495 | O | feat(pattern-language): add compiled-row authoring declarations | Superseded by `base/pattern-language` on main. |
+| #10497 | O | chore(pattern-language): survey four workload contracts | M0 workload survey. |
+| #10499 | O | Start compiled row runtime implementation on fork of #10481 | Superseded by `runtime/core/` on main. |
+| #10500 | O | feat(core): generate operation conformance vectors | M0 conformance vector generator prototype. |
+| #10501 | O | feat(bench): observe first-time and existing Home in browsers | M0 Home browser bench prototype. |
+| #10502 | O | feat(bench): exercise FabriChat first screen under M0 delay | M0 FabriChat browser bench prototype. |
+| #10503 | O | feat(bench): exercise Topics in three browsers | M0 Topics browser bench prototype. |
+| #10531 | O | docs(specs): an explainer for the compiled row runtime | Draft explainer (CI failing; check if superseded by main docs). |
 
 ---
 
