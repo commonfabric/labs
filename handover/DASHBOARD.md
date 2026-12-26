@@ -1,0 +1,471 @@
+# Runtime Features Dashboard
+
+> **Last updated:** 2026-12-26 05:00 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `f5e9057905` · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
+>
+> **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
+> - **W4 — Done:** `#11434` (`94047ed983`, **CI green** 33/33) + opened **`#11535`** (`codex/branch-page-declared-fields`, regression proved, **Cubic green**, CI running). Freed 9.1 GB target (disk now 56 GB free).
+> - **W5 — Running (PR opened):** **`#11534`** (`codex/sorted-window`, SIDE-532: 2,001 -> 1 row decoded) wrapping up final checks.
+> - **W1, W2, W3 — Running:** `codex/typed-field-check` (W1), `#11393`/`#11387`/`#11389` (W2), `#11400`/`#11402`/`#11511` (W3).
+> - **W6 — Launching now:** `#11512` + Step 1 of `show-changes-at-once.md` (flipping `local: false -> true` across ~70% of pages).
+
+---
+
+## 1. Open Questions for Berni
+
+Items below involve real trade-offs, spec gaps, or policy calls. Pure wins are merged automatically once self-reviewed, green in CI, and verified through the required complete run. Expand any item for options, user impact, pattern code snippets, and why the spec does not already decide it.
+
+### Quick Index
+
+| ID | Topic / PR | Status | Recommendation | Unblocks |
+|---|---|---|---|---|
+| **Q1** | `#11483` — Nullable-column lookup with private key | Complete runs passed | **Merge** | SIDE-551 (high leak) |
+| **Q2** | `#11291` — Drop `x`/`y` from `onPointerMove`, keep `fractionX`/`fractionY` | Green on `main` | Decide privacy vs ergonomics | `#11291`, `#11300` |
+| **Q3** | `#10952` — Refusal banner blocking subsequent confirmed presses | Fails 1 browser test | **Option 2** (auto-dismiss on new press) | `#10952` |
+| **Q4** | `#11383` — Wished list of records breaks stored lockfiles until `--update-lock` | Green, comments answered | Decide merge-now vs lock-compat | `#11383`, wished-list fixes |
+| **Q5** | `#11140` — Root showing linked instance: slow updates + non-local presses | In complete run | Answer both questions | `#11140`, `#11348` |
+| **Q6** | `#11362` — Row passed to another server and returned is no longer own row | Reviewed, 1 conflict | Check if `main` even allows it; if not, merge | `#11362` |
+| **Q7** | `#11373` — Browser-cached plan text & server hash probing | Green, 11 threads | Read browser part, then decide | `#11373` (71% smaller reloads) |
+| **Q8** | `#11513` — Daily paid-request limits (5,000 human / 1,000 unattended per space) | Draft, CI red | Confirm numbers | `#11513` |
+| **Q9** | `specs#169` — Direct command stays with stored text | Specs PR ready | **Merge `specs#169`** | Drops `SPEC-PENDING` on `#11150` |
+| **Q10** | Group readers: what does `"me or the team"` mean in a list's readers? | Design open | Define semantics | Group labels v2 |
+| **Q11** | `specs#173` / `#168` — Agent untrusted text in declared-reader field + drop 1C | Specs PR open | **Yes to both** | `specs#173`, close `specs#168` |
+| **Q12** | `#11164` — Hide space position from clients (slower reconnects on slow links) | Conflicts, needs tests | **Yes** once slow-line check passes | `#11164` (closes 2 timing/count leaks) |
+| **Q13** | Upgrade policy batch (Q3–Q11, Q15 in `plan-upgrades.md`) | All recommended Yes | Bulk Yes / tweak | Background conversion, blind runs, deleted fields |
+| **Q14** | Showcase open items (Chrome confirmer, mute control, items 2 & 3) | 3 small items | **Yes** to recommendations | Showcase items 2, 3, 15, 29+ |
+| **Q15** | 63 older open PRs (`< #10898`) | 11 keep / 52 propose close | Approve batch close of 52 | Clean PR queue (full table in `DECISIONS.md`) |
+
+---
+
+### Detailed Expandable Breakdown
+
+<details>
+<summary><strong>Q1 — #11483: Refuse storing a nullable-column lookup keyed on a private value into a shared field (SIDE-551, High)</strong></summary>
+
+**Pattern snippet:**
+```tsx
+type State = {
+  tasks: { note?: string | null }[];
+  matchedCount: number; // shared with everyone in the space
+};
+
+// `key.name` is private (e.g., from a private field or PerUser secret).
+// Because `note` is nullable (`string | null`), the engine wraps `key.name` in a
+// union before the index lookup and previously dropped its inner label.
+const look = handler<{ key: { name: string } }, State>(({ key }, s) => {
+  s.matchedCount = s.tasks.filter((t) => t.note === key.name).length;
+});
+```
+
+- **Option A (Recommended — Merge `#11483`):** Propagate the inner label of every value inside lookup/group keys. Storing `matchedCount` into a shared field without a release is refused — matching how non-nullable columns (`note: string`) already behave on `main`.
+  - *User impact:* Existing patterns that accidentally write a private-key lookup result over a nullable column into a shared field will now get a refusal (requiring an explicit release or a private destination field). Prevents any untrusted pattern from exfiltrating private strings via nullable-column equality probes.
+- **Option B (Hold / keep current behavior):** Keep allowing nullable-column lookups to drop the inner key label.
+  - *User impact:* No existing press breaks, but a high-severity confidentiality leak remains open on `main`.
+- **Why the spec does not already settle the merge call:** The CFC spec already forbids dropping inner labels on lookup keys (so `#11483` is a spec-conforming leak fix). It is held only because of the merge rule that any security-only fix that can refuse presses accepted today should get your explicit yes.
+
+</details>
+
+<details>
+<summary><strong>Q2 — #11291: Remove window coordinates (<code>x</code>, <code>y</code>) from <code>onPointerMove</code> and expose only <code>fractionX</code>/<code>fractionY</code></strong></summary>
+
+**Pattern snippet:**
+```tsx
+// What #11291 adds (element-relative 0..1 coordinates):
+<button
+  aria-label="Map"
+  onClick={(e) => pin({ x: e.fractionX, y: e.fractionY })}
+  onPointerMove={(e) => preview({ x: e.fractionX, y: e.fractionY })}
+/>
+
+// What #11291 removes from onPointerMove:
+// e.x, e.y (pixel position in the browser window)
+```
+
+- **Option A (Merge `#11291` as written — remove `x`/`y`, keep `fractionX`/`fractionY`):**
+  - *User impact:* Pattern authors get clean 0–1 element-relative coordinates on `onClick`, `onPointerDown`, `onPointerUp`, and `onPointerMove` (enabling maps, sliders, canvases, color pickers without grids of invisible buttons). Authors can no longer read raw window pixel coordinates `x`/`y` on `onPointerMove`, preventing a pattern from inferring the rendered width (and thus rough length) of a private label on a neighboring button.
+- **Option B (Keep `x`/`y` alongside `fractionX`/`fractionY`):**
+  - *User impact:* Zero breaking change to any pattern using window coordinates and full pixel-drag ergonomics; leaves the layout-width side channel open.
+- **Why the spec does not already answer it:** `docs/development/runtime-layers.md` explicitly treats browser side channels (timing, layout/counters) as open problems (CFC §14.3) rather than hard kernel rules, so stripping `x`/`y` for privacy alone is a product/ergonomics trade-off, not a mandatory spec rule.
+
+</details>
+
+<details>
+<summary><strong>Q3 — #10952: Refusal banner fixed at top of window overlaps controls on subsequent presses</strong></summary>
+
+**Context:** `#10952` moves refusal messages from above the document (scrolled out of view on long pages) to a fixed top-of-window overlay with a **Dismiss** button. However, `row-assets.test.ts` (~L3110) fails because if a refusal banner covers part of a reviewed control or its confirmed value, the trusted-UI occlusion check (`runtime-layers.md` check 4: "A press on a control that was covered or invisible gives no record") refuses *every* subsequent press until the user clicks **Dismiss**.
+
+- **Option 1 — Require the user to click Dismiss first:**
+  - *User impact:* Refusal stays visible until explicitly acknowledged, so users never miss why an action failed; annoying when the banner sits over a top toolbar button and blocks retries with a confusing second refusal.
+- **Option 2 (Recommended) — Automatically clear the banner when a new press begins and count the press:**
+  - *User impact:* Smooth UX — a user who sees a refusal and immediately tries another button isn't stuck clicking Dismiss first. Risk: if a rapid double-click happens, the first refusal flashes away quickly (could still log in an accessible live region or only dismiss when the new press targets an uncovered control / after brief dwell).
+- **Option 3 — Reserve top layout space (non-overlay bar):**
+  - *User impact:* Never occludes any control, so trusted-UI press confirmation always works; causes the whole page content to jump downward when a refusal appears and jump back when dismissed.
+- **Why the spec does not already answer it:** The trusted-UI rule only mandates that an *occluded* control cannot produce press evidence (`runtime-layers.md` check 4). It does not prescribe how the shell positions or dismisses its own error chrome.
+
+</details>
+
+<details>
+<summary><strong>Q4 — #11383: Wished list of records changes compiled plan shape (lockfile mismatch until <code>--update-lock</code>)</strong></summary>
+
+**Pattern snippet:**
+```tsx
+// Previously broken on main (`isUnavailable` was always true across 11 tested patterns)
+// because records were matched by positional field index instead of field name:
+type State = {
+  tags: Wish<{ text: string }[], "home", "tags">;
+};
+```
+
+- **Option A — Merge `#11383` now (require <code>--update-lock</code> on affected patterns like FabriChat's manager):**
+  - *User impact:* Immediately fixes wished lists of records (matching `DATA-34` by field name, just like `InstanceRef`). Already-installed spaces keep running and automatic followers upgrade smoothly. Downside until owners run `--update-lock`: branches with older saves cannot merge, the shell cannot create a room from an unpublished pattern with an old lock, and `#11237` (server recompile) would not replace the plan.
+- **Option B — First teach the compiler to accept the older stored lockfile format for wished lists of records:**
+  - *User impact:* Zero lockfile disruption for existing unpublished patterns or branches; unknown engineering scope and delays fixing wished lists of records (plus delays re-checking `includes` on wished lists).
+- **Why the spec does not already answer it:** `DATA-34` specifies field-name matching for record interfaces, so the new behavior is clearly what the spec wants; the trade-off is strictly rollout/lockfile compatibility during the pre-launch transition.
+
+</details>
+
+<details>
+<summary><strong>Q5 — #11140: Root page showing values of another instance — update latency & non-local presses</strong></summary>
+
+**Pattern snippet:**
+```tsx
+// A space root (e.g., Home or a workspace dashboard) displaying a field from a
+// linked child instance:
+export default pattern<State>((s) => (
+  <div>
+    {s.pinnedCard ? <p>{s.pinnedCard.title}</p> : <p>None</p>}
+    <button onClick={() => selectNext()}>Next</button>
+  </div>
+));
+```
+
+`#11140` passed its complete run (`51882785457` + follow-up repair `e38f1af64d` for `CLIENT-25` busy handling). Two trade-offs are open before merging:
+1. **Worst-case update latency (2.3 s at 16,384 reference paths / 151 linked instances):**
+   - *Option A (Merge `#11140` now, follow immediately with `#11348`):* Unlocks root pages reading linked instances right away; `#11348` (next in queue) caches per-reference composition so diamond/deep graphs stop recomposing exponentially.
+   - *Option B (Hold `#11140` until `#11348` + root-engine memoization land together):* Avoids shipping an intermediate O(paths) worst case, at the cost of holding `#11140` and everything stacked behind it.
+2. **Presses on roots that show (or have a slot for) another instance now wait for the server (`local: false`):**
+   - *Option A (Accept for `#11140`, restore local presses in `show-changes-at-once` follow-up):* Unblocks cross-instance root displays immediately; clicks on affected root pages take one server round-trip until local projection covers linked slots.
+   - *Option B (Require local presses to stay local before merging `#11140`):* Preserves instant clicks on those roots now, delays `#11140` while designing client-side linked-slot prediction.
+- **Why the spec does not already answer it:** Correctness is fully specified (`DATA-34` / cross-instance projection); these are pure performance/UX rollout sequencing choices.
+
+</details>
+
+<details>
+<summary><strong>Q6 — #11362: A row passed to another server and returned is no longer treated as the page's own row</strong></summary>
+
+**Pattern snippet:**
+```tsx
+// Page passes one of its own list rows to a card on Server B, and Server B
+// echoes that row handle back. Should the page still trust it as a local row
+// owned by the page's store?
+const echoed = remoteCard.echoRow({ item: s.items[0] });
+```
+
+- **Option A (Recommended if `main` doesn't actually support round-tripping own rows across servers — verify & merge):**
+  - *User impact:* Prevents a remote server from forging a row identifier that looks like a local row of the caller's space. If cross-server own-row round-tripping doesn't work on `main` today anyway, nothing is lost.
+- **Option B (Allow cross-server round-tripped row handles if verified cryptographically or scoped):**
+  - *User impact:* Preserves round-trip handle identity across federated servers if any pattern relies on it.
+- **Why the spec does not already answer it:** `docs/development/runtime-layers.md` states infrastructure never treats another server as *less trusted* for label decisions, while row-identity provenance across federation boundaries is not yet spelled out as a required feature. *(Action: we will check on `main` whether round-tripping works today; if not, `#11362` has zero functional downside.)*
+
+</details>
+
+<details>
+<summary><strong>Q7 — #11373: Browser caches compiled plans by hash across page openings (71% less load payload)</strong></summary>
+
+**Context:** On measured pages, 251 KB of 354 KB (71% of initial load bytes) is resending immutable compiled plans on every opening (134 ms at 15 Mbit/s). `#11373` caches plans in browser storage and sends up to 64 cached hashes on `open` (tag 17) so the server skips resending them.
+
+- **Option A — Accept the three storage/metadata trade-offs and merge `#11373` (after reading browser part):**
+  - *User impact:* Major speedup on repeat page loads (cutting up to ~70% of wire bytes). Trade-offs: (1) private pattern plan text persists in browser storage on the user's device, (2) a malicious/false server can learn which plan hashes the browser already holds for that origin/space, (3) an older build leaves cached plans in storage longer.
+- **Option B — Scope cache to public/system plans only, or encrypt/evict aggressively:**
+  - *User impact:* Avoids persisting private plan text on disk and narrows hash probing; loses part of the speedup for private patterns and adds complexity.
+- **Why the spec does not already answer it:** Browser-side client caching and offline device-storage threat models sit outside the CFC runtime kernel spec.
+
+</details>
+
+<details>
+<summary><strong>Q8 — #11513: Daily paid-request limits per space (5,000 user-initiated / 1,000 unattended)</strong></summary>
+
+**Pattern snippet:**
+```tsx
+// A space's rules or agents calling paid services (LLMs, agent runs, or
+// `paid: true` entries in server.json):
+const summarize = rule(s.messages, () => llm.generate({ prompt: ... }));
+```
+
+- **Option A — Confirm 5,000/day (user-initiated) and 1,000/day (unattended / chains > 32 hops) per space:**
+  - *User impact:* Prevents runaway background rules/agents from burning unbounded API spend while giving active teams plenty of headroom; spaces hitting the cap get an explicit stated-limit refusal (`runtime-layers.md` check 9).
+- **Option B — Pick different defaults (e.g., lower unattended cap like 100–200/day, or configurable per deployment):**
+  - *User impact:* Tighter cost protection vs risk of surprising legitimate background automations.
+- **Why the spec does not already answer it:** `runtime-layers.md` allows stated operational cost limits, but the numeric budget is a product/operations choice.
+
+</details>
+
+<details>
+<summary><strong>Q9 — specs#169: Direct user command to an agent stays valid alongside stored text</strong></summary>
+
+**Pattern snippet:**
+```tsx
+// User clicks a button ("Ask assistant to reply") or types a command into an
+// agent prompt that also reads stored messages:
+<button onClick={() => agent.act({ command: "Send summary to Alice" })} />
+```
+
+- **Option A (Recommended — Merge `specs#169`):** Formalizes that a direct command from a person remains valid evidence even when combined with stored text, allowing `#11150` (change 8.5) to drop its `SPEC-PENDING` marker.
+  - *User impact:* Enables useful interactive agent buttons and command workflows without false refusals when the agent also inspects space data.
+- **Option B (Revise `specs#169`):** Keep `#11150` under `SPEC-PENDING` until wording changes.
+- **Why the spec does not already answer it:** `specs#169` *is* the spec PR; only Berni merges in `commonfabric/specs`.
+
+</details>
+
+<details>
+<summary><strong>Q10 — Group labels v2: What does <code>"me or the team"</code> mean in a list's readers?</strong></summary>
+
+**Pattern snippet:**
+```tsx
+// "me" alone is already decided (= the current user / author of the row).
+// What should a union like "me or the team" mean on a list field?
+type State = {
+  notes: {
+    body: Confidential<string, CurrentPrincipal | Group<"team">>;
+  }[];
+};
+```
+
+- **Option A — Static at write time (`rowAuthor | Group<"team">`):** The row's author keeps read access forever even if they leave `"team"`, plus whoever is currently in `"team"` can read it.
+  - *User impact:* Matches intuitive "my own drafts + shared with team" semantics; leaving the team doesn't lock you out of rows you wrote (consistent with your Dec 25 ruling that Dan keeps copies in Home).
+- **Option B — Dynamic viewer check (`currentViewer` if they match owner OR member of `"team"`):** Effectively identical for the author unless `"me"` means "whoever opens the page" (which would make every row readable by everyone — clearly not intended).
+- **Option C — Group membership revokes everything including own rows (`Group<"team">` only when leaving):**
+  - *User impact:* Stricter offboarding, but surprises users who wrote personal rows.
+- **Why the spec does not already answer it:** `specs#174` adds the group atom, while combined `CurrentPrincipal | Group` reader shorthand in pattern lists is still being finalized in Specification G.
+
+</details>
+
+<details>
+<summary><strong>Q11 — specs#173 &amp; specs#168: Untrusted agent text in declared-reader fields + close specs#168</strong></summary>
+
+**Pattern snippet:**
+```tsx
+// An agent produces text marked as possibly containing untrusted instructions
+// (e.g., summarizing external emails) and writes it into a field whose readers
+// are declared (`readers: [Alice]`):
+type State = {
+  inboxSummary: Confidential<string, "alice">;
+};
+```
+
+- **Option A (Recommended — Yes to Q13 & Q14 in `plan-upgrades.md`):** Allow agent text marked as possibly containing instructions to be stored in a field with declared readers while keeping the taint/instruction mark (worked example 13.11.3), and close superseded `specs#168` once `specs#173` merges. *(Note: `specs#173` also needs the §8.12.5 adjustment from your Dec 25 "Dan keeps the copy" ruling so spaces aren't added to every declared label.)*
+  - *User impact:* Agents can save summaries/drafts into private user fields without hitting spurious write refusals, while downstream checks still know the text carries untrusted instructions.
+- **Option B — Refuse storing untrusted-instruction text in declared-reader fields:**
+  - *User impact:* Blocks common personal-assistant workflows (summarizing web/mail into private notes).
+- **Why the spec does not already answer it:** `specs#173` is the pending spec PR defining this exact rule; only Berni merges `commonfabric/specs`.
+
+</details>
+
+<details>
+<summary><strong>Q12 — #11164: Stop telling clients a space's commit position (fixes 2 leaks, slower reconnects on slow networks)</strong></summary>
+
+**Context:** On `main`, clients receive two empty updates when something changes that they cannot read (letting them count hidden edits). `#11164` hides space positions from clients, closing both leaks, at the cost of resending more state on reconnect: with 2,500 rows, reconnect time grows from `2.4s -> 12.2s` at 50 KB/s, `3.0s -> 27.9s` at 20 KB/s, and `7.5s -> 107s` at 5 KB/s. Also affects `common-cluster` (William Kelly & `mpsalisbury`).
+
+- **Option A (Recommended — Approve `#11164` once tests pass & slow links don't time out, and ping William Kelly / `mpsalisbury`):**
+  - *User impact:* Closes the hidden-change counting leak cleanly; normal broadband reconnects remain fast, while very slow (5–20 KB/s) reconnects on large spaces take noticeably longer.
+- **Option B — Hold `#11164` until per-viewer cursors / compact reconnect diffs exist:**
+  - *User impact:* Keeps reconnects fast on 2G/5 KB/s links, leaves the empty-update leak open in the meantime.
+- **Why the spec does not already answer it:** Hiding unauthorized mutation counts is a privacy win, but the network-bandwidth regression on slow connections is a practical trade-off (`plan-upgrades.md` Q18).
+
+</details>
+
+<details>
+<summary><strong>Q13 — Upgrade policy questions (Q3–Q11, Q15 from <code>plan-upgrades.md</code> — all recommended Yes)</strong></summary>
+
+- **Q3–Q5 (Background conversion of unused spaces):** Start converting 1 day after server learns of a new format (Q3); only server operators see remaining count for now (Q4); build it only when we first need to drop an old format (Q5). *Impact:* Avoids premature complexity while keeping a clear upgrade path when formats retire.
+- **Q6–Q7 (Blind runs on hidden data):** Servers dry-run an update on hidden data during rollout before switching over (Q6); Watershed writes rough counts/kinds to a maintainer-only server file (Q7). *Impact:* Catches breaking runtime updates before users hit them without exposing user data.
+- **Q8–Q9 (Docs & rollback design):** Add plan-comparison line to `AGENTS.md` (Q8); write a short automatic-rollback design for Watershed covering open-tab typed text (Q9).
+- **Q10 (Deleted-field 1-day recovery window):** If an author removes a field/embedded pattern and restores it unchanged within ~1 day, restore old values *unless* someone new could see them; otherwise start empty and notify on save. *Impact:* Protects authors from accidental field deletion without introducing a confidentiality leak.
+- **Q11 (`claude/child-session-state-66b773`):** Open PR for session values in embedded patterns once tested and reviewed.
+- **Q15 (Updates that break connected patterns):** Allow saving an update that breaks a connected pattern; warn the author which patterns are affected, and fail their calls visibly rather than silently or blocking the save. *Impact:* Keeps authors unblocked while making breakages obvious instead of mysterious.
+
+</details>
+
+<details>
+<summary><strong>Q14 — Showcase open items (3 small calls from <code>plan-showcase.md</code>)</strong></summary>
+
+1. **Items 2 & 3 (new-field buttons & stored file with reader profile):** Let our Codex workers verify on `main` and close/port rather than waiting on old Claude sessions. *(Recommended: Yes)*
+2. **Chrome confirmation of UI work:** Use a second independent agent session with the *Confirm* checklists (or Berni), never the builder agent itself. *(Recommended: Yes)*
+3. **Item 15 (Muting pattern audio):** Who can mute a sound a pattern plays, and where? *(Recommended: the listener, at the control itself, remembered per person.)*
+
+</details>
+
+<details>
+<summary><strong>Q15 — 63 Older Open PRs (&lt; #10898)</strong></summary>
+
+Full 63-row table is maintained in `handover/DECISIONS.md` on `codex/runtime-features-plan`:
+- **Keep / inspect (11 PRs):** `#10846`, `#10814`, `#10777`, `#10767`, `#10764` (CFC kernel proofs/Lean/Aeneas), plus `#10808`, `#10804`, `#10794`, `#10793`, `#10646`, `#10570` (check if still needed or superseded).
+- **Propose batch close (52 PRs):** Pre-compiled-row legacy TS runner/memory/M0 benchmark prototypes (`#3861` through `#10531`). *None will be closed until you say yes.*
+
+</details>
+
+---
+
+## 2. Current Benchmark Stats & Recent Improvements
+
+> **Goals:** Page load `< 300 ms` · In-pattern clicks **instant (a few frames, `local: true`)** · Minimal server rows read (`rows` is the primary hardware-independent signal).
+
+### 2.1 Current `bench-pages` Baseline on `main` (`pages.work.json` at `f5e9057905`)
+
+All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by worst press rows, then load rows):
+
+| Page | Load Rows | Load Bytes | Max Press Rows | Local Presses | Primary Bottleneck / Note |
+|---|---:|---:|---:|:---:|---|
+| **lunch-poll** | 460 | 146 KB | **1,731** *(10 visitors)* / 311 *(1)* | 4 / 4 | **SIDE-428:** writer re-reads 2 rows/list-row per open subscriber (+142 rows/visitor) |
+| **long-list** | 387 | 80 KB | **274** *(10 visitors)* / 44 *(1)* | **0 / 4** | Non-local presses + O(visitors) fan-out reads |
+| **battleship** | 322 | 289 KB | **223** *(Reset)* / 25 *(A1)* | **0 / 3** | Non-local presses; `I'm Player 1` sends 97 KB |
+| **many-spaces** | 391 | 94 KB | **171** | **0 / 4** | Cross-space reads + non-local presses |
+| **laundry-room** | 363 | 430 KB | **107** | 2 / 2 | Large initial payload (430 KB) |
+| **cuttings** | 356 | 461 KB | **102** | **0 / 2** | Nearly empty seed in `bench-pages`; non-local presses |
+| **mikas-shop** | 370 | 787 KB | **99** | **0 / 2** | Heavy initial payload (787 KB) + non-local presses |
+| **shadow-line** | 347 | 163 KB | **96** | **0 / 2** | Non-local presses |
+| **bar-42** | 372 | 556 KB | **95** | **0 / 4** | Heavy initial payload (556 KB) + non-local presses |
+| **nine-part-machine** | 341 | 155 KB | **92** | 2 / 2 | Moderate press row reads |
+| **shared-note** | 391 | 157 KB | **90** | 2 / 4 | Text edits + 2 non-local presses |
+| **line-4-is-bruno** | 365 | **1,093 KB** | **51** | 4 / 4 | **Slowest press (~200 ms)**; 1.09 MB load; 55–66 KB/press despite `syncs=0, tx=0` |
+| **two-sleeves** | 362 | **1,189 KB** | **51** | **0 / 2** | **2nd slowest (~125 ms)**; 1.19 MB load; 45 KB/press despite `PerSession` (`syncs=0, tx=0`) |
+| **line-4-blank-network** | 364 | 429 KB | **51** | 2 / 2 | Same 51-row floor on `PerSession` presses |
+| **snowed-at-christmas** | 359 | 380 KB | **51** | 5 / 5 | Nearly empty seed in `bench-pages` |
+| **budget-tracker** | 416 | 158 KB | **35** | **0 / 2** | Non-local presses |
+| **topics** | 333 | 131 KB | **28** | **0 / 4** | Selecting a topic or switching tab waits for server |
+| **habit-tracker** | 326 | 107 KB | **23** | **0 / 1** | Toggling a habit waits for server |
+| **project-list** | 322 | 144 KB | **23** | 2 / 2 | Baseline 322-row load floor |
+| **counter** | 322 | 67 KB | **22** | **0 / 2** | **Red flag:** 1-integer app loads 322 rows, reads 22 rows/click, waits for server |
+| **do-you-know-anyone-notebook** | 325 | 116 KB | **18** | **0 / 2** | Non-local presses |
+| *6 zero-press pages* (`oven-2-is-lying`, `nine-assumptions`, `oat-milk-court`, `one-paragraph`, `do-you-know-anyone`, `nine-part-machine-box-office`) | 339–371 | 79–281 KB | 0 | — | All sit on the same ~322–371 row load floor |
+
+### 2.2 Structural Bottlenecks Highlighted by `work_of_a_press.json` & Profiling
+
+| Bottleneck | Measured Cost on `main` | Fix Status |
+|---|---|---|
+| **Non-local clicks ("Not root of space" + text fields)** | 70/102 pages wait for server (`local: false` on `counter`, `topics`, `habit-tracker`, `two-sleeves`, `long-list`, `battleship`) | **Wave 2:** `#11512` + Step 1 (`show-changes-at-once.md`) |
+| **Typing loads every list in `refresh_controls`** | 86 ms of 255 ms per keystroke at 10,000 messages | **Wave 1 (W1):** `codex/typed-field-check` |
+| **Selected row inside sorted window decodes whole list** | 2,001 rows decoded on page open | **Wave 1 (W5):** **`#11534` opened** (`2,001 -> 1` row!) |
+| **Per-press evaluator / style / repaint overhead** | Heaviest pages spend excess instructions per press | **Wave 1 (W2):** `#11393` + `#11387` + `#11389` (15–26% fewer instructions) |
+| **Space open decodes old save sources & every plan** | Slow cold space wake | **Wave 1 (W3):** `#11400` + `#11402` |
+| **Re-reading every card on list-of-cards press** | **24 `rows_read` + 6 `writer_rows_read` PER CARD** | **Wave 2:** `#11294` (ready for merge queue) |
+| **Re-reading every card shown on page after any press (SIDE-426)** | **+24 `rows_read` + 6 `writer_rows_read` PER CARD** | **Wave 2/3:** No PR yet — high-value new perf work |
+| **Writer re-reads 2 rows/list-row per open subscriber (SIDE-428)** | `lunch-poll` 308 -> **1,731 rows** at 10 visitors | **Wave 2/3:** High-value new perf work (incremental delta vs full rescan) |
+| **Exponential recomposition of linked instances (SIDE-553)** | Up to **5.5 s** (ordinary) / **2.3 s** (root) at 16,384 paths | **Wave 2:** `#11348` + root/editor memoization |
+| **322-row load floor & 22-row press floor on `counter`** | Even 1-field `counter` reads 322 rows on load, 22 on press | **Wave 2:** Investigate & cut per-load / per-press SQLite overhead (`label_dict` read 5×/settlement noted in `3467.md`) |
+| **1.1 MB initial loads & 50 KB/press wire payloads** | `two-sleeves` (1.19 MB), `line-4-is-bruno` (1.09 MB) | **Wave 2:** `#11373` (plan caching, -71% load bytes) + inspect wire diff size |
+
+### 2.3 Recent Improvements Landed on `main` (Dec 25–26)
+
+- **`#11528`:** Added 14 showcase patterns to `patterns/showcase/` and expanded `bench-pages` to 27 pages with automated row/byte/local work tracking.
+- **`#11524`:** Compute public-only parts of a page before private parts.
+- **`#11457`:** Indexed reads for lists holding records (read only matching rows).
+- **`#11465`:** Keep loaded lists across single-row changes instead of reloading.
+- **`#11503`:** Lower `includes` as a point read instead of scanning the list.
+- **`#11297` (incl. `#11186`, `#11250`):** Non-dependent changes run without blocking on broken/waiting spaces.
+- **`#11530`:** Removed the premature 500 ms post-render press-blocking delay (`#11210`) that broke responsive clicks and tests (deferred to layer plan 3.10).
+
+---
+
+## 3. Organized Roadmap & Progress
+
+### Track 1 — Speed & Instant In-Pattern Clicks *(Top Priority)*
+*What this track makes possible: Every click inside a pattern updates in 1–2 frames (`local: true`), page loads stay under 0.3 s even on large multi-visitor spaces, and server row reads scale with the rows actually touched rather than total list/space/subscriber size.*
+
+| Item | Status | PR / Branch | What This Makes Possible |
+|---|---|---|---|
+| Indexed record lookups, kept lists, point-read `includes`, 27-page bench | **Merged** | `#11457`, `#11465`, `#11503`, `#11528` | O(1) lookups on record lists and reliable row-count regression tracking across 27 real patterns |
+| Selected row alongside sorted window (SIDE-532) | **PR Open (W5)** | `#11534` (`codex/sorted-window`) | Opening a master-detail page (`s.selected?.title`) decodes **1 row instead of 2,001** |
+| Skip loading all lists on keystroke (`typed-field-check`) | **In Progress (W1)** | `codex/typed-field-check` | Cuts **86 ms off every typed character** in a 10,000-message room |
+| Evaluator steps + cheaper style check + repaint changed parts | **In Progress (W2)** | `#11393`, `#11387`, `#11389` | **15–26% fewer instructions** on every button press on the heaviest pages |
+| Wake spaces without decoding old sources / every stored plan | **In Progress (W3)** | `#11400`, `#11402` | Cold spaces open much faster without scanning historical save sources or unrelated plans |
+| Multi-condition filter via single index | **Next (Wave 2)** | `#11519` (builds on `#11534`) | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
+| Local clicks for short lists & text fields (`show-changes-at-once`) | **Next (Wave 2)** | `#11512` -> Step 1 | Turns **`local: false` -> `local: true`** on ~70% of pages (`counter`, `topics`, `habit-tracker`, `two-sleeves`) so clicks feel instant |
+| Don't load every card on card-list press + per-user page compute | **Next (Wave 2)** | `#11294`, `#11490`, `#11351`, `#11509` | Eliminates 24–30 rows/card read per press and stops recomputing unrelated users' pages |
+| Compose each linked instance once per read (SIDE-553) | **Next (Wave 2)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
+| Skip old text edits on page load / press (`keep-view-results`) | **Next (Wave 2)** | `claude/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
+| Faster index rebuilds, append position, saves during imports | **Next (Wave 2)** | `#10976`, `#11448`, `#11266`, `keep-append-position`, `one-change-entry` | 10× faster text-index rebuild, 3× faster list appends after edits, unblocked saves during imports |
+| New structural perf fixes from `bench-pages` (SIDE-428, SIDE-426, 322-row floor, `label_dict` 5× reads) | **Planned (Wave 2/3)** | New PRs after Wave 1 | Slashes `lunch-poll` 1,731-row fan-out, card re-reads, and `counter` 322-row load / 22-row press floors |
+| Cache immutable plans in browser | **Waiting on Q7** | `#11373` | Cuts repeat page-load wire bytes by ~71% |
+
+---
+
+### Track 2 — Security & Runtime Layers (`#11111`)
+*What this track makes possible: One coherent security model where only labels and declared trusted UI protect people — eliminating ad-hoc refusals that break legitimate patterns while closing real confidentiality and authority leaks in the kernel.*
+
+| Item | Status | PR / Branch | What This Makes Possible |
+|---|---|---|---|
+| Runtime layers guide & 16 plans; own-server media; copies keep readers; instance addresses; web pictures | **Merged** | `#11111`, `#11407`, `#11527`, `#11175`, `#11126`, `#11381` | Clear architectural contract across all 5 layers; safe media loading; users keep private copies saved to Home after leaving a space |
+| Branch page sees only declared fields of its version | **PR Open (W4)** | `#11535` (`codex/branch-page-declared-fields`) | Closes branch-page field leak on `main` |
+| Verifier rejects answer handlers that can act (SIDE-538) | **In Progress (W3)** | `#11511` | Ensures answer receivers cannot execute unintended side effects |
+| Stricter labels on save & followed-release delete | **Next (Wave 2)** | `#11226` (after `#11434`) | Authors can tighten a field's privacy and retroactively protect stored rows and branches |
+| Removed member can no longer press (SIDE-443, High) | **Next (Wave 2)** | `#11283`, `#11326`, `claude/role-list-with-11200` | Revoking someone from a space immediately cuts off their presses |
+| Release removes clause only when all alternatives released (specs#178/179) | **Next (Wave 2)** | `#11460` | Brings kernel in sync with merged `specs#178`/`#179` (`1ff59ebb`) and drops `SPEC-PENDING` |
+| Withheld field withholds only itself (change 1.5 + SIDE-437 + 1.6) | **Waiting on `top/5046` & `#11531`** | `#11165`, `claude/first-text`, `#11336` | One private field never blanks an entire page, card, or copy button; defaults show cleanly until written |
+| Layer plans Steps 0–7 (~94 unstarted changes across plans 1–15) | **Planned** | Steps 0–1 first (`9.1`, `9.10`, `15.1`/`11.1`, `15.7`, `7.5`, `11.2–11.11`, `10.1`) | Removes all remaining wrong-layer refusals and brings the entire runtime in line with `#11111` |
+| Nullable-key leak, cross-server row, position hiding | **Waiting on Q1, Q6, Q12** | `#11483`, `#11362`, `#11164` | Closes remaining high-severity lookup, federation-handle, and mutation-count leaks |
+
+---
+
+### Track 3 — Zero-Downtime Pattern & Runtime Upgrades
+*What this track makes possible: Patterns, Homes, and the server upgrade safely without breaking existing user data, stranding older Homes, or requiring manual migrations.*
+
+| Item | Status | PR / Branch | What This Makes Possible |
+|---|---|---|---|
+| Homes with private rows take releases again | **In Progress (W4)** | `#11434` | Unsticks pre-Dec-23 Homes and lets future upgrades add indexes/fields to private lists; unblocks `#11226` |
+| Server recompiles refused/outdated stored plans (LIFE-99) | **Next (Wave 2)** | `#11237` (Berni approved) | Existing spaces keep opening seamlessly when server/verifier versions advance |
+| Browser-created Homes auto-update + Proposals CI check | **Next (Wave 2)** | `claude/updates-compare-ci-browser-homes`, `...-proposals-rows` | Browser-created Homes automatically receive updates just like CLI-created Homes |
+| `"never-relax"` upgrade guard + save after instance removal | **After `#11226`/`#11237`** | `#11257`, `claude/save-after-removal` | Authors/owners can forbid runtime updates from loosening labels; deleted instances stop blocking saves |
+| Lookup repair & 1-day deleted-field recovery + SHOW-57 recompile | **After `#11226`/`#11237`** | `claude/rule-of-the-last-version`, `claude/keep-deleted-fields`, `claude/recompile-for-marked-changes` | Accidental field deletions stay recoverable for ~1 day; existing spaces automatically get 34–65% compiler speedups |
+| Card migrations (SIDE-329), LIFE-96 for followed releases, background conversion, blind runs, rollback design | **Planned / Q13** | `plan-upgrades.md` §2 | Complete automated upgrade lifecycle with zero operator data visibility |
+
+---
+
+### Track 4 — Core Language & Runtime Features
+*What this track makes possible: Authors can write expressive real-world patterns — optional arguments, named interfaces, returns from any branch, per-tab button state, time/scheduled rules, resilient lists, and safe editors — without hitting compiler or runtime dead ends.*
+
+| Item | Status | PR / Branch | What This Makes Possible |
+|---|---|---|---|
+| Named-interface inputs, safe view lists, merged part events, `cf-message-input` draft recovery, keyboard collapsible | **Merged** | `#11378`, `#11381`, `#11359`, `#11364`, `#11365`, `#11329`, `#11484`, `#11493`, `#11496`, `#11518`, `#11485`, `#11486`, `#11499` | Cleaner pattern composition, reliable form input & leave/invite flows, accessible UI primitives |
+| New compiler plan forms (unblocked now that `#11382` is live!) | **Next (Wave 2)** | `#11300`, `#11343`, `#11236`, `#11281` | Handlers can return from any branch and create patterns dynamically without breaking open browser tabs |
+| Services by name + shown errors + list resilience on deleted target | **Next (Wave 2)** | `#11187`, `#11301`, `#11398`, `#11204` | Model/fetch services work cleanly across spaces; deleting a referenced row no longer breaks lists |
+| Part defaults, unsaved-text hints, per-tab button values, editor resilience | **Next (Wave 2)** | `#11443`, `#11321`, `#11144`, `#11192`, `#11453`, `#11441`, `#11492` | Embedded parts work smoothly with defaults, per-tab state, and multi-editor typing without page crashes |
+| Resolved `#11200` conflicts batch + error messages + load-check repairs | **Next (Wave 2)** | `#11481`, `#11474`, `#11477`, `#11047`, `#11456`, `#11249`/`#11280`/`#11354`/`#11372` | Clears ~15 nearly-done runtime & compiler bug fixes off the backlog |
+| Rules & time (`once`, scheduled events, reactive cross-instance calls) | **Planned (Wave 3)** | `#11161`, `#11063`, `#11064`, `#11068`, `#11251`, `#11254`, `#11342` | Automated background rules run on schedule and on data changes without waiting for a user to open a page |
+| Remaining language plan steps (`language-and-runtime-features.md` 1, 3, 4, 6–10, 16–18, 20, 22, 25) | **Planned** | Various | Completes the bottom-up pattern language foundation |
+
+---
+
+### Track 5 — Multi-Space, Embedding & Groups
+*What this track makes possible: Patterns compose across spaces and embed parts cleanly, and teams manage access through reusable groups instead of manually duplicating member lists.*
+
+| Item | Status | PR / Branch | What This Makes Possible |
+|---|---|---|---|
+| Broken-space resilience, closed-space recovery, cross-space event sessions, part addresses (12.2) | **Merged** | `#11297`, `#11163`, `#11437`, `#11510`, `#11168`, `#11175` | One broken or slow space no longer freezes a page; pages know the addresses of embedded parts |
+| Root shows linked instance value | **Waiting on Q5** | `#11140` (complete run active) | Home and space roots can surface live data from child instances |
+| Embedding plans 12.1, 12.3 (`watchers` fix), 12.4, 12.5, 12.6 | **Planned** | Plan 12 (`embedding-state-2026-12-25.md`) | Full embedded sub-patterns with independent controls, privacy boundaries, and reactive updates |
+| Groups in labels & space membership (plan 16, ~4,400 lines) | **Planned (16.1–16.2 unblocked)** | `H/plan-groups.md`, `claude/group-readers-test` | Open a space or private field to a dynamic group; joining/leaving the group updates access automatically |
+
+---
+
+### Track 6 — Agents, Trusted UI & Intention Engine
+*What this track makes possible: People can trigger capable agents directly from buttons or commands with clear authority boundaries, automatic revocation when access ends, and registry skills.*
+
+| Item | Status | PR / Branch | What This Makes Possible |
+|---|---|---|---|
+| Registry skills in Rust harness | **Merged** | `#10967` | Harness models can discover, acquire, and use skills from configured registries |
+| Press triggers agent act (8.5) + stable `members()` + limits survive answers & cross-space calls | **Next (Wave 2)** | `#11150`, `#11432`, `#11482`, `#11517` | Buttons can invoke agents directly; agent work stops cleanly when access is revoked and preserves session limits across spaces |
+| Harness skills small follow-ups (256 files / 16 MiB, `disable-model-invocation`, `not-found` error) | **Planned** | `PLAN.md` §6 Faults | Popular community skills install reliably with accurate error codes |
+| Intention engine (`docs/plans/intention-engine.md` items 2, 4, 7) | **Planned** | Depends on 6.7 & rules/time | Declarative wants/intentions connect user goals to automated pattern/agent execution |
+| Paid-request daily caps | **Waiting on Q8** | `#11513` | Prevents runaway unattended LLM/agent spend |
+
+---
+
+### Track 7 — Showcase Gaps, FabriChat Shared Pieces & Quality Sweep
+*What this track makes possible: Real multi-user apps (FabriChat, Topics, and the 14 showcase patterns) work end-to-end in the browser without missing gestures, hangs, or silent bugs.*
+
+| Item | Status | PR / Branch | What This Makes Possible |
+|---|---|---|---|
+| **FabriChat "Shared pieces" & "Attach a piece"** (`PLAN.md` §6.1) | **Next (Wave 2/3)** | New PR (one stored list, add/remove verbs, Home picker, empty-room browser test) | Users can actually attach, share, view, and remove pieces in FabriChat instead of empty/mock-only cards |
+| `CF_CHECK_LOADS=1` comparison fixes + hanging `gesture_delivery` test diagnosis | **Planned** | `PLAN.md` §6 Faults | Makes load-check verification trustworthy on `main` and ensures no server rate-limit hang hits users |
+| Remaining ~25 showcase gaps (`plan-showcase.md` §2) | **Planned** | Various | Every real-world showcase pattern works cleanly end-to-end |
+| Review findings sweep (54 high, 312 medium, 353 low) | **High alongside speed; Med/Low after** | `tmp/row-review/REPORT.md` | Systematically burns down remaining runtime edge cases after speed goals are hit |

@@ -176,10 +176,11 @@ the newest main before each merge.
 - **#11483** was in both joint runs and passed. It only waits for Berni's yes. Take main in only if it has a conflict.
 - **#11126 is merged** (ed17a81b76, picture from a web address). specs#170 still waits for Berni, and the code keeps its `SPEC-PENDING` marker until then. No test covers the limit of 30 seconds for a download.
 - **#11359, #11364, #11365, #11329 are merged** (main 5fa3b70d34, **green** in run 51912510510): joint run 51904935533 passed (3,504 Rust tests in the second half, both browser parts), except for the two tests that fail on main as well.
-- Main ed17a81b76, with #11175 and #11126, is **green** (run 51916248799).
+- Main 54042479fa, with #11175, #11126 and #11168, is **green** (run 51920493862).
 - **#11175 is merged** (addresses of the instances of a page, 12.2). `part_lookups::a_part_finds_what_the_viewers_home_offers` failed once in its joint run with the message "admission", and in none of 30 repeats on main and with it (51914718533). By the code it is the comparison of two moments, see section 6.
-- **#11407 (10df16b00d)**: passed the same run and has Berni's yes. Its "Status" is red only because the coverage baseline is old: main itself has 3,591 uncovered compiler lines since #11524, the baseline has 3,575, #11407 has 3,587. The next publication of `test-selection.yml` (08:17 UTC on December 26) renews it. Then its session pushes main, and it merges when green.
-- **#11140** (1e20fa00e5): has main 5f1af8037f with #11175, CI green, no open comments, all `space_admin_wire`, `gesture_delivery` and `parts` tests pass locally. In complete run 51921168008 on main 54042479fa.
+- **#11407 is merged** (7877c8dd1f, 14.2: a page loads pictures only from its own server). Browser tests repeated together with #11126 (run 51924004259), all passed.
+- **#11140** (e38f1af64d, one repair on top of 1e20fa00e5): has main 5f1af8037f with #11175, CI green, no open comments, all `space_admin_wire`, `gesture_delivery` and `parts` tests pass locally. Complete run 51921168008 on main 54042479fa: everything passed, except for the two `CF_CHECK_LOADS=1` failures that main has too. Two of its own tests log "Incremental projection disagrees with fresh hydration" with `CF_CHECK_LOADS=1`; its session says that this is the comparison's fault (section 6).
+  The repair in e38f1af64d: a root or a page with a text editor that can show nothing because another space of this server is in use now gets `busy` instead of `Refused` (CLIENT-25), so the browser asks again. Main has this fault for pages with a declared card. The complete run has to be repeated on this head.
   It merges only after **two answers of Berni**: slow updates (up to 2.3 s with 16,384 reads), and clicks that wait for the server on some main pages. See its row in 5.3 and `1140-review.md`.
 - **#11528 is merged** (e5af0e768d): 14 showcase patterns are in `patterns/showcase/`, 17 pages in `bench-pages`. #11529 belongs to its session.
   - `patterns/showcase/line-4-is-bruno/main.test.tsx` uses about 99.5% of the compiler's work budget. A pull request that touches `runtime/core/compiler` has to compile it on the merged state. Its own CI does that when main is taken in: look for "Compiled 600 pattern tests." in the log.
@@ -187,7 +188,7 @@ the newest main before each merge.
   - Slowest presses: about 200 ms in line-4-is-bruno, 125 ms in two-sleeves (CI run 51883724481).
   - The review's own handover is on `claude/final-sweep`. That tab has no pull request left.
 - **#11484 and #11499 are merged** after that. #11291 and #10952 wait for an answer of Berni, see 5.1.
-- **#10967** is reviewed; its session ("Restore skill search and acquisition in cf-harness") adds two tests for a one-line coverage rise and merges it itself.
+- **#10967 is merged** (f5e9057905, skills from a registry in the harness; off unless an operator configures the providers).
 - **#11527 is merged** (9ac3c01f91): a copy keeps its readers.
 - When a draft becomes ready, Cubic reviews it again, and often finds something. **Make a draft ready early, before its complete run.**
 
@@ -205,7 +206,7 @@ the newest main before each merge.
 | 8 | #11291 where a person pressed | bd8153bc29 | Green, main taken in. **Waits for Berni:** it takes `x` and `y` (place in the window) away from `onPointerMove`, for privacy only, and a pattern can store roughly how long a private name on a button is |
 | 9 | #10952 reason of a refused press in the window | 20a3cbb70a | Main taken in; looks good in Chrome. One test in `row-assets.test.ts` (about line 3110) fails because of the change: the message can lie over a value that the next press confirms, and then every press is refused until "Dismiss". **Waits for Berni:** (1) tell the person to dismiss first, (2) take the message away when a press begins and count it, (3) reserve space, so the page moves |
 | 10 | #11499 title of a resumed chat room | f9b8daee01 | **Merged** |
-| 11 | #10967 skills from a registry in the harness | fd1a111cce, then main taken in | Reviewed on December 25: nothing blocks, off unless an operator adds the providers. Merge when its checks pass on current main |
+| 11 | #10967 skills from a registry in the harness | 7007d401a5 | **Merged** (f5e9057905). Small repairs that follow are in section 6 |
 
 **#11176 is closed**: it is contained in #11200 (96f139eed7).
 
@@ -246,7 +247,7 @@ Order by what people gain. Rows of one line go into one run.
 |---|---|
 | #11145, #11156: homes that stop opening after a list is added | **Merged** |
 | #11237 (b7d2ed1dd1): the server compiles refused plans again | **Approved** on December 25, without the rehearsal. Was green before #11200. Take main in, green CI again, take out the line "Still open, so this is a draft", complete run, merge it alone, then look at the release job |
-| #11407 (1c3020fa96): pictures from the own server only | **Approved** on December 25, after its complete run. Green, comments answered. Conflict with the eleven in the README of the layer plans |
+| #11407: pictures from the own server only | **Merged** (7877c8dd1f) |
 | #11140 (194ac2e235): a root shows a value of another instance | #11200 is merged in and the conflicts are resolved (December 25, about 21:15). By its session, 495 `space_admin_wire` tests and 236 engine tests pass locally. CI is green. **The complete run passed** at this head (run 51882785457: 5,955 Rust tests, Clippy, previous deployment both ways). Its session, "Removing an instance can lock its whole space", is still working on it: fetch before you push. Still missing: a review of `exec_core/provider.rs`, then Cubic's comments (it is out of draft since about 22:00), merge; SIDE-291 can close then. **Not before Berni answers two questions**: the slow updates (2.3 s at worst, asked by the tab "Row runtime review strategy"), and that every press on a root that shows another instance's value, or only has a place for one, now waits for the server (asked by this tab). Two reviews are done: nothing blocks for correctness, one repair is required, six points need an answer. The list is in `1140-review.md`. After the repair the complete run has to be repeated. The measurement is done: at the limit of 16,384 reads one update of a root takes 2.3 s, and an ordinary page of the same size 5.5 s (row #11348 in section 6), so it does not hold the merge |
 
 ### 5.4 Not yours
@@ -305,8 +306,8 @@ Each named note has heads, worktrees and next steps.
 | #11212, #11214, #11216, #11431, #11011, #11328, #11459, #11514 | | Search the number in `H/*.md` |
 
 **No note names what is left for these.** Read the description, then decide: #10898, #11093, #11228, #11234, #11246,
-#11378, #11381, #11383, #11388, #11395, #11489, #11491, #11501. #10970 is a design that waits.
-  **#11381** (915158bb8b) and **#11378** (58ee44c330) are green, reviewed and answered, and in joint run 51920037582: merge them in this order when it passes.
+#11383, #11388, #11395, #11489, #11491, #11501. #10970 is a design that waits.
+  **#11381 (49613b35a5) and #11378 (df5f07453c) are merged.** Joint run 51920037582 passed, except for the two `CF_CHECK_LOADS=1` failures that main has too. SIDE-135, SIDE-137 and SIDE-359 can close.
   **#11383** (3c26cc87fe, wished lists of records) is green and answered too, but **waits for Berni:** a pattern with a wished list of records, such as FabriChat's manager, gets a new plan that does not fit its stored lock. Installed pages go on as today and automatic followers get the update,
   but until the owner saves the pattern once with `--update-lock`, a branch with an older save cannot be merged, the shell cannot create a room from such an unpublished pattern, and #11237 could not replace the plan. The other way is a repair first: the compiler accepts the stored lock of such a plan (size unknown).
   It makes a wished list no stored collection, so look again at the first fault in the list below (`includes` on a wished list) once it is merged. Details: `stop-reloading-patterns.md`.
@@ -334,8 +335,11 @@ current runtime. Make Berni a list with one line each and a proposal. Close none
   from run to run. Some may be faults of the comparison (`H/a078.md`: `same_changes` compares numbers of a temporary dictionary); nobody has separated these from pages that are really wrong. The ordinary tests pass.
   Best start: `a_handler_reads_a_card_beyond_the_bound_of_its_session` fails almost every time on main (2 of 3 and 4 of 4 runs locally), with both messages: the page that the engine updates differs from a new one, and a full read of the view in the other space is refused where the narrow read is not (`window.rs:195`).
   The message `CF_CHECK_LOADS: admission` (`window.rs:206`) is probably a fault of the comparison: `compute` gives nothing if a space that the page depends on is in `busy_sources` (`directory/application/subscription.rs:563`), and another thread can take that space between the two computations. Repair: compare only if `busy_sources` is the same for both, as #11510 does for events.
+  "Incremental projection disagrees with fresh hydration" has a like cause, at least in the tests of #11140, by its session (both sides printed, three of five read): the server reads the other space twice in one turn; if that space publishes a new version in between, the second read answers `syncing`, so the comparison lacks the value or its label while the page is right.
 - After #11175, for change 12.3 and before a client asks for `parts`: in `exec_core/mounts.rs`, `watchers` answers "nobody" when the label of the instance cannot be read from the store, because `roots.sees` turns the error into false.
   It should answer "unknown", so that the page asks first. The session "Stop patterns from leaking data through the page" has the detail.
+- **A page that may stay refused:** #11140 answers `busy` when a space of the same server is in use. Neither ordinary pages nor roots count two related cases as in use: a card on another server whose values have not arrived yet, and a card whose space could not be opened. Read in the code, not tested.
+  First write a test with a page that shows nothing without that value: does it recover by itself?
 - **A test that hangs, cause unknown, nobody has it:** `gesture_delivery::rows_over_the_rate_are_asked_for_when_the_next_interval_starts` sometimes hangs for an hour and then fails, on main too (2 of 6 runs of the whole program at 6d08e76882; alone it passed 30 of 30).
   Find out first whether the test or the server waits for ever: a server that never asks again would be a fault that people meet.
 
@@ -442,7 +446,7 @@ The showcase work has three in `H/plan-showcase.md`, section 3.
 `claude/child-session-state-66b773` (findings 8 and 10) waits for Berni's word before its pull request.
 
 Tell Berni also: when a server with #11475 is live; and that some paused Claude tabs still have "Auto-fix" on for their pull requests, so they can push to them.
-Those are at least #11144 and #11407. Fetch a branch before you push to it.
+That is at least #11144. Fetch a branch before you push to it.
 
 ## 9. Where things are
 
