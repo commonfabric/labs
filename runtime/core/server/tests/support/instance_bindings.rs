@@ -11241,3 +11241,121 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)
     assert!(wrong.is_empty(), "{wrong:#?}");
     server.stop().await;
 }
+
+/// What the server answers to one request of a person's browser.
+async fn answer(server: &Server, viewer: u8, request: Vec<u8>) -> Vec<u8> {
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+    loop {
+        let bytes = exchange(&mut tab, request.clone()).await;
+        match ServerMessage::decode(&bytes).unwrap() {
+            ServerMessage::Refusal(RefusalMessage {
+                reason: Refusal::Busy { retry_after_ms },
+                ..
+            }) => {
+                tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms.into())).await;
+            }
+            _ => return bytes,
+        }
+    }
+}
+
+/// Two people may read the prices, and the outputs declare no readers of their
+/// own. A third person learns neither a price nor its length, whether they read
+/// an output, ask a query or open a page of another space that shows it.
+#[tokio::test]
+async fn an_output_shows_only_to_the_two_people_who_may_read_its_field() {
+    let (_dir, server, mut ana, [near, middle, _]) = three_spaces().await;
+    for (n, space) in [(40, near), (41, middle)] {
+        let grant = SpaceVerb::Grant(person(3), Role::Reader);
+        commit(&mut ana, space, n, grant).await;
+    }
+    let offers = r#"
+import {handler, pattern, type AnyOf, type Confidential, type Default,
+    type PatternState} from "@commonfabric/pattern-language";
+type Person<P> = {type: "https://commonfabric.org/cfc/atom/User"; subject: P};
+type Readers = readonly [AnyOf<readonly [Person<"ANA">, Person<"BEN">]>];
+type State = {
+    prices: Confidential<Default<{text: string}[], []>, Readers>;
+    title: Default<string, "open title">;
+};
+const add = handler<void, State>((_, s) => { s.prices.push({text: "the price"}); });
+const addLong = handler<void, State>((_, s) => {
+    s.prices.push({text: "the price of all the bread in the shop"});
+});
+export const Page = pattern((s: PatternState<State>) => ({
+    add: add(s), addLong: addLong(s), title: s.title,
+    best: s.prices.at(0)?.text ?? "none", count: s.prices.length,
+    find: (part: string) => s.prices.filter((p) => p.text.startsWith(part)).map((p) => p.text),
+}));
+"#
+    .replace("ANA", &did(&id(1)))
+    .replace("BEN", &did(&id(2)));
+    let offers = pattern(&mut ana, near, &offers, 1).await;
+    let shop = page(
+        "{title: string; best: string}",
+        r#"<div><p>{s.card.title}</p><p>{isUnavailable(s.card.best) ? "withheld" : s.card.best}</p></div>"#,
+    );
+    let shop = pattern(&mut ana, middle, &shop, 2).await;
+    let ask = |app: Space, name: &str, parameters| {
+        let view = offers.views.active[&format!("entry#Page.{name}")];
+        let ClientMessage::Subscribe(mut request) =
+            ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap()
+        else {
+            panic!("a subscription")
+        };
+        request.parameters = parameters;
+        ClientMessage::Subscribe(request).encode().unwrap()
+    };
+    // One text argument, "the", in the encoding of view parameters.
+    let mut part = vec![1, 0, 0, 0, 4, 3, 0, 0, 0];
+    part.extend("the".encode_utf16().flat_map(u16::to_le_bytes));
+
+    let mut lengths = vec![];
+    let view = shop.views.active["entry#Page.[UI]"];
+    for (n, verb, price) in [
+        (10, "add", "the price"),
+        (20, "addLong", "the price of all the bread in the shop"),
+    ] {
+        let app = instance(&mut ana, near, &offers, n, &[]).await;
+        let card = [("card", address(&server, app))];
+        let linked = instance(&mut ana, middle, &shop, n + 1, &card).await;
+        let none = answer(&server, 1, ask(app, "best", vec![])).await;
+        assert!(holds(&none, "none"));
+        // A page that is open tells when the other space has the new price.
+        let mut open = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let page = open_view(&mut open, subscription(linked.0, linked.1, view)).await;
+        assert!(matches!(page, ServerMessage::First(_)), "{page:?}");
+        invoke_unit(&mut ana, app, verb, n + 2).await;
+        updates(&mut open, price).await;
+        let requests = [
+            ask(app, "best", vec![]),
+            ask(app, "find", part.clone()),
+            subscription(linked.0, linked.1, view),
+        ];
+        let mut answers = vec![];
+        for (way, request) in requests.into_iter().enumerate() {
+            for viewer in [1, 2] {
+                let shown = answer(&server, viewer, request.clone()).await;
+                assert!(holds(&shown, "the price"), "{way} {viewer}");
+            }
+            let withheld = answer(&server, 3, request).await;
+            assert!(!holds(&withheld, "the pri"), "{way}");
+            // A page that opens says that the value is withheld.
+            if let ServerMessage::First(_) = ServerMessage::decode(&withheld).unwrap() {
+                assert!(holds(&withheld, "withheld"), "{way}");
+            }
+            answers.push(withheld.len());
+        }
+        let count = answer(&server, 3, ask(app, "count", vec![])).await;
+        assert!(matches!(
+            ServerMessage::decode(&count),
+            Ok(ServerMessage::Refusal(_))
+        ));
+        // The rest of the instance is open to everybody in the space.
+        let title = answer(&server, 3, ask(app, "title", vec![])).await;
+        assert!(holds(&title, "open title"));
+        lengths.push(answers);
+    }
+    assert_eq!(lengths[0], lengths[1]);
+    server.stop().await;
+}
