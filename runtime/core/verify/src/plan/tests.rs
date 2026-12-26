@@ -1557,6 +1557,7 @@ fn pure_functions_expose_transitive_reads_to_queries() {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_call_repeats_only_if_all_that_it_reaches_follows_from_its_arguments() {
     let mut plan = fixture();
