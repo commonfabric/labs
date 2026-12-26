@@ -215,6 +215,8 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             await page.locator("span", { hasText: "Pick mint" }).hover();
             await page.mouse.down();
             await peer.locator("cf-submit-input input").fill("Add compost");
+            await peer.locator("main strong", { hasText: "Mint room" })
+              .waitFor();
             await peer.locator("cf-submit-input input").press("Enter");
             await page.locator("main p", { hasText: "Add compost" }).waitFor();
             await page.mouse.up();

@@ -62,8 +62,8 @@ mod schema;
 mod sections;
 pub(crate) use sections::is_svg_number;
 pub use sections::{
-    computed_drawing_attribute, drawing_attribute, drawing_element, safe_preview_url,
-    safe_property, safe_url, url_parameter,
+    computed_drawing_attribute, drawing_attribute, drawing_element, safe_property, safe_url,
+    url_parameter,
 };
 mod viewer;
 pub use viewer::{drawn_properties, emptied_property, viewer_property};
@@ -410,12 +410,10 @@ impl<'a> PlanSchema<'a> {
 }
 
 impl<'a> VerifiedPlan<'a> {
-    /// Applies the rules that only a plan entering a space must meet: the
-    /// attribute list, a stored file for every `src`, and a receiver of each
-    /// answer that has no state and no effects (EFFECT-88). A space verifies its
-    /// stored plans whenever it opens, so a plan that an earlier compiler
-    /// produced must still verify there. The renderer refuses what such a plan
-    /// sets against these rules.
+    /// Checks a new plan for listed elements and attributes, a stored file
+    /// for every `src`, and response handlers without state or effects
+    /// (EFFECT-88). Stored plans must still verify when a space opens.
+    /// The renderer checks elements, attributes and file sources even then.
     pub fn admit_new(&self) -> Admission<()> {
         if !self.checks.get().listed_attributes {
             return Err(PlanRejection::InvalidTemplate);
