@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use crate::runtime::{Change as RowChange, Limit, Staged};
+use crate::runtime::{Change as RowChange, HANDLER_BASE_FUEL, Limit, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel};
 
@@ -1728,8 +1728,13 @@ impl BrowserCore {
                 } else {
                     args.clone()
                 };
+                let budget = if session_local {
+                    BUDGET
+                } else {
+                    HANDLER_BASE_FUEL
+                };
                 let run =
-                    evaluator.predict_handler(*id, supplied, ordinal, &mut self.labels, BUDGET);
+                    evaluator.predict_handler(*id, supplied, ordinal, &mut self.labels, budget);
                 let decides = binding.prediction != Prediction::ConfirmedOnly;
                 match run {
                     Ok(run)
@@ -1743,7 +1748,7 @@ impl BrowserCore {
                     // The handler refused the gesture, so nothing is sent.
                     Ok(run) if decides => {
                         let refusal =
-                            prediction::thrown(&run, &session, &display, &mut self.labels)?;
+                            prediction::refusal(&run, &session, &display, &mut self.labels)?;
                         return publish(Submission {
                             render: RenderBatch {
                                 changes: vec![refusal],
@@ -2416,7 +2421,13 @@ impl BrowserCore {
                 )?);
             }
         }
-        let run = evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)?;
+        let run = evaluator.run_handler(
+            handler,
+            args,
+            event.ordinal,
+            &mut self.labels,
+            HANDLER_BASE_FUEL,
+        )?;
         if event.handler.is_none() && tab_lists::reads_space(&verified, &run, &world) {
             return Err(Refusal::Missing);
         }
@@ -3283,7 +3294,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_throw_is_shown_only_to_a_person_who_may_read_its_cause() {
+    fn a_throw_or_limit_is_shown_only_to_a_person_who_may_read_its_cause() {
         use crate::runtime::{FaultObservation, Run, RunFault};
         use commonfabric_core_kernel::Label;
 
@@ -3319,13 +3330,34 @@ mod tests {
                 fuel_label: public.clone(),
                 bound: None,
             };
-            prediction::thrown(&run, &session, &display, &mut labels)
+            prediction::refusal(&run, &session, &display, &mut labels)
         };
         let text = "Bob is away".into();
         assert_eq!(shown(&own, &own), Ok(Change::Threw { text }));
         for other in [&unshown, &unread] {
             assert_eq!(shown(other, &own), Err(Refusal::Refused));
             assert_eq!(shown(&own, other), Err(Refusal::Refused));
+        }
+        for work in [&own, &unshown, &unread] {
+            let run = Run {
+                branch_label: public.clone(),
+                result: Err(FaultObservation {
+                    fault: RunFault::FuelExhausted,
+                    label: own.clone(),
+                }),
+                changes: vec![],
+                observations: Default::default(),
+                fuel_used: 5,
+                fuel_label: work.clone(),
+                bound: Some((Limit::Fuel, 5)),
+            };
+            let result = prediction::refusal(&run, &session, &display, &mut labels);
+            if work == &own {
+                let text = "The handler reached the fuel limit (5).".into();
+                assert_eq!(result, Ok(Change::Threw { text }));
+            } else {
+                assert_eq!(result, Err(Refusal::Refused));
+            }
         }
     }
 

@@ -3223,6 +3223,26 @@ fn an_instruction_reports_whether_a_view_can_end_there() {
     };
     let writes = Writes::of(&functions, &types, &body);
     assert!(!writes.can_end(&body.instructions[0]));
+    // Calls of the same function in different outer statements do not
+    // share their writes. The second call changes only a list it just made.
+    let mut callee = functions[0].clone();
+    callee.body = body;
+    let remove = || Instruction {
+        result: None,
+        operation: Operation::Call {
+            function: FunctionId(0),
+            arguments: vec![value],
+        },
+    };
+    let fresh = list(Operation::ArrayNew { elements: vec![] });
+    let own = inside(&block(vec![fresh, remove()], done()), None);
+    let body = Block {
+        parameters: vec![TypeId(0)],
+        ..block(vec![remove(), own], done())
+    };
+    let writes = Writes::of(&[callee], &types, &body);
+    assert!(writes.changes(&body.instructions[0]));
+    assert!(!writes.changes(&body.instructions[1]));
     // A loop starts with a list of its own and goes on with the received one.
     for (kind, given, expected) in [
         (BranchKind::Continue, 2, false),
