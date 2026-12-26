@@ -165,6 +165,13 @@ impl Places {
         Some(self.mounts.len() as u32)
     }
 
+    /// Leaves a slot without a window.
+    fn leave(&mut self, place: views::Undrawn) {
+        if self.undrawn.len() < MAX_WINDOWS {
+            self.undrawn.push(place);
+        }
+    }
+
     /// Replaces what `policy` shows. A read without places clears both lists.
     pub fn deliver(places: Option<Self>, policy: &mut BrowserPolicy) {
         (policy.mounts, policy.undrawn) = match places {
@@ -241,6 +248,7 @@ pub(crate) trait Source {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()>;
     fn observe(&mut self, id: [u8; 32]);
     fn membership(&mut self) {}
@@ -292,8 +300,9 @@ fn has_slots(plan: &ExecutablePlan) -> bool {
 }
 
 /// Collects the windows of every slot on the page, and the addresses of the
-/// instances that the page opens itself. A member that cannot be drawn leaves
-/// its own slot without a window. Any other failure ends the page.
+/// instances that the page opens itself. A member that cannot be drawn, and a
+/// part where the trail ends, leaves its own slot without a window. Any other
+/// failure ends the page.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect(
     source: &mut impl Source,
@@ -394,14 +403,12 @@ fn walk(
             let places = source.places();
             places.mounts.truncate(mounts);
             places.undrawn.truncate(undrawn);
-            if undrawn < MAX_WINDOWS {
-                places.undrawn.push(views::Undrawn {
-                    parent,
-                    template,
-                    row: row.id,
-                    slot: slot as u32,
-                });
-            }
+            places.leave(views::Undrawn {
+                parent,
+                template,
+                row: row.id,
+                slot: slot as u32,
+            });
         }
     }
     Some(addresses)
@@ -445,7 +452,7 @@ fn mount(
     let mut selection = Cow::Borrowed(selection);
     let def = &host.templates[&template];
     let mut context = None;
-    let mut next = None;
+    let next;
     let mut looks_up = false;
     let mut member_parts = SharedParts::default();
     let mut unshared = None;
@@ -570,6 +577,16 @@ fn mount(
             {
                 return Some(());
             }
+            next = trail.application();
+            if next.is_none() {
+                source.places().leave(views::Undrawn {
+                    parent,
+                    template,
+                    row: row.id,
+                    slot: slot as u32,
+                });
+                return Some(());
+            }
             let open = lookups::open(&child, |id| {
                 captures.contains_key(id) || values.contains_key(id)
             })
@@ -584,7 +601,8 @@ fn mount(
                     } else {
                         let mut world = captured_world(eval.world, &Default::default());
                         own.enter(&mut world);
-                        match source.look_up(&child, open, eval, &mut world, labels) {
+                        match source.look_up(&child, open, eval, &mut world, labels, next.as_ref()?)
+                        {
                             None => Found::Failed,
                             Some(()) => {
                                 let session = if child.reads_space_members() {
@@ -779,9 +797,8 @@ fn mount(
     if verified.views[&view].template.is_none() || !has_slots(&verified) {
         return Some(());
     }
-    let trail = if member { next? } else { trail.application()? };
     let addresses = walk(
-        source, &child, &sub, display, &image, labels, ordinal, &trail, roster, nested, &selection,
+        source, &child, &sub, display, &image, labels, ordinal, &next?, roster, nested, &selection,
     )?;
     if !addresses.is_empty() {
         views::release_parts(&mut image, &addresses);
@@ -1193,7 +1210,7 @@ impl Source for Windows<'_, '_> {
             Ok(Some(instance)) => instance,
             Err(_) => return unknown,
         };
-        if !crate::describe::visible(read.store, read.actor.principal, read.labels, id) {
+        if !read.roots.sees(read.actor, read.store, read.labels, id) {
             return None;
         }
         // A handler can have made the instance from a pattern that its own
@@ -1219,8 +1236,7 @@ impl Source for Windows<'_, '_> {
 
     fn member(&mut self, id: Id, _: &mut LabelDictionary, trail: &Trail) -> Option<Member> {
         let read = self.read;
-        let visible =
-            |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
+        let visible = |id| read.roots.sees(read.actor, read.store, read.labels, id);
         if !visible(id) {
             return None;
         }
@@ -1258,7 +1274,7 @@ impl Source for Windows<'_, '_> {
                 source,
                 &visible,
                 Some(self.demand),
-                trail.depth(),
+                &trail.restart(*id.as_bytes()),
             )
             .ok()?;
         read.roots
@@ -1312,6 +1328,7 @@ impl Source for Windows<'_, '_> {
         page: &Evaluator,
         world: &mut World,
         labels: &mut LabelDictionary,
+        trail: &Trail,
     ) -> Option<()> {
         let read = self.read;
         let supplied = read
@@ -1354,6 +1371,7 @@ impl Source for Windows<'_, '_> {
                 .map(Arc::as_ref),
             &|id| Ok(read.store.read(|s| s.external_instance(id))?),
             Some((&mut self.demand.targets_read, &mut self.demand.expiry)),
+            trail,
         )
         .ok()?;
         Some(())
@@ -1480,6 +1498,7 @@ mod tests {
             _: &Evaluator,
             world: &mut World,
             _: &mut LabelDictionary,
+            _: &Trail,
         ) -> Option<()> {
             self.lookups += 1;
             let space = [2; 32];

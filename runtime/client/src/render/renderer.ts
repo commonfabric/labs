@@ -1,7 +1,11 @@
 import { parseDid } from "@commonfabric/identity/peer";
 import { takeActivation } from "@commonfabric/ui-handles";
 
-import { ownsActivationPath, ReviewPresses } from "./review-press.ts";
+import {
+  ownsActivationPath,
+  type PressRefusal,
+  ReviewPresses,
+} from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
 import { PendingSigns } from "./signs.ts";
 import { PendingEdits } from "./editing.ts";
@@ -21,7 +25,9 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
+import type { Reason } from "../protocol/outcome.ts";
 import { observeTransitions } from "./css.ts";
+import { describeControl } from "./described.ts";
 import type {
   DomContainer,
   DomElement,
@@ -184,6 +190,13 @@ interface List {
 
 interface Mounted {
   readonly shown: Map<HoleId, string | number | bigint | boolean>;
+
+  /** When a value changed that a reviewed control discloses. */
+  readonly changedAt: Map<HoleId, number>;
+
+  /** Tells a screen reader what each reviewed control discloses. */
+  readonly describe: readonly (() => void)[];
+
   readonly instance: InstanceRef;
   readonly templateKey: TemplateKey;
   readonly first: DomNode;
@@ -207,6 +220,9 @@ interface HoleWriter {
 
   /** The latest value from the core for a control that a person can edit. */
   latest?: unknown;
+
+  /** When a value from the core replaced another text that a person saw here. */
+  replacedAt?: number;
 
   /** Names that `write` restores before its component receives the value. */
   readonly shape?: ValueShape;
@@ -413,6 +429,31 @@ export interface RendererOptions {
 /** The page no longer shows what the person saw when they made a gesture. */
 export const changedReview = { class: "evidence" } as const;
 
+/** A person could not see a part of what a press would have confirmed. */
+export interface UnseenReview {
+  readonly class: "evidence";
+
+  /**
+   * Whether something hides the part, or it was out of view and the page has
+   * scrolled to the control.
+   */
+  readonly unseen: "covered" | "away";
+
+  /** The text of the value. Without it, the part is the control itself. */
+  readonly value?: string;
+}
+
+/** Whether a refusal says what a person could not see. */
+export function isUnseenReview(reason: Reason): reason is UnseenReview {
+  return "unseen" in reason;
+}
+
+function refusalOf({ reason, value }: PressRefusal): Reason | UnseenReview {
+  return reason === "changed"
+    ? changedReview
+    : { class: "evidence", unseen: reason, value };
+}
+
 /** Applies decoded changes to reusable templates under a single DOM root. */
 export class Renderer {
   readonly #presses?: ReviewPresses;
@@ -457,11 +498,11 @@ export class Renderer {
     this.#root = root;
     this.#options = options;
     if (options.onReviewPress && document === globalThis.document) {
-      this.#presses = new ReviewPresses(root, () => {
+      this.#presses = new ReviewPresses(root, (refusal) => {
         options.onRefused?.({
           kind: "Refused",
           event: undefined,
-          reason: changedReview,
+          reason: refusalOf(refusal),
         });
       });
     }
@@ -526,6 +567,7 @@ export class Renderer {
       );
     }
     const issues: RenderIssue[] = [];
+    this.#presses?.remember();
     this.#applying = true;
     try {
       this.#pendingDisplays.suspend();
@@ -971,6 +1013,7 @@ export class Renderer {
       drawing,
       items: new Map<ListKey, Mounted>(),
     }));
+    const describe: (() => void)[] = [];
     const slots = blueprint.slots.map((path): Slot => ({
       kind: "slot",
       anchor: atPath(fragment, path),
@@ -1070,7 +1113,30 @@ export class Renderer {
                 ) &&
                 sameDelivery();
             };
-          }));
+          }, () => ({
+            nodes: review.discloses.map((id) =>
+              // Only a real document has controls that a person can press.
+              mounted.holes.get(id)!.map(({ node }) => node as unknown as Node)
+            ),
+            texts: review.discloses.map((id) =>
+              String(mounted.shown.get(id) ?? "")
+            ),
+            changedAt: review.discloses.reduce(
+              (last, id) =>
+                Math.max(last, this.#changedAt(mounted, id, element)),
+              -Infinity,
+            ),
+          })));
+          describe.push(
+            describeControl(element, () =>
+              review.discloses.flatMap((id) => {
+                const text = String(mounted.shown.get(id) ?? "").trim();
+                const nodes = mounted.holes.get(id)!
+                  .map(({ node }) => node as unknown as Node)
+                  .filter((node) => element.contains(node));
+                return text && nodes.length ? [{ text, nodes }] : [];
+              })),
+          );
         }
         if (eventType === "click") reviewedClicks.add(element);
         element.addEventListener("keydown", preventRepeatedEnter, true);
@@ -1201,6 +1267,8 @@ export class Renderer {
     fragment.insertBefore(last, null);
     const mounted: Mounted = {
       shown: new Map(),
+      changedAt: new Map(),
+      describe,
       instance,
       templateKey,
       first,
@@ -1311,7 +1379,7 @@ export class Renderer {
         continue;
       }
       this.#deferredWrites.delete(writer);
-      if (!writer.write(value)) {
+      if (!this.#write(writer, value, writers)) {
         accepted = false;
         declaration ??= refused?.(value, false);
       }
@@ -1321,13 +1389,24 @@ export class Renderer {
     // A review discloses the name that the component received.
     const shape = writers.find((writer) => writer.shape)?.shape;
     const shown = accepted && shape ? restoreNames(shape, value) : value;
-    if (
-      accepted &&
-      (typeof shown === "boolean" || typeof shown === "string" ||
-        typeof shown === "number" || typeof shown === "bigint")
-    ) {
-      mounted.shown.set(hole, shown);
-    } else mounted.shown.delete(hole);
+    const next = accepted &&
+        (typeof shown === "boolean" || typeof shown === "string" ||
+          typeof shown === "number" || typeof shown === "bigint")
+      ? shown
+      : undefined;
+    if (this.#presses && mounted.describe.length) {
+      const text = String(next ?? "").trim();
+      const before = String(mounted.shown.get(hole) ?? "").trim();
+      if (this.#presses.typedAt(text) > -Infinity) {
+        mounted.changedAt.delete(hole);
+      } else if (text !== before) {
+        // A value that disappears is a change too.
+        mounted.changedAt.set(hole, performance.now());
+      }
+    }
+    if (next === undefined) mounted.shown.delete(hole);
+    else mounted.shown.set(hole, next);
+    for (const describe of mounted.describe) describe();
   }
 
   /**
@@ -1355,10 +1434,52 @@ export class Renderer {
     return this.#text(edited.node as DomElement);
   }
 
+  /**
+   * Returns when the value that the page shows for a hole changed last, other
+   * than by what the person typed just now.
+   */
+  #changedAt(mounted: Mounted, hole: HoleId, pressed: DomNode): number {
+    const writers = mounted.holes.get(hole)!;
+    const changedAt = mounted.changedAt.get(hole) ?? -Infinity;
+    const replacedAt = writers.reduce(
+      (last, { replacedAt = -Infinity }) => Math.max(last, replacedAt),
+      -Infinity,
+    );
+    // A field can keep the newer text of the person when the value changes.
+    // Any other place shows the change, and so does the review of a value that
+    // the page shows nowhere.
+    const inFields = writers.length > 0 &&
+      writers.every(({ editingValue }) => editingValue);
+    const shownAt = inFields ? replacedAt : Math.max(replacedAt, changedAt);
+    const text = String(this.#displayed(mounted, hole, pressed) ?? "").trim();
+    const typedAt = this.#presses!.typedAt(text, writers.map((w) => w.node));
+    return typedAt > shownAt ? -Infinity : shownAt;
+  }
+
   /** Reads the text or value that a control shows. */
   #text(element: DomElement): unknown {
     return this.#options.components?.readText?.(element) ??
       Reflect.get(element, "value");
+  }
+
+  /**
+   * Writes a value, and notes when it replaces another text in a control. The
+   * person knows a text that they typed last into one of `sources`, which show
+   * the same value. From any other field it is news here.
+   */
+  #write(
+    writer: HoleWriter,
+    value: unknown,
+    sources: readonly HoleWriter[] = [writer],
+  ): boolean {
+    const text = String(value ?? "").trim();
+    // A component draws the value only later, so its text is of no use here.
+    if (
+      this.#presses && writer.editingValue &&
+      String(this.#text(writer.node as DomElement) ?? "").trim() !== text &&
+      this.#presses.typedAt(text, sources.map((w) => w.node)) === -Infinity
+    ) writer.replacedAt = performance.now();
+    return writer.write(value);
   }
 
   /** Writes the core's value into each control that shows a superseded one. */
@@ -1368,7 +1489,7 @@ export class Renderer {
       if (this.#isComposing(writer) || !this.#pendingEdits.yields(node)) {
         continue;
       }
-      writer.write(latest);
+      this.#write(writer, latest);
       this.#pendingEdits.written(node);
     }
   }
@@ -1398,7 +1519,7 @@ export class Renderer {
     this.#applying = true;
     try {
       for (const [writer, { value, issue, gesture }] of writes) {
-        if (!writer.write(value)) rejected.add(issue);
+        if (!this.#write(writer, value)) rejected.add(issue);
         this.#pendingEdits.written(writer.node, gesture);
       }
     } finally {
@@ -1591,7 +1712,11 @@ export class Renderer {
         result?.handled ? result.value : handleValue(element, event, name),
       ];
     }));
-    const payload = Object.fromEntries(payloadNames.flatMap((name) => {
+    // The core makes the record for a handler that takes the whole `detail`.
+    const names = event.type === "cf-selection-change"
+      ? payloadNames.flatMap((name) => name === "detail" ? SELECTION : name)
+      : payloadNames;
+    const payload = Object.fromEntries(names.flatMap((name) => {
       const value = payloadValue(
         this.#options.components,
         element,
@@ -1645,9 +1770,10 @@ export class Renderer {
         );
       }
     }
-    const displayed = (event.type === "click" || event.type === "cf-submit") &&
+    if (event.type === "click" || event.type === "cf-submit") {
       this.#pendingDisplays.capture(gesture, element);
-    if (!displayed) this.#pendingSigns.capture(gesture, element, event);
+    }
+    this.#pendingSigns.capture(gesture, element, event);
     send?.(gesture);
   }
 }

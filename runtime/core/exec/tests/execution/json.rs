@@ -87,6 +87,15 @@ impl App {
         }
     }
 
+    /// Installs a changed copy of the plan, such as one that the compiler does
+    /// not give.
+    pub(super) fn change_plan(&mut self, change: impl FnOnce(&mut ExecutablePlan)) {
+        let mut plan = self.plan().clone();
+        change(&mut plan);
+        let hash = executable_hash(&plan).unwrap();
+        self.installed = InstalledPlan::from_executable(plan, hash).unwrap();
+    }
+
     pub(super) fn field(&self, name: &str) -> FieldId {
         FieldId(self.compiled.updated_lock.fields[&self.row.relation.0].active[name])
     }
