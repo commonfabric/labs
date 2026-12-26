@@ -6,12 +6,12 @@ use super::{
     remote::{Fetched, Id, Refusal, Remote, Services, blob_id, clean},
     store::{PER_SESSION, Record, Resource, Store, sweep},
 };
+use commonfabric_core_fetch::Reach;
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Files, Opening, Progress, Provider};
 use harness_records::{
     CallContext, Digest, EffectClass, FileRef, IngestSource, Label, ParentRef, SessionId,
     SnapshotProfile, Source, SourceRead, StatedOrigin, Timestamp, ToolName,
 };
-use harness_web::Reach;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

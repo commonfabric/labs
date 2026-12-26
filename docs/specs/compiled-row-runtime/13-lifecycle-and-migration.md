@@ -522,7 +522,9 @@ anything in this section.
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged.
+  reports each outcome. Row states are never merged. A merge has no
+  evidence of a reviewed press, so it refuses a verb that needs one, whether
+  a field or the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations
@@ -1044,6 +1046,13 @@ an outcome, a retry key, and a place in the batch log
   the next revision's page all have that instance. If each person has the
   input, everyone without a row of their own has the instance too, also a
   person who comes later and one whose page was open.
+  A home is set up with a title bound to an input and a collection of
+  instances in one state. The owner reads the title in every case. The page
+  opens while the collection is empty, and is refused to the owner once the
+  collection holds an instance that the owner may not know of (LABEL-85). An
+  instance that only the owner may read is shown with the title, also after a
+  later save and a restart. A session that may read public data alone gets
+  neither of the two (IDENT-17).
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).

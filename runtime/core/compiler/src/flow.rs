@@ -343,6 +343,12 @@ pub(crate) fn whole(
     Ok(value)
 }
 
+/// Whether a declared policy lets everyone read.
+pub(crate) fn is_public(policy: &PolicyDef) -> bool {
+    lower_bound(policy, true)
+        .is_some_and(|label| kernel::can_write(&label, &kernel::Label::default()))
+}
+
 /// A property of a component that takes public data only.
 pub(crate) struct PublicProperty {
     pub name: String,

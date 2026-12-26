@@ -5,10 +5,10 @@ edition = "2024"
 publish = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-fetch = { path = "../../fetch" }
 commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
 harness-loop = { path = "../loop" }
 harness-records = { path = "../records" }
-harness-web = { path = "../web" }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

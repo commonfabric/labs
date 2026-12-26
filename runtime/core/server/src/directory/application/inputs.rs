@@ -478,9 +478,10 @@ impl Inputs {
         Ok(())
     }
 
-    /// SHARE-24 roots with scalar arguments or a shared state row need a
-    /// directory collection. A dedicated member-only row can use the root
-    /// installer's private collection descriptor.
+    /// Whether a root outside a home gets a directory collection. A SHARE-24
+    /// root with scalar arguments or a shared state row does. A dedicated
+    /// member-only row uses the root installer's private collection
+    /// descriptor, as every row of a home does.
     pub fn directory_members(&self, plan: &ExecutablePlan) -> bool {
         let Some(input) = member_input(plan) else {
             return false;

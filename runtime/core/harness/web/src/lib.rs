@@ -4,10 +4,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-mod http;
-mod network;
-
-use fluent_uri::{Uri, UriRef};
+use commonfabric_core_fetch::{self as web, Internet, Network};
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, Content, DescribedTool, Destination, Digest, Disposition, EffectClass,
@@ -18,77 +15,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-/// Resolves an absolute DNS name for a host that pins the returned socket.
-/// Refuses the entire set if any answer is private or on a local interface.
-pub async fn public_address(host: &str, port: u16) -> Option<std::net::SocketAddr> {
-    network::checked(&network::Internet, host, port).await.ok()
-}
-
-/// Where a provider's configured address may lead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reach {
-    /// HTTPS to a host whose every address is on the open internet.
-    Internet,
-    /// HTTP to `127.0.0.1`, for a service on this machine.
-    Loopback,
-}
-
-impl Reach {
-    /// Whether `url` has the scheme and, on this machine, the host that a
-    /// request of this reach may use. The request checks the address again.
-    pub fn admits(self, url: &str) -> bool {
-        match self {
-            Self::Internet => url.starts_with("https://"),
-            Self::Loopback => {
-                url.starts_with("http://127.0.0.1:") || url.starts_with("http://127.0.0.1/")
-            }
-        }
-    }
-}
-
-/// Why a provider's own request has no response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReadError {
-    /// The address, or what it resolved to, may not be dialed.
-    Blocked,
-    /// The response is larger than the caller's bound.
-    Size,
-    /// No usable response arrived.
-    Unreachable,
-}
-
-/// One anonymous GET of an address that a provider's settings name. It sends
-/// no credential, follows no redirect and returns the status, with the body
-/// where the status is 200.
-/// The caller bounds the time by dropping the future.
-pub async fn read(
-    url: &str,
-    accept: &'static str,
-    max: usize,
-    reach: Reach,
-) -> Result<(u16, Vec<u8>), ReadError> {
-    if !reach.admits(url) {
-        return Err(ReadError::Blocked);
-    }
-    match reach {
-        Reach::Internet => http::read(&network::Internet, url, accept, max).await,
-        Reach::Loopback => http::read(&network::Loopback, url, accept, max).await,
-    }
-    .map_err(|error| match error {
-        Error::Blocked => ReadError::Blocked,
-        Error::Size => ReadError::Size,
-        _ => ReadError::Unreachable,
-    })
-}
-
 const MAX_BYTES: usize = 1_000_000;
 const MAX_MS: u64 = 60_000;
-const REDIRECTS: usize = 5;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -107,6 +40,18 @@ enum Error {
     Network,
     Timeout,
     Canceled,
+}
+
+impl From<web::Error> for Error {
+    fn from(error: web::Error) -> Self {
+        match error {
+            web::Error::Blocked => Self::Blocked,
+            web::Error::Type => Self::Type,
+            web::Error::Size => Self::Size,
+            web::Error::Redirect => Self::Redirect,
+            web::Error::Network => Self::Network,
+        }
+    }
 }
 
 impl Error {
@@ -134,66 +79,67 @@ impl Error {
     }
 }
 
-async fn fetch(
-    network: &impl network::Network,
-    url: String,
-    max: usize,
-) -> Result<ToolOutcome, Error> {
-    let mut current = url.clone();
-    for hop in 0..=REDIRECTS {
-        match http::get(network, &current, max).await? {
-            http::Reply::Redirect(location) => {
-                if hop == REDIRECTS {
-                    return Err(Error::Redirect);
-                }
-                let base = Uri::parse(current.as_str()).map_err(|_| Error::Blocked)?;
-                let next = UriRef::parse(location.as_str())
-                    .map_err(|_| Error::Blocked)?
-                    .resolve_against(&base)
-                    .map_err(|_| Error::Blocked)?;
-                current = next.to_string();
-            }
-            http::Reply::Body {
-                status,
-                media,
-                text,
-            } => {
-                let digest = Digest::of(text.as_bytes());
-                let page = SourceRead::page(current.clone(), digest.clone());
-                let origin = StatedOrigin {
-                    origin: IngestSource::UrlFetch {
-                        url,
-                        final_url: current,
-                    },
-                    authenticated: None,
-                    received_at: OffsetDateTime::now_utc()
-                        .format(&Rfc3339)
-                        .map_err(|_| Error::Network)?,
-                    value_digest: digest,
-                };
-                let mut outcome = ToolOutcome::of(if (200..300).contains(&status) {
-                    Disposition::Ok
-                } else {
-                    Disposition::Failed {
-                        class: Class::new("http").unwrap(),
-                        correctable: (400..500).contains(&status),
-                    }
-                });
-                outcome.sources = vec![page];
-                outcome.origin = Some(origin);
-                outcome.raw = Some(Content::Inline(
-                    json!({"status":status,"media":media,"text":text}),
-                ));
-                outcome.view = Some(ModelView {
-                    text: vec![Span::Text(text)],
-                    fields: Some(json!({"status":status,"media":media})),
-                    ..Default::default()
-                });
-                return Ok(outcome);
-            }
-        }
+/// Whether a media type is one whose bytes the model may read as text.
+fn text_media(media: &str) -> bool {
+    matches!(
+        media,
+        "text/plain" | "text/html" | "text/markdown" | "application/xhtml+xml" | "application/json"
+    ) || media
+        .strip_prefix("application/")
+        .and_then(|s| s.strip_suffix("+json"))
+        .is_some_and(|s| {
+            (1..=120).contains(&s.len())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&c))
+        })
+}
+
+async fn fetch(network: &dyn Network, url: String, max: usize) -> Result<ToolOutcome, Error> {
+    let rules = web::Rules {
+        agent: None,
+        max,
+        accepts: |_, media| text_media(media).then_some(()).ok_or(web::Error::Type),
+        hold: Arc::new(()),
+    };
+    let web::Body {
+        url: final_url,
+        status,
+        media,
+        bytes,
+    } = web::get(network, &url, &rules).await?;
+    let text = String::from_utf8(bytes).map_err(|_| Error::Type)?;
+    if text.contains('\0') {
+        return Err(Error::Type);
     }
-    Err(Error::Redirect)
+    let digest = Digest::of(text.as_bytes());
+    let page = SourceRead::page(final_url.clone(), digest.clone());
+    let origin = StatedOrigin {
+        origin: IngestSource::UrlFetch { url, final_url },
+        authenticated: None,
+        received_at: OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .map_err(|_| Error::Network)?,
+        value_digest: digest,
+    };
+    let mut outcome = ToolOutcome::of(if (200..300).contains(&status) {
+        Disposition::Ok
+    } else {
+        Disposition::Failed {
+            class: Class::new("http").unwrap(),
+            correctable: (400..500).contains(&status),
+        }
+    });
+    outcome.sources = vec![page];
+    outcome.origin = Some(origin);
+    outcome.raw = Some(Content::Inline(
+        json!({"status":status,"media":media,"text":text}),
+    ));
+    outcome.view = Some(ModelView {
+        text: vec![Span::Text(text)],
+        fields: Some(json!({"status":status,"media":media})),
+        ..Default::default()
+    });
+    Ok(outcome)
 }
 
 fn fault(message: &str) -> Fault {
@@ -243,7 +189,7 @@ impl Web {
 
     async fn run(
         &self,
-        network: &impl network::Network,
+        network: &dyn Network,
         id: &CallId,
         deadline: Timestamp,
         canceled: &Canceled,
@@ -344,7 +290,7 @@ impl Provider for Web {
             }
             Ok(self
                 .run(
-                    &network::Internet,
+                    &Internet,
                     &call.context.call,
                     call.context.deadline,
                     call.canceled,

@@ -18,6 +18,7 @@ import {
 } from "@commonfabric/client/protocol";
 
 import { RowDisconnected } from "../../../client/src/driver/connection.ts";
+import { DirectoryBusy } from "../../../client/src/driver/mod.ts";
 import {
   type EventStorage,
   PendingEventsStore,
@@ -34,6 +35,9 @@ import {
 } from "../../../client/src/host/transport.ts";
 
 export { RowDisconnected, sessionSocket };
+
+/** When to send an action again after an answer that names no delay. */
+const RETRY_MS = 1000;
 
 /** The browser core's name in a build's manifest. */
 const CORE = "commonfabric_core_wasm.wasm";
@@ -216,6 +220,9 @@ export class RowSession {
   readonly #tried: string;
   readonly #receipts = new Map<string, PromiseWithResolvers<EventOutcome>>();
   readonly #recovered = new Set<Recovered>();
+  readonly #watchers = new Set<() => void>();
+  readonly #views = new Set<(outcome: EventOutcome) => void>();
+  readonly #discarded = new Set<string>();
   readonly #generations = new Map<string, bigint>();
   readonly #rows = new Map<
     string,
@@ -243,12 +250,71 @@ export class RowSession {
       principal,
       tab,
       storage,
+      (clientEventId) => {
+        const reason = { class: "dependency" } as const;
+        this.#notify({ kind: "rejected", clientEventId, reason });
+      },
     );
   }
 
   /** Actions still waiting for terminal receipts, in submission order. */
   get pending() {
     return this.#store.actions;
+  }
+
+  /** The actions without a final answer, grouped by space, oldest first. */
+  get waiting() {
+    return this.#store.waiting;
+  }
+
+  /** Whether an action still has to be sent, for the first time or again. */
+  get hasUnsent() {
+    return this.#store.hasUnsent;
+  }
+
+  /** Calls `changed` whenever `waiting` can have changed, until it is stopped. */
+  watch(changed: () => void) {
+    this.#watchers.add(changed);
+    return () => {
+      this.#watchers.delete(changed);
+    };
+  }
+
+  /**
+   * Gives `view` the outcome of each action that the person discards, so that
+   * it takes back what it showed for the action. Returns a function that ends
+   * this.
+   */
+  attach(view: (outcome: EventOutcome) => void) {
+    this.#views.add(view);
+    return () => {
+      this.#views.delete(view);
+    };
+  }
+
+  /**
+   * Gives up a waiting action, and with it each later one that depends on it.
+   * Returns how many that were. The other actions go on. If the server has run
+   * the action already, its effect stays, and the views show it as they show
+   * any other change.
+   */
+  discard(clientEventId: string): number {
+    const before = this.pending.length;
+    const outcome = {
+      kind: "rejected",
+      clientEventId,
+      reason: { class: "unavailable" },
+    } as const;
+    this.#discarded.add(clientEventId);
+    this.settle(outcome).catch((error) => this.#report(error));
+    const count = before - this.pending.length;
+    for (const view of this.#views) view(outcome);
+    return count;
+  }
+
+  /** Whether the person discarded the action, so that no reason is shown. */
+  discarded(clientEventId: string) {
+    return this.#discarded.has(clientEventId);
   }
 
   /** Whether the session has stopped taking actions. */
@@ -274,6 +340,8 @@ export class RowSession {
         if (!(error instanceof StorageUnavailable)) throw error;
         // Private browsing can prevent even a read. Retain new actions in memory.
       }
+      // The saved actions wait from now on, also while there is no connection.
+      this.#changed();
       await this.#peer.connect(this.#principal);
       await this.#peer.subscribeFresh();
       await this.#resume();
@@ -323,11 +391,20 @@ export class RowSession {
     }
   }
 
-  /** Registers a replayable core event before its first transmission. */
-  submit(event: EventMessage, label: string) {
+  /**
+   * Registers a replayable core event before its first transmission.
+   * `independentOf` names the earlier events that it can run before.
+   */
+  submit(
+    event: EventMessage,
+    label: string,
+    independentOf?: readonly string[],
+  ) {
     if (this.#paused) throw new Error("Session paused");
-    this.#store.track(event, label, this.#generations.get(event.space));
+    const generation = this.#generations.get(event.space);
+    this.#store.track(event, label, generation, independentOf);
     this.flush();
+    this.#changed();
   }
 
   /** Waits for the final receipt even if it arrives through recovery. */
@@ -362,6 +439,10 @@ export class RowSession {
           const event = decodeClientMessage(bytes);
           if (event.kind !== "event") throw error;
           const { clientEventId } = event;
+          if (error instanceof DirectoryBusy) {
+            const retryAfterMs = error.retryAfterMs ?? RETRY_MS;
+            return this.settle({ kind: "busy", clientEventId, retryAfterMs });
+          }
           this.#receipts.get(clientEventId)?.reject(error);
           this.#store.unsent(clientEventId);
           const saved = this.settle({
@@ -387,6 +468,7 @@ export class RowSession {
     const saved = this.#store.settle(outcome);
     this.#notify(outcome);
     this.flush();
+    this.#changed();
     return saved;
   }
 
@@ -536,6 +618,10 @@ export class RowSession {
     }
   }
 
+  #changed() {
+    for (const changed of this.#watchers) changed();
+  }
+
   #notify(outcome: EventOutcome, problem?: string) {
     if (outcome.kind === "busy") return;
     if (this.#wake && !this.pending.length) {
@@ -564,6 +650,7 @@ export class RowSession {
         // original waiter the recovery result before forwarding the rollback.
         try {
           this.#notify(outcome, problem);
+          this.#changed();
         } finally {
           for (const recovered of this.#recovered) recovered(outcome, problem);
         }

@@ -4,8 +4,8 @@
 
 use crate::registry::{manifest, valid_name};
 use crate::store::digests;
+use commonfabric_core_fetch::{self as web, Reach};
 use harness_records::{Class, Digest};
-use harness_web::{Reach, ReadError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
@@ -317,9 +317,9 @@ async fn fetch(
     max: usize,
     reach: Reach,
 ) -> Result<Vec<u8>, Refusal> {
-    let read = tokio::time::timeout(REQUEST, harness_web::read(&url, accept, max, reach))
+    let read = tokio::time::timeout(REQUEST, web::read(&url, "cf-harness", accept, max, reach))
         .await
-        .unwrap_or(Err(ReadError::Unreachable));
+        .unwrap_or(Err(web::Error::Network));
     let refusal = match read {
         Ok((200, bytes)) => return Ok(bytes),
         Ok((301 | 302 | 303 | 307 | 308, _)) => Refusal::new(
@@ -338,16 +338,16 @@ async fn fetch(
             "registry",
             format!("The registry answered with status {status}."),
         ),
-        Err(ReadError::Size) => {
+        Err(web::Error::Size) => {
             Refusal::new("size", "The registry's answer is larger than its limit.")
         }
-        Err(ReadError::Blocked) => {
+        Err(web::Error::Blocked) => {
             return Err(Refusal::new(
                 "blocked-url",
                 "The registry's address may not be used.",
             ));
         }
-        Err(ReadError::Unreachable) => {
+        Err(_) => {
             return Err(Refusal::new("unreachable", "The registry did not answer."));
         }
     };

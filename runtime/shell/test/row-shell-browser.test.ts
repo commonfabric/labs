@@ -14,6 +14,9 @@ import {
   encodeMessage,
   type EndSession,
   FrameReader,
+  FrameWriter,
+  spaceArguments,
+  spaceVerbs,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -28,6 +31,7 @@ import {
 } from "../../client/integration/directory.ts";
 import { RowDriver } from "../../client/src/driver/mod.ts";
 import { commitGesture } from "../../client/scripts/browser-transfers.ts";
+import { spaceDatabase } from "../../client/scripts/space-path.ts";
 import {
   decodeDelegation,
   didFromPublicKey,
@@ -209,6 +213,148 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
   });
 });
 
+/** An owner whose page takes the seed from a file. */
+function ownerWithSeed() {
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  return { seed, key: new SigningKey(seed) };
+}
+
+/**
+ * Saves a pattern, makes an instance of it, and writes the owner's key to a
+ * file in `dir`. Returns the instance's page.
+ */
+async function placeInstance(
+  source: URL,
+  { url, identity, space: installed }: Parameters<
+    Parameters<typeof withDirectory>[2]
+  >[0],
+  dir: string,
+  owner: ReturnType<typeof ownerWithSeed>,
+  standalone = false,
+  imports: readonly string[] = [],
+) {
+  const space = standalone
+    ? (await createSpace(url, identity, owner.key)).space
+    : installed;
+  const file = join(dir, "owner.key");
+  await Deno.writeFile(file, owner.seed, { mode: 0o600 });
+  const driver = await RowDriver.connectDirectory(
+    url,
+    owner.key,
+    identity,
+    space,
+  );
+  try {
+    const entry = "main.tsx";
+    const { result, revision } = await driver.save(
+      {
+        entry,
+        modules: new Map([
+          [entry, await Deno.readFile(source)],
+          ...await Promise.all(
+            imports.map(async (name) =>
+              [name, await Deno.readFile(new URL(name, source))] as const
+            ),
+          ),
+        ]),
+      },
+      "init",
+      undefined,
+      {
+        condition: { kind: "first" },
+        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      },
+    );
+    if (
+      result.kind !== "accepted" || result.outcome.kind !== "committed" ||
+      revision === undefined
+    ) throw new Error("Save failed");
+    const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
+    const instance = await instantiate(driver, lineage, false);
+    const base = new URL(url);
+    const did = didFromDigest(Uint8Array.fromHex(space));
+    const route = rowLocation(base, {
+      address: `cf://${base.host}/${did}/cfrow1:${instance}`,
+      embed: false,
+    });
+    /** Saves the entry module once more, as `edit` changes it. */
+    const update = async (edit: (text: string) => string) => {
+      const text = edit(await Deno.readTextFile(source));
+      const later = await RowDriver.connectDirectory(
+        url,
+        owner.key,
+        identity,
+        space,
+      );
+      try {
+        const saved = await later.save(
+          {
+            entry,
+            modules: new Map([[entry, new TextEncoder().encode(text)]]),
+            lock: result.lock,
+          },
+          "update",
+          undefined,
+          { condition: { kind: "expectedRevision", revision } },
+        );
+        expect(saved, Deno.inspect(saved, { depth: 6 })).toMatchObject({
+          result: { kind: "accepted", outcome: { kind: "committed" } },
+        });
+      } finally {
+        await later.close();
+      }
+    };
+    return { route, file, space, instance, update };
+  } finally {
+    await driver.close();
+  }
+}
+
+/** The argument tag of an instance in another space. */
+const externalInstance = 29;
+
+/** Calls a verb whose only argument is an instance in another space. */
+async function nameInstance(
+  driver: RowDriver,
+  instance: string,
+  name: string,
+  other: { space: string; instance: string },
+) {
+  // The session can name an instance only after it has seen it.
+  await driver.forSpace(other.space).describe(other.instance);
+  const target = await driver.describe(instance);
+  const verb = target.exports.find((e) => e.name === name);
+  if (verb?.kind !== "verb" || verb.event.kind !== "record") {
+    throw new Error("Missing verb");
+  }
+  const argument = new FrameWriter("payload");
+  argument.u32(1);
+  argument.u32(verb.event.fields[0].id);
+  argument.u8(externalInstance);
+  argument.bytes(Uint8Array.fromHex(other.space));
+  argument.bytes(Uint8Array.fromHex(other.instance));
+  const options = { instance, planHash: target.planHash };
+  const reply = await driver.call(verb.id, argument.finish(), options);
+  expect(reply.kind).toBe("committed");
+}
+
+/** Lets everybody read a space of the driver's person. */
+async function openSpace(driver: RowDriver, space: string) {
+  const outcome = await driver.forSpace(space).invokeReviewed({
+    space,
+    handler: spaceVerbs.grant,
+    arguments: spaceArguments(
+      new Map([
+        [1, { kind: "bytes", value: new Uint8Array() }],
+        [2, { kind: "enum", value: 1 }],
+      ]),
+    ),
+    createdAtMs: Date.now(),
+    dispose() {},
+  });
+  expect(outcome.kind).toBe("committed");
+}
+
 /** Counts the parts that a frame names by their place in the one before it. */
 function reusedParts({ identifiers }: { identifiers: Uint8Array }) {
   const { buffer, byteOffset, byteLength } = identifiers;
@@ -240,96 +386,40 @@ async function exerciseInstance(
   standalone = false,
   imports: readonly string[] = [],
 ) {
-  const seed = crypto.getRandomValues(new Uint8Array(32));
-  const owner = new SigningKey(seed);
+  const owner = ownerWithSeed();
   await withDirectory(
-    owner,
-    owner.did,
-    async ({ url, identity, space: installed }, _, dir) => {
-      const space = standalone
-        ? (await createSpace(url, identity, owner)).space
-        : installed;
-      const key = join(dirname(dir), "owner.key");
-      await Deno.writeFile(key, seed, { mode: 0o600 });
-      const driver = await RowDriver.connectDirectory(
-        url,
+    owner.key,
+    owner.key.did,
+    async (deployment, _, assets) => {
+      const { route, file, update } = await placeInstance(
+        source,
+        deployment,
+        dirname(assets),
         owner,
-        identity,
-        space,
+        standalone,
+        imports,
       );
-      try {
-        const entry = "main.tsx";
-        const { result, revision } = await driver.save(
-          {
-            entry,
-            modules: new Map([
-              [entry, await Deno.readFile(source)],
-              ...await Promise.all(
-                imports.map(async (name) =>
-                  [name, await Deno.readFile(new URL(name, source))] as const
-                ),
-              ),
-            ]),
-          },
-          "init",
-          undefined,
-          {
-            condition: { kind: "first" },
-            clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-          },
-        );
-        if (
-          result.kind !== "accepted" || result.outcome.kind !== "committed" ||
-          revision === undefined
-        ) throw new Error("Save failed");
-        const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
-        const instance = await instantiate(driver, lineage, false);
-        const update = async (edit: (text: string) => string) => {
-          const text = edit(await Deno.readTextFile(source));
-          const saved = await driver.save(
-            {
-              entry,
-              modules: new Map([[entry, new TextEncoder().encode(text)]]),
-              lock: result.lock,
-            },
-            "update",
-            undefined,
-            { condition: { kind: "expectedRevision", revision } },
-          );
-          expect(saved, Deno.inspect(saved, { depth: 6 })).toMatchObject({
-            result: { kind: "accepted", outcome: { kind: "committed" } },
+      await chrome(async (page) => {
+        const closed: number[] = [];
+        let admitted = false;
+        page.on("websocket", (socket) => {
+          socket.on("framereceived", ({ payload }) => {
+            if (typeof payload === "string") return;
+            const message = decodeServerMessage(new Uint8Array(payload));
+            if (message.kind === "presence" && message.admitted) {
+              admitted = true;
+            }
+            if (message.kind === "editorClosed") closed.push(message.subId);
           });
-        };
-        const base = new URL(url);
-        const did = didFromDigest(Uint8Array.fromHex(space));
-        const route = rowLocation(base, {
-          address: `cf://${base.host}/${did}/cfrow1:${instance}`,
-          embed: false,
         });
-        await chrome(async (page) => {
-          const closed: number[] = [];
-          let admitted = false;
-          page.on("websocket", (socket) => {
-            socket.on("framereceived", ({ payload }) => {
-              if (typeof payload === "string") return;
-              const message = decodeServerMessage(new Uint8Array(payload));
-              if (message.kind === "presence" && message.admitted) {
-                admitted = true;
-              }
-              if (message.kind === "editorClosed") closed.push(message.subId);
-            });
-          });
-          await page.goto(route.href);
-          await page.getByLabel("Identity key file").setInputFiles(key);
-          await visit(page, key, update);
-          expect(closed).toEqual([]);
-          if (await page.locator("cf-code-editor").count()) {
-            expect(admitted).toBe(true);
-          }
-        });
-      } finally {
-        await driver.close();
-      }
+        await page.goto(route.href);
+        await page.getByLabel("Identity key file").setInputFiles(file);
+        await visit(page, file, update);
+        expect(closed).toEqual([]);
+        if (await page.locator("cf-code-editor").count()) {
+          expect(admitted).toBe(true);
+        }
+      });
     },
     installBuild("../shell/src/row/start.ts"),
     false,
@@ -969,6 +1059,162 @@ describe("directory instances", { ignore: unavailable }, () => {
         await page.reload();
         await page.locator('p:text-is("Bread")').waitFor();
       },
+    );
+  });
+  it("keeps a change while its space cannot be opened, and asks before it is lost", async () => {
+    const owner = ownerWithSeed();
+    await chrome((page) =>
+      withDirectory(
+        owner.key,
+        owner.key.did,
+        async (deployment, _, assets) => {
+          const dir = dirname(assets);
+          const { route, file, space } = await placeInstance(
+            new URL("./optional-draft.fixture.tsx", import.meta.url),
+            deployment,
+            dir,
+            owner,
+          );
+          let questions = 0;
+          page.on("dialog", async (dialog) => {
+            expect(dialog.type()).toBe("beforeunload");
+            questions++;
+            await dialog.dismiss();
+          });
+          await page.goto(route.href);
+          await page.getByLabel("Identity key file").setInputFiles(file);
+          await page.locator("cf-input input").pressSequentially("Milk");
+          await page.locator('span:text-is("Milk")').waitFor();
+
+          const database = spaceDatabase(dir, space);
+          return {
+            space,
+            async stopped() {
+              await Deno.rename(database, database + ".aside");
+              await Deno.mkdir(database);
+            },
+            async visit() {
+              await page.getByRole("button", { name: "Save draft" }).click();
+              const notice = page.getByText(
+                /cannot be opened now\. .+ not saved yet\./,
+              );
+              // The page says so after ten seconds.
+              await notice.waitFor({ timeout: 60_000 });
+              const asked = page.waitForEvent("dialog");
+              await page.close({ runBeforeUnload: true });
+              await asked;
+              await notice.waitFor();
+
+              await Deno.remove(database);
+              await Deno.rename(database + ".aside", database);
+              // The server waits up to 30 seconds before it tries again.
+              const saved = page.locator('p:text-is("Milk")');
+              await saved.waitFor({ timeout: 60_000 });
+              await notice.waitFor({ state: "detached" });
+              await page.reload();
+              await saved.waitFor();
+              expect(questions).toBe(1);
+            },
+          };
+        },
+        installBuild("../shell/src/row/start.ts"),
+        false,
+        {},
+        "commonfabric-row-server",
+        2,
+      )
+    );
+  });
+  it("saves a change that needs nothing from one that waits (CLIENT-139)", async () => {
+    const ada = ownerWithSeed();
+    const ben = ownerWithSeed();
+    await chrome((page) =>
+      withDirectory(
+        ada.key,
+        ben.key.did,
+        async (deployment, _, assets) => {
+          const dir = dirname(assets);
+          const { url, identity } = deployment;
+          // Ada may change both spaces, and Ben only the first.
+          const { space } = await createSpace(
+            url,
+            identity,
+            ada.key,
+            undefined,
+            ben.key.did,
+          );
+          const source = new URL(
+            "./waiting-changes.fixture.tsx",
+            import.meta.url,
+          );
+          const place = (space: string) =>
+            placeInstance(source, { ...deployment, space }, dir, ada);
+          const elsewhere = await place(deployment.space);
+          const { route, file, instance } = await place(space);
+          const closed = spaceDatabase(dir, elsewhere.space);
+          const driver = await RowDriver.connectDirectory(
+            url,
+            ada.key,
+            identity,
+            space,
+          );
+          try {
+            await nameInstance(driver, instance, "connect", elsewhere);
+            // The first space keeps values that its changes read there.
+            await openSpace(driver, elsewhere.space);
+          } finally {
+            await driver.close();
+          }
+          const other = join(dir, "other.key");
+          await Deno.writeFile(other, ben.seed, { mode: 0o600 });
+          const context = await page.context().browser()!.newContext();
+          const reader = await context.newPage();
+          for (const [view, key] of [[page, file], [reader, other]] as const) {
+            await view.goto(route.href);
+            await view.getByLabel("Identity key file").setInputFiles(key);
+            await view.getByText("People: 0").waitFor();
+          }
+          const press = (name: string) =>
+            page.getByRole("button", { name, exact: true }).click();
+          await press("Add");
+          await reader.getByText("Tea is open").waitFor();
+
+          return {
+            space,
+            async stopped() {
+              await Deno.rename(closed, closed + ".aside");
+              await Deno.mkdir(closed);
+            },
+            async visit() {
+              for (const name of ["Join", "Sign", "Publish", "Tick"]) {
+                await press(name);
+              }
+              await reader.getByText("Tea is done").waitFor({
+                timeout: 90_000,
+              });
+              // What reads the other space waits, and so does what follows.
+              const waiting =
+                /waits for another space\. 3 changes are not saved/;
+              await page.getByText(waiting).waitFor({ timeout: 60_000 });
+              await reader.getByText("Published: nothing").waitFor();
+              expect(await reader.getByText("People: 0").count()).toBe(1);
+
+              await Deno.remove(closed);
+              await Deno.rename(closed + ".aside", closed);
+              // The server waits up to 30 seconds before it tries again.
+              await reader.getByText("Published: Signed Plan").waitFor({
+                timeout: 90_000,
+              });
+              await reader.getByText("People: 2").waitFor();
+            },
+          };
+        },
+        installBuild("../shell/src/row/start.ts"),
+        false,
+        {},
+        "commonfabric-row-server",
+        3,
+      )
     );
   });
   it("shows what a fresh page shows while the server leaves out unchanged parts", async () => {

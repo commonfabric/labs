@@ -7,6 +7,7 @@ import {
   ReviewPresses,
 } from "./review-press.ts";
 import { PendingDisplays } from "./pending.ts";
+import { SentTexts } from "./sent-texts.ts";
 import { PendingSigns } from "./signs.ts";
 import { PendingEdits } from "./editing.ts";
 import { bindLink } from "./links.ts";
@@ -459,6 +460,7 @@ export class Renderer {
 
   readonly #pendingDisplays: PendingDisplays;
   readonly #pendingEdits: PendingEdits;
+  readonly #sentTexts = new SentTexts();
   readonly #pendingSigns: PendingSigns;
   readonly #document: DomHost;
   readonly #root: DomContainer;
@@ -513,6 +515,11 @@ export class Renderer {
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
     root.addEventListener("compositionend", this.#afterComposition);
+  }
+
+  /** Texts that go back to their component if an event does not take effect. */
+  get sentTexts() {
+    return this.#sentTexts;
   }
 
   /** Presentation of submitted gestures until their outcomes arrive. */
@@ -1151,7 +1158,8 @@ export class Renderer {
               focus();
               const send = challenge;
               challenge = undefined;
-              send?.(event);
+              if (send) send(event);
+              else this.#sentTexts.failed(event);
             }
             : this.#options.onEvent,
         );
@@ -1690,6 +1698,7 @@ export class Renderer {
       ...(payloadNames.length > 0 ? { payload } : {}),
     };
     this.#pendingEdits.capture(gesture, element);
+    this.#sentTexts.capture(gesture, event);
     if (
       reviewed ? takeActivation(event) : event.isTrusted &&
         ["click", "keydown", "keyup", "submit"].includes(event.type)

@@ -1,4 +1,5 @@
 use super::*;
+use commonfabric_core_fetch::{Hold, REDIRECTS, Reply};
 use std::{collections::VecDeque, net::SocketAddr};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -24,11 +25,6 @@ impl Stub {
     }
 
     async fn request(&self) -> TcpStream {
-        self.head().await.0
-    }
-
-    /// Accepts a request, and returns its lowercase head too.
-    async fn head(&self) -> (TcpStream, String) {
         let (mut stream, _) = self.listener.accept().await.unwrap();
         let mut bytes = vec![];
         while !bytes.ends_with(b"\r\n\r\n") {
@@ -42,7 +38,7 @@ impl Stub {
                 && !text.contains("cookie")
                 && !text.contains("referer")
         );
-        (stream, text)
+        stream
     }
 
     async fn serve(&self, replies: &[&str], max: usize) -> Result<ToolOutcome, Error> {
@@ -63,24 +59,29 @@ impl Stub {
     }
 }
 
-impl network::Network for Stub {
-    async fn resolve(&self, _: &str, port: u16) -> Result<Vec<SocketAddr>, Error> {
-        Ok(self
+impl Network for Stub {
+    fn resolve<'a>(&'a self, _: &'a str, port: u16, _: Hold) -> Reply<'a, Vec<SocketAddr>> {
+        let answers = self
             .answers
             .lock()
             .unwrap()
             .pop_front()
-            .expect("unexpected lookup")
+            .expect("unexpected lookup");
+        let addresses = answers
             .iter()
             .map(|ip| SocketAddr::new(ip.parse().unwrap(), port))
-            .collect())
+            .collect();
+        Box::pin(async { Ok(addresses) })
     }
-    async fn connect(&self, address: SocketAddr) -> Result<TcpStream, Error> {
+
+    fn connect(&self, address: SocketAddr) -> Reply<'_, TcpStream> {
         assert_eq!(address.ip().to_string(), PUBLIC);
         self.sockets.lock().unwrap().push(address);
-        Ok(TcpStream::connect(self.listener.local_addr().unwrap())
-            .await
-            .unwrap())
+        Box::pin(async {
+            Ok(TcpStream::connect(self.listener.local_addr().unwrap())
+                .await
+                .unwrap())
+        })
     }
 }
 
@@ -300,102 +301,4 @@ async fn cancellation_and_deadline_close_the_inflight_socket() {
             }
         );
     }
-}
-
-#[tokio::test]
-async fn a_providers_read_names_the_client_and_returns_other_statuses_without_a_body() {
-    let stub = Stub::new(vec![vec![PUBLIC]; 3]).await;
-    for (reply, expected) in [
-        (
-            "200 OK\r\nContent-Type: application/octet-stream\r\n\r\n\0\u{1}",
-            (200, b"\0\x01".to_vec()),
-        ),
-        (
-            "301 Moved Permanently\r\nLocation: http://127.0.0.1/\r\n\r\nmoved",
-            (301, vec![]),
-        ),
-        (
-            "403 Forbidden\r\nContent-Length: 9\r\n\r\nToo often",
-            (403, vec![]),
-        ),
-    ] {
-        let serve = async {
-            let (mut stream, head) = stub.head().await;
-            assert!(head.contains("user-agent: cf-harness\r\n"));
-            stream
-                .write_all(format!("HTTP/1.1 {reply}").as_bytes())
-                .await
-                .unwrap();
-        };
-        let (read, ()) = tokio::join!(http::read(&stub, URL, "text/plain", 2), serve);
-        assert_eq!(read.unwrap(), expected);
-    }
-}
-
-#[tokio::test]
-async fn a_providers_read_stays_within_its_reach() {
-    for url in [
-        "http://example.org/",
-        "https://127.0.0.1/",
-        "https://localhost/",
-        "https://169.254.169.254/",
-        "https://user@example.org/",
-    ] {
-        assert_eq!(
-            read(url, "text/plain", 1, Reach::Internet).await,
-            Err(ReadError::Blocked),
-            "{url}"
-        );
-    }
-    for url in [
-        "https://127.0.0.1/",
-        "http://localhost:80/",
-        "http://10.0.0.1:80/",
-        "http://127.0.0.1:80@example.org/",
-        "http://127.0.0.1:0/",
-    ] {
-        assert_eq!(
-            read(url, "text/plain", 1, Reach::Loopback).await,
-            Err(ReadError::Blocked),
-            "{url}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_loopback_service_is_read_within_the_callers_bound() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/loaves", listener.local_addr().unwrap());
-    for (reply, expected) in [
-        (
-            "200 OK\r\nContent-Length: 3\r\n\r\nrye",
-            Ok((200, b"rye".to_vec())),
-        ),
-        (
-            "200 OK\r\nContent-Length: 4\r\n\r\nryes",
-            Err(ReadError::Size),
-        ),
-        (
-            "404 Not Found\r\nContent-Length: 0\r\n\r\n",
-            Ok((404, vec![])),
-        ),
-        ("not a status\r\n\r\n", Err(ReadError::Unreachable)),
-    ] {
-        let serve = async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut head = vec![];
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(stream.read_u8().await.unwrap());
-            }
-            stream
-                .write_all(format!("HTTP/1.1 {reply}").as_bytes())
-                .await
-                .unwrap();
-        };
-        let (read, ()) = tokio::join!(read(&url, "*/*", 3, Reach::Loopback), serve);
-        assert_eq!(read, expected, "{reply}");
-    }
-    drop(listener);
-    let gone = read(&url, "*/*", 3, Reach::Loopback).await;
-    assert_eq!(gone, Err(ReadError::Unreachable));
 }

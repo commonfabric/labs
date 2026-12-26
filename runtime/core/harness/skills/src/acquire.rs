@@ -8,6 +8,7 @@ use crate::{
     remote::{Id, Refusal, Remote, Services, clean, owner},
     store::{PER_SESSION, Record, Store},
 };
+use commonfabric_core_fetch::Reach;
 use commonfabric_core_kernel::within_ceiling;
 use harness_loop::{BoxFuture, Call, Fault, Opening, Provider};
 use harness_records::{
@@ -16,7 +17,6 @@ use harness_records::{
     Resource, RunsIn, Span, StatedOrigin, ToolDescriptor, ToolEffect, ToolName, ToolOutcome,
     TrustKind,
 };
-use harness_web::Reach;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{

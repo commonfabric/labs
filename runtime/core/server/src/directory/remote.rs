@@ -729,7 +729,7 @@ impl Shared {
             // A wish reads its viewer's home only in place.
             return peers.iter().any(|peer| !peer.uses_home(space));
         }
-        let Ok(turn) = self.turn(space).await else {
+        let Ok(mut turn) = self.turn(space).await else {
             return false;
         };
         if !peers.iter().any(|peer| peer.uses_home(space)) {
@@ -738,7 +738,7 @@ impl Shared {
         let directory = self.clone();
         let opened = tokio::task::spawn_blocking(move || {
             directory
-                .publish_loaded(turn)
+                .publish_loaded(&mut turn)
                 .map_err(|error| error.to_string())
         });
         match opened.await {

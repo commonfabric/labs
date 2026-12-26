@@ -1394,7 +1394,8 @@ impl RuleCause {
     }
 }
 
-/// What caused the events that wait for their rule's allowance.
+/// What caused the events that wait for their rule's allowance, or for a Home
+/// that cannot be read.
 #[derive(Clone, Copy)]
 pub(super) enum HeldBy {
     /// The commit whose scan has this ingress. The scan is stored.
@@ -1420,9 +1421,11 @@ enum HeldRetry {
     /// The space is in use elsewhere.
     Busy,
     At(u64),
+    /// The scan is as it was stored, and is due again at this time.
+    Waits(u64),
 }
 
-fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
     use commonfabric_core_store::binding::Error;
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     let sqlite = match error.downcast_ref::<Error>() {
@@ -1447,6 +1450,9 @@ pub(super) struct Waves {
     /// kept from running, to resume it while that session lasts.
     stalled: BTreeMap<i64, Weak<Peer>>,
     runs: Runs,
+    /// The queued rules that a run has evaluated.
+    #[cfg(test)]
+    pub tried: BTreeSet<i64>,
 }
 
 impl Waves {
@@ -2459,7 +2465,9 @@ impl Shared {
             let Some(branch) = super::admin::merge_id(m) else {
                 return Ok(None);
             };
-            turn.slot.wake(self, id)?;
+            if turn.slot.wake(self, id).is_err() {
+                return Ok(None);
+            }
             let Some(live) = turn.slot.live.as_ref().filter(|l| m.instance == l.instance) else {
                 return Ok(None);
             };
@@ -2505,7 +2513,9 @@ impl Shared {
         {
             return Ok(None);
         }
-        turn.slot.wake(self, id)?;
+        if turn.slot.wake(self, id).is_err() {
+            return Ok(None);
+        }
         let Some(live) = turn.slot.live.as_mut() else {
             return Ok(None);
         };
@@ -2654,20 +2664,30 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        if slot.fenced() {
-            // An event that failed may have committed, and only the reopened
-            // space can tell. Its client repeats the event until then.
-            let wait = self.fenced_for_ms(id);
-            peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
-            return Ok(());
-        }
-        if let Err(error) = slot.wake(self, id) {
+        if !slot.fenced()
+            && let Err(error) = slot.wake(self, id)
+            && !slot.fenced()
+        {
+            if retryable_wake(&*error) {
+                // The space can open for the next event of the same page.
+                if let Request::View(ClientMessage::Event(m), _) = &request {
+                    peer.await_repeat(&admission, id, &m.client_event_id);
+                }
+                peer.defer(&request);
+                return Ok(());
+            }
             eprintln!(
                 "Directory wake failed for {}: {}",
                 crate::auth::redacted_space(&id),
                 crate::auth::scrub_log_text(&error.to_string())
             );
             return Err(error);
+        }
+        if let Some(wait) = slot.fenced_for_ms() {
+            // An event that failed may have committed, and only the reopened
+            // space can tell. Its client repeats the event until then.
+            peer.defer_for(&request, wait);
+            return Ok(());
         }
         let admission = if admission.deferred {
             let Some(admitted) = self.admit(peer, &mut request, false) else {
@@ -2722,6 +2742,8 @@ impl Shared {
                     || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {
+            // How long a Home that this instance reads stays closed.
+            let mut closed_for = None;
             for source in [Some(peer.session.principal), peer.verified.read_home()]
                 .into_iter()
                 .flatten()
@@ -2730,6 +2752,7 @@ impl Shared {
                     if let Err(error) = self.load_home(source.0) {
                         if error.is::<crate::interconnect::GateRefusal>()
                             || error.is::<super::create::Unavailable>()
+                            || retryable_wake(&*error)
                         {
                             // `source.0` is the principal's Home space, not the
                             // space this routed stream serves: answer this
@@ -2746,10 +2769,27 @@ impl Shared {
                     if let Some(live) = slot.live.as_mut() {
                         live.application.watching.insert(source.0);
                     }
-                    let mut watchers = self.watchers.lock().unwrap();
                     let entry = ((id, peer.id), Arc::downgrade(peer));
-                    self.watch(&mut watchers, source.0, [entry].into());
+                    self.watch(&mut self.watchers.lock().unwrap(), source.0, [entry].into());
+                    closed_for = closed_for.max(self.home_closed_for_ms(source.0));
                 }
+            }
+            // A page shows what does not need the closed Home. An event that
+            // reads it runs once the Home has reopened.
+            if let Some(wait) = closed_for
+                && let Request::View(ClientMessage::Event(m), _) = &request
+                && let Some(live) = slot.live.as_ref()
+                && !live.settled_event(peer, m, extensions.branch)?
+                && live.inspect_plan(peer, instance, |_, plan| {
+                    let sender = peer.access(live) == Some(Role::Sender);
+                    let run = super::engine::invocation(live, peer, m, &self.policy, sender);
+                    let verb = matches!(run, Some(super::engine::Invocation::Export(_)));
+                    super::application::event_reads_home(plan, m.handler, verb)
+                }) == Some(true)
+            {
+                peer.await_repeat(&admission, id, &m.client_event_id);
+                peer.defer_for(&request, wait);
+                return Ok(());
             }
         }
         let recorded = super::work::kind(&request);
@@ -2986,6 +3026,7 @@ impl Shared {
             // Close the gap between pinning a cut and installing its watcher.
             let elsewhere = self.elsewhere(source);
             let changed = images.changed(self.remote.as_ref(), source)
+                || images.closed.contains(&source) && self.heads.get(source).is_some()
                 || images.consulted(source) && !elsewhere
                 || observed.get(&source).is_some_and(|old| {
                     old.cut.image().is_none()
@@ -3924,6 +3965,10 @@ impl Shared {
                     turn.slot.wake_for(&directory, id, Some(&homes))
                 }
             {
+                // A fenced space logs its own failure.
+                if turn.slot.fenced() {
+                    return Ok(Fenced);
+                }
                 return Ok(failed(&turn, format!("Cannot wake dependent space: {e}")));
             }
             if rules.is_some() && turn.slot.live.is_none() {
@@ -4153,12 +4198,13 @@ impl Shared {
         for notice in notices {
             let home = notice.requester;
             // A notice that cannot be written stays in its outbox, and the
-            // space's next delivery finds it there.
+            // space's next delivery finds it there. A Home that cannot be opened
+            // logs why itself.
             let Ok(mut destination) = self.turn(home).await else {
                 continue;
             };
             let shared = self.clone();
-            let (notice, delivered) = tokio::task::spawn_blocking(move || -> HostResult<_> {
+            let written = tokio::task::spawn_blocking(move || -> HostResult<_> {
                 destination.slot.wake(&shared, home)?;
                 let mut delivered = true;
                 if destination.slot.home(home) && destination.slot.live.is_some() {
@@ -4174,7 +4220,19 @@ impl Shared {
                 }
                 Ok((notice, delivered))
             })
-            .await??;
+            .await?;
+            let (notice, delivered) = match written {
+                Ok(written) => written,
+                Err(error) => {
+                    if !self.fenced(home)
+                        && !error.is::<crate::interconnect::GateRefusal>()
+                        && !retryable_wake(&*error)
+                    {
+                        crate::auth::log_error("Cannot write a notice to a home", error);
+                    }
+                    continue;
+                }
+            };
             if delivered {
                 let Ok(mut origin) = self.turn(id).await else {
                     break;
@@ -4245,7 +4303,8 @@ impl Shared {
         }
     }
 
-    /// Sends the events over their allowance at `at`, when it renews.
+    /// Tries at `at` to send the events that wait for their allowance or for a
+    /// Home.
     pub(super) fn schedule_issue(
         self: &Arc<Self>,
         id: SpaceId,
@@ -4272,7 +4331,7 @@ impl Shared {
                 let retry = tokio::task::spawn_blocking(move || {
                     let retry = host.send_held(&mut turn, id, held, &session, at);
                     // A read that follows this turn starts a timer of its own.
-                    if !matches!(retry, Ok(HeldRetry::Busy | HeldRetry::At(_))) {
+                    if matches!(retry, Ok(HeldRetry::Done) | Err(_)) {
                         held.release(&session);
                     }
                     let live = turn.slot.live.as_ref();
@@ -4287,6 +4346,11 @@ impl Shared {
                     Ok(Ok(HeldRetry::At(next))) => {
                         at = next;
                         delay = at.saturating_sub(crate::lifecycle::now());
+                    }
+                    // The stored deadline stays the scan identity. A space that
+                    // closes and opens meanwhile reads it from there.
+                    Ok(Ok(HeldRetry::Waits(next))) => {
+                        delay = next.saturating_sub(crate::lifecycle::now());
                     }
                     Ok(Ok(HeldRetry::Busy)) => {
                         // Keep the original deadline as the scan identity.
@@ -4325,6 +4389,10 @@ impl Shared {
             if retryable_wake(&*error) {
                 return Ok(HeldRetry::Busy);
             }
+            // The reopened space schedules its events again.
+            if turn.slot.fenced() {
+                return Ok(HeldRetry::Done);
+            }
             return Err(error);
         }
         let ingress = match (held, reader) {
@@ -4338,6 +4406,12 @@ impl Shared {
         let live = turn.slot.live.as_ref();
         if live.is_none_or(|l| l.application.issue_deadlines.get(&ingress) != Some(&at)) {
             return Ok(HeldRetry::Done);
+        }
+        // While a Home stays closed, a scan costs no evaluation and no write.
+        if let Some(live) = &turn.slot.live
+            && let Some(next) = live.scan_waits(ingress)?
+        {
+            return Ok(HeldRetry::Waits(next));
         }
         let _use = self.authority.read().expect("authority turn");
         turn.slot.update(|mut live| {
@@ -4445,6 +4519,22 @@ impl Shared {
             }
             _ => peer.access(live),
         };
+        // The page that shows an instance does not know its plan, so the server
+        // chooses the view (CLIENT-41).
+        if let Request::View(ClientMessage::Subscribe(m), options) = &mut request
+            && let Some(choice) = options.page
+        {
+            let view = (m.instance.as_slice().try_into().ok())
+                .and_then(|instance| live.instance_plan(peer, instance, branch))
+                .and_then(|i| crate::http::web_view(&i.plan).or(i.plan.interface.delegate_mount));
+            let Some(view) = view else {
+                peer.refuse(&request);
+                return Ok(());
+            };
+            m.view = view.0;
+            let mut renders = peer.verified.renders.lock().expect("renders");
+            renders.page(m.sub_id, view.0, choice);
+        }
         let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
             || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.instance == live.instance && m.handler==SpaceVerbId::Redeem as u32);
         let publication = branch.is_none()
@@ -4709,6 +4799,7 @@ impl Shared {
                 };
                 let stage = read.as_ref().map(|_| StageGuard::begin(id, peer, live));
                 let mut refused = None;
+                let mut repeats = false;
                 let mut turn = |slot: &mut SpaceSlot, message, permit: &mut Option<WritePermit>| {
                     slot.update(|live| {
                         live.engine_turn(
@@ -4718,6 +4809,7 @@ impl Shared {
                             &self.policy,
                             permit,
                             &mut refused,
+                            &mut repeats,
                         )
                     })
                 };
@@ -4771,6 +4863,9 @@ impl Shared {
                 }
                 if let Some(refusal) = refused {
                     return peer.refuse_permit(&request, refusal);
+                }
+                if repeats && let Request::View(ClientMessage::Event(event), _) = &request {
+                    peer.await_repeat(&admission, id, &event.client_event_id);
                 }
                 return Ok(());
             }
@@ -4985,7 +5080,17 @@ impl Shared {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
-                        if live.application.busy_sources.borrow().is_empty() {
+                        // A view that needs the closed Home for all that it
+                        // shows opens when the Home does.
+                        let homes = [Some(actor), peer.verified.read_home()];
+                        let mut homes = homes.into_iter().flatten().map(|home| home.0);
+                        if let Some(space) = demand.unread()
+                            && homes.any(|home| home == space)
+                        {
+                            let wait = self.home_closed_for_ms(space);
+                            peer.defer_for(&request, wait.unwrap_or(peer.limits.retry_after_ms));
+                            live.application.forget_reads();
+                        } else if live.application.busy_sources.borrow().is_empty() {
                             peer.refuse_bound(&request, demand.limit());
                         } else {
                             peer.busy(&request);
@@ -6863,12 +6968,22 @@ pub(super) mod tests {
         peer: &Peer,
         seed: u8,
     ) -> HostResult<(SpaceId, SpaceId)> {
+        create_rooted(directory, peer, seed, None)
+    }
+
+    /// Creates a space whose root can only be of the lineage `root`.
+    pub(in crate::directory) fn create_rooted(
+        directory: &super::super::Directory,
+        peer: &Peer,
+        seed: u8,
+        root: Option<commonfabric_core_ir::plan::LineageId>,
+    ) -> HostResult<(SpaceId, SpaceId)> {
         let key = SigningKey::from_seed(&[seed; 32]);
         let id = key.did().digest();
         let mut genesis = commonfabric_core_abi::space::Genesis {
             space_id: id,
             first_owner: peer.session.principal.0,
-            root: None,
+            root,
             created_at_ms: 0,
             space_key: vec![],
             signature: vec![],
@@ -7357,7 +7472,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir()?;
         let gate = Arc::new(LocationGate::default());
         let policy = super::super::CreationPolicy {
-            default: Some(2),
+            default: Some(3),
             ..Default::default()
         };
         let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
@@ -7366,6 +7481,21 @@ pub(super) mod tests {
         gate.table.open(&name(5), 1);
         let (source, _) = create_seeded(&directory, &peer, 3)?;
         let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+        // A space that is closed, and that the server is about to open.
+        gate.table.open(&name(7), 1);
+        let (closed, _) = create_seeded(&directory, &peer, 7)?;
+        let shared = &directory.shared;
+        shared
+            .hold_fences
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        shared
+            .turn(closed)
+            .await?
+            .slot
+            .fence(&std::io::Error::other("test fault"));
+        while shared.fenced_for_ms(closed) != Some(50) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let mut turn = directory.shared.turn(consumer).await?;
         let live = turn.slot.live.as_mut().unwrap();
         let unread = live.before_admission(&peer, ReasonClass::Unavailable);
@@ -7376,7 +7506,18 @@ pub(super) mod tests {
             ),
             "{unread:?}"
         );
+        live.application.busy_sources.get_mut().insert(closed);
+        let delay =
+            |live: &super::Live| match live.before_admission(&peer, ReasonClass::Unavailable) {
+                Outcome::Busy { retry_after_ms } => retry_after_ms,
+                other => panic!("the event does not wait: {other:?}"),
+            };
+        // The event needs both sources, so it waits for the longer delay.
+        let soon = peer.limits.retry_after_ms;
+        assert!(delay(live) < soon);
         live.application.busy_sources.get_mut().insert(source);
+        assert_eq!(delay(live), soon);
+        live.application.busy_sources.get_mut().remove(&closed);
         let outcome = || live.before_admission(&peer, ReasonClass::Unavailable);
 
         assert!(matches!(outcome(), Outcome::Busy { .. }));
@@ -11097,7 +11238,13 @@ export const Work = pattern((s: PatternState<State>) => {
         let modified = marker.metadata()?.modified()?;
         // Re-arm the idle job twice with exactly the same marker timestamp.
         for bytes in [b"first".as_slice(), b"second"] {
-            let result = shared.upload(shared.turn(id).await?, &peer, "text/plain".into(), bytes);
+            let result = shared.upload(
+                shared.turn(id).await?,
+                &peer,
+                "text/plain".into(),
+                bytes,
+                false,
+            );
             assert!(matches!(result, Ok(Some(Ok(_)))));
             assert_eq!(marker.metadata()?.modified()?, modified);
             assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
@@ -14654,6 +14801,39 @@ export default pattern((s: PatternState<State>) => {{
         Ok(())
     }
 
+    /// EFFECT-76. An agent has its person's role, and may have a picture
+    /// downloaded as it may fetch text.
+    #[tokio::test]
+    async fn t_effect_20_a_session_that_acts_for_a_writer_has_an_address_downloaded()
+    -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, writer, _output) = connect_as(&host, AuthorityCase::Direct, 5);
+        let (_agent_lease, agent, _agent_output) =
+            connect_as(&host, AuthorityCase::DelegateWriter, 5);
+        let root = tempfile::tempdir()?;
+        let policy = super::super::CreationPolicy {
+            default: Some(1),
+            max_file_bytes: 16,
+            max_pending_file_bytes: 16,
+            upload_lifetime_ms: 60_000,
+            ..Default::default()
+        };
+        let directory = super::super::Directory::open(root.path(), policy)?;
+        let (id, _) = create_space(&directory, &writer)?;
+        let shared = &directory.shared;
+        assert!(shared.may_download(shared.turn(id).await?, &writer));
+        assert!(shared.may_download(shared.turn(id).await?, &agent));
+        let stored = shared.upload(
+            shared.turn(id).await?,
+            &agent,
+            "image/png".into(),
+            b"loaf",
+            true,
+        );
+        assert!(matches!(stored, Ok(Some(Ok(_)))));
+        Ok(())
+    }
+
     #[test]
     fn only_one_committed_ui_event_releases_deltas_without_a_tick() -> HostResult<()> {
         use crate::lifecycle::interaction::Evidence;
@@ -17658,24 +17838,19 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_lookup_in_a_list_with_nullable_fields_loads_only_its_rows() -> HostResult<()> {
+    /// The rows that each verb of `verbs` loads in a list of 20 and of 200 other
+    /// rows. The verbs `fill` and `add` push the others and the last row. Each of
+    /// `verbs` then writes the text beside it. The list has a field `field`.
+    async fn rows_of_lookups<const N: usize>(
+        code: &str,
+        field: &str,
+        verbs: [(&str, &str); N],
+    ) -> HostResult<[[usize; N]; 2]> {
         use commonfabric_core_store::schema::Value;
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_a, first, _out_a) = connect(&host);
-        let code = r#"
-import {pattern,handler,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
-interface Issue {title:string; closed:string|null; rank?:number|null}
-interface State {issues:Default<Issue[],[]>; seen:PerSpace<Default<string,"">>}
-const fill=handler<void,State>((_,s)=>{s.issues.push({title:"copy",closed:"2026-01-02",rank:1});});
-const add=handler<void,State>((_,s)=>{s.issues.push({title:"open",closed:null,rank:-0});});
-const byNull=handler<void,State>((_,s)=>{s.seen=`null ${s.issues.filter((i)=>i.closed===null).map((i)=>i.title).join(" ")}`;});
-const byRank=handler<void,State>((_,s)=>{s.seen=`rank ${s.issues.filter((i)=>i.rank===0).map((i)=>i.title).join(" ")}`;});
-const byTitle=handler<void,State>((_,s)=>{s.seen=`title ${s.issues.filter((i)=>i.title==="open").map((i)=>i.title).join(" ")}`;});
-const byStart=handler<void,State>((_,s)=>{s.seen=`start ${s.issues.filter((i)=>i.title.startsWith("o")).map((i)=>i.title).join(" ")}`;});
-export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),byNull:byNull(s),byRank:byRank(s),byTitle:byTitle(s),byStart:byStart(s)}));"#;
-        let (mut loads, mut scans) = (vec![], vec![]);
-        for size in [20, 200] {
+        let mut loads = [[0; N]; 2];
+        for (size, loads) in [20, 200].into_iter().zip(&mut loads) {
             let dir = tempfile::tempdir()?;
             let policy = super::super::CreationPolicy {
                 default: Some(1),
@@ -17687,20 +17862,10 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),b
             let mut turn = shared.turn(space.id).await.unwrap();
             turn.slot.wake(shared, space.id)?;
             space.submit(shared, &mut turn, 1, &first, "fill")?;
-            space.copies(shared, &mut turn, space.relation("closed"), 0..size, true)?;
+            space.copies(shared, &mut turn, space.relation(field), 0..size, true)?;
             space.submit(shared, &mut turn, 2, &first, "add")?;
-            for (n, verb, seen) in [
-                (3, "byNull", "null open"),
-                (4, "byRank", "rank open"),
-                (5, "byTitle", "title open"),
-                (6, "byStart", "start open"),
-            ] {
-                let rows = rows_loaded(|| space.submit(shared, &mut turn, n, &first, verb))?;
-                if verb == "byStart" {
-                    scans.push(rows);
-                } else {
-                    loads.push(rows);
-                }
+            for (n, ((verb, seen), load)) in (3..).zip(verbs.into_iter().zip(loads)) {
+                *load = rows_loaded(|| space.submit(shared, &mut turn, n, &first, verb))?;
                 let core = &turn.slot.live.as_ref().unwrap().core;
                 let rows = core
                     .store()
@@ -17709,12 +17874,75 @@ export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),b
                 assert!(rows[0].fields.values().any(|v| *v == expected), "{rows:?}");
             }
         }
+        Ok(loads)
+    }
+
+    #[tokio::test]
+    async fn a_lookup_in_a_list_with_nullable_fields_loads_only_its_rows() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+interface Issue {title:string; closed:string|null; rank?:number|null}
+interface State {issues:Default<Issue[],[]>; seen:PerSpace<Default<string,"">>}
+const fill=handler<void,State>((_,s)=>{s.issues.push({title:"copy",closed:"2026-01-02",rank:1});});
+const add=handler<void,State>((_,s)=>{s.issues.push({title:"open",closed:null,rank:-0});});
+const byNull=handler<void,State>((_,s)=>{s.seen=`null ${s.issues.filter((i)=>i.closed===null).map((i)=>i.title).join(" ")}`;});
+const byRank=handler<void,State>((_,s)=>{s.seen=`rank ${s.issues.filter((i)=>i.rank===0).map((i)=>i.title).join(" ")}`;});
+const byTitle=handler<void,State>((_,s)=>{s.seen=`title ${s.issues.filter((i)=>i.title==="open").map((i)=>i.title).join(" ")}`;});
+const byStart=handler<void,State>((_,s)=>{s.seen=`start ${s.issues.filter((i)=>i.title.startsWith("o")).map((i)=>i.title).join(" ")}`;});
+export const Issues=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),byNull:byNull(s),byRank:byRank(s),byTitle:byTitle(s),byStart:byStart(s)}));"#;
+        let verbs = [
+            ("byNull", "null open"),
+            ("byRank", "rank open"),
+            ("byTitle", "title open"),
+            ("byStart", "start open"),
+        ];
+        let [small, large] = rows_of_lookups(code, "closed", verbs).await?;
         if !crate::exec_core::cursor::check_loads() {
-            assert_eq!(loads[..3], loads[3..]);
-            assert!(loads.iter().all(|&rows| rows < 20), "{loads:?}");
+            assert_eq!(small[..3], large[..3]);
+            assert!(small[..3].iter().all(|&rows| rows < 20), "{small:?}");
         }
         // No index serves a test of the first letters, so it reads each row.
-        assert!(scans[0] > 20 && scans[1] > 200, "{scans:?}");
+        assert!(small[3] > 20 && large[3] > 200, "{small:?} {large:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lookup_in_a_list_with_records_loads_only_its_rows() -> HostResult<()> {
+        let code = r#"
+import {pattern,handler,type PatternState,type Default,type PerSpace} from "@commonfabric/pattern-language";
+type Place={name:string; note?:string; marks:readonly {at:number}[]};
+interface Visit {key:string; place:Place; tags:readonly string[]; last:Place|null}
+interface State {visits:Default<Visit[],[]>; seen:PerSpace<Default<string,"">>}
+const fill=handler<void,State>((_,s)=>{s.visits.push({key:"copy",place:{name:"elsewhere",marks:[]},tags:[],last:null});});
+const add=handler<void,State>((_,s)=>{s.visits.push({key:"one",place:{name:"house",marks:[{at:1},{at:2}]},tags:["a","b"],last:null});});
+const read=handler<void,State>((_,s)=>{
+    const visit=s.visits.find((v)=>v.key==="one");
+    if (visit) s.seen=`${visit.place.name} ${visit.place.note??"no note"} ${visit.place.marks.map((m)=>m.at).join(" ")} ${visit.tags.join(" ")} ${visit.last===null}`;
+});
+const move=handler<void,State>((_,s)=>{
+    const visit=s.visits.find((v)=>v.key==="one");
+    if (visit) {
+        visit.last=visit.place;
+        visit.place={name:"work",note:"late",marks:[{at:3}]};
+        visit.tags=["c"];
+        s.seen="moved";
+    }
+});
+const again=handler<void,State>((_,s)=>{
+    const visit=s.visits.find((v)=>v.key==="one");
+    if (visit) s.seen=`${visit.place.name} ${visit.place.note??"no note"} ${visit.place.marks.map((m)=>m.at).join(" ")} ${visit.tags.join(" ")} ${visit.last?.name??"nowhere"}`;
+});
+export const Visits=pattern((s:PatternState<State>)=>({fill:fill(s),add:add(s),read:read(s),move:move(s),again:again(s)}));"#;
+        let verbs = [
+            ("read", "house no note 1 2 a b true"),
+            ("move", "moved"),
+            ("again", "work late 3 c house"),
+        ];
+        let [small, large] = rows_of_lookups(code, "tags", verbs).await?;
+        if !crate::exec_core::cursor::check_loads() {
+            assert_eq!(small, large);
+            assert!(small.iter().all(|&rows| rows < 20), "{small:?}");
+        }
         Ok(())
     }
 
@@ -18410,6 +18638,64 @@ export const Relay=pattern((s:PatternState<State>)=>{
         change_before_the_edge(AfterChange::Evicted).await
     }
 
+    /// The comparison of `CF_CHECK_LOADS` evaluates a rule twice. The board is closed
+    /// for the first evaluation only, or in use for the second only.
+    #[tokio::test]
+    async fn the_load_check_allows_that_a_space_is_unreadable_for_one_evaluation() -> HostResult<()>
+    {
+        for closed in [true, false] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _output) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let watcher = started_watcher();
+            let watcher = RuleSpace::install(&directory, &peer, &watcher, |_| {}).await?;
+            let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+            let shared = &directory.shared;
+            let mut turn = shared.turn(watcher.id).await.unwrap();
+            watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            // The rule cannot use what it has read of the board before.
+            let mut writer = shared.turn(board.id).await.unwrap();
+            board.act(shared, &mut writer, (2, &peer), "add", None)?;
+            if closed {
+                // It would open again on its own after a moment.
+                let hold = std::sync::atomic::Ordering::Relaxed;
+                shared.hold_fences.store(true, hold);
+                writer
+                    .slot
+                    .fence(&std::io::Error::other("The disk is full"));
+            }
+            drop(writer);
+            let in_use = Arc::new(Mutex::new(None));
+            let change = {
+                let (shared, in_use) = (shared.clone(), in_use.clone());
+                let runtime = tokio::runtime::Handle::current();
+                move || {
+                    let _runtime = runtime.enter();
+                    let turn = shared.available(board.id).ok().unwrap();
+                    if closed {
+                        shared.reopen_fenced(turn);
+                        assert!(!shared.fenced(board.id));
+                    } else {
+                        *in_use.lock().unwrap() = Some(turn);
+                    }
+                }
+            };
+            // Other requests have threads of their own.
+            let change = move || std::thread::spawn(change).join().unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.between_rule_reads = Some(Box::new(change));
+            watcher.act(shared, &mut turn, (3, &peer), "start", None)?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.between_rule_reads.is_none());
+            drop(turn);
+            in_use.lock().unwrap().take();
+            rules_have_run(shared).await?;
+            assert_eq!(watcher.sent(dir.path())?, 1);
+        }
+        Ok(())
+    }
+
     /// An event waits for its allowance, and the board is sealed before the retry
     /// ends. The retry evaluates the rule that reads the board too, and cannot read
     /// it. If the board `changes`, that is because its writer has the turn, and the
@@ -18736,6 +19022,198 @@ export const Relay=pattern((s:PatternState<State>)=>{
             shared.catalog.watching_rules(board.id)?,
             [watcher.id].into()
         );
+        Ok(())
+    }
+
+    /// Shows the title of a card, or of the card behind another instance of this
+    /// pattern.
+    const TITLE: &str = r#"
+import {pattern,handler,isUnavailable,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+interface State {card?:Card}
+const connect=handler<{card:Card},State>(({card},s)=>{s.card=card;});
+export const Page=pattern((s:PatternState<State>)=>{
+ const {card}=s;
+ const title=card===undefined||isUnavailable(card.title)?"Nothing here":card.title;
+ return {title,connect:connect(s),[UI]:<p>{title}</p>};
+});"#;
+
+    const NOTE: &str = r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+export const Note=pattern((s:PatternState<{title:Default<string,"Hello">}>)=>({title:s.title}));"#;
+
+    /// What a page meets before it can show the title.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Closed {
+        /// The gate refuses the space of the note while the page opens.
+        Sealed,
+        /// The gate refuses it before the open page shows a new reference to it.
+        Connected,
+        /// The space is closed after a failure. It opens after the page has read
+        /// it and before the page follows it.
+        Fenced,
+        /// The space is closed after a failure, and is evicted then. It opens when
+        /// somebody reads it.
+        Evicted,
+    }
+
+    /// Waits until every refresh has ended. The tasks that follow a gate go on.
+    async fn refreshes_rest(shared: &Shared) {
+        while shared.tasks.len() > shared.followed.lock().unwrap().len() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The page reads a note through two other spaces, and the space of the note is
+    /// closed at first. Only that space opens again, and nothing changes in it.
+    async fn page_before_its_title(closed: Closed) -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(LocationGate::default());
+        let policy = super::super::CreationPolicy {
+            default: Some(4),
+            ..Default::default()
+        };
+        let directory = super::super::Directory::gated(dir.path(), policy, Some(gate.clone()))?;
+        let mut path = vec![];
+        for (seed, code) in [(3, TITLE), (9, TITLE), (10, TITLE), (11, NOTE)] {
+            let key = SigningKey::from_seed(&[seed; 32]);
+            let did = crate::auth::did(&key.did().digest());
+            gate.table.open(&did, 1);
+            path.push(RuleSpace::install_seeded(&directory, &peer, seed, code, |_| {}).await?);
+        }
+        let shared = &directory.shared;
+        let (page, note) = (&path[0], &path[3]);
+        let connect = async |n: usize| {
+            let mut turn = shared.turn(path[n].id).await.unwrap();
+            let to = Some(&path[n + 1]);
+            path[n].act(shared, &mut turn, (n as u8 + 1, &peer), "connect", to)
+        };
+        let later = closed == Closed::Connected;
+        for n in 0..if later { 2 } else { 3 } {
+            connect(n).await?;
+        }
+        let did = crate::auth::did(&note.id);
+        if closed == Closed::Sealed {
+            gate.table.seal(&did);
+        } else if matches!(closed, Closed::Fenced | Closed::Evicted) {
+            // It would open again on its own after a moment.
+            shared
+                .hold_fences
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut turn = shared.turn(note.id).await.unwrap();
+            turn.slot.fence(&std::fmt::Error);
+        }
+        while output.try_recv().is_ok() {}
+
+        let mut turn = shared.turn(page.id).await.unwrap();
+        turn.slot.wake(shared, page.id)?;
+        peer.ids.lock().unwrap().sent(page.id, page.instance);
+        let view = crate::http::root_view(&page.plan).unwrap().0;
+        let first = open_view(
+            shared,
+            &mut turn,
+            &peer,
+            &mut output,
+            page.instance,
+            view,
+            1,
+        )?;
+        assert!(!bytes_have_text(&first, "Hello"));
+        if closed == Closed::Fenced {
+            shared.reopen_fenced(shared.turn(note.id).await.unwrap());
+        }
+        shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
+        if later {
+            // The page waits for its turn until the space is sealed.
+            connect(2).await?;
+            gate.table.seal(&did);
+        }
+        drop(turn);
+        let limit = std::time::Duration::from_secs(30);
+        if closed != Closed::Fenced {
+            tokio::time::timeout(limit, refreshes_rest(shared))
+                .await
+                .map_err(|_| "The refreshes did not end")?;
+            if closed == Closed::Evicted {
+                gate.table.seal(&did);
+                shared.evict(note.id).await?;
+                assert!(shared.heads.get(note.id).is_none());
+            }
+            gate.table.open(&did, 2);
+        }
+        let title = async { while !bytes_have_text(&output.recv().await.unwrap().0, "Hello") {} };
+        tokio::time::timeout(limit, title).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_page_follows_a_space_that_was_sealed_when_the_page_opened() -> HostResult<()> {
+        page_before_its_title(Closed::Sealed).await
+    }
+
+    #[tokio::test]
+    async fn a_page_follows_a_sealed_space_behind_a_new_reference() -> HostResult<()> {
+        page_before_its_title(Closed::Connected).await
+    }
+
+    #[tokio::test]
+    async fn a_page_sees_a_space_that_opened_before_the_page_followed_it() -> HostResult<()> {
+        page_before_its_title(Closed::Fenced).await
+    }
+
+    #[tokio::test]
+    async fn a_page_reads_a_space_again_that_was_evicted_after_a_failure() -> HostResult<()> {
+        page_before_its_title(Closed::Evicted).await
+    }
+
+    /// Two people have the same page open, and each has a reference of their own to
+    /// a note in another space. Both spaces are sealed, and one turn evaluates both
+    /// pages.
+    #[tokio::test]
+    async fn a_page_does_not_follow_what_another_page_waits_for() -> HostResult<()> {
+        let code = TITLE
+            .replace("type InstanceRef}", "type InstanceRef,type PerUser}")
+            .replace("card?:Card", "card?:PerUser<Card>");
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_a, first, first_output) = connect(&host);
+        let (_b, second, second_output) = connect_as(&host, AuthorityCase::Direct, 5);
+        let dir = tempfile::tempdir()?;
+        let (directory, gate) = open_gated(dir.path())?;
+        let shared = &directory.shared;
+        let page = RuleSpace::install(&directory, &first, &code, |_| {}).await?;
+        let member = commonfabric_core_store::members::Subject::Principal(second.session.principal);
+        page.admit(dir.path(), &[(member, Role::Writer)])?;
+        let view = crate::http::root_view(&page.plan).unwrap().0;
+        let mut turn = shared.turn(page.id).await.unwrap();
+        turn.slot.wake(shared, page.id)?;
+        let mut waits = vec![];
+        for (n, peer, mut output) in [(1, &first, first_output), (2, &second, second_output)] {
+            let seed = 8 + n;
+            let name = crate::auth::did(&SigningKey::from_seed(&[seed; 32]).did().digest());
+            gate.table.open(&name, 1);
+            let note = RuleSpace::install_seeded(&directory, peer, seed, NOTE, |_| {}).await?;
+            page.act(shared, &mut turn, (n, peer), "connect", Some(&note))?;
+            gate.table.seal(&name);
+            while output.try_recv().is_ok() {}
+            peer.ids.lock().unwrap().sent(page.id, page.instance);
+            let shown = open_view(shared, &mut turn, peer, &mut output, page.instance, view, 1)?;
+            assert!(bytes_have_text(&shown, "Nothing here"));
+            shared.finish_sources(turn.slot.live.as_mut().unwrap())?;
+            waits.push((note.id, peer.id, output));
+        }
+        let notes = waits.iter().map(|(note, ..)| *note).collect();
+        turn.slot.update(|live| {
+            let mut live = live.refresh_home(notes, &shared.policy)?;
+            shared.finish_sources(&mut live)?;
+            Ok(live)
+        })?;
+        let watchers = shared.watchers.lock().unwrap();
+        for (note, peer, ..) in &waits {
+            let pages = watchers[note].keys().collect::<Vec<_>>();
+            assert_eq!(pages, [&(page.id, *peer)]);
+        }
         Ok(())
     }
 

@@ -1,9 +1,10 @@
 //! One anonymous GET. The checked socket carries the original host's TLS
 //! identity and Host header. Dropping the future drops the connection.
-//! `get` is the fetch of a page for a model, which admits text alone.
-//! `read` is a provider's own request to an address its settings name.
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+};
 
 use http_body_util::{BodyExt, Empty};
 use hyper::{
@@ -19,26 +20,18 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, client::Resumption, pki_types::ServerName},
 };
 
-use crate::{Error, network::Network};
+use crate::{
+    Error, Reach, Rules,
+    network::{self, Hold, Network},
+};
 
 pub(crate) enum Reply {
     Redirect(String),
     Body {
         status: u16,
         media: String,
-        text: String,
+        bytes: Vec<u8>,
     },
-}
-
-fn json_media(media: &str) -> bool {
-    media
-        .strip_prefix("application/")
-        .and_then(|s| s.strip_suffix("+json"))
-        .is_some_and(|s| {
-            (1..=120).contains(&s.len())
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&c))
-        })
 }
 
 fn single(headers: &HeaderMap, key: HeaderName) -> Result<&str, Error> {
@@ -61,10 +54,27 @@ struct Received {
     bytes: Vec<u8>,
 }
 
-/// Whether the content arrives as it was sent, with no encoding to undo.
-fn plain(headers: &HeaderMap) -> Result<bool, Error> {
-    Ok(!headers.contains_key(header::CONTENT_ENCODING)
-        || single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity"))
+/// The declared media type, or an empty one if the response declares none.
+fn media(headers: &HeaderMap) -> Result<String, Error> {
+    if !headers.contains_key(header::CONTENT_TYPE) {
+        return Ok(String::new());
+    }
+    let media = single(headers, header::CONTENT_TYPE)?;
+    Ok(media.split(';').next().unwrap().trim().to_ascii_lowercase())
+}
+
+/// Refuses content that arrives in an encoding that would have to be undone.
+fn plain(headers: &HeaderMap) -> Result<(), Error> {
+    if headers.contains_key(header::CONTENT_ENCODING)
+        && !single(headers, header::CONTENT_ENCODING)?.eq_ignore_ascii_case("identity")
+    {
+        return Err(Error::Type);
+    }
+    Ok(())
+}
+
+fn redirects(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
 /// Sends one request. `admit` reads the head of the response before any of
@@ -138,29 +148,6 @@ async fn exchange(
     }
 }
 
-fn redirects(status: u16) -> bool {
-    matches!(status, 301 | 302 | 303 | 307 | 308)
-}
-
-fn media(headers: &HeaderMap) -> Result<String, Error> {
-    Ok(single(headers, header::CONTENT_TYPE)?
-        .split(';')
-        .next()
-        .unwrap()
-        .trim()
-        .to_ascii_lowercase())
-}
-
-/// Whether a response holds text a model may be shown.
-fn textual(headers: &HeaderMap) -> Result<bool, Error> {
-    let media = media(headers)?;
-    Ok((matches!(
-        media.as_str(),
-        "text/plain" | "text/html" | "text/markdown" | "application/xhtml+xml" | "application/json"
-    ) || json_media(&media))
-        && plain(headers)?)
-}
-
 /// Returns the TLS configuration shared by anonymous HTTPS requests.
 fn tls_config() -> Result<Arc<ClientConfig>, Error> {
     static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -182,60 +169,75 @@ fn tls_config() -> Result<Arc<ClientConfig>, Error> {
     Ok(config.clone())
 }
 
-pub(crate) async fn get(network: &impl Network, url: &str, max: usize) -> Result<Reply, Error> {
-    let received = request(network, url, &[], max, |status, headers| {
-        if redirects(status) {
-            return Ok(false);
-        }
-        textual(headers)?.then_some(true).ok_or(Error::Type)
-    })
+pub(crate) async fn get(network: &dyn Network, url: &str, rules: &Rules) -> Result<Reply, Error> {
+    let agent = rules.agent.map(|agent| (header::USER_AGENT, agent));
+    let received = request(
+        network,
+        url,
+        Reach::Internet,
+        agent.as_slice(),
+        rules.max,
+        rules.hold.clone(),
+        |status, headers| {
+            if redirects(status) {
+                return Ok(false);
+            }
+            (rules.accepts)(status, &media(headers)?)?;
+            plain(headers)?;
+            Ok(true)
+        },
+    )
     .await?;
     if redirects(received.status) {
         return Ok(Reply::Redirect(
             single(&received.headers, header::LOCATION)?.to_owned(),
         ));
     }
-    let text = String::from_utf8(received.bytes).map_err(|_| Error::Type)?;
-    if text.contains('\0') {
-        return Err(Error::Type);
-    }
     Ok(Reply::Body {
         status: received.status,
         media: media(&received.headers)?,
-        text,
+        bytes: received.bytes,
     })
 }
 
-/// Reads `url` for a provider whose settings name its host. A redirect is a
-/// response like any other and is never followed. Only a status of 200 has a
-/// body here, since an error's body may be larger than `max` and would hide
-/// the status. The bytes are returned as they arrived.
+/// Sends the request of [`crate::read`], whose caller has checked the scheme.
 pub(crate) async fn read(
-    network: &impl Network,
+    network: &dyn Network,
     url: &str,
+    agent: &'static str,
     accept: &'static str,
     max: usize,
+    reach: Reach,
 ) -> Result<(u16, Vec<u8>), Error> {
-    let extra = [
-        (header::ACCEPT, accept),
-        // Some public APIs refuse a request that names no client.
-        (header::USER_AGENT, "cf-harness"),
-    ];
-    let received = request(network, url, &extra, max, |status, headers| {
-        if status != 200 {
-            return Ok(false);
-        }
-        plain(headers)?.then_some(true).ok_or(Error::Type)
-    })
+    let extra = [(header::ACCEPT, accept), (header::USER_AGENT, agent)];
+    let received = request(
+        network,
+        url,
+        reach,
+        &extra,
+        max,
+        Arc::new(()),
+        |status, headers| {
+            // An error's body may be larger than `max` and would hide the status.
+            if status != 200 {
+                return Ok(false);
+            }
+            plain(headers)?;
+            Ok(true)
+        },
+    )
     .await?;
     Ok((received.status, received.bytes))
 }
 
+/// Dials the one address that `reach` allows for the host of `url`.
 async fn request(
-    network: &impl Network,
+    network: &dyn Network,
     url: &str,
+    reach: Reach,
     extra: &[(HeaderName, &'static str)],
     max: usize,
+    hold: Hold,
     admit: impl Fn(u16, &HeaderMap) -> Result<bool, Error>,
 ) -> Result<Received, Error> {
     let uri: Uri = url.parse().map_err(|_| Error::Blocked)?;
@@ -270,7 +272,12 @@ async fn request(
         return Err(Error::Blocked);
     }
     let port = authority.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let address = network.address(&host, port).await?;
+    let address = match reach {
+        Reach::Internet => network::checked(network, &host, port, hold).await?,
+        // The literal address, so that no name is resolved.
+        Reach::Loopback if host == "127.0.0.1" => SocketAddr::from(([127, 0, 0, 1], port)),
+        Reach::Loopback => return Err(Error::Blocked),
+    };
     let stream = network.connect(address).await?;
     if tls {
         let server = ServerName::try_from(host).map_err(|_| Error::Blocked)?;

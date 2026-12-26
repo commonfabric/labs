@@ -5,6 +5,7 @@ import {
   type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
+  DirectoryBusy,
   interfaceView,
   newSpace,
   resolveSettled,
@@ -45,6 +46,7 @@ import {
 } from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
 import { endDismissal, resumeInterrupted } from "./space-act.ts";
+import { SAY_SO_MS } from "./waiting.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -394,6 +396,48 @@ export async function describeRunnable(
   }
 }
 
+/**
+ * Resolves an address. While the server cannot open its space, this asks again,
+ * for as long as `panel` is on the page. `panel` says so after `quietMs`, and
+ * `waited` is then called once.
+ */
+export async function resolveOpening(
+  panel: HTMLElement,
+  driver: Pick<RowDriver, "resolve">,
+  address: string,
+  waited: () => void = () => {},
+  quietMs = SAY_SO_MS,
+  signal?: AbortSignal,
+) {
+  const lines = [
+    element("h2", "This page is not available right now"),
+    element(
+      "p",
+      "The server cannot open its space. The page opens when it can.",
+    ),
+  ];
+  let said = false;
+  try {
+    while (true) {
+      try {
+        const result = await resolveSettled(driver, address, quietMs);
+        if (result.kind !== "unavailable") return result;
+      } catch (error) {
+        if (!(error instanceof DirectoryBusy)) throw error;
+      }
+      if (!panel.isConnected || signal?.aborted) {
+        throw new Error("Server unavailable");
+      }
+      if (said) continue;
+      said = true;
+      panel.append(...lines);
+      waited();
+    }
+  } finally {
+    for (const line of lines) line.remove();
+  }
+}
+
 /** How long a page stays empty before it says that it is loading. */
 const loadingDelay = 500;
 
@@ -629,6 +673,17 @@ async function drawPanels(
     }
   }
 
+  /** Reads everything around the page's own content once more. */
+  async function readAgain(connection: DeviceConnection, recordVisit: boolean) {
+    titles.disconnect();
+    currentLink = undefined;
+    clearSidebar();
+    await Promise.all([
+      showProposals(connection),
+      registeredSidebar(recordVisit),
+    ]);
+  }
+
   /** Returns whether recovery could have changed access to this address. */
   async function populateSidebar(recordVisit: boolean) {
     const [rows, messages] = [list, notices];
@@ -722,7 +777,9 @@ async function drawPanels(
         messages.append(line);
       }
     } catch (error) {
-      messages.append(element("p", String(error)));
+      messages.append(
+        element("p", error instanceof Error ? error.message : String(error)),
+      );
     }
     return pendingHere;
   }
@@ -730,22 +787,43 @@ async function drawPanels(
   const address = parseAddressStrict(state.address).entity
     ? state.address
     : root(did);
+  // The list of spaces can come first and wait for Home. The page then
+  // already says why nothing opens.
+  let waited = false;
+  const opening = new AbortController();
+  const opened = resolveOpening(
+    app,
+    driver,
+    address,
+    () => {
+      waited = true;
+    },
+    undefined,
+    opening.signal,
+  );
+  opened.catch(() => {});
   // Home recovery can retire its own engine. On other spaces, a pending
   // join can make an initially missing address accessible.
-  const initial = directoryFirst
-    ? undefined
-    : await resolveSettled(driver, address);
+  const initial = directoryFirst ? undefined : await opened;
   const deferSidebar = initial?.kind === "found";
-  if (!deferSidebar && !await registrationReady()) return;
+  if (!deferSidebar && !await registrationReady()) {
+    opening.abort();
+    return;
+  }
   const retry = !deferSidebar && await populateSidebar(false);
   if (state.panel === "members") {
+    opening.abort();
     await membersPanel(app, device, connection, did, directory);
     return;
   }
+  await opened;
   const result = initial && !retry
     ? initial
-    : await resolveSettled(driver, address);
-  if (result.kind === "unavailable") throw new Error("Server unavailable");
+    : await resolveOpening(app, driver, address);
+  if (waited && directoryFirst) {
+    // Everything around the page was read before its space opened.
+    readAgain(connection, false).catch((error) => notify(String(error)));
+  }
   if (result.kind === "notFound") {
     const reserved = await resolveSettled(
       driver,
@@ -818,13 +896,7 @@ async function drawPanels(
             ({ driver } = connection);
             recording = registration;
             inline?.retry();
-            titles.disconnect();
-            currentLink = undefined;
-            clearSidebar();
-            await Promise.all([
-              showProposals(connection),
-              registeredSidebar(deferSidebar),
-            ]);
+            await readAgain(connection, deferSidebar);
           },
         },
         async close() {

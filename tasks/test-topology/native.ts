@@ -72,8 +72,7 @@ const PARTS: readonly {
     packageDir: ".",
     scope: "patterns",
     tests: [
-      "patterns/showcase/iframe-guests.test.mts",
-      /^patterns\/showcase\/iframe-[^/]*\/[^/]*\.test\.mts$/,
+      /^patterns\/showcase\/.*\.test\.mts$/,
     ],
   },
 ];
