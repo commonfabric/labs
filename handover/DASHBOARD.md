@@ -1,13 +1,12 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 05:18 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `7189613415` (`#11483` merged!) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
+> **Last updated:** 2026-12-26 05:21 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `7189613415` (`#11483` merged!) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **W4 — Done:** `#11434` (`94047ed983`, **CI + Cubic green**) + **`#11535`** (`7bebedc045`, **CI + Cubic green**, regression proved). Both are in joint complete run `51931727427`.
-> - **W3 — Done:** **`#11400`** (`c1f913b27d`), **`#11402`** (`68ad010433`), **`#11511`** (`43bd839952`, WASM -357 B, 211/211 plans identical) — **all 3 CI + Cubic green, 0 open comments**, queued for the next joint complete run.
-> - **W5 — Running (PR opened):** **`#11534`** (`codex/sorted-window`, SIDE-532: 2,001 -> 1 row decoded) running CI & Cubic.
-> - **W1, W2 — Running:** `codex/typed-field-check` (W1), `#11393`/`#11387`/`#11389` (W2).
-> - **W6, W7 — Running:** `#11512` + `show-changes-at-once` Step 1 (W6), `#11490` + `#11351` + `#11509` (W7). Disk: 59 GB free.
+> - **W4 — Done:** `#11434` (`94047ed983`) + **`#11535`** (`7bebedc045`, branch-page privacy fix) — both **CI + Cubic green**, in joint complete run `51931727427`.
+> - **W3 — Done:** **`#11400`** (`c1f913b27d`), **`#11402`** (`68ad010433`), **`#11511`** (`43bd839952`, WASM -357 B, 211/211 plans identical) — all **CI + Cubic green**, queued for next complete run.
+> - **W5 — Done:** **`#11534`** (`codex/sorted-window`, `f9ba0bc2a2`, SIDE-532) — **2,001 -> 1 row** cold-open hydration (**2,001 -> 21** w/ 20 visible rows; WASM +191 B = 642,008 B), 158 server + 48 wire + 428 exec tests passed (normal & `CF_CHECK_LOADS=1`), `bench-pages` passed, CI running, 5.5 GB target removed.
+> - **Running (5 slots):** **W1** (`codex/typed-field-check`), **W2** (`#11393`/`#11387`/`#11389`), **W6** (`#11512` + `show-changes-at-once` Step 1), **W7** (`#11490`/`#11351`/`#11509`), **W8** (`#11294` + `#11187`/`#11301`/`#11398`).
 
 ---
 
@@ -375,7 +374,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
 | Indexed record lookups, kept lists, point-read `includes`, 27-page bench | **Merged** | `#11457`, `#11465`, `#11503`, `#11528` | O(1) lookups on record lists and reliable row-count regression tracking across 27 real patterns |
-| Selected row alongside sorted window (SIDE-532) | **PR Open (W5)** | `#11534` (`codex/sorted-window`) | Opening a master-detail page (`s.selected?.title`) decodes **1 row instead of 2,001** |
+| Selected row alongside sorted window (SIDE-532) | **PR Open — CI running (W5)** | `#11534` (`f9ba0bc2a2`) | Cold-open hydration: **2,001 -> 1 row** (**21** w/ 20 visible rows; **23** w/ off-window selection; WASM 642,008 B) |
 | Skip loading all lists on keystroke (`typed-field-check`) | **In Progress (W1)** | `codex/typed-field-check` | Cuts **86 ms off every typed character** in a 10,000-message room |
 | Evaluator steps + cheaper style check + repaint changed parts | **In Progress (W2)** | `#11393`, `#11387`, `#11389` | **15–26% fewer instructions** on every button press on the heaviest pages |
 | Wake spaces without decoding old sources / every stored plan | **In Progress (W3)** | `#11400`, `#11402` | Cold spaces open much faster without scanning historical save sources or unrelated plans |
