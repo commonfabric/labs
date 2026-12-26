@@ -53,8 +53,9 @@ impl Lower<'_, '_> {
         public.filter(|field| columns.contains(field)).collect()
     }
 
-    /// Whether a block shows its order. An instruction without a result can end
-    /// the function (VIEW-79), and then nobody gets what stands after it. A
+    /// Whether a block shows its order. An instruction that can leave the block,
+    /// or that has no result, can end the function (VIEW-79), and then nobody
+    /// gets what stands after it. A
     /// function can change a list that other instructions read, and nothing
     /// else in a view does (EFFECT-21).
     fn shows_order(&self, block: &Block) -> bool {
@@ -67,7 +68,8 @@ impl Lower<'_, '_> {
             _ => false,
         };
         block.instructions.iter().any(|ins| {
-            let ends = ins.result.is_none() && !matches!(ins.operation, Operation::LocalSet { .. });
+            let ends = ins.operation.may_leave_block()
+                || ins.result.is_none() && !matches!(ins.operation, Operation::LocalSet { .. });
             let mut inner = nested(&ins.operation)
                 .into_iter()
                 .flat_map(|block| &block.instructions);
@@ -128,17 +130,17 @@ impl Lower<'_, '_> {
     }
 }
 
-/// Whether an instruction uses a variable, acts, or can end the function.
+/// Whether an instruction uses a variable, or acts.
 fn depends_on_place(op: &Operation) -> bool {
     use Operation::*;
-    matches!(
-        op,
-        LocalGet { .. } | LocalSet { .. } | Embedding { .. } | Issue { .. } | Request { .. }
-    ) || nested(op).into_iter().any(|block| {
-        let mut inner = block.instructions.iter();
-        matches!(block.exit, Exit::Return { .. })
-            || inner.any(|ins| depends_on_place(&ins.operation))
-    })
+    let placed = |op: &Operation| {
+        matches!(
+            op,
+            LocalGet { .. } | LocalSet { .. } | Embedding { .. } | Issue { .. } | Request { .. }
+        )
+    };
+    let mut inner = nested(op).into_iter().flat_map(|block| &block.instructions);
+    placed(op) || inner.any(|ins| placed(&ins.operation))
 }
 
 /// Puts the instructions in `early` in front of the others, and gives each
