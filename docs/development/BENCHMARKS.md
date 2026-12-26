@@ -180,9 +180,9 @@ tab. The table lists these presses again, with the number of visitors.
 change. Compare "server" and "rows" with those of the same press without
 visitors: they show what a change costs the server for each open page. The page
 `long-list` shows 20 of 2,000 rows. Its press "Count for me" changes only a
-number of the person who presses. The server does not compute the visitors'
-pages again, and they receive no update, so this press should cost about the
-same with visitors as without them.
+number of the person who presses. The visitors receive no update, but the server
+still computes their pages again. So the difference between this press with and
+without visitors is the cost of pages that do not change.
 
 "Server" and "rows" come from the server's `CF_WORK_LOG`. The line of an event
 covers the time and the store reads from the start of the request until the
