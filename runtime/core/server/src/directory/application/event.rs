@@ -2589,7 +2589,11 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
-            if !projection.seeks.is_empty()
+            // The stored index does not have the changes of this batch. An edit
+            // writes one field of the pattern's own state, which no index covers,
+            // so this only guards against an edit of a row in a list.
+            let indexed = |relation| projection.seeks.keys().any(|&(r, _)| r == relation);
+            if rows.keys().any(|(key, _)| indexed(key.relation))
                 || !projection.borrowed.is_empty()
                 || !projection.external_fields.is_empty()
             {

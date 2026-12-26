@@ -1308,6 +1308,122 @@ fn assert_retry_window(dir: &Path, space: u8, key: &[u8], created: u64) {
     assert!(through >= created + 86_400_000);
 }
 
+// A person types in a field and then presses a button, whose handler looks a
+// row up by an index. The two events have one batch.
+#[tokio::test]
+async fn an_edit_and_an_event_that_uses_an_index_commit_together() {
+    const NOTES: &str = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface Note { name: string; count: number }
+interface State { title: Default<string,"">; notes: Default<Note[],[]> }
+const edit=handler<{value:string},State>(({value},s)=>{s.title=value;});
+const add=handler<{name:string},State>(({name},s)=>{s.notes.push({name,count:0});});
+const count=handler<{name:string},State>(({name},s)=>{
+  const found=s.notes.find((note)=>note.name===name);
+  if(found) found.count=found.count+1;
+});
+const countTitle=handler<void,State>((_,s)=>{
+  const found=s.notes.find((note)=>note.name===s.title);
+  if(found) found.count=found.count+1;
+});
+export const Notes=pattern((s:PatternState<State>)=>({
+  title:s.title,summary:s.title+": "+s.notes.map((note)=>`${note.name} ${note.count}`).join(),
+  edit:edit(s),add:add(s),count:count(s),countTitle:countTitle(s),
+}));
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    let Editor {
+        server,
+        mut owner,
+        target: space,
+        lock,
+        plan,
+        hash,
+    } = install_editor(tmp.path(), NOTES).await;
+    for name in ["count", "countTitle"] {
+        let verb = VerbId(lock.exports.active[&format!("verb:entry#Notes.{name}")]);
+        let mut handlers = plan.handlers.values();
+        let handler = handlers.find(|handler| handler.exported_verb == Some(verb));
+        let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(&plan, handler.unwrap());
+        assert_eq!(seeks.unwrap().len(), 1, "{name}");
+    }
+    let instance = instantiate(&mut owner, space, &lock, 2).await;
+    let (browser, session) = signed_socket(&server).await;
+    let summary = lock.views.active["entry#Notes.summary"];
+    let space = id(10).to_vec();
+    let (mut browser, _) =
+        socket::subscription(browser, space, instance.to_vec(), false, summary).await;
+    let text = |name: &str| arguments(&[(0, call::Value::text(&name.into()))].into()).unwrap();
+    let verb = |name: &str| wire::Target {
+        instance,
+        handler: lock.exports.active[&format!("verb:entry#Notes.{name}")],
+        owning_row: None,
+    };
+    let signer = key(1);
+    let mut last = 1u8;
+    let mut shown = vec![];
+    let mut send = async |verb: wire::Target, argument, edit: Option<(wire::Target, Vec<u8>)>| {
+        last += 2;
+        let burst = edit.map(|(target, coalesced_argument)| {
+            wire::SealedBurst::Replay(wire::ReplayBurst {
+                burst_id: [last; 16],
+                after_burst_id: None,
+                target,
+                plan_hash: hash,
+                created_at_ms: now(),
+                coalesced_argument,
+            })
+        });
+        let count = 1 + usize::from(burst.is_some());
+        let mut send = wire::Signed {
+            request_id: 90 + u32::from(last),
+            session_slot: session.session_slot,
+            space: key(10).public_key().to_vec(),
+            signature: vec![],
+            body: wire::Body::Invoke(wire::Invocation {
+                client_event_id: vec![last; 32],
+                event_seq: u64::from(last),
+                created_at_ms: now(),
+                branch: None,
+                action: wire::Action::Event(Box::new(wire::Event {
+                    target: verb,
+                    plan_hash: hash,
+                    arguments: argument,
+                    authority: wire::Authority::Ordinary,
+                    dependencies: vec![],
+                    session_scope_values: vec![],
+                    sealed_burst: burst,
+                    after_burst_id: None,
+                })),
+            }),
+        };
+        let payload = send.payload(session.session_anchor, None, sha256).unwrap();
+        send.signature = signer.try_sign_cose(&payload).unwrap().to_vec();
+        let reply = exchange(&mut browser, send.encode().unwrap()).await;
+        let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert_eq!(frame.outcomes.len(), count, "{frame:?}");
+        for outcome in &frame.outcomes {
+            assert!(
+                matches!(outcome.kind, Outcome::Committed { .. }),
+                "{frame:?}"
+            );
+        }
+        shown = reply;
+    };
+    send(verb("add"), text("milk"), None).await;
+    let edit = (verb("edit"), text("Shopping"));
+    send(verb("count"), text("milk"), Some(edit)).await;
+    // The lookup uses the title that came with the event, not the stored one.
+    let edit = (verb("edit"), text("milk"));
+    let nothing = arguments(&Default::default()).unwrap();
+    send(verb("countTitle"), nothing, Some(edit)).await;
+    let summary: Vec<_> = "milk: milk 2".encode_utf16().collect();
+    let summary: Vec<_> = summary.into_iter().flat_map(u16::to_le_bytes).collect();
+    assert!(shown.windows(summary.len()).any(|part| part == summary));
+    drop(browser);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn t_tgt_15_micro_burst_syncs_and_conn2_wire_bounds() {
     if !measure::child() {

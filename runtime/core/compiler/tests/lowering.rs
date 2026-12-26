@@ -3626,6 +3626,14 @@ fn distinct_implementations_export_the_same_mount_and_dispatch_contract() {
             .count(),
         2
     );
+    // No server makes these two instances.
+    let limits = app.diagnostics.iter().filter(|d| d.rule == "LANG-59");
+    let limits: Vec<_> = limits.map(|d| (&d.severity, d.message.as_str())).collect();
+    assert_eq!(limits.len(), 2, "{limits:?}");
+    for ((severity, message), child) in limits.into_iter().zip(["`note`", "`poll`"]) {
+        assert_eq!(*severity, Severity::Notice);
+        assert!(message.contains(child), "{message}");
+    }
     let id = *plan.interface.requires.keys().next().unwrap();
     let adapter = child_plan(&app, "Adapter");
     let reader = verify_plan(&adapter).unwrap();

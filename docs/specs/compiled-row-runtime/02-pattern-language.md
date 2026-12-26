@@ -928,7 +928,10 @@ ends.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
-  and write the same field.
+  and write the same field. A page can also pass an instance that it applies
+  itself, as `note` in `const note = Note({})` and `<Card item={note} />`.
+  No server makes that instance yet, so a server cannot open such a page,
+  and the compiler says so in a notice.
 - **LANG-60.** An input may be typed as a function from parameters to rows.
   The caller passes a closure over its own collections, such as
   `(route) => orders.filter((o) => o.route === route)`. The recipient calls
