@@ -3138,11 +3138,24 @@ impl Bindings for BrowserBindings {
         )?;
         let labels = &mut projection.dictionary;
         let (session, _) = checked(policy.session(&browser(&self.connections, actor), 0, labels))?;
+        // An argument can name a row of a list that the event states.
+        let public = labels.public();
+        let lists = commonfabric_core_abi::Core::tab_values(
+            &message.session_values,
+            &public,
+            &Default::default(),
+        )
+        .map(|values| values.lists)
+        .unwrap_or_default();
+        let mut stated = std::borrow::Cow::Borrowed(&projection.world);
+        if !lists.is_empty() {
+            client::tab_lists::state_lists(stated.to_mut(), &lists, &session, &public);
+        }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let evaluator = Evaluator::new(
             &verified,
-            &projection.world,
+            &stated,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,

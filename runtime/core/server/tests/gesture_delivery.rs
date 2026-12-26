@@ -27,6 +27,8 @@ mod new_rows;
 mod private_conditions;
 #[path = "gesture_delivery/reviewed_arguments.rs"]
 mod reviewed_arguments;
+#[path = "gesture_delivery/shown_tab_lists.rs"]
+mod shown_tab_lists;
 #[path = "gesture_delivery/tab_lists.rs"]
 mod tab_lists;
 

@@ -624,6 +624,9 @@ impl<'a> Lower<'a, '_> {
                     return Err(self.plan_error(&f.file, e.span(), format!("{problem}.")));
                 }
                 let relation = self.state[&source].relation;
+                if self.plan.relations[&relation].scope == Scope::PerSession {
+                    self.notice(&f.file, e.span(), TAB_LIST, &empty_tab_list(&source));
+                }
                 let row_type = self.plan.relations[&relation].row_type;
                 self.ty(TypeDef::Reference {
                     kind: RefKind::Collection { row_type },

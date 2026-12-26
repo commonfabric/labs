@@ -2577,6 +2577,33 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    /// Tells the author that the server computes these rows because they read
+    /// stored values, and that it finds a list of the tab empty (CLIENT-142).
+    fn notice_tab_list(&mut self, file: &str, span: Span, inputs: &Set<ViewInput>) {
+        let of_tab =
+            |relation: &RelationId| self.plan.relations[relation].scope == Scope::PerSession;
+        let read = |slot: &Slot| {
+            let relation = slot.relation;
+            slot.field.is_none() && inputs.contains(&ViewInput::Relation { relation })
+        };
+        let Some(name) = (self.state.iter())
+            .find(|(_, slot)| of_tab(&slot.relation) && read(slot))
+            .map(|(name, _)| name.clone())
+        else {
+            return;
+        };
+        let stored = inputs.iter().any(|input| match input {
+            ViewInput::Relation { relation } => !of_tab(relation),
+            ViewInput::Binding { input } => {
+                (self.state.values()).any(|slot| slot.input == *input && !of_tab(&slot.relation))
+            }
+            _ => false,
+        });
+        if stored {
+            self.notice(file, span, TAB_LIST, &empty_tab_list(&name));
+        }
+    }
+
     pub(super) fn list(
         &mut self,
         f: &mut Frame,
@@ -2705,6 +2732,7 @@ impl<'a> Lower<'a, '_> {
             from: NodeId(from as u32),
         };
         let inputs = pipe.inputs;
+        self.notice_tab_list(&f.file, c.span, &inputs);
         self.plan.views.insert(
             view,
             ViewDef {

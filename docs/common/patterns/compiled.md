@@ -1251,9 +1251,24 @@ with a value that not everybody may read, or stores a reference to a row of the
 list. Store the texts and numbers of the row instead. If a handler reads a
 stored value as well, as in `s.count = s.count + 1`, the page can lose what the
 handler changes in the list. Change the list in a handler that reads no stored
-value. A page cannot show a `PerSession` list of objects yet: in a view it has
-no rows, and its length is 0. Keep a list that people need to see in a `PerUser`
-field.
+value.
+
+A view shows such a list with `map`, `filter` and `length`, as it shows a stored
+one. The rows are only in the browser, and the server computes what reads stored
+values. An expression that needs both, such as
+`s.lines.length + s.topics.length`, `s.count + s.lines.length` for a stored
+`count`, or
+`s.lines.map((line) => s.topics.find((topic) => topic.title === line.text))`,
+therefore finds the list of the tab empty. Write two expressions, as in
+`{s.lines.length} lines and {s.topics.length} topics`, or copy the stored texts
+into the row when a handler adds it. The list is empty too in a row that a view
+draws for a stored one, and in an embedded pattern that gets it as an input. An
+embedded pattern can show a `PerSession` list of its own. In a view that also
+reads stored rows, a list with one row that cannot be computed shows no rows,
+and `isUnavailable` does not report it. The compiler has a notice (CLIENT-142)
+for a list drawn from both kinds of rows and for a list that an embedded pattern
+gets as an input, and not for the other cases. For all of them, keep the list in
+a `PerUser` field.
 
 A field of a list row can have its own scope, as in
 `items: Default<{ name: string; mine: PerUser<Default<string, "">> }[], []>`. A

@@ -33,12 +33,102 @@ pub struct TabValues {
 }
 
 /// Whether `relation` is a list of the tab, and not the row of its own fields.
-fn is_list(plan: &ExecutablePlan, policy: &BrowserPolicy, relation: RelationId) -> bool {
+pub(super) fn is_list(plan: &ExecutablePlan, policy: &BrowserPolicy, relation: RelationId) -> bool {
     plan.relations.get(&relation).is_some_and(|def| {
         def.scope == Scope::PerSession
             && !def.presence()
             && !policy.inputs.values().any(|own| own.relation == relation)
     })
+}
+
+/// Whether the query reads a list of the tab.
+pub(super) fn reads_list(plan: &ExecutablePlan, policy: &BrowserPolicy, query: &QueryDef) -> bool {
+    query.inputs.iter().any(|input| {
+        matches!(input, ViewInput::Relation { relation } if is_list(plan, policy, *relation))
+    })
+}
+
+/// Puts the expressions that read a list of the tab over the server's result,
+/// which was computed without the rows. An expression that also needs a stored
+/// value which the page does not hold keeps the server's result.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(super) fn show(
+    evaluator: &Evaluator,
+    policy: &BrowserPolicy,
+    outputs: &mut views::Delivered,
+    labels: &mut LabelDictionary,
+) {
+    let plan = evaluator.plan().executable();
+    let mut worlds: Option<[World; 2]> = None;
+    for ((id, window), output) in outputs.iter_mut() {
+        let query = &plan.queries[id];
+        // A result that failed on the server stays as it is.
+        let Ok(output) = output else { continue };
+        let [shown] = &mut output.rows[..] else {
+            continue;
+        };
+        if *window != 0 || !reads_list(plan, policy, query) {
+            continue;
+        }
+        // What fails in the second world, and not in the first, needs a list.
+        let worlds = worlds.get_or_insert_with(|| {
+            [true, false].map(|lists| {
+                let mut world = evaluator.world.clone();
+                let held = |relation: RelationId| {
+                    lists && is_list(plan, policy, relation)
+                        || policy.inputs.values().any(|own| own.relation == relation)
+                };
+                world.existence.retain(|&relation, _| held(relation));
+                world.field_labels.retain(|key, _| held(key.0));
+                world
+            })
+        });
+        let run = |world, labels: &mut LabelDictionary| {
+            Evaluator {
+                partial: true,
+                ..Evaluator::new(
+                    evaluator.plan(),
+                    world,
+                    evaluator.session,
+                    evaluator.identity,
+                    evaluator.bindings,
+                    evaluator.writer_authority,
+                )
+            }
+            .as_view()
+            .query(*id, &[], labels, BUDGET, &mut Default::default())
+            .ok()
+            .filter(|output| output.rows.len() == 1)
+        };
+        let [with, without] = &*worlds;
+        let Some(with) = run(with, labels) else {
+            continue;
+        };
+        let without = run(without, labels);
+        let own = &with.rows[0].record;
+        let (Value::Record(fields), Value::Record(own_fields)) =
+            (&*shown.record.value, &*own.value)
+        else {
+            continue;
+        };
+        // What the query read outside a field restricts its readers too.
+        let Ok(around) = labels.join_ids(&with.existence, &own.label) else {
+            continue;
+        };
+        let mut fields = fields.clone();
+        for (field, value) in own_fields {
+            let lacks = without.as_ref().is_none_or(|output| {
+                (output.rows[0].field(FieldId(*field))).map_or(true, Datum::has_failure)
+            });
+            if lacks
+                && !value.has_failure()
+                && let Ok(label) = labels.join_ids(&value.label, &around)
+            {
+                fields.insert(*field, Datum::new((*value.value).clone(), label));
+            }
+        }
+        shown.record = Datum::new(Value::Record(fields), shown.record.label.clone());
+    }
 }
 
 /// Adds the relations of the rows that `value` names.
@@ -52,16 +142,17 @@ fn relations(value: &Datum, named: &mut Vec<RelationId>) {
 }
 
 /// Collects the lists that a handler can read, and the lists of the rows that
-/// the tab's fields in `observed` name. The fields of their rows leave
-/// `declared`, and the reads of them join `observed`.
+/// its `arguments` or the tab's fields in `observed` name. The fields of their
+/// rows leave `declared`, and the reads of them join `observed`.
 ///
 /// The message has no labels. A list with a value that is not public therefore
 /// stays in the browser, and the server refuses a handler that reads it.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-pub(super) fn collect(
+pub(super) fn collect<'a>(
     evaluator: &Evaluator,
     policy: &BrowserPolicy,
     handler: Option<HandlerId>,
+    arguments: impl Iterator<Item = &'a Datum>,
     declared: &mut PlanKeys<FieldUse>,
     observed: &mut Observations,
     labels: &mut LabelDictionary,
@@ -79,6 +170,7 @@ pub(super) fn collect(
     if let Some(def) = handler.and_then(|id| plan.handlers.get(&id)) {
         pending.extend(&def.effects.reads.relations);
     }
+    arguments.for_each(|value| relations(value, &mut pending));
     for value in observed.fields.values() {
         relations(value, &mut pending);
     }

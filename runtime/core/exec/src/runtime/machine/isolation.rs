@@ -13,8 +13,11 @@ impl Machine<'_, '_, '_> {
     /// failure ends at a result.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn isolate(&mut self, stack: &mut Vec<Frame<'_>>, failure: Failure) -> Step<()> {
-        let Some(reason) = failure.reason() else {
-            return Err(failure);
+        let missing = self.environment.partial && !failure.is_limit();
+        let reason = match failure.reason() {
+            Some(reason) => reason,
+            None if missing => UnavailableReason::Error,
+            None => return Err(failure),
         };
         // What follows in this function depends on where the work stopped.
         self.branch_on()?;
@@ -86,6 +89,9 @@ impl Machine<'_, '_, '_> {
     /// (VIEW-81). It then runs without the value, and fails where it needs it.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn guards(&mut self, function: FunctionId, parameter: usize) -> Step<bool> {
+        if self.environment.partial {
+            return Ok(false);
+        }
         let mut held = vec![false; parameter];
         held.push(true);
         let mut guards = Guards {

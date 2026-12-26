@@ -1910,8 +1910,9 @@ pub(super) fn needs_empty_room(
     })
 }
 
-/// Keep the checked projection only where a local query lacks inputs.
-/// Its room observations must still match at the time of painting.
+/// Keep the checked projection of a query that reads a room or a list of the
+/// tab only where a local query lacks inputs. Its room observations must still
+/// match at the time of painting.
 pub(super) fn projected_rooms(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
@@ -1921,13 +1922,15 @@ pub(super) fn projected_rooms(
     outputs.retain(|(id, _), _| {
         let query = &plan.queries[id];
         let fields = query.presence_fields(plan);
-        if fields.is_empty() {
+        if fields.is_empty() && !tab_lists::reads_list(plan, policy, query) {
             return true;
         }
         if local_inputs(plan, policy, query) {
             return false;
         }
-        guarded.insert(*id, fields);
+        if !fields.is_empty() {
+            guarded.insert(*id, fields);
+        }
         true
     });
     guarded

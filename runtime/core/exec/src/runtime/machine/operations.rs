@@ -589,6 +589,7 @@ impl Machine<'_, '_, '_> {
                         Value::Array(list.rows.iter().map(|(_, row)| row.clone()).collect())
                     }
                     Err(_) if self.handler.is_some() => return Err(Failure::read_refused()),
+                    Err(_) if self.environment.partial => return Err(Failure::unavailable()),
                     Err(reason) => Value::Reason(reason),
                 }
             }
@@ -601,6 +602,9 @@ impl Machine<'_, '_, '_> {
                     && let [value] = arguments.as_slice()
                     && matches!(*self.datum(frame.slot(*value)?)?.value, Value::Reason(_))
                 {
+                    if self.environment.partial {
+                        return Err(Failure::unavailable());
+                    }
                     self.branch_on()?;
                     self.charge(1)?;
                     return self.immutable_result(Value::Bool(true));
@@ -611,6 +615,7 @@ impl Machine<'_, '_, '_> {
                 let (arguments, unspent) = match self.inspected_args(frame, *op, arguments) {
                     Err(Failure(kind))
                         if *op == LibraryOpId::UNAVAILABLE
+                            && !self.environment.partial
                             && matches!(*kind, FailureKind::Unavailable) =>
                     {
                         self.branch_on()?;
@@ -912,6 +917,7 @@ impl Machine<'_, '_, '_> {
                 self.operand(&label)?;
                 match role {
                     Some(role) => crate::runtime::membership::role_value(role),
+                    None if self.environment.partial => return Err(Failure::unavailable()),
                     None => Value::Reason(UnavailableReason::Refused),
                 }
             }
@@ -1433,6 +1439,9 @@ impl Machine<'_, '_, '_> {
         calls: usize,
     ) -> Step<Slot> {
         let argument = self.datum(root.slot(ValueId(input.0))?)?;
+        if self.environment.partial {
+            self.available(argument.clone())?;
+        }
         let reason = if matches!(*argument.value, Value::Reason(_)) {
             Some(argument)
         } else if self.plan.functions[root.function.0 as usize].kind == FunctionKind::Handler

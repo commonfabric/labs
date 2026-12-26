@@ -73,6 +73,15 @@ impl Failure {
         }
     }
 
+    /// Whether the run reached a bound, so that no more of it may follow.
+    fn is_limit(&self) -> bool {
+        use RunFault::{CallDepth, FuelExhausted, ResourceLimit};
+        matches!(
+            &*self.0,
+            FailureKind::Bound(..) | FailureKind::Run(CallDepth | FuelExhausted | ResourceLimit)
+        )
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn policy_unavailable() -> Self {
         RunFault::PolicyUnavailable.into()
