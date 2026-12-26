@@ -229,6 +229,19 @@ fn a_home_in_use_takes_an_update_that_rewrites_its_private_rows() {
     assert!(rows.contains_key(&runs), "{rows:?}");
 }
 
+#[test]
+fn proposals_with_a_stored_row_takes_an_update() {
+    let mut modules = PROPOSALS.request.modules.clone();
+    let source = modules.get_mut("main.tsx").unwrap();
+    *source = source.replace("Agent proposals", "Offers from agents");
+    let earlier = version(&PROPOSALS, modules);
+    assert_eq!(update(&earlier, &PROPOSALS), "updated");
+    let (result, rows) = follow(&earlier, &PROPOSALS);
+    assert_eq!(result, "updated");
+    let proposals = earlier.compiled.updated_lock.relations.active["entry#Proposals.proposals"];
+    assert_eq!(rows.get(&proposals), Some(&1), "{rows:?}");
+}
+
 /// The task sets both variables. It reads the line that this prints for each
 /// pattern.
 #[test]
@@ -247,6 +260,11 @@ fn the_versions_of_the_base_commit_are_updated() {
                 saved if saved == "updated" => {
                     let (result, rows) = follow(&earlier, pattern);
                     println!("{dir}: {} relations had rows", rows.len());
+                    // An update of an instance without rows proves little.
+                    if rows.is_empty() {
+                        eprintln!("No rows for {dir}. Extend arguments() for its verbs.");
+                        complete = false;
+                    }
                     result
                 }
                 result => result,
@@ -306,7 +324,8 @@ fn follow(earlier: &Pattern, pattern: &Pattern) -> (String, BTreeMap<u32, usize>
     let s = Server::start(root, &cli);
     let catalog = format!("cf://{}/{}", &s.origin[5..], did(9));
     let lineage = hex::encode(pattern.plan.header.lineage.0);
-    let space = s.call(1, &["create"])["address"]
+    // Only a person's own space takes proposals.
+    let space = s.call(1, &["create", "--home"])["address"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -392,6 +411,8 @@ fn arguments(event: &Value) -> Option<Value> {
     }
     let fields = event["record"].as_array()?.iter().map(|field| {
         let value = match field["type"].as_str()? {
+            // A proposal names the key that signs the session.
+            "string" if field["name"] == "delegate" => json!(did(1)),
             "string" => json!("used"),
             "number" | "int" => json!(1),
             "bool" => json!(true),
