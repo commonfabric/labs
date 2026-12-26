@@ -6,6 +6,12 @@ Run `bin/cf dev` from the repository root to serve the application.
 [browser test](test/row-shell-browser.test.ts) exercises device linking, an
 action and a reload against a local server.
 
+The oldest browsers that open a page are Safari 26.0 and the web views of macOS
+26.0 and iOS 26.0, the oldest systems that the Weaver app installs on. The build
+refuses a program with syntax that they lack, such as a `using` declaration
+([syntax.ts](../client/src/boot/syntax.ts)). It does not find a function or an
+object that they lack.
+
 If you reload while linking a device, Home may have recorded its delegation
 before the browser received the receipt. When Home reports a duplicate ID, the
 shell confirms registration only if Home lists the exact signed delegation and
@@ -51,7 +57,9 @@ scripts from the server and the two inline scripts of
 [public/index.html](public/index.html), which it hashes when it loads the build.
 An inline script or an event-handler attribute added anywhere else does not run,
 and neither does a script from another origin or a `blob:` location. Import a
-new script from the build's files. The policy is in
+new script from the build's files. Pictures and media load from the server or
+from a `data:` or `blob:` location, and the background of a map loads from
+OpenStreetMap. The policy is in
 [page_policy.rs](../core/server/src/page_policy.rs). The shell draws each guest
 frame inside the document the server serves at `/.guest`, because a guest
 embedded directly would run under the shell's policy, which refuses its script.

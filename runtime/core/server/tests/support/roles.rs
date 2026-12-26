@@ -194,13 +194,18 @@ export const Page = pattern((s: PatternState<State>) => ({
 
 /// A session of an agent that may only read for `person`. It is sent private
 /// values, or only what everyone may read.
-async fn agent(server: &Server, person: u8, private: bool) -> Socket {
-    let start = now() / 1000 * 1000;
+pub(super) async fn agent(server: &Server, person: u8, private: bool) -> Socket {
     let scope = Scope {
         role: Ceiling::Reader,
         reads: (!private).then(Vec::new),
         ..Scope::ALL
     };
+    agent_with(server, person, scope).await
+}
+
+/// A session of an agent with this part of the person's access.
+pub(super) async fn agent_with(server: &Server, person: u8, scope: Scope) -> Socket {
+    let start = now() / 1000 * 1000;
     let link = Delegation::issue(
         &key(person),
         key(7).did().clone(),

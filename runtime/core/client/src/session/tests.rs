@@ -2421,3 +2421,27 @@ async fn a_session_on_another_host_authenticates_the_deployment_authority() -> R
     assert_eq!(client.authority.to_string(), authority);
     Ok(())
 }
+
+/// The peer answers nothing, so only the bound lets through a further request.
+#[tokio::test]
+async fn a_session_leaves_room_in_the_mailbox_of_its_server() -> Result<()> {
+    let (client, _peer) = journal_session(Journal(Default::default())).await?;
+    let bytes =
+        ClientMessage::Unsubscribe(commonfabric_core_protocol::protocol::UnsubscribeMessage {
+            sub_id: 1,
+        })
+        .encode()?;
+    let mut waiting = Vec::new();
+    for id in 1..=routes::MAX_UNANSWERED as u32 {
+        waiting.push(
+            client
+                .start_request(Key::Request(id), bytes.clone(), false)
+                .await?,
+        );
+    }
+    let mut next = Box::pin(client.start_request(Key::Request(100), bytes.clone(), false));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    drop(waiting.pop());
+    next.await?;
+    Ok(())
+}

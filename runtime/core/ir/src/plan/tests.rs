@@ -3092,6 +3092,184 @@ fn an_instruction_reports_the_variables_that_its_blocks_assign() {
     }
 }
 
+/// `Writes::can_end` for an instruction that another one or two enclose.
+#[test]
+fn an_instruction_reports_whether_a_view_can_end_there() {
+    let types = [TypeDef::Array { element: TypeId(1) }, TypeDef::String];
+    let functions = [Function {
+        signature: TypeId(0),
+        kind: FunctionKind::Pure,
+        locals: vec![],
+        body: ends(Exit::Return { value: None }),
+        effects: EffectSummary::default(),
+        calls: PlanKeys::default(),
+        result_label: LabelExpr::Join { terms: vec![] },
+    }];
+    let ends_at = |result, operation: &Operation| {
+        let body = Block {
+            instructions: vec![Instruction {
+                result,
+                operation: operation.clone(),
+            }],
+            ..ends(Exit::Return { value: None })
+        };
+        Writes::of(&functions, &types, &body).can_end(&body.instructions[0])
+    };
+    let string = Some(TypeId(1));
+    let call = |result| Instruction {
+        result,
+        operation: Operation::Call {
+            function: FunctionId(0),
+            arguments: vec![],
+        },
+    };
+    let (local, value) = (LocalId(0), ValueId(0));
+    let set = || Instruction {
+        result: None,
+        operation: Operation::LocalSet { local, value },
+    };
+    let block = |instructions, exit| Block {
+        instructions,
+        ..ends(exit)
+    };
+    let inside = |body: &Block, result| Instruction {
+        result,
+        operation: enclosed(body)[0].clone(),
+    };
+    let done = || Exit::Yield { value: None };
+    let empty = ends(done());
+    let next = ends(Exit::Branch {
+        target: Branch {
+            depth: 1,
+            kind: BranchKind::Continue,
+            arguments: vec![],
+        },
+    });
+    let faulty = ends(Exit::Fault { reason: value });
+    // What each block does to an instruction around it that gives no value, and
+    // to one that gives a value.
+    for (body, statement, expression) in [
+        // A statement that changes nothing.
+        (block(vec![call(string)], done()), true, false),
+        // One that changes a variable, and what can fail in it.
+        (block(vec![set()], done()), false, false),
+        (block(vec![call(string), set()], done()), false, false),
+        (block(vec![call(None), set()], done()), true, false),
+        (
+            block(vec![inside(&empty, None), set()], done()),
+            true,
+            false,
+        ),
+        (
+            block(vec![inside(&empty, string), set()], done()),
+            false,
+            false,
+        ),
+        (
+            block(vec![inside(&next, None), set()], done()),
+            false,
+            false,
+        ),
+        (
+            block(vec![inside(&faulty, None), set()], done()),
+            true,
+            false,
+        ),
+        (
+            block(vec![set()], Exit::Fault { reason: value }),
+            true,
+            false,
+        ),
+        (block(vec![set()], Exit::Return { value: None }), true, true),
+    ] {
+        for outer in enclosed(&body) {
+            for outer in enclosed(&holds(outer.clone())).into_iter().chain([outer]) {
+                assert_eq!(ends_at(None, &outer), statement, "{outer:?}");
+                assert_eq!(ends_at(string, &outer), expression, "{outer:?}");
+            }
+        }
+    }
+    assert!(ends_at(None, &call(None).operation));
+    assert!(!ends_at(string, &call(None).operation));
+    assert!(!ends_at(None, &set().operation));
+    // Too much code to follow counts as code that can end the view.
+    for (length, ends) in [(100, false), (MAX_WRITE_STEPS as usize, true)] {
+        let mut long = vec![call(string); length];
+        long.push(set());
+        let outer = &enclosed(&block(long, done()))[0];
+        assert_eq!(ends_at(None, outer), ends, "{length}");
+    }
+    // It changes a list that a variable held before it, but not one of its own.
+    let list = |operation| Instruction {
+        result: Some(TypeId(0)),
+        operation,
+    };
+    let pop = || Instruction {
+        result: None,
+        operation: Operation::ArrayPop { array: value },
+    };
+    for (made, expected) in [
+        (Operation::LocalGet { local }, false),
+        (Operation::ArrayNew { elements: vec![] }, true),
+    ] {
+        for outer in enclosed(&block(vec![list(made), pop()], done())) {
+            assert_eq!(ends_at(None, &outer), expected, "{outer:?}");
+        }
+    }
+    // A list that the function receives is from before it too.
+    let body = Block {
+        parameters: vec![TypeId(0)],
+        ..block(vec![pop()], done())
+    };
+    let writes = Writes::of(&functions, &types, &body);
+    assert!(!writes.can_end(&body.instructions[0]));
+    // A loop starts with a list of its own and goes on with the received one.
+    for (kind, given, expected) in [
+        (BranchKind::Continue, 2, false),
+        (BranchKind::Leave, 0, true),
+    ] {
+        let target = Branch {
+            depth: 0,
+            kind,
+            arguments: vec![ValueId(1); given],
+        };
+        let round = Block {
+            parameters: vec![TypeId(0); 2],
+            ..block(vec![pop()], Exit::Branch { target })
+        };
+        let own = list(Operation::ArrayNew { elements: vec![] });
+        let turn = Operation::Loop {
+            initial: vec![ValueId(1), ValueId(0)],
+            body: Box::new(round),
+        };
+        let turn = Instruction {
+            result: None,
+            operation: turn,
+        };
+        let both = Operation::Block {
+            arm: Box::new(Arm {
+                arguments: vec![ValueId(0)],
+                body: Block {
+                    parameters: vec![TypeId(0)],
+                    ..block(vec![own, turn], done())
+                },
+            }),
+        };
+        let body = Block {
+            parameters: vec![TypeId(0)],
+            ..block(
+                vec![Instruction {
+                    result: None,
+                    operation: both,
+                }],
+                done(),
+            )
+        };
+        let writes = Writes::of(&functions, &types, &body);
+        assert_eq!(writes.can_end(&body.instructions[0]), expected);
+    }
+}
+
 // A policy on data names its module's rules by this digest. Rules that differ
 // in any part must not share one.
 #[test]

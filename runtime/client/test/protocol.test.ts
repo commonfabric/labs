@@ -18,6 +18,7 @@ import { limits } from "../src/protocol/limits.ts";
 import {
   readObservation,
   readResponse,
+  type Reason,
   writeObservation,
   writeResponse,
 } from "../src/protocol/outcome.ts";
@@ -146,6 +147,31 @@ describe("protocol", () => {
       generation: 1n,
       reason: { class: "unavailable" },
     }]);
+  });
+
+  it("keeps the class of a reason whose case it does not know", () => {
+    const frame = messages.find((m) => m.kind === "frame")!;
+    const encode = (reason: Reason) =>
+      encodeMessage({
+        ...frame,
+        outcomes: [{
+          clientEventId: "62",
+          kind: "refused",
+          generation: 1n,
+          reason,
+        }],
+      });
+    const encoded = encode({ class: "session", case: "scope" });
+    // The case precedes two extension counts.
+    const offset = encoded.length - (1 + 4 + 4);
+    expect(encoded[offset]).toBe(1);
+    encoded[offset] = 255;
+    const result = decodeServerMessage(encoded);
+    if (result.kind !== "frame") throw new Error("Missing event frame");
+    const [outcome] = result.outcomes;
+    if (outcome.kind !== "refused") throw new Error("Missing refusal");
+    expect(outcome.reason).toEqual({ class: "session" });
+    expect(encode(outcome.reason)).toEqual(encoded);
   });
 
   it("round-trips every CALL-29 bound with its value", () => {
@@ -656,6 +682,34 @@ describe("browserCoreCodec.decodeSubmit", () => {
       event: undefined,
       reason: { class: "handler", detail: "The list is full." },
     }]);
+  });
+
+  it("names the pending events that a new one can run before", () => {
+    const message = {
+      kind: "event" as const,
+      clientEventId: "07",
+      instance: "0300",
+      space: "0200",
+      planHash: "11".repeat(32),
+      handler: 1,
+      createdAtMs: 5,
+      arguments: new Uint8Array(),
+      dependencies: [],
+      sessionValues: new Uint8Array(),
+    };
+    const write = new FrameWriter("payload");
+    write.u32(0);
+    write.u32(0);
+    write.u8(1);
+    write.u32(7);
+    write.blob(encodeMessage(message));
+    write.list(["05", "0600"], (id) => write.identifier(id));
+    const result = abi.browserCoreCodec.decodeSubmit(write.finish());
+    expect(result).toMatchObject({
+      subId: 7,
+      event: message,
+      independentOf: ["05", "0600"],
+    });
   });
 });
 

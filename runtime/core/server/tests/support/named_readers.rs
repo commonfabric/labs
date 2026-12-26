@@ -125,9 +125,19 @@ async fn one_of_two_named_readers_writes_before_anyone_opens_the_page() {
         }
         // Whoever is not one of the readers gets nothing of the list.
         let view = lock.views.active["entry#Page.[UI]"];
-        let request = subscription(app.0, app.1, view);
-        let mut outsider = server.connect(OUTSIDER).await;
-        let reply = exchange(&mut outsider, request).await;
+        let reply = open(&server, OUTSIDER, app, &lock).await;
+        assert!(
+            matches!(
+                reply,
+                ServerMessage::First(_)
+                    | ServerMessage::Refusal(RefusalMessage {
+                        reason: Refusal::Refused,
+                        ..
+                    })
+            ),
+            "{name} {reply:?}"
+        );
+        let reply = reply.encode().unwrap();
         assert!(
             !holds(&reply, "pushed") && !holds(&reply, "after a read"),
             "{name}"

@@ -5,6 +5,7 @@ mod session;
 pub use session::SessionIds;
 pub(crate) use session::{
     MountIdentity, RoutedSession, RoutedSessions, checked_event_arguments, valid_principals,
+    valid_tab_values,
 };
 
 use crate::{
@@ -284,7 +285,7 @@ impl PathReader<'_> {
             };
             inputs::policy_roles(s, &mut labels, &policies, bindings, plan)
         })?;
-        Ok(self.input_label(&policies, &inputs::people(roles), class, &labels))
+        Ok(roles.and_then(|roles| self.input_label(&policies, &roles, class, &labels)))
     }
 }
 
