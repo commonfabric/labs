@@ -1,5 +1,6 @@
-//! Compiles the stored bundle of a plan again that this server refuses or that
-//! is outdated, and installs the result (LIFE-99). The space is open meanwhile.
+//! Compiles the stored bundle of a plan again that this server refuses, that is
+//! outdated, or that lacks a fix for installed patterns, and installs the result
+//! (LIFE-99). The space is open meanwhile.
 //! Only the instances of a refused plan are unavailable (LIFE-98).
 
 use super::*;
@@ -9,7 +10,9 @@ use crate::{
     directory::{create::Turn, source::emitted},
     source::stored_request,
 };
-use commonfabric_core_compiler::{CompileRequest, CompiledPlan, VERSION, is_older};
+use commonfabric_core_compiler::{
+    CompileRequest, CompiledPlan, VERSION, is_older, lacks_installed_fix, last_installed_fix,
+};
 use commonfabric_core_exec::space_instance::{Recompile, Saved};
 use tokio::sync::OnceCell;
 
@@ -49,8 +52,44 @@ fn build() -> String {
     format!("{VERSION}.{RULES}")
 }
 
-/// Starts to replace each running plan that was found refused or outdated, or
-/// that links one, since the last call.
+/// Returns the running plans that lack a fix for installed patterns, when a
+/// space opens. Leaves out a followed lineage, which gets the fix with its next
+/// release. Also leaves out a plan for whose source a compiler with all fixes
+/// gave the same plan, or one that the space does not take. So a compiler from
+/// after an unrelated change does not try it again.
+pub(in crate::directory) fn unfixed(live: &Live) -> BTreeSet<PlanHash> {
+    let core = &live.core;
+    let lacks_fix = |running: &Saved| -> HostResult<bool> {
+        let version = core.compiler_version(running)?;
+        Ok(version.is_some_and(|version| lacks_installed_fix(&version))
+            && !core.recompile(running.lineage)?.is_some_and(has_all_fixes)
+            && !core.store().is_lineage_followed(running.lineage.0)?)
+    };
+    let running = core.running_with_source().filter(|running| {
+        lacks_fix(running).unwrap_or_else(|error| {
+            log_error("Reading the compiler version of a plan failed", error);
+            false
+        })
+    });
+    running.map(|running| running.plan_hash).collect()
+}
+
+/// Whether `last` ended for good with a compiler that has every fix.
+fn has_all_fixes(last: Recompile) -> bool {
+    let version = last.build.strip_suffix(&format!(".{RULES}"));
+    let version = version.and_then(|version| version.parse::<u32>().ok());
+    last.refused.is_some() && version.is_some_and(|version| version >= last_installed_fix())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    Refused,
+    Outdated,
+    Unfixed,
+}
+
+/// Starts replacements for refused and outdated plans and their importers.
+/// A listed fix applies only to the running plan whose compiler predates it.
 pub(in crate::directory) fn start(dir: &Arc<Shared>, live: &mut Live) {
     // The plans stay in their list until the server can compile.
     let Some(rt) = dir.following.runtime.get() else {
@@ -58,13 +97,24 @@ pub(in crate::directory) fn start(dir: &Arc<Shared>, live: &mut Live) {
     };
     let plans = &live.application.plans;
     let found = plans.take_unreplaced();
-    let running = live.core.running_with_source();
-    let running = running.filter(|r| plans.reaches(r.plan_hash, &found));
-    for running in running.collect::<Vec<_>>() {
-        match wanted(dir, rt, live, &running) {
+    let used = plans.take_unfixed();
+    for running in live.core.running_with_source() {
+        let hash = running.plan_hash;
+        let cause = if !found.is_empty() && plans.reaches(hash, &found) {
+            if plans.refusal(hash).is_some() {
+                Cause::Refused
+            } else {
+                Cause::Outdated
+            }
+        } else if used.contains(&hash) {
+            Cause::Unfixed
+        } else {
+            continue;
+        };
+        match wanted(dir, rt, live, &running, cause) {
             Ok(None) => {}
             Ok(Some(wait)) => {
-                let job = run(dir.clone(), live.core.space_id(), running, wait);
+                let job = run(dir.clone(), live.core.space_id(), running, cause, wait);
                 dir.tasks.spawn_on(job, &rt.handle);
             }
             Err(error) => log_error("Reading the source of a plan failed", error),
@@ -80,6 +130,7 @@ fn wanted(
     rt: &Runtime,
     live: &Live,
     running: &Saved,
+    cause: Cause,
 ) -> HostResult<Option<Duration>> {
     let Some(pool) = rt.compiler.pool() else {
         return Ok(None);
@@ -88,11 +139,24 @@ fn wanted(
     let Some(source) = source.filter(|s| Some(s.bundle_hash) == running.bundle_id) else {
         return Ok(None);
     };
-    let refused = live.application.plans.refusal(running.plan_hash).is_some();
-    let plan = format!("Plan {} is not compiled again", hex(&running.plan_hash.0));
+    let refused = cause == Cause::Refused;
+    if cause == Cause::Unfixed
+        && (!lacks_installed_fix(&source.compiler_version)
+            || live.core.store().is_lineage_followed(running.lineage.0)?)
+    {
+        return Ok(None);
+    }
+    let kept = |reason| {
+        // A plan that lacks only a fix can stay for good, so the log would
+        // repeat this each time the space opens.
+        if cause != Cause::Unfixed {
+            let plan = hex(&running.plan_hash.0);
+            log_error(&format!("Plan {plan} is not compiled again"), reason);
+        }
+    };
     if !is_older(&source.compiler_version, &VERSION.to_string()) {
         if refused {
-            log_error(&plan, "it is not known to come from an older compiler");
+            kept("it is not known to come from an older compiler");
         }
         return Ok(None);
     }
@@ -110,13 +174,10 @@ fn wanted(
         || dir.policy.supplied.proposals(running.plan_hash).is_some()
         || live.application.effects.names_plans()
     {
-        log_error(
-            &plan,
-            "this server has rules that name plans by their hashes",
-        );
+        kept("this server has rules that name plans by their hashes");
         return Ok(None);
     }
-    if keep_release(live, running)? {
+    if keep_release(live, running, cause)? {
         return Ok(None);
     }
     Ok(wait(&last(live, running)?))
@@ -124,7 +185,7 @@ fn wanted(
 
 /// A reader can create a room from a published pattern while its publisher
 /// runs the plan of a release. No room can run a refused plan (LIFE-99).
-fn keep_release(live: &Live, running: &Saved) -> HostResult<bool> {
+fn keep_release(live: &Live, running: &Saved, cause: Cause) -> HostResult<bool> {
     if live.application.plans.refusal(running.plan_hash).is_some() {
         return Ok(false);
     }
@@ -137,7 +198,7 @@ fn keep_release(live: &Live, running: &Saved) -> HostResult<bool> {
         }
     }
     let offered = offers(actions, running.plan_hash.0);
-    if offered {
+    if offered && cause != Cause::Unfixed {
         let plan = format!("Plan {} stays as it is", hex(&running.plan_hash.0));
         log_error(&plan, "it still runs, and the space has released it");
     }
@@ -219,9 +280,9 @@ async fn in_turn<T: Send + 'static>(
         .await?
 }
 
-async fn run(dir: Arc<Shared>, space: SpaceId, running: Saved, wait: Duration) {
+async fn run(dir: Arc<Shared>, space: SpaceId, running: Saved, cause: Cause, wait: Duration) {
     let stop = dir.stop.clone();
-    let work = replace(&dir, space, running, wait);
+    let work = replace(&dir, space, running, cause, wait);
     if let Some(Err(error)) = stop.run_until_cancelled(work).await {
         log_error("Compiling an installed plan again failed", error);
     }
@@ -231,6 +292,7 @@ async fn replace(
     dir: &Arc<Shared>,
     space: SpaceId,
     running: Saved,
+    cause: Cause,
     mut left: Duration,
 ) -> HostResult<()> {
     let bundle = running.bundle_id.ok_or("Missing bundle")?;
@@ -253,7 +315,7 @@ async fn replace(
         let mut asked = false;
         let compiled = answer.get_or_try_init(|| {
             asked = true;
-            ask(dir, space, running)
+            ask(dir, space, running, cause == Cause::Refused)
         });
         match compiled.await {
             Ok(compiled) => break (compiled.clone(), asked),
@@ -277,7 +339,7 @@ async fn replace(
     };
     let shared = dir.clone();
     let installed = in_turn(dir, turn, running, move |live| {
-        finish(&shared, live, running, compiled, counted)
+        finish(&shared, live, running, compiled, counted, cause)
     });
     if installed.await?.is_some() {
         let shared = dir.clone();
@@ -289,9 +351,14 @@ async fn replace(
 }
 
 /// Compiles the bundle of `running` for `space`, which counts the start.
-async fn ask(dir: &Arc<Shared>, space: SpaceId, running: Saved) -> Result<Compiled, Stopped> {
+async fn ask(
+    dir: &Arc<Shared>,
+    space: SpaceId,
+    running: Saved,
+    refused: bool,
+) -> Result<Compiled, Stopped> {
     let rt = dir.following.runtime();
-    let permit = rt.compiler.turn().await;
+    let permit = rt.compiler.turn(refused).await;
     let _permit = permit.map_err(|error| Stopped::Failed(error.into()))?;
     // A space with a lease does not go to sleep.
     let _lease = dir.lease(space);
@@ -378,9 +445,12 @@ fn finish(
     running: Saved,
     compiled: Compiled,
     counted: bool,
+    cause: Cause,
 ) -> HostResult<Option<()>> {
-    // Publishing during the compile leaves the running revision unchanged.
-    if keep_release(live, &running)? {
+    // Publishing or following during the compile leaves the revision unchanged.
+    if keep_release(live, &running, cause)?
+        || cause == Cause::Unfixed && live.core.store().is_lineage_followed(running.lineage.0)?
+    {
         return Ok(None);
     }
     if !counted && count(live, &running)?.is_none() {

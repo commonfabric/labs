@@ -237,6 +237,10 @@ pub(crate) struct SpacePlans {
     /// Plans that this build cannot run. The hash of a plan fixes that,
     /// because it covers the hashes of the imports.
     refused: RefCell<BTreeMap<PlanHash, PlanRejection>>,
+    /// Running plans that lack a fix for installed patterns.
+    pub(crate) unfixed: BTreeSet<PlanHash>,
+    /// Only a refused or outdated import also requires replacing its parent.
+    used_unfixed: RefCell<BTreeSet<PlanHash>>,
     /// Refused and outdated plans that the server has not looked at yet.
     unreplaced: RefCell<BTreeSet<PlanHash>>,
     roots: RefCell<Roots>,
@@ -274,6 +278,8 @@ impl SpacePlans {
     pub(crate) fn keep(&self, hash: PlanHash, plan: PlanAsset) -> Arc<PlanAsset> {
         if outdated(&plan) {
             self.unreplaced.borrow_mut().insert(hash);
+        } else if self.unfixed.contains(&hash) {
+            self.used_unfixed.borrow_mut().insert(hash);
         }
         let plan = Arc::new(plan);
         self.server.keep(self.space, hash, plan.clone());
@@ -308,11 +314,15 @@ impl SpacePlans {
     }
 
     pub(crate) fn has_unreplaced(&self) -> bool {
-        !self.unreplaced.borrow().is_empty()
+        !self.unreplaced.borrow().is_empty() || !self.used_unfixed.borrow().is_empty()
     }
 
-    /// Returns the plans that were refused, or read and found outdated, since
-    /// the last call.
+    /// Returns the plans used since the last call that lack a listed fix.
+    pub(crate) fn take_unfixed(&self) -> BTreeSet<PlanHash> {
+        self.used_unfixed.take()
+    }
+
+    /// Returns the plans refused or found outdated since the last call.
     pub(crate) fn take_unreplaced(&self) -> BTreeSet<PlanHash> {
         self.unreplaced.take()
     }
