@@ -1,6 +1,6 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 05:16 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `f5e9057905` · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
+> **Last updated:** 2026-12-26 05:18 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `7189613415` (`#11483` merged!) · **Live on Watershed (`toolshed`):** `54042479fa` (includes `#11475` and `#11382`)
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
 > - **W4 — Done:** `#11434` (`94047ed983`, **CI + Cubic green**) + **`#11535`** (`7bebedc045`, **CI + Cubic green**, regression proved). Both are in joint complete run `51931727427`.
@@ -19,7 +19,7 @@ Items below involve real trade-offs, spec gaps, or policy calls. Pure wins are m
 
 | ID | Topic / PR | Status | Recommendation | Unblocks |
 |---|---|---|---|---|
-| **Q1** | `#11483` — Nullable-column lookup with private key | Complete runs passed | **Merge** | SIDE-551 (high leak) |
+| ~~**Q1**~~ | ~~`#11483` — Nullable-column lookup with private key~~ | **Decided (Yes) & Merged (`7189613415`)** | — | SIDE-551 closed |
 | **Q2** | `#11291` — Drop `x`/`y` from `onPointerMove`, keep `fractionX`/`fractionY` | Green on `main` | Decide privacy vs ergonomics | `#11291`, `#11300` |
 | **Q3** | `#10952` — Refusal banner blocking subsequent confirmed presses | Fails 1 browser test | **Option 2** (auto-dismiss on new press) | `#10952` |
 | **Q4** | `#11383` — Wished list of records breaks stored lockfiles until `--update-lock` | Green, comments answered | Decide merge-now vs lock-compat | `#11383`, wished-list fixes |
@@ -395,7 +395,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 
 | Item | Status | PR / Branch | What This Makes Possible |
 |---|---|---|---|
-| Runtime layers guide & 16 plans; own-server media; copies keep readers; instance addresses; web pictures | **Merged** | `#11111`, `#11407`, `#11527`, `#11175`, `#11126`, `#11381` | Clear architectural contract across all 5 layers; safe media loading; users keep private copies saved to Home after leaving a space |
+| Runtime layers guide & 16 plans; own-server media; copies keep readers; instance addresses; web pictures; nullable-key lookup leak (SIDE-551) | **Merged** | `#11111`, `#11407`, `#11527`, `#11175`, `#11126`, `#11381`, **`#11483`** | Clear architectural contract across all 5 layers; safe media loading; users keep private copies saved to Home after leaving a space; private keys can no longer leak via nullable-column lookups |
 | Branch page sees only declared fields of its version | **PR Open (W4)** | `#11535` (`codex/branch-page-declared-fields`) | Closes branch-page field leak on `main` |
 | Verifier rejects answer handlers that can act (SIDE-538) | **In Progress (W3)** | `#11511` | Ensures answer receivers cannot execute unintended side effects |
 | Stricter labels on save & followed-release delete | **Next (Wave 2)** | `#11226` (after `#11434`) | Authors can tighten a field's privacy and retroactively protect stored rows and branches |
@@ -403,7 +403,7 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Release removes clause only when all alternatives released (specs#178/179) | **Next (Wave 2)** | `#11460` | Brings kernel in sync with merged `specs#178`/`#179` (`1ff59ebb`) and drops `SPEC-PENDING` |
 | Withheld field withholds only itself (change 1.5 + SIDE-437 + 1.6) | **Waiting on `top/5046` & `#11531`** | `#11165`, `claude/first-text`, `#11336` | One private field never blanks an entire page, card, or copy button; defaults show cleanly until written |
 | Layer plans Steps 0–7 (~94 unstarted changes across plans 1–15) | **Planned** | Steps 0–1 first (`9.1`, `9.10`, `15.1`/`11.1`, `15.7`, `7.5`, `11.2–11.11`, `10.1`) | Removes all remaining wrong-layer refusals and brings the entire runtime in line with `#11111` |
-| Nullable-key leak, cross-server row, position hiding | **Waiting on Q1, Q6, Q12** | `#11483`, `#11362`, `#11164` | Closes remaining high-severity lookup, federation-handle, and mutation-count leaks |
+| Cross-server row, position hiding | **Waiting on Q6, Q12** | `#11362`, `#11164` | Closes remaining federation-handle and mutation-count leaks |
 
 ---
 

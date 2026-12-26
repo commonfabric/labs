@@ -21,7 +21,7 @@ This file tracks open trade-offs, design questions, and PRs that need Berni's ca
 
 | PR | Issue / Trade-off | Recommendation / Options |
 |---|---|---|
-| **#11483** (Q20) | Press is refused if its handler looks up a private value in a nullable column and stores the answer where everybody can read it. Today it is stored and the private value leaks. Non-nullable columns are refused already. Already passed joint complete runs. | **Yes** — merge (closes SIDE-551 high leak; matches non-nullable column behavior). |
+| ~~**#11483** (Q20)~~ | **Decided (Yes, 2026-12-26 05:15) & Merged as `7189613415`** — SIDE-551 closed. | Done |
 | **#11291** | Green with `main` merged in. Removes `x` and `y` (window coordinates) from `onPointerMove` purely for privacy, because a pattern could infer roughly how long a private name on a button is. | Decide whether removing `x`/`y` from `onPointerMove` is worth the functionality loss. |
 | **#10952** | `main` merged in; looks good in Chrome. One test (`row-assets.test.ts` ~L3110) fails because the refusal banner can lie over a value that the next press confirms, blocking presses until "Dismiss". | Choose: **(1)** tell the person to dismiss first, **(2)** hide the message when a press begins and count it, or **(3)** reserve layout space (shifts the page). |
 | **#11362** | Agreed in review. A row that a page passes to a card on another server and gets back is no longer treated as the page's own row; gain is safety only. *(We will verify whether this works on `main` today — if not, nothing is lost and we can merge after a complete run.)* | Decide if main currently allows this pattern; otherwise merge as pure safety win. |
