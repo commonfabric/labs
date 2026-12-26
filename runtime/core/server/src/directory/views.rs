@@ -603,13 +603,21 @@ impl Live {
         peer.access(self)
             .or(peer.reader(self).map(|_| Role::Reader))?;
         let direct = peer.access(self).is_some();
-        let mut reader = self.reader.borrow_mut();
-        let row = reader.read(|s| s.instance(id)).ok()??;
-        let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
-            let labels = reader
-                .read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))
-                .ok()?
-                .ok()?;
+        let (row, labeled) = self
+            .reader
+            .borrow_mut()
+            .read(|s| {
+                let Some(row) = s.instance(id)? else {
+                    return Ok(None);
+                };
+                let labeled = s
+                    .instance_label(id)?
+                    .map(|class| (class, commonfabric_core_store::labels::LabelStore::load(s)));
+                Ok(Some((row, labeled)))
+            })
+            .ok()??;
+        let existence = if let Some((class, labels)) = labeled {
+            let labels = labels.ok()?;
             let l = labels.dictionary().resolve(labels.label(class)?).ok()?;
             let label = commonfabric_core_kernel::Label {
                 confidentiality: l.confidentiality().to_vec(),

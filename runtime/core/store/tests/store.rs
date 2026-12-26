@@ -33,6 +33,111 @@ const INVERSE: Index = Index::Inverse(25);
 const GRANTED: u32 = 3;
 const WITHHELD: u32 = 7;
 
+#[test]
+fn a_pinned_reader_shares_one_catalog_and_instance_until_its_snapshot_ends() {
+    use commonfabric_core_ir::{identity::Id, plan::PlanHash};
+    use commonfabric_core_store::instances::Instance;
+    use std::cell::RefCell;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog");
+    let mut store = Store::open(&path).unwrap();
+    store.prepare_instances().unwrap();
+    let id = Id::from_bytes([3; 32]);
+    let root = Instance {
+        id,
+        plan: PlanHash([4; 32]),
+        lineage: LINEAGE,
+        owner: None,
+    };
+    store.write(|w| w.install_root_candidate(root)).unwrap();
+    let reader = RefCell::new(store.reader().unwrap());
+    let read = || {
+        reader
+            .borrow_mut()
+            .read(|s| Ok((s.instance(id)?, s.instance_label(id)?, s.relations())))
+            .unwrap()
+    };
+    assert_eq!(read(), (Some(root), None, vec![]));
+    reader.borrow().take_work();
+    let other = Connection::open(&path).unwrap();
+    let next = Instance {
+        plan: PlanHash([5; 32]),
+        ..root
+    };
+    Reader::with_snapshot(&reader, 42, || {
+        for _ in 0..10 {
+            assert_eq!(read(), (Some(root), None, vec![]));
+        }
+        assert_eq!(reader.borrow().take_work().rows_read, 1);
+        other
+            .execute("UPDATE instances SET plan=?", [next.plan.0])
+            .unwrap();
+        other
+            .execute("INSERT INTO instance_labels VALUES (?,7)", [id.as_bytes()])
+            .unwrap();
+        store.install_plan(&plan()).unwrap();
+        assert_eq!(read(), (Some(root), None, vec![]));
+    })
+    .unwrap();
+    assert_eq!(read(), (Some(next), Some(7), vec![RELATION]));
+    store.take_work();
+    assert_eq!(store.instance_label(id).unwrap(), Some(7));
+    assert_eq!(store.take_work().rows_read, 1);
+    other.execute("DELETE FROM instance_labels", []).unwrap();
+    assert_eq!(store.instance_label(id).unwrap(), None);
+    assert_eq!(store.take_work().rows_read, 0);
+    other.execute("DELETE FROM instances", []).unwrap();
+    assert_eq!(read(), (None, None, vec![RELATION]));
+    other
+        .execute_batch("BEGIN; DELETE FROM relation_schema; CREATE TABLE migrated(x); COMMIT;")
+        .unwrap();
+    assert_eq!(read().2, vec![]);
+}
+
+#[test]
+fn image_counters_read_one_row_and_reject_malformed_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("positions");
+    let store = Store::open(&path).unwrap();
+    let other = Connection::open(&path).unwrap();
+    for (key, n) in [("generation", 3u64), ("batch", 42), ("space_position", 19)] {
+        other
+            .execute(
+                "INSERT OR REPLACE INTO meta VALUES (?,?)",
+                rusqlite::params![key, n.to_le_bytes()],
+            )
+            .unwrap();
+    }
+    let mut reader = store.reader().unwrap();
+    reader
+        .read(|s| {
+            let positions = s.image_positions()?;
+            assert_eq!(
+                (
+                    positions.generation,
+                    positions.batch,
+                    positions.space_position
+                ),
+                (3, 42, 19)
+            );
+            Ok(())
+        })
+        .unwrap();
+    reader.take_work();
+    reader.read(|s| s.image_positions()).unwrap();
+    assert_eq!(reader.take_work().rows_read, 2);
+    store.take_work();
+    let (generation, batch, _) = store.plan_cache_position().unwrap();
+    assert_eq!((generation, batch), (3, 42));
+    assert_eq!(store.take_work().rows_read, 1);
+    other
+        .execute("UPDATE meta SET v=x'00' WHERE k='batch'", [])
+        .unwrap();
+    assert!(reader.read(|s| s.image_positions()).is_err());
+    assert!(store.plan_cache_position().is_err());
+}
+
 fn relation_table(inspect: &Connection) -> String {
     inspect
         .query_row(
@@ -199,7 +304,7 @@ fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
         assert_eq!(work.rows_decoded, 50);
         assert_eq!(
             work.rows_read, 51,
-            "50 data rows and one schema version row: {work:?}"
+            "50 data rows and one data version row: {work:?}"
         );
         assert!((1..=70).contains(&work.pages_read), "{work:?}");
         assert!(work.read_steps < 4_000, "{work:?}");
@@ -2135,7 +2240,7 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
             Ok(())
         })
         .unwrap();
-    // One schema version, one row per ID, and one lookup per distinct blob.
+    // One data version, one row per ID, and one lookup per distinct blob.
     let work = reader.take_work();
     assert_eq!(work.rows_read, 1 + rows.len() as u64 + 2000);
     assert_eq!(work.rows_decoded, rows.len() as u64);

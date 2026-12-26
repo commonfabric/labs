@@ -694,6 +694,60 @@ fn a_class_is_public_if_it_restricts_no_reader() {
     assert!(!public(&unknown));
 }
 
+#[test]
+fn a_reader_reuses_only_the_durable_dictionary_at_its_sqlite_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dictionary");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let class = labels
+        .write(&mut store, |tx| tx.intern_class(private("owner")))
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let load = |reader: &mut commonfabric_core_store::binding::Reader| {
+        reader.read(|s| Ok(LabelStore::load(s))).unwrap()
+    };
+    let mut first = load(&mut reader).unwrap();
+    let cold = reader.take_work().rows_read;
+    let staged = first
+        .stage_class(&private("transient").try_into().unwrap())
+        .unwrap();
+    let again = load(&mut reader).unwrap();
+    assert_eq!(again.class_shape(class), labels.class_shape(class));
+    assert!(!again.is_public(class));
+    assert!(again.class_shape(staged).is_none());
+    assert_ne!(first.label(class), again.label(class));
+    let warm = reader.take_work().rows_read;
+    assert!(warm < cold && warm <= 2, "{warm} of {cold}");
+    let other = Connection::open(path).unwrap();
+    other
+        .execute("UPDATE label_dict SET class=x'ff' WHERE id=?", [class])
+        .unwrap();
+    assert!(matches!(load(&mut reader), Err(Error::Decode(_))));
+}
+
+#[test]
+fn a_large_dictionary_streams_all_classes_on_repeated_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("many")).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let last = labels
+        .write(&mut store, |tx| {
+            for i in 0..512 {
+                tx.intern_class(private(&format!("owner-{i}")))?;
+            }
+            tx.intern_class(private("last"))
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    for _ in 0..3 {
+        let loaded = reader.read(|s| Ok(LabelStore::load(s))).unwrap().unwrap();
+        assert_eq!(loaded.class_shape(last), labels.class_shape(last));
+        assert!(!loaded.is_public(last));
+        assert!(reader.take_work().rows_read >= 1024);
+    }
+}
+
 /// A projection looks classes up in the table while the store adds others.
 #[test]
 fn a_shared_class_table_keeps_the_classes_that_it_was_taken_with() {

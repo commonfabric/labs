@@ -1419,6 +1419,57 @@ mod storage_tests {
     use crate::persistence::{decode, encode};
 
     #[test]
+    fn imports_notice_new_providers_at_the_same_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("providers")).unwrap();
+        store.prepare_instances().unwrap();
+        let root = fixture::fixture();
+        let mut provider = root.clone();
+        provider.header.lineage = LineageId([42; 32]);
+        let hash = executable_hash(&root).unwrap();
+        let plan = executable_hash(&provider).unwrap();
+        let lineage = provider.header.lineage;
+        store.install_plan(&root).unwrap();
+        store.install_plan(&provider).unwrap();
+        let plans = SpacePlans::default();
+        let first = plans.imports(&store, hash).unwrap();
+        assert!(first.registered.is_empty());
+        store.take_work();
+        assert!(plans.imports(&store, hash).unwrap().registered.is_empty());
+        assert_eq!(store.take_work().rows_read, 1);
+        let position = store.plan_cache_position().unwrap();
+        let record = Installation {
+            owner: [41; 32],
+            imports: vec![],
+            bindings: Default::default(),
+            rows: vec![],
+            members: Default::default(),
+            relations: Default::default(),
+        };
+        store
+            .record_installation(lineage, &encode(&record).unwrap())
+            .unwrap();
+        store
+            .write(|w| {
+                w.install_root_candidate(Instance {
+                    id: Id::from_bytes(record.owner),
+                    plan,
+                    lineage,
+                    owner: None,
+                })
+            })
+            .unwrap();
+        assert_eq!(store.plan_cache_position().unwrap(), position);
+        assert!(
+            plans
+                .imports(&store, hash)
+                .unwrap()
+                .registered
+                .contains(&plan)
+        );
+    }
+
+    #[test]
     fn installation_round_trip() {
         let plan = vec![255; 3309];
         let record = Installation {

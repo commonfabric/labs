@@ -150,10 +150,6 @@ impl Named {
     pub(crate) fn searching(&self) -> bool {
         self.search.is_some()
     }
-
-    pub(crate) fn indexed(&self) -> bool {
-        !self.windows.is_empty() || self.search.is_some() || self.posting_query.is_some()
-    }
 }
 
 /// The live space and the session of an event that reads the current rows. A

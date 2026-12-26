@@ -432,7 +432,7 @@ impl Live {
         // Only a contiguous application batch preserves the provider set.
         application
             .plans
-            .advance(report.durable.generation, report.durable.batch);
+            .advance(&store, report.durable.generation, report.durable.batch);
         if !report.removed.is_empty()
             && let Some(directory) = application.directory.upgrade()
         {

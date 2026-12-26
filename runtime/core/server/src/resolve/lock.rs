@@ -51,14 +51,14 @@ pub(crate) fn retained(
             .map(|(h, _)| h)
             .filter(|h| *h != hash),
     ) {
-        let Some(files) = store.source_bundle(id)?.and_then(|source| source.files) else {
+        let Some(bytes) = store.retained_source_lock(id)? else {
             if id == hash {
                 break;
             }
             continue;
         };
-        let lock = PlanLock::parse(std::str::from_utf8(&files.lock)?)
-            .map_err(|_| "Invalid installed lock")?;
+        let lock =
+            PlanLock::parse(std::str::from_utf8(&bytes)?).map_err(|_| "Invalid installed lock")?;
         if lock.lineage == crate::auth::hex(&lineage.0) {
             locks.push(lock);
         }

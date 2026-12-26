@@ -1214,7 +1214,7 @@ impl Roots {
         labels: &LabelStore,
         instance: Id,
     ) -> bool {
-        let Ok(class) = store.read_accounted(|s| s.instance_label(instance)) else {
+        let Ok(class) = store.instance_label(instance) else {
             return false;
         };
         class.is_none_or(|class| {
