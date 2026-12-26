@@ -76,7 +76,12 @@ impl Read<'_, '_> {
                 fields.insert(field.0, value);
             }
             let record = Datum::new(Value::Record(fields), self.observation.clone());
-            output.push(OutputRow { id, record, order });
+            output.push(OutputRow {
+                existence: None,
+                id,
+                record,
+                order,
+            });
         }
         Ok(output)
     }
@@ -184,6 +189,7 @@ impl Read<'_, '_> {
                 _ => return Err(Refusal::InvalidInput),
             };
             output.push(OutputRow {
+                existence: None,
                 id,
                 record,
                 order: Rc::new(QueryOrder::Identity(id)),

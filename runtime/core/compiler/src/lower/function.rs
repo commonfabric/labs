@@ -1474,9 +1474,9 @@ impl<'a> Lower<'a, '_> {
                         .get(&name)
                         .cloned()
                         .ok_or_else(|| f.fail("unbound pattern context"))?;
-                    value
-                        .trace
-                        .insert(self.influence(f, &name, s, None, name == "viewer"));
+                    let read = self.influence(f, &name, s, None, name == "viewer");
+                    self.path_reads.insert(read.place());
+                    value.trace.insert(read);
                     if name == "utcDay" {
                         return Ok(f.push(
                             self.ty(TypeDef::Number),

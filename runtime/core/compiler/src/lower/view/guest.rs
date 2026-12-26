@@ -255,6 +255,8 @@ impl<'a> Lower<'a, '_> {
         let members = |section: &str| sections.get(section).and_then(|v| v.ty.fields());
         let mut events = Map::new();
         p.nodes += 1;
+        let name = x.opening_element.name.span();
+        self.record_place(&f.file, "a guest", name)?;
         for item in &x.opening_element.attributes {
             let JSXAttributeItem::Attribute(a) = item else {
                 return Err(f.fail("name each guest attribute"));

@@ -354,6 +354,69 @@ pub(crate) struct PublicProperty {
     pub name: String,
     pub at: Error,
     pub value: Trace,
+    /// The reads decide that the component is there, and not what it gets.
+    pub place: bool,
+}
+
+/// The first read whose declared readers are never everyone.
+fn private_read<'t>(
+    definitions: &PlanTable<PolicyId, PolicyDef>,
+    value: &'t Trace,
+) -> Option<&'t Rc<Influence>> {
+    value.iter().find(|read| {
+        read.policy
+            .and_then(|id| lower_bound(&definitions[&PolicyId(id)], true))
+            .is_some_and(|label| !kernel::can_write(&label, &kernel::Label::default()))
+    })
+}
+
+/// An element for public data that is computed after other values.
+pub(crate) struct Late {
+    pub name: String,
+    pub at: Error,
+    /// What it shows, or what decides that it is there.
+    pub value: Trace,
+    /// The reads in the label of the run by then.
+    pub before: Trace,
+}
+
+/// Says which elements get the label of a private value that is computed before
+/// them. The page then leaves the element out, although it shows none of it.
+pub(crate) fn late_elements(
+    definitions: &PlanTable<PolicyId, PolicyDef>,
+    elements: Vec<Late>,
+    partial: &BTreeSet<ReadPlace>,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut Budget,
+) -> Result<Vec<Error>, Error> {
+    let mut notices = vec![];
+    for Late {
+        name,
+        mut at,
+        value,
+        mut before,
+    } in elements
+    {
+        budget.charge(&at.file, value.len() + before.len())?;
+        let value = whole(value, partial, bindings, budget)?;
+        if private_read(definitions, &value).is_some() {
+            continue;
+        }
+        // These reads follow each part of a record or list by itself.
+        expand(&mut before, bindings, budget)?;
+        if let Some(read) = private_read(definitions, &before) {
+            at.severity = crate::Severity::Notice;
+            at.rule = "CLIENT-62".into();
+            at.message = format!(
+                "{name} can be missing for a person who has a value in {} at {}. It takes public \
+                 data only, and the page computes it after a choice that depends on that value, \
+                 which is Confidential. Put {name} before that choice",
+                read.read, read.location
+            );
+            notices.push(at);
+        }
+    }
+    Ok(notices)
 }
 
 /// Refuses a value with a read whose declared readers are never everyone. The
@@ -371,21 +434,26 @@ pub(crate) fn check_public(
         name,
         mut at,
         value,
+        place,
     } in properties
     {
         budget.charge(&at.file, value.len())?;
         let value = whole(value, partial, bindings, budget)?;
-        let private = value.iter().find(|read| {
-            read.policy
-                .and_then(|id| lower_bound(&definitions[&PolicyId(id)], true))
-                .is_some_and(|label| !kernel::can_write(&label, &kernel::Label::default()))
-        });
-        if let Some(read) = private {
-            at.message = format!(
-                "{name} takes public data only, but this value reads {} at {}, which is \
-                 Confidential. Show it as text instead, or leave it out of {name}",
-                read.read, read.location
-            );
+        if let Some(read) = private_read(definitions, &value) {
+            at.message = if place {
+                format!(
+                    "{name} hands out what it gets, and so also whether and when it is drawn. A \
+                     condition, a list or a choice of handlers around it reads {} at {}, which \
+                     is Confidential. Put it outside of them, or let public data decide",
+                    read.read, read.location
+                )
+            } else {
+                format!(
+                    "{name} takes public data only, but this value reads {} at {}, which is \
+                     Confidential. Show it as text instead, or leave it out of {name}",
+                    read.read, read.location
+                )
+            };
             return Err(at);
         }
     }

@@ -1,4 +1,7 @@
-//! Component properties whose value can be private to the viewer.
+//! Component properties whose value can be private to the viewer, and elements that
+//! hand out what they get.
+
+use commonfabric_core_ir::plan::TemplateNode;
 
 /// Properties that only change what the viewer's own page shows. The entry `*`
 /// holds for every component. The component does not load, open or send the
@@ -69,6 +72,83 @@ pub fn viewer_property(tag: &str, name: &str) -> bool {
     }
 }
 
+/// Components that hand what they get to somebody or something that no label
+/// binds: another program, or another server.
+const HAND_OUT: &[&str] = &[
+    // The server of the tiles.
+    "cf-map",
+];
+
+/// Components that only draw for the person who has the page. What leaves by them
+/// is an act of that person: `cf-space-act` and `cf-pattern-install` ask the
+/// shell for a review, and only the person's own press there sends something.
+/// A `cf-copy-button` gives its text to other programs, and only when the person
+/// presses it: it ignores a click that a script makes. Its text has to be public.
+/// `cf-principal` copies on a press what it shows as text, which can be private
+/// to that person anyway.
+const DRAW: &str = "
+    cf-avatar cf-badge cf-button cf-card cf-cell-link cf-cfc-authorship cf-cfc-label
+    cf-cfc-render-boundary cf-checkbox cf-chip cf-code-editor cf-collapsible cf-copy-button
+    cf-custody-answer cf-drag-source cf-drop-zone cf-empty-state cf-fab cf-file cf-heading
+    cf-hstack cf-image-input cf-input cf-keybind cf-link-preview cf-list-item
+    cf-markdown cf-message-input cf-pattern-install cf-people cf-person-input cf-principal
+    cf-principal-input cf-profile-badge cf-render cf-resizable-handle cf-resizable-panel
+    cf-resizable-panel-group cf-screen cf-select cf-separator cf-space-act cf-submit-input
+    cf-tab cf-tab-list cf-tab-panel cf-tabs cf-tags cf-text cf-textarea cf-theme cf-url-param
+    cf-vscroll cf-vstack
+";
+
+/// Whether a template can have this component. A new one needs a place in one of
+/// the two lists.
+pub(super) fn component(tag: &str) -> bool {
+    let draws = || DRAW.split_ascii_whitespace().any(|name| name == tag);
+    HAND_OUT.contains(&tag) || draws()
+}
+
+/// Whether a component hands out what it gets. Then it also hands out that it is
+/// there, so everyone may have to know why: the row that it is drawn for, and
+/// each condition around it. A component that neither list names counts as one
+/// that does.
+pub fn component_hands_out(tag: &str) -> bool {
+    HAND_OUT.contains(&tag) || !component(tag)
+}
+
+/// The component whose text other programs get when the person presses it.
+const COPIES: &str = "cf-copy-button";
+
+/// Whether the compiler gives a component a template of its own, so that a page
+/// can leave out only it: where it hands out what it gets, now or on a press.
+pub fn component_stands_alone(tag: &str) -> bool {
+    tag == COPIES || component_hands_out(tag)
+}
+
+/// Whether a template is only a button that copies its text.
+pub fn copies(node: &TemplateNode) -> bool {
+    matches!(node, TemplateNode::Component { component, .. } if component.index_key() == COPIES.as_bytes())
+}
+
+/// Whether the part of a template that is there without another choice has an
+/// element that hands out what it gets. The code of a guest can send it anywhere.
+/// An HTML element loads only files that the server gives to this person.
+pub fn hands_out(node: &TemplateNode) -> bool {
+    let children = match node {
+        TemplateNode::Guest { .. } => return true,
+        TemplateNode::Component {
+            component,
+            children,
+            ..
+        } => {
+            if std::str::from_utf8(component.index_key()).map_or(true, component_hands_out) {
+                return true;
+            }
+            children
+        }
+        TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } => children,
+        _ => return false,
+    };
+    children.iter().any(hands_out)
+}
+
 /// Whether the server sends an empty list in place of an array that a
 /// component property may not take. It does not refuse the view.
 pub fn emptied_property(name: &[u8]) -> bool {
@@ -126,6 +206,17 @@ mod tests {
         for (tag, name) in drawn_properties() {
             assert!(viewer_property(tag, name), "{tag} {name}");
         }
+    }
+
+    #[test]
+    fn a_component_that_no_list_names_hands_out_what_it_gets() {
+        for name in DRAW.split_ascii_whitespace() {
+            assert!(component(name) && !component_hands_out(name), "{name}");
+        }
+        for name in HAND_OUT {
+            assert!(component(name) && component_hands_out(name), "{name}");
+        }
+        assert!(!component("cf-unknown") && component_hands_out("cf-unknown"));
     }
 
     #[test]

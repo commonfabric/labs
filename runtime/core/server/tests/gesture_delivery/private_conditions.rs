@@ -3,8 +3,8 @@ use super::*;
 
 const PAGE: &str = r#"
 import {
-  type Confidential, type CurrentPrincipal, type Default, guest, handler, pattern, type PatternState,
-  type PerSpace, type PerUser, UI,
+  type Confidential, type CurrentPrincipal, type Default, guest, handler, members, myRole, pattern, type PatternState,
+  type PerSession, type PerSpace, type PerUser, type Principal, UI, type Wish,
 } from "@commonfabric/pattern-language";
 type Private<T> = Confidential<T, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: READER }]>;
 interface State {
@@ -12,19 +12,26 @@ interface State {
   names: PerSpace<Default<string[], []>>;
   title: PerSpace<Default<string, "Ada">>;
   items: PerSpace<Default<Item[], []>>;
-  notes: PerUser<Private<Default<Note[], []>>>;
+  absent: PerSpace<Default<Principal[], []>>;
+  chosen?: PerSession<Item>;
+  WISHED
+  notes: SCOPE<Private<Default<Note[], []>>>;
 }
 interface Item { name: string; hint: Confidential<string, readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: OWNER }]> }
 interface Note { text: string }
 const shown = (text: string): string => { for (const one of [text]) if (one !== "") return one; return "none"; };
+const strict = (text: string): string => { if (text === "other") throw new Error("note"); return "word"; };
 const last = (names: readonly string[]): string => { let out = ""; for (const name of names) if (name !== "") out = name; return out; };
 interface Contract { inputs: { roster: string }; verbs: { add: { name: string } } }
 const Board = guest<Contract>({ document: "./index.html", script: "./guest.js" });
 const Team = guest<{ inputs: { roster: string[] }; verbs: {} }>({ document: "./index.html", script: "./guest.js" });
+const Plain = guest<{ inputs: {}; verbs: {} }>({ document: "./index.html", script: "./guest.js" });
 const write = handler<void, State>((_, s) => { s.note = "secret"; s.notes.push({ text: "private" }); });
 const add = handler<void, State>((_, s) => { s.names = [...s.names, "Ada"]; s.items.push({ name: "Ada", hint: "secret" }); });
+const clear = handler<void, State>((_, s) => { s.names = []; });
+PART
 const named = handler<{ name: string }, State>(({ name }, s) => { s.names = [...s.names, name]; });
-export default pattern((s: PatternState<State>) => { STATEMENTS return {
+export default pattern((s: PatternState<State>, { viewer }) => { STATEMENTS return {
   [UI]: <main>
     <button onClick={write(s)}>Write</button>
     <button onClick={add(s)}>Add</button>
@@ -41,7 +48,15 @@ fn owner() -> String {
 fn modules(scope: &str, reader: &str, body: &str) -> std::collections::BTreeMap<String, String> {
     let (statements, body) = body.split_once("@@").unwrap_or(("", body));
     let source = PAGE
+        .replace("PART", if body.contains("<Card") { CARD } else { "" })
         .replace("STATEMENTS", statements)
+        .replace(
+            "WISHED",
+            match body.contains("s.wished") {
+                true => r#"wished?: Wish<string, "space", "title">;"#,
+                false => "",
+            },
+        )
         .replace("READER", reader)
         .replace("OWNER", &owner())
         .replace("SCOPE", scope)
@@ -54,8 +69,20 @@ fn modules(scope: &str, reader: &str, body: &str) -> std::collections::BTreeMap<
     .into()
 }
 
+const CARD: &str = r#"const Card = pattern((k: PatternState<{ title: string; note: PerUser<Private<string>> }>) => ({
+  [UI]: <section>{k.note !== "" && <b>{k.note}</b>}{k.title !== "" && <Plain />}<i>card</i></section>,
+}));"#;
+
 const BOARD: &str = r#"<Board roster={s.names.join(", ")} onAdd={named(s)} />"#;
 const COPY: &str = r#"<cf-copy-button text={s.names.join(", ")} />"#;
+/// These two get nothing from the page.
+const PLAIN: &str = "<Plain />";
+const ADA: &str = r#"<cf-copy-button text="Ada" />"#;
+
+/// The elements of a page that hand out what they get.
+fn handed(view: &View) -> usize {
+    view.all("cf-copy-button").count() + view.all("cf-iframe").count()
+}
 
 /// Shows `body` to two people, of whom the first one writes a note.
 async fn written(body: &str) -> Harness {
@@ -86,10 +113,27 @@ async fn an_element_for_public_data_stands_beside_a_condition_on_a_private_value
         // The property computes nothing, but its condition does.
         format!(r#"{note}{{s.title !== "" && <cf-copy-button text={{s.title}} />}}"#),
         // One function computes both values for all rows.
-        r#"{s.items.map((item) => <p><b>{shown(s.note)}</b><cf-copy-button text={last(s.names)} /></p>)}"#.into(),
+        r#"{s.items.map((item) => <p><b>{shown(s.note)}</b><cf-copy-button text={last(s.names) + item.name} /></p>)}"#.into(),
+        // Other ways to make rows.
+        r#"{s.names.map((name) => <p><b>{s.note}</b><cf-copy-button text={name} /></p>)}"#.into(),
+        r#"{s.names.filter((name) => name !== "").map((name) => <p><b>{s.note}</b><cf-copy-button text={name} /></p>)}"#.into(),
+        r#"{s.items.filter((item) => item.name !== "").toSorted((a, b) => (a.name < b.name ? -1 : 1)).slice(0, 5).map((item) => <p><b>{s.note}</b><cf-copy-button text={item.name} /></p>)}"#.into(),
+        r#"{[...s.items, ...s.items].map((item) => <p><b>{s.note}</b><cf-copy-button text={item.name} /></p>)}"#.into(),
         // A public condition shows both.
         format!("<main>{{s.names.length > 0 && <div>{note}{BOARD}</div>}}</main>"),
         format!("{note}{{s.names.length > 0 ? <div>{note}{BOARD}{COPY}</div> : <p>no names</p>}}"),
+        // Who looks at the page is known to all its elements.
+        format!("{note}{{!s.absent.includes(viewer) && <div>{BOARD}{COPY}</div>}}"),
+        format!(
+            "{note}{{s.items.filter((item) => !s.absent.includes(viewer)).map((item) => <p>{BOARD}{COPY}</p>)}}"
+        ),
+        // So is who may open it.
+        format!(r#"{note}{{myRole() !== undefined && <div>{BOARD}{COPY}</div>}}"#),
+        format!("{note}{{members().length > 0 && {COPY}}}"),
+        format!("{note}<b>{{shown(s.note)}}</b>{{members().map((one) => <p>{COPY}</p>)}}"),
+        // A public value chooses the handler of an element around it.
+        format!(r#"{note}<div onClick={{s.title !== "" ? add(s) : write(s)}}>{BOARD}{COPY}</div>"#),
+        format!(r#"{note}{{s.title !== "" && <p><cf-card onClick={{s.title !== "" ? add(s) : undefined}}><i>{BOARD}</i></cf-card></p>}}"#),
         // The public value has conditions of its own.
         format!("{note}<cf-copy-button text={{last(s.names)}} />"),
         format!(r#"{note}<cf-copy-button text={{s.items.map((item) => item.name).join(", ")}} />"#),
@@ -114,6 +158,35 @@ async fn an_element_for_public_data_stands_beside_a_condition_on_a_private_value
     }
 }
 
+/// A total over private rows stands beside such an element, in either order and
+/// in the rows of a public list. Each person sees their own total.
+#[tokio::test]
+async fn an_element_for_public_data_stands_beside_a_total_over_private_rows() {
+    let sum = "<b>{s.notes.reduce((sum, note) => sum + note.text.length, 0)}</b>";
+    let count = "<b>{s.notes.length}</b>";
+    let named = "<cf-copy-button text={item.name} />";
+    let mut bodies = vec![
+        format!("{{s.items.map((item) => <div>{sum}{named}</div>)}}"),
+        format!("{{s.names.length > 0 && <div>{sum}{BOARD}</div>}}"),
+    ];
+    for total in [sum, count] {
+        for element in [BOARD, COPY] {
+            bodies.push([total, element].concat());
+            bodies.push([element, total].concat());
+        }
+    }
+    for body in bodies {
+        let app = written(&body).await;
+        let own = if body.contains(count) { "1" } else { "7" };
+        assert_eq!(texts(app.view(0), "b"), [own], "{body}");
+        assert_eq!(texts(app.view(1), "b"), ["0"], "{body}");
+        for signer in [1, 2] {
+            assert!(app.receives(signer, "Ada").await, "{body} {signer}");
+        }
+        app.shutdown().await;
+    }
+}
+
 /// Each row has a private field and the button for its public one.
 #[tokio::test]
 async fn a_row_shows_its_private_field_beside_an_element_for_public_data() {
@@ -133,25 +206,454 @@ async fn a_row_shows_its_private_field_beside_an_element_for_public_data() {
 }
 
 /// The order does not help where the private value decides whether the element
-/// is there at all, or in how many rows. The person with the note gets no page.
+/// is there at all, or in how many rows. The compiler does not know which part of
+/// a record is private, so the page leaves the element out. The rest of it stays,
+/// and the person with the note cannot be told from others by the element.
 #[tokio::test]
-async fn an_element_that_a_private_value_brings_is_refused() {
-    for body in [
-        format!(r#"{{s.note !== "" && {BOARD}}}"#),
-        format!(r#"{{s.note !== "" && {BOARD}}}{BOARD}"#),
-        format!(r#"{BOARD}{{s.note !== "" && {BOARD}}}"#),
-        format!(r#"{{s.note === "" ? <i>none</i> : <div>{BOARD}</div>}}"#),
-        format!("{{s.notes.map((note) => <div><i>{{note.text}}</i>{COPY}</div>)}}"),
+async fn an_element_that_a_private_value_brings_is_left_out() {
+    let own = r#"box.text !== """#;
+    let title = "<Board roster={s.title} onAdd={named(s)} />";
+    for (body, rest, others) in [
+        (format!("{{{own} && {BOARD}}}"), [0, 0], 0),
+        (format!("{{{own} && {BOARD}}}{BOARD}"), [0, 0], 1),
+        (format!("{BOARD}{{{own} && {BOARD}}}"), [0, 0], 1),
+        (
+            format!("{{{own} ? <p>{BOARD}</p> : <i>none</i>}}"),
+            [1, 0],
+            0,
+        ),
+        // Nothing is computed there, or nothing is given at all.
+        (format!("{{{own} && {title}}}"), [0, 0], 0),
+        (format!("{{{own} && <p>{title}</p>}}"), [1, 0], 0),
+        (format!("{{{own} && {PLAIN}}}"), [0, 0], 0),
+        (
+            format!(r#"{{{own} && <div>{{s.title !== "" && <p>{title}</p>}}</div>}}"#),
+            [1, 0],
+            0,
+        ),
+        // The condition stands around the list, or in its filter.
+        (
+            format!(
+                "{{{own} && <div>{{s.items.map((item) => <p>{{item.name}}{BOARD}</p>)}}</div>}}"
+            ),
+            [1, 0],
+            0,
+        ),
+        (
+            format!(
+                "{{s.items.filter((item) => {own}).map((item) => <p>{{item.name}}{title}</p>)}}"
+            ),
+            [1, 0],
+            0,
+        ),
+        (
+            format!(
+                "{{s.items.filter((item) => {own}).map((item) => <p>{{item.name}}{{s.title !== \"\" && {title}}}</p>)}}"
+            ),
+            [1, 0],
+            0,
+        ),
+        (
+            format!("{{s.items.map((item) => <p>{{item.name}}{{{own} && {PLAIN}}}</p>)}}"),
+            [1, 1],
+            0,
+        ),
     ] {
         // The page shows it once there is a name, which the other person adds.
-        let body = format!("{{s.names.length > 0 && <div>{body}</div>}}");
+        let body = format!(
+            "const box = {{ text: s.note, title: s.title }};@@<b>open</b>{{s.names.length > 0 && <div>{body}</div>}}"
+        );
         let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
         let mut app = Harness::install(plan, &[2, 1]).await;
         app.fire(1, click("Write")).await;
-        app.leave().await;
-        app.fire(0, click("Add")).await;
-        assert!(app.refusal(1).await.is_some(), "{body}");
-        assert!(app.refusal(2).await.is_none(), "{body}");
+        let added = app.fire(0, click("Add")).await;
+        assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+        for (viewer, paragraphs) in [(1, rest[0]), (0, rest[1])] {
+            let view = app.view(viewer);
+            assert_eq!(texts(view, "b"), ["open"], "{body} {viewer}");
+            assert_eq!(view.all("p").count(), paragraphs, "{body} {viewer}");
+            assert_eq!(handed(view), others, "{body} {viewer}");
+        }
+        app.shutdown().await;
+    }
+}
+
+/// The same pattern as an earlier compiler built it, where an element without any
+/// column has no template of its own.
+fn with_elements_in_place(mut compiled: CompiledPlan) -> CompiledPlan {
+    use commonfabric_core_ir::plan::*;
+    fn put_back(node: &mut TemplateNode, plan: &ExecutablePlan, gone: &mut Vec<HoleId>) {
+        if let TemplateNode::Region { selector, arms, .. } = node {
+            let shown = arms.values().map(|id| &plan.templates[id].root);
+            let shown: Vec<_> = shown.collect();
+            let element = |root: &&&TemplateNode| {
+                matches!(
+                    root,
+                    TemplateNode::Component { .. } | TemplateNode::Guest { .. }
+                )
+            };
+            if let Some(&root) = shown.iter().find(element) {
+                gone.push(*selector);
+                *node = root.clone();
+            }
+        } else if let TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } =
+            node
+        {
+            for child in children {
+                put_back(child, plan, gone);
+            }
+        }
+    }
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let before = plan.clone();
+    for template in plan.templates.values_mut() {
+        let mut gone = vec![];
+        put_back(&mut template.root, &before, &mut gone);
+        template.holes.retain(|hole, _| !gone.contains(hole));
+    }
+    assert_ne!(plan, before);
+    compiled.plan_hash = executable_hash(&plan).unwrap().0;
+    compiled.plan_bytes = encode_executable(&plan).unwrap();
+    compiled
+}
+
+/// A private value before the element gives it a label where the compiler cannot
+/// put the element first. Then only the element is missing, and only while the
+/// page needs the private value. A plan from before leaves out what the condition
+/// around the element shows.
+#[tokio::test]
+async fn an_element_goes_and_comes_back_with_the_label_of_its_condition() {
+    let note = r#"{s.names.length > 0 && <b>{shown(s.note)}</b>}"#;
+    for element in [
+        COPY,
+        BOARD,
+        // The element itself computes something there.
+        r#"<cf-copy-button text={"To " + s.title} />"#,
+        "<p><i>{s.title}</i><Plain /></p>",
+        // A list stands below the condition.
+        "<div>{members().slice(0, 1).map((one) => <p><i>{s.title}</i><Plain /></p>)}</div>",
+    ] {
+        let body = format!(
+            "{note}<button onClick={{clear(s)}}>Clear</button>{{s.chosen === undefined && {element}}}"
+        );
+        let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
+        let mut plans = vec![(plan.clone(), usize::from(element.contains("<i>")))];
+        if element.contains(PLAIN) {
+            plans.push((with_elements_in_place(plan), 0));
+        }
+        for (plan, rest) in plans {
+            let mut app = Harness::install(plan, &[1, 2]).await;
+            app.fire(0, click("Write")).await;
+            for (button, own, there) in [
+                ("", vec![], 1),
+                ("Add", vec!["secret"], 0),
+                ("Clear", vec![], 1),
+            ] {
+                if !button.is_empty() {
+                    let result = app.fire(1, click(button)).await;
+                    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+                }
+                let view = app.view(0);
+                assert_eq!(texts(view, "b"), own, "{body} {button}");
+                assert_eq!(handed(view), there, "{body} {button}");
+                let title = usize::from(element.contains("<i>"));
+                let title = if there == 0 { rest } else { title };
+                assert_eq!(texts(view, "i").len(), title, "{body} {button}");
+            }
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The label of a value decides, not the value: a value that fails, or that its
+/// place could not take, brings no other answer.
+#[tokio::test]
+async fn an_element_does_not_show_what_the_private_value_is() {
+    let copy = |text: &str| format!("<cf-copy-button text={{{text}}} />");
+    for (element, there) in [
+        (copy("box.text"), 0),
+        (copy("strict(box.text)"), 0),
+        (format!("{{strict(box.text) !== \"\" && {PLAIN}}}"), 0),
+        (
+            r#"<cf-copy-button text="Ada"><i>{box.text}</i></cf-copy-button>"#.into(),
+            1,
+        ),
+        (
+            r#"<cf-copy-button text="Ada"><i>{strict(box.text)}</i></cf-copy-button>"#.into(),
+            1,
+        ),
+        (
+            r#"<cf-copy-button text="Ada"><a href={box.text}>x</a></cf-copy-button>"#.into(),
+            1,
+        ),
+    ] {
+        let body = format!("const box = {{ text: s.note, title: s.title }};@@<b>open</b>{element}");
+        for note in ["", "other", "https://example.com/", "javascript:alert(1)"] {
+            let mut modules = modules("PerUser", "CurrentPrincipal", &body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            let default =
+                |note: &str| format!(r#"note: PerUser<Private<Default<string, "{note}">>>"#);
+            *source = source.replace(&default(""), &default(note));
+            let app = Harness::install(compile_modules(modules), &[1]).await;
+            assert_eq!(texts(app.view(0), "b"), ["open"], "{element} {note}");
+            assert_eq!(handed(app.view(0)), there, "{element} {note}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// An installed plan from before keeps working. What the nearest condition shows
+/// goes with the element, also if the element is in a list there. A page without
+/// a condition is refused. A button that copies on a press stays.
+#[tokio::test]
+async fn an_installed_page_leaves_out_what_is_around_the_element() {
+    let ends = r#"if (s.note === "other") throw new Error("note");"#;
+    let note = "<b>{shown(s.note)}</b>";
+    let list =
+        |element: &str| format!("<div>{{members().map((one) => <p><i>x</i>{element}</p>)}}</div>");
+    for (body, now, before) in [
+        (format!("<b>none</b>{PLAIN}"), [0, 1], Some([0, 1])),
+        (
+            format!("<b>none</b>{{s.chosen === undefined && <p><i>x</i>{PLAIN}</p>}}"),
+            [1, 1],
+            Some([1, 1]),
+        ),
+        (
+            format!("{note}{{s.chosen === undefined && <p><i>x</i>{PLAIN}</p>}}"),
+            [1, 0],
+            Some([0, 0]),
+        ),
+        (
+            format!("{note}{{s.chosen === undefined && {}}}", list(PLAIN)),
+            [1, 0],
+            Some([0, 0]),
+        ),
+        (
+            format!("{note}{{s.chosen === undefined && {}}}", list(ADA)),
+            [1, 1],
+            Some([1, 1]),
+        ),
+        (format!("{ends}@@<b>none</b>{PLAIN}"), [0, 0], None),
+        (format!("{ends}@@<b>none</b>{ADA}"), [0, 1], Some([0, 1])),
+    ] {
+        let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
+        for (plan, expected) in [
+            (with_elements_in_place(plan.clone()), before),
+            (plan, Some(now)),
+        ] {
+            let Some(expected) = expected else {
+                let app = Harness::unopened(plan, 1).await;
+                assert!(app.refusal(1).await.is_some(), "{body}");
+                app.shutdown().await;
+                continue;
+            };
+            let app = Harness::install(plan, &[1]).await;
+            let view = app.view(0);
+            assert_eq!(texts(view, "b"), ["none"], "{body}");
+            assert_eq!([view.all("i").count(), handed(view)], expected, "{body}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// The same page with the guest or the map at its top in the place of each button.
+/// The compiler refuses such a page, but a server can get the plan.
+fn with_buttons_replaced(mut compiled: CompiledPlan) -> CompiledPlan {
+    use commonfabric_core_ir::plan::*;
+    fn each(node: &mut TemplateNode, change: &mut impl FnMut(&mut TemplateNode)) {
+        change(node);
+        if let TemplateNode::Element { children, .. } | TemplateNode::Fragment { children } = node {
+            children.iter_mut().for_each(|child| each(child, change));
+        }
+    }
+    let is = |node: &TemplateNode, tag: &str| matches!(node, TemplateNode::Component { component, .. } if *component == tag.into());
+    let mut plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let mut by = None;
+    for template in plan.templates.values_mut() {
+        each(&mut template.root, &mut |node| {
+            if is(node, "cf-map") || matches!(node, TemplateNode::Guest { .. }) {
+                by = Some(node.clone());
+            }
+        });
+    }
+    let by = by.unwrap();
+    for template in plan.templates.values_mut() {
+        each(&mut template.root, &mut |node| {
+            if is(node, "cf-copy-button") {
+                *node = by.clone();
+            }
+        });
+    }
+    compiled.plan_hash = executable_hash(&plan).unwrap().0;
+    compiled.plan_bytes = encode_executable(&plan).unwrap();
+    compiled
+}
+
+/// A button that copies only on a press tells nobody that it is there. So a
+/// private value can decide that, also in a plan from before, and a public value
+/// of the page stays public there. The text itself is public.
+#[tokio::test]
+async fn a_button_that_copies_on_a_press_stands_where_a_private_value_brings_it() {
+    let title = "<cf-copy-button text={s.title} />";
+    let list = |rows: &str, element: &str| format!("{{{rows}.map((row) => <p>{element}</p>)}}");
+    // All rows share what one function computes for them.
+    let all = |rows: &str| {
+        let rows = list(rows, "<cf-copy-button text={all} />");
+        format!("const all = last(s.names);@@{rows}")
+    };
+    let mine = "s.notes";
+    let filtered = r#"s.items.filter((item) => s.note !== "")"#;
+    let cut = "s.items.slice(0, s.note.length)";
+    for (body, there) in [
+        (format!("{{s.note !== \"\" && <p>{ADA}</p>}}"), 1),
+        (format!("{{s.note !== \"\" && {title}}}"), 1),
+        (list(mine, ADA), 1),
+        (list(mine, title), 1),
+        (all(mine), 1),
+        (list(filtered, ADA), 1),
+        (list(filtered, title), 1),
+        (all(filtered), 1),
+        (list(cut, ADA), 1),
+        (list(cut, title), 1),
+        (all(cut), 1),
+        (
+            format!("{{s.note !== \"\" && <div>{}</div>}}", list("s.items", ADA)),
+            1,
+        ),
+    ] {
+        let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
+        let mut plans = vec![plan.clone()];
+        if body.contains(ADA) {
+            plans.push(with_elements_in_place(plan));
+        }
+        for plan in plans {
+            let mut app = Harness::install(plan, &[1, 2]).await;
+            for (button, there) in [("Add", 0), ("Write", there)] {
+                let result = app.fire(0, click(button)).await;
+                assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+                assert_eq!(handed(app.view(0)), there, "{body} {button}");
+                assert_eq!(handed(app.view(1)), 0, "{body} {button}");
+            }
+            assert!(!app.receives(1, "private").await, "{body}");
+            app.shutdown().await;
+        }
+    }
+}
+
+/// A guest and a map in the same rows stay away because of why the row is there,
+/// although all that they get is public.
+#[tokio::test]
+async fn a_guest_or_a_map_does_not_stand_in_a_row_that_a_private_value_brings() {
+    for element in [PLAIN, "<cf-map zoom={3} />"] {
+        for rows in [
+            "s.notes",
+            r#"s.items.filter((item) => s.note !== "")"#,
+            "s.items.slice(0, s.note.length)",
+        ] {
+            let body = format!("{element}{{{rows}.map((row) => <p>{ADA}</p>)}}");
+            let plan = compile_modules(modules("PerUser", "CurrentPrincipal", &body));
+            let count = |view: &View| handed(view) + view.all("cf-map").count();
+            // Only the element is missing, and not the one at the top.
+            let mut app = Harness::install(with_buttons_replaced(plan.clone()), &[1, 2]).await;
+            for button in ["Add", "Write"] {
+                let result = app.fire(0, click(button)).await;
+                assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+            }
+            assert_eq!(app.view(0).all("p").count(), 1, "{body}");
+            assert_eq!(count(app.view(0)), 1, "{body}");
+            assert_eq!(count(app.view(1)), 1, "{body}");
+            app.shutdown().await;
+        }
+        // An element without a place of its own takes its row with it, and a row
+        // is a part of the page.
+        for rows in [
+            r#"members().filter((one) => s.note !== "")"#,
+            "members().slice(0, s.note.length)",
+        ] {
+            let body = format!("{element}{{{rows}.map((row) => <p>{ADA}</p>)}}");
+            for (note, opens) in [("", true), ("secret", false)] {
+                let mut modules = modules("PerUser", "CurrentPrincipal", &body);
+                let source = modules.get_mut("main.tsx").unwrap();
+                *source = source.replace(
+                    r#"Default<string, "">"#,
+                    &format!(r#"Default<string, "{note}">"#),
+                );
+                let plan = with_elements_in_place(compile_modules(modules));
+                let app = Harness::unopened(with_buttons_replaced(plan), 1).await;
+                assert_eq!(app.refusal(1).await.is_none(), opens, "{body} {note}");
+                app.shutdown().await;
+            }
+        }
+    }
+}
+
+/// The server and the browser give the same answer in each place: beside a
+/// private value, in a row, in a drawn pattern, and where a value could end the
+/// page. The other order draws the element where the condition is public.
+#[tokio::test]
+async fn a_page_with_a_missing_element_shows_the_rest() {
+    let chosen = format!("{{s.chosen === undefined && {COPY}}}");
+    let wish = format!("{{s.wished === undefined && {COPY}}}");
+    let note = "<b>{shown(s.note)}</b>";
+    for (body, there) in [
+        (format!("{note}{chosen}"), 0),
+        (format!("{chosen}{note}"), 1),
+        (format!("{note}{wish}"), 0),
+        (format!("{wish}{note}"), 1),
+        (
+            format!("{{members().map((one) => <p>{note}{chosen}</p>)}}"),
+            0,
+        ),
+        (
+            format!("{{members().map((one) => <p>{chosen}{note}</p>)}}"),
+            1,
+        ),
+        ("<Card title={s.title} note={s.note} />".into(), 0),
+        // The statement ends the page for another note.
+        (
+            format!(
+                r#"if (s.note === "other") throw new Error("note");@@<b>{{s.note}}</b>{PLAIN}"#
+            ),
+            0,
+        ),
+        (
+            format!("const word = shown(s.note);@@<b>{{word}}</b>{PLAIN}"),
+            1,
+        ),
+    ] {
+        let mut modules = modules("PerUser", "CurrentPrincipal", &body);
+        let source = modules.get_mut("main.tsx").unwrap();
+        *source = source.replace(
+            r#"note: PerUser<Private<Default<string, "">>>"#,
+            r#"note: PerUser<Private<Default<string, "secret">>>"#,
+        );
+        let app = Harness::install(compile_modules(modules), &[1]).await;
+        assert_eq!(texts(app.view(0), "b"), ["secret"], "{body}");
+        assert_eq!(handed(app.view(0)), there, "{body}");
+        let card = usize::from(body.contains("Card"));
+        assert_eq!(texts(app.view(0), "i").len(), card, "{body}");
+        app.shutdown().await;
+    }
+}
+
+/// An element that only draws for the person who has the page tells nobody else
+/// that it is there. A public condition brings any element.
+#[tokio::test]
+async fn an_element_that_hands_out_nothing_can_depend_on_a_private_value() {
+    let act = r#"<cf-space-act act="leave" verb="record" />"#;
+    for body in [
+        r#"{s.note !== "" && <cf-chip label={s.title} />}"#.to_string(),
+        r#"{s.note !== "" && <cf-button>{s.title}</cf-button>}"#.into(),
+        format!(r#"{{s.note !== "" && {act}}}"#),
+        "{s.notes.map((note) => <cf-chip label={note.text} />)}".into(),
+        format!(
+            r#"{{s.title !== "" && {BOARD}}}{{s.items.map((item) => <p>{{s.note}}{COPY}</p>)}}"#
+        ),
+    ] {
+        let app = written(&body).await;
+        for person in [1, 2] {
+            assert!(app.refusal(person).await.is_none(), "{body} {person}");
+        }
         app.shutdown().await;
     }
 }
@@ -161,8 +663,13 @@ async fn an_element_that_a_private_value_brings_is_refused() {
 #[tokio::test]
 async fn a_condition_on_a_private_value_tells_another_person_nothing() {
     let condition = r#"{s.note !== "" && <b>{s.note}</b>}"#;
-    let element = r#"<cf-copy-button text={s.names.join(", ")} />"#;
-    for body in [[condition, element], [element, condition]] {
+    let total = "<b>secret</b><i>{s.notes.length}</i>";
+    for body in [
+        [condition, COPY],
+        [COPY, condition],
+        [total, COPY],
+        [COPY, total],
+    ] {
         let plan = compile_modules(modules("PerSpace", &owner(), &body.concat()));
         let mut app = Harness::everyone_writes(plan, &[1]).await;
         let mut answers = Vec::new();
@@ -178,8 +685,7 @@ async fn a_condition_on_a_private_value_tells_another_person_nothing() {
 }
 
 /// An element for public data does not learn from a statement that did not fail
-/// whether there is a note: the page of its writer is refused with and without
-/// one.
+/// whether there is a note: the page of its writer lacks it with and without one.
 #[tokio::test]
 async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_do() {
     let names = r#"const names = ["Ada"];"#;
@@ -188,8 +694,14 @@ async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_d
     let absent = r#"const seen = s.note === "" ? new Set<string>() : undefined;"#;
     let add = r#"if (seen !== undefined) seen.add("x");"#;
     let check = r#"if (s.note !== "") throw new Error("note");"#;
-    for (body, opens) in [
+    for (body, there) in [
         (format!("{names} {check}@@{team}"), false),
+        // The element gets nothing that a page computes.
+        (format!("{check}@@{PLAIN}"), false),
+        (
+            format!("const word = shown(s.note);@@<i>{{word}}</i>{PLAIN}"),
+            true,
+        ),
         (format!("{names} {absent} {add}@@{team}"), true),
         (format!("{names}@@{team}<i>{{s.note}}</i>"), true),
         // The check needs a set that public data has changed before it.
@@ -222,11 +734,36 @@ async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_d
                 r#"note: PerSpace<Private<Default<string, "">>>"#,
                 &format!("note: PerSpace<Private<Default<string, {note:?}>>>"),
             );
-            let app = Harness::unopened(compile_modules(modules), 1).await;
-            let refused = app.refusal(1).await;
-            assert_eq!(refused.is_none(), opens, "{note} {body} {refused:?}");
+            let plan = compile_modules(modules);
+            // The check ends the page for its writer.
+            if !there && !note.is_empty() {
+                let app = Harness::unopened(plan, 1).await;
+                assert!(app.refusal(1).await.is_some(), "{note} {body}");
+                app.shutdown().await;
+                continue;
+            }
+            let app = Harness::install(plan, &[1]).await;
+            assert_eq!(handed(app.view(0)), usize::from(there), "{note} {body}");
             app.shutdown().await;
         }
+    }
+}
+
+/// The errors of a page with this body.
+fn rejected(body: &str) -> Vec<commonfabric_core_compiler::Diagnostic> {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    match compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: modules("PerUser", "CurrentPrincipal", body),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    }) {
+        CompileResponse::Rejected(diagnostics) => diagnostics,
+        _ => panic!("{body} compiles"),
     }
 }
 
@@ -234,26 +771,84 @@ async fn an_element_for_public_data_does_not_show_what_a_private_value_did_not_d
 /// private value decided.
 #[test]
 fn an_element_for_public_data_takes_nothing_that_a_private_value_decided() {
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, LockMode, compile_in_process,
-    };
-    for value in ["s.note", r#"s.note === "" ? "none" : s.names.join(", ")"#] {
+    for value in [
+        "s.note",
+        r#"s.note === "" ? "none" : s.names.join(", ")"#,
+        "String(s.notes.length)",
+    ] {
         for element in [
             format!("<Board roster={{{value}}} onAdd={{named(s)}} />"),
             format!("<cf-copy-button text={{{value}}} />"),
         ] {
-            let CompileResponse::Rejected(diagnostics) = compile_in_process(&CompileRequest {
-                entry: "main.tsx".into(),
-                modules: modules("PerUser", "CurrentPrincipal", &element),
-                lock: None,
-                edits: Default::default(),
-                lock_mode: LockMode::Init,
-                limits: Default::default(),
-            }) else {
-                panic!("{element} compiles")
-            };
+            let diagnostics = rejected(&element);
             let named = |rule: &str| diagnostics.iter().any(|found| found.rule == rule);
             assert!(named("D18"), "{element}: {diagnostics:?}");
+        }
+    }
+    // The row computes this from its own private field.
+    let element = "{s.notes.map((note) => <p><cf-copy-button text={s.title + note.text} /></p>)}";
+    assert!(rejected(element).iter().any(|found| found.rule == "D18"));
+}
+
+/// Where the compiler knows that a private value decides whether such an element
+/// is there, it says so and names a way on.
+#[test]
+fn the_compiler_refuses_an_element_that_a_private_value_brings() {
+    for (name, element) in [
+        ("a guest", BOARD),
+        ("a guest", "<Board roster={s.title} onAdd={named(s)} />"),
+        ("a guest", PLAIN),
+        ("cf-map", "<cf-map center={{ lat: 1, lng: 2 }} />"),
+    ] {
+        for (before, after) in [
+            (r#"{s.note !== "" && "#, "}"),
+            ("{s.notes.length > 0 && ", "}"),
+            (r#"{s.note === "" ? <i>none</i> : "#, "}"),
+            (r#"{s.note === "" ? "#, " : <i>none</i>}"),
+            (r#"{s.note !== "" && <div>{s.title !== "" && "#, "}</div>}"),
+            ("{s.notes.map((note) => <p>{note.text}", "</p>)}"),
+            // Another handler makes what is in the element anew.
+            (
+                r#"<div onClick={s.note !== "" ? add(s) : write(s)}><p>"#,
+                "</p></div>",
+            ),
+            (
+                r#"<div onClick={s.title !== "" ? add(s) : write(s)}><div onClick={s.note !== "" ? add(s) : undefined}>"#,
+                "</div></div>",
+            ),
+            (
+                r#"{s.note !== "" && <div>{s.items.map((item) => <p>{item.name}"#,
+                "</p>)}</div>}",
+            ),
+            (
+                r#"{s.items.filter((item) => s.note !== "").map((item) => <p>{item.name}"#,
+                "</p>)}",
+            ),
+            // The number of public rows in a window over both lists tells how many
+            // private ones are in it.
+            (
+                r#"{[...s.items, ...s.items.filter((item) => s.note !== "")].slice(-2).map((item) => <p>{item.name}"#,
+                "</p>)}",
+            ),
+            (
+                r#"{[...s.items, ...s.items.filter((item) => s.note !== "")].slice(-2).filter((item) => item.name !== "").map((item) => <p>{item.name}"#,
+                "</p>)}",
+            ),
+        ] {
+            let body = [before, element, after].concat();
+            let diagnostics = rejected(&body);
+            let found = diagnostics.iter().any(|found| {
+                found.rule == "D18"
+                    && found.message.starts_with(&format!("{name} hands out"))
+                    && found.message.contains("Put it outside")
+            });
+            assert!(found, "{body}: {diagnostics:?}");
+            // A button that copies on a press can be there.
+            compile_modules(modules(
+                "PerUser",
+                "CurrentPrincipal",
+                &[before, ADA, after].concat(),
+            ));
         }
     }
 }

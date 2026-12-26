@@ -2349,6 +2349,7 @@ fn per_row_operator_dispatches_each_plan_once_and_preserves_owner_order() {
             };
             let reference = Datum::new(Value::Reference(kind), public.clone());
             OutputRow {
+                existence: None,
                 id: id(n),
                 order: Rc::new(QueryOrder::Identity(id(n))),
                 record: Datum::new(

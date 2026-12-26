@@ -220,7 +220,10 @@ export function registerRowControls() {
       this.#button.type = "button";
       this.#status.setAttribute("aria-live", "polite");
       this.#button.append(this.#slot, this.#status);
-      this.#button.addEventListener("click", () => this.#copy());
+      // Only the person's own press copies, not a click that a script makes.
+      this.#button.addEventListener("click", (event) => {
+        if (event.isTrusted) this.#copy();
+      });
       this.shadowRoot!.append(this.#button);
     }
 

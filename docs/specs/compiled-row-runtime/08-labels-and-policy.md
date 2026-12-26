@@ -721,13 +721,20 @@ timing the engine reports, and an audit record.
   by a field, a window, a group, `distinct`, `flatMap`, `reduce`, a join, or
   `find`) puts what it read into the label of every row it returns. A
   function that reads its row's index, the array itself, or an aggregate
-  over the array gets the label of the whole array. The label of the result
-  as a whole, which covers its length and its order, is the join over all
-  rows, including those that a filter left out. This follows CFC §8.5.4.3,
+  over the array gets the label of the whole array. A step has the labels of
+  the steps that it takes its rows from, and of no other step. A list that
+  only the function of the step reads has a label of its own. If the function
+  decides with it how many rows there are, or their order, the list that the
+  function gives has the label, and so has every row. A private total on a page
+  or in a row therefore leaves the other values there public. A value of the page
+  that a row only passes on keeps its own label too. That the row is there is in
+  the label of the row, and an element that hands out also asks for that one
+  (CLIENT-62). The label of the result as a whole, which covers its length and
+  its order, is the join over all rows, including those that a filter left out. This follows CFC §8.5.4.3,
   which gives an element the label of its own reads and gives the container
   the observations of membership, order, and length. Integrity follows the
-  same division: a field a row copies keeps its author, and a row never
-  gains evidence that only another row carries.
+  same division: a field a row copies keeps its author, and a row never gains
+  evidence that only another row carries.
 - **LABEL-119.** The label of a row covers every read that decided that the
   row is present. That a filter left another row out is part of the label of
   the whole result only, and nothing under a row's own label says so. A

@@ -546,6 +546,7 @@ fn a_group_has_the_labels_of_the_values_in_its_key() {
         let rows = authors.iter().enumerate().map(|(i, &author)| {
             let id = key(&identity, i as u64).id;
             OutputRow {
+                existence: None,
                 id,
                 order: std::rc::Rc::new(QueryOrder::Ordinal(i as u64)),
                 record: record(record(Datum::new(Value::Int(author), label.clone()))),
@@ -857,6 +858,7 @@ fn viewer_parameters_isolate_own_rows_inside_the_same_class() {
             },
         );
         OutputRow {
+            existence: None,
             id,
             order: Rc::new(QueryOrder::Identity(id)),
             record: Datum::new(
@@ -2940,6 +2942,7 @@ fn guarded_input_exposes_only_the_reason_at_the_verified_path() {
     let bindings = [(
         input,
         vec![OutputRow {
+            existence: None,
             id,
             order: std::rc::Rc::new(QueryOrder::Identity(id)),
             record: pending.clone(),
@@ -6792,6 +6795,9 @@ mod handler_admission;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/failed_statements.rs"]
 mod failed_statements;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/private_totals.rs"]
+mod private_totals;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/public_first.rs"]
 mod public_first;

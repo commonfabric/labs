@@ -181,6 +181,7 @@ impl Read<'_, '_> {
                 Direction::Ascending,
             );
             output.push(OutputRow {
+                existence: None,
                 id: *id,
                 record,
                 order,

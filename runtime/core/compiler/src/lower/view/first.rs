@@ -119,6 +119,26 @@ impl Lower<'_, '_> {
         Ok(Some((front, first)))
     }
 
+    /// Whether an arm that shows no value of its own has a statement, or changes a
+    /// collection from before the condition. Leaves out what nothing needs.
+    pub(super) fn acts(&mut self, arm: &mut Frame) -> Result<bool> {
+        let size = arm.block.instructions.len();
+        self.graph.budget.charge(&arm.file, size)?;
+        let slots = (0..arm.block.parameters.len() as u32).map(ValueId);
+        compact_block(&self.plan.functions, &mut arm.block, slots)?;
+        if arm
+            .block
+            .instructions
+            .iter()
+            .any(|ins| ins.result.is_none())
+        {
+            return Ok(true);
+        }
+        let parts = Parts::of(&mut arm.block)?;
+        let found = self.collections(arm, &parts, &[])?;
+        Ok(found.is_none_or(|(_, changed)| !changed.is_empty()))
+    }
+
     /// The instructions that can end the function (VIEW-79).
     fn ends(&mut self, f: &Frame) -> Result<Vec<usize>> {
         let instructions = &f.block.instructions;

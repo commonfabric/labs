@@ -379,6 +379,7 @@ impl Read<'_, '_> {
         let guarded = self.append_arguments(&mut args, arguments, params).ok()?;
         // The last formal cannot be read, including through a nested arm.
         let row = OutputRow {
+            existence: None,
             id: Id::from_bytes([0; 32]),
             record: Datum::new(
                 Value::Reference(Reference::Row(RowKey::start(relation))),
@@ -667,7 +668,7 @@ impl Read<'_, '_> {
         } else {
             self.predicate(function, row)?
         };
-        row.record.label = cfc::join(self.labels, &self.shared, &row.record.label)?;
+        row.depend(self.labels, &self.shared)?;
         if !first {
             self.shared = shared;
         }

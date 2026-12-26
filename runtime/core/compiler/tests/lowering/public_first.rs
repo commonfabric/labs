@@ -3,9 +3,9 @@
 
 use super::*;
 
-/// Compiles a page and draws it from another pattern. Gives the plans of both.
-fn plans(before: &str, body: &str) -> [ExecutablePlan; 2] {
-    let page = r#"
+/// A page that shows a private note before `body`.
+fn page(before: &str, body: &str) -> String {
+    r#"
 import {type Confidential, type CurrentPrincipal, type Default, type MaxConfidentiality, pattern, type PatternState, type PerSpace, type PerUser, UI, type Wish} from '@commonfabric/pattern-language';
 type Own = readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }];
 type Names = Default<string[], []>;
@@ -25,7 +25,12 @@ const last = (names: readonly string[]): string => { let out = ""; for (const na
 export const Page = pattern((s: PatternState<State>) => { BEFORE return { [UI]: <main>{s.note !== "" && <i>{s.note}</i>}BODY</main> }; });
 "#
     .replace("BEFORE", before)
-    .replace("BODY", body);
+    .replace("BODY", body)
+}
+
+/// Compiles a page and draws it from another pattern. Gives the plans of both.
+fn plans(before: &str, body: &str) -> [ExecutablePlan; 2] {
+    let page = page(before, body);
     let around = r#"
 import {type Default, pattern, type PatternState, type PerSpace, UI} from '@commonfabric/pattern-language';
 import {Page} from './page.tsx';
@@ -125,4 +130,78 @@ fn a_function_that_can_fail_stays_beside_the_property() {
         })
     });
     assert_eq!(calls[0], calls[1]);
+}
+
+/// The author learns which element can be missing for the person who wrote the
+/// note, and what helps. Nothing is said where the element is always there.
+#[test]
+fn the_author_learns_that_an_element_can_be_missing() {
+    const NOTE: &str = r#"{s.note !== "" && <i>{s.note}</i>}"#;
+    let board = "<Board />";
+    let wish = format!("{{s.wished === undefined && {board}}}");
+    let chosen = format!("{{s.item === undefined && {board}}}");
+    let in_row = format!("{{s.items.map((row) => <p>{{row.name}}{chosen}</p>)}}");
+    let public = format!("{{s.others.length > 0 && {board}}}");
+    let text = r#"<cf-copy-button text={s.wished ?? ""} />"#;
+    let drawing = "{s.item === undefined && <cf-text>x</cf-text>}";
+    let notices = |source: &str| {
+        let guest = r#"const Board = guest<{ inputs: {}; verbs: {} }>({ document: "./index.html", script: "./guest.js" });"#;
+        let source = source
+            .replace(
+                "import {type Confidential",
+                "import {guest, type Confidential",
+            )
+            .replace("pattern-language';", &format!("pattern-language'; {guest}"));
+        let mut request = request(&source);
+        for (file, text) in [
+            ("guest.js", "// Guest SDK"),
+            ("index.html", "<main></main>"),
+        ] {
+            request.modules.insert(file.into(), text.into());
+        }
+        let compiled = accepted(&request).0;
+        let diagnostics = compiled.diagnostics.into_iter();
+        diagnostics
+            .filter(|d| d.rule == "CLIENT-62")
+            .collect::<Vec<_>>()
+    };
+    for (body, missing) in [
+        (&*wish, Some("a guest")),
+        (&chosen, Some("a guest")),
+        // The button stays, but without its text.
+        (text, Some("cf-copy-button text")),
+        (board, None),
+        (&public, None),
+        // The note is not in the rows.
+        (&in_row, None),
+        // These hand out nothing by being there.
+        (drawing, None),
+        (
+            r#"{s.item === undefined && <cf-copy-button text="Ada" />}"#,
+            None,
+        ),
+    ] {
+        let after = page("", body);
+        let found = notices(&after);
+        assert_eq!(found.len(), missing.iter().len(), "{body} {found:?}");
+        for (notice, name) in found.iter().zip(missing) {
+            assert_eq!(notice.severity, Severity::Notice);
+            let line = after.lines().nth(notice.line - 1).unwrap();
+            let place = &line[notice.column - 1..];
+            assert!(
+                place.starts_with(if body == text { "text" } else { "Board" }),
+                "{notice:?}"
+            );
+            let message = format!("{name} can be missing for a person who has a value in note at");
+            assert!(notice.message.starts_with(&message), "{notice:?}");
+        }
+        // The move that the notice names helps.
+        let before = after
+            .replace(NOTE, "")
+            .replace("</main>", &format!("{NOTE}</main>"));
+        assert_ne!(before, after);
+        assert_eq!(notices(&before), [], "{body}");
+        // There is no private value before it.
+        assert_eq!(notices(&after.replace(NOTE, "")), [], "{body}");
+    }
 }

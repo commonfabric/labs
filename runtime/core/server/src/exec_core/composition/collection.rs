@@ -92,6 +92,7 @@ impl Collection {
             Datum::new(Value::Record(record), self.existence.clone()),
         );
         self.rows.push(OutputRow {
+            existence: None,
             id,
             order: std::rc::Rc::new(QueryOrder::Ordinal(self.rows.len() as u64)),
             record: Datum::new(

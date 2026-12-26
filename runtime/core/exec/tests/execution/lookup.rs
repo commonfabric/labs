@@ -1194,3 +1194,91 @@ fn nested_collection_point_read_preserves_outer_scan_fuel() {
         assert_eq!(actual.err(), expected.err(), "budget {budget}");
     }
 }
+
+/// A step that looks a row up in another query keeps what the steps before it
+/// read, and does not take it into the labels of its own values.
+#[test]
+fn a_query_inside_a_query_keeps_the_labels_of_the_steps_apart() {
+    let mut plan = fixture();
+    let mut hidden = plan.relations[&REL].clone();
+    let key_field = hidden.fields.remove(&KEY).unwrap();
+    hidden.fields.insert(LINK, key_field.clone());
+    let fields = [(LINK, key_field.ty)].into();
+    let row_type = plan_type(&mut plan, TypeDef::Row { fields });
+    hidden.row_type = row_type;
+    plan.relations.insert(CHILD, hidden);
+    let kind = RefKind::RowRef { row_type };
+    let hidden = plan_type(&mut plan, TypeDef::Reference { kind });
+
+    let scan = |row_type, relation| QueryNode {
+        row_type,
+        operator: Operator::Scan { relation },
+    };
+    let mut inner = point_query();
+    inner.parameters.clear();
+    inner.nodes = vec![scan(ROW, REL)];
+    inner.output = edge(0, ROW);
+    plan.queries.insert(DETAIL, inner);
+
+    let lists = [hidden, ROW].map(|element| plan_type(&mut plan, TypeDef::Array { element }));
+    let mut body = PureBody::new(vec![lists[0], lists[1], ROW]);
+    let array = ValueId(1);
+    let length = body.add(INT, Operation::ArrayLen { array });
+    let function = body.finish(&mut plan, INT, length);
+    let mut outer = point_query();
+    let relation = CHILD;
+    outer.inputs.insert(ViewInput::Relation { relation });
+    outer.nodes = vec![
+        scan(hidden, CHILD),
+        QueryNode {
+            row_type: ROW,
+            operator: Operator::CollectionPointRead {
+                collection: CollectionSource::Query { query: DETAIL },
+                reference: QueryArgument::Parameter { id: ParameterId(0) },
+            },
+        },
+        QueryNode {
+            row_type: INT,
+            operator: Operator::Project {
+                from: edge(1, ROW),
+                sources: vec![edge(0, hidden), edge(1, ROW)],
+                arguments: vec![],
+                function,
+                filter: false,
+                first: false,
+            },
+        },
+    ];
+    outer.identity = ElementIdentity::Input { from: NodeId(1) };
+    outer.output = edge(2, INT);
+    let query = QueryId(43);
+    plan.queries.insert(query, outer);
+    let verified = verify_plan(&plan).unwrap();
+
+    let mut labels = LabelDictionary::new();
+    let mut world = data(&labels, 3);
+    let reader = vec![vec![Atom::User("reader".into())]];
+    let private = Label {
+        confidentiality: reader,
+        ..Default::default()
+    };
+    let private = labels.intern(private).unwrap();
+    let public = labels.public();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let reference = Value::Reference(Reference::Row(key(&identity, 1)));
+    let args = [Datum::new(reference, public.clone())];
+    for existence in [public.clone(), private] {
+        world.existence.insert(CHILD, existence.clone());
+        let (bindings, authority) = Default::default();
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let counts = &mut EvalCounters::default();
+        let output = evaluator
+            .query(query, &args, &mut labels, 100_000, counts)
+            .unwrap();
+        assert_eq!(output.existence, existence);
+        assert_eq!(*output.rows[0].record.value, Value::Int(1));
+        assert_eq!(output.rows[0].record.label, public);
+    }
+}

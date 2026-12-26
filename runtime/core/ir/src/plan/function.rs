@@ -590,6 +590,18 @@ impl Block {
         }
     }
 
+    /// Whether the block ends with a new array that it returns. No data decides
+    /// then how many elements the array has.
+    pub fn returns_new_array(&self) -> bool {
+        let results = self.instructions.iter().filter(|i| i.result.is_some());
+        let last = ValueId((self.parameters.len() + results.count()).wrapping_sub(1) as u32);
+        matches!(&self.exit, Exit::Return { value: Some(value) } if *value == last)
+            && self.instructions.last().is_some_and(|instruction| {
+                instruction.result.is_some()
+                    && matches!(instruction.operation, Operation::ArrayNew { .. })
+            })
+    }
+
     /// Whether a viewer's membership is read anywhere in this structured body.
     pub fn reads_viewer_role(&self) -> bool {
         self.reads_membership(true)

@@ -630,6 +630,28 @@ pub fn withhold_outside_links(
     }
 }
 
+/// The columns that bring the elements of a view that hand out that they are
+/// there, and a template with such an element that no column brings by itself.
+fn places(plan: &ExecutablePlan, view: ViewId) -> (PlanSet<FieldId>, Option<TemplateId>) {
+    let hands_out = |id: &TemplateId| {
+        let template = plan.templates.get(id);
+        template.is_some_and(|t| commonfabric_core_verify::hands_out(&t.root))
+    };
+    let mut brings = PlanSet::new();
+    let mut brought = PlanSet::new();
+    let templates = || plan.templates.iter().filter(|(_, t)| t.view == view);
+    for (_, template) in templates() {
+        for (selector, arms) in render::regions(&template.root) {
+            for &arm in arms.values().filter(|id| hands_out(id)) {
+                brings.insert(template.holes[&selector].field);
+                brought.insert(arm);
+            }
+        }
+    }
+    let bare = templates().find(|(id, _)| hands_out(id) && !brought.contains(id));
+    (brings, bare.map(|(&id, _)| id))
+}
+
 fn pack_output(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -697,10 +719,19 @@ fn pack_output(
             }
         }
     }
+    // Only the server knows why a row is there. The browser gets it with the
+    // columns that bring an element which hands out that its row is there.
+    let (brings, bare) = places(plan, id);
+    let public = labels.public();
     let rows: Vec<Row> = output
         .rows
         .iter()
         .map(|row| {
+            let open = brings.is_empty() && bare.is_none()
+                || labels.can_write_ids(row.existence(), &public) == Ok(true);
+            if let Some(template) = bare.filter(|_| !open) {
+                return Err(crate::cfc::Cause::PlaceCheck { template }.refused());
+            }
             for clearance in [evaluator.session.clearance(), display] {
                 if !labels
                     .can_access_id(clearance, &row.record.label)
@@ -748,6 +779,16 @@ fn pack_output(
                     };
                     blank = Datum::new(value, labels.public());
                     &blank
+                } else {
+                    datum
+                };
+                let known;
+                let datum = if !open && brings.contains(&FieldId(id)) {
+                    let label = labels
+                        .join_ids(&datum.label, row.existence())
+                        .map_err(|_| Refusal::Refused)?;
+                    known = Datum::new((*datum.value).clone(), label);
+                    &known
                 } else {
                     datum
                 };
@@ -1172,6 +1213,8 @@ pub(super) fn restore_delta(
                 return Err(Refusal::InvalidInput);
             }
             output.rows.push(OutputRow {
+                // `project` has checked that every element may show it.
+                existence: Some(labels.public()),
                 id: row.id,
                 record,
                 order: Rc::new(QueryOrder::Ordinal(i as u64)),
@@ -1332,17 +1375,21 @@ pub fn walk(
         &root,
         None,
         &mut read,
-        &mut |template, hole, _, v| {
-            // Walking selects regions and lists only. A wrapped member is
-            // resolved separately against its provider, never as a selector.
-            if matches!(*v.value, Value::Some(_))
-                && projected::sites(&plan.templates[&template].root)
-                    .iter()
-                    .any(|n| matches!(n,TemplateNode::MemberView{member,..} if *member==hole))
-            {
-                return Ok(None);
-            }
-            Ok(Some(v.clone()))
+        render::Show {
+            hole: &mut |template, hole, _, v| {
+                // Walking selects regions and lists only. A wrapped member is
+                // resolved separately against its provider, never as a selector.
+                if matches!(*v.value, Value::Some(_))
+                    && projected::sites(&plan.templates[&template].root)
+                        .iter()
+                        .any(|n| matches!(n,TemplateNode::MemberView{member,..} if *member==hole))
+                {
+                    return Ok(None);
+                }
+                Ok(Some(v.clone()))
+            },
+            place: &mut |_| true,
+            fits: &mut |_, _, _, _| Ok(true),
         },
     )?;
     Ok(())

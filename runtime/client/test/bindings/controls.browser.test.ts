@@ -4,7 +4,8 @@ import type { Page } from "playwright-core";
 import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, unitOnly } from "../../integration/browser.ts";
+import { chrome, unitOnly, webkit } from "../../integration/browser.ts";
+import { playwrightInstalled } from "../../integration/playwright.ts";
 import { rowPath } from "../../src/address/mod.ts";
 import { buildShell } from "../../src/boot/assets.ts";
 import { didFromDigest } from "@commonfabric/identity/peer";
@@ -99,6 +100,88 @@ describe("controls", { ignore: unitOnly }, () => {
     });
   });
 
+  // The page's own button, and the one of a shell that has the full UI set.
+  for (
+    const [name, entry] of [
+      ["row", "src/bindings/mod.ts"],
+      ["shell", "../ui/src/v2/row-components.ts"],
+    ]
+  ) {
+    /** Presses the button as a script and as a person can, and counts copies. */
+    const presses = async (first: Page) => {
+      const { js } = await buildShell(entry);
+      const context = await first.context().browser()!.newContext({
+        hasTouch: true,
+      });
+      const page = await context.newPage();
+      await page.route("**/*", (route) =>
+        route.fulfill(
+          new URL(route.request().url()).pathname === "/button.js"
+            ? {
+              contentType: "text/javascript",
+              body: new TextDecoder().decode(js),
+            }
+            : {
+              contentType: "text/html",
+              body: `<!doctype html>
+                <cf-copy-button text="abc" feedback-duration="0"></cf-copy-button>
+                <output></output>
+                <script type="module">
+                  import * as button from "/button.js";
+                  button.componentBindings?.register();
+                  button.registerRowComponents?.();
+                  const output = document.querySelector("output");
+                  addEventListener("cf-copy-success", () => output.append("x"));
+                  addEventListener("cf-copy-error", () => output.append("error"));
+                </script>`,
+            },
+        ));
+      await page.goto(origin);
+      await defined(page, "cf-copy-button");
+      const copy = page.locator("cf-copy-button");
+      const button = copy.locator("cf-button, button").first();
+      const script = () =>
+        copy.evaluate((element) => {
+          const press = (node: Element) => {
+            if (node instanceof HTMLElement) node.click();
+            const init = { bubbles: true, composed: true };
+            node.dispatchEvent(new MouseEvent("click", init));
+            for (const key of ["Enter", " "]) {
+              for (const type of ["keydown", "keyup"]) {
+                node.dispatchEvent(new KeyboardEvent(type, { ...init, key }));
+              }
+            }
+            node.shadowRoot?.querySelectorAll("*").forEach(press);
+          };
+          press(element);
+        });
+      let copies = "";
+      for (
+        const press of [
+          () => button.click(),
+          () => button.tap(),
+          () => button.press("Enter"),
+          () => button.press("Space"),
+        ]
+      ) {
+        // A copy that the script started would show beside that of the press.
+        await script();
+        await press();
+        copies += "x";
+        const output = page.locator("output");
+        await output.filter({ hasText: copies }).waitFor();
+        expect(await output.textContent()).toBe(copies);
+      }
+    };
+
+    it(`copies on each press of a person, not of a script (${name})`, () =>
+      chrome(presses));
+
+    it(`copies on each press of a person, not of a script (${name}, WebKit)`, {
+      ignore: !playwrightInstalled("webkit"),
+    }, () => webkit(presses));
+  }
+
   it("copies plain text, reports denial, displays profiles and follows only local links", async () => {
     const { js } = await buildShell("src/bindings/mod.ts");
     await chrome(async (page) => {
@@ -160,6 +243,14 @@ describe("controls", { ignore: unitOnly }, () => {
         })
       );
       const button = page.getByRole("button", { name: "Copy name" });
+      // A click by a script starts no copy, which would disable the button.
+      expect(
+        await copy.evaluate((element) => {
+          const inner = element.shadowRoot!.querySelector("button")!;
+          inner.click();
+          return inner.disabled;
+        }),
+      ).toBe(false);
       await button.click();
       await page.getByText("cf-copy-success/<hello>/7", { exact: true })
         .waitFor();

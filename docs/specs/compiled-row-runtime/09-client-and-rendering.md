@@ -1196,6 +1196,26 @@ the server and in the browser.
     field of the pattern's state, with or without a literal for an empty one,
     and none of its conditional handlers meets this rule. It accepts a value
     that it cannot trace to one field.
+  - A guest and `cf-map` hand what they get to code or to another server, which
+    no label binds. So they also hand out whether and when they are drawn.
+    Everyone may have to know what decided that: the conditions around the
+    element, a choice of the handler of an element around it, and why its row
+    is in the list. What else the row has does not count. The compiler refuses
+    the pattern where the declarations already say that nobody would get the
+    element. A component that the verifier's lists do not name counts as one
+    that hands out in this way.
+  - `cf-copy-button` hands its text to other programs, but only when the person
+    presses it. It ignores a click that a script makes. So its text has to be
+    public, and what decided that the button is there does not count.
+  - The page leaves out a guest or a map if the labels do not allow its place
+    or a value that it gets, and `cf-copy-button` if they do not allow its
+    text. Its place stays empty and says nothing, and the rest of the page is
+    shown. The answer comes from labels alone, never from a value. The server
+    and the browser ask the same question, and the page draws the element once
+    the labels allow it. The compiler gives each of them a condition of its
+    own. In a plan without them, the page leaves out what the nearest
+    condition around the element shows, and the view is refused if there is
+    none.
 - **CLIENT-63.** A sink check that cannot parse its input refuses. A value
   for a hole that makes the browser load a URL is refused when no URL can be
   read from it.

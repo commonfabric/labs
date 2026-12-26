@@ -6629,6 +6629,12 @@ fn component_properties_carry_the_names_of_their_fields_and_cases() {
     // The title of the native element and the map's zoom need no names. The
     // engine turns the case of a Markdown text into that text itself.
     let expected = [
+        ("text", "record(text/plain: string)"),
+        ("center", "record(lat: number, lng: number)"),
+        (
+            "markers",
+            "array(record(position: record(lat: number, lng: number), title: optional(string)))",
+        ),
         (
             "theme",
             "record(colorScheme: literal(auto: string, dark: string), \
@@ -6637,12 +6643,6 @@ fn component_properties_carry_the_names_of_their_fields_and_cases() {
              record(dark: string, kind: string, light: string)), \
              border: optional(string), \
              text: record(dark: string, light: string)), fontSize: string)",
-        ),
-        ("text", "record(text/plain: string)"),
-        ("center", "record(lat: number, lng: number)"),
-        (
-            "markers",
-            "array(record(position: record(lat: number, lng: number), title: optional(string)))",
         ),
         ("tone", "literal(muted: string, success: string)"),
     ];
@@ -6656,7 +6656,9 @@ fn component_properties_carry_the_names_of_their_fields_and_cases() {
 fn verifier_matches_the_names_of_a_component_property_to_its_type() {
     let (_, plan) = accepted(&request(NAMED_PROPERTIES));
     fn theme(plan: &mut ExecutablePlan) -> &mut ValueShape {
-        let Attribute::Named { shape, .. } = named_properties(plan).swap_remove(0).1 else {
+        let mut named = named_properties(plan).into_iter();
+        let Some((_, Attribute::Named { shape, .. })) = named.find(|(name, _)| name == "theme")
+        else {
             unreachable!()
         };
         shape
@@ -10082,6 +10084,21 @@ const increment=handler<{by:number},State>((e,s)=>{s.count=s.count+e.by;});
 export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement={increment(s)} self title="Board"/>}));
 "#;
 
+/// The template of the page's guest. It has one of its own.
+fn guest_template_mut(plan: &mut ExecutablePlan) -> &mut commonfabric_core_ir::plan::PlanTemplate {
+    let mut templates = plan.templates.values_mut();
+    let guest = |t: &&mut commonfabric_core_ir::plan::PlanTemplate| {
+        matches!(t.root, TemplateNode::Guest { .. })
+    };
+    templates.find(guest).unwrap()
+}
+
+fn guest_template(plan: &ExecutablePlan) -> &TemplateNode {
+    let mut roots = plan.templates.values().map(|t| &t.root);
+    let guest = |root: &&TemplateNode| matches!(root, TemplateNode::Guest { .. });
+    roots.find(guest).unwrap()
+}
+
 fn guest_request() -> CompileRequest {
     let mut req = request(GUEST);
     req.modules.extend([
@@ -10117,7 +10134,7 @@ fn guest_contract_and_files_are_verified() {
     use commonfabric_core_ir::plan::TemplateNode;
     let mut req = guest_request();
     let (artifact, plan) = accepted(&req);
-    let TemplateNode::Guest { frame, .. } = &plan.templates.values().next().unwrap().root else {
+    let TemplateNode::Guest { frame, .. } = guest_template(&plan) else {
         panic!()
     };
     assert_eq!(
@@ -10132,9 +10149,7 @@ fn guest_contract_and_files_are_verified() {
     );
     for case in 0..5 {
         let mut bad = plan.clone();
-        let TemplateNode::Guest { frame, events } =
-            &mut bad.templates.values_mut().next().unwrap().root
-        else {
+        let TemplateNode::Guest { frame, events } = &mut guest_template_mut(&mut bad).root else {
             panic!()
         };
         match case {
@@ -10162,8 +10177,7 @@ fn guest_collection_retains_row_identity_and_projects_only_requested_fields() {
         ),
     );
     let (_, plan) = accepted(&req);
-    let commonfabric_core_ir::plan::TemplateNode::Guest { frame, .. } =
-        &plan.templates.values().next().unwrap().root
+    let commonfabric_core_ir::plan::TemplateNode::Guest { frame, .. } = guest_template(&plan)
     else {
         panic!()
     };
@@ -10204,7 +10218,7 @@ fn guest_row_argument_requires_a_matching_collection_in_the_frame() {
 
     let req = guest_row_request();
     let (_, mut plan) = accepted(&req);
-    let template = plan.templates.values_mut().next().unwrap();
+    let template = guest_template_mut(&mut plan);
     let TemplateNode::Guest { frame, events } = &mut template.root else {
         panic!()
     };
@@ -10283,8 +10297,7 @@ fn guest_row_collections_must_be_unambiguous() {
     use commonfabric_core_ir::plan::TemplateNode;
     let mut req = guest_row_request();
     let (_, mut plan) = accepted(&req);
-    let TemplateNode::Guest { frame, .. } = &mut plan.templates.values_mut().next().unwrap().root
-    else {
+    let TemplateNode::Guest { frame, .. } = &mut guest_template_mut(&mut plan).root else {
         panic!()
     };
     let mut duplicate = frame.bindings[1].clone();
@@ -10513,17 +10526,9 @@ export const Label = pattern((s: PatternState<{ open: string; note: string }>) =
         ),
         (
             "s.rows.filter((r) => r.mine !== \"\")",
-            "{value.map((r) => <p>{r.text}<cf-copy-button text={s.open} /></p>)}",
-        ),
-        (
-            "s.rows.filter((r) => r.mine !== \"\")",
             "{value.map((r) => <p>{r.text}<Copy text={s.open} /></p>)}",
         ),
         ("s.done", "{value ? <Copy text={s.open} /> : null}"),
-        (
-            "s.done",
-            "{value ? <cf-copy-button text={s.open} /> : null}",
-        ),
         ("s.note", "<p title={value}>{value}</p>"),
     ] {
         let response = parity(&page(mine, value, jsx));
@@ -10913,8 +10918,7 @@ fn t_lang_29_guest_board() {
     req.modules.insert(req.entry.clone(), source.clone());
     req.modules.insert("contract.ts".into(), contract.into());
     let (_, plan) = accepted(&req);
-    let commonfabric_core_ir::plan::TemplateNode::Guest { frame, events } =
-        &plan.templates.values().next().unwrap().root
+    let commonfabric_core_ir::plan::TemplateNode::Guest { frame, events } = guest_template(&plan)
     else {
         panic!()
     };

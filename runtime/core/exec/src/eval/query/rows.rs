@@ -87,23 +87,8 @@ impl Evaluator<'_> {
         mut done: impl FnMut(Id, Result<TimedLabel, (Refusal, &EvalCounters)>, &mut LabelDictionary),
     ) -> Result<(), Refusal> {
         let public = labels.public();
-        let mut read = Read {
-            evaluator: self,
-            observation: public.clone(),
-            shared: public,
-            labels,
-            counts,
-            fuel: Fuel::new(budget),
-            budget,
-            queries: vec![query],
-            grouped_counts: None,
-            display: None,
-            omitted_fuel: 0,
-            row_bytes: 0,
-            unavailable: Vec::new(),
-            positions: Default::default(),
-            writes: Default::default(),
-        };
+        let mut read = Read::new(self, public, labels, budget, counts);
+        read.queries.push(query);
         let prepared = read.prepare(query, steps);
         let prepared = prepared.map_err(|refusal| read.refused(refusal))?;
         let shared = read.observation.clone();

@@ -108,11 +108,19 @@ struct Lower<'a, 'b> {
     sinks: Vec<Sink>,
     guest_writes: Vec<Sink>,
     public_properties: Vec<flow::PublicProperty>,
+    /// Elements for public data that are computed after other values.
+    late: Vec<flow::Late>,
+    /// What decides that the JSX being lowered is drawn: the reads of each list
+    /// and each condition around it.
+    around: Vec<Trace>,
+    /// The elements so far that hand out that they are there: file, name, place.
+    placed: Vec<(String, String, Span)>,
     /// Reads that belong to some of the parts of a record or list, but not to all.
     partial_reads: Set<flow::ReadPlace>,
     /// The inputs that a pattern around this one binds.
     bound: Set<InputId>,
-    /// Reads that are dynamic only because some paths do not make them.
+    /// Reads that are dynamic and still public by their declaration: some paths do
+    /// not make them, or they give the viewer's name, whose label only proves it.
     path_reads: Set<flow::ReadPlace>,
     /// Reads of a row's field that can lead to another row. The label of that
     /// row is known only at run time.
@@ -518,6 +526,9 @@ pub(crate) fn build(
             sinks: vec![],
             guest_writes: vec![],
             public_properties: vec![],
+            late: vec![],
+            around: vec![],
+            placed: vec![],
             partial_reads: Set::new(),
             bound: inputs.keys().copied().collect(),
             path_reads: Set::new(),
@@ -723,6 +734,9 @@ pub(crate) fn build(
             &passed,
             l.graph.budget,
         )?;
+        let late =
+            flow::late_elements(&policies, l.late, &l.partial_reads, &passed, l.graph.budget)?;
+        l.notices.extend(late);
         let flows = flow::check(&policies, l.sinks, false, &inputs, &sources, l.graph.budget)?;
         for (&ty, names) in &l.names {
             if let TypeDef::Record { fields } = &l.plan.types[ty.0 as usize]

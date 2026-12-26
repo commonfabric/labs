@@ -220,6 +220,7 @@ impl RangeSource<'_> {
                 return Err(Refusal::Refused);
             }
             rows.push(OutputRow {
+                existence: None,
                 id: key.id,
                 record,
                 order: Rc::new(QueryOrder::Ordinal(rows.len() as u64)),

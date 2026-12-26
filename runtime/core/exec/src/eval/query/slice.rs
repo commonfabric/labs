@@ -273,6 +273,7 @@ impl Read<'_, '_> {
                 .window_order(spec, id, input, &|_| Err(Refusal::InvalidInput))
                 .ok()?;
             rows.push(OutputRow {
+                existence: None,
                 id,
                 order,
                 record: Datum::new(

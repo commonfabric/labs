@@ -3318,6 +3318,7 @@ mod tests {
                 fuel_used: 0,
                 fuel_label: public.clone(),
                 bound: None,
+                reached: None,
             };
             prediction::thrown(&run, &session, &display, &mut labels)
         };

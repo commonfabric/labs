@@ -687,6 +687,7 @@ fn a_run_with_stated_rows_reads_only_what_the_event_stated() {
         fuel_used: 0,
         fuel_label: public.clone(),
         bound: None,
+        reached: None,
     };
 
     let values = stated(&text);
@@ -1051,6 +1052,7 @@ fn a_session_value_is_returned_only_if_its_field_declares_its_label() {
             fuel_used: 0,
             fuel_label: public.clone(),
             bound: None,
+            reached: None,
         };
         let values = session_values(&plan, HANDLER, &world, &run, instance, 0, &labels);
         assert_eq!(

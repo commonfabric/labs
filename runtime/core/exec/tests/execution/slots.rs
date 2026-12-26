@@ -285,6 +285,7 @@ fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_t
         });
         let provider = Provider(QueryOutput {
             rows: vec![OutputRow {
+                existence: None,
                 id,
                 record: Datum::new(Value::Record(fields.into()), labels.public()),
                 order: std::rc::Rc::new(QueryOrder::Ordinal(0)),
@@ -873,6 +874,7 @@ fn members_binding_mounts_heterogeneous_instances_and_a_minimum() {
     for kind in 1..=3 {
         let id = member(kind);
         rows.push(OutputRow {
+            existence: None,
             id,
             record: Datum::new(Value::Reference(Reference::Handle(id)), labels.public()),
             order: std::rc::Rc::new(QueryOrder::Ordinal(kind.into())),

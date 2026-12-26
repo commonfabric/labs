@@ -389,17 +389,17 @@ impl<'a> Lower<'a, '_> {
                 })?;
             }
             let mut trace = Trace::new();
-            trace.insert(self.influence(
-                f,
-                if name == "myRole" {
-                    "viewer"
-                } else {
-                    "members"
-                },
-                c.span,
-                None,
-                true,
-            ));
+            let read = if name == "myRole" {
+                "viewer"
+            } else {
+                "members"
+            };
+            let read = self.influence(f, read, c.span, None, true);
+            if args.is_empty() {
+                // Everyone who may open the page may read its space's members.
+                self.path_reads.insert(read.place());
+            }
+            trace.insert(read);
             let reference = if let [arg] = args {
                 match self.binding(f, arg) {
                     Some(Binding::Row(_, id)) => Some(id),

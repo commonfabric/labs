@@ -511,6 +511,7 @@ impl Binding<'_> {
                 .map_err(|_| denied)?;
             evidence.insert(id, meta);
             rows.push(OutputRow {
+                existence: None,
                 id,
                 record: Datum::new(Value::Record(fields), label),
                 order: Rc::new(QueryOrder::Ordinal(rows.len() as u64)),

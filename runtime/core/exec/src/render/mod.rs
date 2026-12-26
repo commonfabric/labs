@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
-#[cfg(not(target_arch = "wasm32"))]
 use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_verify::{copies, hands_out};
 
 use crate::{Datum, Refusal, Value, availability::Outcome, eval::OutputRow};
 
@@ -161,7 +161,8 @@ impl Scene {
                 let value = row.field(def.holes[selector].field).ok()?;
                 Some(value.label.clone())
             };
-            let selectors: Vec<_> = region_selectors(&def.root).iter().map(label).collect();
+            let selectors = regions(&def.root).into_iter().map(|(id, _)| label(&id));
+            let selectors: Vec<_> = selectors.collect();
             let row = node.row.as_ref().map(|row| row.record.label.clone());
             if let Some(row) = node.row {
                 visit(node.template, row, selected_by);
@@ -188,11 +189,12 @@ impl Scene {
     }
 }
 
-/// The selectors of a template's regions, in the order of [`Node::regions`].
-fn region_selectors(root: &TemplateNode) -> Vec<HoleId> {
-    fn collect(node: &TemplateNode, out: &mut Vec<HoleId>) {
+/// The selector and the arms of each region of a template, in the order of
+/// [`Node::regions`].
+pub(crate) fn regions(root: &TemplateNode) -> Vec<(HoleId, &PlanMap<u32, TemplateId>)> {
+    fn collect<'a>(node: &'a TemplateNode, out: &mut Vec<(HoleId, &'a PlanMap<u32, TemplateId>)>) {
         match node {
-            TemplateNode::Region { selector, .. } => out.push(*selector),
+            TemplateNode::Region { selector, arms, .. } => out.push((*selector, arms)),
             TemplateNode::Element { children, .. }
             | TemplateNode::Fragment { children }
             | TemplateNode::Component { children, .. } => {
@@ -203,9 +205,9 @@ fn region_selectors(root: &TemplateNode) -> Vec<HoleId> {
             _ => {}
         }
     }
-    let mut selectors = Vec::new();
-    collect(root, &mut selectors);
-    selectors
+    let mut regions = Vec::new();
+    collect(root, &mut regions);
+    regions
 }
 
 #[derive(Clone)]
@@ -265,7 +267,7 @@ impl Scene {
                         old.record = Datum::new(Value::Record(fields), new.record.label.clone());
                     }
                 }
-                for (index, key) in region_selectors(&def.root).iter().enumerate() {
+                for (index, (key, _)) in regions(&def.root).iter().enumerate() {
                     if holes.contains(key)
                         && !matches!(def.holes[key].sink, SinkClass::Trusted { .. })
                     {
@@ -299,15 +301,31 @@ type ReadView<'a> =
     dyn FnMut(ViewId, Option<&Window>) -> Result<Outcome<Vec<OutputRow>>, Refusal> + 'a;
 type ShowHole<'a> =
     dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
+/// Whether everyone may know these labels.
+type ShowPlace<'a> = dyn FnMut(&[TimedLabel]) -> bool + 'a;
+/// Whether the labels of a value admit it to its place. What the value is, or
+/// that it failed, does not count.
+type Fits<'a> = dyn FnMut(TemplateId, HoleId, Target, &Datum) -> Result<bool, Refusal> + 'a;
 
-pub(crate) fn scene(
+/// What may be drawn.
+pub(crate) struct Show<'r, 's> {
+    pub hole: &'r mut ShowHole<'s>,
+    /// Asked for each template with an element that hands out what it gets. The
+    /// region around it stays empty if not everyone may know why it is there,
+    /// or if the element may not take a value (CLIENT-62).
+    pub place: &'r mut ShowPlace<'s>,
+    /// Asked for each value of such a template.
+    pub fits: &'r mut Fits<'s>,
+}
+
+pub(crate) fn scene<'a>(
     plan: &ExecutablePlan,
     hash: PlanHash,
     view: ViewId,
     rows: &[OutputRow],
     previous: Option<&Mounted>,
-    read: &mut ReadView<'_>,
-    show_hole: &mut ShowHole<'_>,
+    read: &mut ReadView<'a>,
+    show: Show<'_, 'a>,
 ) -> Result<Scene, Refusal> {
     let mut builder = Builder {
         plan,
@@ -316,7 +334,9 @@ pub(crate) fn scene(
         targets: PlanTable::new(),
         applications: PlanTable::new(),
         read,
-        show_hole,
+        show,
+        around: Vec::new(),
+        can_be_empty: false,
         budget: 65_536,
     };
     let root = plan
@@ -325,12 +345,10 @@ pub(crate) fn scene(
         .ok_or(Refusal::Missing)?
         .template
         .map(|template| {
-            builder.node(
-                template,
-                rows.first(),
-                0,
-                previous.filter(|m| m.plan == hash),
-            )
+            let previous = previous.filter(|m| m.plan == hash);
+            let node = builder.node(template, rows.first(), 0, previous)?;
+            // Nothing around it can stay empty.
+            node.ok_or_else(|| crate::cfc::Cause::PlaceCheck { template }.refused())
         })
         .transpose()?;
     Ok(Scene {
@@ -347,18 +365,24 @@ struct Builder<'p, 'r, 's> {
     targets: PlanTable<TemplateId, PlanTable<HoleId, Target>>,
     applications: PlanTable<(TemplateId, usize), Rc<PlanTable<InputId, Binding>>>,
     read: &'r mut ReadView<'s>,
-    show_hole: &'r mut ShowHole<'s>,
+    show: Show<'r, 's>,
+    /// What decided that the template being drawn is there: the labels of the
+    /// rows and of the conditions around it.
+    around: Vec<TimedLabel>,
+    /// Whether the next template is in a region that can stay empty.
+    can_be_empty: bool,
     budget: usize,
 }
 
 impl Builder<'_, '_, '_> {
+    /// Draws a template, or nothing if it has to be left out.
     fn node(
         &mut self,
         id: TemplateId,
         row: Option<&OutputRow>,
         depth: usize,
         previous: Option<&Mounted>,
-    ) -> Result<Node, Refusal> {
+    ) -> Result<Option<Node>, Refusal> {
         if depth >= 32 {
             return Err(Refusal::Limit);
         }
@@ -398,6 +422,43 @@ impl Builder<'_, '_, '_> {
                 },
             );
         }
+        let depths = self.around.len();
+        self.around.extend(row.map(|row| row.existence().clone()));
+        let can_be_empty = std::mem::take(&mut self.can_be_empty);
+        let shown = if hands_out(&definition.root) {
+            (self.show.place)(&self.around) && self.takes(id, row)?
+        } else {
+            // A button without the text that it copies is of no use.
+            !(can_be_empty && copies(&definition.root)) || self.takes(id, row)?
+        };
+        let drawn = shown.then(|| self.draw(id, row, depth, previous));
+        self.around.truncate(depths);
+        Ok(drawn.transpose()?.flatten())
+    }
+
+    /// Whether the labels let each value of this template go where it is shown.
+    fn takes(&mut self, id: TemplateId, row: Option<&OutputRow>) -> Result<bool, Refusal> {
+        let Some(row) = row else { return Ok(true) };
+        for (key, hole) in &self.plan.templates[&id].holes {
+            let target = self.targets[&id].get(key).copied().unwrap_or_default();
+            let Ok(value) = row.field(hole.field) else {
+                continue;
+            };
+            if !(self.show.fits)(id, *key, target, value)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn draw(
+        &mut self,
+        id: TemplateId,
+        row: Option<&OutputRow>,
+        depth: usize,
+        previous: Option<&Mounted>,
+    ) -> Result<Option<Node>, Refusal> {
+        let definition = &self.plan.templates[&id];
         let previous = previous.filter(|m| m.template == id);
         // A leaf has no structural choices. Recheck every sink against the
         // current display before sharing any previously published bindings.
@@ -426,7 +487,7 @@ impl Builder<'_, '_, '_> {
                 let checked = match row.field(hole.field) {
                     // A position without a value shows nothing (LANG-92).
                     Ok(value) if value.reason().is_none() => {
-                        (self.show_hole)(id, *key, target, value)?
+                        (self.show.hole)(id, *key, target, value)?
                     }
                     _ => None,
                 };
@@ -457,10 +518,12 @@ impl Builder<'_, '_, '_> {
                 .budget
                 .checked_sub(old.leaf_cost)
                 .ok_or(Refusal::Limit)?;
-            return Ok(node);
+            return Ok(Some(node));
         }
         let start = self.budget;
-        self.visit(&definition.root, &mut node, depth, previous)?;
+        if !self.visit(&definition.root, &mut node, depth, previous)? {
+            return Ok(None);
+        }
         if node.regions.is_empty() && node.lists.is_empty() && node.slots.is_empty() {
             node.leaf_cost = start - self.budget;
         }
@@ -472,23 +535,28 @@ impl Builder<'_, '_, '_> {
             let hole = &definition.holes[id];
             *datum = display_value(self.plan, hole, target.unwrap_or_default(), datum.clone())?;
         }
-        Ok(node)
+        Ok(Some(node))
     }
 
+    /// Draws what is in a template. Returns `false` if a part without a region of
+    /// its own has to be left out, as in a plan from before: then the nearest
+    /// region around it stays empty.
     fn visit(
         &mut self,
         template: &TemplateNode,
         node: &mut Node,
         depth: usize,
         previous: Option<&Mounted>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<bool, Refusal> {
         self.budget = self.budget.checked_sub(1).ok_or(Refusal::Limit)?;
         match template {
             TemplateNode::Element { children, .. }
             | TemplateNode::Component { children, .. }
             | TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.visit(child, node, depth, previous)?;
+                    if !self.visit(child, node, depth, previous)? {
+                        return Ok(false);
+                    }
                 }
             }
             TemplateNode::Region {
@@ -505,10 +573,19 @@ impl Builder<'_, '_, '_> {
                 let template = value
                     .map_or(*default, |value| selected(value, arms, *default))
                     .filter(|_| !unavailable);
+                let depths = self.around.len();
+                self.around.extend(value.map(|value| value.label.clone()));
+                self.can_be_empty = default.is_none();
                 let child = template
                     .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
                     .transpose()?;
-                node.regions.push((arm, child));
+                self.around.truncate(depths);
+                // The page shows the default for a selector that has no arm.
+                match child {
+                    Some(None) if default.is_some() => return Ok(false),
+                    Some(None) => node.regions.push((None, None)),
+                    child => node.regions.push((arm, child.flatten())),
+                }
             }
             TemplateNode::List {
                 view, window, item, ..
@@ -535,7 +612,10 @@ impl Builder<'_, '_, '_> {
                         )
                         .map(|i| &items[i].1)
                     });
-                    list.push((row.id, self.node(*item, Some(row), depth + 1, prior)?));
+                    let Some(drawn) = self.node(*item, Some(row), depth + 1, prior)? else {
+                        return Ok(false);
+                    };
+                    list.push((row.id, drawn));
                 }
                 node.lists.push(list);
                 node.reasons.push(reason);
@@ -565,7 +645,7 @@ impl Builder<'_, '_, '_> {
             }
             _ => {}
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -774,6 +854,7 @@ mod tests {
         let hash = executable_hash(&plan).unwrap();
         let public = LabelDictionary::default().public();
         let row = |id, value| OutputRow {
+            existence: None,
             id: Id::from_bytes([id; 32]),
             record: Datum::new(
                 Value::Record(
@@ -796,7 +877,11 @@ mod tests {
                 &[],
                 previous,
                 &mut |_, _| Ok(Ok(rows.clone())),
-                &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
+                Show {
+                    hole: &mut |_, _, _, v| Ok(allowed.then(|| v.clone())),
+                    place: &mut |_| true,
+                    fits: &mut |_, _, _, _| Ok(true),
+                },
             )
             .unwrap();
             let mut batch = RenderBatch::default();
