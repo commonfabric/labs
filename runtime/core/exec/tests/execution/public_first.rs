@@ -15,7 +15,7 @@ fn try_view_of(item: &str, text: &str) -> Result<Tasks, String> {
 }
 
 /// The same, with more functions in the module.
-fn try_view_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
+pub(super) fn try_view_with(functions: &str, item: &str, text: &str) -> Result<Tasks, String> {
     let source = format!(
         r#"
 import {{ type Confidential, type CurrentPrincipal, guest, pattern, type PatternState, UI }} from "@commonfabric/pattern-language";
@@ -41,7 +41,7 @@ interface State {{ tasks: Task[] }}
 }
 
 /// Each column of the task, and whether everyone may read it.
-fn columns(tasks: &mut Tasks) -> Vec<(String, bool)> {
+pub(super) fn columns(tasks: &mut Tasks) -> Vec<(String, bool)> {
     let public = tasks.labels.public();
     let row = tasks.view().unwrap().rows.remove(0).record;
     fn text(datum: &Datum) -> String {

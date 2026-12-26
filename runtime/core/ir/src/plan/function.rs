@@ -526,6 +526,25 @@ impl Operation {
         false
     }
 
+    /// Reports whether a failure inside this instruction can pass through it,
+    /// although a collection that it changes could take the failure (VIEW-79).
+    /// That is so after a `throw`, and after a call that gives no value.
+    pub fn may_pass_failure(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        while let Some(block) = pending.pop() {
+            for instruction in &block.instructions {
+                if matches!(instruction.operation, Self::Call { .. })
+                    && instruction.result.is_none()
+                {
+                    return true;
+                }
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        matches!(self, Self::Call { .. }) || self.may_throw() || self.may_leave_block()
+    }
+
     /// The variables that a block of this instruction can assign.
     pub fn assigned_locals(&self) -> Vec<LocalId> {
         let mut pending = Vec::new();

@@ -2059,7 +2059,11 @@ impl Read<'_, '_> {
             ..inputs.clone()
         };
         self.call_observed(*function, args.clone(), checked, calculation)?;
-        let values = handed.0.take();
+        let (values, reached) = handed.0.take();
+        if let Some(label) = reached {
+            // Without these values there are no rows.
+            self.depend(&label)?;
+        }
         for argument in shared {
             let QueryArgument::Shared { field, .. } = argument else {
                 return Err(Refusal::InvalidInput);
