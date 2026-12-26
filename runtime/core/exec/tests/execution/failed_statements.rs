@@ -8,6 +8,7 @@ const below = (text: string, rank: number): void => { if (rank > 9) throw new Er
 const when = (text: string, names: string[]): string => { if (text === "a") names.push("a"); return ""; };
 const order = (text: string, names: string[]): number => { if (text === "a") names.push("a"); return 1; };
 const fail = (names: string[]): string => { names.push("a"); if (names.length < 9) throw new Error("few"); return ""; };
+const longest = (a: string[], b: string[]): string => { let l = a; if (b.length > l.length) l = b; return l.join(""); };
 const long = (text: string): void => { const all: string[] = []; all.push(text); if (all.length > 3) throw new Error("long"); };
 const parse = (text: string): void => { parsed(text); };
 const few = (numbers: number[], rank: number): void => { if (rank > 9) throw new Error("rank"); };
@@ -155,6 +156,41 @@ fn a_collection_that_a_private_value_decides_tells_nothing_about_it() {
             let columns = shown(&item, text);
             let public = columns.iter().any(|(_, public)| *public);
             assert_eq!(public, open, "{item} {text} {columns:?}");
+        }
+    }
+}
+
+/// A list that nothing can change stays public beside a private condition that
+/// reads it, holds it in another collection or gives it a second name.
+#[test]
+fn a_list_that_nothing_changes_stays_public() {
+    let names = "const names: string[] = [String(t.rank)];";
+    let groups = r#"const groups = [{ name: "x", members: names }];"#;
+    for (statements, element) in [
+        (
+            groups,
+            r#"{t.text === "a" && <b>{groups.toSorted((a, b) => a.name < b.name ? -1 : 1).map((g) => g.name).join("")}</b>}"#,
+        ),
+        (
+            groups,
+            r#"<b>{groups.filter((g) => g.name === t.text).length}</b>"#,
+        ),
+        ("", r#"<b>{longest(names, [t.text])}</b>"#),
+        (
+            r#"const box = { names, seen: new Set<string>() }; if (t.text === "a") box.seen.add("x");"#,
+            "<b>{t.text}</b>",
+        ),
+        (
+            r#"const map = new Map<string, string[]>([["k", names]]); if (t.text === "a") map.delete("k");"#,
+            "<b>{t.text}</b>",
+        ),
+    ] {
+        let item =
+            format!("{names} {statements} return <div>{element}<Board roster={{names}} /></div>;");
+        for text in ["a", "b"] {
+            let columns = shown(&item, text);
+            let last = columns.last().expect("a list");
+            assert!(last.1 && last.0.ends_with(';'), "{item} {columns:?}");
         }
     }
 }
