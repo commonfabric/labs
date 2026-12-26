@@ -69,6 +69,8 @@ pub(crate) struct Subscription {
     /// The bound the last refused release reached, where this session may
     /// be told it.
     pub(in crate::directory) limit: Option<(call::Limit, u64)>,
+    /// The space that the last refused release needed and could not read.
+    pub(in crate::directory) unread: std::cell::Cell<Option<[u8; 32]>>,
 }
 
 type DeliveredRow<'a> = (Id, &'a PlanTable<u32, Option<views::Field>>);
@@ -310,6 +312,7 @@ impl Subscription {
             expiry: Default::default(),
             dependencies: Default::default(),
             limit: None,
+            unread: Default::default(),
         })
     }
 
@@ -455,6 +458,7 @@ impl Subscription {
         let _display = live.application.display(peer);
         let _read = super::compose::ViewRead::new(&live.application);
         self.limit = None;
+        self.unread.take();
         self.missing_requests.clear();
         self.deferred = false;
         // Each peer reopens the installation under its own live authority,
@@ -532,6 +536,8 @@ impl Subscription {
         let compute = |named| {
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
+            let failed = &live.application.failed_reads;
+            let outer = failed.replace(Some(BTreeSet::new()));
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 #[cfg(feature = "measure")]
@@ -579,6 +585,13 @@ impl Subscription {
                 // contributors under the same snapshot and policy.
                 rendered = evaluate(None, &mut scan);
             }
+            dependencies.extend(failed.replace(outer).into_iter().flatten());
+            // A lookup in a Home names the person, whose number is also that of
+            // the space. The root of the space answers it.
+            if dependencies.contains(&live.core.space_id()) {
+                let root = live.reader.borrow_mut().read(|s| s.root_instance());
+                dependencies.extend(root.ok().flatten().map(|root| *root.id.as_bytes()));
+            }
             (rendered, failure, dependencies)
         };
         // All deltas at one publication observe expiry at the same instant.
@@ -612,8 +625,8 @@ impl Subscription {
                 let result = evaluate()?;
                 // An image that lacks a source is not kept, because its next
                 // viewer would not learn that something is missing. The
-                // dependencies do not name each such source: those of an
-                // instance that fails are not among them.
+                // dependencies do not name each such source: another space
+                // does not say what an instance that failed there has read.
                 if let Some(image) = &result.0
                     && live.application.busy_sources.borrow().is_empty()
                 {
@@ -698,8 +711,21 @@ impl Subscription {
                 }
             }
         }
+        // Rows of a configured instance can have the person who wrote them as
+        // their owner, so each change to the relations counts for its page.
+        let configured = installed.ui.as_ref().is_some_and(super::Ui::configured);
+        let instances = (!configured).then(|| {
+            let read = dependencies.iter().copied();
+            read.chain([self.instance]).collect()
+        });
         live.with_space_engine(|engine| {
-            self.window.observe(engine, &rendered.pins, targets);
+            self.window.observe(
+                engine,
+                &rendered.pins,
+                targets,
+                instances,
+                peer.session.principal,
+            );
             Ok(())
         })
         .ok()?;
@@ -832,6 +858,9 @@ impl Subscription {
 }
 
 pub(super) fn admits_image(peer: &Peer, image: &views::Image) -> bool {
+    if !peer.verified.list_reason && views::has_reason(image) {
+        return false;
+    }
     for packed in image.values() {
         if !peer.verified.admits_label(&packed.existence)
             || packed.rows.iter().chain(packed.support.values()).any(|r| {
@@ -1318,6 +1347,8 @@ struct Group {
     instance: [u8; 32],
     hash: PlanHash,
     browser: bool,
+    /// Whether the page can show the reason in the place of a list.
+    list_reason: bool,
     view: ViewId,
     parameters: Vec<u8>,
     cursor: Vec<u8>,
@@ -1358,6 +1389,7 @@ impl Group {
             instance: request.instance.as_slice().try_into().ok()?,
             hash: installed.hash,
             browser,
+            list_reason: peer.verified.list_reason,
             view: request.view,
             parameters: demand.parameters.clone(),
             cursor: demand.window.cursor.clone(),

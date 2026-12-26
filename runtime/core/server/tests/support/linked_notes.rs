@@ -7,7 +7,7 @@ use super::{
 };
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_protocol::argument::{Argument, encode_arguments};
-use commonfabric_core_server::directory::COMPOSITIONS;
+use commonfabric_core_server::directory::{COMPOSITIONS, wave::MAX_DERIVATION_HOPS};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// A note whose text ends in `+` for each linked note that it can read and in
@@ -78,6 +78,11 @@ async fn open(server: &Server, app: Space, lock: &PlanLock) -> (Vec<u8>, usize) 
     (first.rows, COMPOSITIONS.load(Relaxed) - before)
 }
 
+/// The full-load check computes the page a second time with a fresh read.
+fn reads_per_open() -> usize {
+    1 + usize::from(std::env::var_os("CF_CHECK_LOADS").is_some())
+}
+
 #[tokio::test]
 async fn a_page_composes_each_linked_instance_once_and_shows_them_all() {
     // The counter belongs to the process.
@@ -101,9 +106,15 @@ async fn a_page_composes_each_linked_instance_once_and_shows_them_all() {
         };
         let others = (1..count).filter(other).collect::<Vec<_>>();
         eprintln!("{count} notes: {composed} compositions, other texts for {others:?}");
-        // The levels that are left decide what an instance can reach, so on some
-        // of the lower levels it is composed again.
-        if composed > count * 12 || !others.is_empty() {
+        // Every path fits for a short chain. On a deeper one the levels left
+        // decide what an instance can reach, so some need another composition.
+        let hops = count - 1;
+        let expected = if hops <= MAX_DERIVATION_HOPS {
+            composed == hops * reads_per_open()
+        } else {
+            composed <= count * MAX_DERIVATION_HOPS * reads_per_open()
+        };
+        if !expected || !others.is_empty() {
             wrong.push((count, composed, others));
         }
         server.stop().await;
@@ -196,7 +207,7 @@ async fn notes_that_link_back_show_each_other() {
     for n in 1..COUNT {
         assert_value(&rows, text(&format!("note {n} ")));
     }
-    assert!(composed <= COUNT * 2, "{composed}");
+    assert_eq!(composed, (COUNT - 1) * reads_per_open());
     server.stop().await;
 }
 
@@ -368,7 +379,7 @@ export const Page = pattern(({entries}:PatternState<{entries:Entry[]}>)=>({
         assert_value(&rows, text(shown));
     }
     // Two readers, the shelf and two boxes. The page itself is not counted.
-    assert_eq!(composed, 5);
+    assert_eq!(composed, 5 * reads_per_open());
     server.stop().await;
 }
 

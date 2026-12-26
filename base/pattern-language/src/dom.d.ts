@@ -2913,7 +2913,6 @@ interface CFSpaceCreateElement extends CFHTMLElement {}
 interface CFSpaceLinkElement extends CFHTMLElement {}
 interface CFLoaderElement extends CFHTMLElement {}
 interface CFInputElement extends CFHTMLElement {}
-interface CFLinkPreviewElement extends CFHTMLElement {}
 interface CFTextAreaElement extends CFHTMLElement {}
 interface CFFileInputElement extends CFHTMLElement {}
 interface CFFileElement extends CFHTMLElement {}
@@ -3684,7 +3683,6 @@ interface CFCFCAuthorshipAttributes<T> extends CFHTMLAttributes<T> {
   "value"?: unknown;
   "author"?: unknown;
   "authorName"?: unknown;
-  "avatar"?: unknown;
   "badgePlacement"?: "start" | "end";
   "data-badge-placement"?: "start" | "end";
   "kind"?: string;
@@ -3862,10 +3860,6 @@ interface CFInputAttributes<T> extends CFHTMLAttributes<T> {
   "oncf-keydown"?: any;
   "oncf-submit"?: any;
   "oncf-invalid"?: any;
-}
-
-interface CFLinkPreviewAttributes<T> extends CFHTMLAttributes<T> {
-  "url"?: CellLike<string> | string;
 }
 
 interface CFTextAreaAttributes<T> extends CFHTMLAttributes<T> {
@@ -5248,10 +5242,6 @@ declare global {
       "cf-input": CFDOM.DetailedHTMLProps<
         CFInputAttributes<CFInputElement>,
         CFInputElement
-      >;
-      "cf-link-preview": CFDOM.DetailedHTMLProps<
-        CFLinkPreviewAttributes<CFLinkPreviewElement>,
-        CFLinkPreviewElement
       >;
       "cf-textarea": CFDOM.DetailedHTMLProps<
         CFTextAreaAttributes<CFTextAreaElement>,

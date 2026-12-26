@@ -561,6 +561,14 @@ impl Operation {
 }
 
 impl Block {
+    /// The type of a value of this block. The parameters have the first numbers,
+    /// followed by the instructions that have a result.
+    pub fn value_type(&self, value: ValueId) -> Option<TypeId> {
+        let results = self.instructions.iter().filter_map(|i| i.result);
+        let mut types = self.parameters.iter().copied().chain(results);
+        types.nth(value.0 as usize)
+    }
+
     /// Visits each instruction, also those of nested blocks.
     pub fn operations(&self, visit: &mut impl FnMut(&Operation)) {
         for instruction in &self.instructions {
@@ -1123,6 +1131,7 @@ tagged! {
         84 => ArraySplice { [array: ValueId, start: ValueId, delete: ValueId] insert: Vec<ValueId> },
         85 => ArrayReverse { [array: ValueId] },
         86 => ArrayFill { [array: ValueId, value: ValueId, start: ValueId] end: Option<ValueId> },
+        // `compare` takes two elements, and then the captures.
         87 => ArraySort { [array: ValueId, compare: FunctionId] captures: Vec<ValueId> },
         88 => MapClear { [map: ValueId] },
         89 => SetClear { [set: ValueId] },

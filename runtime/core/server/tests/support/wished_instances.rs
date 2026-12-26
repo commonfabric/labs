@@ -1,7 +1,8 @@
 //! Instances that find each other, or themselves, through a lookup (XSPACE-59).
 
 use super::{
-    instance_bindings::{instance, pattern},
+    cross_space_verbs::{refused, reply, sent},
+    instance_bindings::{self, instance, pattern},
     part_lookups::{Tab, call, times},
     *,
 };
@@ -20,7 +21,7 @@ const CARD: &str = "{title:string;finds:string}";
 const CARD_THAT_ANSWERS: &str =
     "{title:string;finds:string;hit:(q:{of:string})=>string;names:{name:string}[]}";
 
-/// A root that offers the instances of the type `card` added to it as `c0`, `c1`, and
+/// A root that offers a text, and the instances of the type `card` added to it as `c0`, `c1`, and
 /// so on.
 fn home(card: &str) -> String {
     let offers = (0..MOST + 4).map(|n| format!("c{n}:s.cards.at({n})?.card,"));
@@ -29,7 +30,7 @@ import {pattern,handler,type PatternState,type InstanceRef,type Default} from "@
 type Card = CARD;
 type State = {cards:Default<{card:InstanceRef<Card>}[],[]>};
 const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.cards.push({card});});
-export const Home = pattern((s:PatternState<State>)=>({OFFERS add:add(s)}));
+export const Home = pattern((s:PatternState<State>)=>({OFFERS mark:"marked",add:add(s)}));
 "#
     .replace("OFFERS", &offers.collect::<String>())
     .replace("CARD", card)
@@ -72,13 +73,23 @@ export const Page = pattern((s:PatternState<State>)=>({
     }
 }
 
-const TEXTS: [&str; 6] = [
+/// A [`card`] whose note is for everybody who may read the card.
+fn public_card(finds: &str) -> String {
+    let note = r#"Default<string,"no note">"#;
+    card(finds).replace(&format!("Confidential<{note},Owner>"), note)
+}
+
+const TEXTS: [&str; 10] = [
     "Ada",
     "Grace",
     "unavailable",
     "nothing",
     "no note",
     "note: ",
+    "marked",
+    "no role",
+    "role: owner",
+    "role: reader",
 ];
 
 /// Each text of the page, as often as it is painted.
@@ -93,10 +104,9 @@ struct Cards {
     dir: tempfile::TempDir,
     server: Server,
     owner: Socket,
-    /// The home's space, which takes patterns and makes instances.
-    space: Space,
     home: Space,
-    /// The space of the home, and then that of each card.
+    /// The space of the home, which takes patterns and makes instances, and then that of
+    /// each card.
     spaces: Vec<Space>,
     cards: Vec<(Space, PlanLock)>,
 }
@@ -120,7 +130,7 @@ impl Cards {
         card: impl Fn(&str) -> String,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("creation.json"), r#"{"default":8}"#).unwrap();
+        fs::write(dir.path().join("creation.json"), r#"{"default":12}"#).unwrap();
         let server = Server::start(dir.path(), 99).await;
         let mut owner = server.connect(1).await;
         let source = home(kind);
@@ -165,7 +175,6 @@ impl Cards {
             dir,
             server,
             owner,
-            space,
             home,
             spaces,
             cards: made,
@@ -176,8 +185,8 @@ impl Cards {
         cards
     }
 
-    /// Adds a card to the home, which offers it as `c` and `n`.
-    async fn offer(&mut self, app: Space, n: u8) {
+    /// Looks up an instance, so that the owner's events can name it.
+    async fn find(&mut self, app: Space) {
         let address = format!(
             "cf://{}/{}/cfrow1:{}",
             self.server.addr,
@@ -186,6 +195,11 @@ impl Cards {
         );
         let found = lookup_address(&mut self.owner, address).await;
         assert!(matches!(found, Resolved::Found { .. }), "{found:?}");
+    }
+
+    /// Adds a card to the home, which offers it as `c` and `n`.
+    async fn offer(&mut self, app: Space, n: u8) {
+        self.find(app).await;
         let card = if app.0 == self.home.0 {
             Argument::Handle(app.1)
         } else {
@@ -323,6 +337,38 @@ async fn a_handler_of_a_card_that_finds_another_runs() {
     assert_eq!(cards.open(0).await, expected);
 }
 
+/// While the server cannot open the space of the card that a lookup finds, an event
+/// whose handler reads that card waits, and one that does not read it runs (SERVER-36).
+#[tokio::test]
+async fn only_a_handler_that_reads_the_card_waits_for_its_closed_space() {
+    let mut cards = Cards::new(&[(11, "Ada", "c1"), (12, "Grace", "c0")]).await;
+    let (app, other) = (cards.cards[0].0, cards.spaces[2]);
+    let data = cards.dir.path().join("spaces/data");
+    let file = sharded_path(&data, other.0).join("space.sqlite");
+    let aside = file.with_extension("aside");
+    cards.server.stop().await;
+    fs::rename(&file, &aside).unwrap();
+    fs::create_dir(&file).unwrap();
+    cards.server = Server::start(cards.dir.path(), 99).await;
+    cards.owner = cards.server.connect(1).await;
+
+    let mark = unit_event(&mut cards.owner, app, "mark", 80).await;
+    // The server answers `busy` while it tries to open the other space.
+    let marked = reply(&mut cards.owner, mark).await;
+    assert_eq!(refused(&marked), None, "{marked:?}");
+    let copy = unit_event(&mut cards.owner, app, "copy", 81).await;
+    let answer = sent(&mut cards.owner, &copy).await;
+    assert!(matches!(answer, Outcome::Busy { .. }), "{answer:?}");
+
+    fs::remove_dir(&file).unwrap();
+    fs::rename(&aside, &file).unwrap();
+    let copied = reply(&mut cards.owner, copy).await;
+    assert_eq!(refused(&copied), None, "{copied:?}");
+    // The note holds what the other card found while the handler ran.
+    let expected = ["Ada", "Grace", "unavailable", "unavailable", "note: "];
+    assert_eq!(cards.open(0).await, expected);
+}
+
 /// A part of a page can find the page that it is on.
 #[tokio::test]
 async fn a_part_shows_the_page_that_it_is_on() {
@@ -347,7 +393,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
 /// A session that reads for a person finds what that person's home offers.
 #[tokio::test]
 async fn a_reader_for_a_person_opens_a_card_that_finds_itself() {
-    let cards = Cards::new(&[(1, "Ada", "c0")]).await;
+    let cards = Cards::of(&[(1, "Ada", "c0")], public_card).await;
     let (app, lock) = &cards.cards[0];
     let url = format!("ws://{}/ws", cards.server.addr);
     let grant = observations::read_grant(1, false);
@@ -396,8 +442,8 @@ fn read(parts: &[(&str, usize)]) -> String {
 
 impl Cards {
     /// Makes a card named `name` from `source` in a space of its own. Returns the
-    /// address of the space and the card.
-    async fn apart(&self, number: u8, name: &str, source: &str) -> (Space, Space) {
+    /// address of the space, the card and its lock.
+    async fn apart(&self, number: u8, name: &str, source: &str) -> (Space, Space, PlanLock) {
         let modules = [("main.tsx", source)];
         let bindings = |lock: &PlanLock| {
             let title = lock.exports.active["input:entry#Page.title"];
@@ -412,11 +458,11 @@ impl Cards {
             bindings,
             false,
         );
-        let (frame, _, space) = made.await;
+        let (frame, lock, space) = made.await;
         let Value::Bytes(app) = result(&frame) else {
             panic!("{frame:?}")
         };
-        (space, (space.0, app.as_slice().try_into().unwrap()))
+        (space, (space.0, app.as_slice().try_into().unwrap()), lock)
     }
 
     /// Adds cards named `name` to a space of their own, from the last to the
@@ -432,7 +478,7 @@ impl Cards {
         card: fn(&str) -> String,
     ) -> (Space, Vec<Space>, PlanLock) {
         let finds = format!("c{}", n.checked_sub(1).unwrap_or(MOST as u8 + 3));
-        let (space, last) = self.apart(11 + n, name, &card(&finds)).await;
+        let (space, last, _) = self.apart(11 + n, name, &card(&finds)).await;
         let mut apps = vec![last];
         let lock = pattern(&mut self.owner, space, &card(""), 20).await;
         for level in 1..length {
@@ -656,12 +702,12 @@ export const Page = pattern((s:PatternState<State>)=>({
     };
     let mut cards = Cards::of(&[(1, "Ada", "c1")], page).await;
     let (app, lock) = cards.cards[0].clone();
-    let wrapper = pattern(&mut cards.owner, cards.space, WRAPPER, 70).await;
+    let wrapper = pattern(&mut cards.owner, cards.spaces[0], WRAPPER, 70).await;
     let bindings = [
         ("page", Value::Ref(app.1)),
         ("title", Value::text(&"Grace".into())),
     ];
-    let wrapper = instance(&mut cards.owner, cards.space, &wrapper, 71, &bindings).await;
+    let wrapper = instance(&mut cards.owner, cards.spaces[0], &wrapper, 71, &bindings).await;
     cards.offer(wrapper, 1).await;
     let card = vec![("card", Argument::Handle(wrapper.1))];
     call(&mut cards.owner, app, "add", 72, card).await;
@@ -669,6 +715,238 @@ export const Page = pattern((s:PatternState<State>)=>({
     for shown in ["found Grace, .", "stored Grace, ."] {
         assert_eq!(times(&page, shown), 1, "{shown}");
     }
+}
+
+/// A page that lists cards and shows their titles.
+const SHELF: &str = r#"
+import {pattern,handler,UI,isUnavailable,type PatternState,type InstanceRef,type Default} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+type State = {title:string;cards:Default<{card:InstanceRef<Card>}[],[]>};
+const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.cards.push({card});});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), title:s.title, finds:"itself",
+    [UI]: <ol>
+        <li>{s.title}</li>
+        {s.cards.map(row=><li>{isUnavailable(row.card.title) ? "unavailable" : row.card.title}</li>)}
+    </ol>
+}));
+"#;
+
+/// A page that shows the title of one card and the viewer's role in the card's space.
+const SINGLE: &str = r#"
+import {pattern,handler,UI,isUnavailable,myRole,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+type State = {title:string;card?:InstanceRef<Card>};
+const add = handler<{card:InstanceRef<Card>},State>(({card},s)=>{s.card=card;});
+export const Page = pattern((s:PatternState<State>)=>({
+    add:add(s), title:s.title, finds:"itself",
+    [UI]: <ol>
+        <li>{s.title}</li>
+        <li>{s.card===undefined ? "nothing" : isUnavailable(s.card.title) ? "unavailable" : s.card.title}</li>
+        <li>{s.card===undefined ? "nothing" : isUnavailable(myRole(s.card)) ? "no role" : "role: "+myRole(s.card)}</li>
+    </ol>
+}));
+"#;
+
+/// A page that reads a card without asking whether it is available. The space's
+/// engine draws it.
+const PLAIN: &str = r#"
+import {pattern,UI,type PatternState,type InstanceRef} from "@commonfabric/pattern-language";
+type Card = {title:string;finds:string};
+export const Page = pattern((s:PatternState<{title:string;card:InstanceRef<Card>}>)=>({
+    title:s.title, finds:s.card.title,
+    [UI]: <ol><li>{s.title}</li><li>{s.card.title}</li></ol>
+}));
+"#;
+
+impl Cards {
+    /// Makes a page in space `number`, which the second person may read, and adds
+    /// `card` to it.
+    async fn shared(
+        &mut self,
+        number: u8,
+        name: &str,
+        source: &str,
+        card: Option<Space>,
+    ) -> (Space, PlanLock) {
+        let (space, app, lock) = self.apart(number, name, source).await;
+        let reader = SpaceVerb::Grant(person(2), Role::Reader);
+        commit(&mut self.owner, space, 80 + number, reader).await;
+        if let Some((space, instance)) = card {
+            let card = vec![("card", Argument::ExternalInstance { space, instance })];
+            call(&mut self.owner, app, "add", 130 + number, card).await;
+        }
+        (app, lock)
+    }
+
+    /// Opens a page and returns its texts, or the reason of the refusal.
+    async fn look(
+        &self,
+        (app, lock): &(Space, PlanLock),
+        viewer: u8,
+        grant: Option<&[u8]>,
+    ) -> String {
+        let url = format!("ws://{}/ws", self.server.addr);
+        let (socket, _) = socket::open_with_reader(url, viewer, socket::browser(), grant).await;
+        match Tab::attempt(socket, *app, lock).await {
+            Ok((_, page)) => shown(&page).join(", "),
+            Err(reason) => format!("{reason:?}"),
+        }
+    }
+}
+
+/// A session that reads for a person shows the cards of that person's home as the
+/// person sees them (IDENT-24), also where only the person may know of the card.
+#[tokio::test]
+async fn a_reader_for_a_person_sees_the_cards_that_the_person_sees() {
+    let cards = Cards::of(&[(1, "Ada", "c1"), (1, "Grace", "")], public_card).await;
+    let grant = observations::read_grant(1, false);
+    for (n, page) in cards.cards.iter().enumerate() {
+        let own = cards.look(page, 1, None).await;
+        assert!(own.contains("Ada") && own.contains("Grace"), "{n}: {own}");
+        assert_eq!(cards.look(page, 2, Some(&grant)).await, own, "page {n}");
+    }
+
+    let plain = |card: &str| {
+        if card.is_empty() {
+            PLAIN.into()
+        } else {
+            public_card(card)
+        }
+    };
+    let list = [(1, "Grace", "c9"), (1, "Ada", ""), (1, "Ada", "c0")];
+    let mut known = Cards::of(&list, plain).await;
+    for protected in [false, true] {
+        if protected {
+            known.server.stop().await;
+            instance_bindings::protect(known.dir.path(), known.cards[0].0);
+            known.server = Server::start(known.dir.path(), 99).await;
+        }
+        for (n, page) in known.cards[1..].iter().enumerate() {
+            let own = known.look(page, 1, None).await;
+            assert!(own.contains("Grace"), "{n}, {protected}: {own}");
+            let read = known.look(page, 2, Some(&grant)).await;
+            assert_eq!(read, own, "page {n}, {protected}");
+        }
+    }
+}
+
+/// What a page outside a person's home shows of a card in the home and of one in
+/// another space. The card has its place on every page, and "unavailable" stands there
+/// if the session may not read it or the page may not show it. Reading for a person
+/// gives no role in the card's space (LANG-125).
+#[tokio::test]
+async fn a_page_outside_a_home_shows_the_cards_that_its_viewer_may_see() {
+    let mut cards = Cards::of(&[(1, "Grace", "c9")], public_card).await;
+    let kept = cards.cards[0].0;
+    let other = cards.shared(12, "Grace", &public_card("c9"), None).await.0;
+    cards.find(other).await;
+    // Because of the lookup, a session that reads the home for its owner may show the
+    // owner's values on this page.
+    let beside = SINGLE
+        .replace("card?:", "mark?:Wish<string,\"home\",\"mark\">;card?:")
+        .replace("type InstanceRef}", "type InstanceRef,type Wish}")
+        .replace(
+            "</ol>",
+            "<li>{isUnavailable(s.mark) ? \"unavailable\" : s.mark ?? \"nothing\"}</li></ol>",
+        );
+    let pages = [
+        ("no card", 13, SHELF.into(), None),
+        ("a card of the home", 14, SHELF.into(), Some(kept)),
+        ("one card of the home", 15, SINGLE.into(), Some(kept)),
+        ("the same beside a lookup", 16, beside, Some(kept)),
+        ("a card of a space", 17, SHELF.into(), Some(other)),
+        ("one card of a space", 18, SINGLE.into(), Some(other)),
+        ("a lookup", 19, public_card("c0"), None),
+    ];
+    let mut seen = vec![];
+    for (name, number, source, card) in pages {
+        let page = cards.shared(number, "Ada", &source, card).await;
+        let mut texts = vec![
+            cards.look(&page, 1, None).await,
+            cards.look(&page, 2, None).await,
+        ];
+        for spaces in [&[1][..], &[1, number]] {
+            for bounded in [false, true] {
+                let grant = observations::read_grant_for(spaces, bounded);
+                texts.push(cards.look(&page, 2, Some(&grant)).await);
+            }
+        }
+        seen.push(format!("{name}: {}", texts.join(" | ")));
+    }
+    // The owner of the home, another reader of the page, and that reader's sessions
+    // that read for the owner: in the home, there with a bound that names nobody, in
+    // the home and on the page, and there with this bound. A lookup does not ask the
+    // owner's home under a bound that does not name the owner, so it finds nothing.
+    let expected = [
+        "no card: Ada | Ada | Ada | Ada | Ada | Ada",
+        "a card of the home: Ada, Grace | Ada, unavailable | Ada, unavailable \
+         | Ada, unavailable | Ada, Grace | Ada, unavailable",
+        "one card of the home: Ada, Grace, role: owner | Ada, unavailable, no role \
+         | Ada, unavailable, no role | Ada, unavailable, no role \
+         | Ada, Grace, no role | Ada, unavailable, no role",
+        "the same beside a lookup: Ada, Grace, marked, role: owner \
+         | Ada, unavailable, nothing, no role \
+         | Ada, Grace, marked, no role | Ada, unavailable, nothing, no role \
+         | Ada, Grace, marked, no role | Ada, unavailable, nothing, no role",
+        "a card of a space: Ada, Grace | Ada, Grace | Ada, Grace | Ada, Grace \
+         | Ada, Grace | Ada, Grace",
+        "one card of a space: Ada, Grace, role: owner | Ada, Grace, role: reader \
+         | Ada, Grace, role: reader | Ada, Grace, role: reader \
+         | Ada, Grace, role: reader | Ada, Grace, role: reader",
+        "a lookup: Ada, Grace, nothing, no note | Ada, nothing, nothing, no note \
+         | Ada, Grace, nothing, no note | Ada, nothing, nothing, no note \
+         | Ada, Grace, nothing, no note | Ada, nothing, nothing, no note",
+    ];
+    assert_eq!(seen, expected);
+}
+
+/// Another person cannot open a card of the home. A session that reads for its
+/// owner does, until the grant is revoked.
+#[tokio::test]
+async fn a_revoked_grant_ends_the_session_that_shows_a_card() {
+    let mut cards = Cards::of(&[(1, "Grace", "c9")], public_card).await;
+    let page = cards.cards[0].clone();
+    assert_eq!(cards.look(&page, 2, None).await, "NotFound");
+
+    let grant = observations::read_grant(1, false);
+    let url = format!("ws://{}/ws", cards.server.addr);
+    let open = socket::open_with_reader(url, 2, socket::browser(), Some(&grant));
+    let (mut tab, first) = Tab::show(open.await.0, "for its owner", page.0, &page.1).await;
+    let expected = ["Grace", "nothing", "nothing", "no note"];
+    assert_eq!(shown(&first), expected);
+
+    let id = commonfabric_core_identity::ReadDelegation::decode(&grant)
+        .unwrap()
+        .id;
+    let issuer = key(1).did().clone();
+    let revoked = commonfabric_core_identity::Revocation::sign(&key(1), issuer, Target::Id(id));
+    let revoked = one(revoked.unwrap().encode().unwrap());
+    let revoke = event(
+        cards.spaces[0],
+        81,
+        SpaceVerbId::RevokeDelegation,
+        revoked,
+        None,
+    );
+    assert_eq!(
+        result(&invoke(&mut cards.owner, revoke).await),
+        &Value::Unit
+    );
+    let reason = loop {
+        if let Some(Control::Closing { reason, .. }) =
+            Control::decode(&receive(&mut tab.socket).await)
+        {
+            break reason;
+        }
+    };
+    assert!(matches!(
+        reason,
+        commonfabric_core_abi::session::Closing::Authority
+    ));
+    let chain = vec![multiplex::control()];
+    let again = multiplex::further_at(&mut cards.owner, cards.server.addr, chain, Some(&grant));
+    assert!(matches!(again.await.1, Control::Refused { .. }));
 }
 
 /// A query and a list that a wrapper takes from an instance that is not read are
@@ -709,12 +987,12 @@ export const Page = pattern((s:PatternState<State>)=>({
         "{finds:string}",
         &CARD_THAT_ANSWERS.replace("title:string;", ""),
     );
-    let wrapper = pattern(&mut cards.owner, cards.space, &source, 70).await;
+    let wrapper = pattern(&mut cards.owner, cards.spaces[0], &source, 70).await;
     let bindings = [
         ("page", Value::Ref(app.1)),
         ("title", Value::text(&"Grace".into())),
     ];
-    let wrapper = instance(&mut cards.owner, cards.space, &wrapper, 71, &bindings).await;
+    let wrapper = instance(&mut cards.owner, cards.spaces[0], &wrapper, 71, &bindings).await;
     cards.offer(wrapper, 1).await;
     let card = vec![("card", Argument::Handle(wrapper.1))];
     call(&mut cards.owner, app, "keep", 72, card).await;
@@ -752,7 +1030,7 @@ export const Page = pattern((s:PatternState<{title:string}>)=>({
 "#;
     let answers = "{title:string;finds:string;hit:(q:{of:string})=>string}";
     let mut cards = Cards::of(&[], wide).await;
-    let space = cards.space;
+    let space = cards.spaces[0];
     let owner = &mut cards.owner;
     let step = source.replace("CARD", CARD).replace(
         "READ",

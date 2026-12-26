@@ -130,6 +130,15 @@ pub fn member(value: &Datum) -> Option<Id> {
     }
 }
 
+/// Whether a value refers to an instance or to a pattern.
+fn refers(value: &Datum) -> bool {
+    let value = match &*value.value {
+        Value::Some(inner) => inner,
+        _ => value,
+    };
+    matches!(*value.value, Value::Reference(_))
+}
+
 /// Read the selected export under the same display ceiling as a text hole.
 pub(crate) fn slot_text(
     eval: &Evaluator,
@@ -181,6 +190,26 @@ pub fn sites(root: &TemplateNode) -> Vec<&TemplateNode> {
     result
 }
 
+/// The holes of `template` that name an instance to show.
+pub fn member_holes(template: &TemplateDef) -> impl Iterator<Item = HoleId> {
+    sites(&template.root)
+        .into_iter()
+        .filter_map(|site| match site {
+            TemplateNode::MemberView { member, .. } => Some(*member),
+            _ => None,
+        })
+}
+
+/// A template that the page shows, with the row that fills its holes.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Owner {
+    pub template: TemplateId,
+    pub row: crate::eval::OutputRow,
+    /// The labels of what selected the template: the rows around it, and the
+    /// selector of each region that it is in.
+    pub selected_by: Vec<commonfabric_core_kernel::TimedLabel>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Selects captures only in regions and lists actually mounted by the checked view.
 pub fn owners(
@@ -189,7 +218,7 @@ pub fn owners(
     display: Clearance,
     image: &views::Image,
     labels: &mut LabelDictionary,
-) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
+) -> Result<Vec<Owner>, Refusal> {
     let delivered = views::restore(eval.plan(), image, labels)?;
     let sub = Subscription {
         plan: request.plan,
@@ -217,13 +246,17 @@ pub fn owners(
 pub(super) fn scene_owners(
     plan: &ExecutablePlan,
     scene: render::Scene,
-) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
+) -> Result<Vec<Owner>, Refusal> {
     let mut result = vec![];
-    scene.visit_owners(|template, row| {
+    scene.visit_owners(plan, |template, row, selected_by| {
         if !plan.interface.reviewed_writers.is_empty()
             || !sites(&plan.templates[&template].root).is_empty()
         {
-            result.push((template, row));
+            result.push(Owner {
+                template,
+                row,
+                selected_by: selected_by.to_vec(),
+            });
         }
     });
     Ok(result)
@@ -305,21 +338,31 @@ fn hidden_region(
                     } else {
                         &[]
                     };
-                    let base = eval.delivered_slot(query, 0, args)?;
-                    let derived;
+                    let base = eval
+                        .delivered_slot(query, 0, args)?
+                        .and_then(|output| output.as_ref().ok());
+                    let mut derived = None;
+                    // Only a failure of this list may leave it out below.
+                    counters.unavailable = None;
                     let output = match eval
-                        .delivered_window(query, window, args, labels, BUDGET, counters)?
+                        .delivered_window(query, window, args, labels, BUDGET, counters)
                     {
-                        Some(output) => output,
-                        None => {
+                        Ok(Some(output)) => Ok(output),
+                        Err(error) => Err(error),
+                        Ok(None) => {
                             let Some(source) = base else {
                                 continue;
                             };
-                            derived = eval.window_from_rows(
+                            eval.window_from_rows(
                                 query, window, args, source, labels, BUDGET, counters,
-                            )?;
-                            &derived
+                            )
+                            .map(|rows| &*derived.insert(rows))
                         }
+                    };
+                    let output = match output {
+                        // A list that could not be computed has no rows.
+                        Err(_) if counters.unavailable.is_some() => continue,
+                        output => output?,
                     };
                     let owns_row = output.rows.iter().any(|r| r.id == target.row);
                     if *item == target.template {
@@ -368,7 +411,7 @@ impl Windows {
     pub(super) fn event(
         &self,
         gesture: &Gesture,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
         id: u32,
     ) -> Option<slots::EventSource> {
         let (key, node) = self.renderer.mounted(&gesture.instance)?;
@@ -432,7 +475,7 @@ impl Windows {
         id: u32,
         subscriptions: &BrowserMounts,
         root: &Subscription,
-        plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
+        plans: &PlanMap<PlanHash, SharedPlan>,
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
@@ -469,7 +512,8 @@ impl Windows {
         let by_row = || {
             let mut rows = Confirmed::new();
             for ((query, _), output) in confirmed {
-                rows.extend(output.rows.iter().map(|row| ((*query, row.id), row)));
+                let shown = output.iter().flat_map(|o| &o.rows);
+                rows.extend(shown.map(|row| ((*query, row.id), row)));
             }
             rows
         };
@@ -776,7 +820,12 @@ impl Windows {
                 Some(TemplateNode::MemberView { member, .. }) => {
                     Some(definition.holes[member].field)
                 }
-                Some(TemplateNode::Application { .. }) => None,
+                Some(TemplateNode::Application { sub_plan, .. }) => {
+                    match host.interface.ref_sites.get(sub_plan) {
+                        Some(Binding::Column { field }) => Some(*field),
+                        _ => None,
+                    }
+                }
                 _ => return Err(Refusal::InvalidInput),
             };
             let owner = self.addresses.iter().find(|(p, addr)| {
@@ -795,7 +844,7 @@ impl Windows {
                                 row.id == place.row
                                     && field.is_none_or(|field| {
                                         row.fields().is_ok_and(|fields| {
-                                            fields.get(&field.0).and_then(member).is_some()
+                                            fields.get(&field.0).is_some_and(refers)
                                         })
                                     })
                             })

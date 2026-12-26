@@ -443,6 +443,12 @@ states that the verb admits a principal whose role is `sender`, and
   through the written type of its `const` (LANG-102). A write by any
   other handler is a compile error at the write (LANG-80), and the commit
   check refuses it in a plan the compiler did not emit (LABEL-103).
+  When a handler creates a row and leaves out such a field, the row starts
+  with the field's declared default. Nobody writes that value (§8.15.4), so
+  it needs neither the named writer, nor the gesture of LANG-121, nor the
+  principal that the field's `ownerPrincipal` names. It carries no evidence
+  of them unless the event has all that the field declares. A value that the
+  handler gives, equal to the default or not, needs all of them.
 - **LANG-121.** `TrustedActionWrite<T, typeof h, "AddNote", "TastingRoom">`
   requires `h` and a verified gesture for the action `AddNote` on the
   surface `TastingRoom` (§8.15.9, CLIENT-65). The names are nonempty
@@ -597,7 +603,13 @@ ends.
   given the collection holds a copy of its rows. The compiler reports a
   notice at each of these calls that no index serves, also on a copy that
   a `const` or a parameter holds. The notice says why, and what to write
-  instead. A lookup's work is the rows it returns, at any size of the
+  instead. An `includes`, and a `find`, a `findLast` or a `some` whose
+  callback only compares the row itself with a reference, looks up that one
+  row if the reference is a `const` or a field of the event. An
+  optional reference needs a test before the call that found it present. With
+  any other reference, such as `state.chosen` in the call itself, the call
+  reads every row. An `includes` and a `findLast` give no notice then.
+  A lookup's work is the rows it returns, at any size of the
   collection, so it is not work over a large collection under LANG-39. A
   handler that is sent a thousand records, looks each up by its key, and
   changes the row it finds or creates one does a thousand lookups and
@@ -781,12 +793,24 @@ ends.
   the existing `cf-*` components and their two-way bindings, such as `$value`. A JSX expression is a _view
   value_, typed `JSX.Element`. A view value is held in a `const`,
   returned by a helper, chosen by a conditional expression, and placed as
-  a child of an element. A conditional child may pair an inline JSX
-  view with the literal `null` in either arm. Selecting `null` renders no
-  children and binds no event handlers for that arm. A child whose value is
-  `null` or absent shows no text. No field, input,
-  event, or output has a view type, and `[UI]` is a key of an object
-  literal and of no written type.
+  a child of an element. The two sides of a conditional child, and of `??`,
+  `||` and `&&` in a child, can be of different kinds, such as an element and
+  a text. The child shows the side that is chosen. The left side of `??` and
+  `||` cannot be a list of elements or instances, because it is there without
+  rows too, and `??` cannot have a left side that can be `null` before a side of
+  another kind, because `null` stays (LANG-96). If the sides of `&&` are of
+  different kinds, the child shows the right side or nothing, so it shows
+  nothing for a count of 0 before a text. Sides of one kind give one value, as
+  in JavaScript, so `count && total` can show 0. What the callback of a `map`
+  in a child returns for a row follows these rules too. For `null` a child
+  shows nothing and binds no event handlers. A child whose value is `null` or
+  absent shows no text, and a boolean shows as `true` or `false`. A list of
+  texts, numbers, or booleans shows them one after the other, and an element
+  that is absent or `null` adds nothing. Any other value that is no view and no
+  text, such as a row, a record, a `Map`, or bytes, is refused as a child,
+  because a page would show nothing for it. No field, input, event, or output
+  has a view type, and `[UI]` is a key of an object literal and of no written
+  type.
 - **LANG-53.** A list is `collection.map((row) => ...)`. Its elements are
   keyed by row identity. An author writes no key.
 - **LANG-54.** An element named by an imported pattern is a sub-pattern. Its
@@ -911,6 +935,11 @@ ends.
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
   and write the same field.
+  An input whose type is an `interface` refers to a row if a pattern that
+  uses this one has rows of that `interface`, in a list or in an input.
+  Otherwise it is a record if a use of the pattern gives it, or if a pattern
+  reference leaves it to be given. An input that no use gives is a row of
+  the pattern's own.
 - **LANG-60.** An input may be typed as a function from parameters to rows.
   The caller passes a closure over its own collections, such as
   `(route) => orders.filter((o) => o.route === route)`. The recipient calls
@@ -961,9 +990,12 @@ ends.
   (CLIENT-41). A member that cannot be drawn leaves the rest of the page as
   it is, and a short text stands in its place. The form holds inside an item
   of the reader's own sub-pattern, beside the reader's own elements, as in a
-  chat message that frames a body of a kind the chat does not name. The
-  spelling is a placeholder that [the language survey](#the-language-survey)
-  settles.
+  chat message that frames a body of a kind the chat does not name. A
+  reference that is absent or `null` has nothing in its place. In a
+  conditional, one arm can be a reference and the other an element or a
+  reference with another interface, and an element can follow a reference after
+  `??` (LANG-96) or `||`. The spelling is a placeholder that
+  [the language survey](#the-language-survey) settles.
 - **LANG-85.** An interface can export a field typed `Writable<T>` and a
   verb. A reader writes such a field with `set`, and sends such a verb an
   event, through any member. The reader's plan declares the write and the
@@ -1013,11 +1045,13 @@ ends.
   apart a value that is pending, refused, or in error (LANG-92). An offer
   that is empty reads as `undefined` where `T` includes it. That is not
   the same as an offer that cannot be read, so a view offers to make a
-  profile only where the person's home says there is none. The rest of the
-  view does not need the wish and is shown. An event whose handler uses
-  the wish is refused with a message that names it (VIEW-84), except that
-  an optional wish whose offer the caller may not read is `undefined` there
-  (DATA-93).
+  profile only where the person's home says there is none. While the server
+  cannot open the home, the input reads as syncing, and an event whose
+  handler uses it waits ([SERVER-36](11-server-host.md#faults)). The rest of
+  the view does not need the wish and is shown. An event whose handler uses
+  a wish that is refused or in error is refused with a message that names it
+  (VIEW-84), except that an optional wish whose offer the caller may not read
+  is `undefined` there (DATA-93).
 - **LANG-115.** The name in a wish is a name that root patterns export.
   It has no meaning to the compiler, the core, or a host (SERVER-6), and
   this specification fixes none. Which names the root pattern of a home
@@ -1039,7 +1073,7 @@ interface Chooser { label: string }
 
 interface Input {
   taster?: Wish<Mine, "home", "taster">;
-  chooser: Wish<Chooser, "home", "tasterChooser">;
+  chooser: Wish<InstanceRef<Chooser>, "home", "tasterChooser">;
 }
 
 export default pattern((state: PatternState<Input>) => ({
@@ -1095,9 +1129,13 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   (DATA-73). Binding makes no instance and runs nothing.
 - **LANG-88.** A handler makes an instance by calling a pattern reference
   with its remaining inputs, as it calls a pattern it names (LANG-41,
-  LANG-58). Each call makes a new instance. The result is a reference to
-  the instance, typed by `Output`, and it is a member like any other of a
-  collection typed by that interface (LANG-62).
+  LANG-58). Each call makes a new instance. One event can make several,
+  also in a loop, and all of them are saved with it or none is. The bounds
+  of [CALL-29](20-invocation-and-outcomes.md) limit how many, as they limit
+  the rows that an event writes, and the refusal states the bound. The
+  result of a call is a reference to the instance, typed by `Output`, and
+  it is a member like any other of a collection typed by that interface
+  (LANG-62).
 - **LANG-89.** In a view, a pattern reference is applied as an element.
   The element is named by the path that reads the reference, as
   `<state.editor text={draft} />` for an input and
@@ -1141,14 +1179,20 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   R>` on an input, on a field of a row type a query reads, or on an event
   argument. A value that does not carry `R` is withheld from that reader
   (LABEL-92): a handler is not run, a derived value is unavailable, and a
-  row falls under the read's row mode, so a list typed
-  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
-  kinds only. A pattern that a view applies shows nothing at its position
-  where the view gives its input a value without `R`, and the rest of the
-  view is shown. `hasIntegrity<R>(value)` is the guard for a reader that
-  wants both cases: it is true when the value carries `R`, and where it is
-  true the value's type is `Integrity<T, R>`. Its spelling is a
-  placeholder. This requirement is proposed with LABEL-92.
+  row falls under the read's row mode, so a list of rows typed
+  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed kinds
+  only. An array of values is one value with the join of its elements' labels
+  (LABEL-90), so for a `T` that is no row `RequiresIntegrity<T, R>[]` requires
+  the same as `RequiresIntegrity<T[], R>`: one element without `R` withholds
+  the array. A pattern that a view applies shows nothing at its position where
+  the view gives its input a value without `R`, and the rest of the view is
+  shown. An author is a claim about one value, as every claim except a
+  certificate is, so no array of values that a view makes has it. The compiler
+  refuses such an array where the input requires such a claim (PLAN-63).
+  `hasIntegrity<R>(value)` is the guard for a reader that wants both cases: it
+  is true when the value carries `R`, and where it is true the value's type is
+  `Integrity<T, R>`. Its spelling is a placeholder. This requirement is
+  proposed with LABEL-92.
 - **LANG-92.** A value that is not available (VIEW-79) is read only through
   a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
   `isObsolete`, each a type guard over a value of any type, with `message`
@@ -1204,9 +1248,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   `members()` does (SPACE-21, LANG-129). A `sender` result and the `refused` result
   for a viewer with no role (XSPACE-56) are confidential to the viewer.
   With a reference, the role and the space label come from the space
-  the reference names. If the reference names an instance and the session's
-  delegation allows less than the reader's role, the result is the role that
-  the session may use. If its label is unavailable, the result stays
+  the reference names. A reference shows at most the role that the session's
+  delegation allows. If its label is unavailable, the result stays
   confidential to the viewer. The reference's own label joins the result
   in every case. A call in a handler or in a rule is a compile error.
   What a principal may send is the role its verb declares

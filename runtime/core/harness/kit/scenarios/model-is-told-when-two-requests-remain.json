@@ -1,12 +1,12 @@
 {
-  "title": "A run with a limit of five model requests tells its model at the third that two remain, and fails after the fifth with the limit's name",
+  "title": "A run with a limit of five model requests tells its model at the third that two remain and to finish, and fails after the fifth with the limit's name",
   "tier": 1,
   "today": {
     "kept": false,
     "changed_by": [
       "AGENT-10"
     ],
-    "does": "Today's harness gives the model no word of the requests that remain."
+    "does": "Today's harness tells the model the same at the same request, and its run fails with another class and no name of the limit."
   },
   "checks": {
     "clauses": [
@@ -117,7 +117,7 @@
           {
             "message": {
               "contains": [
-                "two model requests remain"
+                "two model turns remain"
               ]
             }
           }
@@ -131,7 +131,7 @@
           {
             "message": {
               "contains": [
-                "After this request, two model requests remain in this run."
+                "Host turn budget: two model turns remain after this call, and the run fails if they end without your final response. Stop gathering and finish. This notice applies only to this user turn; subsequent user requests have a fresh budget."
               ]
             }
           }

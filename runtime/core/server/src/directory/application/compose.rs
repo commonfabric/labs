@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     exec_core::composition::{
-        Declaration, Exported, Frame, MemberSelection, Unreadable, transfer_export,
+        Declaration, Exported, Frame, MemberSelection, SpaceAccess, Unreadable, transfer_export,
     },
     http::PlanAssets,
 };
@@ -388,6 +388,8 @@ struct PreparedExports {
     /// Spaces read through images. A new image reaches this reader, but the
     /// prepared fields answer no later read.
     remote: std::collections::BTreeSet<Space>,
+    /// All spaces that the provider read, also where it got no value.
+    read: std::collections::BTreeSet<Space>,
     /// The most levels that the provider had open below its own.
     levels: usize,
     #[cfg(test)]
@@ -473,6 +475,7 @@ impl Foreign {
                 .keys()
                 .chain(e.homes.keys())
                 .chain(&e.remote)
+                .chain(&e.read)
                 .copied()
         })
     }
@@ -763,6 +766,17 @@ impl Program {
 }
 
 impl Projection {
+    /// A reference shows the session's role. An audit repeats the role that
+    /// the signed page displayed.
+    fn reference_role(&self, peer: &Peer) -> Option<commonfabric_core_exec::space_instance::Role> {
+        let role = self.policy.viewer_role?;
+        Some(if self.historical.is_some() {
+            role
+        } else {
+            role.min(peer.verified.cap())
+        })
+    }
+
     pub(super) fn portable_classes(&self, rows: &[ConfirmedRow]) -> Option<BTreeMap<u32, Label>> {
         rows.iter()
             .flat_map(|r| {
@@ -894,6 +908,13 @@ impl Live {
         })
     }
 
+    /// A commit in one of `spaces`, which a provider has read, changes what this
+    /// space reads from the provider too.
+    fn read_through(&self, spaces: &std::collections::BTreeSet<Space>) {
+        let mut asked = self.application.remote_dependencies.borrow_mut();
+        asked.extend(spaces);
+    }
+
     /// Whether a view for `peer` has to open `space` here to read it.
     fn opens(&self, peer: &Peer, space: Space) -> bool {
         let worker = &self.application;
@@ -952,7 +973,7 @@ impl Live {
         self.application.record_observation(
             space,
             Observation {
-                cut: SourceCut::Local(Arc::downgrade(head)),
+                cut: SourceCut::local(head),
                 basis: head.basis(),
             },
         )
@@ -1020,16 +1041,19 @@ impl Live {
                 if !peer.active() || peer.verified.live(now()).is_err() {
                     return None;
                 }
-                let role = head
-                    .roles
-                    .role(peer.session.principal)?
-                    .min(peer.verified.cap());
-                if !role.can_read() {
+                let own = peer.own_role(&head.roles);
+                let access = if peer.shares(&source.audience, host.session.clearance()) {
+                    peer.access_by(&address.space, &head.roles)
+                } else {
+                    SpaceAccess::new(own, false)
+                };
+                let Some(access) = access else {
+                    own?;
                     host.world
                         .project_sender(handle, &did(&peer.session.principal.0), labels)
                         .ok()?;
                     return None;
-                }
+                };
                 let audience = labels.intern(source.audience.clone()).ok()?;
                 *known = audience.clone();
 
@@ -1039,10 +1063,13 @@ impl Live {
                     interface,
                     audience: audience.clone(),
                     path: Label::default(),
-                    role,
+                    access,
                 };
                 if let Some(exports) = &source.exports {
                     exports.record_sources(worker, address.space)?;
+                    let mut dependencies = worker.remote_dependencies.borrow_mut();
+                    dependencies.extend(&exports.read);
+                    drop(dependencies);
                     trail.reach(exports.levels);
                     #[cfg(test)]
                     if let Some(write) = exports.after_read.take() {
@@ -1212,7 +1239,7 @@ impl Live {
             handle,
             (
                 viewer.as_str().into(),
-                commonfabric_core_store::schema::Role::Reader,
+                Some(commonfabric_core_store::schema::Role::Reader),
                 audience,
             ),
         );
@@ -1355,9 +1382,10 @@ impl Live {
         }
         // The role does not depend on the inputs that lead to the fields.
         let viewer = did(&peer.session.principal.0).as_str().into();
-        world
-            .instance_roles
-            .insert(site.handle, (viewer, site.role, site.audience.clone()));
+        world.instance_roles.insert(
+            site.handle,
+            (viewer, site.access.role(), site.audience.clone()),
+        );
         let mut expiry = ProviderExpiry(None);
         for (owner, (installed, path, fields)) in owners {
             wrapper.2.insert(owner);
@@ -1395,7 +1423,7 @@ impl Live {
                     selected: Some(fields),
                     handle: site.handle,
                     interface: site.interface,
-                    role: site.role,
+                    access: site.access,
                     audience: site.audience.clone(),
                     path,
                 },
@@ -1440,16 +1468,16 @@ impl Live {
         trail: &Trail,
     ) -> Option<HostResult<ProviderExpiry>> {
         let (handle, interface, known) = edge;
-        let role = peer.direct_read(self)?;
-        if !role.can_read() {
+        let readers = super::super::views::members_label(self);
+        let Some(access) = peer.access_for(self, &readers, session.clearance()) else {
+            peer.direct_read(self)?;
             if peer.verified.live(now()).is_ok() {
                 world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
                     .ok()?;
             }
             return None;
-        }
-        let readers = super::super::views::members_label(self);
+        };
         if readers.confidentiality.iter().any(Vec::is_empty) {
             return None;
         }
@@ -1485,7 +1513,7 @@ impl Live {
             interface,
             audience: audience.clone(),
             path: Label::default(),
-            role,
+            access,
         };
         let mut expiry = nested.provider_expiry;
         if target.plan.interface.delegate.is_some() {
@@ -1548,19 +1576,23 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.direct_read(live)?;
-        if !role.can_read() {
+        let readers = external.map(|_| super::super::views::members_label(live));
+        let access = match &readers {
+            Some(readers) => peer.access_for(live, readers, host.session.clearance()),
+            None => peer.space_access(live),
+        };
+        let Some(access) = access else {
+            peer.direct_read(live)?;
             if external.is_some() && peer.verified.live(now()).is_ok() {
                 host.world
                     .project_sender(handle, &did(&peer.session.principal.0), labels)
                     .ok()?;
             }
             return None;
-        }
+        };
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
-        let mut audience = if external.is_some() {
-            let readers = super::super::views::members_label(live);
+        let mut audience = if let Some(readers) = readers {
             if readers.confidentiality.iter().any(Vec::is_empty) {
                 return None;
             }
@@ -1632,6 +1664,8 @@ impl Live {
             // Another read can reach what this one left out.
             cacheable &= !trail.full() && trail.holds(exports.levels);
             exports.sources = live.application.observed.replace(previous);
+            exports.read.extend(attempt.all());
+            self.read_through(&exports.read);
             if self.blocked_by(address.space, &attempt) {
                 return None;
             }
@@ -1666,6 +1700,10 @@ impl Live {
         // Prepared values cannot answer a later query with different
         // arguments. Keep the upstream observations for invalidation.
         cacheable &= exports.remote.is_empty();
+        cacheable &= !exports
+            .homes
+            .keys()
+            .any(|&id| self.application.homes.waits(id));
         exports.dependencies_only = prepared && queried;
         let site = || crate::exec_core::composition::ReferenceSite {
             selected: None,
@@ -1673,7 +1711,7 @@ impl Live {
             interface,
             audience: audience.clone(),
             path: Label::default(),
-            role,
+            access,
         };
         if spread && external.is_none() {
             let result = live.project_inherited(
@@ -1717,6 +1755,8 @@ impl Live {
             exports
                 .sources
                 .extend(live.application.observed.replace(previous));
+            exports.read.extend(attempt.all());
+            self.read_through(&exports.read);
             if self.blocked_by(live.core.space_id(), &attempt) {
                 return None;
             }
@@ -1772,6 +1812,11 @@ impl Live {
                 return Some(Err(error));
             }
         }
+        // Only another read shows whether a space that could not be opened opens
+        // now.
+        cacheable &= exports
+            .read
+            .is_disjoint(&self.application.remote.borrow().closed);
         // Values that cannot be reused still record what they read, so that a
         // commit in a leaf space reaches this reader.
         exports.dependencies_only |= !cacheable;
@@ -2282,7 +2327,15 @@ impl Execution<'_> {
                 .as_ref()
                 .is_some_and(|f| f.world.withheld.read().is_none())
         };
-        let fits = |c: &std::rc::Rc<ComposedInstance>| below.kept.hold(c.bytes);
+        // A lazy query owns a world outside the estimate. Clones of a world
+        // share the marker set by a read of a withheld member.
+        let fits = |c: &std::rc::Rc<ComposedInstance>| {
+            c.frame.as_ref().is_some_and(|frame| {
+                frame.world.member_queries.is_empty()
+                    && frame.world.withheld.is_empty()
+                    && below.kept.hold(c.bytes)
+            })
+        };
         below.once(trail, &below.kept.by_instance, usable, fits, || {
             let mut current = self.composed(peer, installed, true, labels, &below)?;
             let mut frame = current.frame(installed.hash);
@@ -2323,6 +2376,7 @@ impl Execution<'_> {
             .compose_handles(peer, installed, skip, &mut current, trail);
         if composed.is_none() {
             *labels = current.labels;
+            self.application.failed(current.dependencies);
             return None;
         }
         Some(current)
@@ -2395,9 +2449,9 @@ fn a_read_keeps_a_result_that_is_whole_at_the_last_count() {
     let trail = Trail::new([0; 32]).enter([1; 32]).unwrap();
     let kept = KeptInstances::default();
     let next = trail.follow([2; 32]).unwrap();
-    for _ in 0..2 {
+    for value in [2, 3] {
         trail.used.indirect.set(MAX_INDIRECT - 1);
-        let found = next.once(&trail, &kept, |_| true, |_| true, || Some(2));
+        let found = next.once(&trail, &kept, |_| true, |_| true, || Some(value));
         assert_eq!(found, Some(2));
     }
     // A reader takes the values of a kept result, so that counts too.
@@ -2780,8 +2834,6 @@ struct Referrer<'a> {
     program: &'a Program,
     d: &'a Declaration<'a>,
     execution: &'a Execution<'a>,
-    /// The role that a reference shows.
-    role: Option<commonfabric_core_exec::space_instance::Role>,
     skip: bool,
     trail: &'a Trail,
 }
@@ -2879,15 +2931,10 @@ impl Live {
                 match self.available(external, projected) {
                     Ok(expiry) => expires.include(expiry),
                     Err(reason) => {
-                        unavailable_instance(
-                            &mut host.world,
-                            reader,
-                            id,
-                            interface,
-                            audience,
-                            reason,
-                        );
-                        self.withhold_busy(&mut host.world, id, external);
+                        let edge = (id, interface, audience);
+                        let world = &mut host.world;
+                        self.without_projection(world, reader, edge, external, reason);
+                        self.withhold_busy(world, id, external);
                     }
                 }
             }
@@ -2896,6 +2943,59 @@ impl Live {
             }
         }
         Some(expires)
+    }
+
+    /// Gives the instance `id` of `external` no values, and says why. An event
+    /// that reads one while its space is closed runs once the space reopens.
+    pub(super) fn without_projection(
+        &self,
+        world: &mut World,
+        plan: &ExecutablePlan,
+        (id, interface, audience): (Id, InterfaceId, commonfabric_core_kernel::TimedLabel),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+        reason: UnavailableReason,
+    ) {
+        if let Some(address) = external
+            && matches!(reason, UnavailableReason::Syncing)
+            && !self.application.remote.borrow().display
+        {
+            world.withheld.instance(id, address.space);
+        }
+        unavailable_instance(world, plan, id, interface, audience, reason);
+    }
+
+    /// Withholds the values of an instance whose space is closed, so that an
+    /// event waits only if it reads one. Returns false if the space is not
+    /// closed.
+    pub(super) fn withhold(
+        &self,
+        world: &mut World,
+        plan: &ExecutablePlan,
+        edge: (Id, InterfaceId, commonfabric_core_kernel::TimedLabel),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) -> bool {
+        let reason = self.absence(external);
+        let closed = matches!(reason, UnavailableReason::Syncing);
+        if closed {
+            self.without_projection(world, plan, edge, external, reason);
+        }
+        closed
+    }
+
+    /// Why an event cannot use the instance `target` whose address its argument
+    /// gives. One in a space that is closed is there once the space reopens.
+    pub(super) fn unprojected(
+        &self,
+        target: Option<commonfabric_core_store::instances::ExternalInstance>,
+    ) -> crate::protocol::ReasonClass {
+        if let Some(address) = target
+            && matches!(self.absence(target), UnavailableReason::Syncing)
+        {
+            let mut busy = self.application.busy_sources.borrow_mut();
+            busy.insert(address.space);
+            return crate::protocol::ReasonClass::Unavailable;
+        }
+        crate::protocol::ReasonClass::NotFound
     }
 
     /// Why an instance that a view could not project has no values.
@@ -3051,12 +3151,6 @@ impl Live {
             }
         }
         let mut opened = self.open_together(reads);
-        // A reference shows the role that this session may use. An audit shows the
-        // one that the drawn page had.
-        let role = match current.historical {
-            Some(_) => current.policy.viewer_role,
-            None => peer.direct_read(self),
-        };
         let mut execution = self.execution();
         execution.render_positions = current.historical.as_ref().map(|render| render.positions);
         let reader = Referrer {
@@ -3066,7 +3160,6 @@ impl Live {
             program: &program,
             d: &d,
             execution: &execution,
-            role,
             skip,
             trail,
         };
@@ -3110,8 +3203,11 @@ impl Live {
                     match self.available(external, projected) {
                         Ok(expiry) => current.provider_expiry.include(expiry),
                         Err(reason) => {
+                            let edge = (id, interface, audience);
                             let world = &mut members.host.world;
-                            unavailable_instance(world, &d.plan, id, interface, audience, reason);
+                            // This comes before `external_arguments`, which also
+                            // withholds the arguments of a withheld instance.
+                            self.without_projection(world, &d.plan, edge, external, reason);
                             self.withhold_busy(world, id, external);
                         }
                     }
@@ -3156,10 +3252,16 @@ impl Live {
             // it too, so what is read of it carries the label of its existence.
             let existence = current.labels.intern(target.existence.clone()).ok()?;
             if installed.plan.reads_membership() {
-                // instance_plan checks live access.
-                let viewer = current.session.principal.as_str().into();
-                let roles = &mut members.host.world.instance_roles;
-                roles.insert(id, (viewer, role?, existence.clone()));
+                // instance_plan checks live access. Same-space handles display
+                // the session's role and use its member snapshot at render time.
+                members.host.world.instance_roles.insert(
+                    id,
+                    (
+                        current.session.principal.as_str().into(),
+                        current.reference_role(peer),
+                        existence.clone(),
+                    ),
+                );
             }
             if edges.iter().all(|(row, field, interface)| {
                 matches!(
@@ -3310,7 +3412,6 @@ impl Live {
             program,
             d,
             execution,
-            role,
             skip,
             trail,
         } = reader;
@@ -3478,7 +3579,7 @@ impl Live {
                             interface,
                             audience: existence.clone(),
                             path,
-                            role: peer.direct_read(self).ok_or("No access")?,
+                            access: peer.space_access(self).ok_or("No access")?,
                         },
                         &declaration,
                         || selected.query_plan(None),
@@ -3518,9 +3619,8 @@ impl Live {
                         )?);
                 }
                 if current.historical.is_some() && installed.plan.reads_membership() {
-                    let role = role.ok_or("No role")?;
                     let shown = host.world.instance_roles.get_mut(&id);
-                    shown.ok_or("Unknown role")?.1 = role;
+                    shown.ok_or("Unknown role")?.1 = current.policy.viewer_role;
                 }
                 continue;
             }
@@ -3538,7 +3638,7 @@ impl Live {
                     interface,
                     audience: existence.clone(),
                     path: Label::default(),
-                    role: peer.direct_read(self).ok_or("No access")?,
+                    access: peer.space_access(self).ok_or("No access")?,
                 };
                 frame.project_reference(
                     &d.plan,
@@ -3554,32 +3654,38 @@ impl Live {
                 // project_reference installs the role it checked for access.
                 // Only the audit projection needs the earlier display role.
                 if current.historical.is_some() && installed.plan.reads_membership() {
-                    let role = role.ok_or("No role")?;
                     let shown = host.world.instance_roles.get_mut(&id);
-                    shown.ok_or("Unknown role")?.1 = role;
+                    shown.ok_or("Unknown role")?.1 = current.policy.viewer_role;
                 }
                 continue;
             }
             if let Some((input, mark)) = &input {
-                current.home_inputs.extend(program.project_input(
-                    input,
-                    mark,
-                    crate::exec_core::composition::ReferenceSite {
-                        selected: None,
-                        handle: id,
-                        interface,
-                        audience: existence.clone(),
-                        path: Label::default(),
-                        role: role.ok_or("No role")?,
-                    },
-                    &provider,
-                    frame,
-                    &self.application.identity,
-                    &mut current.labels,
-                    None,
-                    &mut host.world,
-                    &host.session,
-                )?);
+                current.home_inputs.extend(
+                    program.project_input(
+                        input,
+                        mark,
+                        crate::exec_core::composition::ReferenceSite {
+                            selected: None,
+                            handle: id,
+                            interface,
+                            audience: existence.clone(),
+                            path: Label::default(),
+                            access: SpaceAccess::new(
+                                current.policy.viewer_role,
+                                peer.reader(self).is_some(),
+                            )
+                            .ok_or("No access")?
+                            .with_role(current.reference_role(peer)),
+                        },
+                        &provider,
+                        frame,
+                        &self.application.identity,
+                        &mut current.labels,
+                        None,
+                        &mut host.world,
+                        &host.session,
+                    )?,
+                );
                 continue;
             }
             let has_view = crate::http::web_view(&target.plan).is_some();
@@ -4912,6 +5018,13 @@ enum Check {
     Diamond,
     Triangle,
     Between,
+    /// As above, where a rule of the space in the middle copies the title.
+    Rule,
+    /// The page opens while the space of the title is closed after a failure.
+    /// The directory delivers the page if its reference is optional.
+    Fenced {
+        optional: bool,
+    },
     /// A page with a request and the title of a note in another space, which can be
     /// private to the reader. The request `reads` the title or has a text of its
     /// own. The service is `admitted` if it may have a private title.
@@ -4972,6 +5085,22 @@ fn a_busy_source_does_not_hold_back_what_a_press_left_in_the_tab() {
 async fn a_rule_does_not_separate_what_a_press_left_in_the_tab_from_its_outcome() -> HostResult<()>
 {
     foreign_windows(RENAMED, Check::Press { rule: true }).await
+}
+
+/// Nobody has a page of the space in the middle open. Its rule copies the title.
+#[tokio::test]
+async fn a_page_follows_what_a_rule_of_another_space_changes() -> HostResult<()> {
+    foreign_windows(RENAMED, Check::Rule).await
+}
+
+/// Neither the page nor the space in the middle changes when the space of the
+/// title opens again. Until then the space in the middle shows another text.
+#[tokio::test]
+async fn a_page_follows_a_space_that_was_closed_when_the_page_opened() -> HostResult<()> {
+    for optional in [false, true] {
+        foreign_windows(RENAMED, Check::Fenced { optional }).await?;
+    }
+    Ok(())
 }
 
 /// The prompt is the title of an instance in another space. A new title asks
@@ -5781,8 +5910,24 @@ export const Rooms = pattern((s:PatternState<State>)=>{
     }
     if matches!(
         check,
-        Check::Between | Check::Prompt { .. } | Check::Press { .. }
+        Check::Between
+            | Check::Rule
+            | Check::Fenced { .. }
+            | Check::Prompt { .. }
+            | Check::Press { .. }
     ) {
+        if matches!(check, Check::Rule) {
+            use commonfabric_core_store::{members::Subject, schema::Role};
+            // The rule stores the title in a public field.
+            let mut turn = shared.turn(space(&note)?).await.unwrap();
+            turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(Subject::Everyone, Some(Role::Reader))?;
+                live.core =
+                    commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+                Ok(live)
+            })?;
+        }
         if let Check::Prompt {
             private,
             admitted,
@@ -6111,7 +6256,7 @@ export const Page=pattern((s:PatternState<State>)=>({
             next.arguments.clear();
             let count = Value::Text("0 rows".into());
             let count = Datum::new(count, LabelDictionary::new().public());
-            next.session_values.insert((row, field), count);
+            next.session_values.fields.insert((row, field), count);
             let bytes = commonfabric_core_abi::Core::encode_event(&next).unwrap();
             let ClientMessage::Event(next) = ClientMessage::decode(&bytes)? else {
                 panic!("Expected an event")
@@ -6160,30 +6305,72 @@ export const Page=pattern((s:PatternState<State>)=>({
         let (between, _) = install_bound(
             &mut client,
             20,
-            r#"
+            match check {
+                Check::Rule => {
+                    r#"
+import {pattern, handler, once, type PatternState, type InstanceRef, type Default} from "@commonfabric/pattern-language";
+interface State {card?:InstanceRef<{title:string}>; saved:Default<string,"">}
+const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
+export const Page=pattern((s:PatternState<State>)=>{
+    const {card}=s;
+    const send=save(s);
+    const title=card===undefined?"":card.title;
+    return {title:s.saved, send, saving:once(send,title!==""?{text:title}:undefined,`${title}`).pending};
+});
+"#
+                }
+                Check::Fenced { .. } => {
+                    r#"
+import {pattern, isUnavailable, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
+export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
+    title:isUnavailable(s.card.title)?"Nothing here":s.card.title+" here"
+}));
+"#
+                }
+                _ => {
+                    r#"
 import {pattern, type PatternState, type InstanceRef} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
     title:s.card.title+" here"
 }));
-"#,
+"#
+                }
+            },
             &note,
         )
         .await?;
-        let (page, lock) = install_bound(
-            &mut client,
-            40,
-            r#"
+        let mut code = r#"
 import {pattern, type PatternState, type InstanceRef, UI} from "@commonfabric/pattern-language";
 export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>({
     [UI]: <p>{s.card.title}</p>
 }));
-"#,
-            &between,
-        )
-        .await?;
+"#
+        .to_string();
+        if matches!(check, Check::Fenced { optional: true }) {
+            code = code.replace("{card:", "{card?:").replace("card.", "card?.");
+        }
+        let (page, lock) = install_bound(&mut client, 40, &code, &between).await?;
         let Some(Entity::Row(instance)) = page.entity() else {
             panic!()
         };
+        if matches!(check, Check::Rule) {
+            // The first commit after the one that made the instance runs its rule.
+            let send = parse_lenient(&format!("{between}/send"), None)?;
+            let reply = client
+                .call(&send, json!({"text": "Before"}), [59; 32], &mut |_| {
+                    Ok(false)
+                })
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+        }
+        let leaf = space(&note)?;
+        if matches!(check, Check::Fenced { .. }) {
+            // It would open again on its own after a moment.
+            let hold = std::sync::atomic::Ordering::Relaxed;
+            shared.hold_fences.store(true, hold);
+            let mut turn = shared.turn(leaf).await.unwrap();
+            turn.slot.fence(&std::fmt::Error);
+        }
         let reader = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
         let (mut reader, first) = socket::subscription(
             reader,
@@ -6193,17 +6380,62 @@ export const Page=pattern((s:PatternState<{card:InstanceRef<{title:string}>}>)=>
             lock.views.active["entry#Page.[UI]"],
         )
         .await;
+        let rename = parse_lenient(&format!("{note}/rename"), None)?;
+        if matches!(check, Check::Rule) {
+            assert!(has_text(&first.rows, false, "Before"));
+            // The rule runs after the wave of the new title has reached the page.
+            let all = shared.rule_runs.available_permits() as u32;
+            let permits = shared.rule_runs.acquire_many(all).await?;
+            let reply = client
+                .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(reply["status"], "committed", "{reply}");
+            drop(shared.turn(space(&note)?).await.unwrap());
+            drop(permits);
+            loop {
+                let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                    panic!("Expected the renamed title")
+                };
+                let mut deltas = update.deltas.iter();
+                if deltas.any(|delta| has_text(&delta.delta, true, "After")) {
+                    break;
+                }
+            }
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
+        if matches!(check, Check::Fenced { .. }) {
+            assert!(has_text(&first.rows, false, "Nothing here"));
+            // Without a watcher the test would wait for a frame that never comes.
+            drop(shared.turn(space(&page)?).await.unwrap());
+            assert!(shared.watchers.lock().unwrap().contains_key(&leaf));
+            shared.reopen_fenced(shared.turn(leaf).await.unwrap());
+            let title = async {
+                loop {
+                    let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
+                        panic!("Expected the title")
+                    };
+                    let mut deltas = update.deltas.iter();
+                    if deltas.any(|delta| has_text(&delta.delta, true, "Before here")) {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), title).await?;
+            stop.cancel();
+            server.await??;
+            return Ok(());
+        }
         assert!(has_text(&first.rows, false, "Before here"));
 
         let held = shared.turn(space(&between)?).await.unwrap();
         let mut consumer = shared.turn(space(&page)?).await.unwrap();
-        let rename = parse_lenient(&format!("{note}/rename"), None)?;
         let reply = client
             .call(&rename, json!({}), [60; 32], &mut |_| Ok(false))
             .await?;
         assert_eq!(reply["status"], "committed", "{reply}");
         // Run the refresh here, so it meets the busy space every time.
-        let leaf = space(&note)?;
         let source = shared.turn(leaf).await.unwrap();
         consumer.slot.update(|mut live| {
             live.application.sources.get_mut().insert(leaf, source);

@@ -235,7 +235,7 @@ impl NestedProvider {
             window: Default::default(),
         };
         let policy = BrowserPolicy::default();
-        Demand::new(assets, &self.root, subscription, &policy, false).unwrap()
+        Demand::new(assets, &self.root, subscription, &policy, false, false).unwrap()
     }
 }
 
@@ -704,6 +704,12 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     write(&mut store, 4, instance)?;
     let changed = [(relation, [4; 32])];
     worlds.mark_changed(changed.iter().copied());
+    let head = core.image.as_ref().unwrap().sequenced().positions();
+    let mut report = BatchReport::default();
+    report.durable.generation = head.generation;
+    report.durable.batch = head.batch + 1;
+    // The image stays at its batch, so the page takes a new copy.
+    worlds.committed(&report);
     core.bindings.revisions.insert(relation, 1);
     let sequencer = Sequencer::open(&mut store, Default::default())?;
     let frame = core.bindings.refresh(
@@ -719,6 +725,245 @@ fn a_directory_scan_activates_only_its_owner_and_reloads_after_a_write() -> Host
     )?;
     assert_eq!(frame.deltas.len(), 1);
     assert_eq!(count(&core), 2);
+    Ok(())
+}
+
+/// A page that has loaded a list keeps its rows and reads only the changed ones.
+/// It then has the same rows as a page that loads the list.
+#[test]
+fn a_kept_list_equals_a_loaded_one_after_each_change() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let hash = store
+        .read(|s| s.instance(Id::from_bytes(instance)))?
+        .unwrap()
+        .plan;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        hash,
+    ));
+    let relation = key(&fixture(), REL);
+    let indexes = store.indexes(relation)?;
+    let own = private(&did(&actor.principal.0));
+    let own = labels.intern_labels(&mut store, &[own])?[0];
+    let sibling = [3; 32];
+    let mut version = 0;
+    // Writes the row with a new content, or removes it if it gets no owner.
+    let mut write = |store: &mut Store, id, owner: Option<[u8; 32]>, expiry, label| {
+        version += 1;
+        store.write(|w| {
+            w.delete(relation, &[id; 32])?;
+            let Some(owner) = owner else { return Ok(()) };
+            let mut row = empty([id; 32], owner, 0, &indexes);
+            row.version = version;
+            row.expiry = expiry;
+            row.labels.existence = label;
+            row.fields.insert(KEY.0, Stored::Int(version));
+            w.upsert(relation, &row)
+        })
+    };
+    for id in 1..=4 {
+        write(&mut store, id, Some(instance), None, 0)?;
+    }
+    write(&mut store, 5, Some(sibling), None, 0)?;
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let now = policy_time(&sequencer)?;
+    let mut worlds = Worlds::default();
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(_) = core.subscribe(read, actor, request)? else {
+        panic!("Missing delivery")
+    };
+    drop(sequencer);
+    let later = commonfabric_core_store::TimestampSecs(now / 1000 + 100);
+    let here = Some(instance);
+    let mut revision = 0;
+    // The rows that change, each in a batch of its own, and whether the page
+    // has to load the list again.
+    for (case, rows, loads) in [
+        ("added", vec![(6, here, None, 0)], Some(0)),
+        ("changed", vec![(2, here, None, 0)], Some(0)),
+        ("changed twice", vec![(2, here, None, 0); 2], Some(0)),
+        (
+            "added and changed",
+            vec![(7, here, None, 0), (1, here, None, 0)],
+            Some(0),
+        ),
+        (
+            "added and removed",
+            vec![(8, here, None, 0), (8, None, None, 0)],
+            Some(0),
+        ),
+        ("of a sibling", vec![(5, Some(sibling), None, 0)], Some(0)),
+        ("from a sibling", vec![(5, here, None, 0)], Some(0)),
+        ("to a sibling", vec![(5, Some(sibling), None, 0)], Some(1)),
+        ("removed", vec![(3, None, None, 0)], Some(1)),
+        (
+            "removed and added",
+            vec![(4, None, None, 0), (3, here, None, 0)],
+            Some(1),
+        ),
+        ("that expires", vec![(9, here, Some(later), 0)], Some(0)),
+        (
+            "of many",
+            (20..40).map(|id| (id, here, None, 0)).collect(),
+            Some(1),
+        ),
+        ("with a label", vec![(10, here, None, own)], None),
+        ("without its label", vec![(10, here, None, 0)], None),
+    ] {
+        let mut changed = vec![];
+        for (id, owner, expiry, label) in rows {
+            write(&mut store, id, owner, expiry, label)?;
+            changed.push((relation, [id; 32]));
+            worlds.mark_changed([(relation, [id; 32])].into_iter());
+            worlds.settle();
+        }
+        let sequencer = Sequencer::open(&mut store, Default::default())?;
+        let mut copies = |worlds: &mut Worlds| -> HostResult<_> {
+            revision += 1;
+            core.bindings.revisions.insert(relation, revision);
+            world::LOADS.set(0);
+            core.bindings.refresh(
+                actor.id,
+                &sequencer,
+                &mut labels,
+                now,
+                None,
+                vec![],
+                &changed,
+                worlds,
+                &mut vec![],
+            )?;
+            Ok((worlds.copies(), world::LOADS.get()))
+        };
+        let (kept, loaded) = copies(&mut worlds)?;
+        let (fresh, _) = copies(&mut Worlds::default())?;
+        assert_eq!(kept, fresh, "{case}");
+        assert_eq!(fresh.len(), 1, "{case}");
+        if let Some(loads) = loads
+            && !cursor::check_loads()
+        {
+            assert_eq!(loaded, loads, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// An event can load a whole list into the shared image. An open page then
+/// keeps its own rows, and a page that does not read the whole list takes none.
+#[test]
+fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut core, mut store, mut labels, actor, request) = prepared_scan(dir.path());
+    let instance: [u8; 32] = request.instance.as_slice().try_into()?;
+    let installed = store.read(|s| s.instance(Id::from_bytes(instance)))?;
+    let state = core.bindings.installations.get_mut(&instance).unwrap();
+    Arc::make_mut(&mut state.selection).directory = Some(install::DirectoryInputs::unbound(
+        instance,
+        actor.principal,
+        installed.unwrap().plan,
+    ));
+    let source = fixture();
+    let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+    let relation = key(&plan, REL);
+    let indexes = store.indexes(relation)?;
+    for (id, owner) in [(1, instance), (2, instance), (3, [3; 32])] {
+        let mut row = empty([id; 32], owner, 0, &indexes);
+        row.version = 1;
+        row.fields.insert(KEY.0, Stored::Int(id.into()));
+        store.write(|w| w.upsert(relation, &row))?;
+    }
+    let mut worlds = Worlds::default();
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let now = policy_time(&sequencer)?;
+    let read = CoreRead {
+        worlds: &mut worlds,
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let reply = core.subscribe(read, actor, request)?;
+    assert!(matches!(reply, ViewReply::Delivery(_)));
+    let demand = &core.bindings.peers[&actor.id].demand[&1];
+    assert_eq!(demand.optional, [REL].into());
+    let optional = demand.optional.clone();
+
+    // Change a row before the list enters the shared image. The page must
+    // pick up its replacement even when it keeps the rest of its copy.
+    drop(sequencer);
+    let mut row = empty([1; 32], instance, 0, &indexes);
+    row.version = 2;
+    row.fields.insert(KEY.0, Stored::Int(42));
+    store.write(|w| w.upsert(relation, &row))?;
+    worlds.mark_changed([(relation, row.id)].into_iter());
+    worlds.settle();
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
+    let store = sequencer.store();
+    let image = core.image.as_mut().unwrap();
+    assert!(image.sequenced().relation(relation).is_none());
+    let dependencies = &core.bindings.publication.dependencies;
+    world::promote(dependencies, image, store, &plan, [REL].into())?;
+    core.bindings.root = Some(image.sequenced().clone());
+
+    let mut revision = 0;
+    let mut refresh = |worlds: &mut Worlds| -> HostResult<_> {
+        // A page is computed again only for a later revision of what it reads.
+        revision += 1;
+        core.bindings.revisions.insert(relation, revision);
+        world::LOADS.set(0);
+        store.take_work();
+        core.bindings.refresh(
+            actor.id,
+            &sequencer,
+            &mut labels,
+            now,
+            None,
+            vec![],
+            &[(relation, [1; 32])],
+            worlds,
+            &mut vec![],
+        )?;
+        let counts = (world::LOADS.get(), store.take_work().rows_decoded);
+        Ok((worlds.copies(), counts))
+    };
+    let (kept, counts) = refresh(&mut worlds)?;
+    // Another thread starts without rows and copies the loaded ones.
+    let (fresh, copied) = refresh(&mut Worlds::default())?;
+    assert_eq!(kept, fresh);
+    if !cursor::check_loads() {
+        assert_eq!((counts, copied), ((0, 0), (1, 0)));
+    }
+
+    let policy = core.bindings.policy(instance, &plan, &labels, actor, now)?;
+    let mut other = Worlds::default();
+    let mut rows = |optional: &BTreeSet<_>| -> HostResult<_> {
+        let projection = other.project_without(
+            optional,
+            &plan,
+            core.bindings
+                .viewer(actor, instance, columns::Source::Store(store)),
+            &policy,
+            &labels,
+            core.bindings.root.as_ref().unwrap(),
+            None,
+        )?;
+        Ok((
+            projection.loaded.contains(&REL),
+            projection.world.rows.len(),
+        ))
+    };
+    let without = rows(&optional)?;
+    let with = rows(&BTreeSet::new())?;
+    assert_eq!((without.0, with.0), (false, true));
+    assert_eq!(with.1 - without.1, 2);
+    // A page that shares the copy keeps the rows that an event needed.
+    assert_eq!(rows(&optional)?, with);
     Ok(())
 }
 
@@ -788,18 +1033,22 @@ fn a_page_loads_nothing_for_a_change_that_it_does_not_show() -> HostResult<()> {
     drop(sequencer);
 
     let mut revision = 0;
-    // The change, the seconds since the start, and what they cost and show.
+    // The change, the seconds since the start, and what they cost and show. The
+    // page has taken its time from the clock since then, so the first change is
+    // some seconds later.
     for (change, time, [loads, deltas, rows]) in [
-        (Change::Row(hidden, 3), 0, [0, 0, 2]),
-        (Change::Row(REL, 4), 1, [1, 1, 3]),
-        (Change::Row(hidden, 5), 2, [0, 0, 3]),
-        (Change::None, 2, [0, 0, 3]),
+        (Change::Row(hidden, 3), 10, [0, 0, 2]),
+        (Change::Row(REL, 4), 11, [1, 1, 3]),
+        (Change::Row(hidden, 5), 12, [0, 0, 3]),
+        (Change::None, 12, [0, 0, 3]),
         // The row can be read in the second in which it expires.
         (Change::Row(hidden, 6), 100, [0, 0, 3]),
         (Change::Row(hidden, 7), 101, [1, 1, 2]),
         (Change::Row(hidden, 8), 102, [0, 0, 2]),
         (Change::Role(Role::Reader), 103, [1, 1, 2]),
         (Change::Row(hidden, 9), 104, [0, 0, 2]),
+        (Change::Role(Role::Writer), 104, [1, 1, 2]),
+        (Change::Row(hidden, 14), 104, [0, 0, 2]),
         (Change::Unnamed(REL, 10), 105, [1, 1, 3]),
         (Change::Row(hidden, 11), 106, [0, 0, 3]),
         // The class of a label does not hold its deadline, so nobody may read

@@ -430,7 +430,8 @@ from the authenticated session. It records the class on the submitted argument
 row and on captured session inputs for replay. The protocol carries values, so
 the supplier identifies who submitted the bytes. It proves neither a human
 gesture nor the origin of each byte. A reviewed action requires independent
-evidence and the server reconstructs its template captures
+evidence and the server reconstructs its template captures, which have to equal
+the values that the page sent
 ([LANG-32–34](../../docs/specs/compiled-row-runtime/02-pattern-language.md),
 [CLIENT-53, CLIENT-67](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md),
 [LABEL-24, LABEL-25, LABEL-75](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md)).
@@ -455,11 +456,19 @@ authenticated input before retaining its authorship
 ### File controls
 
 For file controls, pass `fileSession(base, token, space, instance)` as the
-renderer's `files` option. The base URL and hex token come from the
-authenticated deployment and its welcome. A `cf-file` picker uploads the
-selection in order. One `cf-files` gesture carries the admitted entries and
-their receipts. The control shows progress and each refusal locally. A fully
-refused selection produces no gesture.
+renderer's `files` option. The base URL comes from the authenticated deployment.
+`token` is a function that returns the hex token of the current session's
+welcome, and each request calls it. A `cf-file` picker uploads the selection in
+order. One `cf-files` gesture carries the admitted entries and their receipts.
+The control shows progress and each refusal locally. A fully refused selection
+produces no gesture.
+
+The picker also draws a field for the web address of a picture. `bindPicker`
+sets the picker's `addPicture` property, and the field passes the address to it.
+The session then has the server download and store the picture, and the renderer
+sends the same `cf-files` gesture. The address is in no attribute or DOM event,
+so a pattern cannot supply it or read it. Without `files`, the picker has no
+such field.
 
 A `BlobSource` hole targets `src` on `img`, `audio`, `video`, or a `cf-file`
 download button. The host asks for the current field by instance, view, list row

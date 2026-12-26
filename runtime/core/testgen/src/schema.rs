@@ -150,7 +150,7 @@ pub struct Schema {
     pub parameters: Vec<TypeId>,
     /// Orders two numbers.
     pub compare: FunctionId,
-    /// Orders two integers by a captured direction, which comes first.
+    /// Orders two integers by a captured direction, which comes last.
     pub compare_by: FunctionId,
     /// The plan that `CHILD` instantiates.
     pub imported: InstalledPlan,
@@ -860,16 +860,16 @@ impl Schema {
                 (
                     Operation::IntArithmetic {
                         op: Arithmetic::Subtract,
-                        left: value(1),
-                        right: value(2),
+                        left: value(0),
+                        right: value(1),
                     },
                     types.int,
                 ),
                 (
                     Operation::IntArithmetic {
                         op: Arithmetic::Multiply,
-                        left: value(0),
-                        right: value(3),
+                        left: value(3),
+                        right: value(2),
                     },
                     types.int,
                 ),

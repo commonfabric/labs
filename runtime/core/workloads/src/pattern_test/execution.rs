@@ -15,7 +15,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::identity::Id;
 use commonfabric_core_kernel::{Clearance, Label};
-use commonfabric_core_server::exec_core::composition::Frame;
+use commonfabric_core_server::exec_core::composition::{Frame, ReferenceSite, SpaceAccess};
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
@@ -24,7 +24,7 @@ use commonfabric_core_store::{
     log::{EventOutcome, LoggedArgument},
     schema::{
         RelationKey, Value as Stored,
-        outcome::{Outcome as Receipt, Reason},
+        outcome::{Outcome as Receipt, Reason, Unsupported},
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
@@ -41,7 +41,7 @@ fn refused_style(
 ) -> Option<String> {
     let rows = |view: ViewId, slot| {
         let output = delivered.get(&(plan.views[&view].query, slot));
-        output.into_iter().flat_map(|output| &output.rows)
+        output.into_iter().flatten().flat_map(|output| &output.rows)
     };
     let root = plan.views[&view].template?;
     let mut shown: Vec<_> = rows(view, 0).map(|row| (row, root)).collect();
@@ -370,52 +370,6 @@ fn principal_bindings(
     Ok(bindings)
 }
 
-fn integrity_floor(
-    expr: &IntegrityExpr,
-    viewer: &str,
-) -> Option<Vec<commonfabric_core_kernel::IntegrityPattern>> {
-    use commonfabric_core_kernel::IntegrityPattern;
-    match expr {
-        IntegrityExpr::All { terms } => {
-            let mut result = vec![];
-            for term in terms {
-                result.extend(integrity_floor(term, viewer)?);
-            }
-            Some(result)
-        }
-        IntegrityExpr::Atom { atom } if atom.guards.is_empty() && atom.evidence.is_empty() => {
-            let [arg] = atom.parameters.as_slice() else {
-                return None;
-            };
-            let subject = || match arg {
-                AtomParameter::Principal { value } => String::from_utf16(&value.to_utf16()).ok(),
-                AtomParameter::Context {
-                    value: ContextValue::Principal,
-                } => Some(viewer.to_owned()),
-                _ => None,
-            };
-            Some(vec![match atom.kind {
-                atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                    sender: Some(subject()?),
-                    message_id: None,
-                },
-                atom_kind::AUTHORED_FOR => IntegrityPattern::AuthoredFor {
-                    principal: subject()?,
-                },
-                atom_kind::REPRESENTS_PRINCIPAL => IntegrityPattern::RepresentsPrincipal {
-                    subject: subject()?,
-                },
-                atom_kind::POLICY_CERTIFIED => IntegrityPattern::PolicyCertified {
-                    policy_id: Some(arg.nonempty_text()?),
-                    enforcer: None,
-                },
-                _ => return None,
-            }])
-        }
-        _ => None,
-    }
-}
-
 fn text_field(lineage: LineageId, (row, column): &Address) -> Field {
     Field {
         relation: RelationKey {
@@ -611,12 +565,12 @@ impl Runner<'_> {
             0,
         );
         let declaration = source.declaration(source.source.plans.len() - 1)?;
-        let role = self.role(actor).ok_or("missing role")?;
-        let site = commonfabric_core_server::exec_core::composition::ReferenceSite {
+        let access = SpaceAccess::new(self.role(actor), false).ok_or("missing role")?;
+        let site = ReferenceSite {
             selected: None,
             handle: id,
             interface,
-            role,
+            access,
             audience: self.labels.public(),
             path: Default::default(),
         };
@@ -715,8 +669,8 @@ impl Runner<'_> {
             if declaration.integrity != IntegrityExpr::None {
                 policy.floors.insert(
                     id,
-                    integrity_floor(&declaration.integrity, &browser.principal)
-                        .ok_or("unsupported integrity floor")?,
+                    cfc::integrity_floor(&declaration.integrity, &browser.principal)
+                        .map_err(|_| "unsupported integrity floor")?,
                 );
             }
         }
@@ -848,6 +802,7 @@ impl Runner<'_> {
         let query = self.instances[index].plan.verified().views[&view].query;
         projection
             .remove(&(query, 0))
+            .and_then(|delivered| delivered.ok())
             .map(|output| (output, snapshot))
             .ok_or_else(|| "missing delivered view".into())
     }
@@ -950,7 +905,7 @@ impl Runner<'_> {
             existence: self.labels.public(),
         };
         let mut image = views::Image::new();
-        let mut counters = Default::default();
+        let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
         let mut read = |id: ViewId, window: Option<&Window>| {
             let slot = window
                 .map(|w| views::window_id(&plan, w))
@@ -975,19 +930,32 @@ impl Runner<'_> {
                 }
             }
             evaluator.query_bindings = Some(&inputs);
-            let mut output =
-                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters)?;
-            if let Some(window) = window {
-                output = evaluator.template_window(
-                    query,
-                    window,
-                    &args,
-                    &output,
-                    &mut self.labels,
-                    FUEL,
-                    &mut counters,
-                )?;
-            }
+            let output =
+                evaluator.read_view(id, &args, None, &mut self.labels, FUEL, &mut counters);
+            let mut output = if let Some(window) = window {
+                let output = output.and_then(|rows| {
+                    evaluator.template_window(
+                        query,
+                        window,
+                        &args,
+                        &rows,
+                        &mut self.labels,
+                        FUEL,
+                        &mut counters,
+                    )
+                });
+                let readers = [snap.session.clearance(), &snap.display];
+                match counters.listed(output, readers, &mut self.labels)? {
+                    Ok(output) => output,
+                    Err(failure) => {
+                        let failed = views::Output::failed(&failure, &self.labels)?;
+                        image.insert((id, slot), failed);
+                        return Ok(Err(failure));
+                    }
+                }
+            } else {
+                output?
+            };
             for row in &mut output.rows {
                 value::normalize_fields(
                     &plan,
@@ -998,7 +966,7 @@ impl Runner<'_> {
             }
             let packed = views::pack(&evaluator, &snap.display, id, &output, &mut self.labels)?;
             image.insert((id, slot), packed);
-            Ok(output.rows)
+            Ok(Ok(output.rows))
         };
         if plan.views[&view].template.is_some() {
             let request = client::BrowserSubscription {
@@ -1028,7 +996,9 @@ impl Runner<'_> {
                 });
             }
         } else {
-            read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
+            read(view, None)
+                .map(drop)
+                .map_err(|e| format!("query refused: {e:?}"))?;
         }
         views::restore(&plan, &image, &mut self.labels).map_err(debug)
     }
@@ -1516,7 +1486,8 @@ impl Runner<'_> {
                 .then_some(space::Role::Sender)
         };
         if !space::admit_sender_verb(role, declared, true) {
-            return Ok(refused(ReasonClass::Policy));
+            let required = declared.unwrap_or(space::Role::Writer);
+            return Ok(refused(ReasonClass::missing_role(Some(role), required)));
         }
         // An event with an unavailable argument is refused (VIEW-84).
         if arg.reason().is_some() {
@@ -1842,10 +1813,12 @@ impl Runner<'_> {
         let child = if let Some(staged) = creations.next() {
             // The directory admits one checked creation per invocation, and
             // none for a rule's event.
-            if firing.is_none()
-                && creations.next().is_none()
-                && let Ok((pending, state)) =
-                    instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
+            if firing.is_some() || creations.next().is_some() {
+                changes.clear();
+                disposition = refused(ReasonClass::Unsupported(Unsupported::Instance));
+                None
+            } else if let Ok((pending, state)) =
+                instance.stage_child(staged, &snap.world, &self.labels, &mut self.store)
             {
                 match pending.prepare(&mut self.store, principal).map_err(debug)? {
                     Ok(rows) => {
@@ -2480,7 +2453,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s), totals: s.car
         );
     // The host admits one creation in an event.
     let (refused, totals) = if created > 1 {
-        (r#".refused("policy")"#, "[]")
+        (r#".refused("unsupported")"#, "[]")
     } else {
         ("", "[2]")
     };
