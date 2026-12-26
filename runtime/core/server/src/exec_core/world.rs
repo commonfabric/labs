@@ -488,8 +488,8 @@ impl<'a> Hydration<'a, '_> {
         root: &image::Root,
         pending: usize,
     ) -> HostResult<ProjectionScan<'a>> {
-        let mut loaded = loaded_relations(plan, root);
-        loaded.retain(|r| !self.demand.optional.contains(r));
+        let loaded = loaded_relations(plan, root);
+        let loaded = required_relations(plan, &loaded, &self.demand.optional);
         let mut projection = Projection {
             session: columns::session_local(plan).then_some(self.query.actor.id),
             loaded,
@@ -602,6 +602,21 @@ fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<Relat
         .copied()
         .filter(|&r| root.relation(key(plan, r)).is_some())
         .collect()
+}
+
+/// A list that the view can defer may still supply the target of a reference
+/// in another loaded row. The image can gain relations after the page opens.
+fn required_relations(
+    plan: &ExecutablePlan,
+    loaded: &BTreeSet<RelationId>,
+    optional: &BTreeSet<RelationId>,
+) -> BTreeSet<RelationId> {
+    let mut required = loaded - optional;
+    if required.len() != loaded.len() {
+        demand::include_targets(plan, &mut required);
+        required.retain(|r| loaded.contains(r));
+    }
+    required
 }
 
 pub(super) fn rows(
@@ -1084,11 +1099,8 @@ impl Worlds {
         // A list from the store is the same in the root, which has its changes.
         let moved = entry.activated.extract_if(.., |r| loaded.contains(r));
         entry.loaded.extend(moved);
-        let missing: BTreeSet<_> = loaded
-            .iter()
-            .filter(|r| !optional.contains(r) && !entry.loaded.contains(r))
-            .copied()
-            .collect();
+        let required = required_relations(plan, &loaded, optional);
+        let missing = &required - &entry.loaded;
         let head = (root.positions().generation, root.positions().batch);
         let position = entry.position;
         let mut changed_input = false;
@@ -1141,13 +1153,10 @@ impl Worlds {
                     .filter(|(r, _)| r.lineage == plan.header.lineage),
             );
         }
-        let mut wanted = &entry.loaded | &missing;
-        if rebuild {
-            wanted.retain(|r| loaded.contains(r) && !optional.contains(r));
-        }
         let mut changed = Vec::new();
         for &(k, id) in &entry.dirty {
-            let shared = wanted.contains(&k.relation);
+            let shared =
+                required.contains(&k.relation) || (!rebuild && entry.loaded.contains(&k.relation));
             if !shared && (rebuild || !entry.activated.contains(&k.relation)) {
                 continue;
             }
@@ -1211,12 +1220,11 @@ impl Worlds {
         }
         if rebuild {
             // The new copy has only the shared relations that the caller needs.
-            wanted.retain(|r| !optional.contains(r));
-            changed.retain(|row| wanted.contains(&row.relation));
+            changed.retain(|row| required.contains(&row.relation));
             *entry = Projection {
                 plan: Some(verified.hash()),
                 session,
-                loaded: wanted,
+                loaded: required,
                 head,
                 dirty: std::mem::take(&mut entry.dirty),
                 ..Default::default()
@@ -2113,11 +2121,25 @@ mod tests {
                     )
                     .map(|p| p.world.rows.len())
             };
+            // The loaded link still needs its target when the page defers the list.
+            let deferred = Worlds::default()
+                .project_without(
+                    &[fixture::REL].into(),
+                    &plan,
+                    PrincipalId([9; 32]),
+                    &policy,
+                    &labels,
+                    image.sequenced(),
+                    None,
+                )
+                .map(|p| p.world.rows.len());
             let cold = read(&mut Worlds::default());
             if batch == 1 {
                 assert_eq!(cold?, 2);
+                assert_eq!(deferred?, 2);
                 assert_eq!(read(&mut cache)?, 2);
             } else {
+                assert!(deferred.is_err());
                 assert!(cold.is_err());
                 assert!(read(&mut cache).is_err());
             }

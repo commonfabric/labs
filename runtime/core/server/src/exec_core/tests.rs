@@ -235,7 +235,7 @@ impl NestedProvider {
             window: Default::default(),
         };
         let policy = BrowserPolicy::default();
-        Demand::new(assets, &self.root, subscription, &policy, false).unwrap()
+        Demand::new(assets, &self.root, subscription, &policy, false, false).unwrap()
     }
 }
 
@@ -894,7 +894,16 @@ fn a_page_takes_a_loaded_list_only_when_it_reads_it() -> HostResult<()> {
     assert_eq!(demand.optional, [REL].into());
     let optional = demand.optional.clone();
 
-    // An event loads the list.
+    // Change a row before the list enters the shared image. The page must
+    // pick up its replacement even when it keeps the rest of its copy.
+    drop(sequencer);
+    let mut row = empty([1; 32], instance, 0, &indexes);
+    row.version = 2;
+    row.fields.insert(KEY.0, Stored::Int(42));
+    store.write(|w| w.upsert(relation, &row))?;
+    worlds.mark_changed([(relation, row.id)].into_iter());
+    worlds.settle();
+    let sequencer = Sequencer::open(&mut store, Default::default())?;
     let store = sequencer.store();
     let image = core.image.as_mut().unwrap();
     assert!(image.sequenced().relation(relation).is_none());

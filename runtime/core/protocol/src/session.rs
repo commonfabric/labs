@@ -14,6 +14,9 @@ pub use routing::Routing;
 /// The server accepts the first view address in field 15 of an engine open.
 pub const FIRST_VIEW: &str = "first-view";
 
+/// The page draws the changes of a first message before its core has rendered.
+pub const FIRST_DRAWING: &str = "first-drawing";
+
 /// Requests one more challenge on an authenticated connection.
 pub const FURTHER: u8 = 30;
 
@@ -36,6 +39,10 @@ impl Further {
 /// Ends only the routed session on a shared connection.
 pub const RELEASE: u8 = 44;
 pub const RELEASE_SESSION: &str = "release-session";
+
+/// The page opens the instances that it shows with subscriptions of their own,
+/// so the server sends their addresses and draws none of them (CLIENT-41).
+pub const PARTS: &str = "parts";
 
 /// Encodes a release with just its session route.
 pub fn release(session: u32) -> Option<Vec<u8>> {
