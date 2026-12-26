@@ -1613,13 +1613,20 @@ fn a_new_rule_that_names_the_person_who_reads_is_reported_for_shared_rows() {
     for target in TARGETS {
         let none = labeled(target, policy(&[], evidence("a")));
         let named = labeled(target, policy(&["a"], evidence("a")));
-        let mut open = named.clone();
-        let rule = open.policies.get_mut(&P).unwrap();
-        rule.confidentiality.clauses = [PolicyClause {
-            alternatives: [whoever_reads.clone()].into_iter().collect(),
-        }]
-        .into_iter()
-        .collect();
+        let with_readers = |alternatives: Vec<PolicyAtom>| {
+            let mut plan = named.clone();
+            let rule = plan.policies.get_mut(&P).unwrap();
+            rule.confidentiality.clauses = [PolicyClause {
+                alternatives: alternatives.into_iter().collect(),
+            }]
+            .into_iter()
+            .collect();
+            plan
+        };
+        let open = with_readers(vec![whoever_reads.clone()]);
+        let wider = with_readers(vec![whoever_reads.clone(), atom("a")]);
+        assert_eq!(open_to_reader(&none, &wider), [target]);
+        assert_eq!(open_to_reader(&wider, &open), []);
         assert_eq!(open_to_reader(&none, &open), [target]);
         assert_eq!(open_to_reader(&none, &named), []);
         assert_eq!(open_to_reader(&open, &open), []);

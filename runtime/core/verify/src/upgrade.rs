@@ -456,8 +456,8 @@ pub struct UpgradePlan {
     /// does not tell the two apart.
     pub by_runtime: Vec<SchemaChange>,
 
-    /// Shared rows with a new rule for readers that names the person who acts. On
-    /// a read that is whoever reads, so the rule alone keeps nobody from a row.
+    /// Shared fields and lists that now name the current reader for the first
+    /// time. That rule alone keeps nobody from a row.
     pub open_to_reader: Vec<Target>,
 
     pub kept_sites: BTreeSet<SiteId>,
@@ -695,12 +695,11 @@ impl UpgradePlan {
         let source = recompiled
             .filter(|plan| Declared::of(plan, target).is_some())
             .map(|plan| label_changes(plan, input.candidate, target));
-        if total.contains(&Change::TightenedConfidentiality) {
-            let old = shared_readers(input.current, target);
-            let new = shared_readers(input.candidate, target);
-            if new.iter().any(|c| names_actor(c) && !old.contains(c)) {
-                self.open_to_reader.push(target);
-            }
+        if total.contains(&Change::TightenedConfidentiality)
+            && names_current_reader(input.candidate, target)
+            && !names_current_reader(input.current, target)
+        {
+            self.open_to_reader.push(target);
         }
         for change in total {
             let kind = std::mem::discriminant(&change);
@@ -901,9 +900,9 @@ impl<'a> Declared<'a> {
     }
 }
 
-/// The declared rules about who may read a target that a space shares. State of
-/// one person or of one session has no other reader, so it has none.
-fn shared_readers(plan: &ExecutablePlan, target: Target) -> Vec<&PolicyClause> {
+/// Whether a shared field or list names the current reader in any clause.
+/// State of one person or of one session has no other reader.
+fn names_current_reader(plan: &ExecutablePlan, target: Target) -> bool {
     let (relation, field) = match target {
         Target::Relation(r) | Target::Existence(r) | Target::Index(r, _) => (r, None),
         Target::Field(r, field) => (r, Some(field)),
@@ -917,7 +916,7 @@ fn shared_readers(plan: &ExecutablePlan, target: Target) -> Vec<&PolicyClause> {
         .get(&relation)
         .filter(|relation| relation.scope == Scope::PerSpace && !scoped)
     else {
-        return vec![];
+        return false;
     };
     let id = match target {
         Target::Existence(_) => relation.policies.existence,
@@ -928,7 +927,7 @@ fn shared_readers(plan: &ExecutablePlan, target: Target) -> Vec<&PolicyClause> {
     policy(plan, id)
         .into_iter()
         .flat_map(|policy| &policy.confidentiality.clauses)
-        .collect()
+        .any(names_actor)
 }
 
 fn names_actor(clause: &PolicyClause) -> bool {
