@@ -491,7 +491,8 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   order of SERVER-21, also one that stores a reference which its space already
   has to an instance in the fenced space. The same holds for what a pattern
   wishes for from a fenced home (LANG-114). A subscription to a view that can
-  show nothing without that home gets `busy` too, and the client subscribes
+  show nothing without that home gets `busy` too, with
+  the time until the server tries the home again, and the client subscribes
   again later. An event that already has an outcome gets it at once. An event of
   a `once` call waits for a home that it reads, also while the server parks its
   space or restarts (VIEW-95). A call from another space whose verb reads the
