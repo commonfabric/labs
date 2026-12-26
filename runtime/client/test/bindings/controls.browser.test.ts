@@ -139,6 +139,9 @@ describe("controls", { ignore: unitOnly }, () => {
         await page.goto(url.href);
         const cell = page.locator("cf-cell-link a");
         const output = page.locator("output");
+        const local = new URL(address).host === url.host;
+        const href = local ? rowPath(address, false, url.host) : null;
+        expect(await cell.getAttribute("href")).toBe(href);
         let expected = "";
         for (const link of [page.locator("main div > a"), cell]) {
           await link.evaluate((node) =>
@@ -149,15 +152,18 @@ describe("controls", { ignore: unitOnly }, () => {
           expected += JSON.stringify([address, false]) + "\n";
           expect(await output.textContent()).toBe(expected);
           await link.click({ button: "middle" });
+          // The middle click hides the native path until the browser has
+          // handled it. The local link needs that path to take focus again.
+          if (link === cell && local) {
+            await page.locator("cf-cell-link a[href]").waitFor({
+              state: "attached",
+            });
+          }
           await link.press("Shift+Enter");
           expected += (JSON.stringify([address, true]) + "\n").repeat(2);
           expect(await output.textContent()).toBe(expected);
         }
-        expect(await cell.getAttribute("href")).toBe(
-          new URL(address).host === url.host
-            ? rowPath(address, false, url.host)
-            : null,
-        );
+        expect(await cell.getAttribute("href")).toBe(href);
         await page.locator("cf-cell-link").evaluate((node) => {
           const button = document.createElement("button");
           button.textContent = "Press";
