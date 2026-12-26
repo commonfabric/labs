@@ -331,7 +331,7 @@ async fn an_element_goes_and_comes_back_with_the_label_of_its_condition() {
         r#"<cf-copy-button text={"To " + s.title} />"#,
         "<p><i>{s.title}</i><Plain /></p>",
         // A list stands below the condition.
-        "<div>{members().slice(0, 1).map((one) => <p><i>{s.title}</i><Plain /></p>)}</div>",
+        "<div><i>{s.title}</i>{members().slice(0, 1).map((one) => <p><Plain /></p>)}</div>",
     ] {
         let body = format!(
             "{note}<button onClick={{clear(s)}}>Clear</button>{{s.chosen === undefined && {element}}}"
@@ -373,6 +373,12 @@ async fn an_element_does_not_show_what_the_private_value_is() {
     for (element, there) in [
         (copy("box.text"), 0),
         (copy("strict(box.text)"), 0),
+        ("<Team roster={[box.text]} />".into(), 0),
+        // The place of the guest is public, and only what it gets is not.
+        (
+            "{s.title !== \"\" && <Team roster={[box.text]} />}".into(),
+            0,
+        ),
         (format!("{{strict(box.text) !== \"\" && {PLAIN}}}"), 0),
         (
             r#"<cf-copy-button text="Ada"><i>{box.text}</i></cf-copy-button>"#.into(),
@@ -583,6 +589,29 @@ async fn a_guest_or_a_map_does_not_stand_in_a_row_that_a_private_value_brings() 
                 assert_eq!(app.refusal(1).await.is_none(), opens, "{body} {note}");
                 app.shutdown().await;
             }
+        }
+    }
+}
+
+/// A style refuses the page for a text that it does not take, also without such an
+/// element. The page then does not open without the element instead, which would
+/// be an answer to the text and not to its label.
+#[tokio::test]
+async fn an_element_is_not_left_out_for_the_text_of_a_value() {
+    let styled = r#"<i style={box.text}>x</i>"#;
+    for element in [
+        styled.to_string(),
+        format!(r#"<cf-copy-button text="Ada">{styled}</cf-copy-button>"#),
+    ] {
+        for (note, opens) in [("color: red", true), ("other", false)] {
+            let body = format!("const box = {{ text: s.note, title: s.title }};@@{element}");
+            let mut modules = modules("PerUser", "CurrentPrincipal", &body);
+            let source = modules.get_mut("main.tsx").unwrap();
+            let note = format!(r#"PerUser<Private<Default<string, "{note}">>>"#);
+            *source = source.replace(r#"PerUser<Private<Default<string, "">>>"#, &note);
+            let app = Harness::unopened(compile_modules(modules), 1).await;
+            assert_eq!(app.refusal(1).await.is_none(), opens, "{body} {note}");
+            app.shutdown().await;
         }
     }
 }

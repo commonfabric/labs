@@ -336,7 +336,6 @@ pub(crate) fn scene<'a>(
         read,
         show,
         around: Vec::new(),
-        can_be_empty: false,
         budget: 65_536,
     };
     let root = plan
@@ -369,8 +368,6 @@ struct Builder<'p, 'r, 's> {
     /// What decided that the template being drawn is there: the labels of the
     /// rows and of the conditions around it.
     around: Vec<TimedLabel>,
-    /// Whether the next template is in a region that can stay empty.
-    can_be_empty: bool,
     budget: usize,
 }
 
@@ -424,12 +421,11 @@ impl Builder<'_, '_, '_> {
         }
         let depths = self.around.len();
         self.around.extend(row.map(|row| row.existence().clone()));
-        let can_be_empty = std::mem::take(&mut self.can_be_empty);
         let shown = if hands_out(&definition.root) {
             (self.show.place)(&self.around) && self.takes(id, row)?
         } else {
             // A button without the text that it copies is of no use.
-            !(can_be_empty && copies(&definition.root)) || self.takes(id, row)?
+            !copies(&definition.root) || self.takes(id, row)?
         };
         let drawn = shown.then(|| self.draw(id, row, depth, previous));
         self.around.truncate(depths);
@@ -575,7 +571,6 @@ impl Builder<'_, '_, '_> {
                     .filter(|_| !unavailable);
                 let depths = self.around.len();
                 self.around.extend(value.map(|value| value.label.clone()));
-                self.can_be_empty = default.is_none();
                 let child = template
                     .map(|template| self.node(template, node.row.as_ref(), depth + 1, None))
                     .transpose()?;
