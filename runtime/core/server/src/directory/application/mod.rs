@@ -322,18 +322,22 @@ impl Sequencing {
             self.positions_at = state.last_batch();
         }
         let mut unknown = std::collections::BTreeSet::new();
+        let mut unpositioned = std::collections::BTreeSet::new();
         for row in changed {
             match written.rows.get(row) {
                 Some(&RowWrite::Placed((owner, position))) => {
-                    let Some(kept) = self.positions.get_mut(&(row.0, owner)) else {
+                    let list = (row.0, owner);
+                    let Some(next) = position.and_then(|at| at.checked_add(1)) else {
+                        // An append in this batch cannot establish the end of a
+                        // list that also received a row without a lasting position.
+                        self.positions.remove(&list);
+                        if !appended.is_empty() {
+                            unpositioned.insert(list);
+                        }
                         continue;
                     };
-                    match position.and_then(|position| position.checked_add(1)) {
-                        Some(next) => *kept = next.max(*kept),
-                        // A row without a position comes after all others.
-                        None => {
-                            self.positions.remove(&(row.0, owner));
-                        }
+                    if let Some(kept) = self.positions.get_mut(&list) {
+                        *kept = next.max(*kept);
                     }
                 }
                 Some(RowWrite::Removed) if written.left.contains_key(row) => {}
@@ -361,7 +365,10 @@ impl Sequencing {
             }
         }
         for &(list, next) in appended {
-            if changed.iter().any(|row| row.0 == list.0) && !unknown.contains(&list.0) {
+            if !unknown.contains(&list.0)
+                && !unpositioned.contains(&list)
+                && changed.iter().any(|row| row.0 == list.0)
+            {
                 if self.positions.len() >= Self::POSITIONS && !self.positions.contains_key(&list) {
                     self.positions.clear();
                 }
@@ -2977,6 +2984,14 @@ fn a_kept_position_is_the_first_free_one_after_the_list() {
     // place is not known, or one that the event did not write.
     let bare = written(&[(4, ben.1, None)], &[]);
     assert_eq!(commit(bare, &[], &[]), (Some(7), None));
+    let placed = written(&[(4, ben.1, Some(4))], &[]);
+    assert_eq!(commit(placed, &[], &[(ben, 5)]), (Some(7), Some(5)));
+    let bare = written(&[(4, ben.1, None)], &[]);
+    assert_eq!(commit(bare, &[], &[(ben, 6)]), (Some(7), None));
+    // A first append cannot establish the position either. The other
+    // owner's list in the same relation still has a known end.
+    let mixed = written(&[(4, ben.1, None), (5, ben.1, Some(5))], &[]);
+    assert_eq!(commit(mixed, &[], &[(ben, 6)]), (Some(7), None));
     let mut gone = Written::default();
     gone.rows.insert(row(1), RowWrite::Removed);
     assert_eq!(commit(gone, &[], &[(ann, 8)]), (None, None));
