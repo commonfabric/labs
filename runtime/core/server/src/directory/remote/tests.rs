@@ -1462,8 +1462,9 @@ export default pattern((s:PatternState<State>)=>({
     [UI]:<div>{s.profiles.map(row=><p>{profileLabel(row)}</p>)}</div>
 }));
 "#;
-    let model = crate::directory::system::HOME_ROOT.request.modules["model.ts"].clone();
-    let compiled = compile_with(PAGE, BTreeMap::from([("model.ts".into(), model)]));
+    let mut modules = crate::directory::system::HOME_ROOT.request.modules.clone();
+    modules.remove("saved-pieces.ts");
+    let compiled = compile_with(PAGE, modules);
     let mut host = Host::install(compiled, named_profile(None, 1)).await?;
     let mut client = host.connect();
     let add = host.remote("addProfile", 1);
