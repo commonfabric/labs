@@ -1,17 +1,11 @@
 [
     {
         "pulls": [
-            "11126"
+            "11505"
         ],
         "main": "33f533e7d99b61394fca43ca8f8c1231bcbc21cd",
         "kinds": [
-            "clippy",
-            "rust 1/2",
-            "rust 2/2",
-            "previous deployment",
-            "servers",
-            "browser 1/2",
-            "browser 2/2"
+            "loads"
         ],
         "previous": [
             "3ab558bf24"
