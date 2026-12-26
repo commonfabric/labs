@@ -338,6 +338,19 @@ fn home_root_isolated() {
     install_home("isolated");
 }
 
+fn write_home_update(directory: &Path) {
+    use commonfabric_core_server::directory::system::HOME_ROOT;
+
+    for (file, source) in &HOME_ROOT.request.modules {
+        let path = directory.join(file);
+        if file == "cards.tsx" {
+            fs::write(path, source.replace("14px", "15px")).unwrap();
+        } else {
+            fs::write(path, source).unwrap();
+        }
+    }
+}
+
 fn install_home(mode: &str) {
     let s = Server::with_mode(9, json!({}), mode);
     let patterns = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns");
@@ -422,16 +435,7 @@ fn install_home(mode: &str) {
 
     // Replaying an upgrade needs the old NoteCard and its replacement.
     if mode == "in-process" {
-        let directory = patterns.join("system/home");
-        for file in ["main.tsx", "model.ts", "inbox.ts"] {
-            fs::copy(directory.join(file), s.dir.path().join(file)).unwrap();
-        }
-        let cards = fs::read_to_string(directory.join("cards.tsx")).unwrap();
-        fs::write(
-            s.dir.path().join("cards.tsx"),
-            cards.replace("14px", "15px"),
-        )
-        .unwrap();
+        write_home_update(s.dir.path());
         let branch = s.ok(&["branch", home, &saved["receipt"]["position"].to_string()]);
         let id = branch["branch"].to_string();
         let next = s.ok(&[
@@ -5470,10 +5474,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
         "guard"
     );
-    for file in ["main.tsx", "model.ts", "cards.tsx", "inbox.ts"] {
-        let text = fs::read_to_string(directory.join(file)).unwrap();
-        fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
-    }
+    write_home_update(s.dir.path());
     // The deployment installed the bundled source in its catalog at startup.
     let save = ["save", &catalog, "main.tsx", "--lock", "home.lock"];
     assert_eq!(s.run(9, &save, 26)["revision"], Value::Null);
