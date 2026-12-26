@@ -1,15 +1,14 @@
 # Runtime Features Dashboard
 
-> **Last updated:** 2026-12-26 07:47 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `3ec8b9affa` (**8 PRs merged today!**) · **Live on Watershed (`toolshed`):** `f5e9057905`
+> **Last updated:** 2026-12-26 08:08 (UTC-5) · **Tracking branch:** `codex/runtime-features-plan` · **`main` head:** `3ec8b9affa` (**8 PRs merged today!**) · **Live on Watershed (`toolshed`):** `f5e9057905`
 >
 > **Active Codex workers (`gpt-6.3-astra` `xhigh`, 5 concurrent):**
-> - **Merged today (8 PRs):**
->   - **`#11483`** (`7189613415`, SIDE-551 nullable-key leak), **`#11434`** (`359b99f234`, Homes w/ private rows upgrade — unblocks `#11226`), **`#11535`** (`99936dd98e`, branch-page declared-fields privacy fix).
->   - **`#11400`** (`63f0e82768`, faster space open — skip old sources), **`#11402`** (`662a5ac6ec`, faster space open — plan lineage index), **`#11511`** (`96ae0f0c00`, SIDE-538 verifier, WASM -357 B), **`#11534`** (`9fbc731ddf`, SIDE-532 `sorted-window`: **2,001 -> 1 row** cold-open hydration!), **`#11538`** (`3ec8b9affa`, `typed-field-check`: **20,004 -> 10,004 rows/keystroke** at 10k rows!).
-> - **Next complete-run batch (7 PRs CI + Cubic green, 0 open comments):**
->   - **W8 (`#11294`, `#11187`, `#11301`, `#11398`):** `#11294` cuts 100-card `hit` **2,456 -> 31 `rows_read` (-98.7%)** & **642 -> 33 `writer_rows_read` (-94.9%)**; 6.1 Services by name + SIDE-178/202 + SIDE-332.
->   - **W7 (`#11490`, `#11351`, `#11509`):** `#11509` cuts 100-page update latency **68% (294 -> 94 ms)** and RSS **56% (336 -> 149 MiB)** at 10,000 rows; `#11490` 10k-row save 111 -> 104.5 ms; `#11351` skips unrelated pages.
-> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W6** (`#11512` + `show-changes-at-once` Step 1), **W9** (`bench-pages` row-load profiling + structural perf fix), **W10** (`#11237` LIFE-99 recompile + `#11226` stricter labels), **W11** (`#11460` specs#178/#179 kernel rule + FabriChat Shared pieces §6.1).
+> - **Merged today (8 PRs):** `#11483`, `#11434`, `#11535`, `#11400`, `#11402`, `#11511`, **`#11534`** (2,001 -> 1 row), **`#11538`** (20,004 -> 10,004 rows/keystroke).
+> - **In complete run `51949857526` right now (6 PRs):** **`#11187`**, **`#11301`**, **`#11398`**, **`#11490`**, **`#11351`**, **`#11509`** (100-page latency -68%, RSS -56%).
+> - **W6 — Done (queued for next complete run):**
+>   - **`#11512`** (`94cff39412`, `rows-of-short-lists` count & `needs.rs`) — **23/23 checks green, Cubic green!**
+>   - **`#11540`** (`08cb306ba8`, `codex/show-changes-step1`, stacked on `#11512`) — **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`! Cubic green, WASM unchanged (640,682 B), all hidden-value/row/withdrawal security tests passed!**
+> - **Running (5 slots):** **W2** (`#11393`/`#11387`/`#11389`), **W9** (`bench-pages` row-load profiling + structural perf fix), **W10** (`#11237` LIFE-99 recompile + `#11226` stricter labels), **W11** (`#11460` specs#178/#179 kernel + FabriChat Shared pieces §6.1), **W12** (`#11294` conflict fix vs `#11534`/`#11538` + `#11519` multi-field index filter). Disk: 49 GB free.
 
 ---
 
@@ -429,8 +428,8 @@ All 27 benchmark pages from `runtime/client/bench/pages.work.json` (sorted by wo
 | Skip loading all lists on keystroke (`typed-field-check`) | **Merged (`3ec8b9affa`)** | **`#11538`** | Cuts keystroke row loads in half (**20,004 -> 10,004** at 10k rows; **2,004 -> 1,004** at 1k; **204 -> 104** at 100) |
 | Evaluator steps + cheaper style check + repaint changed parts | **In Progress (W2)** | `#11393`, `#11387`, `#11389` | **15–26% fewer instructions** on every button press on the heaviest pages |
 | Wake spaces without decoding old sources / every stored plan | **Merged (`63f0e82768`, `662a5ac6ec`)** | **`#11400`, `#11402`** | Cold spaces open much faster without scanning historical save sources or unrelated plans |
-| Multi-condition filter via single index | **Next (Wave 2)** | `#11519` (builds on `#11534`) | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
-| Local clicks for short lists & text fields (`show-changes-at-once`) | **Next (Wave 2)** | `#11512` -> Step 1 | Turns **`local: false` -> `local: true`** on ~70% of pages (`counter`, `topics`, `habit-tracker`, `two-sleeves`) so clicks feel instant |
+| Multi-condition filter via single index | **In Progress (W12, unblocked by `#11534`!)** | `#11519` | Compound `.filter(a && b)` queries hit one SQLite index instead of scanning whole lists |
+| Local clicks for short lists & text fields (`show-changes-at-once`) | **PRs Ready (W6)** | `#11512` (CI+Cubic green) + **`#11540`** (Step 1, Cubic green) | **Counter `+ Increment` (25 ms) & `- Decrement` (32 ms) flipped `local: false -> true`**; unlocks Step 2 for Habit Tracker, Topics, Two Sleeves |
 | Don't load every card on card-list press + per-user page compute + list sharing | **All 4 CI Green (W8 & W7)** | `#11294` (`b63f17ca31`), `#11490` (`4aca11078c`), `#11351` (`7159f98237`), `#11509` (`39f6be28a9`) | **`#11294` slashes 100-card `hit` 2,456 -> 31 `rows_read` (-98.7%)**; **`#11509` cuts 100-page latency 68% (294 -> 94 ms) & RSS 56% (336 -> 149 MiB)**; `#11351` skips unrelated pages |
 | Compose each linked instance once per read (SIDE-553) | **Next (Wave 2)** | `#11348` + root/editor memo | Eliminates multi-second exponential recomposition on deeply linked pages |
 | Skip old text edits on page load / press (`keep-view-results`) | **Next (Wave 2)** | `claude/keep-view-results` | Cuts SQLite rows read on text-heavy pages from **2,187 -> 186** (press) and **1,046 -> 46** (open) |
