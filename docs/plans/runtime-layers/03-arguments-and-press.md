@@ -162,6 +162,7 @@ it in between. Otherwise composers store posts that nobody else can read.
 | 6. Remove the page analysis | 5 | +60, −4,000 | `across/page.rs` with `Inputs`, `exec/tests/call_pages.rs`, `Given` and `Reads` in `event/calls.rs`. Change 4 of plan 2 has removed `returned` and `holds` there | The existing calls into another space give the same readers | nothing |
 | 7. Guest frames | 5 | +400, −450 | `Guest::can_write` and the `RULING-PENDING(LABEL-92)` of `GuestRow` in `prediction.rs`, `client/src/trusted/guest.ts`, `guest_can_write`, `Public` | `guest.test.ts`. `t-client-16.browser.test.ts` with a private input that comes back in an event, and in Chrome with a host name that is not looked up | Games and charts show their own data |
 | 8. A release through a call | Later. 4, 6, change 4a of plan 5 | +300, −20 | The refusal of a reviewed call into another space (`plain` in `outgoing`) | As 4, with a verb of another instance | "Post" works from a separate composer |
+| 10. A sudden change does not take over a press | Later. Nothing | +200 | nothing | In the browser: a disclosed value that stood for a second changes 100 ms before the press, and the press does not count; a page, a row and a value that have just appeared take a press at once; so does text that the person typed | nothing |
 
 Change 5 comes late in the whole sequence. Before change 5 of plan 2, which
 needs plan 1 and changes 1 and 2 of plan 4, one private argument refuses the
@@ -264,6 +265,16 @@ plan 5 lands first, `exec_core.rs` drops out.
    to get around it from a guest before it lands. If that works, the alternative
    is a guest that runs in a worker with an `OffscreenCanvas` and has no
    document.
+10. **Later: a sudden change does not take over a press.** A person needs about
+    250 ms to react to a change. A control that stood on the page can change its
+    disclosed value, or move away from under the pointer, just before the press.
+    Then the person confirms something else than what they saw. The page
+    compares what is shown at the press with what stood there before, and
+    ignores a press that meets such a change. This applies only to a control or
+    a value that had been there for some time. A page, a row or a value that has
+    just appeared takes a press at once, and so does text that the person typed.
+    To decide: how long "some time" is, and what happens to the second half of a
+    double press on a button that the first half brought up.
 
 ## Stored data and running clients
 

@@ -19,12 +19,10 @@ import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
-  advanceable,
   chrome,
   packagedAssets,
   root,
   run,
-  settle,
   withServer,
 } from "../../client/integration/browser.ts";
 import { buildFixture } from "../../client/scripts/native-fixture.ts";
@@ -278,7 +276,6 @@ async function withPatterns(
       release ? ["serve", dir] : ["serve", dir, "--assets", assets],
       (host) =>
         chrome(async (page) => {
-          await page.addInitScript(advanceable);
           const base = new URL("http://" + host);
           let linked = false;
           const command = connectCli(cli, host, dir, key);
@@ -402,7 +399,6 @@ async function withPatterns(
                 },
                 async login() {
                   const second = await page.context().browser()!.newPage();
-                  await second.addInitScript(advanceable);
                   await second.goto(
                     rowLocation(base, { address: instance, embed: false }).href,
                   );
@@ -1292,14 +1288,6 @@ async function holdGestures(page: Page) {
   };
 }
 
-/** Presses a reviewed control, which has to stand on the page for 500 ms. */
-async function pressReviewed(page: Page, name: string) {
-  const button = page.getByRole("button", { name, exact: true });
-  await button.waitFor();
-  await settle(page);
-  await button.click();
-}
-
 /** Checks what the shell discloses before approving a reviewed action. */
 async function approve(page: Page, ...values: string[]) {
   const dialog = page.getByRole("dialog");
@@ -1382,11 +1370,11 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await invitee.fill(peer.did);
         await invitee.blur();
         await settled(ada);
-        await pressReviewed(ada, "Prepare direct chat");
+        await button(ada, "Prepare direct chat").click();
         await settled(ada);
         await button(ada, "Discard proposal").click();
         await settled(ada);
-        await pressReviewed(ada, "Prepare group");
+        await button(ada, "Prepare group").click();
         expect(await ada.getByRole("dialog").count()).toBe(0);
         await settled(ada);
         await ada.locator("cf-space-act button").click();
@@ -1426,7 +1414,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         }
         await ada.locator("footer cf-textarea textarea").fill(message);
         await settled(ada);
-        await pressReviewed(ada, "Send");
+        await button(ada, "Send").click();
         await settled(ada);
         expect(await ada.getByRole("dialog").count()).toBe(0);
         const posted = bea.locator("article").filter({ hasText: message });
@@ -1452,7 +1440,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         );
         expect(await button(bea, "Obliterate").count()).toBe(0);
         await peer.denied(room + "/obliterate", { confirm: true });
-        await pressReviewed(bea, "👍 0");
+        await button(bea, "👍 0").click();
         expect(await bea.getByRole("dialog").count()).toBe(0);
         await button(ada, "👍 1").waitFor();
         const draft = bea.locator("footer cf-textarea textarea");
@@ -1461,7 +1449,7 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
         await button(bea, "0 replies").click();
         await bea.locator("main aside cf-textarea textarea").fill(reply);
         await settled(bea);
-        await pressReviewed(bea, "Reply in thread");
+        await button(bea, "Reply in thread").click();
         await settled(bea);
         expect(await bea.getByRole("dialog").count()).toBe(0);
         expect(
@@ -2512,7 +2500,7 @@ describe("row-assets", () => {
         // Hold the edit too. Sending must not require a draft round trip.
         await beforeReceipt(async () => {
           await composer.fill(message);
-          await pressReviewed(page, "Send");
+          await page.getByRole("button", { name: "Send", exact: true }).click();
           expect(await page.getByRole("dialog").count()).toBe(0);
         }, async () => {
           await pending.waitFor();
@@ -2961,7 +2949,6 @@ async function openLetter({ page, install, writer, open }: Deployment) {
   const send = page.getByRole("button", { name: "Send", exact: true });
   await send.waitFor();
   await settled(page);
-  await settle(page);
   return {
     address,
     hold,
@@ -3048,8 +3035,6 @@ it("refuses a reviewed press whose disclosed value changes, until the next press
       expect(await f.sent.innerText()).toBe("");
       expect(await f.message.inputValue()).toBe("See you at ten!");
 
-      // The place of the other device has just arrived.
-      await settle(page);
       await f.send.click();
       await settled(page);
       expect(await f.sent.innerText()).toBe("See you at ten! / Harbor");
@@ -3088,8 +3073,6 @@ it("refuses a reviewed press if a value that it sends has changed", () =>
       await alert.waitFor();
       expect(await sent.innerText()).toBe("");
 
-      // The message has just moved the button.
-      await settle(page);
       await send.click();
       await settled(page);
       expect(await sent.innerText()).toBe("2 Tea");

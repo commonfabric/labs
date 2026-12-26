@@ -191,9 +191,6 @@ interface List {
 interface Mounted {
   readonly shown: Map<HoleId, string | number | bigint | boolean>;
 
-  /** When a value changed that a reviewed control discloses. */
-  readonly changedAt: Map<HoleId, number>;
-
   /** Tells a screen reader what each reviewed control discloses. */
   readonly describe: readonly (() => void)[];
 
@@ -220,9 +217,6 @@ interface HoleWriter {
 
   /** The latest value from the core for a control that a person can edit. */
   latest?: unknown;
-
-  /** When a value from the core replaced another text that a person saw here. */
-  replacedAt?: number;
 
   /** Names that `write` restores before its component receives the value. */
   readonly shape?: ValueShape;
@@ -567,7 +561,6 @@ export class Renderer {
       );
     }
     const issues: RenderIssue[] = [];
-    this.#presses?.remember();
     this.#applying = true;
     try {
       this.#pendingDisplays.suspend();
@@ -1121,11 +1114,6 @@ export class Renderer {
             texts: review.discloses.map((id) =>
               String(mounted.shown.get(id) ?? "")
             ),
-            changedAt: review.discloses.reduce(
-              (last, id) =>
-                Math.max(last, this.#changedAt(mounted, id, element)),
-              -Infinity,
-            ),
           })));
           describe.push(
             describeControl(element, () =>
@@ -1267,7 +1255,6 @@ export class Renderer {
     fragment.insertBefore(last, null);
     const mounted: Mounted = {
       shown: new Map(),
-      changedAt: new Map(),
       describe,
       instance,
       templateKey,
@@ -1379,7 +1366,7 @@ export class Renderer {
         continue;
       }
       this.#deferredWrites.delete(writer);
-      if (!this.#write(writer, value, writers)) {
+      if (!writer.write(value)) {
         accepted = false;
         declaration ??= refused?.(value, false);
       }
@@ -1394,16 +1381,6 @@ export class Renderer {
           typeof shown === "number" || typeof shown === "bigint")
       ? shown
       : undefined;
-    if (this.#presses && mounted.describe.length) {
-      const text = String(next ?? "").trim();
-      const before = String(mounted.shown.get(hole) ?? "").trim();
-      if (this.#presses.typedAt(text) > -Infinity) {
-        mounted.changedAt.delete(hole);
-      } else if (text !== before) {
-        // A value that disappears is a change too.
-        mounted.changedAt.set(hole, performance.now());
-      }
-    }
     if (next === undefined) mounted.shown.delete(hole);
     else mounted.shown.set(hole, next);
     for (const describe of mounted.describe) describe();
@@ -1434,52 +1411,10 @@ export class Renderer {
     return this.#text(edited.node as DomElement);
   }
 
-  /**
-   * Returns when the value that the page shows for a hole changed last, other
-   * than by what the person typed just now.
-   */
-  #changedAt(mounted: Mounted, hole: HoleId, pressed: DomNode): number {
-    const writers = mounted.holes.get(hole)!;
-    const changedAt = mounted.changedAt.get(hole) ?? -Infinity;
-    const replacedAt = writers.reduce(
-      (last, { replacedAt = -Infinity }) => Math.max(last, replacedAt),
-      -Infinity,
-    );
-    // A field can keep the newer text of the person when the value changes.
-    // Any other place shows the change, and so does the review of a value that
-    // the page shows nowhere.
-    const inFields = writers.length > 0 &&
-      writers.every(({ editingValue }) => editingValue);
-    const shownAt = inFields ? replacedAt : Math.max(replacedAt, changedAt);
-    const text = String(this.#displayed(mounted, hole, pressed) ?? "").trim();
-    const typedAt = this.#presses!.typedAt(text, writers.map((w) => w.node));
-    return typedAt > shownAt ? -Infinity : shownAt;
-  }
-
   /** Reads the text or value that a control shows. */
   #text(element: DomElement): unknown {
     return this.#options.components?.readText?.(element) ??
       Reflect.get(element, "value");
-  }
-
-  /**
-   * Writes a value, and notes when it replaces another text in a control. The
-   * person knows a text that they typed last into one of `sources`, which show
-   * the same value. From any other field it is news here.
-   */
-  #write(
-    writer: HoleWriter,
-    value: unknown,
-    sources: readonly HoleWriter[] = [writer],
-  ): boolean {
-    const text = String(value ?? "").trim();
-    // A component draws the value only later, so its text is of no use here.
-    if (
-      this.#presses && writer.editingValue &&
-      String(this.#text(writer.node as DomElement) ?? "").trim() !== text &&
-      this.#presses.typedAt(text, sources.map((w) => w.node)) === -Infinity
-    ) writer.replacedAt = performance.now();
-    return writer.write(value);
   }
 
   /** Writes the core's value into each control that shows a superseded one. */
@@ -1489,7 +1424,7 @@ export class Renderer {
       if (this.#isComposing(writer) || !this.#pendingEdits.yields(node)) {
         continue;
       }
-      this.#write(writer, latest);
+      writer.write(latest);
       this.#pendingEdits.written(node);
     }
   }
@@ -1519,7 +1454,7 @@ export class Renderer {
     this.#applying = true;
     try {
       for (const [writer, { value, issue, gesture }] of writes) {
-        if (!this.#write(writer, value)) rejected.add(issue);
+        if (!writer.write(value)) rejected.add(issue);
         this.#pendingEdits.written(writer.node, gesture);
       }
     } finally {

@@ -231,12 +231,12 @@ function drawnParent(node: Node): Element | null {
     : null;
 }
 
-export function* drawnAncestors(node: Node | null) {
+function* drawnAncestors(node: Node | null) {
   for (let at = node && drawnParent(node); at; at = drawnParent(at)) yield at;
 }
 
 /** Whether `outer` is `node` or an ancestor in the drawn tree. */
-export function holds(outer: Element, node: Node) {
+function holds(outer: Element, node: Node) {
   if (outer === node) return true;
   for (const at of drawnAncestors(node)) if (at === outer) return true;
   return false;

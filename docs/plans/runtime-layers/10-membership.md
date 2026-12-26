@@ -174,7 +174,7 @@ Home's `protocolRuns` stay.
 
 | Change | Needs | Lines | Removed | Tests | A person notices |
 | --- | --- | --- | --- | --- | --- |
-| 1. Draw a person, a role and a space | labs#11033 | +650 | nothing | In the browser: a press on a control counts only if its `cf-access` was legible and unchanged, as for a disclosed value (`client/src/render/visible.ts`); a name in the pattern's text does not change what `cf-access` draws; an unknown person reads "Not known to you"; a theme variable and an inherited color change nothing | Names where they now read identifiers |
+| 1. Draw a person, a role and a space | labs#11033 | +650 | nothing | In the browser: a press on a control counts only if its `cf-access` is legible and does not change during the press, as for a disclosed value (`client/src/render/visible.ts`); a name in the pattern's text does not change what `cf-access` draws; an unknown person reads "Not known to you"; a theme variable and an inherited color change nothing | Names where they now read identifiers |
 | 2. One check for an act | Change 1 of plan 3 | +600, −400 | `ReviewEvidence`, `SpaceProof` | `exec/tests/space_instance.rs`, `server/tests/space_admin_wire.rs`: another person, role or space is refused; a server that forwarded an act sends it again after a `take`, and is refused; a writer is refused with the reason `role`; an agent redeems, leaves and withdraws; an act of an agent is refused with `evidence` until change 9 of plan 8 | Their agent accepts an invitation, or leaves a space |
 | 3. Handlers call the space | 1, 2, change 4a of plan 5. For another space, change 2 of plan 9; for another server, its change 7 | +1,000, −400 | The result verbs of `loom`, `profile` and `fabrichat/main` | With the place as a parameter: Ana invites Ben with one press, and Ben reads the space; in one space the roster row is in the same commit; Mallory presses the same button and nothing changes; a handler that gives another role than shown is refused with its roster row; a handler writes to a room and leaves it | "Invite", "Remove" and "Leave" are one press |
 | 4. The sidebar shows Home | 3, change 2 of plan 9, changes 1 and 3 of plan 12 | +1,000, −3,000 | `members.ts`, `leave.ts`, `membership.ts`, the lists in `panels.ts`, and in `space-act.ts` and `cf-space-act` every act except creating. `directory.ts` keeps `spaces`, `recordSpace` and `personas` | Those of `row-members.test.ts` and `row-shell-directory.ts` as pattern tests in `patterns/system/home/`. In the browser, also 390 pixels wide: another pattern than Home accepts an invitation; Home's server stops, the last list appears and opens a space, and "Try again" works; another person on the same browser does not see it; a link from before the change works | One list instead of two, and people with names |
@@ -284,7 +284,8 @@ Home's `protocolRuns` stay.
 
 | What could go wrong | What prevents it, or shows it |
 | --- | --- |
-| A pattern hides the act, covers it, or swaps the person just before the press | CLIENT-65, for every press. The words on the button stay the pattern's |
+| A pattern hides the act, or covers it | CLIENT-65, for every press. The words on the button stay the pattern's |
+| A pattern swaps the person just before the press | The press counts for the new person, whom `cf-access` shows. Change 10 of plan 3 would stop it |
 | Mallory names a profile "Ben" | The face shows that the viewer does not know this person. The finder lists people whom the viewer knows first |
 | A pattern gives access that was not shown | `permits` compares each change with the acts shown, at commit |
 | A page makes a person join a space to which they were invited by name | Allowed. The person can leave |
