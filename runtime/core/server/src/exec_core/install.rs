@@ -697,8 +697,10 @@ impl BrowserBindings {
                 continue;
             };
             let lineage = asset.installed.verified().header.lineage;
-            let lock = match locks.get(&hash) {
-                Some(lock) => lock.clone(),
+            // A lineage without a running version has no lock of its own, but its
+            // plan can have one.
+            let lock = match locks.get(&hash).cloned().flatten() {
+                Some(lock) => Some(lock),
                 None => space.instance_lock(lineage, hash)?.map(Into::into),
             };
             if let Some(lock) = lock {

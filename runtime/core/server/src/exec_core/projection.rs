@@ -387,11 +387,9 @@ impl Read<'_> {
             applied,
             member_interfaces,
             wishes,
-            targets_read,
             // The instances that references lead to have no position here, and
             // neither have the ones that those read.
-            shows_exports,
-            reads_members,
+            targets_read,
             // The basis has the positions of what these name, and the expiry.
             mounted: _,
             bindings: _,
@@ -422,6 +420,10 @@ impl Read<'_> {
             text_properties: _,
             projected_only: _,
             remote: _,
+            // `targets_read` tells whether the page met a reference. The basis
+            // has the position of the place that a later one is written to.
+            shows_exports: _,
+            reads_members: _,
             // These are results of a projection, or calls that wait for one.
             links: _,
             leaves: _,
@@ -451,8 +453,6 @@ impl Read<'_> {
             || !member_interfaces.is_empty()
             || !wishes.is_empty()
             || !targets_read.is_empty()
-            || *shows_exports
-            || *reads_members
             || host.has_instances(self.policy.instance)
             || roots.has_read_grant(self.actor);
         let interface = &plan.interface;

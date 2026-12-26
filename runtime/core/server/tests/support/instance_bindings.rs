@@ -8806,6 +8806,9 @@ async fn reads_and_follows(source: String, rooted: bool, elsewhere: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut front = Front::new(dir.path(), &source, NOTE, rooted, elsewhere).await;
     let (mut early, _) = front.read(2).await;
+    // The page does not show the note yet, so this changes nothing on it.
+    front.rename("draft", 18).await;
+    front.rename("first", 19).await;
     front.show_note(20).await;
     page_shows(&mut early, "first").await;
     shows(front.open(1).await, "first");
