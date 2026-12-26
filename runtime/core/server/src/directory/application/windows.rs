@@ -641,16 +641,11 @@ impl Live {
             projection.historical.as_deref_mut(),
             &mut projection.dependencies,
         )?;
-        let mut scoped;
-        if let Some(bindings::Members::Configured(provider)) = &members
-            && !provider.deferred.is_empty()
-        {
-            scoped = eval.world.clone();
-            scoped.deferred.extend_from_slice(&provider.deferred);
-            eval.world = &scoped;
-        }
-        if let Some(members) = &members {
-            eval.query_bindings = Some(members.bindings());
+        let scoped;
+        if let Some(provider) = &members {
+            scoped = provider.scope(eval.world);
+            eval.world = scoped.as_ref().unwrap_or(eval.world);
+            eval.query_bindings = Some(provider);
         }
         let image = projection
             .mounted

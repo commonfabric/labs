@@ -49,7 +49,7 @@ use commonfabric_core_store::{
 use std::{borrow::Cow, collections::BTreeMap};
 
 use super::{
-    compose::{Effects, Trail, unavailable_instance},
+    compose::{Effects, Trail},
     layout,
 };
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
@@ -1823,31 +1823,78 @@ impl Live {
         Ok(message)
     }
 
+    /// Whether an earlier attempt of the event has an outcome, which every
+    /// later attempt gets.
+    pub(in crate::directory) fn settled_event(
+        &self,
+        peer: &Peer,
+        m: &EventMessage,
+        branch: Option<u64>,
+    ) -> HostResult<bool> {
+        let actor = peer.session.principal;
+        let row = m.owning_row.as_deref().map(<[u8; 32]>::try_from);
+        let (Ok(instance), Ok(owning_row)) = (m.instance.as_slice().try_into(), row.transpose())
+        else {
+            return Ok(false);
+        };
+        let target = EventTarget {
+            instance,
+            handler: m.handler,
+            owning_row,
+        };
+        Ok(match branch {
+            Some(id) => {
+                let receipt = self
+                    .core
+                    .branch_receipt(actor, id, target, &m.client_event_id);
+                match receipt {
+                    Ok(receipt) => receipt.is_some(),
+                    Err(AdminError::Store(e) | AdminError::History(HistoryError::Store(e))) => {
+                        return Err(e.into());
+                    }
+                    // A branch that this person cannot use holds no outcome.
+                    Err(_) => false,
+                }
+            }
+            None => {
+                let store = self.core.store();
+                let receipt = store.space_receipt(actor, target, &m.client_event_id)?;
+                receipt.is_some()
+            }
+        })
+    }
+
     /// Returns the outcome of an event that stopped before its admission.
     /// Both retry keys are still available then, so the client can send the
     /// event again, and `busy` asks it to. Only an admitted invocation can
     /// record an unavailable refusal.
     ///
-    /// Sending it again soon helps while a source is in use. It does not help
-    /// where this host cannot serve the source, or where no source is in use,
-    /// as for an argument that names an instance whose plan does not decode
-    /// (LIFE-98). The host has already waited for an image that is missing
-    /// (XSPACE-66).
+    /// Sending it again soon helps while a source is in use. While a source
+    /// cannot be opened, it helps after the host has tried again (SERVER-65).
+    /// It does not help where this host cannot serve the source, or where no
+    /// source is in use, as for an argument that names an instance whose plan
+    /// does not decode (LIFE-98). The host has already waited for an image that
+    /// is missing (XSPACE-66).
     pub(in crate::directory) fn before_admission(
         &self,
         peer: &Peer,
         class: ReasonClass,
     ) -> Outcome {
         let worker = &self.application;
+        let directory = worker.directory.upgrade();
+        let sources = worker.busy_sources.borrow();
         let return_soon = || {
-            worker.directory.upgrade().is_none_or(|directory| {
-                let sources = worker.busy_sources.borrow();
+            directory.as_ref().is_none_or(|directory| {
                 !sources.is_empty() && sources.iter().all(|&space| directory.returns(space))
             })
         };
         if class == ReasonClass::Unavailable && !worker.awaits_image() && return_soon() {
+            // The event needs all of its sources, so the longest delay counts.
+            let soon = peer.limits.retry_after_ms;
+            let closed = |&space| directory.as_ref()?.fenced_for_ms(space);
+            let delays = sources.iter().map(|space| closed(space).unwrap_or(soon));
             Outcome::Busy {
-                retry_after_ms: peer.limits.retry_after_ms,
+                retry_after_ms: delays.max().unwrap_or(soon),
             }
         } else {
             rejected(class)
@@ -2490,14 +2537,6 @@ impl Execution<'_> {
             };
             Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
-        // A call without the limits of a session has the access that its person
-        // has now.
-        let unlimited = match input {
-            Input::Call(call) if call.session.is_none() => {
-                Some(Peer::detached(actor).map_err(|_| ReasonClass::Unavailable)?)
-            }
-            _ => None,
-        };
         let (peer, definition, required) = match input {
             Input::Verb(peer, m, required, _) => {
                 let definition = verified
@@ -2519,7 +2558,7 @@ impl Execution<'_> {
                 verb_role(plan, handler).max(Role::Writer),
             ),
             Input::Call(call) => (
-                call.session.or(unlimited.as_deref()),
+                Some(call.session),
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler),
             ),
@@ -2589,10 +2628,13 @@ impl Execution<'_> {
         }
         .ok_or(ReasonClass::NotFound)?;
         if let Some(rows) = prefix {
-            if !projection.seeks.is_empty()
-                || !projection.borrowed.is_empty()
-                || !projection.external_fields.is_empty()
-            {
+            // An index does not have the rows that the edit writes.
+            if !full && !projection.seeks.is_empty() {
+                return self.prepare(
+                    input, installed, instance, handler, event, registry, true, prefix,
+                );
+            }
+            if !projection.borrowed.is_empty() || !projection.external_fields.is_empty() {
                 return Err(ReasonClass::Invalid);
             }
             let mut written: Vec<_> = rows
@@ -2982,27 +3024,44 @@ impl Execution<'_> {
                         )
                         // An argument does not say that its instance is protected.
                         // A handler could store it where others can read it.
-                        .filter(|_| target.is_some() || wished || labels.is_public(&audience))
-                        .ok_or(ReasonClass::NotFound)
-                        .and_then(|projected| projected.map_err(|_| ReasonClass::Invalid));
-                    if let Err(class) = projected {
-                        if let Some((world, observed, missing)) = before {
-                            host.world = world;
-                            self.application.observed.replace(observed);
-                            self.application.remote.borrow_mut().missing = missing;
-                            continue;
-                        }
-                        // Only a handler that reads what a lookup found needs it
-                        // (LANG-114). One that is away for now still ends the event.
-                        let reason = live.absence(target);
-                        if wished && !matches!(reason, UnavailableReason::Syncing) {
-                            let world = &mut host.world;
-                            unavailable_instance(world, plan, id, interface, audience, reason);
-                            continue;
-                        }
-                        self.application.remote.borrow_mut().missing.clear();
-                        return Err(class);
+                        .filter(|_| target.is_some() || wished || labels.is_public(&audience));
+                    // While the other space is closed, a handler can store a
+                    // reference that this space has already, or not use it.
+                    let stored = !wished && self.foreign_instance(&BTreeMap::new(), id).is_some();
+                    if projected.is_none()
+                        && stored
+                        && live.withhold(
+                            &mut host.world,
+                            plan,
+                            (id, interface, audience.clone()),
+                            target,
+                        )
+                    {
+                        continue;
                     }
+                    if matches!(projected, Some(Ok(_))) {
+                        continue;
+                    }
+                    if let Some((world, observed, missing)) = before {
+                        host.world = world;
+                        self.application.observed.replace(observed);
+                        self.application.remote.borrow_mut().missing = missing;
+                        continue;
+                    }
+                    // Only a handler that reads what a lookup found needs it
+                    // (LANG-114).
+                    if wished {
+                        let edge = (id, interface, audience);
+                        let reason = live.absence(target);
+                        live.without_projection(&mut host.world, plan, edge, target, reason);
+                        continue;
+                    }
+                    self.application.remote.borrow_mut().missing.clear();
+                    // The whole event waits for a closed space from here on.
+                    return Err(match projected {
+                        Some(_) => ReasonClass::Invalid,
+                        None => live.unprojected(target),
+                    });
                 }
                 if self.application.awaits_image() {
                     return Err(ReasonClass::Unavailable);

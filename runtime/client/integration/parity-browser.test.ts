@@ -15,12 +15,10 @@ import { testBinDir } from "../scripts/native-fixture.ts";
 import type { SeedRow } from "../scripts/fabrichat-browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import {
-  advanceable,
   bindFixture,
   chrome,
   root,
   run,
-  settle,
   unitOnly,
   withShell,
 } from "./browser.ts";
@@ -77,12 +75,8 @@ async function open(
     return { socket, identity };
   }
 
-  await page.addInitScript(advanceable);
   let { socket, identity } = await navigate(false);
-  const commit = async (action: () => Promise<void>) => {
-    await settle(page);
-    await commitGesture(socket, action);
-  };
+  const commit = (action: () => Promise<void>) => commitGesture(socket, action);
   return {
     page,
     identity,
@@ -90,11 +84,8 @@ async function open(
     commit,
     input: (label: string) =>
       page.locator(`cf-input[aria-label="${label}"] input`),
-    async click(name: string) {
-      const button = page.getByRole("button", { name, exact: true });
-      await button.waitFor();
-      await commit(() => button.click());
-    },
+    click: (name: string) =>
+      commit(() => page.getByRole("button", { name, exact: true }).click()),
     async reload() {
       const next = await navigate(true);
       expect(next.identity).toBe(identity);
@@ -499,7 +490,6 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           );
           const draft = page.getByLabel("Draft title", exact);
           await viewer.commit(() => draft.fill("New title"));
-          await settle(page);
           await page.locator('cf-button[aria-label="Trusted save title"]')
             .click();
           await page.getByRole("status", { name: "Saved title" })

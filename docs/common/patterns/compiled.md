@@ -136,6 +136,14 @@ export default pattern((s: PatternState<State>) => {
   `cf-message-input` sends `e.message` with `oncf-send`, and `cf-file` sends
   `e.files` with `oncf-files`. The compiler lists the fields if you name another
   one.
+- `cf-message-input` empties its field when it sends. If the message is refused,
+  the field gets the text back. If the person has typed something else by then,
+  the unsent text appears below the field with buttons that add or discard it.
+  If the component has left the page by then, the text is lost, so keep the
+  component mounted after a send.
+  After a long time without a connection the text also comes back when the page
+  cannot learn whether the message was stored. Sending it again can then store
+  it twice.
 - Pass each value unchanged. The compiler refuses `e.message.trim()` in the
   arrow, so compute with the value in the handler.
 - `<cf-code-editor>` sends the selected text's place with
@@ -527,7 +535,8 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing. The
+supply it. A rule does not run on a value that is missing. In a mapped list of
+instances, the test answers for each instance. The
 [counter list example](../../../patterns/examples/counter/list.tsx) stores
 references to counters in other spaces and shows which of them it cannot read.
 
@@ -1227,7 +1236,11 @@ in the draft too. To keep a value from others, declare its readers with
 A `PerUser` field that a person has not written yet reads as its default, and
 reading it stores nothing. So people can open a page that they have not used
 before, also after others have stored values. An optional wish for something in
-the home of a person without a home reads as `undefined`.
+the home of a person without a home reads as `undefined`. While the server
+cannot open the home, `isSyncing` is true for the wish. An expression that reads
+the wish shows nothing until then, and the rest of the page stays. A page with a
+list that is filtered by the wish shows nothing at all until then. An event
+whose handler reads the wish waits.
 
 A handler can read a `PerSession` list and store what it finds there, as in
 `s.count = s.lines.filter((line) => line.done).length`. The press takes the rows
@@ -2178,11 +2191,10 @@ value in `discloses`. The page ignores a press on something covered,
 transparent or cut off, or on text less than 8 pixels high, and says so. If the
 control is scrolled out of view, the page scrolls to it and asks for another
 press. A disclosed value outside of the control may be scrolled away. A change
-of a disclosed value cancels a press that has begun, and a new press counts half
-a second later. Text that the person has just typed needs no such wait. Do not disclose a value
-that changes all the time, and do not place a sticky header or a badge over a
-disclosed value. Text that is not disclosed, such as a count of votes, can change
-at any time.
+of a disclosed value cancels a press that has begun, and a new press counts at
+once. Do not disclose a value that changes all the time, and do not place a
+sticky header or a badge over a disclosed value. Text that is not disclosed,
+such as a count of votes, can change at any time.
 
 A disclosed value that ends in an ellipsis is cut off, so no press on its
 control counts. `cf-chip` shortens a label over 200 pixels, `cf-list-item`

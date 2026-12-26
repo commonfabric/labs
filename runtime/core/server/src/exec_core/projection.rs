@@ -887,12 +887,8 @@ impl Read<'_> {
                     Ok(provider) => provider,
                     Err(_) => return Ok(Err(Refusal::Refused)),
                 };
-                let mut scoped;
-                if !provider.deferred.is_empty() {
-                    scoped = evaluator.world.clone();
-                    scoped.deferred.extend_from_slice(&provider.deferred);
-                    evaluator.world = &scoped;
-                }
+                let scoped = provider.scope(evaluator.world);
+                evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
                 // The template walk returns only evaluator refusals. Carry a
@@ -1150,7 +1146,17 @@ impl Read<'_> {
                         })
                 })
             {
-                return Err(Box::new(roots::WishRefused));
+                // Another wish of the view can be the one that waits. What the
+                // view lacks is known only once every home can be read.
+                let waits = counters
+                    .refused_wish
+                    .iter()
+                    .chain(&demand.wishes)
+                    .filter_map(|id| plan.inputs.get(id)?.wish.as_ref())
+                    .filter_map(|wish| world.wishes.waits(wish, &session))
+                    .map(|home| self.roots.homes.closed.retry_ms(home))
+                    .max();
+                return Err(Box::new(roots::WishRefused { waits }));
             }
             if matches!(
                 walk,
