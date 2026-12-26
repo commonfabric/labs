@@ -176,6 +176,7 @@ async function build(dir: string) {
 }
 
 type Page = Parameters<Parameters<typeof chrome>[0]>[0];
+type Locator = ReturnType<Page["locator"]>;
 
 function connectCli(binary: string, host: string, dir: string, key: string) {
   return async (...args: string[]) =>
@@ -1658,20 +1659,14 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
       ),
     ).toBeLessThanOrEqual(2);
 
-    // Shell rejection alerts and tall notices must not collapse or un-bleed a sole guest.
+    // Tall shell notices must not collapse or un-bleed a sole guest.
     const underStress = await page.evaluate(() => {
-      const main = document.querySelector(".row-shell > main")!;
-      const alert = document.createElement("p");
-      alert.setAttribute("role", "alert");
-      alert.textContent = "Action refused";
-      main.prepend(alert);
       const notices = document.querySelector(".row-shell > section")!;
       const filler = document.createElement("div");
       filler.style.height = "900px";
       notices.append(filler);
       const frame = document.querySelector("cf-iframe")!.shadowRoot!
         .querySelector("iframe")!.getBoundingClientRect();
-      alert.remove();
       filler.remove();
       return {
         width: frame.width,
@@ -2432,7 +2427,7 @@ describe("row-assets", () => {
         const alert = page.getByRole("alert");
         expect(await alert.isVisible()).toBe(true);
         expect(await alert.innerText()).toBe(
-          "Set a display name in Home to join.",
+          "The pattern says: Set a display name in Home to join.",
         );
         expect(await joinPoll.isVisible()).toBe(true);
         await open(home.instance);
@@ -2454,7 +2449,9 @@ describe("row-assets", () => {
         await input(page, "Option title").fill(title);
         await input(page, "Option title").press("Enter");
         await settled(page);
-        expect(await alert.innerText()).toBe("Option already listed.");
+        expect(await alert.innerText()).toBe(
+          "The pattern says: Option already listed.",
+        );
         expect(await input(page, "Option title").inputValue()).toBe(title);
         const beforeReceipt = await holdGestures(page);
         await page.reload();
@@ -2823,6 +2820,112 @@ it("shares Home's engine with two inline counters and retires only the removed v
     expect(await heading.isVisible()).toBe(true);
     expect(sockets).toBe(1);
     expect(clients).toEqual(["engine"]);
+  }));
+
+/**
+ * Whether the whole of `message` is in the window with nothing over it, and
+ * the contrast of its text with the surface behind it.
+ */
+function visibility(message: Locator) {
+  return message.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      box.x + box.width / 2,
+      box.y + box.height / 2,
+    );
+    const channels = (color: string) =>
+      color.match(/[\d.]+/g)!.map(Number) as [number, number, number, number?];
+    const luminance = (color: string) => {
+      const [r, g, b] = channels(color).slice(0, 3).map((value) => {
+        const part = value! / 255;
+        return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    let surface = element;
+    while (
+      surface.parentElement &&
+      channels(getComputedStyle(surface).backgroundColor)[3] === 0
+    ) surface = surface.parentElement;
+    const [dark, light] = [
+      getComputedStyle(element).color,
+      getComputedStyle(surface).backgroundColor,
+    ].map(luminance).sort((a, b) => a - b);
+    return {
+      inWindow: box.height > 0 && box.top >= 0 && box.left >= 0 &&
+        box.bottom <= innerHeight && box.right <= innerWidth,
+      uncovered: hit !== null && element.contains(hit),
+      contrast: (light + 0.05) / (dark + 0.05),
+    };
+  });
+}
+
+it("shows a refusal in the window from the end of a long page, an embedded page and an inline view", () =>
+  withPatterns(async ({ page, install, open }) => {
+    const source = "runtime/shell/test/refusal.fixture.tsx";
+    const address = await install(source, "root");
+    const other = await install(source, "root");
+    const text = "The pattern says: Only one loaf is left.";
+    const alerts = page.getByRole("alert");
+    const buy = (view: Page | Locator, count: "one" | "two") =>
+      view.getByRole("button", { name: "Buy " + count }).click();
+    const shown = async (count: number) => {
+      await alerts.nth(count - 1).waitFor({ state: "attached" });
+      expect(await page.evaluate(() => scrollY)).toBeGreaterThan(1000);
+      const messages = await alerts.all();
+      expect(messages).toHaveLength(count);
+      for (const message of messages) {
+        expect(await message.textContent()).toBe(text);
+        const { contrast, ...place } = await visibility(message);
+        expect(place).toEqual({ inWindow: true, uncovered: true });
+        expect(contrast).toBeGreaterThan(4.5);
+      }
+    };
+
+    await open(address);
+    await buy(page, "two");
+    await shown(1);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await shown(1);
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.getByRole("button", { name: "Dismiss" }).click();
+    expect(await alerts.count()).toBe(0);
+    await buy(page, "two");
+    await shown(1);
+    await buy(page, "one");
+    await alerts.waitFor({ state: "detached" });
+    await page.getByText("Sold 1", { exact: true }).waitFor();
+
+    await page.goto(
+      rowLocation(new URL(page.url()), { address, embed: true }).href,
+    );
+    await buy(page, "two");
+    await shown(1);
+
+    await open(address);
+    const main = page.locator("main");
+    const own = main.locator("cf-theme section").first();
+    await own.waitFor();
+    await main.evaluate((root, address) => {
+      const slot = document.createElement("div");
+      slot.className = "cf-inline-space";
+      slot.setAttribute("aria-label", address);
+      root.append(slot);
+    }, other);
+    const inline = main.locator(".cf-inline-space");
+    await buy(inline, "two");
+    await shown(1);
+
+    // Each view keeps its own message until one of its actions commits.
+    await buy(own, "two");
+    await shown(2);
+    await buy(own, "one");
+    // The count shows a prediction. The receipt removes the message.
+    await settled(page);
+    await own.getByText("Sold 2", { exact: true }).waitFor();
+    await shown(1);
+    await inline.evaluate((slot) => slot.remove());
+    await alerts.waitFor({ state: "detached" });
   }));
 
 /** Lets a test decide when the messages of the server reach a page. */

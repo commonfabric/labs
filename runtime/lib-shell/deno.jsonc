@@ -8,5 +8,8 @@
   "exports": {
     ".": "./src/row/mod.ts",
     "./row": "./src/row/mod.ts"
+  },
+  "imports": {
+    "happy-dom": "npm:happy-dom@^20.14.6"
   }
 }

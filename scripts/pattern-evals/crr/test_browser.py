@@ -420,15 +420,19 @@ class BrowserChecks(unittest.TestCase):
                   document.querySelector("main").insertAdjacentHTML(
                     "afterbegin", "<p role=alert>This action is not allowed by the space's policy.</p>"
                   );
+                if (location.pathname === "/notice")
+                  document.body.insertAdjacentHTML(
+                    "beforeend", "<div class=cf-notices><p role=alert>This action is not allowed by the space's policy.</p></div>"
+                  );
               });
             </script>
         """
-        plans = {case: probe() for case in ("visible", "policy", "inert", "refused")}
+        plans = {case: probe() for case in ("visible", "policy", "notice", "inert", "refused")}
         plans.update(existing=probe(expect={"text": "Zero ready"}), missing=None,
                      wrong=probe(steps=[{"action": "click", "name": "Count all"}]))
         results = self.run_chrome_cases(markup, plans)
         self.assertEqual({k: r["interaction"]["status"] for k, r in results.items()},
-                         dict(visible="verified", existing="unverified", policy="failed",
+                         dict(visible="verified", existing="unverified", policy="failed", notice="failed",
                               inert="failed", missing="unverified", refused="unverified", wrong="unverified"))
         self.assertEqual(results["refused"]["status"], "failed")
         self.assertEqual(results["refused"]["pageErrors"], [])
@@ -436,6 +440,7 @@ class BrowserChecks(unittest.TestCase):
         self.assertIn("mobile_shell_error:Pattern subscription refused", results["refused"]["errors"])
         self.assertEqual(results["existing"]["interaction"]["completed"], 0)
         self.assertIn("policy", results["policy"]["interaction"]["reason"])
+        self.assertIn("policy", results["notice"]["interaction"]["reason"])
         self.assertEqual(results["missing"]["interaction"]["completed"], 0)
 
     def test_chrome_fills_only_exact_unambiguous_component_fields(self):

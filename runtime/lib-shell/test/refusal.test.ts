@@ -5,32 +5,21 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { RefusalNotice } from "../src/row/refusal.ts";
 
-/** A page whose first element can be the message. */
+/** A window that keeps the message it shows. */
 function page() {
-  const shown: (string | null)[] = [];
-  const alert = {
-    role: "",
-    textContent: "",
-    setAttribute(_name: string, value: string) {
-      this.role = value;
-    },
-    remove() {
-      shown.length = 0;
-    },
-  };
+  const shown: string[] = [];
   const notice = new RefusalNotice({
-    prepend: ({ textContent }: Pick<Element, "textContent">) =>
-      shown.splice(0, 1, textContent),
-  }, alert);
-  return { alert, notice, shown };
+    show: (text) => void shown.splice(0, 1, text),
+    hide: () => void shown.splice(0),
+  });
+  return { notice, shown };
 }
 
 describe("RefusalNotice", () => {
-  it("shows the last message as an alert", () => {
-    const { alert, notice, shown } = page();
+  it("shows the last message", () => {
+    const { notice, shown } = page();
     notice.show("Choose a room");
     notice.show("The page changed");
-    expect(alert.role).toBe("alert");
     expect(shown).toEqual(["The page changed"]);
   });
 
@@ -91,7 +80,7 @@ describe("RefusalNotice", () => {
   it("removes the message when its view closes", () => {
     const { notice, shown } = page();
     notice.show("The page changed");
-    notice.remove();
+    notice.hide();
     expect(shown).toEqual([]);
   });
 });

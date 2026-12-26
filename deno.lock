@@ -1216,6 +1216,11 @@
           "npm:playwright-core@1.66.1"
         ]
       },
+      "runtime/lib-shell": {
+        "dependencies": [
+          "npm:happy-dom@^20.14.6"
+        ]
+      },
       "runtime/state-inspector": {
         "dependencies": [
           "jsr:@db/sqlite@0.13.0"

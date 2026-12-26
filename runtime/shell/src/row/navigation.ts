@@ -110,12 +110,11 @@ export const shellStyles = `
   ) {
     padding-block:12px
   }
-  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+  > main:not(.row-panel):not(:has(> :not(cf-theme))):has(
     > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
     > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
   ) {
     max-width:none; padding:0; flex:1 0 0; min-height:min(32rem, calc(100dvh - 58px));
-    & > p[role=alert] { padding:12px clamp(12px, 3vw, 32px) }
   }
   > main:not(.row-panel) {
     & :where(cf-iframe) { min-height:min(28rem, 65dvh) }
@@ -134,7 +133,7 @@ export const shellStyles = `
     }
     & [data-cf-sized] > cf-iframe { flex:1 1 0; min-height:0 }
   }
-  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))) {
+  > main:not(.row-panel):not(:has(> :not(cf-theme))) {
     & > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
     & > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child {
       flex:1 1 0; min-height:0
@@ -268,7 +267,7 @@ export const shellStyles = `
     > nav a:not(:first-of-type) span, > nav a:has(bdi:not(:empty)) span { display:none }
     > nav a > svg { width:19px }
     > main { padding-block:16px 32px }
-    > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+    > main:not(.row-panel):not(:has(> :not(cf-theme))):has(
       > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
       > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
     ) { padding:0; min-height:min(32rem, calc(100dvh - 54px)) }

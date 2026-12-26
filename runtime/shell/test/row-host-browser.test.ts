@@ -775,11 +775,12 @@ async function exerciseShell(
 }
 
 /** Where the installed pattern is drawn, and which pattern it is. */
-type Surface = "host" | "shell" | "links";
+type Surface = "host" | "shell" | "links" | "refusal";
 
 /** Installs the pattern and the exact script that speaks the v1 port protocol. */
 async function compiledGuest(page: Page, surface: Surface = "host") {
   const links = surface === "links";
+  const plain = links || surface === "refusal";
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = new SigningKey(seed);
   const listed = hostServer();
@@ -803,7 +804,7 @@ async function compiledGuest(page: Page, surface: Surface = "host") {
           [
             "main.tsx",
             encode(
-              links ? linkPattern : `
+              links ? linkPattern : surface === "refusal" ? refusalPattern : `
 import { guest, handler, pattern, UI, type Default, type Presence } from "@commonfabric/pattern-language";
 interface State { count: Default<number,0>; cursor:Presence<number> }
 interface Contract { inputs: {count:number}; verbs:{increment:{by:number}}; presence:{cursor:number}; self:{}; participants:{} }
@@ -849,7 +850,7 @@ addEventListener("message",function listen(event) {
 `),
           ],
         ]);
-        if (links) {
+        if (plain) {
           for (const path of [...modules.keys()]) {
             if (path !== "main.tsx") modules.delete(path);
           }
@@ -862,7 +863,7 @@ addEventListener("message",function listen(event) {
             undefined,
             { check: true, condition: { kind: "first" } },
           );
-          if (!links) {
+          if (!plain) {
             expect(preview.guests).toHaveLength(1);
             expect(preview.guests![0]).toContain("input count");
             expect(preview.guests![0]).toContain("verb increment");
@@ -914,6 +915,10 @@ addEventListener("message",function listen(event) {
         );
         if (surface === "shell") {
           await exerciseShell(page, address, url, seed);
+          return;
+        }
+        if (surface === "refusal") {
+          await exerciseRefusal(page, address);
           return;
         }
         if (links) {
@@ -1288,4 +1293,102 @@ describe("links and title", () => {
   it("T-CLIENT-31 follows released links in WebKit", {
     ignore: !playwrightInstalled("webkit"),
   }, () => webkit((page) => compiledGuest(page, "links")));
+});
+
+const refusalPattern = await Deno.readTextFile(
+  new URL("./refusal.fixture.tsx", import.meta.url),
+);
+
+/** Refuses actions of views that a scrolled host page mounts. */
+async function exerciseRefusal(page: Page, address: string) {
+  const alert = page.getByRole("alert");
+  const dismiss = page.getByRole("button", { name: "Dismiss" });
+  const buy = (id: string) =>
+    page.locator("#" + id).getByRole("button", { name: "Buy two" });
+  const mount = (id: string) =>
+    page.evaluate(([i, a]) => host.mount(i, a), [id, address]);
+  // The point where the message's text starts, and what a press there meets.
+  const place = () =>
+    alert.evaluate((message) => {
+      const { x, y } = message.getBoundingClientRect();
+      const tree = message.getRootNode() as Document | ShadowRoot;
+      return {
+        y,
+        uncovered: message.contains(tree.elementFromPoint(x + 2, y + 2)),
+      };
+    });
+
+  // The host's own rules reach neither the message nor its column.
+  await page.evaluate(() => {
+    const bar = document.createElement("header");
+    bar.style.cssText = "position:fixed; inset:0 0 auto; height:90px;" +
+      "background:Canvas; z-index:1";
+    const rules = document.createElement("style");
+    rules.textContent = ":root { scroll-padding-top:90px }" +
+      "body > div { min-height:100vh } p { display:none }";
+    document.body.append(bar);
+    document.head.append(rules);
+  });
+  await mount("first");
+  await buy("first").press("Enter");
+  await alert.waitFor();
+  expect(await page.evaluate(() => scrollY)).toBeGreaterThan(1000);
+  expect(await place()).toMatchObject({ uncovered: true });
+  const { y } = await place();
+  expect(y).toBeGreaterThanOrEqual(90);
+  expect(y).toBeLessThan(150);
+  expect(
+    await page.locator("body > .cf-notices").evaluate((e) =>
+      e.getBoundingClientRect().height
+    ),
+  ).toBeLessThan(120);
+
+  // The keyboard returns to the control that was refused.
+  await dismiss.press("Enter");
+  await alert.waitFor({ state: "detached" });
+  expect(
+    await buy("first").evaluate((button) => button === document.activeElement),
+  ).toBe(true);
+  await page.evaluate(() => host.close("first"));
+
+  // A modal dialog of the host makes the rest of the page inert. This one is
+  // in a component's shadow tree and shows the view through a slot. The
+  // view's own element has no size.
+  await page.evaluate(() => {
+    const component = document.createElement("div");
+    const dialog = document.createElement("dialog");
+    dialog.append(document.createElement("slot"));
+    component.attachShadow({ mode: "open" }).append(dialog);
+    const second = document.getElementById("second")!;
+    second.style.display = "contents";
+    component.append(second);
+    document.body.append(component);
+    dialog.showModal();
+  });
+  await mount("second");
+  await buy("second").click();
+  await alert.waitFor();
+  expect(await place()).toMatchObject({ uncovered: true });
+  await dismiss.click();
+  await alert.waitFor({ state: "detached" });
+
+  // A message goes with its view, also when the host leaves the mount open.
+  await buy("second").click();
+  await alert.waitFor();
+  await page.evaluate(() => {
+    const second = document.getElementById("second")!;
+    second.replaceWith(document.createElement("section"));
+  });
+  await alert.waitFor({ state: "detached" });
+  expect(await page.locator(".cf-notices").count()).toBe(0);
+}
+
+describe("refused action", () => {
+  it(
+    "shows the reason in the window of a scrolled host page and in its dialog",
+    {
+      ignore: noChrome,
+    },
+    () => chrome((page) => compiledGuest(page, "refusal")),
+  );
 });

@@ -388,7 +388,7 @@ describe("Compiled-row shell", () => {
       "Something changed at the same time. Look again and try once more.",
     );
     expect(refusalMessage({ class: "handler", detail: "Choose a room" })).toBe(
-      "Choose a room",
+      "The pattern says: Choose a room",
     );
     expect(refusalMessage({ class: "evidence" })).toBe(
       "The page changed before this action arrived. Check the page and try again.",

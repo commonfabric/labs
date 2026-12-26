@@ -1153,21 +1153,20 @@ describe("directory instances", { ignore: unavailable }, () => {
         const messages = page.locator(".row-messages");
         const message = messages.getByRole("alert").locator("p");
         await message.waitFor();
-        const inSight = async () => {
-          for (const own of [message, page.locator("nav a").first()]) {
-            expect(
-              await own.evaluate((element) => {
-                const { x, y, width, height } = element.getBoundingClientRect();
-                const top = document.elementFromPoint(
-                  x + width / 2,
-                  y + height / 2,
-                );
-                return element.contains(top);
-              }),
-            ).toBe(true);
-          }
+        const isOnTop = (own: ReturnType<Page["locator"]>) =>
+          own.evaluate((element) => {
+            const { x, y, width, height } = element.getBoundingClientRect();
+            const top = document.elementFromPoint(
+              x + width / 2,
+              y + height / 2,
+            );
+            return element.contains(top);
+          });
+        const nav = page.locator("nav a").first();
+        const inSight = async (shown: ReturnType<Page["locator"]>) => {
+          for (const own of [shown, nav]) expect(await isOnTop(own)).toBe(true);
         };
-        await inSight();
+        await inSight(message);
         expect(await page.evaluate(() => scrollY)).toBe(0);
         const scrolled = await page.evaluate(() => {
           document.querySelector<HTMLElement>(".row-shell > main")!.style
@@ -1176,7 +1175,7 @@ describe("directory instances", { ignore: unavailable }, () => {
           return scrollY;
         });
         expect(scrolled).toBe(1000);
-        await inSight();
+        await inSight(message);
         // While a notice hides the page, a message stands beside it.
         const hidden = await page.evaluate(() => {
           const notice = document.createElement("section");
@@ -1190,6 +1189,11 @@ describe("directory instances", { ignore: unavailable }, () => {
         expect(hidden).toBe(true);
         await messages.getByRole("button", { name: "Dismiss" }).click();
         await message.waitFor({ state: "detached" });
+        await page.getByRole("button", { name: "cover" }).press("Enter");
+        const refusal = page.getByRole("alert");
+        await refusal.waitFor();
+        expect(await refusal.innerText()).toBe("The pattern says: Not today");
+        await inSight(refusal);
       },
     );
   });
