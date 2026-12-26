@@ -25,6 +25,13 @@ commonfabric_core_oplib::select_build! {
     }
 }
 
+// Membership only. The index accepts unsorted insertions and never supplies
+// the order in which values or their labels are visited.
+#[cfg(target_arch = "wasm32")]
+pub(crate) use commonfabric_core_kernel::index::Seen;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::collections::BTreeSet as Seen;
+
 pub mod collaborative;
 mod value;
 mod withheld;

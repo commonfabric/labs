@@ -112,7 +112,7 @@ impl QueryOutput {
         let Value::Array(items) = &*array.value else {
             return None;
         };
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = crate::runtime::Seen::default();
         let rows = items
             .iter()
             .enumerate()
@@ -1663,7 +1663,7 @@ impl Read<'_, '_> {
                     .listing_reads
                     .get(&id)
                     .copied();
-                let mut seen = std::collections::BTreeSet::new();
+                let mut seen = crate::runtime::Seen::default();
                 let mut branch = 0;
                 for input in union_inputs(&query.nodes, sources, listing) {
                     self.charge(1)?;

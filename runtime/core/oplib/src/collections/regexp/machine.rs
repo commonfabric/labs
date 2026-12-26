@@ -7,8 +7,6 @@
 //! character, and from the assertions that hold there. Positions that agree in
 //! these three have the same row, so a long text needs few of them.
 
-use std::collections::{BTreeMap, btree_map::Entry};
-
 use super::{
     Fuel, Result,
     parser::{Assertion, Atom, ClassPart, Flags, Kind, Node, SetOp, code_point},
@@ -206,8 +204,18 @@ impl Decision {
 /// The fuel for each position of the input, whose row was computed before or not.
 const POSITION_COST: u64 = 4;
 
-/// Numbers of rows and of kinds of characters.
-type Numbers = BTreeMap<u64, u32>;
+// The scan assigns row and character numbers from the end of the input. The tables
+// only answer membership queries and never supply the order of the scan.
+crate::select_build! {
+    browser {
+        use std::collections::hash_map::Entry;
+        type Numbers = std::collections::HashMap<u64, u32>;
+    }
+    full {
+        use std::collections::btree_map::Entry;
+        type Numbers = std::collections::BTreeMap<u64, u32>;
+    }
+}
 
 /// The hash of Fowler, Noll and Vo. Two lists can have one hash, so the caller
 /// compares them, and keeps both if they differ.

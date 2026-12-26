@@ -1,7 +1,6 @@
 //! Structured single-assignment bodies and their declared observations.
 
 use super::*;
-use std::collections::BTreeSet;
 
 identifiers!(u32;
     /// A block-local slot. Parameters precede instruction results.
@@ -616,8 +615,8 @@ impl Block {
     /// The values of this block that a computation, a condition or a result
     /// needs. A value that nested blocks only receive is not used. Every value
     /// that a loop passes to its next turn is.
-    pub fn used_values(&self) -> BTreeSet<ValueId> {
-        let mut used = BTreeSet::new();
+    pub fn used_values(&self) -> PlanKeys<ValueId> {
+        let mut used = Vec::new();
         for instruction in &self.instructions {
             let mut nested = |arguments: &[ValueId], body: &Block| {
                 let inner = body.used_values();
@@ -635,7 +634,7 @@ impl Block {
                 Operation::If { condition, yes, no } => {
                     nested(&yes.arguments, &yes.body);
                     nested(&no.arguments, &no.body);
-                    used.insert(*condition);
+                    used.push(*condition);
                 }
                 Operation::Switch {
                     value,
@@ -645,26 +644,26 @@ impl Block {
                     for arm in arms.values().chain(default.as_deref()) {
                         nested(&arm.arguments, &arm.body);
                     }
-                    used.insert(*value);
+                    used.push(*value);
                 }
                 operation => operation.clone().visit_operands(|id| {
-                    used.insert(*id);
+                    used.push(*id);
                 }),
             }
         }
         match &self.exit {
             Exit::Yield { value } | Exit::Return { value } => used.extend(value),
             Exit::Fault { reason } => {
-                used.insert(*reason);
+                used.push(*reason);
             }
             Exit::Branch { target } => used.extend(&target.arguments),
             Exit::BranchIf { condition, yes, no } => {
-                used.insert(*condition);
+                used.push(*condition);
                 used.extend(yes.arguments.iter().chain(&no.arguments));
             }
             Exit::InvalidValue => {}
         }
-        used
+        used.into_iter().collect()
     }
 
     pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {
@@ -756,7 +755,7 @@ impl ExecutablePlan {
     /// Reports whether a type holds an instance reference at any depth, of
     /// one contract or of any.
     pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = super::map::Visited::new();
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {
             if !seen.insert(ty) {
