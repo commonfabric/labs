@@ -5886,6 +5886,7 @@ impl super::Worker {
         event: &BranchEvent,
         branch: u64,
         generation: u64,
+        settings: &CreationPolicy,
     ) -> Result<EventOutcome, AdminError> {
         use commonfabric_core_exec::space_instance::role;
         let invalid = binding::Error::Format("Invalid branch application input");
@@ -6045,23 +6046,29 @@ impl super::Worker {
             application: self,
             generation,
         };
-        let prepared = execution
-            .run(
-                Input::Verb(
-                    peer,
-                    &message,
-                    required,
-                    Origin::Replay {
-                        signer: signing_key,
-                        delegate: event.provenance.as_ref().map(|p| p.delegate),
-                    },
-                ),
-                &installed,
-                instance,
-                handler,
-                &queued,
-                &self.effects,
-            )
+        // A branch accepts no evidence of a review, so a merge has none either.
+        let needs_review = settings.requires_review(installed.hash, &installed.plan, handler);
+        let prepared = (!needs_review)
+            .then_some(())
+            .ok_or(ReasonClass::Evidence)
+            .and_then(|()| {
+                execution.run(
+                    Input::Verb(
+                        peer,
+                        &message,
+                        required,
+                        Origin::Replay {
+                            signer: signing_key,
+                            delegate: event.provenance.as_ref().map(|p| p.delegate),
+                        },
+                    ),
+                    &installed,
+                    instance,
+                    handler,
+                    &queued,
+                    &self.effects,
+                )
+            })
             .unwrap_or_else(|class| {
                 (
                     EventOverlay::new(invocation(

@@ -5726,6 +5726,72 @@ export const Page=pattern((s:PatternState<State>)=>({
 }));
 "#;
 
+// CLIENT-70 and LIFE-23. A branch cannot take the evidence of a reviewed press. It
+// refuses a verb that needs one and keeps the event. The merge refuses it too, and
+// still runs the verb that needs no review.
+#[tokio::test]
+async fn a_merge_does_not_skip_the_review_that_a_verb_needs() {
+    let source = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={items:Default<{title:string}[],[]>};
+const save=handler<void,State>((_,s)=>{s.items.push({title:"saved"});});
+const note=handler<void,State>((_,s)=>{s.items.push({title:"noted"});});
+export const Page=pattern((s:PatternState<State>)=>({save:save(s),note:note(s),titles:s.items.map(i=>i.title)}));
+"#;
+    let (dir, server, mut owner, [space, ..]) = three_spaces().await;
+    let lock = pattern(&mut owner, space, CONFIRMED, 1).await;
+    let board = instance(&mut owner, space, &lock, 2, &[]).await;
+    let last = lock.views.active["entry#Page.last"];
+    let lock = pattern(&mut owner, space, source, 3).await;
+    let app = instance(&mut owner, space, &lock, 4, &[]).await;
+    let titles = lock.views.active["entry#Page.titles"];
+    let listed = (
+        describe_app(&mut owner, app).await.plan_hash.0,
+        lock.exports.active["verb:entry#Page.save"],
+    );
+    server.stop().await;
+    list_reviewed(dir.path(), &[listed]);
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+
+    let data = sharded_path(&dir.path().join("spaces/data"), space.0);
+    let read = commonfabric_core_store::binding::ParkedRead::open(data.join("space.sqlite"));
+    let at = one(read.unwrap().head().batch.to_le_bytes());
+    let fork = invoke(&mut owner, event(space, 5, SpaceVerbId::Branch, at, None)).await;
+    let Value::Bytes(id) = result(&fork).clone() else {
+        panic!("{fork:?}")
+    };
+    let branch = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+    let review = Some(ReasonClass::Evidence);
+    let steps = [
+        (app, "save", review),
+        (board, "sign", review),
+        (app, "note", None),
+    ];
+    for (n, (target, verb, expected)) in (6..).zip(steps) {
+        let press = unit_event(&mut owner, target, verb, n).await;
+        let press = ClientMessage::Event(press).encode_scoped(Some(branch));
+        let reply = exchange(&mut owner, press.unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&reply).unwrap();
+        assert_eq!(
+            refused(&reply.outcomes[0].kind),
+            expected,
+            "{verb}: {reply:?}"
+        );
+    }
+    let merge = event(space, 10, SpaceVerbId::Merge, one(id), None);
+    let merged = invoke(&mut owner, merge).await;
+    assert_merge(result(&merged), &steps.map(|(_, _, expected)| expected));
+    let shown = rows(&mut owner, app, titles, None).await;
+    assert!(
+        holds(&shown, "noted") && !holds(&shown, "saved"),
+        "{shown:?}"
+    );
+    let shown = rows(&mut owner, board, last, None).await;
+    assert_value(&shown, text("none"));
+    server.stop().await;
+}
+
 // T-LABEL-38. A field that only a reviewed press may write keeps its value when
 // a page in the same space calls the verb that writes it. A call that does not
 // write that field commits.
