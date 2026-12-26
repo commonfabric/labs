@@ -186,24 +186,12 @@ pub(super) fn evaluate(
     counts.refused_wish = None;
     counts.waiting = false;
     counts.clearance_denied = false;
-    let mut read = Read {
-        evaluator,
-        observation: branch.clone(),
-        shared: branch,
-        labels,
-        counts,
-        fuel: Fuel::new(budget),
-        budget,
-        queries: Vec::new(),
-        #[cfg(not(target_arch = "wasm32"))]
-        grouped_counts,
-        display,
-        #[cfg(not(target_arch = "wasm32"))]
-        omitted_fuel: 0,
-        row_bytes: 0,
-        unavailable: Vec::new(),
-        positions: Default::default(),
-    };
+    let mut read = Read::new(evaluator, branch, labels, budget, counts);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        read.grouped_counts = grouped_counts;
+    }
+    read.display = display;
     let result = read.query(query, arguments);
     // VIEW-8 includes the first refusal and its observation. Check headroom
     // after the final projection, whose cost depends on the returned rows.
@@ -300,22 +288,10 @@ impl Evaluator<'_> {
                 return None;
             }
         }
-        let mut read = Read {
-            evaluator: self,
-            observation: labels.public(),
-            shared: labels.public(),
-            labels,
-            counts: &mut EvalCounters::default(),
-            fuel: Fuel::new(budget),
-            budget,
-            queries: vec![id],
-            grouped_counts: None,
-            display: Some((view, display)),
-            omitted_fuel: 0,
-            row_bytes: 0,
-            unavailable: Vec::new(),
-            positions: Default::default(),
-        };
+        let mut counts = EvalCounters::default();
+        let mut read = Read::new(self, labels.public(), labels, budget, &mut counts);
+        read.queries.push(id);
+        read.display = Some((view, display));
         let (params, _) = read.parameters(id, query, arguments).ok()?;
         read.window_prefix(id, &params)
     }
@@ -337,12 +313,17 @@ struct Read<'a, 'b> {
     evaluator: &'a Evaluator<'a>,
     labels: &'b mut LabelDictionary,
     counts: &'b mut EvalCounters,
-    /// Labels everything read so far. The result's length, its order, and a
-    /// refusal depend on all of it.
+    /// Labels what the current node depends on: what was read for it and for
+    /// the nodes whose rows it takes. After a query it labels everything read,
+    /// which the result as a whole and a refusal depend on.
     observation: TimedLabel,
     /// Labels the part of `observation` that every later row depends on. What
     /// was read for one row alone is only in that row's label (LABEL-118).
     shared: TimedLabel,
+    /// `observation` and `shared` of the nodes before the current one.
+    nodes: Vec<[TimedLabel; 2]>,
+    /// Labels everything that the current query has read for those nodes.
+    seen: TimedLabel,
     fuel: Fuel,
     budget: u64,
     queries: Vec<QueryId>,
@@ -372,6 +353,38 @@ struct Unavailable {
     path: Vec<FieldId>,
     ty: TypeId,
     reason: Datum,
+}
+
+impl<'a, 'b> Read<'a, 'b> {
+    /// Starts to read under `label`, on which everything depends.
+    fn new(
+        evaluator: &'a Evaluator<'a>,
+        label: TimedLabel,
+        labels: &'b mut LabelDictionary,
+        budget: u64,
+        counts: &'b mut EvalCounters,
+    ) -> Self {
+        Self {
+            evaluator,
+            labels,
+            counts,
+            observation: label.clone(),
+            shared: label.clone(),
+            nodes: Vec::new(),
+            seen: label,
+            fuel: Fuel::new(budget),
+            budget,
+            queries: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            grouped_counts: None,
+            display: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            omitted_fuel: 0,
+            row_bytes: 0,
+            unavailable: Vec::new(),
+            positions: Default::default(),
+        }
+    }
 }
 
 impl Read<'_, '_> {
@@ -506,7 +519,12 @@ impl Read<'_, '_> {
         }
         self.queries.push(id);
         let parent = std::mem::take(&mut self.unavailable);
+        let nodes = std::mem::take(&mut self.nodes);
+        let seen = std::mem::replace(&mut self.seen, self.observation.clone());
         let result = self.graph(id, arguments);
+        self.observation = cfc::join(self.labels, &self.seen, &self.observation)?;
+        self.seen = seen;
+        self.nodes = nodes;
         self.unavailable = parent;
         self.queries.pop();
         result
@@ -1027,6 +1045,7 @@ impl Read<'_, '_> {
         let mask = _mask;
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
+        let before = [self.observation.clone(), self.shared.clone()];
         let mut demand = node_uses(query);
         #[cfg(not(target_arch = "wasm32"))]
         for scan in mask.scans {
@@ -1158,6 +1177,7 @@ impl Read<'_, '_> {
             }
         }
         let mut filtered: Option<Rows> = None;
+        self.nodes = vec![[self.observation.clone(), self.shared.clone()]; results.len()];
         for (i, node) in query
             .nodes
             .iter()
@@ -1165,6 +1185,7 @@ impl Read<'_, '_> {
             .take(end + 1)
             .skip(results.len())
         {
+            self.enter(node, i, &before)?;
             let usage = &demand[i];
             // The first match depends on every row before it, also on those that
             // an earlier step rejected.
@@ -1318,6 +1339,41 @@ impl Read<'_, '_> {
             }
         }
         Ok((rows, crate::table(cursors)))
+    }
+
+    /// Starts node `i`, which depends on what was read before the graph and on
+    /// the nodes whose rows it takes. A list that only its function reads has
+    /// a label of its own (LABEL-118).
+    fn enter(
+        &mut self,
+        node: &QueryNode,
+        i: usize,
+        before: &[TimedLabel; 2],
+    ) -> Result<(), Refusal> {
+        self.seen = cfc::join(self.labels, &self.seen, &self.observation)?;
+        if self.nodes.len() < i {
+            let label = [self.observation.clone(), self.shared.clone()];
+            self.nodes.push(label);
+        }
+        let mut label = before.clone();
+        let mut result = Ok(());
+        let mut depend = |edge: &QueryEdge| {
+            for (part, of) in label.iter_mut().zip(&self.nodes[edge.node.0 as usize]) {
+                match cfc::join(self.labels, part, of) {
+                    Ok(joined) => *part = joined,
+                    Err(refusal) => result = Err(refusal),
+                }
+            }
+        };
+        match &node.operator {
+            Operator::Project { from, .. } => depend(from),
+            Operator::Apply { function, .. } | Operator::ApplyWithArguments { function, .. }
+                if self.evaluator.plan.literal_length(*function).is_some() => {}
+            operator => operator.visit_inputs(depend),
+        }
+        result?;
+        [self.observation, self.shared] = label;
+        Ok(())
     }
 
     /// Keeps host reason scopes for verified consumers without explicit guard operands.
@@ -1762,7 +1818,6 @@ impl Read<'_, '_> {
         #[cfg(not(target_arch = "wasm32"))] display_reads: Option<Rc<crate::runtime::DisplayReads>>,
     ) -> Result<Rows, Refusal> {
         let mut output = Vec::new();
-        let mut later = None;
         let (args, mut checked, inputs) = match operator {
             Operator::Project {
                 function,
@@ -1774,7 +1829,6 @@ impl Read<'_, '_> {
                 let (fixed, shared) = QueryArgument::split_shared(arguments);
                 let mut guarded = self.append_arguments(&mut args, fixed, params)?;
                 if !input.is_empty() && !shared.is_empty() {
-                    later = Some(self.shared.clone());
                     self.append_shared(&mut args, shared, &mut guarded, &mut inputs)?;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1823,13 +1877,6 @@ impl Read<'_, '_> {
             } else if !output.is_empty() {
                 break;
             }
-        }
-        // The rows of this operator depend on the values they share. The rows
-        // of a later one do not, unless a first match let them through.
-        if let Some(later) = later
-            && !first
-        {
-            self.shared = later;
         }
         Ok(output)
     }
@@ -2011,7 +2058,8 @@ impl Read<'_, '_> {
             } else {
                 crate::map_vec(rows, |row| row.record.clone())
             };
-            args.push(Datum::new(Value::Array(items), self.observation.clone()));
+            let [label, _] = &self.nodes[source.node.0 as usize];
+            args.push(Datum::new(Value::Array(items), label.clone()));
         }
         Ok((args, inputs))
     }
@@ -2052,7 +2100,8 @@ impl Read<'_, '_> {
             handed: Some(handed.clone()),
             ..inputs.clone()
         };
-        self.call_observed(*function, args.clone(), checked, calculation)?;
+        // Each value has the label of what it was computed from.
+        self.for_row(|read| read.call_observed(*function, args.clone(), checked, calculation))?;
         let values = handed.0.take();
         for argument in shared {
             let QueryArgument::Shared { field, .. } = argument else {
@@ -3454,33 +3503,6 @@ impl Evaluator<'_> {
         Ok(crate::table(params))
     }
 
-    fn window_read<'a, 'b>(
-        &'a self,
-        output: &QueryOutput,
-        labels: &'b mut LabelDictionary,
-        fuel: u64,
-        counters: &'b mut EvalCounters,
-    ) -> Read<'a, 'b> {
-        Read {
-            evaluator: self,
-            observation: output.existence.clone(),
-            shared: output.existence.clone(),
-            labels,
-            counts: counters,
-            fuel: Fuel::new(fuel),
-            budget: fuel,
-            queries: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            grouped_counts: None,
-            display: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            omitted_fuel: 0,
-            row_bytes: 0,
-            unavailable: Vec::new(),
-            positions: Default::default(),
-        }
-    }
-
     /// Checks the row bound before exposing an explicit window. The sender
     /// has already applied the offset and cursor.
     pub(crate) fn delivered_window(
@@ -3501,7 +3523,7 @@ impl Evaluator<'_> {
         };
         let output = counters.delivered(output)?;
         let params = self.window_parameters(query, window, caller, labels, true)?;
-        let mut read = self.window_read(output, labels, fuel, counters);
+        let mut read = Read::new(self, output.existence.clone(), labels, fuel, counters);
         let bounds = read.window_bounds(window, &params, None);
         read.label_failure()?;
         let (_, count) = bounds?;
@@ -3545,7 +3567,7 @@ impl Evaluator<'_> {
     ) -> Result<QueryOutput, Refusal> {
         let params = self.window_parameters(query, window, caller, labels, false)?;
         counters.unavailable = None;
-        let mut read = self.window_read(output, labels, fuel, counters);
+        let mut read = Read::new(self, output.existence.clone(), labels, fuel, counters);
         let rows = read.window(&output.rows, window, &params, None);
         read.label_failure()?;
         let mut rows = rows?;

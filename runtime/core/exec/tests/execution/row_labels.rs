@@ -77,7 +77,11 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     pub fn relation(&self) -> RelationId {
-        RelationId(self.lock.relations.active["entry#Work.tasks"])
+        self.collection("tasks")
+    }
+
+    pub(super) fn collection(&self, name: &str) -> RelationId {
+        RelationId(self.lock.relations.active[format!("entry#Work.{name}").as_str()])
     }
 
     /// The query of the list. A request in the list has views of its own.
@@ -226,6 +230,18 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         commonfabric_core_exec::availability::Outcome<QueryOutput>,
         u64,
     ) {
+        let (output, counts) = self.view_within(1_000_000);
+        (output, counts.fuel_used)
+    }
+
+    /// Reads the view with this much fuel.
+    pub(super) fn view_within(
+        &mut self,
+        fuel: u64,
+    ) -> (
+        commonfabric_core_exec::availability::Outcome<QueryOutput>,
+        EvalCounters,
+    ) {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -243,8 +259,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &bindings,
             &authority,
         )
-        .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
-        (output, counts.fuel_used)
+        .available_query(query, &[], &mut self.labels, fuel, &mut counts);
+        (output, counts)
     }
 
     /// The value of the first column of a pattern without a list, with the label

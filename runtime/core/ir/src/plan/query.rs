@@ -788,7 +788,7 @@ impl ExecutablePlan {
             .collect()
     }
 
-    /// The number of elements of a function that returns an array literal.
+    /// The number of elements of a function that always returns an array literal.
     pub fn literal_length(&self, function: FunctionId) -> Option<usize> {
         let body = &self.functions.get(function.0 as usize)?.body;
         let last = body.instructions.last()?;
@@ -797,7 +797,11 @@ impl ExecutablePlan {
         let value = ValueId(value.checked_sub(1)? as u32);
         match &last.operation {
             Operation::ArrayNew { elements }
-                if body.exit == Exit::Return { value: Some(value) } =>
+                if body.exit == Exit::Return { value: Some(value) }
+                    && !body
+                        .instructions
+                        .iter()
+                        .any(|i| i.operation.may_leave_block()) =>
             {
                 Some(elements.len())
             }

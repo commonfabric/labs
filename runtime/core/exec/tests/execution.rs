@@ -6644,6 +6644,9 @@ mod derived_requests;
 mod handler_admission;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/private_totals.rs"]
+mod private_totals;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/public_first.rs"]
 mod public_first;
 
