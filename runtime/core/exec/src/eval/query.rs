@@ -488,6 +488,8 @@ impl Read<'_, '_> {
         Ok(())
     }
 
+    /// Reads a value that decides something as a whole, as a key does. Its label is
+    /// that of everything in it (LABEL-117).
     fn value(&mut self, value: &Datum) -> Result<(), Refusal> {
         if !cfc::readable(value, self.evaluator.session.clearance(), self.labels)
             .map_err(|_| Refusal::Refused)?
@@ -496,7 +498,8 @@ impl Read<'_, '_> {
             return Err(cfc::Cause::Clearance.refused());
         }
         self.complete(value)?;
-        self.observe(&value.label)
+        let label = value.joined_label(self.labels);
+        self.observe(&label.map_err(|_| Refusal::Refused)?)
     }
 
     fn query(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
