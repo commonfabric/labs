@@ -1123,6 +1123,16 @@ impl<'a> Lower<'a, '_> {
                 indexes.insert(index, IndexDef::Ordered { keys });
                 index
             });
+            // An older verifier refuses a declared read of a window whose
+            // rows are mapped before the view draws them. The server finds
+            // the index without it.
+            let nodes = &self.plan.queries[&id].nodes;
+            if let [.., before, last] = nodes.as_slice()
+                && matches!(before.operator, Operator::Map { .. })
+                && matches!(last.operator, Operator::Project { .. })
+            {
+                continue;
+            }
             self.plan
                 .interface
                 .index_reads

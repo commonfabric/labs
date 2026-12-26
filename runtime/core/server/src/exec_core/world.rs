@@ -170,17 +170,20 @@ pub(super) fn load(store: &Store) -> HostResult<MemoryImage> {
     Ok(MemoryImage::new(store.read(|s| s.image_positions())?))
 }
 
-/// Promotes only relations required by the verified read or write set.
+/// Promotes the relations of a verified read or write set, and those that their
+/// rows can reference.
 pub(super) fn promote(
     dependencies: &engine::Dependencies,
     image: &mut MemoryImage,
     store: &Store,
     plan: &ExecutablePlan,
-    relations: BTreeSet<RelationId>,
+    mut relations: BTreeSet<RelationId>,
 ) -> HostResult<()> {
+    demand::include_targets(plan, &mut relations);
     promote_with(dependencies, image, store, plan, relations, None, None).map(|_| ())
 }
 
+/// Promotes exactly these relations and returns the work of it.
 pub(super) fn promote_counted(
     dependencies: &engine::Dependencies,
     image: &mut MemoryImage,
@@ -219,7 +222,6 @@ pub(super) fn promote_with(
     hydration: Option<Hydration<'_, '_>>,
     mut record: Option<&mut binding::Work>,
 ) -> HostResult<Option<Output>> {
-    demand::include_targets(plan, &mut relations);
     relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
     if relations.is_empty() {
         return Ok(None);
