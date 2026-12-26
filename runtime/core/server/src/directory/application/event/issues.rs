@@ -372,6 +372,8 @@ impl Live {
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
             let ended = target.handler == RESTRICTED_SCAN && writer.session.is_none();
+            let depth = kept.as_ref().map_or(0, |scan| scan.depth);
+            let kept_until = kept.as_ref().map(|scan| scan.deadline);
             let retained = kept.filter(|scan| !scan.again).map(|scan| scan.failed);
             let mut scan = LocalScan {
                 batch,
@@ -384,7 +386,7 @@ impl Live {
                 held,
                 retained,
                 deferred: Default::default(),
-                depth: 0,
+                depth,
                 again: false,
                 homes: Default::default(),
                 due: None,
@@ -413,7 +415,28 @@ impl Live {
             let mut deadline = None;
             let mut waiting = BTreeSet::new();
             if !admitted && !scan.held.is_empty() {
-                let calls = restore::held_calls(self.core.store().path(), &scan.held)?;
+                let path = self.core.store().path();
+                let calls = restore::held_calls(path, &scan.held)?;
+                // If the server stops between a refusal and the evaluation below,
+                // the calls of the creator still have to read the error.
+                if let Some(deadline) = kept_until
+                    && scan.retained.is_some()
+                    && !calls.is_empty()
+                {
+                    let pins = restore::issue_pins(path, &calls)?;
+                    let depths = pins.iter().flatten().map(|pin| pin.depth.max(1));
+                    let interrupted = DeferredScan {
+                        writer: scan.writer.clone(),
+                        deadline,
+                        targets: scan.held.clone(),
+                        failed: scan.failed.clone(),
+                        again: true,
+                        homes: Default::default(),
+                        due: None,
+                        depth: depths.max().unwrap_or(0),
+                    };
+                    restore::defer_scan(path, ingress, &interrupted)?;
+                }
                 let refusals;
                 (self, refusals) =
                     self.refuse_issues(&scan.writer, None, calls, |_| false, settings)?;
@@ -433,7 +456,7 @@ impl Live {
                     scan.held.clear();
                     scan.unseen.clear();
                     scan.failed.clear();
-                    scan.depth = refusals.depth;
+                    scan.depth = scan.depth.max(refusals.depth);
                 }
             }
             let mut outcome = match &installed {
@@ -485,6 +508,7 @@ impl Live {
                         again: scan.again,
                         homes: scan.homes,
                         due: scan.due,
+                        depth: scan.depth,
                     },
                 )?;
                 self.application.issue_deadlines.insert(ingress, deadline);
@@ -601,11 +625,11 @@ impl Live {
         Ok(false)
     }
 
-    /// Whether the rules of `remote` also run for a later change, which finds
-    /// the same events. The creator's events that `remote` holds pass to it.
-    fn superseded(&self, remote: &Option<Remote<'_>>) -> HostResult<bool> {
+    /// Whether the rules of `cause` also run for a later change, which finds
+    /// the same events. The creator's events that `cause` holds pass to it.
+    fn superseded(&self, cause: Option<&PendingRule>) -> HostResult<bool> {
         let directory = self.application.directory.upgrade();
-        let (Some(Remote { cause, .. }), Some(directory)) = (remote, directory) else {
+        let (Some(cause), Some(directory)) = (cause, directory) else {
             return Ok(false);
         };
         directory.catalog.superseded(cause)
@@ -635,12 +659,16 @@ struct Remote<'a> {
     /// The other spaces that the rules have to read and that had no turn to
     /// give. The rules that need them have not run.
     busy: &'a mut BTreeSet<SpaceId>,
+    /// See [`Evaluated::opens`].
+    opens: &'a mut Option<u64>,
 }
 
 /// What an evaluation for a change of another space left.
 struct Evaluated {
     /// When the allowance renews for which an event waits.
     retry: Option<u64>,
+    /// When to try the rules again that wait for a Home.
+    opens: Option<u64>,
     /// The spaces for whose turns a rule waits.
     busy: BTreeSet<SpaceId>,
     /// The instances whose rules wait for a plan that this build accepts.
@@ -656,7 +684,7 @@ impl Live {
     /// space that has no turn to give, the rule waits, and the result names the
     /// space (VIEW-95). Otherwise this then refuses events that will not be sent, as
     /// far as the allowance permits, and evaluates the rules again, which can read
-    /// the errors.
+    /// the errors. A refusal does not wait for a Home that other rules need.
     pub(in crate::directory) fn fire_space_issues(
         mut self,
         cause: &PendingRule,
@@ -669,6 +697,7 @@ impl Live {
         (self, evaluated) = self.evaluate_cause(cause, peer, current, held, settings)?;
         let Evaluated {
             mut retry,
+            mut opens,
             mut busy,
             mut waiting,
             unrun,
@@ -679,6 +708,7 @@ impl Live {
         let time = self.issue_time()?;
         if !busy.is_empty() || retry.is_some_and(|at| i64::try_from(at).is_ok_and(|at| at <= time))
         {
+            let retry = retry.into_iter().chain(opens).min();
             return Ok((self, retry.map(RuleRetry::At), busy));
         }
         let path = self.core.store().path();
@@ -686,6 +716,12 @@ impl Live {
         let earlier = replaced.iter().copied().collect::<HashSet<_>>();
         let mut left = if retry.is_some() {
             replaced
+        } else if opens.is_some() {
+            // The person of the change can still send the others.
+            let mut held = self.core.store().queued_issues(cause.id)?;
+            held.retain(|target| unrun || earlier.contains(target));
+            let held = held.into_iter().map(EventTarget::encode).collect();
+            restore::held_calls(path, &held)?
         } else {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {
                 restore::release_issues(path, Holder::Cause(cause.id))?;
@@ -693,7 +729,7 @@ impl Live {
             // A newer projection may have withdrawn a deferred candidate.
             self.core.store().queued_issues(cause.id)?
         };
-        let unsent = unrun && retry.is_none() && left.is_empty();
+        let unsent = unrun && retry.is_none() && opens.is_none() && left.is_empty();
         // The events that this change made due in an instance that did not run stay.
         left.retain(|target| !waiting.contains(&target.instance) || earlier.contains(target));
         if unsent {
@@ -705,6 +741,8 @@ impl Live {
         }
         // What the refusals of earlier changes record says nothing about this one.
         let unrecorded = unrun && left.iter().all(|target| earlier.contains(target));
+        // A later change can have come since the evaluation began.
+        let current = current && !self.superseded(Some(cause))?;
         let refusals;
         let change = Some(cause.cut);
         let replaced = |target: &EventTarget| !current || earlier.contains(target);
@@ -722,15 +760,24 @@ impl Live {
             };
             let evaluated;
             (self, evaluated) = self.evaluate_cause(&after, peer, current, held, settings)?;
-            Evaluated { retry, busy, .. } = evaluated;
+            Evaluated {
+                retry,
+                opens,
+                busy,
+                ..
+            } = evaluated;
             // Another space can have its turn before this one refuses more.
             let mut queued = self.core.store().queued_issues(cause.id)?;
             queued.retain(|target| !waiting.contains(&target.instance));
-            if retry.is_none() && (unrecorded || !queued.is_empty()) {
+            if retry.is_none() && opens.is_none() && (unrecorded || !queued.is_empty()) {
                 retry = Some(refusals.deadline.unwrap_or_else(now));
             }
         }
-        let retry = retry.into_iter().chain(refusals.deadline).min();
+        let retry = retry
+            .into_iter()
+            .chain(opens)
+            .chain(refusals.deadline)
+            .min();
         let reopened = busy.is_empty() && !waiting.is_empty();
         let retry = retry
             .map(RuleRetry::At)
@@ -759,6 +806,7 @@ impl Live {
         let admitted = current && may_write;
         let mut unrun = !current;
         let mut retry = None;
+        let mut opens = None;
         let mut waiting = BTreeSet::new();
         let mut busy = BTreeSet::new();
         let mut watching = BTreeSet::new();
@@ -813,6 +861,7 @@ impl Live {
                         cause,
                         held,
                         busy: &mut busy,
+                        opens: &mut opens,
                     }),
                 ),
                 settings,
@@ -827,6 +876,7 @@ impl Live {
             self,
             Evaluated {
                 retry,
+                opens,
                 busy,
                 waiting,
                 unrun,
@@ -1361,7 +1411,7 @@ impl Live {
                     false => BTreeMap::new(),
                 };
                 if let Some(&at) = closed.values().max() {
-                    if !self.superseded(&remote)? {
+                    if !self.superseded(remote.as_ref().map(|r| r.cause))? {
                         opens = opens.into_iter().chain([at]).min();
                         if let Some(scan) = local.as_mut() {
                             scan.wait_for(&closed, instance, rule.handler);
@@ -1471,7 +1521,7 @@ impl Live {
                     continue;
                 };
                 if let Some(&at) = closed.values().max() {
-                    if !self.superseded(&remote)? {
+                    if !self.superseded(remote.as_ref().map(|r| r.cause))? {
                         opens = opens.into_iter().chain([at]).min();
                         if let Some(scan) = local.as_mut() {
                             scan.wait_for(&closed, instance, rule.handler);
@@ -1684,7 +1734,7 @@ impl Live {
                         if let Some(Remote { cause, .. }) = &remote {
                             restore::unpin_issue(self.core.store().path(), cause.id, target)?;
                         }
-                        if !self.superseded(&remote)? {
+                        if !self.superseded(remote.as_ref().map(|r| r.cause))? {
                             opens = opens.into_iter().chain(renews.max(home)).min();
                         }
                         continue;
@@ -1910,6 +1960,10 @@ impl Live {
             // sends its event, as after a failure in the first scan.
             scan.unseen
                 .retain(|key| complete.iter().any(|prefix| key.starts_with(prefix)));
+        }
+        if let Some(remote) = remote {
+            *remote.opens = (*remote.opens).into_iter().chain(opens).min();
+            return Ok((self, changed, retry));
         }
         Ok((self, changed, retry.into_iter().chain(opens).min()))
     }

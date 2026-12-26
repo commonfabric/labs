@@ -852,10 +852,10 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   or the handler reads a home that this server holds and cannot read now,
   whatever asked for the evaluation. The store keeps that the events are due, as
   it does for those over a budget (VIEW-69), and the server tries them again
-  when it next tries to open the home. Where a change of another space asked for
-  the evaluation, a space that the rule or its handler reads and that is
-  occupied with other work is not a failure either. The rule is evaluated again
-  once that space is free. If the changed space has a later change that asks for
+  when it next tries to open the home. The refusal of a held event does not wait
+  for a home. Where a change of another space asked for the evaluation, a space
+  that the rule or its handler reads and that is occupied with other work is not
+  a failure either. The rule is evaluated again once that space is free. If the changed space has a later change that asks for
   the same evaluation by the time the rule runs, the earlier one no longer sends
   an event that has the principal of a person. It is as if the later change had
   come before the evaluation began: the next evaluation that somebody who may
