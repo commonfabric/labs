@@ -1,6 +1,6 @@
 //! Installs verified instances and sequences their authenticated events.
 
-mod collaborative;
+pub(crate) mod collaborative;
 pub(crate) mod columns;
 pub mod composition;
 pub(crate) mod cursor;

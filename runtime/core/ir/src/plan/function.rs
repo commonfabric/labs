@@ -1,7 +1,6 @@
 //! Structured single-assignment bodies and their declared observations.
 
 use super::*;
-use std::collections::BTreeSet;
 
 identifiers!(u32;
     /// A block-local slot. Parameters precede instruction results.
@@ -616,8 +615,8 @@ impl Block {
     /// The values of this block that a computation, a condition or a result
     /// needs. A value that nested blocks only receive is not used. Every value
     /// that a loop passes to its next turn is.
-    pub fn used_values(&self) -> BTreeSet<ValueId> {
-        let mut used = BTreeSet::new();
+    pub fn used_values(&self) -> PlanKeys<ValueId> {
+        let mut used = Vec::new();
         for instruction in &self.instructions {
             let mut nested = |arguments: &[ValueId], body: &Block| {
                 let inner = body.used_values();
@@ -635,7 +634,7 @@ impl Block {
                 Operation::If { condition, yes, no } => {
                     nested(&yes.arguments, &yes.body);
                     nested(&no.arguments, &no.body);
-                    used.insert(*condition);
+                    used.push(*condition);
                 }
                 Operation::Switch {
                     value,
@@ -645,26 +644,26 @@ impl Block {
                     for arm in arms.values().chain(default.as_deref()) {
                         nested(&arm.arguments, &arm.body);
                     }
-                    used.insert(*value);
+                    used.push(*value);
                 }
                 operation => operation.clone().visit_operands(|id| {
-                    used.insert(*id);
+                    used.push(*id);
                 }),
             }
         }
         match &self.exit {
             Exit::Yield { value } | Exit::Return { value } => used.extend(value),
             Exit::Fault { reason } => {
-                used.insert(*reason);
+                used.push(*reason);
             }
             Exit::Branch { target } => used.extend(&target.arguments),
             Exit::BranchIf { condition, yes, no } => {
-                used.insert(*condition);
+                used.push(*condition);
                 used.extend(yes.arguments.iter().chain(&no.arguments));
             }
             Exit::InvalidValue => {}
         }
-        used
+        used.into_iter().collect()
     }
 
     /// Reads an export of the instance that a handle names, or its availability.
@@ -687,6 +686,14 @@ impl Block {
                     )
             )
         })
+    }
+
+    /// Reads anything that the instance that a handle names provides. That
+    /// includes parts of an export and whether the instance can be drawn.
+    fn reads_member(&self) -> bool {
+        self.contains_op(
+            |op| matches!(op, Operation::Library { op, .. } if op.member_parts().is_some()),
+        )
     }
 
     pub fn contains_op(&self, mut test: impl FnMut(&Operation) -> bool) -> bool {
@@ -778,7 +785,7 @@ impl ExecutablePlan {
     /// Reports whether a type holds an instance reference at any depth, of
     /// one contract or of any.
     pub fn holds_instance(&self, ty: TypeId, interface: Option<InterfaceId>) -> bool {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = super::map::Visited::new();
         let mut pending = vec![ty];
         while let Some(ty) = pending.pop() {
             if !seen.insert(ty) {
@@ -912,10 +919,34 @@ impl ExecutablePlan {
     /// instance that a row names or an input holds, or whether that export is
     /// available.
     pub fn shows_member_exports(&self, views: impl IntoIterator<Item = ViewId>) -> bool {
-        let passed = &self.interface.member_inputs;
-        if passed.is_empty() && !self.reads_member_exports() {
-            return false;
-        }
+        (!self.interface.member_inputs.is_empty() || self.reads_member_exports())
+            && self.reaches_member(
+                views,
+                |input| self.interface.member_inputs.contains_key(input),
+                Block::reads_member_export,
+            )
+    }
+
+    /// Whether one of `views`, or a view that it reads, reads anything that an
+    /// instance provides that a row names or an input holds. The viewer's role
+    /// in that instance does not count. `passed` tells the inputs that hold
+    /// such an export. Only the lock of a plan names all of them.
+    pub fn reads_through_references(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+    ) -> bool {
+        self.reaches_member(views, passed, Block::reads_member)
+    }
+
+    /// Whether `views` read an input that `passed` accepts, or reach a function
+    /// that `reads` accepts.
+    fn reaches_member(
+        &self,
+        views: impl IntoIterator<Item = ViewId>,
+        passed: impl Fn(&InputId) -> bool,
+        reads: impl Fn(&Block) -> bool,
+    ) -> bool {
         let mut shown = false;
         let mut pending = Vec::from_iter(views);
         let mut seen = PlanKeys::new();
@@ -929,7 +960,7 @@ impl ExecutablePlan {
                     for input in inputs.iter() {
                         match input {
                             ViewInput::View { view } => pending.push(*view),
-                            ViewInput::Binding { input } => shown |= passed.contains_key(input),
+                            ViewInput::Binding { input } => shown |= passed(input),
                             _ => {}
                         }
                     }
@@ -942,7 +973,7 @@ impl ExecutablePlan {
         shown
             || self.reachable(functions).is_some_and(|functions| {
                 let mut functions = functions.iter();
-                functions.any(|id| self.functions[id.0 as usize].body.reads_member_export())
+                functions.any(|id| reads(&self.functions[id.0 as usize].body))
             })
     }
 

@@ -2,7 +2,7 @@
 //! bindings as a top-level subscription. Mount identity includes the parent
 //! slot, so repeated occurrences of one instance keep separate DOM nodes.
 
-use std::cell::OnceCell;
+use std::{cell::OnceCell, sync::Arc};
 
 use super::*;
 use crate::{
@@ -396,10 +396,82 @@ struct Entry {
     instance: Id,
     plan: PlanHash,
     verbs: PlanTable<InputId, (Id, PlanHash, HandlerId)>,
+    view: ViewId,
+    changes: Arc<views::Changes>,
+    delivered: Rc<views::Delivered>,
+}
+
+/// What a paint of a part depends on, besides the part's own delivery and its
+/// place. The plans are immutable.
+pub(super) struct Basis {
+    pub session: BrowserSession,
+    pub policy: BrowserPolicy,
+}
+
+impl PartialEq for Basis {
+    /// Leaves out the parts themselves and the time, which [`Evidence`]
+    /// compares. The position counts: it moves when a policy or a grant does.
+    fn eq(&self, other: &Self) -> bool {
+        // Each field has its name here, so that a new one does not compile
+        // until it is compared or left out.
+        let Self { session, policy } = self;
+        let BrowserPolicy {
+            space_members,
+            viewer_role,
+            policy_space,
+            mounts: _,
+            undrawn: _,
+            instance,
+            targets,
+            inputs,
+            children,
+            members,
+            position,
+            time: _,
+            partition,
+            access,
+            bindings,
+            floors,
+        } = policy;
+        let new = &other.policy;
+        *session == other.session
+            && *position == new.position
+            && *partition == new.partition
+            && *instance == new.instance
+            && *policy_space == new.policy_space
+            && *viewer_role == new.viewer_role
+            && *space_members == new.space_members
+            && *access == new.access
+            && *bindings == new.bindings
+            && *floors == new.floors
+            && *targets == new.targets
+            && *inputs == new.inputs
+            && *children == new.children
+            && *members == new.members
+    }
+}
+
+/// The basis of the current paint and its second.
+pub(super) struct Evidence<'a> {
+    pub basis: Basis,
+    pub time: i64,
+    /// Whether a label or a period ended since the given second.
+    pub ended_since: &'a dyn Fn(i64) -> bool,
+}
+
+#[cfg(test)]
+impl Windows {
+    /// The data that each shown part was last computed from. A part that a
+    /// paint keeps has the same allocation as before.
+    pub fn drawn(&self) -> impl Iterator<Item = &Rc<views::Delivered>> {
+        self.entries.iter().map(|entry| &entry.delivered)
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Windows {
+    /// The evidence of the last paint, and its second.
+    painted: Option<(Rc<Basis>, i64)>,
     renderer: BrowserMounts,
     entries: Vec<Entry>,
     addresses: Vec<(u32, InstanceRef)>,
@@ -479,12 +551,23 @@ impl Windows {
         mounts: &[views::Mount],
         undrawn: &[views::Undrawn],
         confirmed: &views::Delivered,
+        evidence: Evidence,
         evaluator: &Evaluator,
         roots: &mut RenderBatch,
         labels: &mut LabelDictionary,
         counters: &mut EvalCounters,
         ids: &mut PlanTable<u32, u32>,
     ) -> Result<Vec<Command>, Refusal> {
+        let Evidence {
+            basis,
+            time,
+            ended_since,
+        } = evidence;
+        let reuse = self
+            .painted
+            .as_ref()
+            .is_some_and(|(painted, at)| **painted == basis && *at <= time && !ended_since(*at));
+        self.painted = Some((Rc::new(basis), time));
         let mut output = vec![];
         let old_texts = std::mem::take(&mut self.texts);
         let mut old = std::mem::take(&mut self.entries);
@@ -506,8 +589,7 @@ impl Windows {
             }
         }
         // Parent ordinals index the delivered mounts, including omitted subtrees
-        // and scalar slots. Only rendered views have an entry for gesture routing.
-        let mut owner_images = PlanTable::new();
+        // and scalar slots. Only rendered views have an entry in `rendered`.
         let confirmed_rows = OnceCell::new();
         let by_row = || {
             let mut rows = Confirmed::new();
@@ -605,18 +687,18 @@ impl Windows {
             else {
                 let world = World::default();
                 let nested;
-                let eval = if parent == 0 {
-                    evaluator
-                } else {
+                let eval = if let Some(entry) = owner_entry {
                     nested = Evaluator {
                         plan: &host,
                         world: &world,
-                        delivered: Some((&owner_images[&m.parent], &[])),
+                        delivered: Some((&*entry.delivered, &[])),
                         // Query IDs and their room guards belong to one plan.
                         empty_rooms: None,
                         ..*evaluator
                     };
                     &nested
+                } else {
+                    evaluator
                 };
                 // A region keeps its row, so the row that the slot names comes first.
                 let inside = owners.clone().filter(|(_, _, row)| row.id == m.row);
@@ -707,9 +789,28 @@ impl Windows {
                 }
                 _ => return Err(Refusal::InvalidInput),
             };
+            // A new arm of a region has no element for the old drawing.
+            let old_entry = (!replaced(&regions, &parent_slot.instance))
+                .then(|| {
+                    old.iter().position(|e| {
+                        e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
+                    })
+                })
+                .flatten();
+            if reuse
+                && scalar.is_none()
+                && let Some(pos) = old_entry
+                && old[pos].view == m.view
+                && Arc::ptr_eq(&old[pos].changes, &m.changes)
+            {
+                let entry = old.swap_remove(pos);
+                rendered[index] = Some(self.entries.len());
+                self.entries.push(Entry { verbs, ..entry });
+                continue;
+            }
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
-            let delivered = views::restore(&child, &image, labels)?;
+            let delivered = Rc::new(views::restore(&child, &image, labels)?);
             // The delivery does not name the space of a member of another space.
             let own = policies
                 .entry(m.plan)
@@ -754,10 +855,7 @@ impl Windows {
                 }
                 result => result?,
             };
-            let local = if let Some(pos) = old.iter().position(|e| {
-                e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
-            }) && !replaced(&regions, &parent_slot.instance)
-            {
+            let local = if let Some(pos) = old_entry {
                 old.swap_remove(pos).id
             } else {
                 self.next = self.next.checked_add(1).ok_or(Refusal::Limit)?;
@@ -788,8 +886,6 @@ impl Windows {
                     other => Command::Render(other),
                 });
             }
-            // Several hidden slots can share the same list window.
-            owner_images.insert(index as u32 + 1, delivered);
             rendered[index] = Some(self.entries.len());
             self.entries.push(Entry {
                 id: local,
@@ -797,6 +893,9 @@ impl Windows {
                 instance: m.instance,
                 plan: m.plan,
                 verbs,
+                view: m.view,
+                changes: m.changes.clone(),
+                delivered,
             });
         }
         for place in undrawn {

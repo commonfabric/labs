@@ -86,6 +86,13 @@ impl SpaceAccess {
         (for_person || role.is_some_and(Role::can_read)).then_some(Self { role })
     }
 
+    /// Limits the displayed role after establishing access to the space.
+    pub(crate) fn with_role(self, role: Option<Role>) -> Self {
+        Self {
+            role: self.role.min(role),
+        }
+    }
+
     /// The role that a pattern shows its reader. Reading for a person gives none.
     pub fn role(self) -> Option<Role> {
         self.role

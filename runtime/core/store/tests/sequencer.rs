@@ -2980,7 +2980,7 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
         .unwrap();
     drop(legacy);
     let mut store = Store::open(&path).unwrap();
-    assert!(store.space_identity().unwrap().verifies(&cause, &identity));
+    assert_eq!(mint(&store.space_identity().unwrap(), &cause), identity);
     let migrated = record(&store, 0, 2);
     assert_eq!(migrated.header.partition_positions[&7], 2);
     assert_eq!(migrated, deletion);
