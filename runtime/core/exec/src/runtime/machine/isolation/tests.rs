@@ -104,6 +104,7 @@ fn the_values_of_a_record_take_the_label_of_what_a_statement_did_not_do() {
     let functions = r#"
 const note = (text: string): void => {};
 const add = (list: string[], text: string): string => { if (text === "a") list.push("b"); return "x"; };
+const put = (list: string[], text: string): void => { list.push(text); };
 type Shown = { kept: string; list: string[]; word: string };
 "#;
     let private = Label {
@@ -139,6 +140,11 @@ type Shown = { kept: string; list: string[]; word: string };
         ),
         // The function does not go on without the text.
         ("note(text);", [false, false, false]),
+        // This call cannot end the function, and gives nothing.
+        (
+            r#"const own: string[] = []; put(own, text); note(kept); word = "v";"#,
+            [true, true, true],
+        ),
     ] {
         let whole = format!(
             r#"{functions}const whole = (text: string): Shown => {{ const kept = "k"; const list = ["a"]; let word = "w"; {statements} return {{ kept, list, word }}; }};"#

@@ -1278,7 +1278,10 @@ impl<'p> Machine<'p, '_, '_> {
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
-                    if self.isolated && instruction.result.is_none() {
+                    if self.isolated
+                        && instruction.result.is_none()
+                        && (!top.view || self.can_end(top.function, instruction)?)
+                    {
                         self.branch_on()?;
                     }
                     for (index, input) in inputs.iter().enumerate() {

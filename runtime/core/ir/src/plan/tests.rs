@@ -3224,11 +3224,14 @@ fn an_instruction_reports_whether_a_view_can_end_there() {
     let writes = Writes::of(&functions, &types, &body);
     assert!(!writes.can_end(&body.instructions[0]));
     // A loop starts with a list of its own and goes on with the received one.
-    for (kind, expected) in [(BranchKind::Continue, false), (BranchKind::Leave, true)] {
+    for (kind, given, expected) in [
+        (BranchKind::Continue, 2, false),
+        (BranchKind::Leave, 0, true),
+    ] {
         let target = Branch {
             depth: 0,
             kind,
-            arguments: vec![ValueId(1); 2],
+            arguments: vec![ValueId(1); given],
         };
         let round = Block {
             parameters: vec![TypeId(0); 2],
