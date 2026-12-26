@@ -87,7 +87,9 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
 2. **Who reads a revision:** `readable_revision` alone decides, for source,
    guest files, plans, descriptions, receipts and releases. The viewer satisfies
    the label, and an instance of the pattern is visible to them or they are an
-   owner. Everybody else gets the answer for an unknown hash.
+   owner. For a release, belonging to its audience takes the place of the
+   visible instance (FOLLOW-7). Everybody else gets the answer for an unknown
+   hash.
 3. **What a restricted revision does:** a revision is restricted if its label
    has a limit that its space does not have. Whatever such a revision writes,
    computes, sends or reports in a fault carries a clause that names the
@@ -116,10 +118,12 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    Family? Your agent read your calendar." The control that invites somebody can
    offer this too, and works without it.
 6. **A release of a pattern for the members of a space** has that space's label.
-   Another space can install it, and items 3 to 5 hold there. An update that
-   would close the pattern for somebody there is not installed, and the page
-   says why. A fork keeps the label of its original, so the same rules apply to
-   it.
+   An owner of another space can install it there if they may read the release
+   themselves. A follow reads each release as that person (FOLLOW-17 and 42), so
+   the server needs no access of its own. Items 3 to 5 then hold there for
+   everybody else. An update that would close the pattern for somebody there is
+   not installed, and the page says why. A fork keeps the label of its original,
+   so the same rules apply to it.
 7. **Source stored before labels is `Unknown`.** People and sessions without a
    limit read and save as today. A session with a limit does neither until an
    owner presses once for the whole space, on a list of its patterns that says
@@ -228,17 +232,20 @@ pub fn readable_revision(&self, viewer: &Clearance, plan: PlanHash)
    question, the history says that Ada's agent released it, and only Ada reads
    the reason. _A person notices:_ the question. +700 −100.
 10. **Publishing and following, and a release beside an invitation.** Item 6,
-    and the offer in item 5. `follow/exchange.rs` asks `readable_revision`. The
-    control that invites somebody can offer the release of change 9. It is an
-    act of its own beside the signed act of plan 10, and a person can invite
-    without it. _Tests:_ `space_admin_wire.rs`, `exec/tests/follow/`: Ada
-    invites Ben and accepts the offer, and Ben opens the pattern; without it Ben
-    is in the space, and after a later release Ben reads the pattern and its old
-    rows, of which none was written again; a space with another reader installs
-    a release for members, and that reader sees "Not shown to you"; an update
-    that would close a pattern for its reader is not installed. When change 5 of
-    plan 16 has landed, the same with Ben in a group. _A person notices:_ one
-    more line when they invite. +450 −100.
+    and the offer in item 5. `follow/exchange.rs` asks `readable_revision` for
+    the person who recorded the follow. The control that invites somebody can
+    offer the release of change 9. It is an act of its own beside the signed act
+    of plan 10, and a person can invite without it. _Tests:_
+    `space_admin_wire.rs`, `exec/tests/follow/`: Ada invites Ben and accepts the
+    offer, and Ben opens the pattern; without it Ben is in the space, and after
+    a later release Ben reads the pattern and its old rows, of which none was
+    written again; an owner who is also a member of the source installs a
+    release for members in a space with another reader, and that reader sees
+    "Not shown to you"; an owner who is no member of the source gets the answer
+    for a pattern without releases; an update that would close a pattern for its
+    reader is not installed. When change 5 of plan 16 has landed, the same with
+    Ben in a group. _A person notices:_ one more line when they invite. +450
+    −100.
 11. **A restored value keeps its author.** `Action::Restore` keeps the recorded
     evidence, joins today's limits as now, and tests that evidence against
     today's requirements. A row that does not meet them, or a statement that

@@ -145,11 +145,13 @@ on the server, from where `exec_core/composition` copies it, and `bind_space` in
 `server/src/directory` sets it. So on a space server a list with an exported
 policy is refused to everybody, also to its owner and while it is empty.
 
-_Views of the space itself:_ the members, the invitations and the history leave
-with an empty label today (`server/src/directory/views.rs`), and only the
-harness adds the right one, in `readers::govern`. From this change on, an empty
-label means everyone. So the server gives them `Space(here)`, or their readers
-if only some members may read them, and `readers::govern` goes.
+_Views of the space itself:_ the rows of the members, the invitations and the
+history leave with an empty label today (`server/src/directory/views.rs`). The
+server states their label apart from them, in the description of the space
+(`space_label`), and only the harness joins the two, in `readers::govern`. From
+this change on, an empty label means everyone. So the server puts the label on
+the rows themselves: `Space(here)`, or their readers if only some members may
+read them, and `readers::govern` goes.
 
 _Agents:_ a session with an empty read bound now reads only what everyone may
 read. So the default profile (`harness/cf-harness/src/init.rs`) names its

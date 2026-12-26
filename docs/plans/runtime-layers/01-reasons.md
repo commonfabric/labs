@@ -263,18 +263,20 @@ are left:
 - _A role that nobody has._ While no baker is named, a declaration with
   `UserRole<"baker">` closes the page for everybody, also where it says
   `AnyOf<[UserRole<"baker">, Me]>` (`resolve_roles` in `inputs.rs`, `readers` in
-  `exec/src/cfc/mod.rs`). A role without people adds no reader to its clause. A
-  clause without any reader admits nobody (`can_access` in
-  `kernel/src/decisions/mod.rs` decides so already), and withholds that value
-  alone. No code may drop such a clause, because a label without clauses is
-  public.
+  `exec/src/cfc/mod.rs`). With this change, a role without people adds no reader
+  to its clause, and the other alternatives stay: in the second declaration each
+  person reads their own value. A clause without any reader admits nobody
+  (`can_access` in `kernel/src/decisions/mod.rs` decides so already), and
+  withholds that value alone. No code may drop such a clause, because a label
+  without clauses is public.
 - _A row that is opened by its address_ reads "not found" if one field of it is
   private, or if a policy names readers through an input (`describe/space.rs`,
   `RowAccess::effective` in `exec_core.rs`). It opens, and the field says "Not
   shown to you". A row that the person may not know about stays "not found".
 
 _Tests:_ `server/tests/describe_read.rs`, `exec/tests/execution/row_labels.rs`:
-each case with two people; with an empty role list, nobody reads the value, in
+each case with two people; with an empty role list, nobody reads the value of
+the first declaration, and Ana reads hers of the second and not Ben's, in
 memory, after a restart and on another server. _A person notices:_ a new bakery
 opens before its baker is named. +300 −200. Depends on 5 and 6.
 

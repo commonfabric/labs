@@ -252,17 +252,19 @@ plan 5 lands first, `exec_core.rs` drops out.
    152, according to its announcement. The test in Chrome shows whether it works
    for a `srcdoc` frame inside the holder. WebKit has nothing equivalent, so
    there this way stays open until change 9.
-8. **A release through a call.** From change 4 of plan 2 on, each stored value
-   that leaves its space keeps `Space(S)`, and a press releases a value only to
-   a field of the pattern that drew the control. So a stored value that the
-   handler passes to a verb in another space reads "Not shown to you" there: a
-   photo from Home in a group (plan 9, change 5), or a stored list in an order.
-   With this change, the parameter of the verb carries `ReleasedByAction`, and
-   the audience is the readers that the receiving field declares, or else the
-   members of that instance's space. The release happens before `outgoing` packs
-   the argument, so no evidence travels, and the called pattern checks its own
-   fields. Until then, a statement of an agent (plan 8, change 9) releases such
-   a value and the press of its person does not.
+8. **A release through a call.** From change 4 of plan 2 on, a stored value that
+   leaves its space keeps `Space(S)` if its place declares no readers, and else
+   the readers that the place declares, and a press releases a value only to a
+   field of the pattern that drew the control. So such a value that the handler
+   passes to a verb in another space reads, for whoever is outside these limits,
+   "Not shown to you" there: a photo from Home in a group (plan 9, change 5), or
+   a stored list in an order. With this change, the parameter of the verb
+   carries `ReleasedByAction`, and the audience is the readers that the
+   receiving field declares, or else the members of that instance's space. The
+   release happens before `outgoing` packs the argument, so no evidence travels,
+   and the called pattern checks its own fields. Until then, a statement of an
+   agent (plan 8, change 9) releases such a value and the press of its person
+   does not.
 9. **Later: no lookup in WebKit.** Two ways are known there: an element `<link
    rel="preconnect">`, and a press on a link with `target="_blank"`. The host
    already begins the guest's script with a statement of its own, which removes

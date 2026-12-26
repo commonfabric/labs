@@ -219,14 +219,19 @@ Home's `protocolRuns` stay.
    - The shell keeps switching to a persona, because who signs is a matter of
      the session. Home may list the personas.
    - The shell still needs the list of spaces, `recordSpace` and `personas`. An
-     interface `Directory` in `patterns/system/` states them, and
-     `directory.ts` finds them through the type, as the harness finds `Asking`
-     (plan 7). So another pattern than Home can be the root of a person's space.
-   - Home compares its owner itself (`requireOwner` in
-     `patterns/system/home/model.ts`) and says "Home unavailable" to everybody
-     else. The declarations of its fields decide who reads what. Whoever may
-     read nothing sees "Not shown to you" in each place, and whoever may read
-     one list sees that list.
+     interface `Directory` in `patterns/system/` states them for the compiler.
+     The browser has no interfaces, so `directory.ts` compares the description
+     of the root, which names each view and verb with its types, and accepts
+     every root that has these. The harness finds `Asking` in the same way (plan
+     7). Two relation IDs of Home that `directory.ts` contains (`runs`,
+     `offers`) go: the verbs take the ID of the entry as a text. So another
+     pattern than Home can be the root of a person's space.
+   - Home compares its owner itself for what it shows (`viewer === state.owner`
+     in `patterns/system/home/main.tsx`) and says "Home unavailable" to
+     everybody else. These comparisons go. The declarations of its fields decide
+     who reads what. Whoever may read nothing sees "Not shown to you" in each
+     place, and whoever may read one list sees that list. `requireOwner` in
+     `model.ts` decides about the verbs, not about reading, and stays.
 5. **Sender.** `AdmitsSender` becomes the declaration under [Target](#target) in
    `compiler/src/types/annotations.rs`, and the plan's `owner_handlers` and
    `sender_handlers` become one table. Home's `offer` declares `"anyone"`,
