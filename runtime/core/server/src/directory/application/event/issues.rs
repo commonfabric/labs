@@ -372,8 +372,10 @@ impl Live {
             let peer = peer.filter(|p| p.session.principal == actor && p.active());
             let writer = RuleWriter::new(actor, peer);
             let ended = target.handler == RESTRICTED_SCAN && writer.session.is_none();
-            let depth = kept.as_ref().map_or(0, |scan| scan.depth);
-            let kept_until = kept.as_ref().map(|scan| scan.deadline);
+            // Other scans go on from what their events record.
+            let whole = kept.as_ref().filter(|scan| scan.again);
+            let depth = whole.map_or(0, |scan| scan.depth);
+            let kept_until = kept.as_ref().map_or_else(now, |scan| scan.deadline);
             let retained = kept.filter(|scan| !scan.again).map(|scan| scan.failed);
             let mut scan = LocalScan {
                 batch,
@@ -419,21 +421,18 @@ impl Live {
                 let calls = restore::held_calls(path, &scan.held)?;
                 // If the server stops between a refusal and the evaluation below,
                 // the calls of the creator still have to read the error.
-                if let Some(deadline) = kept_until
-                    && scan.retained.is_some()
-                    && !calls.is_empty()
-                {
+                if !calls.is_empty() {
                     let pins = restore::issue_pins(path, &calls)?;
                     let depths = pins.iter().flatten().map(|pin| pin.depth.max(1));
                     let interrupted = DeferredScan {
                         writer: scan.writer.clone(),
-                        deadline,
+                        deadline: kept_until,
                         targets: scan.held.clone(),
                         failed: scan.failed.clone(),
                         again: true,
                         homes: Default::default(),
                         due: None,
-                        depth: depths.max().unwrap_or(0),
+                        depth: depths.max().unwrap_or(0).max(scan.depth),
                     };
                     restore::defer_scan(path, ingress, &interrupted)?;
                 }
@@ -718,9 +717,15 @@ impl Live {
             replaced
         } else if opens.is_some() {
             // The person of the change can still send the others.
-            let mut held = self.core.store().queued_issues(cause.id)?;
-            held.retain(|target| unrun || earlier.contains(target));
-            let held = held.into_iter().map(EventTarget::encode).collect();
+            let mut held = BTreeSet::new();
+            for target in self.core.store().queued_issues(cause.id)? {
+                if unrun
+                    || earlier.contains(&target)
+                    || !self.reads_instance(Id::from_bytes(target.instance), cause.writer.actor)?
+                {
+                    held.insert(target.encode());
+                }
+            }
             restore::held_calls(path, &held)?
         } else {
             if !self.core.store().queued_issues(cause.id)?.is_empty() {

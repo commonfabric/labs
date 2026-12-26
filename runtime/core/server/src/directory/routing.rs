@@ -16847,6 +16847,13 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             assert_eq!(read(&turn)?, (errors.clone(), 1));
             retry_held(shared, &mut turn)?;
             assert_eq!(read(&turn)?, (errors.clone(), 2));
+            // Both calls of the creator follow a run (VIEW-70).
+            let mut rules = space.plan.rules.iter();
+            let (tell, _) = rules.find(|(_, rule)| !personal(&rule.principal)).unwrap();
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let calls = store.read(|s| s.scan_relation(space.key(tell.0)))?;
+            let depths = calls.iter().map(|call| &call.fields[&4]);
+            assert_eq!(depths.collect::<Vec<_>>(), [&Value::Int(2); 2]);
         }
         while errors.len() < 3 {
             retry_held(shared, &mut turn)?;
@@ -16869,31 +16876,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         _connection: (crate::lifecycle::Lease, DeliveryQueue),
     }
 
-    /// Runs, and a call of the creator for three tasks, whose handler reads the Home
-    /// of the creator.
-    const SIGNED_RUNS: &str = r#"
- signed:once(sign(s),s.tasks.length>2?{text:"all"}:undefined,"all").pending,
- runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))"#;
-
     impl RunsBesideHome {
-        /// The calls `calls` see the tasks, and the name that the Home offers.
-        async fn install(calls: &str) -> HostResult<Self> {
+        async fn install() -> HostResult<Self> {
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
             let (lease, creator, output) = connect(&host);
             let dir = tempfile::tempdir()?;
             let directory = open_watched(dir.path())?;
             create_seeded(&directory, &creator, 2)?;
-            let code = r#"
-import {pattern,handler,once,agent,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
-interface State {alias?:Wish<string,"home","alias">; tasks:Default<{text:string}[],[]>; signed:Default<{note:string}[],[]>}
-const one=handler<void,State>((_,s)=>{s.tasks.push({text:"one"});});
-const all=handler<void,State>((_,s)=>{for(const text of ["a","b","c"]) s.tasks.push({text});});
-const clear=handler<void,State>((_,s)=>{for(const task of s.tasks) s.tasks.remove(task);});
-const sign=handler<{text:string},State>(({text},s)=>{s.signed.push({note:`${text} by ${s.alias??"nobody"}`});});
-export const Tasks=pattern((s:PatternState<State>)=>({one:one(s),all:all(s),clear:clear(s),sign:sign(s),CALLS}));"#;
-            let code = code.replace("CALLS", calls);
+            let code = include_str!("../../tests/fixtures/runs-beside-home.tsx");
             let personal = commonfabric_core_exec::firing::personal;
-            let space = RuleSpace::install(&directory, &creator, &code, |plan| {
+            let space = RuleSpace::install(&directory, &creator, code, |plan| {
                 let mut rules = plan.rules.values_mut();
                 let run = rules.find(|rule| personal(&rule.principal)).unwrap();
                 run.budget.effects = 1;
@@ -17026,7 +17018,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({one:one(s),all:all(s),clea
     #[tokio::test]
     async fn runs_are_refused_while_their_commit_waits_for_a_closed_home() -> HostResult<()> {
         use commonfabric_core_store::schema::Value;
-        let test = RunsBesideHome::install(SIGNED_RUNS).await?;
+        let test = RunsBesideHome::install().await?;
         let shared = &test.directory.shared;
         let (lease, limited, _output) = test.limited()?;
         test.close_home(&test.creator).await;
@@ -17034,7 +17026,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({one:one(s),all:all(s),clea
         test.add_all(&mut turn, &limited)?;
         // The server has no agent, so a run that starts ends at once.
         let [started, refused] = ["policy", "session"].map(|error| Value::text(&error.into()));
-        assert_eq!(test.errors(&turn)?, [started.clone()]);
+        assert_eq!(test.errors(&turn)?, std::slice::from_ref(&started));
         drop((lease, turn));
 
         test.until(|turn| Ok(test.errors(turn)?.len() == 3)).await?;
@@ -17057,7 +17049,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({one:one(s),all:all(s),clea
     {
         use super::super::catalog::PendingRule;
         use commonfabric_core_store::schema::Value;
-        let test = RunsBesideHome::install(SIGNED_RUNS).await?;
+        let test = RunsBesideHome::install().await?;
         let (space, shared) = (&test.space, &test.directory.shared);
         let (lease, limited, _output) = test.limited()?;
         test.close_home(&test.creator).await;
@@ -17106,7 +17098,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({one:one(s),all:all(s),clea
     #[tokio::test]
     async fn recorded_runs_are_refused_when_a_stop_has_ended_their_session() -> HostResult<()> {
         use commonfabric_core_store::schema::Value;
-        let test = RunsBesideHome::install(SIGNED_RUNS).await?;
+        let test = RunsBesideHome::install().await?;
         let shared = &test.directory.shared;
         let (lease, limited, _output) = test.limited()?;
         let mut turn = test.turn().await?;
@@ -17129,9 +17121,7 @@ export const Tasks=pattern((s:PatternState<State>)=>({one:one(s),all:all(s),clea
     /// Nothing is left of the runs that have not started.
     #[tokio::test]
     async fn recorded_runs_that_are_not_due_after_a_stop_are_given_up() -> HostResult<()> {
-        let runs = "
- runs:s.tasks.map(task=>({pending:agent<string>({prompt:task.text}).pending}))";
-        let test = RunsBesideHome::install(runs).await?;
+        let test = RunsBesideHome::install().await?;
         let (space, shared) = (&test.space, &test.directory.shared);
         let mut turn = test.turn().await?;
         test.add_all(&mut turn, &test.creator)?;
