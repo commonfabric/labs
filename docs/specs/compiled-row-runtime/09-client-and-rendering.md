@@ -1003,6 +1003,12 @@ require.
   gesture is handled if the core still has its row and its control, as
   after any update that arrives just before a press.
 
+  Gestures on the applied list enter the core in the order in which the
+  person made them. A separate confirmation opens when the turn of its
+  gesture comes. Later gestures, such as text typed after it, wait until the
+  person answers or cancels it, or the connection breaks. Until then a field
+  shows the typed text.
+
   A `subscribe` says whether the client needs this change list. It asks
   only for the first view of a worker that has rendered nothing yet, and
   only where the server confirmed `first-drawing`
