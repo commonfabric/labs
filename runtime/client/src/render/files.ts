@@ -33,10 +33,22 @@ export interface FileLocation {
   readonly path?: readonly number[];
 }
 
-/** Keeps the bearer token in the authenticated host for one mounted instance. */
+/** The picture types that the server stores from an address, with extensions. */
+const PICTURES = new Map([
+  ["image/gif", ".gif"],
+  ["image/jpeg", ".jpg"],
+  ["image/png", ".png"],
+  ["image/webp", ".webp"],
+]);
+
+/**
+ * Keeps the bearer token in the authenticated host for one mounted instance.
+ * Each request, and each repeat of one, carries what `token` returns then. A
+ * view can move to a new session, and the server refuses the old one's token.
+ */
 export function fileSession(
   base: URL,
-  token: string,
+  token: () => string,
   space: string,
   instance: string,
 ) {
@@ -50,7 +62,7 @@ export function fileSession(
     fetch(new URL(path, origin), {
       method: "POST",
       headers: {
-        "Authorization": "Bearer " + token,
+        "Authorization": "Bearer " + token(),
         "Content-Type": contentType,
         "X-CF-Space": space,
       },
@@ -61,6 +73,30 @@ export function fileSession(
       body,
       signal,
     });
+  // Checks a receipt before a gesture carries it.
+  const received = async (
+    response: Response,
+    admit: (mediaType: string, size: number) => string | undefined,
+  ) => {
+    const { hash, mediaType, size, receipt } = await response.json();
+    const name = typeof mediaType === "string" && Number.isSafeInteger(size)
+      ? admit(mediaType, size)
+      : undefined;
+    if (
+      name === undefined ||
+      typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash) ||
+      typeof receipt !== "string" || !receipt
+    ) {
+      throw new TypeError("Invalid upload receipt");
+    }
+    return new UploadedFile(name, {
+      kind: "blob",
+      space,
+      hash,
+      mediaType,
+      size: BigInt(size),
+    }, Uint8Array.fromHex(receipt));
+  };
   return {
     async upload(file: File, signal: AbortSignal) {
       const type = file.type || "application/octet-stream";
@@ -71,21 +107,45 @@ export function fileSession(
         if (response.status === 429) return "Upload quota exceeded.";
         return "Upload refused (" + response.status + ").";
       }
-      const { hash, mediaType, size, receipt } = await response.json();
-      if (
-        typeof hash !== "string" || !/^[a-f0-9]{64}$/.test(hash) ||
-        typeof receipt !== "string" || !receipt ||
-        size !== file.size || mediaType !== type
-      ) {
-        throw new TypeError("Invalid upload receipt");
+      return received(
+        response,
+        (mediaType, size) =>
+          size === file.size && mediaType === type ? file.name : undefined,
+      );
+    },
+    /**
+     * Asks the server to store the picture at `address`. The address goes in
+     * the body, and the name that the pattern receives says only the type.
+     */
+    async add(address: string, signal: AbortSignal) {
+      // The server takes an ASCII address without a fragment.
+      const url = URL.canParse(address) ? new URL(address) : undefined;
+      if (!url || !["http:", "https:"].includes(url.protocol)) {
+        return "Enter an address that begins with https://.";
       }
-      return new UploadedFile(file.name, {
-        kind: "blob",
-        space,
-        hash,
-        mediaType,
-        size: BigInt(size),
-      }, Uint8Array.fromHex(receipt));
+      url.hash = "";
+      const response = await post(
+        "/api/upload/address",
+        "application/json",
+        JSON.stringify({ address: url.href }),
+        signal,
+      );
+      if (!response.ok) {
+        if (response.status === 403) return "Upload is not permitted.";
+        if (response.status === 413) return "The picture is too large.";
+        if (response.status === 415) {
+          return "The address is not a PNG, JPEG, GIF or WebP picture.";
+        }
+        if (response.status === 422) return "The address could not be loaded.";
+        if (response.status === 429) {
+          return "Too many uploads. Try again later.";
+        }
+        return "Upload refused (" + response.status + ").";
+      }
+      return received(response, (mediaType, size) => {
+        const extension = size > 0 ? PICTURES.get(mediaType) : undefined;
+        return extension && "Picture" + extension;
+      });
     },
     async read(location: FileLocation, signal: AbortSignal) {
       const body = JSON.stringify({ space, instance, ...location });
@@ -108,58 +168,86 @@ export function fileSession(
   };
 }
 
-/** The renderer receives access to the two operations, never the session token. */
+/** The renderer receives access to these operations, never the session token. */
 export type FileSession = ReturnType<typeof fileSession>;
 
-/** Converts each completed selection into at most one core gesture. */
+/** One file of a gesture, with the words that describe its transfer. */
+interface Transfer {
+  readonly name: string;
+  readonly progress: string;
+  load(session: FileSession): Promise<UploadedFile | string>;
+}
+
+/**
+ * Converts each completed selection, and each picture that the person adds by
+ * its address, into at most one core gesture. The address goes from the
+ * picker's own field to the session. No event or attribute has it, so the
+ * pattern cannot supply it, read it or submit it (CLIENT-92).
+ */
 export function bindPicker(
-  element: DomElement,
+  element: Pick<DomElement, "addEventListener" | "removeEventListener">,
   session: FileSession | undefined,
   send: (files: UploadedFile[]) => void,
 ) {
   const controller = new AbortController();
   const { signal } = controller;
   let busy = false;
-  const pick = async (event: Event) => {
-    if (
-      busy || !Object.is(event.target, element) ||
-      !(event instanceof CustomEvent)
-    ) return;
-    const files: unknown = event.detail?.files;
-    if (
-      !Array.isArray(files) || !files.length ||
-      !files.every((file) => file instanceof File)
-    ) return;
+  // Returns whether every file was accepted.
+  const transfer = async (transfers: readonly Transfer[]) => {
+    if (busy || signal.aborted) return false;
     busy = true;
     const errors: string[] = [];
     const accepted: UploadedFile[] = [];
     const display = (progress: string) =>
       Reflect.set(element, "transfer", { progress, errors: [...errors] });
     try {
-      for (const [index, file] of files.entries()) {
-        if (signal.aborted) return;
-        display("Uploading " + (index + 1) + " of " + files.length);
+      for (const { name, progress, load } of transfers) {
+        if (signal.aborted) return false;
+        display(progress);
         try {
-          const result = session
-            ? await session.upload(file, signal)
-            : "Uploads unavailable.";
-          if (typeof result === "string") {
-            errors.push(file.name + " — " + result);
-          } else accepted.push(result);
+          const result = session ? await load(session) : "Uploads unavailable.";
+          if (typeof result === "string") errors.push(name + " — " + result);
+          else accepted.push(result);
         } catch {
-          errors.push(file.name + " — Upload failed.");
+          errors.push(name + " — Upload failed.");
         }
       }
-      if (!signal.aborted && accepted.length) send(accepted);
+      if (signal.aborted) return false;
+      if (accepted.length) send(accepted);
+      return !errors.length;
     } finally {
       if (!signal.aborted) display("");
       busy = false;
     }
   };
+  const pick = (event: Event) => {
+    if (!Object.is(event.target, element) || !(event instanceof CustomEvent)) {
+      return;
+    }
+    const files: unknown = event.detail?.files;
+    if (
+      !Array.isArray(files) || !files.length ||
+      !files.every((file) => file instanceof File)
+    ) return;
+    void transfer(files.map((file: File, index) => ({
+      name: file.name,
+      progress: "Uploading " + (index + 1) + " of " + files.length,
+      load: (session) => session.upload(file, signal),
+    })));
+  };
   element.addEventListener("cf-files", pick);
+  if (session) {
+    Reflect.set(element, "addPicture", (address: string) =>
+      transfer([{
+        name: "Picture",
+        progress: "Adding the picture",
+        load: (session) => session.add(address, signal),
+      }]));
+  }
   return () => {
     controller.abort();
     element.removeEventListener("cf-files", pick);
+    Reflect.set(element, "addPicture", undefined);
   };
 }
 

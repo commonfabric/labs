@@ -130,9 +130,10 @@ pub struct Mount {
     pub changes: Changes,
 }
 
-/// The slot of a member that the server could not draw (CLIENT-41). `parent`
-/// counts as in [`Mount`]. The reason stays on the server, so a viewer cannot
-/// tell an instance that is missing from one that is refused.
+/// The slot of a member that the server could not draw, or of a sub-pattern that
+/// is too deep (CLIENT-41). `parent` counts as in [`Mount`]. The reason stays on
+/// the server, so a viewer cannot tell an instance that is missing from one that
+/// is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Undrawn {
     pub parent: u32,
@@ -143,7 +144,8 @@ pub struct Undrawn {
 
 pub type Edit = commonfabric_core_store::schema::projection::Edit<Field>;
 
-pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
+/// The label as it is sent, if it has such a form.
+pub fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<Label, Refusal> {
     let shape = labels.resolve(label).map_err(|_| Refusal::Refused)?;
     if !shape.exchange_units().is_empty() {
         return Err(Refusal::Refused);
@@ -397,6 +399,24 @@ pub fn pack_window(
     pack_output(evaluator, display, id, output, labels)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Field {
+    /// Replaces a value by what the browser shows for it, under its labels.
+    fn show(&mut self, bytes: Vec<u8>) {
+        let label = self
+            .labels
+            .iter()
+            .cloned()
+            .reduce(|a, b| commonfabric_core_kernel::join_labels(&a, &b))
+            .unwrap_or_default();
+        *self = Self {
+            value: Some(Stored::Opaque(bytes)),
+            labels: vec![label],
+            ..withheld()
+        };
+    }
+}
+
 fn withheld() -> Field {
     Field {
         wrapped: false,
@@ -511,19 +531,74 @@ pub fn release_links(
                     _ => None,
                 };
                 if let Some(value) = value {
-                    let label = field
-                        .labels
-                        .iter()
-                        .cloned()
-                        .reduce(|a, b| commonfabric_core_kernel::join_labels(&a, &b))
-                        .unwrap_or_default();
-                    *field = Field {
-                        value: Some(Stored::Opaque(value.into_bytes())),
-                        labels: vec![label],
-                        ..withheld()
-                    };
+                    field.show(value.into_bytes());
                 } else {
                     *field = withheld();
+                }
+            }
+        }
+    }
+}
+
+/// What a page may do with an instance that it shows (CLIENT-41).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Opening {
+    /// It opens after an act of the person.
+    Asks,
+    /// The page opens it. Everybody may know what chose it.
+    Public,
+    /// The page opens it. A private value chose it, so its subscription says so
+    /// (`Choice::Private`).
+    Private,
+}
+
+/// The address of an instance that a page shows, which the page opens with a
+/// subscription of its own (CLIENT-41).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartAddress {
+    pub opening: Opening,
+    pub address: String,
+}
+
+impl PartAddress {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = vec![self.opening as u8];
+        bytes.extend(self.address.as_bytes());
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (opening, address) = bytes.split_first()?;
+        Some(Self {
+            opening: match opening {
+                0 => Opening::Asks,
+                1 => Opening::Public,
+                2 => Opening::Private,
+                _ => return None,
+            },
+            address: String::from_utf8(address.to_vec()).ok()?,
+        })
+    }
+}
+
+/// The addresses of the parts in one image, by view, row and column.
+#[cfg(not(target_arch = "wasm32"))]
+pub type PartAddresses = PlanMap<(ViewId, Id, FieldId), PartAddress>;
+
+/// Replaces the reference to each part by the address that the page opens. A
+/// part that the page does not show has no address and keeps its reference.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn release_parts(image: &mut Image, parts: &PartAddresses) {
+    if parts.is_empty() {
+        return;
+    }
+    for (&(view, _), output) in image {
+        for row in &mut output.rows {
+            for (&column, field) in &mut row.fields {
+                if let Some(part) = parts.get(&(view, row.id, FieldId(column))) {
+                    field.show(part.encode());
                 }
             }
         }
@@ -587,7 +662,9 @@ fn pack_output(
     // Intersect all template destinations here, while the tags are available.
     let mut restricted = PlanTable::new();
     let mut display_only = PlanSet::new();
+    let mut members = PlanSet::new();
     for (&template_id, template) in plan.templates.iter().filter(|(_, t)| t.view == id) {
+        members.extend(projected::member_holes(template).map(|h| template.holes[&h].field));
         let mut targets = None;
         for (key, hole) in &template.holes {
             if matches!(
@@ -637,13 +714,18 @@ fn pack_output(
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
                 // Withhold only the destination. The
                 // link's children have independent display checks.
-                if (display_only.contains(&FieldId(id)) && *datum.value == Value::Undefined)
+                let optional = || {
+                    ty.optional || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+                };
+                if (*datum.value == Value::Undefined
+                    && (display_only.contains(&FieldId(id))
+                        || members.contains(&FieldId(id)) && !optional()))
                     || !crate::cfc::readable(datum, evaluator.session.clearance(), labels)
                         .map_err(|_| Refusal::Refused)?
                     || !crate::cfc::readable(datum, display, labels)
                         .map_err(|_| Refusal::Refused)?
                 {
-                    if !display_only.contains(&FieldId(id)) {
+                    if !display_only.contains(&FieldId(id)) && !members.contains(&FieldId(id)) {
                         return Err(crate::cfc::Cause::Clearance.refused());
                     }
                     fields.insert(id, withheld());
@@ -1036,15 +1118,11 @@ pub(super) fn restore_delta(
             let mut fields = PlanTable::new();
             for (&key, field) in &row.fields {
                 let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput)?;
-                // Only the server may supply a display encoding. It cannot
-                // replace an event argument or a general reference column.
+                // Only the server may supply a display encoding, and only for a
+                // column that a link, a title or a part shows.
                 if let Some(Stored::Opaque(bytes)) = &field.value
-                    && plan
-                        .templates
-                        .values()
-                        .filter(|t| t.view == id)
-                        .flat_map(|t| t.holes.values())
-                        .any(|h| {
+                    && plan.templates.values().filter(|t| t.view == id).any(|t| {
+                        t.holes.values().any(|h| {
                             h.field.0 == key
                                 && matches!(
                                     h.sink,
@@ -1052,7 +1130,8 @@ pub(super) fn restore_delta(
                                         | SinkClass::OutsideLink
                                         | SinkClass::Title
                                 )
-                        })
+                        }) || projected::member_holes(t).any(|h| t.holes[&h].field.0 == key)
+                    })
                 {
                     let [label] = field.labels.as_slice() else {
                         return Err(Refusal::InvalidInput);
@@ -1139,7 +1218,7 @@ pub fn checked_owners(
     display: Clearance,
     image: &Image,
     labels: &mut LabelDictionary,
-) -> Result<Vec<(TemplateId, OutputRow)>, Refusal> {
+) -> Result<Vec<projected::Owner>, Refusal> {
     let plan = evaluator.plan();
     let scene = check_output(
         Evaluator { ..*evaluator },
@@ -1157,11 +1236,10 @@ pub fn checked_owners(
         return Ok(Vec::new());
     }
     if !image.contains_key(&(request.view, 0))
-        || plan.templates.values().any(|t| {
-            projected::sites(&t.root)
-                .iter()
-                .any(|site| matches!(site, TemplateNode::MemberView { .. }))
-        })
+        || plan
+            .templates
+            .values()
+            .any(|t| projected::member_holes(t).next().is_some())
     {
         return projected::owners(evaluator, request, display, image, labels);
     }
@@ -2382,6 +2460,39 @@ mod tests {
         apply(&mut image, &edits).unwrap();
         assert_eq!(image, after);
         assert!(diff(&image, &after).is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_address_of_a_part_replaces_only_its_reference() {
+        let (view, column) = (ViewId(1), 0);
+        let mut image = window(2);
+        for row in &mut image.get_mut(&(view, 0)).unwrap().rows {
+            let reference = Field {
+                value: Some(Stored::Ref(*row.id.as_bytes())),
+                labels: vec![Label::default()],
+                ..withheld()
+            };
+            row.fields.insert(column, reference);
+        }
+        let before = image.clone();
+        let id = image[&(view, 0)].rows[1].id;
+        for opening in [Opening::Asks, Opening::Public, Opening::Private] {
+            let part = PartAddress {
+                opening,
+                address: "cf://host/did:key:z/cfrow1:00".into(),
+            };
+            let parts = [((view, id, FieldId(column)), part.clone())];
+            release_parts(&mut image, &parts.into_iter().collect());
+            let rows = &image[&(view, 0)].rows;
+            assert_eq!(rows[0], before[&(view, 0)].rows[0]);
+            let Some(Stored::Opaque(bytes)) = &rows[1].fields[&column].value else {
+                panic!("No address")
+            };
+            assert_eq!(PartAddress::decode(bytes), Some(part));
+        }
+        assert_eq!(PartAddress::decode(&[]), None);
+        assert_eq!(PartAddress::decode(b"\x03cf://host"), None);
     }
 
     #[test]

@@ -212,9 +212,9 @@ runtime.
 Each step is the long-term mechanism in a smaller form.
 
 1. **Skills for every agent.** Generalize what cf-harness already does to
-   `agent()`. The harness takes skills from `--skills-root` and from skills.sh
-   pins, and loads them with `acquire_skill` (see
-   [acquiring skills from the open internet](external-skill-acquisition.md)).
+   `agent()`. The harness takes skills from the roots and pins of a profile, and
+   finds and downloads others with `search_skills` and `acquire_skill` (see
+   [the skills provider](../specs/compiled-row-runtime/27-tool-providers.md#the-skills-provider)).
    For `agent()`:
    - prose enters through source entry and binds as `quote` (primitives cleanups
      2 and 4);

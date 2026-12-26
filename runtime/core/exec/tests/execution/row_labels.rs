@@ -49,18 +49,22 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
 
     /// Compiles `list` with functions that it can call.
     pub fn with_functions(functions: &str, list: &str) -> Self {
-        Self::compiled(&Self::source(functions, list))
+        Self::of(&Self::source(functions, list))
     }
 
     /// Compiles `list` for tasks that also have a `state` of this type.
     pub fn with_state(state: &str, list: &str) -> Self {
         let source = Self::source("", list);
         let field = format!("rank: number; state: {state};");
-        Self::compiled(&source.replace("rank: number;", &field))
+        Self::of(&source.replace("rank: number;", &field))
     }
 
-    fn compiled(source: &str) -> Self {
-        let compiled = compile_pattern(source);
+    /// Compiles a pattern `Work` with a collection `tasks`.
+    pub fn of(source: &str) -> Self {
+        Self::with_plan(*compile_pattern(source))
+    }
+
+    pub(super) fn with_plan(compiled: commonfabric_core_compiler::CompiledPlan) -> Self {
         let plan = decode_executable(&compiled.plan_bytes).unwrap();
         let labels = LabelDictionary::new();
         let mut world = World::default();
@@ -150,7 +154,7 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     }
 
     /// Makes it private that the task `id` exists.
-    fn hide(&mut self, id: u16) {
+    pub(super) fn hide(&mut self, id: u16) {
         let label = self.labels.intern(private()).unwrap();
         let mut rows = self.world.rows.keys().cloned();
         let key = rows.find(|key| key.id == row_id(id)).unwrap();
@@ -244,6 +248,16 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
     /// Reads the list as a view does, where a failed row fails by itself. In a
     /// pattern with a user interface this is the list that it renders.
     pub(super) fn view(&mut self) -> commonfabric_core_exec::availability::Outcome<QueryOutput> {
+        self.measured_view().0
+    }
+
+    /// Reads the view, and says how much fuel that used.
+    pub(super) fn measured_view(
+        &mut self,
+    ) -> (
+        commonfabric_core_exec::availability::Outcome<QueryOutput>,
+        u64,
+    ) {
         let verified = verify_plan(&self.plan).unwrap();
         let alice = session(&self.labels, "alice", 1);
         let identity = SpaceIdentity::new(&[8; 32]);
@@ -252,7 +266,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
         let mut queries = self.plan.views.values().map(|view| view.query);
         let is_list = |query: &QueryId| self.plan.queries[query].parameters.is_empty();
         let query = queries.rfind(is_list).unwrap();
-        Evaluator::new(
+        let mut counts = EvalCounters::default();
+        let output = Evaluator::new(
             &verified,
             &self.world,
             &alice,
@@ -260,13 +275,8 @@ export const Work = pattern((s: PatternState<State>) => {{ const send = save(s);
             &bindings,
             &authority,
         )
-        .available_query(
-            query,
-            &[],
-            &mut self.labels,
-            1_000_000,
-            &mut EvalCounters::default(),
-        )
+        .available_query(query, &[], &mut self.labels, 1_000_000, &mut counts);
+        (output, counts.fuel_used)
     }
 
     /// The value of the first column of a pattern without a list, with the label

@@ -330,14 +330,15 @@ source with the plan.
   A rule's event, a rule that another space's change fires, and an effect's
   reply wait as long as the lineage keeps that plan, and run when a build of
   the core runs it. Of several changes of one other space, only the last one
-  fires the rule. A rule that runs as the person who made the change (VIEW-90)
-  no longer does if that space has changed again without a person's event, for
-  example by a release that it follows. History keeps the batch of a request
-  only until the request expires (STORE-64), so a reply that waits longer can
-  be lost. An upgrade of the lineage treats waiting work as it treats that of
-  any instance: a reply to the replaced plan is refused, and its result is not
-  delivered. A rule on new members does not run for those who join while its
-  plan cannot run.
+  fires the rule. Where a call waited for an event of a person that an earlier
+  one had made due, it reads the error of VIEW-95 when such a build runs the
+  plan. A rule that runs as the person who made the change (VIEW-90) no longer
+  does if that space has changed again without a person's event, for example by
+  a release that it follows. History keeps the batch of a request only until the
+  request expires (STORE-64), so a reply that waits longer can be lost. An
+  upgrade of the lineage treats waiting work as it treats that of any instance:
+  a reply to the replaced plan is refused, and its result is not delivered. A
+  rule on new members does not run for those who join while its plan cannot run.
 
   An owner can save a new version of an unavailable instance, or of one that
   is bound to it. The comparison (LIFE-10) needs the replaced plan and its
@@ -522,7 +523,9 @@ anything in this section.
   to declared policy made on a branch stays on the branch until a merge.
 - **LIFE-23.** A merge replays the branch's events on the main line through
   the ordinary commit path, in order. Each may be refused, and the merge
-  reports each outcome. Row states are never merged.
+  reports each outcome. Row states are never merged. A merge has no
+  evidence of a reviewed press, so it refuses a verb that needs one, whether
+  a field or the deployment asks for it.
 - **LIFE-24.** A recovery is an input authorized by the space's owner. It
   writes rows back to their values at an earlier position, leaves out rows
   whose expiry has passed, and leaves the plane of grants and revocations
@@ -771,7 +774,7 @@ and a case that shows it:
   | `p.sends(verb, event)` | A send that commits. `.returns(expected)` states its result, and `.refused(reason)` states a refusal in its place |
   | `p.sees(export, expected)` | An expectation over a view or a query, with `.given(parameters)` for a query |
   | `p.fills(control, value)`, `p.presses(control)` | An activation: the first sets a field as typing does, and the second activates a control |
-  | `p.lacks(control)` | That the principal is shown no such control |
+  | `p.lacks(control)` | That the principal is shown no such control. The test draws the view of one instance without the patterns that the view applies. If one of these can show a control with this role and a fixed name, the expectation fails and names the pattern. It passes if such a pattern computes the name, or if the view selects the pattern from a value |
   | `wait(duration)` | A wait |
   | `mock(sink, reply)` | The reply to one later request to the named sink: `{ ok }` holds the response as the sink's connector delivers it, and `{ error }` holds the reason of a failure. Replies to one sink are given in the order the test states them. The sink of `agent` is `harness`, and its response is the result as JSON |
   | `p.leaves()` | A leave. A later step of the principal opens a new session |
@@ -1044,6 +1047,13 @@ an outcome, a retry key, and a place in the batch log
   the next revision's page all have that instance. If each person has the
   input, everyone without a row of their own has the instance too, also a
   person who comes later and one whose page was open.
+  A home is set up with a title bound to an input and a collection of
+  instances in one state. The owner reads the title in every case. The page
+  opens while the collection is empty, and is refused to the owner once the
+  collection holds an instance that the owner may not know of (LABEL-85). An
+  instance that only the owner may read is shown with the title, also after a
+  later save and a restart. A session that may read public data alone gets
+  neither of the two (IDENT-17).
 - **T-LIFE-5. A new deployment.** A deployment that `cf init` makes holds
   only what `cf init` provisions: no space, no member, and no row of the
   Cell runtime (LIFE-26, LIFE-27).

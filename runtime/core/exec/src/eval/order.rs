@@ -64,8 +64,8 @@ impl<'a> Key<'a> {
         }
     }
 
-    /// The key that names a marker from before [`Self::of_author`], which has the
-    /// place of a fixed text. It is `None` where both keys are the same.
+    /// The alternate key for a marker stored by position. Only a fixed text
+    /// can give a marker a second name.
     pub fn by_place(
         types: &[TypeDef],
         id: TypeId,
