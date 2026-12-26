@@ -510,6 +510,12 @@ fn a_store_holds_one_label_and_a_plain_name() {
     assert!(new("public", &public).is_ok());
     assert!(new("public", &private).is_err());
     assert!(new("private", &private).is_ok());
+    // The entry's label cannot vouch for what a registry sent.
+    let vouched: Label = serde_json::from_value(
+        json!({"confidentiality":[],"integrity":[{"authored_by":{"sender":"ada"}}]}),
+    )
+    .unwrap();
+    assert!(new("vouched", &vouched).is_err());
     for name in ["", "..", "a/b", "A", ".hidden"] {
         assert!(new(name, &private).is_err(), "{name:?}");
     }
@@ -875,6 +881,10 @@ async fn a_child_reads_its_parents_skills_and_a_damaged_record_is_reported() {
     assert_eq!(names(called(&child, "list_skills", json!({})).await), 2);
     let other = place.open(&place.reader(), "two", None).await;
     assert_eq!(names(called(&other, "list_skills", json!({})).await), 1);
+    let mut apart = place.reader();
+    apart["source"]["built_in"]["settings"]["acquired"] = json!("apart");
+    let apart = place.open(&apart, "three", Some("one")).await;
+    assert_eq!(names(called(&apart, "list_skills", json!({})).await), 1);
 
     let sessions = place.home.join("acquired-skills/public/sessions");
     let own = fs::read_dir(sessions).unwrap().next().unwrap().unwrap();

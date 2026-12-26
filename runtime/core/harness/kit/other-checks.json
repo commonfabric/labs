@@ -419,22 +419,22 @@
   },
   {
     "id": "TOOL-47",
-    "check": "T-TOOL-12 compares the metadata that a search returns, and T-TOOL-8 checks that no query leaves once a conversation holds private data (cf-harness, tests/skill_registry.rs). Unit tests check the cleaned text, the results left out and the form of an identifier (skills, src/tests.rs).",
+    "check": "T-TOOL-12 compares the metadata that a search returns, and checks that no query leaves once a conversation holds private data (harness-binary, tests/skill_registry.rs). Unit tests check the cleaned text, the results left out and the form of an identifier (harness-skills, src/tests.rs).",
     "package": "H.9"
   },
   {
     "id": "TOOL-48",
-    "check": "T-TOOL-12 checks that acquiring needs a direct command and that a refused skill leaves nothing in the store (cf-harness, tests/skill_registry.rs). Unit tests check the pinned commit, the refused paths, the limits, redirects and an inconsistent repository (skills, src/tests.rs).",
+    "check": "T-TOOL-12 checks that acquiring needs a direct command, that it stops once a conversation holds private data, that its outcome holds none of the skill's text, and that a refused skill leaves nothing in the store (harness-binary, tests/skill_registry.rs). Unit tests check the pinned commit, the refused paths, scripts and manifests, the limits, redirects and an inconsistent repository (harness-skills, src/tests.rs).",
     "package": "H.9"
   },
   {
     "id": "TOOL-49",
-    "check": "T-TOOL-12 checks the commit and digest of an acquired skill, the label of its text, that a child reads it and another session does not, and that changed content is refused, also after a restart (cf-harness, tests/skill_registry.rs).",
+    "check": "T-TOOL-12 checks the commit and digest of an acquired skill, the label of its text, that a child reads it and another session does not, and that changed content is refused after a restart (harness-binary, tests/skill_registry.rs). Unit tests check that a child lists the skill only from the same store, that changed content is refused, and that an entry whose label asserts integrity is refused (harness-skills, src/tests.rs).",
     "package": "H.9"
   },
   {
     "id": "TOOL-50",
-    "check": "T-TOOL-8 reads an acquired skill after private data has stopped requests to the registry, and T-TOOL-12 checks which provider entries are accepted (cf-harness, tests/skill_registry.rs). Unit tests check that a store holds content of one label (skills, src/tests.rs).",
+    "check": "T-TOOL-12 reads an acquired skill after private data has stopped requests to the registry, and checks that an entry for the registry needs its destination and label and offers no tool that reads (harness-binary, tests/skill_registry.rs). Unit tests check that a store holds content of one label and that a conversation above it adds nothing (harness-skills, src/tests.rs).",
     "package": "H.9"
   },
   {
