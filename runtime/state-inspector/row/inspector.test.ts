@@ -76,6 +76,47 @@ describe("Compiled space inspection", () => {
       revision: 2,
       execution: { executable: true },
     });
+    using recompiled = backup();
+    const update = new Deno.Command(fixture, {
+      args: [recompiled.file, "--recompiled"],
+    }).outputSync();
+    if (!update.success) {
+      throw new Error(new TextDecoder().decode(update.stderr));
+    }
+    const { revisions, succession: versions } = inspectCompiledRowSpace(
+      recompiled.file,
+      undefined,
+      decoder,
+    );
+    expect(revisions[0]).toMatchObject({
+      recompile: { starts: 1, refused: "main.ts does not compile" },
+    });
+    expect(versions.map((version) => version.admittedBy)).toEqual([
+      "owner",
+      "server",
+      "owner",
+      "owner",
+    ]);
+    expect(versions[3].plan).toBe(versions[1].plan);
+    expect(versions[3].bundle).toBe(versions[1].bundle);
+    expect(versions[1].bundle).toBe(versions[0].bundle);
+    expect(versions[1].plan).not.toBe(versions[0].plan);
+    using edited = backup();
+    const resave = new Deno.Command(fixture, {
+      args: [edited.file, "--edited-bundle"],
+    }).outputSync();
+    if (!resave.success) {
+      throw new Error(new TextDecoder().decode(resave.stderr));
+    }
+    const { succession } = inspectCompiledRowSpace(
+      edited.file,
+      undefined,
+      decoder,
+    );
+    expect(succession.length).toBe(2);
+    expect(succession[1].plan).toBe(versions[1].plan);
+    expect(succession[1].bundle).not.toBe(versions[1].bundle);
+    expect(succession[1].admittedBy).toBe("owner");
     const result = new Deno.Command(fixture, { args: [data.file, "--follow"] })
       .outputSync();
     if (!result.success) {

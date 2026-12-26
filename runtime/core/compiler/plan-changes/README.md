@@ -3,7 +3,8 @@
 Add a file here in each change after which the compiler can give another plan
 for the same source or refuse it, or the verifier can refuse an installed plan.
 Each file raises the compiler's version by one. The source record of a plan
-names that version.
+names that version. A server compiles a plan that it refuses again only if its
+compiler has a higher version than the one that made the plan (LIFE-99).
 
 - Name the file after the number of the pull request, such as `11402.txt`, or
   after the change, such as `push-by-name.txt`. Use lowercase letters, digits

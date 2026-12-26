@@ -42,9 +42,10 @@ struct Scene<'t> {
 }
 
 impl Schema<'_> {
+    /// Checks what a plan declares to other plans, and returns the handlers
+    /// that a sub-plan binds.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
-        let mut editors = editors::Editors::default();
+    pub fn bindings(&self) -> Check<PlanKeys<HandlerId>> {
         let mut bound = PlanKeys::new();
         self.exports()?;
         for (field, input) in &self.plan.interface.ref_inputs {
@@ -155,6 +156,29 @@ impl Schema<'_> {
                 DuplicateReviewedTemplate,
             )?;
         }
+        if !self.predecessor || writers != self.plan.interface.reviewed_writers {
+            for (&id, handler) in &self.plan.handlers {
+                if handler.bound && !self.gestures(id).is_empty() {
+                    writers.insert(id);
+                }
+            }
+        }
+        require(
+            writers == self.plan.interface.reviewed_writers,
+            InvalidPolicy,
+        )?;
+        for (&id, handler) in &self.plan.handlers {
+            if !handler.bound {
+                self.durable_handler(id)?;
+            }
+        }
+        Ok(bound)
+    }
+
+    /// Checks the pages. `bound` holds the handlers that a sub-plan binds.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn templates(&self, mut bound: PlanKeys<HandlerId>) -> Check<editors::Editors> {
+        let mut editors = editors::Editors::default();
         let drawings = self.drawings()?;
         for (&template_id, template) in &self.plan.templates {
             let view = self.view(template.view)?;
@@ -203,25 +227,11 @@ impl Schema<'_> {
                 drawings.contains(&template_id),
             )?;
         }
-        if !self.predecessor || writers != self.plan.interface.reviewed_writers {
-            for (&id, handler) in &self.plan.handlers {
-                if handler.bound && !self.gestures(id).is_empty() {
-                    writers.insert(id);
-                }
-            }
-        }
-        require(
-            writers == self.plan.interface.reviewed_writers,
-            InvalidPolicy,
-        )?;
         for (&id, handler) in &self.plan.handlers {
             require(
                 handler.bound == bound.contains(&id),
                 InvalidBoundHandler(id),
             )?;
-            if !handler.bound {
-                self.durable_handler(id)?;
-            }
         }
         editors.finish();
         Ok(editors)
@@ -390,8 +400,7 @@ impl Schema<'_> {
                         reference: Binding::Verb { handler, .. },
                     } = &event.target
                     {
-                        if !self.predecessor
-                            && self.plan.interface.reviewed_writers.contains(handler)
+                        if self.plan.interface.reviewed_writers.contains(handler)
                             && !matches!(event.target, EventBindingTarget::Reviewed { .. })
                         {
                             require(
@@ -1709,9 +1718,8 @@ impl Schema<'_> {
                 }
                 let declared = attributes.contains_key(&Text::from("data-ui-action"));
                 require(
-                    self.predecessor
-                        || attributes.contains_key(&Text::from("data-ui-pattern"))
-                            == attributes.contains_key(&Text::from("data-ui-event-integrity")),
+                    attributes.contains_key(&Text::from("data-ui-pattern"))
+                        == attributes.contains_key(&Text::from("data-ui-event-integrity")),
                     InvalidTemplate,
                 )?;
                 let mut reviewed = false;
@@ -1722,18 +1730,14 @@ impl Schema<'_> {
                         let candidate =
                             declared && self.plan.interface.reviewed_writers.contains(&handler);
                         require(
-                            self.predecessor
-                                || (candidate
-                                    == matches!(event.target, EventBindingTarget::Reviewed { .. })
-                                    && !(candidate && reviewed)),
+                            candidate
+                                == matches!(event.target, EventBindingTarget::Reviewed { .. })
+                                && !(candidate && reviewed),
                             InvalidEventBinding,
                         )?;
                         // A label click can also activate its associated control.
                         // Require the gesture binding on the control itself.
-                        if !self.predecessor
-                            && candidate
-                            && tag.index_key().eq_ignore_ascii_case(b"label")
-                        {
+                        if candidate && tag.index_key().eq_ignore_ascii_case(b"label") {
                             require(
                                 !name.index_key().eq_ignore_ascii_case(b"click"),
                                 InvalidEventBinding,
@@ -2093,11 +2097,10 @@ impl Schema<'_> {
                     require(
                         self.plan.interface.reviewed_writers.contains(handler)
                             && event.prediction == Prediction::ConfirmedOnly
-                            && (self.predecessor
-                                || match site.contract(constants) {
-                                    Some(contract) => self.admits_action(*handler, &contract)?,
-                                    None => false,
-                                }),
+                            && match site.contract(constants) {
+                                Some(contract) => self.admits_action(*handler, &contract)?,
+                                None => false,
+                            },
                         InvalidEventBinding,
                     )?;
                     let mut columns = PlanKeys::new();
@@ -2253,9 +2256,6 @@ impl Schema<'_> {
                 *self.session_reads(id)? == event.session_reads,
                 EventSessionReads,
             )?;
-            if self.predecessor {
-                return Ok(());
-            }
             require(
                 event.prediction == Prediction::ConfirmedOnly
                     || !effects.context.contains(&ContextValue::SessionKey),
@@ -2288,7 +2288,7 @@ impl Schema<'_> {
             require(lookups.is_empty(), EventLookups)?;
             require(event.session_reads.is_empty(), EventSessionReads)?;
             require(
-                self.predecessor || event.prediction == Prediction::ConfirmedOnly,
+                event.prediction == Prediction::ConfirmedOnly,
                 EventPrediction,
             )?;
         }

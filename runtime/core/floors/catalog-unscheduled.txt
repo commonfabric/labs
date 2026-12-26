@@ -86,7 +86,7 @@ T-EFFECT-24
 T-CORE-20
 
 # Lifecycle and migration: a runtime update and a blind run (LIFE-90 to
-# LIFE-93), which are not built.
+# LIFE-93), which are not built except for LIFE-99.
 T-LIFE-26
 T-LIFE-27
 
@@ -103,6 +103,10 @@ T-LIFE-29
 # server/tests/space_admin_wire.rs, exec/tests/space_admin.rs and
 # verify/tests/upgrade.rs.
 T-LIFE-30
+
+# Lifecycle and migration: compiling an installed plan again (LIFE-99). Run by
+# server/tests/support/recompiled_plans.rs.
+T-LIFE-31
 
 # Which slots of a page stay without a view, and what stands there.
 T-CLIENT-40
