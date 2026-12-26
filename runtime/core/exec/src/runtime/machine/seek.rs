@@ -34,7 +34,10 @@ impl Machine<'_, '_, '_> {
         let membership = self.relation_existence(relation)?;
         self.use_read_label(&membership)?;
         for v in &range.values {
-            self.use_read_label(&v.label)?;
+            // A value beside `null` is a union, which holds the value with a
+            // label of its own (LABEL-117).
+            let label = v.joined_label(self.labels)?;
+            self.use_read_label(&label)?;
         }
         let extra = self.overlay.seeks.advance(
             &range,

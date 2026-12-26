@@ -28,10 +28,10 @@ use commonfabric_core_store::{
 use commonfabric_core_verify::{InstalledPlan, MemberResult};
 use tokio_util::sync::DropGuard;
 
-use super::{Shared, SpaceId, routing::Peer};
+use super::{Shared, SpaceId, routing::Peer, wave::MAX_DERIVATION_HOPS};
 use crate::{
     auth::did,
-    exec_core::composition::{Exported, Frame, ReferenceSite, Unreadable},
+    exec_core::composition::{Exported, Frame, ReferenceSite, SpaceAccess, Unreadable},
     interconnect::{GateRefusal, SpaceLocation},
 };
 
@@ -63,17 +63,22 @@ pub struct ImageKey {
     /// The spaces the derivation crossed on its way to `space`, from its first
     /// consumer to the space that reads (XSPACE-59).
     pub path: Arc<[SpaceId]>,
+    /// How many levels the derivation has open above the instance. Its source
+    /// can open what is left of them. This field stays the last one, so that the
+    /// keys that differ only in it are next to each other.
+    pub open_levels: u8,
 }
 
 impl ImageKey {
     /// Names `peer`'s image of `target` through one interface of `reader`,
-    /// at the end of `path`.
+    /// at the end of `path` and below `open_levels` others.
     pub(super) fn new(
         peer: &Peer,
         target: ExternalInstance,
         reader: &VerifiedPlan,
         interface: InterfaceId,
         path: Vec<SpaceId>,
+        open_levels: usize,
     ) -> Option<Self> {
         let required = &reader.interface.requires.get(&interface)?.outputs;
         let exports = required
@@ -88,11 +93,20 @@ impl ImageKey {
             authority: peer.verified.read_authority().ok()?,
             exports: Arc::new(exports),
             path: path.into(),
+            open_levels: open_levels.try_into().ok()?,
         })
     }
 
     fn read_by(&self) -> Viewer {
         (self.viewer, self.authority)
+    }
+
+    /// The same image for a reader below `open_levels` others.
+    pub fn below(&self, open_levels: u8) -> Self {
+        Self {
+            open_levels,
+            ..self.clone()
+        }
     }
 }
 
@@ -118,11 +132,20 @@ pub struct ExportImage {
     pub members: Option<Vec<SpaceMember>>,
     /// The cuts of other spaces that the exports were computed from.
     pub sources: Vec<RemoteBasisEntry>,
-    /// The number of edges on the longest path the provider followed.
-    pub hops: usize,
+    /// The most levels that the provider had open below the instance.
+    pub levels: usize,
 }
 
 impl ExportImage {
+    /// Whether an image that was asked for below `asked` levels also answers a reader
+    /// below `open` levels (XSPACE-59). The reader needs room for all levels of the
+    /// image. An image that used every level it had can lack an instance, which a
+    /// reader with more room would see.
+    pub fn answers(&self, asked: u8, open: u8) -> bool {
+        let left = |above: u8| MAX_DERIVATION_HOPS.saturating_sub(above.into());
+        asked == open || self.levels < left(asked) && self.levels <= left(open)
+    }
+
     pub(super) fn basis(&self, space: SpaceId) -> RemoteBasisEntry {
         RemoteBasisEntry {
             space_id: space,
@@ -179,7 +202,7 @@ impl ExportImage {
             world.project_sender(handle, &viewer, labels).ok()?;
             return None;
         }
-        if !self.visible() {
+        if !self.visible() || !peer.shares(&self.audience, session.clearance()) {
             return None;
         }
         let audience = labels.intern(self.audience.clone()).ok()?;
@@ -193,7 +216,7 @@ impl ExportImage {
                 interface,
                 audience: audience.clone(),
                 path: Label::default(),
-                role: Role::Reader,
+                access: SpaceAccess::new(Some(Role::Reader), false)?,
             },
             &plan,
             &viewer,
@@ -706,7 +729,7 @@ impl Shared {
             // A wish reads its viewer's home only in place.
             return peers.iter().any(|peer| !peer.uses_home(space));
         }
-        let Ok(turn) = self.turn(space).await else {
+        let Ok(mut turn) = self.turn(space).await else {
             return false;
         };
         if !peers.iter().any(|peer| peer.uses_home(space)) {
@@ -715,7 +738,7 @@ impl Shared {
         let directory = self.clone();
         let opened = tokio::task::spawn_blocking(move || {
             directory
-                .publish_loaded(turn)
+                .publish_loaded(&mut turn)
                 .map_err(|error| error.to_string())
         });
         match opened.await {

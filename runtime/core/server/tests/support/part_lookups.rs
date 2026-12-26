@@ -383,7 +383,7 @@ impl Page {
 
 /// A page in the first viewer's browser.
 pub(super) struct Tab {
-    socket: Socket,
+    pub(super) socket: Socket,
     browser: commonfabric_core_abi::Core,
     /// The message that opened the page.
     pub(super) first: Vec<u8>,
@@ -411,6 +411,16 @@ impl Tab {
         app: Space,
         lock: &PlanLock,
     ) -> (Self, Vec<u8>) {
+        let shown = Self::attempt(socket, app, lock).await;
+        shown.unwrap_or_else(|reason| panic!("{page}: {reason:?}"))
+    }
+
+    /// The same, or the reason why the server does not open the page.
+    pub(super) async fn attempt(
+        socket: Socket,
+        app: Space,
+        lock: &PlanLock,
+    ) -> Result<(Self, Vec<u8>), Refusal> {
         let mut tab = Self {
             socket,
             browser: Default::default(),
@@ -419,13 +429,13 @@ impl Tab {
         };
         let view = lock.views.active["entry#Page.[UI]"];
         let reply = open_view(&mut tab.socket, subscription(app.0, app.1, view)).await;
-        assert!(
-            matches!(reply, ServerMessage::First(_)),
-            "{page}: {reply:?}"
-        );
+        if let ServerMessage::Refusal(refusal) = reply {
+            return Err(refusal.reason);
+        }
+        assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
         tab.first = reply.encode().unwrap();
         let render = tab.paint(&tab.first.clone());
-        (tab, render)
+        Ok((tab, render))
     }
 
     /// Whether a message had the text, painted or not.
@@ -433,7 +443,7 @@ impl Tab {
         super::cross_space_verbs::holds(&self.received, text)
     }
 
-    fn paint(&mut self, message: &[u8]) -> Vec<u8> {
+    pub(super) fn paint(&mut self, message: &[u8]) -> Vec<u8> {
         self.received.extend(message);
         let reply = self.browser.deliver(message);
         assert!(reply.starts_with(b"CRAB\x01\x00"), "{reply:?}");

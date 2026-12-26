@@ -904,7 +904,12 @@ Every table that only grows has a rule that shortens it.
   referenced by no retained `batch_log` record and no active session (never
   reusing a trimmed `signer_id`). The database uses incremental vacuuming,
   and a trim returns the pages it freed, so the file shrinks when its
-  content does. The expiry of a request bounds how long it holds the floor,
+  content does. No event and no query waits for a trim that it caused. A trim
+  starts after the turn that finds old history, when nobody has used the space
+  for a second. A space that is always in use gets one short trim each second.
+  A trim that cannot go on comes again a minute later, also if nobody uses the
+  space.
+  The expiry of a request bounds how long it holds the floor,
   also in a space that no connector serves. An answer whose batch is gone does
   not run and settles alone. A row that waits for it takes the error of an
   expired request, so its view can ask again.

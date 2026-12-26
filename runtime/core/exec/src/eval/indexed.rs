@@ -305,7 +305,7 @@ use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
     Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
     OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
-    TypeId, ValueId, WindowAnchor,
+    ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use std::collections::BTreeMap;
@@ -952,39 +952,57 @@ pub fn sorted_window_for(
     Some(selection(equality))
 }
 
-/// Whether every field of the relation is a scalar, or a union of scalars and
-/// `null`, which the index's reader materializes as the loader does.
+/// Whether every field of the relation holds only scalars, possibly inside
+/// records, arrays, optional values and unions. A row of such a relation is
+/// decoded without any other row, so the index's reader materializes it as the
+/// loader of the whole relation does.
 pub fn plain_columns(
     plan: &ExecutablePlan,
     definition: &commonfabric_core_ir::plan::RelationDef,
 ) -> bool {
-    let scalar = |ty: TypeId| {
-        matches!(
-            plan.types[ty.0 as usize],
+    // An interface can contain an array of itself.
+    let mut seen = BTreeSet::new();
+    let mut types = vec![];
+    for f in definition.fields.values() {
+        if f.ty.requires_integrity.is_some()
+            || f.nested_path.is_some()
+            || f.storage == commonfabric_core_ir::plan::StorageClass::CollaborativeText
+        {
+            return false;
+        }
+        types.push(f.ty.ty);
+    }
+    while let Some(ty) = types.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        match &plan.types[ty.0 as usize] {
             TypeDef::Int
-                | TypeDef::Unit
-                | TypeDef::Null
-                | TypeDef::Decimal { .. }
-                | TypeDef::Number
-                | TypeDef::Bool
-                | TypeDef::Time
-                | TypeDef::Date
-                | TypeDef::String
-                | TypeDef::Bytes
-                | TypeDef::Enum { .. }
-                | TypeDef::Opaque
-                | TypeDef::Principal
-        )
-    };
-    definition.fields.values().all(|f| {
-        f.ty.requires_integrity.is_none()
-            && f.nested_path.is_none()
-            && f.storage != commonfabric_core_ir::plan::StorageClass::CollaborativeText
-            && match &plan.types[f.ty.ty.0 as usize] {
-                TypeDef::Union { cases } => cases.values().all(|&case| scalar(case)),
-                _ => scalar(f.ty.ty),
+            | TypeDef::Unit
+            | TypeDef::Null
+            | TypeDef::Decimal { .. }
+            | TypeDef::Number
+            | TypeDef::Bool
+            | TypeDef::Time
+            | TypeDef::Date
+            | TypeDef::String
+            | TypeDef::Bytes
+            | TypeDef::Enum { .. }
+            | TypeDef::Opaque
+            | TypeDef::Principal => {}
+            TypeDef::Union { cases } => types.extend(cases.values()),
+            TypeDef::Optional { value } => types.push(*value),
+            TypeDef::Array { element } => types.push(*element),
+            TypeDef::Record { fields } => {
+                if fields.values().any(|f| f.requires_integrity.is_some()) {
+                    return false;
+                }
+                types.extend(fields.values().map(|f| f.ty));
             }
-    })
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// A directory instance may narrow the mounted scan, but must never pass a

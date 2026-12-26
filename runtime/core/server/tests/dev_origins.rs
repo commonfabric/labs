@@ -397,12 +397,13 @@ fn host_server() -> Server {
 
 /// The routes a host's page reads from its own origin, and the session
 /// routes that keep refusing every request from another origin.
-const SHARED: [&str; 7] = [
+const SHARED: [&str; 8] = [
     "/spaces/00/plans/01/files/images/icon.png",
     "/.well-known/cf-server",
     "/build-manifest.json",
     "/assets/00/main.js",
     "/api/upload",
+    "/api/upload/address",
     "/api/fetch",
     "/spaces/00/api/bootstrap",
 ];
