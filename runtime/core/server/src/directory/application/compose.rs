@@ -4475,6 +4475,9 @@ enum Check {
     Home {
         verb: &'static str,
     },
+    /// Opens a root and a page with a text editor while the space of the title
+    /// that they show is in use.
+    Queued,
     /// Two people see an instance that shows each of them the name in their own
     /// profile, and the space of one profile moves away.
     Profiles,
@@ -4598,6 +4601,12 @@ async fn a_home_in_use_defers_the_page_and_its_events() -> HostResult<()> {
 async fn a_home_in_use_defers_an_event_that_requires_its_value() -> HostResult<()> {
     let page = include_str!("../../../tests/fixtures/home-title.tsx");
     foreign_windows(page, Check::Home { verb: "sign" }).await
+}
+
+/// CLIENT-25. The browser asks for such a page again. A refusal would be final.
+#[tokio::test]
+async fn a_root_and_a_page_with_an_editor_wait_for_a_space_in_use() -> HostResult<()> {
+    foreign_windows(RENAMED, Check::Queued).await
 }
 
 #[tokio::test]
@@ -4858,6 +4867,81 @@ export const Profile=pattern((s:PatternState<{title:Default<string,"NAME">}>)=>(
     let mut client = connect(1, "journal").await?;
     let intersecting = matches!(check, Check::Intersecting);
     let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
+    if matches!(check, Check::Queued) {
+        const SHOWING: &str = r#"
+import {pattern, handler, UI, type Default, type InstanceRef, type PatternState, type Text} from "@commonfabric/pattern-language";
+type Card=InstanceRef<{title:string}>;
+type State={card?:Card;body:Default<Text,"">};
+const show=handler<{card:Card},Pick<State,"card">>(({card},s)=>{s.card=card;});
+export const Page=pattern((s:PatternState<State>)=>({
+    show:show(s),
+    [UI]:<main>EDITOR<p>{s.card===undefined?"none":s.card.title}</p></main>
+}));
+"#;
+        for (n, root, editor) in [
+            (20, true, ""),
+            (30, false, "<cf-code-editor $value={s.body}/>"),
+        ] {
+            let source = SHOWING.replace("EDITOR", editor);
+            let (create, saved) = save_source(&mut client, root, n, &source).await?;
+            let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":root});
+            let made = client
+                .call(&create, args, [n + 2; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(made["status"], "committed", "{made}");
+            let page = parse_lenient(made["instance"].as_str().unwrap(), None)?;
+            let show = parse_lenient(&format!("{page}/show"), None)?;
+            let args = json!({"card":note.to_string()});
+            let shown = client
+                .call(&show, args, [n + 3; 32], &mut |_| Ok(false))
+                .await?;
+            assert_eq!(shown["status"], "committed", "{shown}");
+            let Some(Entity::Row(instance)) = page.entity() else {
+                panic!()
+            };
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let subscribe = SubscribeMessage {
+                sub_id: 1,
+                request_id: 41,
+                space: space(&page)?.to_vec(),
+                instance: instance.to_vec(),
+                view: lock.views.active["entry#Page.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 1,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+                session_values: vec![],
+            }
+            .encode_read(&ReadOptions::default())
+            .unwrap();
+            let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+            let held = shared.turn(space(&note)?).await?;
+            let reply = exchange(&mut tab, subscribe.clone()).await;
+            assert!(
+                matches!(&reply, ServerMessage::Refusal(m)
+                    if (m.sub_id, m.request_id) == (1, 41)
+                        && matches!(m.reason, Refusal::Busy { .. })),
+                "root {root}: {reply:?}"
+            );
+            drop(held);
+
+            // The same request succeeds on the same connection.
+            let reply = exchange(&mut tab, subscribe).await;
+            let title: Vec<_> = "Before".encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert!(
+                matches!(&reply, ServerMessage::First(first)
+                    if first.rows.windows(title.len()).any(|bytes| bytes == title)),
+                "root {root}: {reply:?}"
+            );
+        }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if let Check::Home { verb } = check {
         let desc = client.describe_labeled(&note).await?;
         let Some(Entity::Row(id)) = note.entity() else {

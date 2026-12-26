@@ -749,6 +749,12 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             .returns(space)
             .then(|| directory.fenced_for_ms(space).unwrap_or(soon))
     }
+    fn opens_in_ms(&self) -> Option<u32> {
+        let busy = self.reads.lock().unwrap().busy.clone();
+        busy.into_iter()
+            .filter_map(|space| self.returns_in_ms(space))
+            .min()
+    }
     fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
         use commonfabric_core_address::{Address, Entity};
         use commonfabric_core_ir::identity::Id;
