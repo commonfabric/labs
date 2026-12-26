@@ -193,8 +193,17 @@ interface PageOptions {
   /** The core answers later. */
   readonly inWorker?: boolean;
 
-  /** A trusted surface confirms each press. */
-  readonly confirmed?: boolean;
+  /** A trusted surface confirms each press, at once or in the test's time. */
+  readonly confirmed?: boolean | "later";
+
+  /**
+   * The page is that of the shell and has a reviewed form. The shell confirms
+   * the form's `submit`, and takes a press of the button without that.
+   */
+  readonly withForm?: boolean;
+
+  /** The core works out the event of a press while its dialog is open. */
+  readonly prepares?: boolean;
 
   /** The page also has a list, whose rows have two reviewed buttons. */
   readonly withList?: boolean;
@@ -232,6 +241,8 @@ async function page(
   {
     inWorker,
     confirmed,
+    withForm,
+    prepares,
     withList,
     elsewhere,
     withName,
@@ -242,10 +253,13 @@ async function page(
   }: PageOptions = {},
 ) {
   const { document, root } = testDom();
-  const globals = browser(confirmed ? undefined : document);
+  const globals = browser(confirmed && !withForm ? undefined : document);
 
   /** What the trusted surface showed for each press. */
   const confirmations: Record<string, unknown>[] = [];
+
+  /** What ends each of the open confirmations that the test answers. */
+  const dialogs: { confirm(): void; cancel(): void }[] = [];
   const sent: EventMessage[] = [];
   const refusals: Reason[] = [];
   const errors: unknown[] = [];
@@ -356,6 +370,13 @@ async function page(
         ...withPending
           ? [element("span", [], [["data-pending-output", constant(0)]])]
           : [],
+        ...withForm
+          ? [
+            element("form", [], surface, [
+              ["submit", { ...binding(), target: target(9, discloses) }],
+            ]),
+          ]
+          : [],
         ...withList ? [listNode] : [],
         ...withName ? [name] : [],
         ...withMessage ? [message] : [],
@@ -402,6 +423,9 @@ async function page(
   /** What the core shows at once for the next events, before any answer. */
   const predictions: Change[][] = [];
   let events = 0;
+
+  /** Keeps the core's replies to gestures back. */
+  let replies: Promise<void> | undefined;
 
   /** The gestures that the core has taken, in order. */
   const taken: unknown[] = [];
@@ -476,22 +500,29 @@ async function page(
         );
         return drawn ? worker.promise.then(() => taken) : taken;
       },
-      submit: (_bytes, createdAtMs) =>
-        reply({
+      canPrepare: () => !!prepares,
+      submit(_bytes, createdAtMs, mode, dispatched) {
+        const event: EventMessage = {
+          kind: "event",
+          clientEventId: eventId(events + 1),
+          space: elsewhere ? row : plan,
+          instance: row,
+          handler: 1,
+          arguments: none,
+          sessionValues: none,
+          createdAtMs,
+          dependencies: [],
+        };
+        if (mode === "prepare") return reply({ subId: 1, event, changes: [] });
+        events++;
+        if (prepares) dispatched?.();
+        const made = reply({
           subId: 1,
-          event: {
-            kind: "event",
-            clientEventId: eventId(++events),
-            space: elsewhere ? row : plan,
-            instance: row,
-            handler: 1,
-            arguments: none,
-            sessionValues: none,
-            createdAtMs,
-            dependencies: [],
-          },
+          event,
           changes: [...take().changes, ...predictions.shift() ?? []],
-        }),
+        });
+        return replies ? replies.then(() => made) : made;
+      },
       tick: () => reply(take()),
       unsubscribe: () => reply({ changes: [] }),
     },
@@ -537,11 +568,20 @@ async function page(
       ? {
         confirmReview(review) {
           confirmations.push(review.disclosed_bindings);
-          return Promise.resolve({
+          const proof = {
             payload: gesturePayload(review, {}, now),
             key: none,
             signature: none,
+          };
+          if (confirmed !== "later") return Promise.resolve(proof);
+          const { promise, resolve, reject } = Promise.withResolvers<
+            typeof proof
+          >();
+          dialogs.push({
+            confirm: () => resolve(proof),
+            cancel: () => reject(new Error("Canceled")),
           });
+          return promise;
         },
       }
       : {},
@@ -623,6 +663,7 @@ async function page(
     made,
     predictions,
     confirmations,
+    dialogs,
     change: (next: Change) => changes.push(next),
 
     /** Lets the next event show a new row, under a key of the core's own. */
@@ -758,6 +799,23 @@ async function page(
       pointer("pointerdown", target);
       meanwhile();
       pointer("click", target);
+      await settled();
+    },
+
+    /** Keeps the core's replies to gestures back until the result is called. */
+    holdReplies() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      replies = promise;
+      return () => {
+        replies = undefined;
+        resolve();
+      };
+    },
+
+    /** Submits the reviewed form, as its button or Enter in a field does. */
+    async submitForm() {
+      const [form] = root.elements("form");
+      form.dispatch(trusted(new Event("submit", { cancelable: true }), form));
       await settled();
     },
 
@@ -1635,6 +1693,126 @@ describe("a press on a reviewed control", () => {
         expect(f.refusals).toHaveLength(other ? 1 : 0);
       });
     }
+  });
+
+  describe("after a typed text on the server's drawing", () => {
+    /** Types A, presses, types B and presses again before the core's frame. */
+    const typed = async (options: PageOptions) => {
+      const f = await page([1], "input", { drawn: "$10", ...options });
+      for (const text of ["A", "B"]) {
+        f.predictions.push([setHole(1, 0, text)], []);
+        f.type(text);
+        await (options.withForm ? f.submitForm() : f.press());
+      }
+      expect(f.taken).toEqual([]);
+      expect(f.field.value).toBe("B");
+      return f;
+    };
+    const inDialog = { confirmed: "later", withForm: true } as const;
+    const presses: Record<string, PageOptions> = {
+      "a direct press": {},
+      "a press in another document": { confirmed: true },
+      "a form in the shell": { confirmed: true, withForm: true },
+    };
+    for (const [name, options] of Object.entries(presses)) {
+      for (const inWorker of [false, true]) {
+        const where = inWorker ? "a worker" : "the page";
+        it(`acts on that text and not on a later one, for ${name} with a core in ${where}`, async () => {
+          await using f = await typed({ ...options, inWorker });
+          await f.render();
+          expect(f.taken).toEqual(["A", "press", "B", "press"]);
+          expect(f.sent).toHaveLength(4);
+          expect(f.refusals).toEqual([]);
+          expect(f.field.value).toBe("B");
+        });
+      }
+    }
+
+    for (const inWorker of [false, true]) {
+      const where = inWorker ? "a worker" : "the page";
+      it(`keeps the later text back until each dialog has its answer, with a core in ${where}`, async () => {
+        await using f = await typed({ inWorker, ...inDialog });
+        await f.render();
+        expect(f.dialogs).toHaveLength(1);
+        expect(f.taken).toEqual(["A"]);
+        expect(f.field.value).toBe("B");
+        f.dialogs[0].confirm();
+        await f.settled();
+        expect(f.dialogs).toHaveLength(2);
+        expect(f.taken).toEqual(["A", "press", "B"]);
+        f.dialogs[1].confirm();
+        await f.settled();
+        expect(f.taken).toEqual(["A", "press", "B", "press"]);
+        expect(f.sent).toHaveLength(4);
+        expect(f.refusals).toEqual([]);
+        expect(f.field.value).toBe("B");
+      });
+    }
+
+    it("sends what the core prepared during the dialog without waiting for its reply", async () => {
+      await using f = await page([1], "input", {
+        drawn: "$10",
+        prepares: true,
+        ...inDialog,
+      });
+      await f.submitForm();
+      f.type("B");
+      await f.render();
+      const release = f.holdReplies();
+      f.dialogs[0].confirm();
+      await f.settled();
+      expect(f.sent).toHaveLength(1);
+      f.expectSigned(f.sent[0], { 1: "$10" });
+      release();
+      await f.settled();
+      expect(f.taken.at(-1)).toBe("B");
+      expect(f.sent).toHaveLength(2);
+      expect(f.refusals).toEqual([]);
+    });
+
+    it("lets the later text through when the person cancels the dialog", async () => {
+      await using f = await typed(inDialog);
+      await f.render();
+      f.dialogs[0].cancel();
+      await f.settled();
+      expect(f.taken).toEqual(["A", "B"]);
+      expect(f.refusals).toEqual([{ class: "evidence" }]);
+      expect(f.field.value).toBe("B");
+      f.dialogs[1].confirm();
+      await f.settled();
+      expect(f.taken).toEqual(["A", "B", "press"]);
+      expect(f.sent).toHaveLength(3);
+      expect(f.refusals).toHaveLength(1);
+    });
+
+    it("lets the later text through when the connection is cut during the dialog", async () => {
+      await using f = await typed(inDialog);
+      await f.render();
+      f.deliver({}, [committed(1)]);
+      f.connected(false);
+      await f.settled();
+      expect(f.taken).toEqual(["A", "B"]);
+      expect(f.field.value).toBe("B");
+      await f.reconnect({ 0: "", 1: "$10" });
+      f.dialogs[0].confirm();
+      await f.settled();
+      // Neither press is sent, and the person gets a message for each.
+      expect(f.dialogs).toHaveLength(1);
+      expect(f.taken).toEqual(["A", "B"]);
+      expect(f.sent).toHaveLength(2);
+      expect(f.refusals).toHaveLength(2);
+    });
+
+    it("sends nothing more when the page is closed during the dialog", async () => {
+      await using f = await typed(inDialog);
+      await f.render();
+      await f.host.close();
+      f.dialogs[0].confirm();
+      await f.settled();
+      expect(f.taken).toEqual(["A"]);
+      expect(f.sent).toHaveLength(1);
+      expect(f.refusals).toEqual([]);
+    });
   });
 
   describe("that a trusted surface confirms", () => {

@@ -54,7 +54,10 @@ async function unsentMessage() {
       document.body.addEventListener(type, (e) => run(trusted(e)), true),
   } as unknown as DomContainer;
   const presses = new ReviewPresses(root, () => refusals++);
-  presses.bind(element, "cf-send", () => () => false);
+  presses.bind(element, "cf-send", () => () => false, () => ({
+    nodes: [],
+    texts: [],
+  }));
   return {
     buttons: buttons(),
     input,
