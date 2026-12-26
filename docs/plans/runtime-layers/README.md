@@ -22,6 +22,7 @@ has been measured or run unless a plan says so.
 | [13. Authors](13-authors.md) | `cf test` tells the author what a second person does not see |
 | [14. What leaves the page](14-what-leaves-the-page.md) | Links open, and opening a page tells no other site anything |
 | [15. Specification and clean-up](15-specification-and-cleanup.md) | Pages take less work on the server |
+| [16. Groups](16-groups.md) | Ben joins Family and can open every space that is open to Family |
 
 ## How to use these plans
 
@@ -73,7 +74,7 @@ These give people the most:
 
 Changes of one step can run at the same time, except where a line under the
 table says otherwise. The column "Specification" names the pull request in
-`commonfabric/specs` that states the rule. A is specs#173. B to F are not
+`commonfabric/specs` that states the rule. A is specs#173. B to G are not
 written yet. [Plan 15](15-specification-and-cleanup.md) says what each has to
 state. Code may land before it merges, with a marker. "(in part)" means that
 only a part of the change needs it.
@@ -116,6 +117,7 @@ only a part of the change needs it.
 | 12.7a | A sub-pattern that fails loses only its place |  |  |  |
 | 13.9 | An export may have fewer readers than its space |  |  | Whoever may not read it loses the whole page until 1.5 |
 | 10.1 | Draw a person, a role, a space | [labs#11033](https://github.com/commonfabric/labs/pull/11033) |  |  |
+| 16.1, 16.2 | A label lets nobody into a space; servers read group entries |  | G |  |
 | 8.1 | The read limit moves into the clearance | [labs#11075](https://github.com/commonfabric/labs/pull/11075) |  |  |
 
 One after the other, because they edit the same file: `views.rs` and `links.rs`:
@@ -249,6 +251,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | 9.11 | A handler creates a space | 9.2, 10.3 | B |  |
 | 12.6 | Parts on another server | 12.3, 9.6 | C | `connect-src` opens. Check that no route relies on a cookie |
 | 7.6 | Default roots are data | all of plan 7 |  |  |
+| 16.3 to 16.9 | Groups. [Plan 16](16-groups.md) says what each needs. 16.3 can start after 2.3a, and 16.4 after 2.4 and 10.3 | 2.3a, 2.4, 10.3, then 2.5 and 9.6 | G | Until 16.5, somebody who gets in through a group can only read |
 
 ### Later
 
