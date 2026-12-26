@@ -3,8 +3,10 @@
 
 mod compose;
 pub use compose::Child;
-pub(in crate::directory) use compose::{Attempt, Blocked};
-pub(crate) use compose::{Program, Trail, passed_on, unavailable_instance};
+pub(in crate::directory) use compose::{Attempt, Blocked, Ended};
+pub(crate) use compose::{
+    Program, Trail, passed_on, unavailable_instance, unavailable_member, unavailable_members,
+};
 pub use inputs::attach;
 mod context;
 mod demand;
@@ -19,6 +21,7 @@ pub(crate) mod exports;
 mod member;
 pub(super) use member::Members;
 mod root;
+pub(super) use root::event_reads_home;
 mod subscription;
 use crate::exec_core::cursor;
 pub(crate) use cursor::prediction_windows;
@@ -45,12 +48,13 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
+    space_instance::SpaceInstance,
 };
 use commonfabric_core_ir::{
     identity::{Id, SpaceIdentity},
     plan::*,
 };
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
 use commonfabric_core_store::{
     binding::Store,
@@ -93,9 +97,17 @@ pub(super) struct Worker {
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
+    /// After this server time the oldest history can be old enough to remove.
+    trim_after: i64,
+    #[cfg(test)]
+    pub(super) trim_time: Option<i64>,
     /// Runs once after a trigger query has read, before the catalog knows it.
     #[cfg(test)]
     pub(super) after_rule_read: Option<Box<dyn FnOnce() + Send>>,
+    /// Asks for the comparison of `CF_CHECK_LOADS` for one trigger query, and
+    /// runs between its two evaluations.
+    #[cfg(test)]
+    pub(super) between_rule_reads: Option<Box<dyn FnOnce() + Send>>,
     pub(super) issue_deadlines: BTreeMap<u64, u64>,
     /// The server's own session for each creator whose rules have run.
     pub(super) creators: BTreeMap<commonfabric_core_store::events::PrincipalId, Arc<Peer>>,
@@ -143,8 +155,8 @@ pub(super) struct Worker {
     /// The edges the current read did not complete, because of `held` or
     /// because the provider failed. Its result cannot answer another read.
     pub cuts: RefCell<std::collections::BTreeSet<super::SpaceId>>,
-    /// The number of edges on the longest path the current read followed.
-    pub height: std::cell::Cell<usize>,
+    /// How often `project_with()` ran since the work log last took the number.
+    pub projections: std::cell::Cell<u64>,
     pub homes: crate::exec_core::roots::Homes,
     identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
@@ -339,6 +351,56 @@ impl Worker {
         self.next_sweep = (!more).then(|| Instant::now() + DAY);
     }
 
+    fn trim_time(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(time) = self.trim_time {
+            return time;
+        }
+        now() as i64
+    }
+
+    /// Whether the space can hold history that no retry needs any more. The end of
+    /// each turn asks, so this does not read the store, which can be busy.
+    pub(super) fn has_old_history(&self) -> bool {
+        self.trim_time() > self.trim_after
+    }
+
+    /// Finds out when the next history is old enough. A space that keeps only its
+    /// newest batch has none before a later one is as old as that.
+    pub(super) fn schedule_trim(&mut self, core: &SpaceInstance) -> HostResult<()> {
+        let window = AdmissionConfig::default()
+            .retry_window_ms
+            .saturating_add(self.receipts.clock_lead_ms);
+        let oldest = core.oldest_history_ms()?;
+        self.trim_after = oldest
+            .unwrap_or_else(|| self.trim_time())
+            .saturating_add_unsigned(window);
+        Ok(())
+    }
+
+    /// Removes old history (STORE-64), for a short time because the turn makes
+    /// writers wait. If old history is left, this returns how long the next trim
+    /// waits: not at all if the time was up, and longer if something still needs
+    /// the oldest batch.
+    pub(super) fn trim_history(
+        &mut self,
+        core: &mut SpaceInstance,
+    ) -> HostResult<Option<Duration>> {
+        const PASS: Duration = Duration::from_millis(25);
+        let started = Instant::now();
+        let time = self.trim_time();
+        let wait = loop {
+            if !core.retain_outcomes(time, self.receipts.clock_lead_ms)? {
+                break super::create::TRIM_RETRY;
+            }
+            if started.elapsed() >= PASS {
+                break Duration::ZERO;
+            }
+        };
+        self.schedule_trim(core)?;
+        Ok(self.has_old_history().then_some(wait))
+    }
+
     pub(super) fn needs_maintenance(&self) -> bool {
         self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
     }
@@ -413,8 +475,13 @@ impl Worker {
             rule_sources: None,
             #[cfg(test)]
             issue_time: None,
+            trim_after: i64::MAX,
+            #[cfg(test)]
+            trim_time: None,
             #[cfg(test)]
             after_rule_read: None,
+            #[cfg(test)]
+            between_rule_reads: None,
             changed: None,
 
             plans: Default::default(),
@@ -433,7 +500,7 @@ impl Worker {
             held: Default::default(),
             remote: Default::default(),
             cuts: Default::default(),
-            height: Default::default(),
+            projections: Default::default(),
             homes: Default::default(),
             identity: Arc::new(store.space_identity()?),
             receipts,
@@ -874,6 +941,8 @@ impl Execution<'_> {
         labels: &mut LabelDictionary,
         named: Option<cursor::Named>,
     ) -> Option<Projection> {
+        let count = &self.application.projections;
+        count.set(count.get() + 1);
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
             let core = self.core?;
@@ -1476,6 +1545,17 @@ impl Execution<'_> {
             }
             rows = visible;
         }
+        let person = delegated
+            .map(|person| crate::describe::clearance_at(person, &store, time))
+            .zip(peer);
+        let admits = |label: &FactoredLabel| {
+            clearance.allows(label)
+                || person.as_ref().is_some_and(|(person, peer)| {
+                    person.allows(label)
+                        && bindings::portable(label)
+                            .is_some_and(|l| peer.verified.admits_read_label(&l))
+                })
+        };
         let mut references = inputs::References::new();
         for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
@@ -1499,21 +1579,13 @@ impl Execution<'_> {
                         })
                     })
                     .ok()??;
-                // The session reads with its own access or with that of the
-                // person it reads for (IDENT-24), as it reads a row.
-                let readable = |clearance: &commonfabric_core_kernel::Clearance| {
-                    reference.readable(&did(&actor.0), clearance, policy.time)
-                };
-                if !readable(&clearance)
-                    && !delegated
-                        .is_some_and(|p| readable(&crate::describe::clearance_at(p, &store, time)))
-                {
+                if !reference.readable(&did(&actor.0), admits, policy.time) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
                 references.insert(input, reference);
             } else {
-                inputs::readable(binding, &store, &clearance)?;
+                inputs::readable(binding, &store, admits)?;
             }
         }
         let uses_roles = !configured && inputs::uses_roles(plan);
@@ -2141,7 +2213,7 @@ impl Execution<'_> {
                     dependencies.insert(*root.as_bytes());
                 }
             }
-            if let Some(person) = delegated.or(fallback.person) {
+            if let Some(person) = delegated.or_else(|| fallback.reader()) {
                 let permitted = crate::describe::clearance_at(person, &store, time);
                 let auth = &peer?.verified;
                 let direct = self.core.is_some_and(|core| {

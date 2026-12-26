@@ -53,6 +53,7 @@ pub use commonfabric_core_kernel::Label;
 pub use commonfabric_core_protocol::admin::Surface;
 pub use commonfabric_core_protocol::administration::LockEdit;
 pub use commonfabric_core_protocol::describe::Described;
+pub use commonfabric_core_protocol::lifecycle::verify_description;
 pub use commonfabric_core_protocol::payload::{Edit, Field};
 pub use commonfabric_core_protocol::source::SourceBundle;
 pub use error::{ClientError, ClientResult};

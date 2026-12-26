@@ -2445,13 +2445,13 @@ impl Schema<'_> {
     /// Whether an event takes a selection as the editor sends it: the whole
     /// record, or some of its fields, each in a field of the argument.
     fn selection_data(&self, event: &EventBinding) -> Check<bool> {
-        // Record columns are ordered by their field names.
-        let sent: [(&[u8], _); 4] = [
-            (b"from", TypeDef::Number),
-            (b"hasUnconfirmedBefore", TypeDef::Bool),
-            (b"to", TypeDef::Number),
-            (b"version", TypeDef::Number),
+        let types = [
+            TypeDef::Number,
+            TypeDef::Bool,
+            TypeDef::Number,
+            TypeDef::Number,
         ];
+        let sent: Vec<_> = SELECTION.into_iter().zip(types).collect();
         let mut taken = 0;
         for (field, name) in payloads(event) {
             taken += 1;
@@ -2471,7 +2471,10 @@ impl Schema<'_> {
                 }
                 continue;
             }
-            let Some((_, ty)) = sent.iter().find(|(sent, _)| name.index_key() == *sent) else {
+            let Some((_, ty)) = sent
+                .iter()
+                .find(|(sent, _)| name.index_key() == sent.as_bytes())
+            else {
                 return Ok(false);
             };
             if self.ty(field.ty)? != ty {

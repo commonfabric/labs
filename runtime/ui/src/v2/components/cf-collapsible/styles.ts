@@ -16,21 +16,25 @@ export const collapsibleStyles = `
     cursor: pointer;
   }
 
-  /* Content wrapper for animation */
+  /* One row as high as the content, which can grow while it is open. */
   .content-wrapper {
-    overflow: hidden;
-    transition: height var(--cf-theme-animation-duration, 150ms)
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 0fr;
+    transition: grid-template-rows var(--cf-theme-animation-duration, 150ms)
       var(--cf-transition-timing-ease);
-    height: 0;
-    will-change: height;
   }
 
   .collapsible.open .content-wrapper {
-    transition: height var(--cf-theme-animation-duration, 150ms)
-      var(--cf-transition-timing-ease);
+    grid-template-rows: 1fr;
   }
 
   .content {
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .body {
     padding-top: 0.5rem;
   }
 
