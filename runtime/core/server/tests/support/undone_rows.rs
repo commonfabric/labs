@@ -83,7 +83,13 @@ async fn exported(desk: &mut Desk, target: Space, name: &str) -> Option<u32> {
 }
 
 /// Whether the person at `desk.owner` gets a text from an export.
-async fn gets(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, text: &str) -> bool {
+pub(super) async fn gets(
+    desk: &mut Desk,
+    target: Space,
+    name: &str,
+    branch: Option<u64>,
+    text: &str,
+) -> bool {
     let Some(view) = exported(desk, target, name).await else {
         return false;
     };
@@ -98,7 +104,7 @@ async fn shows(desk: &mut Desk, target: Space, name: &str, branch: Option<u64>, 
     assert_value(&read, Value::Number(f64::from(number).to_bits()));
 }
 
-async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
+pub(super) async fn press(desk: &mut Desk, target: Space, verb: &str) -> u8 {
     let n = desk.next();
     invoke_unit(&mut desk.owner, target, verb, n).await;
     n
@@ -242,7 +248,7 @@ async fn a_page_with_values_for_the_current_person_opens_on_a_branch() {
 }
 
 /// Continues as a second owner.
-async fn joined(desk: &mut Desk) {
+pub(super) async fn joined(desk: &mut Desk) {
     let n = desk.next();
     let grant = SpaceVerb::Grant(person(2), Role::Owner);
     commit(&mut desk.owner, desk.space, n, grant).await;

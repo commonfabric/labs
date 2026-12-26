@@ -155,10 +155,10 @@ firings with no session-event ancestor).
   decides whether the time is over, in a sweep and after a restore.
 
   Such a backup can also hold a response whose handler had not run yet. The
-  handler runs after the restore, and a request that it makes is a new one with
-  a new deadline. It is sent, also if the handler had made the same request
-  before the loss. A deployment avoids this by restoring no backup that is older
-  than the time it sets.
+  handler runs after the restore. In a stored plan whose response handler can
+  make requests (EFFECT-88), each such request has a new deadline. It is sent
+  even if the handler made the same request before the loss. A deployment
+  avoids this by restoring no backup that is older than the time it sets.
 
 - **EFFECT-13.** A connector that fails or throws is an outcome. It is
   recorded for the attempt, and the sink's retry policy decides whether a new
@@ -175,6 +175,13 @@ firings with no session-event ancestor).
   that waits for the space runs before the next of these turns, so it does not
   wait for all of them. A response counts until the space has recorded its
   timeout, so none is lost because the space was busy at its deadline.
+- **EFFECT-88.** The handler that receives a response has no state and no
+  effects: it can pass the response on and do nothing else. The compiler writes
+  this handler, and no author can name another one. A space refuses a new plan
+  in which it has state or effects, also if another compiler made the plan. The
+  reason is IDENT-14: the event of a response runs without the session that made
+  the request, so a handler that can act would not have that session's limits.
+  A space that already has such a plan still opens.
 - **EFFECT-15.** A response carries the sink's declared integrity and never
   the pattern's. Its confidentiality is at least the request's.
 - **EFFECT-16.** A handler can cancel a request that has no attempt reserved.
@@ -185,8 +192,8 @@ firings with no session-event ancestor).
   delay, as LABEL-55 states.
 - **EFFECT-18.** Handlers do not wait. A handler that needs a response ends
   after it enqueues the request, and the response's event runs another
-  handler. Work that would be a long loop in a handler is a sequence of
-  events.
+  handler (EFFECT-88). Work that would be a long loop in a handler is a
+  sequence of events.
 
 ### Requests from derived values
 
@@ -369,16 +376,21 @@ leaves from a handler's commit.
   identifier minted from the marker (DATA-17), so the event is admitted once
   however often the firing is delivered (VIEW-65). The key is the instance, the
   call site, the owning row, the user in the user scope, and the author's key.
-  It holds no digest of the event and no label class: the event is computed
-  once, by the firing's handler, as the firing's acting principal. A marker is
-  owned by the instance or the row its call belongs to (DATA-77). It is removed
-  with its owner and returns with it on an undo or a recovery, and nothing else
-  removes one, so no retention makes a key send twice. A marker whose key names
-  a user is in that user's partition. A firing is held to the budget and the
-  hop limit of every rule (VIEW-69, VIEW-70). A firing past the hop limit is
-  refused, and so is one that its refusal causes, until no call has an event
-  left to send. Each firing carries the label of what triggered it (VIEW-68),
-  so the verb's handler writes only where that label may flow.
+  A value of a literal union contributes its text to the author's key. Adding
+  another text leaves markers under these keys valid. If no such marker is
+  found, the engine looks for a marker under the text's current position in
+  the union. After reordering, a marker stored by position can match a
+  different text or go unmatched. The key holds no digest of the event and
+  no label class. The event is
+  computed once, by the firing's handler, as the firing's acting principal. A
+  marker is owned by the instance or the row its call belongs to (DATA-77). It
+  is removed with its owner and returns with it on an undo or a recovery, and
+  nothing else removes one, so no retention makes a key send twice. A marker
+  whose key names a user is in that user's partition. A firing is held to the
+  budget and the hop limit of every rule (VIEW-69, VIEW-70). A firing past the
+  hop limit is refused, and so is one that its refusal causes, until no call
+  has an event left to send. Each firing carries the label of what triggered
+  it (VIEW-68), so the verb's handler writes only where that label may flow.
 - **EFFECT-62.** An `agent` call ([LANG-137](02-pattern-language.md)) compiles
   to an event issued once, sent to a handler the compiler emits, and to a
   response relation as a generation has. That handler enqueues one request to

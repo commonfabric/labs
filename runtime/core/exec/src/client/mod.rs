@@ -3250,18 +3250,32 @@ pub fn event_relations(
     ty: TypeId,
     event: &Datum,
 ) -> Option<PlanSet<RelationId>> {
+    let mut relations = PlanSet::new();
+    visit_event_rows(plan, ty, event, |row| {
+        relations.insert(row.relation);
+    })?;
+    Some(relations)
+}
+
+/// Visits the target of each row or field reference after checking the entire
+/// event argument against its declared type.
+pub fn visit_event_rows(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    event: &Datum,
+    mut visit: impl FnMut(&crate::RowKey),
+) -> Option<()> {
     crate::eval::types::check(plan, ty, event).ok()?;
-    let mut result = PlanSet::new();
     let mut stack = vec![event];
     while let Some(value) = stack.pop() {
         if let Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. }) =
             &*value.value
         {
-            result.insert(row.relation);
+            visit(row);
         }
         stack.extend(value.children());
     }
-    Some(result)
+    Some(())
 }
 
 #[cfg(test)]

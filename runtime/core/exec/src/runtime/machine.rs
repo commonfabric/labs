@@ -195,6 +195,11 @@ struct Frame<'a> {
     slots: Vec<Slot>,
     next: usize,
     control_dependent: bool,
+    /// Whether this is the function of a view itself.
+    view: bool,
+    /// What decided that the function of a view goes on after its instructions
+    /// that can end it. One that gives no value can (VIEW-79).
+    reached: Option<TimedLabel>,
 }
 
 impl<'a> Frame<'a> {
@@ -216,6 +221,8 @@ impl<'a> Frame<'a> {
             slots: arguments,
             next: 0,
             control_dependent: false,
+            view: false,
+            reached: None,
         })
     }
 
@@ -354,8 +361,11 @@ struct Machine<'p, 'e, 'k> {
     legacy_reasons: bool,
     /// A failed expression leaves the others of the same view available.
     isolated: bool,
+    /// What decided that a view's function gives its values.
+    reached: Option<TimedLabel>,
     trace_reads: bool,
     positions: Option<Positions>,
+    writes: KnownWrites,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -363,13 +373,19 @@ struct Machine<'p, 'e, 'k> {
     handed: Option<Handed>,
 }
 
+/// What the statements of each function of a view can do, once something has
+/// asked for it. All rows of a query share it, and the first one pays for it.
+pub(crate) type KnownWrites = Rc<RefCell<PlanTable<FunctionId, Rc<Writes>>>>;
+
 /// A value for another function's frame, and the rows of a scan.
 type HandedValue = (Datum, Option<ScanRows>);
 
 /// Receives the fields of the record that ends a function. A record would
-/// refuse a long list and drop the evidence of a value from before an exit.
+/// refuse a long list and drop the evidence of a value from before an exit. Has
+/// the label of what decided that the function came to its end, if it could end
+/// before.
 #[derive(Default, Clone)]
-pub(crate) struct Handed(pub Rc<RefCell<Vec<HandedValue>>>);
+pub(crate) struct Handed(pub Rc<RefCell<(Vec<HandedValue>, Option<TimedLabel>)>>);
 
 #[derive(Default, Clone)]
 pub(crate) struct QueryInputs {
@@ -377,6 +393,7 @@ pub(crate) struct QueryInputs {
     pub scans: Vec<(usize, ScanRows)>,
     pub trace_reads: bool,
     pub positions: Option<Positions>,
+    pub writes: KnownWrites,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -467,6 +484,7 @@ pub(crate) fn execute(
         collections: Vec::new(),
         trace_reads: query.trace_reads,
         positions: query.positions,
+        writes: query.writes,
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
         #[cfg(not(target_arch = "wasm32"))]
@@ -474,6 +492,7 @@ pub(crate) fn execute(
         handed: query.handed,
         legacy_reasons,
         isolated: evaluator.isolated && handler.is_none(),
+        reached: None,
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let (Some(_), Some(counters)) = (handler, evaluator.allocations) {
@@ -503,7 +522,10 @@ pub(crate) fn execute(
             } else {
                 vm.evaluate(function, inputs, evaluator.depth)?
             };
-        let snapshot = vm.freeze(value, 0)?;
+        let mut snapshot = vm.freeze(value, 0)?;
+        if let Some(label) = vm.reached.take() {
+            snapshot = vm.reached(snapshot, &label)?;
+        }
         vm.commit()?;
         vm.with_branch(snapshot)
     })();
@@ -1111,7 +1133,8 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate(def.locals.len().saturating_mul(32))?;
         self.charge(2)?;
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
-        let root = Frame::new(function, &def.body, locals, vec![], args)?;
+        let mut root = Frame::new(function, &def.body, locals, vec![], args)?;
+        root.view = self.isolated && calls == self.environment.depth;
         let handed = self.handed.take();
         let caller = self.place.take();
         let mut stack = vec![root];
@@ -1135,7 +1158,7 @@ impl<'p> Machine<'p, '_, '_> {
                 &mut prefix,
             );
             match step {
-                Err(failure) if self.isolated && calls == self.environment.depth => {
+                Err(failure) if stack.first().is_some_and(|root| root.view) => {
                     self.isolate(&mut stack, failure)?;
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -1231,8 +1254,9 @@ impl<'p> Machine<'p, '_, '_> {
                     self.charge(fields.len() as u64)?;
                     // The copies replace the values this function allocated.
                     self.allocated = 0;
-                    *handed.0.borrow_mut() =
-                        try_map(fields, |entry| self.hand_over(top.slot(entry.value)?))?;
+                    let reached = top.reached.clone();
+                    let values = try_map(fields, |entry| self.hand_over(top.slot(entry.value)?))?;
+                    handed.0.replace((values, reached));
                     return Ok(Datum::new(Value::Undefined, self.operation_label()?));
                 }
                 if let Some(caller) = caller
@@ -1254,6 +1278,9 @@ impl<'p> Machine<'p, '_, '_> {
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
+                    if self.isolated && instruction.result.is_none() {
+                        self.branch_on()?;
+                    }
                     for (index, input) in inputs.iter().enumerate() {
                         if let Err(failure) = self.available(input.datum.clone())
                             && !self.guards(*callee, index)?
@@ -1335,6 +1362,13 @@ impl<'p> Machine<'p, '_, '_> {
                     _ => return Err(Failure::invalid_plan()),
                 }
             };
+            if leave == 0 && stack[0].view {
+                self.reached = if stack.len() > 1 {
+                    self.branch.clone()
+                } else {
+                    stack[0].reached.clone()
+                };
+            }
             stack.truncate(leave);
             if let Some(parent) = stack.last_mut() {
                 self.publish(parent, output)?;
@@ -1369,7 +1403,28 @@ impl<'p> Machine<'p, '_, '_> {
             };
             frame.slots.push(slot);
         }
+        let public = self.labels.public();
+        if frame.view
+            && self.branch.as_ref().is_some_and(|label| *label != public)
+            && self.can_end(frame.function, instruction)?
+        {
+            frame.reached = self.branch.clone();
+        }
         Ok(())
+    }
+
+    /// Gives the values of a row the label of what decided that the function
+    /// gives them. Without a value, they would show that decision.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn reached(&mut self, value: Datum, label: &TimedLabel) -> Step<Datum> {
+        match &*value.value {
+            Value::Array(_) => self.map_children(value, |vm, row| vm.reached(row, label)),
+            Value::Record(_) => self.map_children(value, |vm, mut column| {
+                column.label = vm.labels.observe(&column.label, label)?;
+                Ok(column)
+            }),
+            _ => Ok(value),
+        }
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
