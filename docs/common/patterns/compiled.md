@@ -535,7 +535,8 @@ rest of the page. Without the test, the whole page is unavailable to a reader
 who has no access. If the provider failed, only what shows the title is empty.
 The same holds for the result of a query, and
 `isUnavailable(state.board.detail(page))` tells when the provider failed to
-supply it. A rule does not run on a value that is missing. The
+supply it. A rule does not run on a value that is missing. In a mapped list of
+instances, the test answers for each instance. The
 [counter list example](../../../patterns/examples/counter/list.tsx) stores
 references to counters in other spaces and shows which of them it cannot read.
 

@@ -884,12 +884,8 @@ impl Read<'_> {
                     Ok(provider) => provider,
                     Err(_) => return Ok(Err(Refusal::Refused)),
                 };
-                let mut scoped;
-                if !provider.deferred.is_empty() {
-                    scoped = evaluator.world.clone();
-                    scoped.deferred.extend_from_slice(&provider.deferred);
-                    evaluator.world = &scoped;
-                }
+                let scoped = provider.scope(evaluator.world);
+                evaluator.world = scoped.as_ref().unwrap_or(evaluator.world);
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
                 // The template walk returns only evaluator refusals. Carry a

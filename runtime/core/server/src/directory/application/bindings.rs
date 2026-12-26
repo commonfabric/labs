@@ -443,19 +443,6 @@ impl Live {
     }
 }
 
-pub(super) enum Members<'a> {
-    Configured(crate::exec_core::Provider<'a>),
-    Directory(crate::exec_core::composition::Collection),
-}
-impl Members<'_> {
-    pub(super) fn bindings(&self) -> &dyn commonfabric_core_exec::eval::QueryBindings {
-        match self {
-            Self::Configured(p) => p,
-            Self::Directory(c) => c,
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collection<'a>(
     classes: &LabelStore,
@@ -469,7 +456,7 @@ pub(super) fn collection<'a>(
     branch: Option<(&commonfabric_core_store::history::Branch, &context::Rows)>,
     mut historical: Option<&mut HistoricalRender>,
     dependencies: &mut BTreeSet<[u8; 32]>,
-) -> Option<Option<Members<'a>>> {
+) -> Option<Option<crate::exec_core::Provider<'a>>> {
     if installed.ui.as_ref().is_some_and(Ui::configured)
         && inputs::member_input(&installed.plan).is_some()
     {
@@ -685,22 +672,13 @@ pub(super) fn collection<'a>(
             },
         )
         .ok()?;
-        return Some(Some(Members::Configured(provider)));
+        return Some(Some(provider));
     }
-    if !is_directory(installed) {
+    if !is_directory(installed) || inputs::member_input(&installed.plan).is_none() {
         return Some(None);
     }
-    let Some(input) = inputs::member_input(&installed.plan) else {
-        return Some(None);
-    };
-    let program = compose::Program::load(live, installed)?;
-    Some(Some(Members::Directory(
-        crate::exec_core::composition::Collection::new(
-            &program.declaration(),
-            input,
-            labels.public(),
-        )
-        .ok()?,
+    Some(Some(crate::exec_core::Provider::without_members(
+        eval, assets, labels,
     )))
 }
 
@@ -1341,12 +1319,14 @@ impl Subscription {
                 &authority,
             );
             eval.prepared_search = prepared.as_ref();
+            // A list in a view reads its rows through an input operator. Resolve
+            // them in the viewer's snapshot for every client, because the
+            // server evaluates the views of a client without the engine too.
             let assets_for_members;
-            let members = if browser && inputs::member_input(plan).is_some() {
+            let views = crate::exec_core::demand::input_views(plan, request.view);
+            let members = if let Some(views) = views {
                 assets_for_members = windows.assets(live, installed.hash)?;
-                let mut views = super::cursor::mounted(plan, request.view, false)?.0;
-                views.insert(request.view);
-                collection(
+                let members = collection(
                     &projection.classes,
                     &views,
                     live,
@@ -1361,56 +1341,31 @@ impl Subscription {
                         .map(|b| (b, &projection.contextual)),
                     projection.historical.as_deref_mut(),
                     dependencies,
-                )?
-            } else if browser
-                && plan
-                    .inputs
-                    .values()
-                    .any(|input| input.wish.is_none() && plan.is_list(input.ty))
-            {
-                // A list over an array field reads through an input operator,
-                // even on a root without members. Resolve its rows in the
-                // viewer's snapshot so the membership label survives an empty list.
-                let (mut views, _) = super::cursor::mounted(plan, request.view, false)?;
-                views.insert(request.view);
-                let mut lists = views
-                    .iter()
-                    .map(|id| &plan.views[id])
-                    .filter(|view| {
-                        plan.queries[&view.query].nodes.iter().any(|node| {
-                            matches!(&node.operator, Operator::Input { input, arguments }
-                            if arguments.is_empty() && plan.inputs[input].wish.is_none())
-                        })
-                    })
-                    .peekable();
-                if lists.peek().is_some() {
-                    assets_for_members = windows.assets(live, installed.hash)?;
-                    Some(Members::Configured(
-                        crate::exec_core::Provider::arrays(
-                            &eval,
-                            &assets_for_members,
-                            Id::from_bytes(policy.instance),
-                            labels,
-                            lists,
-                        )
-                        .ok()?,
-                    ))
-                } else {
-                    None
-                }
+                )?;
+                let instance = Id::from_bytes(policy.instance);
+                let views = views.iter().map(|id| &plan.views[id]);
+                Some(match members {
+                    Some(mut provider) => {
+                        provider.add_arrays(&eval, instance, labels, views).ok()?;
+                        provider
+                    }
+                    None => crate::exec_core::Provider::arrays(
+                        &eval,
+                        &assets_for_members,
+                        instance,
+                        labels,
+                        views,
+                    )
+                    .ok()?,
+                })
             } else {
                 None
             };
-            let mut scoped;
-            if let Some(Members::Configured(provider)) = &members
-                && !provider.deferred.is_empty()
-            {
-                scoped = eval.world.clone();
-                scoped.deferred.extend_from_slice(&provider.deferred);
-                eval.world = &scoped;
-            }
-            if let Some(members) = &members {
-                eval.query_bindings = Some(members.bindings());
+            let scoped;
+            if let Some(provider) = &members {
+                scoped = provider.scope(eval.world);
+                eval.world = scoped.as_ref().unwrap_or(eval.world);
+                eval.query_bindings = Some(provider);
             }
             let image = projection
                 .mounted
