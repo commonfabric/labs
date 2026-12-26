@@ -18411,6 +18411,64 @@ export const Relay=pattern((s:PatternState<State>)=>{
         change_before_the_edge(AfterChange::Evicted).await
     }
 
+    /// The comparison of `CF_CHECK_LOADS` evaluates a rule twice. The board is closed
+    /// for the first evaluation only, or in use for the second only.
+    #[tokio::test]
+    async fn the_load_check_allows_that_a_space_is_unreadable_for_one_evaluation() -> HostResult<()>
+    {
+        for closed in [true, false] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _output) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let directory = open_watched(dir.path())?;
+            let watcher = started_watcher();
+            let watcher = RuleSpace::install(&directory, &peer, &watcher, |_| {}).await?;
+            let board = RuleSpace::install_seeded(&directory, &peer, 9, BOARD, |_| {}).await?;
+            let shared = &directory.shared;
+            let mut turn = shared.turn(watcher.id).await.unwrap();
+            watcher.act(shared, &mut turn, (1, &peer), "connect", Some(&board))?;
+            // The rule cannot use what it has read of the board before.
+            let mut writer = shared.turn(board.id).await.unwrap();
+            board.act(shared, &mut writer, (2, &peer), "add", None)?;
+            if closed {
+                // It would open again on its own after a moment.
+                let hold = std::sync::atomic::Ordering::Relaxed;
+                shared.hold_fences.store(true, hold);
+                writer
+                    .slot
+                    .fence(&std::io::Error::other("The disk is full"));
+            }
+            drop(writer);
+            let in_use = Arc::new(Mutex::new(None));
+            let change = {
+                let (shared, in_use) = (shared.clone(), in_use.clone());
+                let runtime = tokio::runtime::Handle::current();
+                move || {
+                    let _runtime = runtime.enter();
+                    let turn = shared.available(board.id).ok().unwrap();
+                    if closed {
+                        shared.reopen_fenced(turn);
+                        assert!(!shared.fenced(board.id));
+                    } else {
+                        *in_use.lock().unwrap() = Some(turn);
+                    }
+                }
+            };
+            // Other requests have threads of their own.
+            let change = move || std::thread::spawn(change).join().unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.between_rule_reads = Some(Box::new(change));
+            watcher.act(shared, &mut turn, (3, &peer), "start", None)?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.application.between_rule_reads.is_none());
+            drop(turn);
+            in_use.lock().unwrap().take();
+            rules_have_run(shared).await?;
+            assert_eq!(watcher.sent(dir.path())?, 1);
+        }
+        Ok(())
+    }
+
     /// An event waits for its allowance, and the board is sealed before the retry
     /// ends. The retry evaluates the rule that reads the board too, and cannot read
     /// it. If the board `changes`, that is because its writer has the turn, and the

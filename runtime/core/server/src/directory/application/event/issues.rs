@@ -900,17 +900,43 @@ impl Live {
                 let time = now() / 1000;
                 let before = self.application.busy_sources.take();
                 let others = self.application.remote_dependencies.take();
+                let check = crate::exec_core::cursor::check_loads();
+                #[cfg(test)]
+                let between = self.application.between_rule_reads.take();
+                #[cfg(test)]
+                let check = check || between.is_some();
                 let rows = binding::Reader::with_snapshot(&self.reader, time, || {
                     let place = (instance, installed);
                     let evaluate =
                         |whole| self.rule_events(&verified, peer, actor, place, id, whole);
                     let rows = evaluate(false);
-                    if crate::exec_core::cursor::check_loads() {
-                        let [some, all] = [&rows, &evaluate(true)].map(|rows| {
-                            let (projected, sent) = rows.as_ref()?;
-                            Some(comparable(plan, id, sent, &projected.labels))
-                        });
-                        assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                    if check {
+                        #[cfg(test)]
+                        if let Some(act) = between {
+                            act();
+                            // The full load asks for the space again.
+                            self.application.foreign.borrow_mut().clear();
+                        }
+                        let worker = &self.application;
+                        let mut asked = worker.remote_dependencies.borrow().clone();
+                        asked.extend(&*worker.busy_sources.borrow());
+                        // A space that the first evaluation asked for can be unreadable
+                        // in one of the two. It is in use, closed, or refused, or it has
+                        // changed in between. The events can then differ without an
+                        // error. A space that only the full load asks for does not count.
+                        let unreadable = || {
+                            !asked.is_disjoint(&worker.busy_sources.borrow())
+                                || !asked.is_disjoint(&worker.remote.borrow().closed)
+                        };
+                        // Without a comparison, the full load would only record reads.
+                        let again = (!unreadable()).then(|| evaluate(true));
+                        if let Some(again) = again.filter(|_| !unreadable()) {
+                            let [some, all] = [&rows, &again].map(|rows| {
+                                let (projected, sent) = rows.as_ref()?;
+                                Some(comparable(plan, id, sent, &projected.labels))
+                            });
+                            assert_eq!(some, all, "CF_CHECK_LOADS: events of rule {id:?}");
+                        }
                     }
                     rows
                 })?;
