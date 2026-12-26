@@ -1,60 +1,23 @@
 [
     {
         "pulls": [
-            "11145",
-            "11156",
-            "11163",
-            "11437",
-            "11510",
-            "11457",
-            "11465",
-            "11186",
-            "11250",
-            "11297"
+            "11359",
+            "11364",
+            "11365",
+            "11329"
         ],
-        "main": "359f216d79f61661cfba954f71f5ece535594240",
+        "main": "d5fdbeda51d737f64c88cb309330387dfe680587",
         "kinds": [
             "clippy",
             "rust 1/2",
-            "rust 2/2"
+            "rust 2/2",
+            "previous deployment",
+            "servers",
+            "browser 1/2",
+            "browser 2/2"
         ],
         "previous": [
             "3ab558bf24"
-        ]
-    },
-    {
-        "kinds": [
-            "counter-check"
-        ],
-        "counter": "repeat-own-access.sh",
-        "previous": [
-            "3ab558bf24"
-        ],
-        "main": "359f216d79f61661cfba954f71f5ece535594240",
-        "pulls": [
-            "11145",
-            "11156",
-            "11163",
-            "11437",
-            "11510",
-            "11457",
-            "11465",
-            "11186",
-            "11250",
-            "11297"
-        ]
-    },
-    {
-        "kinds": [
-            "counter-check"
-        ],
-        "counter": "repeat-own-access.sh",
-        "previous": [
-            "3ab558bf24"
-        ],
-        "main": "359f216d79f61661cfba954f71f5ece535594240",
-        "pulls": [
-            "11505"
         ]
     }
 ]
