@@ -258,7 +258,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Change | Needed when |
 | --- | --- |
 | 1.8 A branch with a version that the server cannot read | A new server no longer reads a stored plan |
-| 3.8 A release through a call | A pattern has a composer in another instance |
+| 3.8 A release through a call | A pattern has a composer in another instance, or 10.6 is built |
 | 5.10 The front page is an instance | No older server has to open a space any more. It rewrites the record of every Home |
 | 5.11 `cf test` uses the server | The trial of step 0 succeeds, and `cf test patterns/` takes at most 20% longer |
 | 6.3 An answer survives an update | A person reports a summary that an update lost |
@@ -269,6 +269,7 @@ One after the other, because they edit the same file: `calls.rs`: 3.6, 9.3b,
 | Plan 9: a list of uses | A person asks what happened with their sign-in |
 | Plan 9: servers that do not know each other | A person follows a link to such a server |
 | Plan 12: first parts sent with the page | The measurement of 12.3 shows the second round trip |
+| 10.6 An answer to an offer | Somebody who sent an offer wants to hear that it was declined |
 | 13.4 A total over the rows that each person can read | CFC §8.17.1 is ruled |
 | Plan 13: an atom for a role in an instance | A new baker has to read old reviews |
 | Plan 14: the map background as a service | A pattern in use shows a map that not everyone may read |
