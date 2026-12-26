@@ -76,12 +76,15 @@ adds the list of findings and what the review read.
 | Homes made in the browser update by themselves | Without asking, or whatever is simpler |
 | Hide "Shared pieces" and "Attach a piece" in FabriChat | No. Keep them and make them work |
 | Somebody who left a space can still read a copy that they had saved in their own Home | "Yes, keeps it" (a later answer, which settles the earlier "no"). The space itself gives them no answer. #11527 may go on |
+| commonfabric/specs#157 and #164 | "approve 164, merge 157 and 164". They are based on a stack of about 16 others, so separate pull requests with only the two rules go to specs `main`. #11460 follows in labs, not #10846 |
+| The rest of that stack (the Rust translation, about #141 to #155) | Stays open. Work goes on as if it will be merged. The owner wants to take time for it |
+| The 14 showcase patterns | "none of those are private, so we could add them". #11528 adds them to `patterns/showcase/` and to `deno task bench-pages` |
+| Text about faults that are not repaired | "we're not launched yet, so no worries about unrepaired faults. but let's keep the plan there": `PLAN.md` stays on the owner's machine |
 | An agent comments on commonfabric/specs#64 and #50 | Yes. Both comments are posted |
 
 ## Questions that wait for the owner
 
-1. commonfabric/specs#164: does an approval of a function cover only what the
-   function read? It merges after commonfabric/specs#157.
+None from the review itself. `PLAN.md`, section 8.2, has the open ones.
 
 The owner also has to type the line for #11140 in the session "Removing an
 instance can lock its whole space": "Yes, run the complete server tests, Clippy
