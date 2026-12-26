@@ -16,6 +16,7 @@ import {
   encodeSpaceMessage,
   FrameWriter,
   type InterfaceExport,
+  readSpaceArguments,
   type ResultValue,
   spaceVerbs,
   type StructuralType,
@@ -119,11 +120,16 @@ type Delay = "busy" | "unavailable" | "refused";
 function personalSpace(
   {
     exists = false,
+    applied = false,
     createDelayMs = 0,
     delay = () => undefined,
     refuseSession = false,
   }: {
     exists?: boolean;
+
+    /** Setup stopped after applying the first release. */
+    applied?: boolean;
+
     /** How long the server takes to answer the first creation. */
     createDelayMs?: number;
     delay?: (request: string, earlier: number) => Delay | undefined;
@@ -135,9 +141,13 @@ function personalSpace(
   const space = spaceDigest(person.did);
   const start = Date.now();
   const requests: { name: string; at: number }[] = [];
-  const events: { handler: number; id: string }[] = [];
-  let created = exists;
-  let installed = exists;
+  const events: {
+    handler: number;
+    id: string;
+    args: ReadonlyMap<number, ResultValue>;
+  }[] = [];
+  let created = exists || applied;
+  let installed = exists || applied;
   let rooted = exists;
   let seq = 0n;
 
@@ -238,7 +248,8 @@ function personalSpace(
       const clientEventId = event.clientEventId.toHex();
       const { handler } = event.target;
       const put = heard("event " + handler);
-      events.push({ handler, id: clientEventId });
+      const args = readSpaceArguments(event.arguments);
+      events.push({ handler, id: clientEventId, args });
       if (!put) {
         if (handler === 27) installed = true;
         if (handler === spaceVerbs.instantiate) rooted = true;
@@ -484,10 +495,33 @@ describe("registerHome()", () => {
       expect([name, home.count(name) > 2]).toEqual([name, true]);
     }
     // Every repeat of an event carries its ID, so it commits once.
+    const root = spaceVerbs.instantiate;
     expect(home.events.map((e) => e.handler)).toEqual(
-      [25, 27, spaceVerbs.instantiate].flatMap((h) => [h, h, h]),
+      [25, 25, 25, 27, 27, 27, 25, root, root, root],
     );
-    expect(new Set(home.events.map((e) => e.id)).size).toBe(3);
+    expect(new Set(home.events.map((e) => e.id)).size).toBe(4);
+  });
+
+  it("lets the server install later releases after the setup", async () => {
+    using time = new FakeTime();
+    const home = personalSpace({});
+    await elapse(time, home.register());
+    const follows = home.events.filter((e) => e.handler === 25);
+    const [review, auto] = follows.map((e) => new Map(e.args));
+    expect(review.get(4)).toEqual({ kind: "enum", value: 1 });
+    expect(auto.get(4)).toEqual({ kind: "enum", value: 0 });
+    review.delete(4);
+    auto.delete(4);
+    expect(auto).toEqual(review);
+  });
+
+  it("preserves the follow of an installed Home without a root", async () => {
+    using time = new FakeTime();
+    const home = personalSpace({ applied: true });
+    await elapse(time, home.register());
+    expect(home.events.map((e) => e.handler)).toEqual([
+      spaceVerbs.instantiate,
+    ]);
   });
 
   it("follows the release again when Home moves meanwhile", async () => {

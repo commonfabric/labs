@@ -70,11 +70,12 @@ source bundled with the CLI.
 
 When the signed deployment advertises system patterns, setup with the bundled
 Home source and lineage follows its Home and Proposals releases automatically.
-Each matching follow keeps source and has no hold. Repeating setup preserves
-existing follow settings and withdrawals. To edit a followed lineage yourself,
-use `cf unfollow` before `cf save`. Custom Home sources, a different Home
-lineage, an explicit `cf dev --home-entry` and servers without system
-publications leave setup under manual control.
+The browser selects automatic updates for new Homes and for the Profile it
+creates with a new persona. Each follow keeps source and has no hold.
+Repeating setup preserves existing follow settings and withdrawals. To edit a
+followed lineage yourself, use `cf unfollow` before `cf save`. Custom Home
+sources, a different Home lineage, an explicit `cf dev --home-entry` and servers
+without system publications leave setup under manual control.
 
 Use `cf --help` or `cf COMMAND --help`
 for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one

@@ -404,3 +404,64 @@ fn arguments(event: &Value) -> Option<Value> {
         .collect::<Option<serde_json::Map<_, _>>>()
         .map(Value::Object)
 }
+
+/// The browser applies the first release before enabling automatic updates.
+/// Publish the next one only after the root exists.
+#[test]
+fn a_home_installed_by_the_browser_takes_the_next_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let s = Server::start(root, &cli);
+    let catalog = format!("cf://{}/{}", &s.origin[5..], did(9));
+    let lock = &HOME_ROOT.compiled.updated_lock;
+    let lineage = &lock.lineage;
+    let created = s.call(1, &["create", "--home", "--root", lineage]);
+    let space = created["address"].as_str().unwrap();
+    let follow = |mode: &str| {
+        let source = ["--source", &catalog, "--publisher", &did(9)];
+        let settings = ["--mode", mode, "--hold-ms", "0", "--keep-source"];
+        s.call(
+            1,
+            &[&["follow", space, lineage][..], &source, &settings].concat(),
+        );
+    };
+    follow("review");
+    s.call(1, &["apply", space, lineage, "1"]);
+    follow("auto");
+    let bindings = json!({"owner": did(1)}).to_string();
+    let instantiate = [
+        "instantiate",
+        space,
+        lineage,
+        "--root",
+        "--bindings",
+        &bindings,
+    ];
+    let home = s.call(1, &instantiate);
+    let app = home["instance"].as_str().unwrap();
+    let first = hex::encode(HOME_ROOT.hash().0);
+    assert_eq!(s.call(1, &["describe", app])["plan_hash"], first);
+
+    for (file, source) in &HOME_ROOT.request.modules {
+        fs::write(root.join(file), source.replace("14px", "13px")).unwrap();
+    }
+    fs::write(root.join("home.lock"), lock.to_json().unwrap()).unwrap();
+    let save = [
+        "save",
+        &catalog,
+        "main.tsx",
+        "--lock",
+        "home.lock",
+        "--revision",
+        "1",
+    ];
+    let next = s.call(9, &save);
+    assert_ne!(next["plan_hash"], first);
+    s.call(9, &["publish", &catalog, lineage, "--offer-source"]);
+    s.call(1, &["wake-followers", &catalog, lineage]);
+    assert_eq!(
+        s.call(1, &["describe", app])["plan_hash"],
+        next["plan_hash"]
+    );
+}
