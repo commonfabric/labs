@@ -956,7 +956,8 @@ impl Loaded {
 
     /// Follows the stored inputs and event argument in the same snapshot as
     /// the window. A row already in the window is present only once. A removed
-    /// row is absent, as in a scan.
+    /// row is absent, as in a scan. False asks the caller to discard this
+    /// projection and load the whole one.
     pub(crate) fn include_references(
         &self,
         rows: &mut Vec<ConfirmedRow>,
@@ -966,37 +967,52 @@ impl Loaded {
         ) -> commonfabric_core_store::binding::Result<
             Option<commonfabric_core_store::image::Row>,
         >,
-    ) -> commonfabric_core_store::binding::Result<()> {
+    ) -> commonfabric_core_store::binding::Result<bool> {
+        use super::demand::{SUPPORT_LOOKUPS, collect_up_to};
+
+        if self.arguments.len() > SUPPORT_LOOKUPS {
+            return Ok(false);
+        }
         let mut known = BTreeSet::new();
         let mut pending = self.arguments.clone();
+        let enqueue = |row: &commonfabric_core_store::image::Row, ids: &mut BTreeSet<_>| {
+            row.fields
+                .values()
+                .all(|v| collect_up_to(v, ids, SUPPORT_LOOKUPS))
+        };
         for row in rows.iter() {
-            // An append or a borrowed collection can bring in a referenced
-            // row before this walk. Its outgoing links still need targets.
+            // A row already in the window can itself refer to another row.
             let referenced = self.referenced.contains(&row.relation);
             if referenced {
-                known.insert(row.row.id);
+                known.insert((row.relation, row.row.id));
             }
-            if referenced || self.singletons.contains(&row.relation) {
-                for value in row.row.fields.values() {
-                    super::demand::collect(value, &mut pending);
-                }
+            if (referenced || self.singletons.contains(&row.relation))
+                && !enqueue(&row.row, &mut pending)
+            {
+                return Ok(false);
             }
         }
+        let mut remaining = SUPPORT_LOOKUPS;
         while let Some(id) = pending.pop_first() {
-            if !known.insert(id) {
-                continue;
-            }
+            // Stored references carry only an ID. The same ID can occur in
+            // different relations, so a hit in one cannot rule out another.
             for &relation in &self.referenced {
+                if !known.insert((relation, id)) {
+                    continue;
+                }
+                if remaining == 0 {
+                    return Ok(false);
+                }
+                remaining -= 1;
                 if let Some(row) = get(relation, &id)? {
-                    for value in row.fields.values() {
-                        super::demand::collect(value, &mut pending);
+                    if !enqueue(&row, &mut pending) {
+                        return Ok(false);
                     }
                     rows.push(ConfirmedRow { relation, row });
-                    break;
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

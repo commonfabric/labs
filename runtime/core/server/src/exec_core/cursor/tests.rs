@@ -390,18 +390,63 @@ export const Feed = pattern((s: PatternState<State>) => ({title: s.selected?.abo
             row: row.into(),
         }
     };
-    let mut rows = vec![
-        referring(selected, "selected", 1, 2),
-        referring(notes, "about", 2, 3),
-    ];
-    load.include_references(&mut rows, |relation, id| {
-        assert_eq!(*id, [3; 32]);
-        Ok((relation == items).then(|| empty(*id, [1; 32], 0, &[]).into()))
-    })
-    .unwrap();
-    assert_eq!(rows.len(), 3);
-    assert_eq!(rows[2].relation, items);
-    assert_eq!(rows[2].row.id, [3; 32]);
+    for (present, target) in [(true, 3), (true, 2), (false, 2)] {
+        // IDs are local to a relation. A note and an item can have the
+        // same ID, whether the note was in the window or arrives here.
+        let mut rows = vec![referring(selected, "selected", 1, 2)];
+        if present {
+            rows.push(referring(notes, "about", 2, target));
+        }
+        let complete = load
+            .include_references(&mut rows, |relation, id| {
+                if relation == notes && *id == [2; 32] {
+                    assert!(!present);
+                    return Ok(Some(referring(notes, "about", 2, target).row));
+                }
+                Ok((relation == items && *id == [target; 32])
+                    .then(|| empty(*id, [1; 32], 0, &[]).into()))
+            })
+            .unwrap();
+        assert!(complete);
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .any(|r| r.relation == notes && r.row.id == [2; 32])
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.relation == items && r.row.id == [target; 32])
+        );
+    }
+}
+
+#[test]
+fn a_reference_cycle_ends_and_a_long_chain_asks_for_a_scan() {
+    use crate::exec_core::demand::SUPPORT_LOOKUPS;
+
+    let mut plan = fixture();
+    plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = REF;
+    let id = |n: usize| {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        bytes
+    };
+    let names = handler(&plan, HANDLER, [id(0)].into()).unwrap();
+    let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
+    for length in [2, SUPPORT_LOOKUPS + 1] {
+        let mut reads = 0;
+        let complete = load
+            .include_references(&mut vec![], |_, key| {
+                assert_eq!(key, &id(reads));
+                reads += 1;
+                let mut row = empty(*key, [1; 32], 0, &[]);
+                row.fields.insert(0, Value::Ref(id(reads % length)));
+                Ok(Some(row.into()))
+            })
+            .unwrap();
+        assert_eq!(complete, length <= SUPPORT_LOOKUPS);
+        assert_eq!(reads, length.min(SUPPORT_LOOKUPS));
+    }
 }
 
 fn window() -> SortedWindow {
@@ -1152,14 +1197,29 @@ export const Feed = pattern((s: PatternState<State>) => ({
 
 #[test]
 fn a_window_and_a_selected_title_load_only_the_window_and_the_chosen_row() {
-    for (extra, scan) in [("", false), ("<b>{s.items.length}</b>", true)] {
+    let optional = "PerUser<Item | undefined>";
+    for (selection, expression, extra, scan) in [
+        (optional, "s.selected?.title", "", false),
+        (
+            "Item",
+            r#"isUnavailable(s.selected.title) ? "missing" : s.selected.title"#,
+            "",
+            false,
+        ),
+        (
+            optional,
+            "s.selected?.title",
+            "<b>{s.items.length}</b>",
+            true,
+        ),
+    ] {
         let (plan, lock) = compile(&format!(
             r#"
-import {{pattern, UI, type PatternState, type PerUser, type Default}} from "@commonfabric/pattern-language";
+import {{pattern, UI, isUnavailable, type PatternState, type PerUser, type Default}} from "@commonfabric/pattern-language";
 interface Item {{title: string; at: number}}
-interface State {{items: Default<Item[], []>; selected: PerUser<Item | undefined>}}
+interface State {{items: Default<Item[], []>; selected: {selection}}}
 export const Feed = pattern((s: PatternState<State>) => ({{
-  [UI]: <main><i>{{s.selected?.title}}</i>{extra}
+  [UI]: <main><i>{{{expression}}}</i>{extra}
     {{s.items.toSorted((a,b) => b.at-a.at).slice(0,20).map(i => <p>{{i.title}}</p>)}}
   </main>
 }}));"#
@@ -1167,14 +1227,16 @@ export const Feed = pattern((s: PatternState<State>) => ({{
         let root = ViewId(lock.views.active["entry#Feed.[UI]"]);
         let items = RelationId(lock.relations.active["entry#Feed.items"]);
         let named = view(&plan, root, &[], Some(10), &projected_windows(&plan)).unwrap();
-        assert_eq!(named.independent_windows(), !scan, "{extra}");
+        assert_eq!(named.independent_windows(), !scan, "{expression}");
         let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
-        assert_eq!(load.scan(items, false), scan, "{extra}");
-        assert_eq!(load.referenced.contains(&items), !scan, "{extra}");
+        assert_eq!(load.scan(items, false), scan, "{expression}");
+        assert_eq!(load.referenced.contains(&items), !scan, "{expression}");
         if !scan {
             assert_eq!(load.windows[&items].rows, Some(20));
             assert_eq!(load.scanned, load.singletons);
-            check_selected_row(&plan, &lock, items, &load);
+            if selection == optional {
+                check_selected_row(&plan, &lock, items, &load);
+            }
         }
     }
 }
@@ -1218,10 +1280,10 @@ fn check_selected_row(plan: &ExecutablePlan, lock: &PlanLock, items: RelationId,
     );
     let mut rows = vec![ConfirmedRow {
         relation: selected,
-        row: input.into(),
+        row: input.clone().into(),
     }];
     let follow = |store: &Store, rows: &mut Vec<ConfirmedRow>| {
-        let (_, work) = store
+        let (complete, work) = store
             .read_counted(|s| {
                 load.include_references(rows, |relation, id| {
                     assert_eq!(relation, items);
@@ -1229,8 +1291,32 @@ fn check_selected_row(plan: &ExecutablePlan, lock: &PlanLock, items: RelationId,
                 })
             })
             .unwrap();
+        assert!(complete);
         work.rows_decoded
     };
+    // Start with a fresh page whose selection lies inside the top twenty.
+    input.fields.insert(
+        lock.fields[&selected.0].active["selected"],
+        Value::Ref(id(1997)),
+    );
+    let mut page = vec![ConfirmedRow {
+        relation: selected,
+        row: input.into(),
+    }];
+    store
+        .read(|s| {
+            for n in (1980..2000).rev() {
+                page.push(ConfirmedRow {
+                    relation: items,
+                    row: s.get(key, &id(n))?.unwrap().into(),
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(follow(&store, &mut page), 0);
+    assert_eq!(page.len(), 21);
+
     assert_eq!(follow(&store, &mut rows), 1);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1].row.fields[&fields["title"]], title(7));

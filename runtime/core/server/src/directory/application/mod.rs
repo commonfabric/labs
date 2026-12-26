@@ -1826,7 +1826,7 @@ impl Execution<'_> {
         if let Some(loaded) = &loaded
             && !loaded.referenced.is_empty()
         {
-            reader
+            let complete = reader
                 .read(|s| {
                     // A release can introduce a relation that has no table yet.
                     let stored = s.relations();
@@ -1851,6 +1851,12 @@ impl Execution<'_> {
                     })
                 })
                 .ok()?;
+            if !complete {
+                // A long chain is cheaper to scan. Retry the full projection
+                // with every normal admission check.
+                drop(reader);
+                return self.project_with(actor, peer, instance, installed, skip, labels, None);
+            }
         }
         reader
             .read(|s| layout::fit_earlier_plan(plan, s, &store, &mut rows))

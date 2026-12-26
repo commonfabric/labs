@@ -1188,7 +1188,7 @@ pub fn handler_reads(
     plan: &ExecutablePlan,
     handler: &commonfabric_core_ir::plan::HandlerDef,
 ) -> Option<HandlerReads> {
-    function_reads(plan, vec![handler.function], &handler.effects.removes)
+    function_reads(plan, vec![handler.function], Some(handler))
 }
 
 /// Whether the functions of a scalar query can read rows only through
@@ -1204,16 +1204,17 @@ pub fn reads_by_reference(
             .reads
             .queries
             .is_empty()
-    }) && function_reads(plan, functions.into_iter().collect(), &[])
+    }) && function_reads(plan, functions.into_iter().collect(), None)
         .is_some_and(|r| r.scans.is_empty() && r.seeks.is_empty())
 }
 
-/// Collects index lookups and scans across calls. `moved` holds the
-/// relations whose rows a move can place.
-fn function_reads<'a>(
+/// Collects index lookups and scans across calls. In a scalar view a probe
+/// checks one field through its row reference. A handler also has to account
+/// for unavailable rows and moves in its write set.
+fn function_reads(
     plan: &ExecutablePlan,
     mut functions: Vec<FunctionId>,
-    moved: impl IntoIterator<Item = &'a RelationId> + Copy,
+    handler: Option<&commonfabric_core_ir::plan::HandlerDef>,
 ) -> Option<HandlerReads> {
     let mut seeks = BTreeSet::new();
     let mut mandatory = BTreeSet::new();
@@ -1233,10 +1234,11 @@ fn function_reads<'a>(
                     } => {
                         seeks.insert((*relation, *index));
                     }
+                    Operation::RowProbe { .. } if handler.is_none() => {}
                     Operation::RowScan { relation } | Operation::RowProbe { relation, .. } => {
                         mandatory.insert(*relation);
                     }
-                    Operation::RowMoveAfter { .. } => mandatory.extend(moved),
+                    Operation::RowMoveAfter { .. } => mandatory.extend(&handler?.effects.removes),
                     Operation::Block { arm } => blocks.push(&arm.body),
                     Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
                     Operation::Loop { body, .. } => blocks.push(body),
